@@ -119,7 +119,11 @@ export function segmentsIntersect(
 }
 
 export function countSegmentCrossings(callouts: CalloutPlacementDto[]): number {
-  const leaders = callouts.map((c) => ({
+  // Hidden callouts draw no leader line, so they cannot cross one on the sheet —
+  // the studio preview counts the same way (countLeaderCrossings).
+  const leaders = callouts
+    .filter((c) => c.visible)
+    .map((c) => ({
     a: c.anchor_px,
     b: nearestBoxAttachmentPoint(c.anchor_px, c.box_rect_px),
   }));

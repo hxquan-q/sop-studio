@@ -108,6 +108,12 @@ export async function buildOrchestratorServer(
       if (req.url === "/api/v1/health") {
         return;
       }
+      // The browser WebSocket API cannot set an Authorization header, so /ws also
+      // accepts the token as a query parameter; every other route stays header-only.
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/ws" && url.searchParams.get("token") === options.authToken) {
+        return;
+      }
       if (req.headers.authorization !== expected) {
         return reply.code(401).send({ error: "UNAUTHORIZED" });
       }
@@ -131,10 +137,20 @@ export async function buildOrchestratorServer(
       ecn_code?: string;
       operations: OperationSliceDto[];
     };
-  }>("/api/v1/jobs", async (req) => {
+  }>("/api/v1/jobs", async (req, reply) => {
     const { job_id, product_code, bom_version, ecn_code, operations } = req.body;
+    // Re-importing an existing job_id would silently replace its manual instructions and
+    // sign-offs, and duplicate op_codes would silently drop all but the last slice.
+    if (jobs.has(job_id)) {
+      return reply.code(409).send({ error: "JOB_EXISTS", code: "JOB_EXISTS" });
+    }
     const opMap = new Map<string, StoredOperationState>();
     for (const slice of operations) {
+      if (opMap.has(slice.op_code)) {
+        return reply
+          .code(422)
+          .send({ error: "DUPLICATE_OP_CODE", code: "DUPLICATE_OP_CODE", op_code: slice.op_code });
+      }
       const candidate = synthesizeDefaultCandidate(slice);
       const scorecard = guardrail.evaluate(slice, candidate);
       opMap.set(slice.op_code, {
@@ -179,16 +195,21 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
-    const opCode = decodeURIComponent(req.params.opCode);
+    // Fastify already decodes path params; decoding again throws on a literal `%`.
+    const opCode = req.params.opCode;
     const opState = job.operations.get(opCode);
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
     }
+    // Any content change invalidates the sign-off: a signature must not predate the
+    // text and callouts it was given for.
     if (typeof req.body.instructions_text === "string") {
       opState.candidate.instructions_text = req.body.instructions_text;
+      opState.signoff = undefined;
     }
     if (Array.isArray(req.body.callouts)) {
       opState.candidate.callouts = req.body.callouts;
+      opState.signoff = undefined;
     }
     opState.scorecard = guardrail.evaluate(opState.slice, opState.candidate);
     if (!opState.scorecard.allPassed) {
@@ -219,7 +240,8 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
-    const opCode = decodeURIComponent(req.params.opCode);
+    // Fastify already decodes path params; decoding again throws on a literal `%`.
+    const opCode = req.params.opCode;
     const opState = job.operations.get(opCode);
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
@@ -249,7 +271,8 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
-    const opCode = decodeURIComponent(req.params.opCode);
+    // Fastify already decodes path params; decoding again throws on a literal `%`.
+    const opCode = req.params.opCode;
     const opState = job.operations.get(opCode);
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });

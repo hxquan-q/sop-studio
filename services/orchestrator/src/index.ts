@@ -18,6 +18,12 @@ async function runCliIfMain() {
   const port = portIdx >= 0 ? Number(args[portIdx + 1]) : 3000;
   const tokenIdx = args.indexOf("--auth-token");
   const authToken = tokenIdx >= 0 ? args[tokenIdx + 1] : undefined;
+  if (!authToken) {
+    // Refuse to serve unauthenticated rather than silently downgrading: any local
+    // process could otherwise call signoff/export. The desktop shell always passes one.
+    console.error("sop-orchestrator --serve requires --auth-token <token>");
+    process.exit(1);
+  }
 
   const app = await buildOrchestratorServer({ authToken });
   const address = await app.listen({ host: "127.0.0.1", port });
