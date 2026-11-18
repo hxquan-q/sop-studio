@@ -1,15 +1,16 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-
-export function AppBootstrap() {
-  return <div>SOP Studio Workbench Initializing...</div>;
-}
+import { BrowserRouter } from "react-router-dom";
+import { AppShell } from "./App";
+import "./styles.css";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <React.StrictMode>
-      <AppBootstrap />
+      <BrowserRouter>
+        <AppShell />
+      </BrowserRouter>
     </React.StrictMode>,
   );
 }

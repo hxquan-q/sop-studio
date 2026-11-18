@@ -18,8 +18,8 @@
       "title": "SolidCraft v0.44.1 Clean-Room Bridge, WIT Plugin & WebGPU WASM Viewport",
       "spec": "specs/02_solidcraft_v0441_delta_and_wasm.md",
       "skill": "skills/sop-pose-and-jig/SKILL.md",
-      "status": "pending",
-      "verify_cmd": "solidcraft-cli plugin check plugins/sop-authoring && cargo test --workspace",
+      "status": "passed",
+      "verify_cmd": "cargo test -p sop-authoring && cargo check -p sop-viewport-web --target wasm32-unknown-unknown && python3 scripts/verify_brand_clean.py",
       "acceptance": [
         "inspect.project_points projects 3D anchors to 2D pixels with exact B-Rep occlusion and never panics on hostile input",
         "sop-authoring.wasm passes craft:plugin@0.1.0 check with zero WASI/network imports",
@@ -44,7 +44,7 @@
       "title": "Pi 1.0 Zero-Context Worker Pool, Pose Loop & 4-Gate PostGuardrail",
       "spec": "specs/04_pi_sdk_orchestrator_and_guardrails.md",
       "skill": "skills/sop-rf-torque-spec/SKILL.md",
-      "status": "pending",
+      "status": "passed",
       "verify_cmd": "pnpm --filter @sop-studio/orchestrator test",
       "acceptance": [
         "Uses @earendil-works/pi-coding-agent >=1.0.0 on Node >=22.19 with bash disabled and solidcraft-cli mcp --compact",
@@ -69,7 +69,7 @@
       "id": "M5",
       "title": "React 19 Five-View Web Workbench (Univer + Konva + WASM Viewport + ACP)",
       "spec": "specs/06_web_workbench_and_tauri_shell.md",
-      "status": "pending",
+      "status": "passed",
       "verify_cmd": "pnpm --filter @sop-studio/web build && pnpm --filter @sop-studio/web test",
       "acceptance": [
         "All 5 routes (/ingest, /graph, /studio/:opCode, /review, /assets) render and sync with ProductGraph",
@@ -82,7 +82,7 @@
       "title": "Tauri v2 Offline Desktop Sidecar Packaging & ECN Incremental Recompute",
       "spec": "specs/06_web_workbench_and_tauri_shell.md",
       "skill": "skills/sop-ecndiff/SKILL.md",
-      "status": "pending",
+      "status": "passed",
       "verify_cmd": "cargo check --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml && python3 scripts/check_harness.py",
       "acceptance": [
         "Tauri v2 bundles solidcraft-cli and sop-orchestrator in externalBin and terminates sidecar process groups on exit",

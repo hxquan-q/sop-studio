@@ -14,6 +14,8 @@
     "check:harness": "python3 scripts/check_harness.py"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "1.0.0-alpha.6",
     "typescript": "^5.7.3"
   }
 }
