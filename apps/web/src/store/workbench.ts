@@ -40,6 +40,9 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+// loadJob has no cancellation, so a stale response must not overwrite a newer one.
+let loadSeq = 0;
+
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   endpoint: null,
   api: null,
@@ -63,20 +66,30 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   createJob: async (req) => {
     const api = get().api;
     if (!api) throw new Error("runtime transport is not ready");
-    const res = await api.createJob(req);
-    set({ jobId: res.job_id });
-    await get().loadJob(res.job_id);
-    return res.job_id;
+    let jobId: string;
+    try {
+      const res = await api.createJob(req);
+      jobId = res.job_id;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+    set({ jobId });
+    await get().loadJob(jobId);
+    return jobId;
   },
 
   loadJob: async (jobId) => {
     const api = get().api;
     if (!api) throw new Error("runtime transport is not ready");
+    const seq = ++loadSeq;
     set({ loading: true, error: null });
     try {
       const job = await api.getJob(jobId);
+      if (seq !== loadSeq) return; // a newer load superseded this response
       set({ job, jobId, loading: false });
     } catch (e) {
+      if (seq !== loadSeq) return;
       set({ loading: false, error: errorMessage(e) });
     }
   },
@@ -84,27 +97,45 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   updateInstructions: async (opCode, text) => {
     const { api, jobId } = get();
     if (!api || !jobId) throw new Error("no job loaded");
-    await api.patchOperation(jobId, opCode, { instructions_text: text });
+    try {
+      await api.patchOperation(jobId, opCode, { instructions_text: text });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
     await get().loadJob(jobId);
   },
 
   updateCallouts: async (opCode, callouts) => {
     const { api, jobId } = get();
     if (!api || !jobId) throw new Error("no job loaded");
-    const res = await api.patchOperation(jobId, opCode, { callouts });
-    // The server re-scores on every patch; take its verdict rather than recomputing it here.
-    set({ error: res.scorecard.allPassed ? null : "guardrail scorecard rejected the edit" });
+    let allPassed: boolean;
+    try {
+      const res = await api.patchOperation(jobId, opCode, { callouts });
+      allPassed = res.scorecard.allPassed;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
     await get().loadJob(jobId);
+    // The server re-scores on every patch; take its verdict rather than recomputing it here.
+    // Set after loadJob, which clears the error on success.
+    set({ error: allPassed ? null : "guardrail scorecard rejected the edit" });
   },
 
   signoff: async (opCode, pe, qe, clearFlags) => {
     const { api, jobId } = get();
     if (!api || !jobId) throw new Error("no job loaded");
-    await api.signoff(jobId, opCode, {
-      process_engineer: pe,
-      quality_engineer: qe,
-      clear_flags: clearFlags,
-    });
+    try {
+      await api.signoff(jobId, opCode, {
+        process_engineer: pe,
+        quality_engineer: qe,
+        clear_flags: clearFlags,
+      });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
     await get().loadJob(jobId);
   },
 

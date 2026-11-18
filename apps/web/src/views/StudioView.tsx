@@ -7,8 +7,8 @@ import { Circle, Layer, Line, Rect, Stage, Text } from "react-konva";
 import { useNavigate, useParams } from "react-router-dom";
 import type { CalloutPlacementDto } from "../lib/api";
 import { boxAttachPoint, clampRect, describeCallout, countLeaderCrossings } from "../lib/callout";
-import { buildStepSheet, readInstructions } from "../lib/sheet";
-import { columnWidths, toUniverWorkbook, valuesToRows } from "../lib/univerSheet";
+import { buildStepSheet, instructionRowsFor, readInstructions } from "../lib/sheet";
+import { toUniverWorkbook, valuesToRows } from "../lib/univerSheet";
 import { useWorkbenchStore } from "../store/workbench";
 
 const CANVAS_W = 720;
@@ -20,29 +20,57 @@ function UniverSheet({ opCode }: { opCode: string }) {
   const updateInstructions = useWorkbenchStore((s) => s.updateInstructions);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<FUniver | null>(null);
+  // The server text as last written into the sheet; used to tell unsaved local edits
+  // (which must not be clobbered) from a fresh server text worth syncing in.
+  const appliedTextRef = useRef<string | null>(null);
   const [status, setStatus] = useState<string>("");
 
   const sheet = useMemo(
     () => (operation ? buildStepSheet(operation.slice, operation.candidate.instructions_text) : null),
     [operation],
   );
+  const sheetRef = useRef(sheet);
+  sheetRef.current = sheet;
+  const serverText = operation?.candidate.instructions_text ?? null;
+  const ready = sheet !== null;
 
+  // Mount once per opCode: rebuilding on every job reload would drop unsaved edits,
+  // cursor and scroll position.
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || !sheet) return;
+    const current = sheetRef.current;
+    if (!container || !current) return;
     const { univer, univerAPI } = createUniver({
       locale: LocaleType.ZH_CN,
       locales: { [LocaleType.ZH_CN]: zhCN },
       presets: [UniverSheetsCorePreset({ container: container.id })],
     });
     apiRef.current = univerAPI;
-    const workbook = toUniverWorkbook(sheet, `${sheet.name} ${opCode}`);
+    const workbook = toUniverWorkbook(current, `${current.name} ${opCode}`);
     univerAPI.createWorkbook(workbook as never);
+    appliedTextRef.current = serverText;
     return () => {
       apiRef.current = null;
+      appliedTextRef.current = null;
       univer.dispose();
     };
-  }, [sheet, opCode]);
+    // `ready` mounts the workbook as soon as this opCode's sheet exists; later identity
+    // changes of `sheet` are handled by the text-sync effect below, not a remount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opCode, ready]);
+
+  // Sync a changed server text into the live workbook — unless the user has unsaved
+  // edits in the instruction block, which win until they save.
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api || serverText == null || serverText === appliedTextRef.current) return;
+    const range = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_RANGE);
+    if (!range) return;
+    const current = readInstructions(valuesToRows(range.getValues()));
+    if (current !== appliedTextRef.current) return; // local unsaved edits present
+    range.setValues(instructionRowsFor(serverText) as never);
+    appliedTextRef.current = serverText;
+  }, [serverText]);
 
   async function save() {
     const api = apiRef.current;
@@ -50,8 +78,16 @@ function UniverSheet({ opCode }: { opCode: string }) {
     const values = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_RANGE)?.getValues();
     if (!values) return;
     const text = readInstructions(valuesToRows(values));
-    await updateInstructions(opCode, text);
-    setStatus("已保存工步说明");
+    try {
+      await updateInstructions(opCode, text);
+      // The saved text is now both the sheet content and the server text, so the
+      // sync effect must treat the range as clean again.
+      appliedTextRef.current = text;
+      setStatus("已保存工步说明");
+    } catch {
+      setStatus("");
+      // the store surfaced the failure on its error channel
+    }
   }
 
   if (!operation) {

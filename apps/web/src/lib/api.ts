@@ -161,8 +161,9 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
         ...(init.headers ?? {}),
       },
     });
-    if (res.status === 201 || res.status === 204) return undefined as T;
-    const body: unknown = await res.json().catch(() => ({}));
+    // Every route replies 200 with JSON (or 4xx/5xx with a JSON error body); a
+    // malformed or empty body is a real failure and must not be masked as `{}`.
+    const body: unknown = await res.json();
     if (!res.ok) {
       const err = body as ErrorBody;
       throw new ApiError(

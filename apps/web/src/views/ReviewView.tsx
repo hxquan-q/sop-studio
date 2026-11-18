@@ -51,7 +51,9 @@ function OperationRow({ op }: { op: StoredOperationState }) {
           className="signoff-form"
           onSubmit={(e) => {
             e.preventDefault();
-            void signoff(op.slice.op_code, pe.trim(), qe.trim(), true);
+            void signoff(op.slice.op_code, pe.trim(), qe.trim(), true).catch(() => {
+              // the store surfaced the failure on its error channel
+            });
           }}
         >
           <label>
@@ -95,7 +97,11 @@ export function ReviewView() {
   }
 
   async function retryInstructions(opCode: string, text: string) {
-    await updateInstructions(opCode, text);
+    try {
+      await updateInstructions(opCode, text);
+    } catch {
+      // the store surfaced the failure on its error channel
+    }
   }
 
   return (

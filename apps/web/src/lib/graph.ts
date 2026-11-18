@@ -70,5 +70,10 @@ export function buildProductFlow(operations: OperationSlice[]): ProductFlowModel
     });
   });
 
-  return { nodes, edges: Array.from(edges.values()) };
+  // Constraint edges may point at historical parts, which never become nodes (only
+  // active_parts do); ReactFlow drops such edges with a console error, so drop them here.
+  const keptEdges = Array.from(edges.values()).filter(
+    (e) => parts.has(e.source) && parts.has(e.target),
+  );
+  return { nodes, edges: keptEdges };
 }

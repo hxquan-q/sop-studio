@@ -94,3 +94,10 @@ export function readInstructions(rows: Array<Array<string | number | null>>): st
     .filter(Boolean)
     .join("\n");
 }
+
+/** The inverse of {@link readInstructions} for the 5x1 merged range: at most 5 lines. */
+export function instructionRowsFor(text: string): Array<Array<string>> {
+  const lines = text.split("\n").slice(0, 5);
+  while (lines.length < 5) lines.push("");
+  return lines.map((line) => [line]);
+}

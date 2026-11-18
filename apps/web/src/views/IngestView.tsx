@@ -64,8 +64,12 @@ export function IngestView() {
       operations,
     };
     if (ecnCode.trim()) request.ecn_code = ecnCode.trim();
-    const created = await createJob(request);
-    navigate(`/studio/${encodeURIComponent(operations[0]!.op_code)}`, { state: { jobId: created } });
+    try {
+      const created = await createJob(request);
+      navigate(`/studio/${encodeURIComponent(operations[0]!.op_code)}`, { state: { jobId: created } });
+    } catch {
+      // the store surfaced the failure on its error channel
+    }
   }
 
   return (

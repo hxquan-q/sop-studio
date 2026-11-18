@@ -138,6 +138,8 @@ function segmentsIntersect(p1: PointPx, p2: PointPx, q1: PointPx, q2: PointPx): 
  * compiler rejects the sheet. Mirrors `countSegmentCrossings` in services/orchestrator.
  */
 export function countLeaderCrossings(callouts: CalloutPlacement[]): number {
+  // Hidden callouts draw no leader line, so they cannot cross one — the server's
+  // countSegmentCrossings counts the same way (G4 gate).
   const leaders = callouts
     .filter((c) => c.visible)
     .map((c) => ({ a: c.anchor_px, b: boxAttachPoint(c.anchor_px, clampRect(c.box_rect_px)) }));
@@ -150,11 +152,4 @@ export function countLeaderCrossings(callouts: CalloutPlacement[]): number {
     }
   }
   return crossings;
-}
-
-export function calloutCrossing(callout: CalloutPlacement, all: CalloutPlacement[]): boolean {
-  const others = all.filter((c) => c.id !== callout.id);
-  const before = countLeaderCrossings(others);
-  const after = countLeaderCrossings([...others, callout]);
-  return after > before;
 }
