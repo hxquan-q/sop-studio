@@ -1,0 +1,23 @@
+# Dependencies & environments
+node_modules/
+.pnpm-store/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Build & Rust artifacts
+target/
+dist/
+*.tsbuildinfo
+*.wasm
+
+# Vendored SolidCraft source (clean-room baseline from sop-main)
+/vendor/solidcraft/
+
+# OS & local scratch
+.DS_Store
+Thumbs.db
+*.tmp
+.sop-scratch/
