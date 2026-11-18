@@ -12,6 +12,7 @@ target/
 dist/
 *.tsbuildinfo
 *.wasm
+!plugins/sop-authoring/sop-authoring.wasm
 
 # Vendored SolidCraft source (clean-room baseline from sop-main)
 /vendor/solidcraft/

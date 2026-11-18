@@ -1,0 +1,65 @@
+{
+  "id": "sop-authoring",
+  "name": "SOP Step Isolation and Jig Alignment",
+  "version": "0.1.0",
+  "description": "Applies historical ghosting, active fastener explode vectors, and datum jig alignment in one atomic transaction.",
+  "capabilities": ["commands@0.1"],
+  "runtime": {
+    "module": "sop-authoring.wasm",
+    "entries": [
+      {
+        "name": "isolate-step",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "historical_occurrences": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "active_occurrences": {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            "hidden_occurrences": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      },
+      {
+        "name": "align-jig",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "jig_body": { "type": "string" },
+            "product_body": { "type": "string" },
+            "matrix": { "type": "array" },
+            "min_clearance_mm": { "type": "number" },
+            "max_gap_mm": { "type": "number" }
+          }
+        }
+      }
+    ],
+    "commands": [
+      "appearance.assign",
+      "explode.create",
+      "component.list",
+      "solid.move",
+      "inspect.measure"
+    ],
+    "limits": {
+      "fuel": 50000000,
+      "memory_mib": 128,
+      "deadline_ms": 10000
+    },
+    "permissions": {
+      "files": [],
+      "clock": false,
+      "command_groups": [],
+      "net": false
+    }
+  }
+}
