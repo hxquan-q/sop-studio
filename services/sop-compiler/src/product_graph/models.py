@@ -72,6 +72,10 @@ def compute_slice_sha256(slice_obj: OperationSlice) -> str:
             c.model_dump(mode="json") for c in slice_obj.authorized_constraints
         ],
         "allowed_warnings": sorted(slice_obj.allowed_warnings),
+        # ECN incremental recompute keeps a cached slice only by hash: the two flags
+        # change what the sheet carries, so they must take part in the fingerprint.
+        "ambiguity_flag": slice_obj.ambiguity_flag,
+        "quality_flags": sorted(slice_obj.quality_flags),
     }
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

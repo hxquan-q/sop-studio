@@ -53,7 +53,8 @@ pub struct StepVisualActive {
 /// engine resolves against the design (a body's name, a component's name, or one placement's name
 /// such as `Plate:2`); a name addresses every placement of that part. `show_paths`/`hide_paths`
 /// carry the occurrence paths (`[[occ_id, ...]]`) `plugin.run isolate-step` replies with, which
-/// each address one placement, and take precedence for visibility where given.
+/// each address one placement. Hides apply before shows, so an entry listed in both ends up
+/// visible.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StepVisualState {
     #[serde(default)]
@@ -171,15 +172,19 @@ impl SopViewportCore {
         // A step of an assembly addresses placements: `plugin.run isolate-step` replies with their
         // paths, and a path is the only thing `browser.visibility` takes that means one copy. A
         // design without assemblies has one placement per body, so its names go to `items`
-        // instead; a name a placed model knows (`KB (K:2)`) also works there.
+        // instead; a name a placed model knows (`KB (K:2)`) also works there. A mixed step lists
+        // both, and one call cannot carry `items` and `paths` at once, so they go as two calls —
+        // each only changes what it lists, so the two accumulate.
         if !state.hide_paths.is_empty() {
             self.set_visibility(false, &json!({ "paths": state.hide_paths }))?;
-        } else if !state.hidden_occurrences.is_empty() {
+        }
+        if !state.hidden_occurrences.is_empty() {
             self.set_visibility(false, &json!({ "items": state.hidden_occurrences }))?;
         }
         if !state.show_paths.is_empty() {
             self.set_visibility(true, &json!({ "paths": state.show_paths }))?;
-        } else if !state.historical_occurrences.is_empty() {
+        }
+        if !state.historical_occurrences.is_empty() {
             self.set_visibility(true, &json!({ "items": state.historical_occurrences }))?;
         }
         for name in &state.historical_occurrences {
@@ -402,6 +407,8 @@ mod tests {
         build(&mut vp, "component.create", json!({"name": "Plate", "grounded": false}));
         build(&mut vp, "solid.box", json!({"length": 20.0, "width": 20.0, "height": 5.0, "corner": [-10.0, -10.0, 0.0], "name": "PlateBody", "body_name": "PlateBody"}));
         build(&mut vp, "component.activate", json!({"component": "root"}));
+        // A root-level body next to the placed copies: a step may address both at once.
+        build(&mut vp, "solid.box", json!({"length": 8.0, "width": 8.0, "height": 8.0, "corner": [-40.0, -4.0, 0.0], "name": "RootBody", "body_name": "RootBody"}));
         let second = build_copy(&mut vp, "Plate", [30.0, 0.0, 0.0]);
         let placed = format!("PlateBody (Plate:2)");
         assert!(
@@ -414,12 +421,18 @@ mod tests {
             .unwrap();
 
         vp.apply_step_state_json(&format!(
-            r#"{{"hide_paths":[[{second}]],"show_paths":[],"historical_occurrences":[],"active_occurrences":[],"hidden_occurrences":[]}}"#
+            r#"{{"hide_paths":[[{second}]],"show_paths":[],"historical_occurrences":[],"active_occurrences":[],"hidden_occurrences":["RootBody"]}}"#
         ))
         .unwrap();
 
         let hidden = vp.session().body_visible(&placed);
         assert!(!hidden, "the path must hide that one copy; paths given: [[{second}]]");
+        // The mixed step must still hide the root body: paths and items are two calls,
+        // not an either/or.
+        assert!(
+            !vp.session().body_visible("RootBody"),
+            "items must also apply when paths are present"
+        );
     }
 
     /// Copies the component `name` once, moved by `translate`, and returns the new occurrence's id.

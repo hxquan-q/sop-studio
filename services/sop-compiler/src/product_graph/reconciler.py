@@ -416,7 +416,11 @@ def _load_xls_bom_rows(xls_path: Path) -> list[dict[str, Any]]:
             try:
                 qty = float(qty_raw)
             except ValueError:
-                continue
+                # Silently skipping would make the downstream zero-drift conservation
+                # assertion run over a truncated BOM and pass vacuously.
+                raise ValueError(
+                    f"BOM sheet '{sname}' row '{seq}' ({sap}): quantity '{qty_raw}' is not a number"
+                ) from None
             if qty <= 0:
                 continue
             rows.append(

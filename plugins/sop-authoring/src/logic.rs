@@ -219,10 +219,19 @@ impl DesignIndex {
     /// `browser.visibility {paths}` takes them: a component placed twice puts each of its
     /// occurrences in the world twice, so one occurrence id can stand for more than one path.
     fn paths_to(&self, component: u64) -> Result<Vec<Vec<u64>>, GuestError> {
-        self.paths_to_at(component, 0)
+        // Bail inside the recursion instead of materializing the full cross product first:
+        // a wide, deeply nested design can enumerate millions of paths long before the
+        // MAX_PATHS check in `extend_paths` would ever see them.
+        let mut budget = MAX_PATHS + 1;
+        self.paths_to_at(component, 0, &mut budget)
     }
 
-    fn paths_to_at(&self, component: u64, depth: usize) -> Result<Vec<Vec<u64>>, GuestError> {
+    fn paths_to_at(
+        &self,
+        component: u64,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Vec<Vec<u64>>, GuestError> {
         if component == 0 {
             return Ok(vec![Vec::new()]);
         }
@@ -256,10 +265,19 @@ impl DesignIndex {
         }
         let mut paths = Vec::new();
         for placement in placements {
-            for path in self.paths_to_at(placement.holder, depth + 1)? {
+            for path in self.paths_to_at(placement.holder, depth + 1, budget)? {
                 let mut path = path;
                 path.push(placement.id);
                 paths.push(path);
+                if *budget == 0 {
+                    return Err(GuestError::InvalidInput {
+                        field: "component".to_string(),
+                        reason: format!(
+                            "the design places these parts in more than {MAX_PATHS} instances; name one occurrence each"
+                        ),
+                    });
+                }
+                *budget -= 1;
             }
         }
         Ok(paths)

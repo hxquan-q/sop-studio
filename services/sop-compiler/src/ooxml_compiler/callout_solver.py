@@ -246,4 +246,13 @@ def solve_four_quadrant_callouts(
     # Restore original anchor order for deterministic output
     order_map = {a.anchor_id: idx for idx, a in enumerate(anchors)}
     placed.sort(key=lambda c: order_map.get(c.anchor_id, 0))
+    # The 0-crossing promise is this solver's contract; the 2-opt pass above is bounded
+    # and has no monotone potential, so verify instead of trusting it — degenerate
+    # inputs (e.g. two anchors projected onto the same point) can leave a crossing.
+    remaining = count_leader_crossings(placed)
+    if remaining > 0:
+        raise ValueError(
+            f"four-quadrant solver left {remaining} leader-line crossing(s); "
+            f"{len(placed)} callouts do not fit the rails — split the step or enlarge the canvas"
+        )
     return placed

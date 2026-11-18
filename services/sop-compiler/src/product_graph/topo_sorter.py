@@ -123,6 +123,12 @@ def build_operation_slices_kahn(
     by_code: dict[str, dict[str, Any]] = {}
     for spec in op_specs:
         code = str(spec["op_code"])
+        if code in by_code:
+            # Silent last-wins would drop the earlier spec's parts and sheets; the
+            # conservation assertion downstream would then blame the wrong cause.
+            raise ValueError(
+                f"Duplicate op_code '{code}': give multi-page operations distinct op_codes"
+            )
         by_code[code] = spec
 
     op_codes = list(by_code.keys())
