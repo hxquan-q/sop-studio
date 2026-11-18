@@ -45,10 +45,13 @@
     ],
     "commands": [
       "appearance.assign",
-      "explode.create",
       "component.list",
-      "solid.move",
-      "inspect.measure"
+      "explode.create",
+      "explode.delete",
+      "explode.list",
+      "explode.show",
+      "inspect.measure",
+      "solid.move"
     ],
     "limits": {
       "fuel": 50000000,

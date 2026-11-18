@@ -1,8 +1,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::path::PathBuf;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use std::path::PathBuf;
 use wasmparser::{Parser, Payload};
 
 fn plugin_dir() -> PathBuf {
@@ -99,7 +99,10 @@ fn wasm_plugin_executes_isolate_step_and_rolls_back_out_of_tolerance_jig() {
     let inspect: Value = session
         .execute("plugin.inspect", &json!({"path": dir.to_string_lossy()}))
         .expect("plugin.inspect must succeed");
-    let approval = inspect["approval"].as_str().expect("approval hash").to_string();
+    let approval = inspect["approval"]
+        .as_str()
+        .expect("approval hash")
+        .to_string();
     assert_eq!(inspect["within_host_limits"], true);
 
     // 1. Run `isolate-step`: ghost BaseHousing, highlight ScrewM4, hide JigPlate
@@ -137,7 +140,10 @@ fn wasm_plugin_executes_isolate_step_and_rolls_back_out_of_tolerance_jig() {
     );
     assert!(session.body_visible("JigPlate"));
     let ghost = session
-        .execute("appearance.chain", &json!({"target": {"body": "BaseHousing"}}))
+        .execute(
+            "appearance.chain",
+            &json!({"target": {"body": "BaseHousing"}}),
+        )
         .unwrap();
     assert!(
         ghost.to_string().contains("#cbd5e1"),
@@ -161,7 +167,10 @@ fn wasm_plugin_executes_isolate_step_and_rolls_back_out_of_tolerance_jig() {
 
     // Make JigPlate visible again for datum alignment tests
     session
-        .execute("browser.visibility", &json!({"visible": true, "items": ["JigPlate"]}))
+        .execute(
+            "browser.visibility",
+            &json!({"visible": true, "items": ["JigPlate"]}),
+        )
         .unwrap();
 
     // 2. Hostile / out-of-tolerance jig move: leaves a 5 mm gap (> max_gap_mm 0.5 mm) -> MUST fail & roll back!
@@ -232,4 +241,129 @@ fn wasm_plugin_executes_isolate_step_and_rolls_back_out_of_tolerance_jig() {
         )
         .expect("valid flush jig mate must succeed");
     assert_eq!(good_align["result"]["status"], "aligned");
+}
+
+/// One plate placed twice and one screw placed once: the two plate copies share a definition, so
+/// the ghost reaches both while the explode must still address the screw's one placement.
+#[test]
+fn wasm_plugin_isolates_a_placed_part_by_occurrence() {
+    let dir = plugin_dir();
+    let mut session = Session::default();
+    for (id, params) in [
+        ("component.create", json!({"name": "Plate"})),
+        (
+            "solid.box",
+            json!({"length": 40.0, "width": 20.0, "height": 3.0, "name": "PlateBox", "body_name": "PlateBody"}),
+        ),
+        ("component.activate", json!({"component": 0})),
+        ("component.create", json!({"name": "Screw"})),
+        (
+            "solid.cylinder",
+            json!({"radius": 2.0, "height": 8.0, "base": [0.0, 0.0, 3.0], "axis": "Z", "name": "ScrewCyl", "body_name": "ScrewBody"}),
+        ),
+        ("component.activate", json!({"component": 0})),
+        // A component's body comes placed once; one copy gives the plate a second copy, and the
+        // screw keeps its one placement, which the explode addresses by name.
+        (
+            "occurrence.copy",
+            json!({"component": "Plate", "translate": [50.0, 0.0, 0.0]}),
+        ),
+    ] {
+        session
+            .execute(id, &params)
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+
+    let inspect: Value = session
+        .execute("plugin.inspect", &json!({"path": dir.to_string_lossy()}))
+        .expect("plugin.inspect must succeed");
+    let approval = inspect["approval"]
+        .as_str()
+        .expect("approval hash")
+        .to_string();
+
+    let request = |translate_z: f64| {
+        json!({
+            "path": dir.to_string_lossy(),
+            "approval": approval,
+            "entry": "isolate-step",
+            "params": {
+                "historical_occurrences": ["Plate:2"],
+                "active_occurrences": [
+                    {"path": "Screw:1", "color": "#E11D48", "explode_vec_mm": [0.0, 0.0, translate_z]}
+                ],
+                "hidden_occurrences": ["Plate:2"]
+            }
+        })
+    };
+
+    let first = session
+        .execute("plugin.run", &request(25.0))
+        .expect("isolate-step must succeed on an assembly");
+    assert_eq!(first["result"]["status"], "isolated");
+    assert_eq!(first["result"]["exploded_count"], 1, "{first}");
+    assert!(
+        first["result"]["explode_view"].is_u64(),
+        "the applied view is reported by id: {first}"
+    );
+    // Ghosting a placed part reaches its definition, so both copies take it; the reply names the
+    // component it coloured instead of pretending one copy changed.
+    assert_eq!(
+        first["result"]["component_colors"],
+        json!(["Plate"]),
+        "the ghost is component-wide: {first}"
+    );
+    let ghost = session
+        .execute(
+            "appearance.chain",
+            &json!({"target": {"body": "PlateBody"}}),
+        )
+        .unwrap();
+    assert!(
+        ghost.to_string().contains("#cbd5e1"),
+        "the historical part's definition must ghost: {ghost}"
+    );
+    // Show/hide is view state, so the reply carries it; in an assembly it is addressed by the
+    // placement paths the caller feeds `browser.visibility {paths}`.
+    assert_eq!(first["result"]["visibility"]["hide"], json!(["Plate:2"]));
+    let show_paths = first["result"]["visibility"]["show_paths"]
+        .as_array()
+        .expect("show paths");
+    assert!(!show_paths.is_empty(), "{first}");
+
+    // A second run replaces the view it made: views keep their name, so a leftover one would make
+    // every later lookup by name ambiguous.
+    let second = session
+        .execute("plugin.run", &request(30.0))
+        .expect("a second isolate-step must succeed");
+    assert_eq!(second["result"]["exploded_count"], 1);
+    let views = session.execute("explode.list", &json!({})).unwrap();
+    let named: Vec<&Value> = views["views"]
+        .as_array()
+        .expect("view list")
+        .iter()
+        .filter(|v| v["name"] == json!("sop_step_explode"))
+        .collect();
+    assert_eq!(
+        named.len(),
+        1,
+        "one view per name, not one per run: {views}"
+    );
+    assert_eq!(named[0]["id"], second["result"]["explode_view"], "{views}");
+    assert_eq!(named[0]["moves"][0][1], json!([0.0, 0.0, 30.0]), "{views}");
+    assert!(
+        named[0]["moves"][0][0].is_u64(),
+        "the view moves an occurrence id, not a name: {views}"
+    );
+
+    session
+        .execute(
+            "browser.visibility",
+            &json!({"visible": false, "paths": show_paths}),
+        )
+        .unwrap();
+    assert!(
+        !session.body_visible("ScrewBody"),
+        "hiding by placement path hides that copy"
+    );
 }

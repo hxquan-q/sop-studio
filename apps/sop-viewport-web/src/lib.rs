@@ -47,6 +47,13 @@ pub struct StepVisualActive {
     pub color: String,
 }
 
+/// The view state one SOP step shows: which parts are ghosted, which are active, which are hidden.
+///
+/// `historical_occurrences`, `active_occurrences[*].path` and `hidden_occurrences` are names the
+/// engine resolves against the design (a body's name, a component's name, or one placement's name
+/// such as `Plate:2`); a name addresses every placement of that part. `show_paths`/`hide_paths`
+/// carry the occurrence paths (`[[occ_id, ...]]`) `plugin.run isolate-step` replies with, which
+/// each address one placement, and take precedence for visibility where given.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StepVisualState {
     #[serde(default)]
@@ -55,6 +62,12 @@ pub struct StepVisualState {
     pub active_occurrences: Vec<StepVisualActive>,
     #[serde(default)]
     pub hidden_occurrences: Vec<String>,
+    /// Placements to keep hidden, by occurrence path (root first).
+    #[serde(default)]
+    pub hide_paths: Vec<Vec<u64>>,
+    /// Placements to keep shown, by occurrence path (root first).
+    #[serde(default)]
+    pub show_paths: Vec<Vec<u64>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -91,6 +104,10 @@ impl SopViewportCore {
 
     pub fn pipeline(&self) -> ViewportPipelineConfig {
         self.pipeline
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     pub fn session_mut(&mut self) -> &mut Session {
@@ -151,54 +168,67 @@ impl SopViewportCore {
 
     pub fn apply_step_state_json(&mut self, state_json: &str) -> Result<Value, String> {
         let state: StepVisualState = serde_json::from_str(state_json).map_err(|e| e.to_string())?;
-        if !state.hidden_occurrences.is_empty() {
-            self.session
-                .execute(
-                    "browser.visibility",
-                    &json!({ "visible": false, "items": state.hidden_occurrences }),
-                )
-                .map_err(|e| e.to_string())?;
+        // A step of an assembly addresses placements: `plugin.run isolate-step` replies with their
+        // paths, and a path is the only thing `browser.visibility` takes that means one copy. A
+        // design without assemblies has one placement per body, so its names go to `items`
+        // instead; a name a placed model knows (`KB (K:2)`) also works there.
+        if !state.hide_paths.is_empty() {
+            self.set_visibility(false, &json!({ "paths": state.hide_paths }))?;
+        } else if !state.hidden_occurrences.is_empty() {
+            self.set_visibility(false, &json!({ "items": state.hidden_occurrences }))?;
         }
-        if !state.historical_occurrences.is_empty() {
-            self.session
-                .execute(
-                    "browser.visibility",
-                    &json!({ "visible": true, "items": state.historical_occurrences }),
-                )
-                .map_err(|e| e.to_string())?;
-            self.session
-                .execute(
-                    "appearance.assign",
-                    &json!({
-                        "bodies": state.historical_occurrences,
-                        "color": "#CBD5E1",
-                        "opacity": 0.28
-                    }),
-                )
-                .map_err(|e| e.to_string())?;
+        if !state.show_paths.is_empty() {
+            self.set_visibility(true, &json!({ "paths": state.show_paths }))?;
+        } else if !state.historical_occurrences.is_empty() {
+            self.set_visibility(true, &json!({ "items": state.historical_occurrences }))?;
+        }
+        for name in &state.historical_occurrences {
+            self.assign_part_color(name, "#CBD5E1", 0.28)?;
         }
         for act in &state.active_occurrences {
-            self.session
-                .execute(
-                    "browser.visibility",
-                    &json!({ "visible": true, "items": [act.path] }),
-                )
-                .map_err(|e| e.to_string())?;
-            self.session
-                .execute(
-                    "appearance.assign",
-                    &json!({
-                        "bodies": [act.path],
-                        "color": act.color,
-                        "opacity": 1.0
-                    }),
-                )
-                .map_err(|e| e.to_string())?;
+            self.assign_part_color(&act.path, &act.color, 1.0)?;
         }
         Ok(json!({
             "applied": true,
             "sample_count": self.pipeline.sample_count
         }))
+    }
+
+    fn set_visibility(&mut self, visible: bool, target: &Value) -> Result<(), String> {
+        let mut args = target.clone();
+        if let Some(object) = args.as_object_mut() {
+            object.insert("visible".into(), Value::Bool(visible));
+        }
+        self.session
+            .execute("browser.visibility", &args)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Colours one part named as a step names it. `bodies` covers a body's name and a placed
+    /// copy's world name (`PlateBody (Plate:2)`): the engine maps the world name to the body its
+    /// component defines before the handler validates it (`engine/src/frames.rs`). A bare
+    /// placement name (`Plate:2`) names no body, so it falls through to `components`, which takes
+    /// a placement's name for the component it shows (`component_or_placement`); the colour then
+    /// reaches every placement of that part, which is all the engine offers. A name both refuse
+    /// names nothing in this design, and the error says what each made of it.
+    fn assign_part_color(&mut self, name: &str, color: &str, opacity: f64) -> Result<(), String> {
+        let as_body = json!({ "bodies": [name], "color": color, "opacity": opacity });
+        match self.session.execute("appearance.assign", &as_body) {
+            Ok(_) => Ok(()),
+            Err(body_error) => {
+                let as_component =
+                    json!({ "components": [name], "color": color, "opacity": opacity });
+                self.session
+                    .execute("appearance.assign", &as_component)
+                    .map(|_| ())
+                    .map_err(|component_error| {
+                        format!(
+                            "`{name}` is neither a body ({body_error}) nor a component or placement ({component_error})"
+                        )
+                    })
+            }
+        }
     }
 
     /// Casts an exact B-Rep ray through pixel `(x, y)` and returns structured pick chip `«N: Body/Face [x,y,z]»`.
@@ -357,5 +387,48 @@ mod tests {
 
         let miss = vp.pick_at_pixel(10.0, 10.0).unwrap();
         assert!(miss.is_none());
+    }
+
+    /// A step of an assembly hides and shows one copy, which only an occurrence path addresses:
+    /// `plugin.run isolate-step` replies with those paths, and they must reach the engine.
+    #[test]
+    fn step_state_paths_address_one_placement() {
+        let mut vp = SopViewportCore::new(1000, 800).unwrap();
+        let build = |vp: &mut SopViewportCore, cmd: &str, args: Value| {
+            vp.session_mut().execute(cmd, &args).unwrap();
+        };
+        // The component is created first so the box lands inside it (the design's first part is
+        // grounded, so `grounded: false` keeps the first occurrence movable).
+        build(&mut vp, "component.create", json!({"name": "Plate", "grounded": false}));
+        build(&mut vp, "solid.box", json!({"length": 20.0, "width": 20.0, "height": 5.0, "corner": [-10.0, -10.0, 0.0], "name": "PlateBody", "body_name": "PlateBody"}));
+        build(&mut vp, "component.activate", json!({"component": "root"}));
+        let second = build_copy(&mut vp, "Plate", [30.0, 0.0, 0.0]);
+        let placed = format!("PlateBody (Plate:2)");
+        assert!(
+            vp.session_mut()
+                .execute("solid.move", &json!({"bodies": [placed], "translate": [30.0, 0.0, 20.0]}))
+                .is_ok(),
+            "the second copy must be distinguishable by its world name"
+        );
+        vp.set_camera_json(r#"{"target":[15,0,10],"yaw":0.0,"pitch":0.0,"distance":200.0,"fov":0.0}"#)
+            .unwrap();
+
+        vp.apply_step_state_json(&format!(
+            r#"{{"hide_paths":[[{second}]],"show_paths":[],"historical_occurrences":[],"active_occurrences":[],"hidden_occurrences":[]}}"#
+        ))
+        .unwrap();
+
+        let hidden = vp.session().body_visible(&placed);
+        assert!(!hidden, "the path must hide that one copy; paths given: [[{second}]]");
+    }
+
+    /// Copies the component `name` once, moved by `translate`, and returns the new occurrence's id.
+    fn build_copy(vp: &mut SopViewportCore, name: &str, translate: [f64; 3]) -> u64 {
+        vp.session_mut()
+            .execute("occurrence.copy", &json!({"component": name, "translate": translate}))
+            .unwrap()
+            .get("occurrence")
+            .and_then(Value::as_u64)
+            .expect("occurrence.copy replies with the new occurrence id")
     }
 }
