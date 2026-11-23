@@ -24,6 +24,7 @@ import {
   type IngestRecord,
 } from "./ingest";
 import { RoutingStepSchema, type RoutingStep } from "./routing_parser";
+import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -339,6 +340,34 @@ export async function buildOrchestratorServer(
         has_backdrop: Boolean(record.backdrop_png),
       };
     });
+
+    app.post<{ Params: { ingestId: string }; Body: { routing_steps?: unknown } }>(
+      "/api/v1/ingest/:ingestId/assign-materials",
+      async (req, reply) => {
+        const record = ingests.get(req.params.ingestId);
+        if (!record) {
+          return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+        }
+        const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
+        if (!parsed.success) {
+          return reply
+            .code(400)
+            .send({ error: "INVALID_ROUTING_STEPS", code: "INVALID_ROUTING_STEPS", message: parsed.error.message });
+        }
+        if (!record.bom_rows) {
+          return reply.code(409).send({
+            error: "INGEST_NOT_READY",
+            code: "INGEST_NOT_READY",
+            message: "BOM must be parsed before assigning materials",
+          });
+        }
+        const materials = unreferencedMaterials(record.bom_rows, parsed.data);
+        if (materials.length === 0) {
+          return { assignments: [] };
+        }
+        return { assignments: await suggestMaterialOps(materials, parsed.data, path.join(record.dir, "pi")) };
+      },
+    );
 
     app.post<{ Params: { ingestId: string }; Body: { job_id?: string; routing_steps?: unknown } }>(
       "/api/v1/ingest/:ingestId/confirm",

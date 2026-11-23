@@ -88,17 +88,17 @@ function chunkPrompt(chunk: RoutingChunk): string {
   return `把下面工艺路线行转成 JSON 数组。${FIELDS_SPEC}\n\n${context}${chunk.rows.join("\n")}`;
 }
 
-function extractJsonArray(reply: string): unknown {
+export function extractJsonArray(reply: string): unknown {
   const start = reply.indexOf("[");
   const end = reply.lastIndexOf("]");
   if (start < 0 || end <= start) {
-    throw new Error(`routing parser reply contains no JSON array: ${reply.slice(0, 200)}`);
+    throw new Error(`Pi reply contains no JSON array: ${reply.slice(0, 200)}`);
   }
   return JSON.parse(reply.slice(start, end + 1));
 }
 
-/// One tool-less Pi session per chunk: the model sees only routing text (never the BOM or STEP tree).
-async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<RoutingStep[]> {
+/// One tool-less, in-memory Pi session per call; returns the last assistant text.
+export async function promptOnce(systemPrompt: string, prompt: string, scratchDir: string): Promise<string> {
   const loader = new DefaultResourceLoader({
     cwd: scratchDir,
     agentDir: getAgentDir(),
@@ -107,7 +107,7 @@ async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<Rout
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    systemPrompt: SYSTEM_PROMPT,
+    systemPrompt,
   });
   await loader.reload();
   const { session } = await createAgentSession({
@@ -118,11 +118,17 @@ async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<Rout
     sessionManager: SessionManager.inMemory(scratchDir),
   });
   try {
-    await session.prompt(chunkPrompt(chunk));
-    return z.array(RoutingStepSchema).parse(extractJsonArray(session.getLastAssistantText() ?? ""));
+    await session.prompt(prompt);
+    return session.getLastAssistantText() ?? "";
   } finally {
     session.dispose();
   }
+}
+
+/// The model sees only routing text (never the BOM or STEP tree).
+async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<RoutingStep[]> {
+  const reply = await promptOnce(SYSTEM_PROMPT, chunkPrompt(chunk), scratchDir);
+  return z.array(RoutingStepSchema).parse(extractJsonArray(reply));
 }
 
 /// A row group split across two chunks yields the same op_code twice; its lists are concatenated.
