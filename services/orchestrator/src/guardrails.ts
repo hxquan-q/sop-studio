@@ -151,8 +151,22 @@ export function formatBomQty(qty: number): string {
   return Number.isInteger(qty) ? String(qty) : String(Number(qty.toFixed(4)));
 }
 
+/// SOP 原文写法各异（430℃±20℃、3-5S、2×43 dBm），比对受控工艺值前统一温度单位、连字符、空白和大小写。
+function normalizeSpec(value: string): string {
+  return value
+    .replace(/[℃°]C?/gi, "")
+    .replace(/[–—−－~～]/g, "-")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+}
+
 export class SOPStepPostGuardrail {
-  evaluate(slice: OperationSliceDto, candidate: CandidateStepOutput): GuardrailScorecard {
+  /// `processParams` 是工艺路线的工艺参数栏，与作业步骤一起写入工位表，受控工艺值可出现在任一处。
+  evaluate(
+    slice: OperationSliceDto,
+    candidate: CandidateStepOutput,
+    processParams: readonly string[] = [],
+  ): GuardrailScorecard {
     const text = candidate.instructions_text || "";
 
     // G1: Material & Quantity Conservation
@@ -189,15 +203,16 @@ export class SOPStepPostGuardrail {
       }
     }
     const combinedLabel = `${slice.sheet_name} ${text}`;
+    const spec = normalizeSpec([text, ...processParams].join("\n"));
     if ((combinedLabel.includes("焊接") || combinedLabel.includes("烙铁")) &&
-        (!text.includes("430±20") || (!text.includes("3–5 s") && !text.includes("3-5 s") && !text.includes("3-5s")))) {
+        (!spec.includes("430±20") || !spec.includes("3-5s"))) {
       g2Reasons.push("Soldering step must specify controlled '430±20 ℃' and '3–5 s'");
     }
     if (combinedLabel.includes("4310") && combinedLabel.includes("法兰") &&
-        (!text.includes("7±0.5") || !text.includes("26±1"))) {
+        (!spec.includes("7±0.5") || !spec.includes("26±1"))) {
       g2Reasons.push("4310 flange step must specify two-stage '7±0.5' and '26±1 kgf.cm'");
     }
-    if (combinedLabel.includes("互调") && (!text.includes("2×43 dBm") && !text.includes("109 dBm"))) {
+    if (slice.sheet_name.includes("互调测试") && !spec.includes("43dbm") && !spec.includes("109dbm")) {
       g2Reasons.push("PIM test step must include controlled '2×43 dBm' / '>=109 dBm' threshold");
     }
 

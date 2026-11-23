@@ -212,7 +212,7 @@ export async function buildOrchestratorServer(
       opMap.set(slice.op_code, {
         slice: structuredClone(slice),
         candidate,
-        scorecard: guardrail.evaluate(slice, candidate),
+        scorecard: guardrail.evaluate(slice, candidate, seed.routing?.params),
         promptHistory: [],
         op_name: seed.op_name,
         routing: seed.routing,
@@ -465,7 +465,7 @@ export async function buildOrchestratorServer(
       opState.candidate.callouts = req.body.callouts;
       opState.signoff = undefined;
     }
-    opState.scorecard = guardrail.evaluate(opState.slice, opState.candidate);
+    opState.scorecard = guardrail.evaluate(opState.slice, opState.candidate, opState.routing?.params);
     if (!opState.scorecard.allPassed) {
       if (!opState.slice.quality_flags.includes("MANUAL_EDIT_GUARDRAIL_FAIL")) {
         opState.slice.quality_flags.push("MANUAL_EDIT_GUARDRAIL_FAIL");
@@ -584,7 +584,6 @@ export async function buildOrchestratorServer(
       status: "released",
       job_id: job.job_id,
       xlsx_filename: xlsxFilename,
-      pdf_filename: `${job.product_code}_SOP_${job.bom_version}.pdf`,
       download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
     };
   });
