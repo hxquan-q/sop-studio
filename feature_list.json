@@ -85,7 +85,7 @@
       "status": "passed",
       "verify_cmd": "cargo check --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml && python3 scripts/check_harness.py",
       "acceptance": [
-        "Tauri v2 bundles solidcraft-cli and sop-orchestrator in externalBin and terminates sidecar process groups on exit",
+        "Tauri v2 bundles solidcraft-cli, sop-orchestrator and sop-cli in externalBin and terminates sidecar process groups on exit",
         "ECN geometry diff recomputes only affected OperationSlices while keeping signed sheets untouched"
       ]
     }

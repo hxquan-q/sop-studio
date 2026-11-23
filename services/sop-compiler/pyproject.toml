@@ -18,6 +18,10 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
 ]
+# scripts/stage_sidecars.mjs freezes sop_cli into the desktop app's `sop-cli` sidecar.
+bundle = [
+    "pyinstaller>=6.11",
+]
 
 [build-system]
 requires = ["hatchling"]

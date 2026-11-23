@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Stages the two binaries `tauri.conf.json` names in `bundle.externalBin`:
+ * Stages the three binaries `tauri.conf.json` names in `bundle.externalBin`:
  *
  *   binaries/solidcraft-cli-<triple>[.exe]     copied from the installed SolidCraft CLI
  *   binaries/sop-orchestrator-<triple>[.exe]   services/orchestrator bundled into a single executable
+ *   binaries/sop-cli-<triple>[.exe]            services/sop-compiler's `sop_cli` frozen with PyInstaller (`uv` required)
  *
  * Tauri resolves the platform suffix itself, so the destination names must carry `rustc -vV`'s host
  * triple. `cargo check` fails the build script without them, and the bundle step copies them next to
@@ -112,16 +113,56 @@ async function stageOrchestrator(triple) {
   }
 }
 
+/** The desktop app is offline, so the Python compiler ships frozen instead of being resolved by uv at runtime. */
+function stageSopCli(triple) {
+  const compilerDir = path.join(ROOT, "services", "sop-compiler");
+  const dest = path.join(BINARIES, `sop-cli-${triple}${exeSuffix(triple)}`);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "sop-cli-pyinstaller-"));
+  try {
+    execFileSync(
+      "uv",
+      [
+        "run",
+        "--project",
+        compilerDir,
+        "--group",
+        "bundle",
+        "pyinstaller",
+        "--onefile",
+        "--noconfirm",
+        "--name",
+        "sop-cli",
+        "--paths",
+        path.join(compilerDir, "src"),
+        "--distpath",
+        path.join(scratch, "dist"),
+        "--workpath",
+        path.join(scratch, "build"),
+        "--specpath",
+        scratch,
+        path.join(compilerDir, "sop_cli_entry.py"),
+      ],
+      { stdio: "inherit" },
+    );
+    fs.copyFileSync(path.join(scratch, "dist", `sop-cli${exeSuffix(triple)}`), dest);
+    return { dest, bytes: fs.statSync(dest).size };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const triple = hostTriple();
   fs.mkdirSync(BINARIES, { recursive: true });
 
   const cli = await stageSolidCraftCli(triple);
   const orchestrator = await stageOrchestrator(triple);
+  const sopCli = stageSopCli(triple);
 
   for (const [label, { dest, bytes }] of [
     ["solidcraft-cli", cli],
     ["sop-orchestrator", orchestrator],
+    ["sop-cli", sopCli],
   ]) {
     console.log(`${label}: ${path.relative(ROOT, dest)} (${(bytes / 1024 / 1024).toFixed(1)} MB)`);
   }

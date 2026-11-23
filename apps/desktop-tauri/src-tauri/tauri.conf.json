@@ -20,6 +20,9 @@
   },
   "bundle": {
     "active": true,
-    "externalBin": ["binaries/solidcraft-cli", "binaries/sop-orchestrator"]
+    "externalBin": ["binaries/solidcraft-cli", "binaries/sop-orchestrator", "binaries/sop-cli"],
+    "resources": {
+      "../../../services/sop-compiler/templates/sop_station.xlsx": "templates/sop_station.xlsx"
+    }
   }
 }

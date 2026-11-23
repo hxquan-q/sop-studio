@@ -8,7 +8,7 @@
 ## 2. Dual-Mode `RuntimeTransport` (`apps/web/src/lib/transport.ts`)
 `apps/web` is compiled once (`vite build` -> `apps/web/dist`) and served in two ways:
 1. **Web B/S Mode**: Served behind Nginx or Fastify static middleware; API calls hit `/api/v1/*` and WebSocket streams hit `/ws/jobs/:jobId`.
-2. **Tauri v2 Offline Mode**: Loaded from `frontendDist: "../../web/dist"` inside [Tauri v2](https://v2.tauri.app/develop/sidecar/). On startup, `apps/desktop-tauri` spawns `sop-orchestrator` on `127.0.0.1:<free_port>` with `--auth-token <random_32b_hex>` and `--solidcraft-bin <sidecar_path>`, then exposes `{ port, token }` via `@tauri-apps/api/core` `invoke("get_sidecar_endpoint")`.
+2. **Tauri v2 Offline Mode**: Loaded from `frontendDist: "../../web/dist"` inside [Tauri v2](https://v2.tauri.app/develop/sidecar/). On startup, `apps/desktop-tauri` spawns `sop-orchestrator` on `127.0.0.1:<free_port>` with `--auth-token <random_32b_hex>`, `--solidcraft-bin <sidecar_path>`, `--sop-cli <sidecar_path>` (the PyInstaller-frozen `sop_cli`), `--sop-template <resource>/templates/sop_station.xlsx` and `--work-dir <app_data_dir>/work`, then exposes `{ port, token }` via `@tauri-apps/api/core` `invoke("get_sidecar_endpoint")`. Web mode passes `--compiler-dir services/sop-compiler` instead of `--sop-cli`/`--sop-template` and runs the compiler through `uv`.
 
 ```typescript
 export interface SidecarBootstrap {

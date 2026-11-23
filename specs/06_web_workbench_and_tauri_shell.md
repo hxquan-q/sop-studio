@@ -23,8 +23,12 @@ Follow [Tauri v2 Sidecar documentation](https://v2.tauri.app/develop/sidecar/):
     "active": true,
     "externalBin": [
       "binaries/solidcraft-cli",
-      "binaries/sop-orchestrator"
-    ]
+      "binaries/sop-orchestrator",
+      "binaries/sop-cli"
+    ],
+    "resources": {
+      "../../../services/sop-compiler/templates/sop_station.xlsx": "templates/sop_station.xlsx"
+    }
   }
 }
 ```
