@@ -10,11 +10,13 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@raystack/apsara": "^1.7.0",
     "@tauri-apps/api": "^2.2.0",
     "@univerjs/preset-sheets-core": "^0.6.0",
     "@univerjs/presets": "^0.6.0",
     "@xyflow/react": "^12.4.2",
     "konva": "^9.3.18",
+    "lucide-react": "^1.77.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-konva": "^19.0.0",
