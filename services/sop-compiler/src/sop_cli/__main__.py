@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _write_json(args.out, compile_request(request))
         except BomConservationError as exc:
-            print(json.dumps({"error": "BOM_CONSERVATION", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            print(json.dumps({"error": "BOM_CONSERVATION", "message": str(exc)}), file=sys.stderr)
             return 3
     else:
         from .export_cmd import export_job
