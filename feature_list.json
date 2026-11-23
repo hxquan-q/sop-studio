@@ -31,7 +31,7 @@
       "title": "Typed ProductGraph IR, 4-Tier BOM-STEP Reconciler & Kahn+DfA Sorter",
       "spec": "specs/03_product_graph_and_bom_reconciler.md",
       "skill": "skills/sop-bom-reconcile/SKILL.md",
-      "status": "pending",
+      "status": "passed",
       "verify_cmd": "uv run --project services/sop-compiler pytest",
       "acceptance": [
         "Exact, GB fastener, Pinyin semantic, and virtual consumable tiers reconcile with zero BOM multiset drift",
@@ -57,7 +57,7 @@
       "title": "Dual-Pass GPU+DXF Compositor & ZIP-Level Zero-Crossing OOXML Compiler",
       "spec": "specs/05_ooxml_compiler_and_callout_math.md",
       "skill": "skills/sop-callout-layout/SKILL.md",
-      "status": "pending",
+      "status": "passed",
       "verify_cmd": "uv run --project services/sop-compiler pytest -k ooxml",
       "acceptance": [
         "300 DPI shaded PNG composites cleanly with ezdxf hidden-line-omitted vector contours",
