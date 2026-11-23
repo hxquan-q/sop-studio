@@ -1,4 +1,4 @@
-import { Button, Callout, Input, Table, TextArea, Tooltip } from "@raystack/apsara";
+import { Button, Callout, Input, Table, TextArea, toastManager, Tooltip } from "@raystack/apsara";
 import { ChevronDown, ChevronRight, CircleCheck, CircleX, Download, Flag, Layers, Lock, PenLine, Search, Star } from "lucide-react";
 import { Fragment, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
@@ -188,8 +188,10 @@ export function ReviewView() {
   const job = useWorkbenchStore((s) => s.job);
   const release = useWorkbenchStore((s) => s.release);
   const lastRelease = useWorkbenchStore((s) => s.lastRelease);
+  const api = useWorkbenchStore((s) => s.api);
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [filter, setFilter] = useState<RowFilter>("all");
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -214,6 +216,23 @@ export function ReviewView() {
       else next.add(opCode);
       return next;
     });
+  }
+
+  async function download(url: string, filename: string) {
+    if (!api) return;
+    setDownloading(true);
+    try {
+      const href = URL.createObjectURL(await api.fetchBlob(url));
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(href), 0);
+    } catch (e) {
+      toastManager.add({ title: "下载失败", description: e instanceof Error ? e.message : String(e), type: "error" });
+    } finally {
+      setDownloading(false);
+    }
   }
 
   const statuses = new Map(job.operations.map((op) => [op.slice.op_code, opStatus(op)]));
@@ -260,10 +279,28 @@ export function ReviewView() {
 
       {lastRelease?.status === "released" ? (
         <Callout type="success" className="release-result">
-          已生成放行包：
-          <span className="mono">
-            {lastRelease.package.xlsx_filename} · {lastRelease.package.pdf_filename}
-          </span>
+          <div className="release-body">
+            <span>
+              已生成放行包：
+              <span className="mono">
+                {lastRelease.package.xlsx_filename} · {lastRelease.package.pdf_filename}
+              </span>
+            </span>
+            {lastRelease.package.download_url ? (
+              <Button
+                size="small"
+                variant="outline"
+                leadingIcon={<Download size={14} />}
+                loading={downloading}
+                onClick={() =>
+                  lastRelease.package.download_url &&
+                  void download(lastRelease.package.download_url, lastRelease.package.xlsx_filename)
+                }
+              >
+                下载 XLSX
+              </Button>
+            ) : null}
+          </div>
         </Callout>
       ) : null}
       {lastRelease?.status === "blocked" ? (

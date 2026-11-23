@@ -5,7 +5,7 @@ import zhCN from "@univerjs/presets/preset-sheets-core/locales/zh-CN";
 import "@univerjs/preset-sheets-core/lib/index.css";
 import { Box, ChevronLeft, ChevronRight, Eye, EyeOff, Maximize, MousePointer2, PencilLine, ZoomIn, ZoomOut } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Circle, Layer, Line, Rect, Stage, Text } from "react-konva";
+import { Circle, Image as KonvaImage, Layer, Line, Rect, Stage, Text } from "react-konva";
 import { useNavigate, useParams } from "react-router-dom";
 import { CHANNEL_LABEL, NoJob, opCodeLabel, opName, StarMark, StatusDot, StatusText } from "../components/opStatus";
 import type { CalloutPlacementDto } from "../lib/api";
@@ -135,9 +135,46 @@ function UniverSheet({ opCode }: { opCode: string }) {
   );
 }
 
+function useBackdrop(): HTMLImageElement | null {
+  const api = useWorkbenchStore((s) => s.api);
+  const jobId = useWorkbenchStore((s) => s.job?.job_id);
+  const hasBackdrop = useWorkbenchStore((s) => s.job?.has_backdrop ?? false);
+  const [image, setImage] = useState<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    setImage(null);
+    if (!api || !jobId || !hasBackdrop) return;
+    let url: string | null = null;
+    let cancelled = false;
+    api
+      .fetchBlob(`/jobs/${encodeURIComponent(jobId)}/backdrop`)
+      .then((blob) => {
+        if (cancelled) return;
+        url = URL.createObjectURL(blob);
+        const img = new window.Image();
+        img.onload = () => {
+          if (!cancelled) setImage(img);
+        };
+        img.src = url;
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          toastManager.add({ title: "底图加载失败", description: e instanceof Error ? e.message : String(e), type: "error" });
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [api, jobId, hasBackdrop]);
+
+  return image;
+}
+
 function CalloutCanvas({ opCode }: { opCode: string }) {
   const operation = useWorkbenchStore((s) => s.operation(opCode));
   const updateCallouts = useWorkbenchStore((s) => s.updateCallouts);
+  const backdrop = useBackdrop();
   const [callouts, setCallouts] = useState<CalloutPlacementDto[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -253,6 +290,9 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
               stroke={FRAME}
               onMouseDown={() => setSelected(null)}
             />
+            {backdrop ? (
+              <KonvaImage image={backdrop} x={0} y={0} width={CANVAS_W} height={CANVAS_H} listening={false} />
+            ) : null}
             {activeBoxes.map((box, i) => (
               <Rect
                 key={`active_${i}`}

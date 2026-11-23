@@ -82,22 +82,16 @@ export interface StoredOperationState {
   scorecard: GuardrailScorecard;
   signoff?: EngineerSignoff;
   promptHistory: string[];
+  op_name?: string;
 }
 
 export interface JobDetail {
   job_id: string;
   product_code: string;
   bom_version: string;
+  has_backdrop: boolean;
   blockers: string[];
   operations: StoredOperationState[];
-}
-
-export interface CreateJobRequest {
-  job_id: string;
-  product_code: string;
-  bom_version: string;
-  ecn_code?: string;
-  operations: OperationSlice[];
 }
 
 export interface ReleasePackage {
@@ -105,6 +99,54 @@ export interface ReleasePackage {
   job_id: string;
   xlsx_filename: string;
   pdf_filename: string;
+  download_url?: string;
+}
+
+export interface BomRow {
+  part_code: string;
+  bom_name: string;
+  qty: number;
+  unit: string;
+  bom_sheet: string;
+}
+
+export interface RoutingStep {
+  op_code: string;
+  op_name: string;
+  is_key: boolean;
+  std: string;
+  steps: string[];
+  materials: Array<{ code: string; name: string; qty: number | null }>;
+  tools: Array<{ name: string; qty: number | null }>;
+  mutual_checks: string[];
+  self_checks: string[];
+  notes: string[];
+  params: string[];
+}
+
+export type IngestStageName = "bom" | "routing" | "model";
+
+export interface IngestStage {
+  state: "running" | "done" | "error";
+  error?: string;
+}
+
+export interface IngestDetail {
+  ingest_id: string;
+  product_code: string;
+  bom_version: string;
+  stages: Record<IngestStageName, IngestStage>;
+  bom_rows: BomRow[];
+  routing_steps: RoutingStep[];
+  has_backdrop: boolean;
+}
+
+export interface IngestUpload {
+  product_code: string;
+  bom_version: string;
+  stp: File;
+  routing: File;
+  bom: File;
 }
 
 export interface ReleaseBlocked {
@@ -119,15 +161,21 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     readonly blockers: string[] = [],
+    readonly detail?: string,
   ) {
-    super(`${status} ${code}`);
+    super(detail ? `${code}: ${detail}` : `${status} ${code}`);
     this.name = "ApiError";
   }
 }
 
 export interface ApiClient {
   readonly endpoint: RuntimeEndpoint;
-  createJob(req: CreateJobRequest): Promise<{ job_id: string; operation_count: number }>;
+  startIngest(upload: IngestUpload): Promise<{ ingest_id: string }>;
+  getIngest(ingestId: string): Promise<IngestDetail>;
+  confirmIngest(
+    ingestId: string,
+    body: { job_id: string; routing_steps: RoutingStep[] },
+  ): Promise<{ job_id: string; operation_count: number }>;
   getJob(jobId: string): Promise<JobDetail>;
   patchOperation(
     jobId: string,
@@ -140,6 +188,8 @@ export interface ApiClient {
     body: { process_engineer: string; quality_engineer: string; clear_flags?: boolean },
   ): Promise<{ op_code: string; signoff: EngineerSignoff }>;
   exportJob(jobId: string): Promise<ReleasePackage>;
+  /// Authenticated binary GET (backdrop png, exported xlsx); the token rides in headers, not the URL.
+  fetchBlob(apiPath: string): Promise<Blob>;
 }
 
 interface ErrorBody {
@@ -152,15 +202,7 @@ interface ErrorBody {
 export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fetch): ApiClient {
   const doFetch = fetchImpl ?? fetch;
 
-  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
-      ...init,
-      headers: {
-        "content-type": "application/json",
-        ...endpoint.headers,
-        ...(init.headers ?? {}),
-      },
-    });
+  async function parse<T>(res: Response): Promise<T> {
     // Every route replies 200 with JSON (or 4xx/5xx with a JSON error body); a
     // malformed or empty body is a real failure and must not be masked as `{}`.
     const body: unknown = await res.json();
@@ -170,17 +212,46 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
         res.status,
         err.code ?? err.error ?? `HTTP_${res.status}`,
         err.blockers ?? [],
+        err.message,
       );
     }
     return body as T;
   }
+
+  async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        ...endpoint.headers,
+        ...(init.headers ?? {}),
+      },
+    });
+    return parse<T>(res);
+  }
+
+  // The orchestrator returns paths under /api/v1; the client base already ends there.
+  const apiUrl = (apiPath: string) => `${endpoint.httpBaseUrl}${apiPath.replace(/^\/api\/v1/, "")}`;
 
   const opPath = (jobId: string, opCode: string) =>
     `/jobs/${encodeURIComponent(jobId)}/operations/${encodeURIComponent(opCode)}`;
 
   return {
     endpoint,
-    createJob: (req) => call("/jobs", { method: "POST", body: JSON.stringify(req) }),
+    startIngest: async (upload) => {
+      const form = new FormData();
+      form.append("product_code", upload.product_code);
+      form.append("bom_version", upload.bom_version);
+      form.append("stp", upload.stp);
+      form.append("routing", upload.routing);
+      form.append("bom", upload.bom);
+      // No content-type header: the browser sets the multipart boundary itself.
+      const res = await doFetch(apiUrl("/ingest"), { method: "POST", body: form, headers: endpoint.headers });
+      return parse(res);
+    },
+    getIngest: (ingestId) => call(`/ingest/${encodeURIComponent(ingestId)}`),
+    confirmIngest: (ingestId, body) =>
+      call(`/ingest/${encodeURIComponent(ingestId)}/confirm`, { method: "POST", body: JSON.stringify(body) }),
     getJob: (jobId) => call(`/jobs/${encodeURIComponent(jobId)}`),
     patchOperation: (jobId, opCode, patch) =>
       call(opPath(jobId, opCode), { method: "PATCH", body: JSON.stringify(patch) }),
@@ -188,5 +259,12 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       call(`${opPath(jobId, opCode)}/signoff`, { method: "POST", body: JSON.stringify(body) }),
     exportJob: (jobId) =>
       call(`/jobs/${encodeURIComponent(jobId)}/export`, { method: "POST", body: "{}" }),
+    fetchBlob: async (apiPath) => {
+      const res = await doFetch(apiUrl(apiPath), { headers: endpoint.headers });
+      if (!res.ok) {
+        await parse(res);
+      }
+      return res.blob();
+    },
   };
 }

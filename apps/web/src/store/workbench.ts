@@ -4,9 +4,9 @@ import {
   createApiClient,
   type ApiClient,
   type CalloutPlacementDto,
-  type CreateJobRequest,
   type JobDetail,
   type ReleasePackage,
+  type RoutingStep,
   type StoredOperationState,
 } from "../lib/api";
 import { resolveRuntimeEndpoint, type RuntimeEndpoint } from "../lib/transport";
@@ -24,7 +24,7 @@ export interface WorkbenchState {
   error: string | null;
   lastRelease: ReleaseOutcome | null;
   boot: () => Promise<void>;
-  createJob: (req: CreateJobRequest) => Promise<string>;
+  confirmIngest: (ingestId: string, jobId: string, routingSteps: RoutingStep[]) => Promise<string>;
   loadJob: (jobId: string) => Promise<void>;
   updateInstructions: (opCode: string, text: string) => Promise<void>;
   updateCallouts: (opCode: string, callouts: CalloutPlacementDto[]) => Promise<void>;
@@ -35,7 +35,8 @@ export interface WorkbenchState {
 
 function errorMessage(e: unknown): string {
   if (e instanceof ApiError) {
-    return e.blockers.length > 0 ? `${e.code}: ${e.blockers.join("; ")}` : e.code;
+    if (e.blockers.length > 0) return `${e.code}: ${e.blockers.join("; ")}`;
+    return e.detail ? `${e.code}: ${e.detail}` : e.code;
   }
   return e instanceof Error ? e.message : String(e);
 }
@@ -63,18 +64,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  createJob: async (req) => {
+  confirmIngest: async (ingestId, jobId, routingSteps) => {
     const api = get().api;
     if (!api) throw new Error("runtime transport is not ready");
-    let jobId: string;
     try {
-      const res = await api.createJob(req);
-      jobId = res.job_id;
+      await api.confirmIngest(ingestId, { job_id: jobId, routing_steps: routingSteps });
     } catch (e) {
       set({ error: errorMessage(e) });
       throw e;
     }
-    set({ jobId });
+    set({ jobId, lastRelease: null });
     await get().loadJob(jobId);
     return jobId;
   },

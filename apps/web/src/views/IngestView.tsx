@@ -1,13 +1,15 @@
-import { Button, Input, TextArea } from "@raystack/apsara";
-import { Check, ChevronRight, File, FileText, Info, Search } from "lucide-react";
-import { useRef, useState, type DragEvent, type FormEvent } from "react";
+import { Button, Callout, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
+import { Box, ChevronRight, FileSpreadsheet, Info, ListOrdered, RotateCcw, Search, X } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { CHANNEL_LABEL } from "../components/opStatus";
-import type { CreateJobRequest, OperationSlice, RenderChannel } from "../lib/api";
+import type { BomRow, IngestDetail, IngestStageName, RoutingStep } from "../lib/api";
+import { translateError } from "../lib/messages";
 import { useWorkbenchStore } from "../store/workbench";
 
 const RECENT_KEY = "sop-studio.recent-jobs";
 const RECENT_LIMIT = 5;
+const POLL_MS = 2000;
+const QTY_EPSILON = 1e-5;
 
 interface RecentJob {
   job_id: string;
@@ -37,36 +39,31 @@ function rememberJob(jobId: string, opCode: string | undefined): RecentJob[] {
   return next;
 }
 
-function parseOperations(text: string): OperationSlice[] {
-  const parsed: unknown = JSON.parse(text);
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error("工步切片必须是非空的 JSON 数组");
-  }
-  return parsed as OperationSlice[];
-}
-
-type Parsed = { ok: true; operations: OperationSlice[] } | { ok: false; error: string };
-
-function tryParse(text: string): Parsed | null {
-  if (!text.trim()) return null;
-  try {
-    return { ok: true, operations: parseOperations(text) };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
-  }
-}
-
-function channelSummary(operations: OperationSlice[]): string[] {
-  const counts = new Map<RenderChannel, number>();
-  operations.forEach((op) => counts.set(op.channel, (counts.get(op.channel) ?? 0) + 1));
-  return Array.from(counts, ([channel, n]) => `${CHANNEL_LABEL[channel] ?? channel} ${n}`);
-}
-
 function studioPathFor(opCode: string | undefined): string {
   return opCode ? `/studio/${encodeURIComponent(opCode)}` : "/studio";
 }
 
-function Field({ label, required, children }: { label: string; required?: boolean; children: React.ReactNode }) {
+type FileKey = "stp" | "routing" | "bom";
+
+const FILE_SLOTS: Array<{ key: FileKey; label: string; hint: string; accept: string; icon: ReactNode }> = [
+  { key: "stp", label: "3D 模型", hint: ".stp / .step", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
+  {
+    key: "routing",
+    label: "工艺路线",
+    hint: ".xlsx / .xls / .csv / .txt",
+    accept: ".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md",
+    icon: <ListOrdered size={22} strokeWidth={1.5} />,
+  },
+  { key: "bom", label: "生产 BOM", hint: ".xls", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
+];
+
+const STAGES: Array<{ key: IngestStageName; label: string; running: string }> = [
+  { key: "bom", label: "BOM 解析", running: "解析中" },
+  { key: "routing", label: "工艺路线解析", running: "智能体解析中，约 1–2 分钟" },
+  { key: "model", label: "3D 模型与底图", running: "求值与渲染中，大文件约 5–10 分钟" },
+];
+
+function Field({ label, required, children }: { label: string; required?: boolean; children: ReactNode }) {
   return (
     <label className="field">
       <span className="field-label">
@@ -78,72 +75,437 @@ function Field({ label, required, children }: { label: string; required?: boolea
   );
 }
 
+function FileSlot({
+  slot,
+  file,
+  disabled,
+  onPick,
+}: {
+  slot: (typeof FILE_SLOTS)[number];
+  file: File | null;
+  disabled: boolean;
+  onPick: (file: File) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  function onDrop(e: DragEvent<HTMLButtonElement>) {
+    e.preventDefault();
+    setDragging(false);
+    const dropped = e.dataTransfer.files[0];
+    if (dropped && !disabled) onPick(dropped);
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="file-slot"
+        data-dragging={dragging || undefined}
+        data-filled={file ? true : undefined}
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+      >
+        <span className="file-slot-icon" aria-hidden>
+          {slot.icon}
+        </span>
+        <span className="file-slot-text">
+          <span className="file-slot-label">{slot.label}</span>
+          <span className="file-slot-name">{file ? file.name : `拖入或点击选择 ${slot.hint}`}</span>
+        </span>
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={slot.accept}
+        hidden
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          if (picked) onPick(picked);
+          e.target.value = "";
+        }}
+      />
+    </>
+  );
+}
+
+function StagePill({ stage, detail }: { stage: (typeof STAGES)[number]; detail: IngestDetail }) {
+  const st = detail.stages[stage.key];
+  return (
+    <div className="stage-row">
+      <span className="stage-label">{stage.label}</span>
+      {st.state === "running" ? (
+        <span className="pill pill-warning">
+          <Spinner size={1} /> {stage.running}
+        </span>
+      ) : st.state === "done" ? (
+        <span className="pill pill-success">
+          <span className="pill-dot" /> 完成
+        </span>
+      ) : (
+        <span className="pill pill-danger">
+          <span className="pill-dot" /> 失败
+        </span>
+      )}
+      {st.state === "error" && st.error ? <pre className="stage-error mono">{st.error}</pre> : null}
+    </div>
+  );
+}
+
+interface MaterialAudit {
+  unreferenced: BomRow[];
+  unknown: Array<{ code: string; ops: string[] }>;
+  rebalanced: Array<{ code: string; name: string; bom: number; stated: string }>;
+}
+
+/// Mirrors sop_cli compile: routing quantities are kept only when every reference states one and they sum to the BOM.
+function auditMaterials(bomRows: BomRow[], steps: RoutingStep[]): MaterialAudit {
+  const bom = new Map<string, { row: BomRow; qty: number }>();
+  for (const row of bomRows) {
+    const code = row.part_code.trim();
+    const prev = bom.get(code);
+    bom.set(code, { row, qty: (prev?.qty ?? 0) + row.qty });
+  }
+  const refs = new Map<string, Array<{ op: string; qty: number | null }>>();
+  for (const step of steps) {
+    for (const m of step.materials) {
+      const code = m.code.trim();
+      refs.set(code, [...(refs.get(code) ?? []), { op: step.op_code, qty: m.qty }]);
+    }
+  }
+  const unreferenced = [...bom.entries()].filter(([code]) => !refs.has(code)).map(([, v]) => ({ ...v.row, qty: v.qty }));
+  const unknown: MaterialAudit["unknown"] = [];
+  const rebalanced: MaterialAudit["rebalanced"] = [];
+  for (const [code, entries] of refs) {
+    const inBom = bom.get(code);
+    if (!inBom) {
+      unknown.push({ code, ops: [...new Set(entries.map((e) => e.op))] });
+      continue;
+    }
+    const stated = entries.map((e) => e.qty);
+    const sum = stated.reduce<number>((acc, q) => acc + (q ?? 0), 0);
+    if (stated.some((q) => q === null) || Math.abs(sum - inBom.qty) > QTY_EPSILON) {
+      rebalanced.push({
+        code,
+        name: inBom.row.bom_name,
+        bom: inBom.qty,
+        stated: stated.map((q) => (q === null ? "?" : String(q))).join(" + "),
+      });
+    }
+  }
+  return { unreferenced, unknown, rebalanced };
+}
+
+function duplicateCodes(steps: RoutingStep[]): Set<string> {
+  const seen = new Set<string>();
+  const dup = new Set<string>();
+  for (const s of steps) {
+    const code = s.op_code.trim();
+    if (seen.has(code)) dup.add(code);
+    seen.add(code);
+  }
+  return dup;
+}
+
+function confirmBlocker(detail: IngestDetail, dup: Set<string>, emptyCode: boolean): string {
+  if (detail.stages.bom.state !== "done") return "BOM 解析未完成";
+  if (detail.stages.model.state === "running") return "等待 3D 模型完成";
+  if (dup.size > 0) return `工序号重复：${[...dup].join("、")}`;
+  if (emptyCode) return "存在空工序号";
+  return "";
+}
+
+function RoutingReview({
+  ingestId,
+  detail,
+  steps,
+  setSteps,
+  onConfirmed,
+}: {
+  ingestId: string;
+  detail: IngestDetail;
+  steps: RoutingStep[];
+  setSteps: (next: RoutingStep[]) => void;
+  onConfirmed: (jobId: string, firstOp: string | undefined) => void;
+}) {
+  const confirmIngest = useWorkbenchStore((s) => s.confirmIngest);
+  const [jobId, setJobId] = useState(`${detail.product_code}-${detail.bom_version}`);
+  const [confirming, setConfirming] = useState(false);
+
+  const audit = auditMaterials(detail.bom_rows, steps);
+  const dup = duplicateCodes(steps);
+  const blocker = confirmBlocker(detail, dup, steps.some((s) => !s.op_code.trim()));
+  const canConfirm = !blocker && Boolean(jobId.trim());
+
+  const patchStep = (idx: number, patch: Partial<RoutingStep>) =>
+    setSteps(steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+
+  function assign(row: BomRow, idx: number) {
+    const step = steps[idx];
+    if (!step) return;
+    patchStep(idx, { materials: [...step.materials, { code: row.part_code, name: row.bom_name, qty: row.qty }] });
+  }
+
+  async function confirm(e: FormEvent) {
+    e.preventDefault();
+    if (!canConfirm) return;
+    const id = jobId.trim();
+    const cleaned = steps.map((s) => ({ ...s, op_code: s.op_code.trim(), op_name: s.op_name.trim() }));
+    setConfirming(true);
+    try {
+      await confirmIngest(ingestId, id, cleaned);
+    } catch {
+      // the store surfaced the failure on its error channel
+      return;
+    } finally {
+      setConfirming(false);
+    }
+    onConfirmed(id, cleaned[0]?.op_code);
+  }
+
+  return (
+    <section className="card ingest-review">
+      <header className="card-head card-head-rule">
+        <h2 className="card-title">核对工艺路线</h2>
+        <span className="text-muted">
+          {steps.length} 道工序 · BOM {detail.bom_rows.length} 行
+        </span>
+      </header>
+
+      <div className="audit-notes">
+        {audit.unreferenced.length > 0 ? (
+          <Callout type="alert">
+            <div>
+              <strong>{audit.unreferenced.length} 项 BOM 物料未被工艺路线引用</strong>
+              ，需指派到工序，否则 BOM 守恒校验不通过。
+              <ul className="audit-list">
+                {audit.unreferenced.map((row) => (
+                  <li key={row.part_code}>
+                    <span className="mono">{row.part_code}</span>
+                    <span className="audit-name">{row.bom_name}</span>
+                    <span className="mono">
+                      ×{row.qty} {row.unit}
+                    </span>
+                    <select
+                      className="native-select"
+                      value=""
+                      aria-label={`把 ${row.part_code} 指派到工序`}
+                      onChange={(e) => assign(row, Number(e.target.value))}
+                    >
+                      <option value="">指派到工序…</option>
+                      {steps.map((s, idx) => (
+                        <option key={idx} value={idx}>
+                          {s.op_code} {s.op_name}
+                        </option>
+                      ))}
+                    </select>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </Callout>
+        ) : null}
+        {audit.rebalanced.length > 0 ? (
+          <Callout type="attention">
+            <div>
+              <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时按 BOM 数量在引用工序间均分。
+              <ul className="audit-list">
+                {audit.rebalanced.map((r) => (
+                  <li key={r.code}>
+                    <span className="mono">{r.code}</span>
+                    <span className="audit-name">{r.name}</span>
+                    <span className="mono">
+                      工艺路线 {r.stated} ≠ BOM {r.bom}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </Callout>
+        ) : null}
+        {audit.unknown.length > 0 ? (
+          <Callout type="normal">
+            <div>
+              <strong>{audit.unknown.length} 个编码不在 BOM 中</strong>，编译时忽略，可在下表中移除。
+              <ul className="audit-list">
+                {audit.unknown.map((u) => (
+                  <li key={u.code}>
+                    <span className="mono">{u.code}</span>
+                    <span className="audit-name">{u.ops.join("、")}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </Callout>
+        ) : null}
+      </div>
+
+      <div className="table-card routing-table">
+        <Table>
+          <Table.Header>
+            <Table.Row>
+              <Table.Head className="col-op-code">工序号</Table.Head>
+              <Table.Head className="col-op-name">工序名称</Table.Head>
+              <Table.Head className="col-key">关键 ★</Table.Head>
+              <Table.Head>物料</Table.Head>
+              <Table.Head className="col-steps">作业步骤</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {steps.map((step, idx) => (
+              <Table.Row key={idx}>
+                <Table.Cell className="col-op-code">
+                  <Input
+                    size="small"
+                    value={step.op_code}
+                    aria-label="工序号"
+                    aria-invalid={dup.has(step.op_code.trim()) || !step.op_code.trim() || undefined}
+                    onChange={(e) => patchStep(idx, { op_code: e.target.value })}
+                  />
+                </Table.Cell>
+                <Table.Cell className="col-op-name">
+                  <Input
+                    size="small"
+                    value={step.op_name}
+                    aria-label="工序名称"
+                    onChange={(e) => patchStep(idx, { op_name: e.target.value })}
+                  />
+                </Table.Cell>
+                <Table.Cell className="col-key">
+                  <Checkbox
+                    checked={step.is_key}
+                    aria-label="关键工序"
+                    onCheckedChange={(checked) => patchStep(idx, { is_key: checked })}
+                  />
+                </Table.Cell>
+                <Table.Cell>
+                  <span className="material-chips">
+                    {step.materials.map((m, mIdx) => (
+                      <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip" title={m.name}>
+                        {m.code}×{m.qty ?? "?"}
+                        <button
+                          type="button"
+                          className="chip-remove"
+                          aria-label={`移除 ${m.code}`}
+                          onClick={() => patchStep(idx, { materials: step.materials.filter((_, k) => k !== mIdx) })}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </span>
+                </Table.Cell>
+                <Table.Cell className="col-steps" title={step.steps.join("\n")}>
+                  {step.steps.length} 步
+                </Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </Table>
+      </div>
+
+      <form className="card-foot card-foot-rule confirm-row" onSubmit={(e) => void confirm(e)}>
+        <Field label="作业号" required>
+          <Input value={jobId} onChange={(e) => setJobId(e.target.value)} placeholder="请输入作业号" />
+        </Field>
+        <span className="confirm-hint">
+          {blocker || (detail.stages.model.state === "error" ? "3D 模型失败，将不带底图生成" : "")}
+        </span>
+        <Button type="submit" disabled={!canConfirm} loading={confirming}>
+          生成 SOP 作业
+        </Button>
+      </form>
+    </section>
+  );
+}
+
 export function IngestView() {
   const navigate = useNavigate();
-  const createJob = useWorkbenchStore((s) => s.createJob);
   const loadJob = useWorkbenchStore((s) => s.loadJob);
   const api = useWorkbenchStore((s) => s.api);
-  const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const [jobId, setJobId] = useState("");
   const [productCode, setProductCode] = useState("");
   const [bomVersion, setBomVersion] = useState("");
-  const [ecnCode, setEcnCode] = useState("");
-  const [sourceName, setSourceName] = useState<string | null>(null);
-  const [json, setJson] = useState("");
-  const [pasting, setPasting] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [files, setFiles] = useState<Record<FileKey, File | null>>({ stp: null, routing: null, bom: null });
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [ingestId, setIngestId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<IngestDetail | null>(null);
+  const [steps, setSteps] = useState<RoutingStep[] | null>(null);
 
   const [openId, setOpenId] = useState("");
   const [opening, setOpening] = useState(false);
   const [recent, setRecent] = useState<RecentJob[]>(readRecent);
 
-  const parsed = tryParse(json);
-  const canCreate =
-    api !== null && parsed?.ok === true && Boolean(jobId.trim() && productCode.trim() && bomVersion.trim());
+  const anyRunning = detail === null || STAGES.some((s) => detail.stages[s.key].state === "running");
 
-  function readFile(file: File) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      setJson(String(reader.result ?? ""));
-      setSourceName(file.name);
-      setPasting(false);
+  useEffect(() => {
+    if (!api || !ingestId || !anyRunning) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const next = await api.getIngest(ingestId);
+        if (!cancelled) setDetail(next);
+      } catch (e) {
+        if (!cancelled) setUploadError(e instanceof Error ? e.message : String(e));
+      }
     };
-    reader.readAsText(file);
-  }
-
-  function onDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file) readFile(file);
-  }
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    if (!canCreate || !parsed?.ok) return;
-    const operations = parsed.operations;
-    const request: CreateJobRequest = {
-      job_id: jobId.trim(),
-      product_code: productCode.trim(),
-      bom_version: bomVersion.trim(),
-      operations,
+    void tick();
+    const timer = window.setInterval(() => void tick(), POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
     };
-    const ecn = ecnCode.trim();
-    if (ecn) request.ecn_code = ecn;
-    setCreating(true);
-    let created: string;
-    try {
-      created = await createJob(request);
-    } catch {
-      // the store surfaced the failure on its error channel
-      return;
-    } finally {
-      setCreating(false);
+  }, [api, ingestId, anyRunning]);
+
+  useEffect(() => {
+    if (steps === null && detail?.stages.routing.state === "done") {
+      setSteps(detail.routing_steps);
     }
-    navigate(studioPathFor(operations[0]!.op_code));
-    setRecent(rememberJob(created, operations[0]!.op_code));
+  }, [detail, steps]);
+
+  const canUpload =
+    api !== null &&
+    !ingestId &&
+    Boolean(productCode.trim() && bomVersion.trim() && files.stp && files.routing && files.bom);
+
+  async function upload(e: FormEvent) {
+    e.preventDefault();
+    if (!canUpload || !api || !files.stp || !files.routing || !files.bom) return;
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const res = await api.startIngest({
+        product_code: productCode.trim(),
+        bom_version: bomVersion.trim(),
+        stp: files.stp,
+        routing: files.routing,
+        bom: files.bom,
+      });
+      setIngestId(res.ingest_id);
+    } catch (err) {
+      setUploadError(translateError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function reset() {
+    setIngestId(null);
+    setDetail(null);
+    setSteps(null);
+    setUploadError(null);
+  }
+
+  function onConfirmed(jobId: string, firstOp: string | undefined) {
+    navigate(studioPathFor(firstOp));
+    setRecent(rememberJob(jobId, firstOp));
   }
 
   async function open(value: string) {
@@ -166,105 +528,71 @@ export function IngestView() {
     <div className="page">
       <header className="page-head">
         <h1 className="page-title">导入作业</h1>
-        <p className="page-subtitle">提交编译器产出的工步切片生成新作业，或按作业号打开已有作业</p>
+        <p className="page-subtitle">上传 3D 模型、工艺路线和生产 BOM，核对解析结果后生成工位 SOP</p>
       </header>
 
       <div className="ingest-grid">
-        <form className="card ingest-create" onSubmit={(e) => void submit(e)}>
+        <form className="card ingest-create" onSubmit={(e) => void upload(e)}>
           <header className="card-head card-head-rule">
             <h2 className="card-title">新建作业</h2>
+            {ingestId ? (
+              <Button type="button" variant="text" size="small" leadingIcon={<RotateCcw size={14} />} onClick={reset}>
+                重新上传
+              </Button>
+            ) : null}
           </header>
           <div className="form-grid">
-            <Field label="作业号" required>
-              <Input placeholder="请输入作业号" value={jobId} onChange={(e) => setJobId(e.target.value)} />
-            </Field>
             <Field label="产品编码" required>
-              <Input placeholder="请输入产品编码" value={productCode} onChange={(e) => setProductCode(e.target.value)} />
+              <Input
+                placeholder="例如 ZX-1149"
+                value={productCode}
+                disabled={Boolean(ingestId)}
+                onChange={(e) => setProductCode(e.target.value)}
+              />
             </Field>
             <Field label="BOM 版本" required>
-              <Input placeholder="例如 V1.07" value={bomVersion} onChange={(e) => setBomVersion(e.target.value)} />
-            </Field>
-            <Field label="ECN 编码（可选）">
-              <Input placeholder="请输入 ECN 编码" value={ecnCode} onChange={(e) => setEcnCode(e.target.value)} />
+              <Input
+                placeholder="例如 V1.01"
+                value={bomVersion}
+                disabled={Boolean(ingestId)}
+                onChange={(e) => setBomVersion(e.target.value)}
+              />
             </Field>
           </div>
 
-          <div
-            className="dropzone"
-            data-dragging={dragging || undefined}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={onDrop}
-          >
-            <button type="button" className="dropzone-main" onClick={() => fileRef.current?.click()}>
-              <File size={40} strokeWidth={1.4} className="dropzone-icon" aria-hidden />
-              <span>拖入 OperationSlice JSON 文件，或点击选择</span>
-            </button>
-            <button type="button" className="link-button" onClick={() => setPasting((v) => !v)}>
-              {pasting ? "收起粘贴框" : "粘贴 JSON"}
-            </button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".json,application/json"
-              hidden
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) readFile(file);
-                e.target.value = "";
-              }}
-            />
+          <div className="file-slots">
+            {FILE_SLOTS.map((slot) => (
+              <FileSlot
+                key={slot.key}
+                slot={slot}
+                file={files[slot.key]}
+                disabled={Boolean(ingestId)}
+                onPick={(file) => setFiles((prev) => ({ ...prev, [slot.key]: file }))}
+              />
+            ))}
           </div>
 
-          {pasting ? (
-            <TextArea
-              className="json-input mono"
-              placeholder="粘贴 OperationSlice JSON 数组"
-              value={json}
-              spellCheck={false}
-              onChange={(e) => {
-                setJson(e.target.value);
-                setSourceName(null);
-              }}
-            />
-          ) : null}
-
-          {parsed ? (
-            <div className={`parse-bar ${parsed.ok ? "is-ok" : "is-error"}`} role="status">
-              <FileText size={18} strokeWidth={1.5} aria-hidden />
-              <span>{sourceName ?? "粘贴内容"}</span>
-              {parsed.ok ? (
-                <>
-                  <span className="sep">·</span>
-                  <span>{parsed.operations.length} 道工步</span>
-                  {channelSummary(parsed.operations).map((item) => (
-                    <span key={item} className="parse-bar-item">
-                      <span className="sep">·</span>
-                      {item}
-                    </span>
-                  ))}
-                  <span className="sep">·</span>
-                  <span className="parse-ok">
-                    校验通过 <Check size={15} aria-hidden />
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="sep">·</span>
-                  <span className="parse-error">JSON 无法解析：{parsed.error}</span>
-                </>
-              )}
+          {detail ? (
+            <div className="stage-list" role="status">
+              {STAGES.map((stage) => (
+                <StagePill key={stage.key} stage={stage} detail={detail} />
+              ))}
             </div>
           ) : null}
 
-          <footer className="card-foot card-foot-rule">
-            <Button type="submit" size="normal" disabled={!canCreate} loading={creating}>
-              创建作业
-            </Button>
-          </footer>
+          {uploadError ? (
+            <Callout type="alert" className="upload-error">
+              {uploadError}
+            </Callout>
+          ) : null}
+
+          {ingestId ? null : (
+            <footer className="card-foot card-foot-rule">
+              <Button type="submit" size="normal" disabled={!canUpload} loading={uploading}>
+                上传并解析
+              </Button>
+            </footer>
+          )}
         </form>
 
         <section className="card ingest-open">
@@ -280,7 +608,7 @@ export function IngestView() {
           >
             <Input
               leadingIcon={<Search size={16} />}
-              placeholder="输入作业号，例如 ZX-1149KM-REAL"
+              placeholder="输入作业号，例如 ZX-1149-V1.01"
               value={openId}
               disabled={!api}
               onChange={(e) => setOpenId(e.target.value)}
@@ -316,6 +644,16 @@ export function IngestView() {
             编排服务重启后需重新导入
           </p>
         </section>
+
+        {ingestId && detail && steps ? (
+          <RoutingReview
+            ingestId={ingestId}
+            detail={detail}
+            steps={steps}
+            setSteps={setSteps}
+            onConfirmed={onConfirmed}
+          />
+        ) : null}
       </div>
     </div>
   );

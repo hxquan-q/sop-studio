@@ -31,6 +31,7 @@ const REASON_RULES: Rule[] = [
 const ERROR_CODES: Record<string, string> = {
   UNAUTHORIZED: "编排服务拒绝访问（鉴权失败）",
   JOB_EXISTS: "作业号已存在",
+  INVALID_IDENTIFIER: "作业号、产品编码和 BOM 版本只能包含字母、数字、. _ -，且不能以 . 开头或结尾",
   DUPLICATE_OP_CODE: "工步号重复",
   JOB_NOT_FOUND: "找不到该作业，编排服务重启后需重新导入",
   OP_NOT_FOUND: "找不到该工步",
