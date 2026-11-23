@@ -9,8 +9,11 @@ const execFileAsync = promisify(execFile);
 export const BACKDROP_SIZE_PX: [number, number] = [720, 560];
 
 export interface IngestConfig {
-  /// services/sop-compiler: the uv project that provides `python -m sop_cli`.
-  compilerDir: string;
+  /// argv prefix that runs `sop_cli`: `uv run --project <services/sop-compiler> python -m sop_cli`
+  /// in development, or the bundled `sop-cli` executable in the desktop app.
+  sopCli: [string, ...string[]];
+  /// The per-station workbook template (services/sop-compiler/templates/sop_station.xlsx).
+  templatePath: string;
   solidcraftBin: string;
   /// Uploaded files, intermediate JSON and exported workbooks live under here.
   workDir: string;
@@ -57,7 +60,8 @@ function failureText(err: unknown): string {
 }
 
 async function runSopCli(cfg: IngestConfig, args: string[]): Promise<void> {
-  await execFileAsync("uv", ["run", "--project", cfg.compilerDir, "python", "-m", "sop_cli", ...args], {
+  const [command, ...prefix] = cfg.sopCli;
+  await execFileAsync(command, [...prefix, ...args], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -153,7 +157,7 @@ export async function exportWorkbook(cfg: IngestConfig, request: unknown, outPat
     "--input",
     input,
     "--template",
-    path.join(cfg.compilerDir, "templates", "sop_station.xlsx"),
+    cfg.templatePath,
     "--out",
     outPath,
   ]);

@@ -3,6 +3,8 @@ export * from "./pose_loop";
 export * from "./pi_worker";
 export * from "./server";
 
+import path from "node:path";
+
 import { buildOrchestratorServer } from "./server";
 
 export const ORCHESTRATOR_VERSION = "0.1.0";
@@ -29,11 +31,21 @@ async function runCliIfMain() {
     const idx = args.indexOf(flag);
     return idx >= 0 ? args[idx + 1] : undefined;
   };
-  const compilerDir = argValue("--compiler-dir");
   const solidcraftBin = argValue("--solidcraft-bin");
   const workDir = argValue("--work-dir");
-  // The import pipeline needs all three; without them the server only accepts JSON jobs.
-  const ingest = compilerDir && solidcraftBin && workDir ? { compilerDir, solidcraftBin, workDir } : undefined;
+  // Development runs the compiler from source through uv (`--compiler-dir services/sop-compiler`);
+  // the desktop app passes its bundled `sop-cli` executable and template resource instead.
+  const compilerDir = argValue("--compiler-dir");
+  const sopCliBin = argValue("--sop-cli");
+  const sopTemplate = argValue("--sop-template");
+  const compiler = sopCliBin
+    ? sopTemplate && { sopCli: [sopCliBin] as [string], templatePath: sopTemplate }
+    : compilerDir && {
+        sopCli: ["uv", "run", "--project", compilerDir, "python", "-m", "sop_cli"] as [string, ...string[]],
+        templatePath: path.join(compilerDir, "templates", "sop_station.xlsx"),
+      };
+  // The import pipeline needs a compiler, solidcraft and a work dir; without them the server only accepts JSON jobs.
+  const ingest = compiler && solidcraftBin && workDir ? { ...compiler, solidcraftBin, workDir } : undefined;
 
   const app = await buildOrchestratorServer({ authToken, ingest });
   const address = await app.listen({ host: "127.0.0.1", port });
