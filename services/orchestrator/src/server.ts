@@ -81,6 +81,8 @@ type CreateJobResult =
 
 const INGEST_FILE_FIELDS = ["stp", "routing", "bom"] as const;
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+/** Origins the Tauri v2 webview loads `frontendDist` from: Windows, then macOS/Linux. */
+const TAURI_ORIGINS = new Set(["http://tauri.localhost", "tauri://localhost"]);
 
 // job_id / product_code / bom_version become path segments of the exported workbook;
 // Windows strips a trailing dot, so "A." would alias "A".
@@ -164,6 +166,23 @@ export async function buildOrchestratorServer(
 ): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(websocket);
+
+  // The desktop webview serves the UI from its own origin and calls this server cross-origin;
+  // preflights carry no Authorization header, so they are answered before the auth hook runs.
+  app.addHook("onRequest", async (req, reply) => {
+    const origin = req.headers.origin;
+    if (!origin || !TAURI_ORIGINS.has(origin)) {
+      return;
+    }
+    reply.header("access-control-allow-origin", origin).header("vary", "Origin");
+    if (req.method === "OPTIONS") {
+      return reply
+        .code(204)
+        .header("access-control-allow-methods", "GET, POST, PATCH")
+        .header("access-control-allow-headers", "authorization, content-type")
+        .send();
+    }
+  });
 
   const jobs = new Map<string, StoredJobState>();
   const ingests = new Map<string, IngestRecord>();
