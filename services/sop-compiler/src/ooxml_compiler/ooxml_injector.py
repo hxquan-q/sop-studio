@@ -3,6 +3,7 @@ Strictly obeys R4_NO_OPENPYXL_SAVE: never invokes openpyxl Workbook.save() on SO
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import posixpath
 import shutil
@@ -23,17 +24,38 @@ NS = {
     "xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
 }
+CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+REL_DRAWING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"
+REL_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+DRAWING_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.drawing+xml"
+SHEET_TAGS_AFTER_DRAWING = (
+    "legacyDrawing",
+    "legacyDrawingHF",
+    "drawingHF",
+    "picture",
+    "oleObjects",
+    "controls",
+    "webPublishItems",
+    "tableParts",
+    "extLst",
+)
+
+
+@dataclass(frozen=True)
+class CalloutGroup:
+    sheet_name: str
+    composite_png_path: str | Path
+    canvas_size_px: tuple[int, int]
+    callouts: list[PlacedCallout]
+    anchor_col_row: tuple[int, int] = (15, 18)
+    anchor_span: tuple[int, int] = (13, 20)
 
 
 def render_template_with_xltpl_and_inject(
     template_xlsx: str | Path,
     output_xlsx: str | Path,
     xltpl_payloads: list[dict[str, Any]] | None,
-    sheet_name: str,
-    composite_png_path: str | Path,
-    canvas_size_px: tuple[int, int],
-    callouts: list[PlacedCallout],
-    anchor_col_row: tuple[int, int] = (15, 18),
+    groups: list[CalloutGroup],
 ) -> Path:
     """Stage 1: fill Jinja template cells via xltpl (if payloads provided); Stage 2-3: ZIP DrawingML inject."""
     stage1_path = Path(output_xlsx).with_suffix(".stage1.xlsx")
@@ -47,15 +69,7 @@ def render_template_with_xltpl_and_inject(
         shutil.copy2(template_xlsx, stage1_path)
 
     try:
-        inject_editable_callout_group(
-            source_xlsx=stage1_path,
-            output_xlsx=output_xlsx,
-            sheet_name=sheet_name,
-            composite_png_path=composite_png_path,
-            canvas_size_px=canvas_size_px,
-            callouts=callouts,
-            anchor_col_row=anchor_col_row,
-        )
+        inject_editable_callout_groups(stage1_path, output_xlsx, groups)
     finally:
         stage1_path.unlink(missing_ok=True)
     return Path(output_xlsx)
@@ -68,40 +82,22 @@ def _resolve_rel_target(base_part: str, target: str) -> str:
     return posixpath.normpath(posixpath.join(base_dir, target))
 
 
-def _find_sheet_drawing_part(zf: zipfile.ZipFile, sheet_name: str) -> str:
-    wb_xml = etree.fromstring(zf.read("xl/workbook.xml"))
-    wb_rels = etree.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+def _rels_part_of(part: str) -> str:
+    return posixpath.join(posixpath.dirname(part), "_rels", f"{posixpath.basename(part)}.rels")
+
+
+def _find_sheet_part(wb_xml: etree._Element, wb_rels: etree._Element, sheet_name: str) -> str:
     rel_map = {
         rel.attrib["Id"]: rel.attrib["Target"]
         for rel in wb_rels.findall("pr:Relationship", namespaces=NS)
     }
-
-    sheet_part: str | None = None
     for sh in wb_xml.findall(".//main:sheet", namespaces=NS):
         name = sh.attrib.get("name", "")
         if name == sheet_name or name.rstrip("★*") == sheet_name.rstrip("★*"):
             rid = sh.attrib.get(f"{{{NS['r']}}}id")
             if rid and rid in rel_map:
-                sheet_part = _resolve_rel_target("xl/workbook.xml", rel_map[rid])
-                break
-
-    if not sheet_part:
-        raise KeyError(f"Worksheet '{sheet_name}' not found in xl/workbook.xml")
-
-    sheet_rels_part = posixpath.join(
-        posixpath.dirname(sheet_part),
-        "_rels",
-        f"{posixpath.basename(sheet_part)}.rels",
-    )
-    if sheet_rels_part not in zf.namelist():
-        raise KeyError(f"Worksheet '{sheet_name}' ({sheet_part}) has no relationships part {sheet_rels_part}")
-
-    srels = etree.fromstring(zf.read(sheet_rels_part))
-    for rel in srels.findall("pr:Relationship", namespaces=NS):
-        if rel.attrib.get("Type", "").endswith("/drawing"):
-            return _resolve_rel_target(sheet_part, rel.attrib["Target"])
-
-    raise KeyError(f"Worksheet '{sheet_name}' has no DrawingML relationship")
+                return _resolve_rel_target("xl/workbook.xml", rel_map[rid])
+    raise KeyError(f"Worksheet '{sheet_name}' not found in xl/workbook.xml")
 
 
 def _next_rid(rels_root: etree._Element) -> str:
@@ -119,14 +115,15 @@ def _build_grp_sp_anchor(
     canvas_size_px: tuple[int, int],
     callouts: list[PlacedCallout],
     anchor_col_row: tuple[int, int],
+    anchor_span: tuple[int, int],
     base_shape_id: int,
 ) -> etree._Element:
     w_px, h_px = canvas_size_px
     w_emu = int(round(w_px * EMU_PER_PX))
     h_emu = int(round(h_px * EMU_PER_PX))
     col0, row0 = anchor_col_row
-    col1 = col0 + 13
-    row1 = row0 + 20
+    col1 = col0 + anchor_span[0]
+    row1 = row0 + anchor_span[1]
 
     xdr = NS["xdr"]
     a = NS["a"]
@@ -270,97 +267,145 @@ def _build_grp_sp_anchor(
     return anchor
 
 
-def inject_editable_callout_group(
+def inject_editable_callout_groups(
     source_xlsx: str | Path,
     output_xlsx: str | Path,
-    sheet_name: str,
-    composite_png_path: str | Path,
-    canvas_size_px: tuple[int, int],
-    callouts: list[PlacedCallout],
-    anchor_col_row: tuple[int, int] = (15, 18),
+    groups: list[CalloutGroup],
 ) -> None:
-    """Appends an editable <xdr:grpSp> into sheet_name's drawingK.xml via pure zipfile + lxml."""
-    src_path = Path(source_xlsx)
+    """Appends one editable <xdr:grpSp> per group via pure zipfile + lxml, creating drawing parts when absent."""
     out_path = Path(output_xlsx)
-    png_bytes = Path(composite_png_path).read_bytes()
+    with zipfile.ZipFile(Path(source_xlsx), "r") as zin:
+        existing = set(zin.namelist())
+        xml_parts: dict[str, etree._Element] = {}
+        binary_parts: dict[str, bytes] = {}
 
-    with zipfile.ZipFile(src_path, "r") as zin:
-        drawing_part = _find_sheet_drawing_part(zin, sheet_name)
-        drawing_rels_part = posixpath.join(
-            posixpath.dirname(drawing_part),
-            "_rels",
-            f"{posixpath.basename(drawing_part)}.rels",
-        )
+        def load(part: str) -> etree._Element:
+            if part not in xml_parts:
+                xml_parts[part] = etree.fromstring(zin.read(part))
+            return xml_parts[part]
 
-        drawing_root = etree.fromstring(zin.read(drawing_part))
-        if drawing_rels_part in zin.namelist():
-            drels_root = etree.fromstring(zin.read(drawing_rels_part))
-        else:
-            drels_root = etree.Element(f"{{{NS['pr']}}}Relationships")
+        def is_taken(part: str) -> bool:
+            return part in existing or part in xml_parts or part in binary_parts
 
-        # Allocate unique media path and relationship id
-        safe_sheet = "".join(ch if ch.isalnum() else "_" for ch in sheet_name)
-        media_name = f"sop_comp_{safe_sheet}.png"
-        media_part = f"xl/media/{media_name}"
-        rid = _next_rid(drels_root)
-        etree.SubElement(
-            drels_root,
-            f"{{{NS['pr']}}}Relationship",
-            Id=rid,
-            Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
-            Target=f"../media/{media_name}",
-        )
+        def free_part(pattern: str) -> str:
+            n = 1
+            while is_taken(pattern.format(n)):
+                n += 1
+            return pattern.format(n)
 
-        # Find highest cNvPr id in drawing_root
-        max_id = 100
-        for cnv in drawing_root.findall(".//xdr:cNvPr", namespaces=NS):
-            raw_id = cnv.attrib.get("id", "0")
-            if raw_id.isdigit():
-                max_id = max(max_id, int(raw_id))
+        wb_xml = load("xl/workbook.xml")
+        wb_rels = load("xl/_rels/workbook.xml.rels")
+        ct_root = load("[Content_Types].xml")
+        media_by_png: dict[Path, str] = {}
 
-        new_anchor = _build_grp_sp_anchor(
-            embed_rid=rid,
-            canvas_size_px=canvas_size_px,
-            callouts=callouts,
-            anchor_col_row=anchor_col_row,
-            base_shape_id=max_id + 10,
-        )
-        drawing_root.append(new_anchor)
+        for group in groups:
+            sheet_part = _find_sheet_part(wb_xml, wb_rels, group.sheet_name)
+            sheet_rels_part = _rels_part_of(sheet_part)
+            if is_taken(sheet_rels_part):
+                sheet_rels = load(sheet_rels_part)
+            else:
+                sheet_rels = etree.Element(f"{{{NS['pr']}}}Relationships", nsmap={None: NS["pr"]})
+                xml_parts[sheet_rels_part] = sheet_rels
 
-        # Ensure [Content_Types].xml includes png extension
-        ct_root = etree.fromstring(zin.read("[Content_Types].xml"))
-        has_png_default = any(
-            el.attrib.get("Extension", "").lower() == "png"
-            for el in ct_root.findall("{http://schemas.openxmlformats.org/package/2006/content-types}Default")
-        )
-        if not has_png_default:
-            etree.SubElement(
-                ct_root,
-                "{http://schemas.openxmlformats.org/package/2006/content-types}Default",
-                Extension="png",
-                ContentType="image/png",
+            drawing_part = next(
+                (
+                    _resolve_rel_target(sheet_part, rel.attrib["Target"])
+                    for rel in sheet_rels.findall("pr:Relationship", namespaces=NS)
+                    if rel.attrib.get("Type") == REL_DRAWING
+                ),
+                None,
             )
+            if drawing_part is None:
+                drawing_part = free_part("xl/drawings/drawing{}.xml")
+                xml_parts[drawing_part] = etree.Element(
+                    f"{{{NS['xdr']}}}wsDr", nsmap={"xdr": NS["xdr"], "a": NS["a"]}
+                )
+                drawing_rid = _next_rid(sheet_rels)
+                etree.SubElement(
+                    sheet_rels,
+                    f"{{{NS['pr']}}}Relationship",
+                    Id=drawing_rid,
+                    Type=REL_DRAWING,
+                    Target=posixpath.relpath(drawing_part, posixpath.dirname(sheet_part)),
+                )
+                sheet_root = load(sheet_part)
+                drawing_el = etree.Element(f"{{{NS['main']}}}drawing", attrib={f"{{{NS['r']}}}id": drawing_rid})
+                successor = next(
+                    (
+                        child
+                        for child in sheet_root
+                        if isinstance(child.tag, str) and etree.QName(child).localname in SHEET_TAGS_AFTER_DRAWING
+                    ),
+                    None,
+                )
+                if successor is None:
+                    sheet_root.append(drawing_el)
+                else:
+                    successor.addprevious(drawing_el)
+                etree.SubElement(
+                    ct_root,
+                    f"{{{CT_NS}}}Override",
+                    PartName=f"/{drawing_part}",
+                    ContentType=DRAWING_CONTENT_TYPE,
+                )
+
+            png_key = Path(group.composite_png_path).resolve()
+            if png_key not in media_by_png:
+                media_part = free_part("xl/media/sop_comp_{}.png")
+                binary_parts[media_part] = png_key.read_bytes()
+                media_by_png[png_key] = media_part
+
+            drawing_rels_part = _rels_part_of(drawing_part)
+            if is_taken(drawing_rels_part):
+                drels_root = load(drawing_rels_part)
+            else:
+                drels_root = etree.Element(f"{{{NS['pr']}}}Relationships", nsmap={None: NS["pr"]})
+                xml_parts[drawing_rels_part] = drels_root
+            image_rid = _next_rid(drels_root)
+            etree.SubElement(
+                drels_root,
+                f"{{{NS['pr']}}}Relationship",
+                Id=image_rid,
+                Type=REL_IMAGE,
+                Target=posixpath.relpath(media_by_png[png_key], posixpath.dirname(drawing_part)),
+            )
+
+            drawing_root = load(drawing_part)
+            max_id = 100
+            for cnv in drawing_root.findall(".//xdr:cNvPr", namespaces=NS):
+                raw_id = cnv.attrib.get("id", "0")
+                if raw_id.isdigit():
+                    max_id = max(max_id, int(raw_id))
+            drawing_root.append(
+                _build_grp_sp_anchor(
+                    embed_rid=image_rid,
+                    canvas_size_px=group.canvas_size_px,
+                    callouts=group.callouts,
+                    anchor_col_row=group.anchor_col_row,
+                    anchor_span=group.anchor_span,
+                    base_shape_id=max_id + 10,
+                )
+            )
+
+        if media_by_png and not any(
+            el.attrib.get("Extension", "").lower() == "png" for el in ct_root.findall(f"{{{CT_NS}}}Default")
+        ):
+            etree.SubElement(ct_root, f"{{{CT_NS}}}Default", Extension="png", ContentType="image/png")
+
+        replaced: dict[str, bytes] = {
+            part: etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            for part, root in xml_parts.items()
+        }
+        replaced.update(binary_parts)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = out_path.with_suffix(".writing.xlsx")
         with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            replaced = {
-                drawing_part: etree.tostring(drawing_root, xml_declaration=True, encoding="UTF-8"),
-                drawing_rels_part: etree.tostring(drels_root, xml_declaration=True, encoding="UTF-8"),
-                "[Content_Types].xml": etree.tostring(ct_root, xml_declaration=True, encoding="UTF-8"),
-                media_part: png_bytes,
-            }
-            written = set()
             for item in zin.infolist():
-                if item.filename in replaced:
-                    zout.writestr(item, replaced[item.filename])
-                    written.add(item.filename)
-                else:
-                    zout.writestr(item, zin.read(item.filename))
+                zout.writestr(item, replaced.pop(item.filename, None) or zin.read(item.filename))
             for part_name, data in replaced.items():
-                if part_name not in written:
-                    zout.writestr(part_name, data)
-        tmp_out.replace(out_path)
+                zout.writestr(part_name, data)
+    tmp_out.replace(out_path)
 
 
 def count_workbook_drawing_shapes(xlsx_path: str | Path) -> dict[str, int]:

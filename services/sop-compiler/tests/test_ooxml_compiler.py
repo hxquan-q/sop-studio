@@ -15,8 +15,9 @@ from ooxml_compiler.callout_solver import (
 from ooxml_compiler.compositor import composite_shaded_and_dxf
 from ooxml_compiler.ooxml_injector import (
     EMU_PER_PX,
+    CalloutGroup,
     count_workbook_drawing_shapes,
-    inject_editable_callout_group,
+    inject_editable_callout_groups,
     verify_workbook_ooxml_integrity,
 )
 
@@ -121,14 +122,10 @@ def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp
     )
 
     out_xlsx = tmp_path / "output_preserved.xlsx"
-    inject_editable_callout_group(
-        source_xlsx=work_xlsx,
-        output_xlsx=out_xlsx,
-        sheet_name="A06",
-        composite_png_path=comp_png,
-        canvas_size_px=(1200, 900),
-        callouts=placed,
-        anchor_col_row=(15, 18),
+    inject_editable_callout_groups(
+        work_xlsx,
+        out_xlsx,
+        [CalloutGroup("A06", comp_png, (1200, 900), placed, anchor_col_row=(15, 18))],
     )
 
     after_counts = count_workbook_drawing_shapes(out_xlsx)
