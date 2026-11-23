@@ -147,6 +147,10 @@ function rectsOverlap(
   return a[0] < b[2] - 1e-6 && a[2] > b[0] + 1e-6 && a[1] < b[3] - 1e-6 && a[3] > b[1] + 1e-6;
 }
 
+export function formatBomQty(qty: number): string {
+  return Number.isInteger(qty) ? String(qty) : String(Number(qty.toFixed(4)));
+}
+
 export class SOPStepPostGuardrail {
   evaluate(slice: OperationSliceDto, candidate: CandidateStepOutput): GuardrailScorecard {
     const text = candidate.instructions_text || "";
@@ -158,9 +162,7 @@ export class SOPStepPostGuardrail {
       if (!hasIdentity) {
         g1Reasons.push(`Missing active part '${part.bom_name}' (${part.part_code})`);
       }
-      const qtyStr = Number.isInteger(part.bom_qty)
-        ? String(part.bom_qty)
-        : String(Number(part.bom_qty.toFixed(4)));
+      const qtyStr = formatBomQty(part.bom_qty);
       const qtyRegex = new RegExp(`(?<!\\d)${qtyStr.replace(".", "\\.")}(?!\\d)`);
       if (!qtyRegex.test(text)) {
         g1Reasons.push(

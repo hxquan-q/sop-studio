@@ -1,0 +1,157 @@
+import fs from "node:fs";
+import {
+  DefaultResourceLoader,
+  SessionManager,
+  createAgentSession,
+  getAgentDir,
+} from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
+
+/// Data rows per Pi call: one call for a whole routing table took ~190 s and ~47k output chars,
+/// so the table is split by rows and the chunks run in parallel.
+const CHUNK_ROWS = 12;
+const HEADER_LINES = 2;
+const MAX_PARALLEL = 6;
+
+const SYSTEM_PROMPT =
+  "你是工艺路线表格解析器。输入是从 Excel/CSV 展开的制表符分隔文本，单元格内的 \\n 表示换行。" +
+  "你只输出一个 JSON 数组，不输出解释或代码块标记。";
+
+const FIELDS_SPEC =
+  "每道工序一个对象，字段：op_code(工序号), op_name(工序名称), is_key(是否关键工序, bool), std(工序标准), " +
+  "steps(作业内容逐条, 去掉行首编号), materials([{code 物料编码, name 物料名称, qty 数量数字或 null}]), " +
+  "tools([{name 设备/工具/辅料名称, qty 数字或 null}]), mutual_checks, self_checks, notes, params(工艺参数) —— 后五项均为字符串数组。" +
+  "表里没有的字段给空字符串或空数组，不要编造。";
+
+function leadingNumber(value: unknown): number | null {
+  if (typeof value === "number") return value;
+  const match = /^\s*(\d+(?:\.\d+)?)/.exec(String(value ?? ""));
+  return match ? Number(match[1]) : null;
+}
+
+const qty = z.unknown().transform(leadingNumber);
+const lines = z
+  .union([z.array(z.unknown()), z.string(), z.null()])
+  .transform((v) =>
+    (Array.isArray(v) ? v.map(String) : String(v ?? "").split("\n")).map((s) => s.trim()).filter(Boolean),
+  );
+
+export const RoutingStepSchema = z.object({
+  op_code: z.coerce.string().trim().min(1),
+  op_name: z.coerce.string().trim(),
+  is_key: z.union([z.boolean(), z.string()]).transform((v) => v === true || v === "是"),
+  std: z.coerce.string().default(""),
+  steps: lines,
+  materials: z.array(z.object({ code: z.coerce.string().trim(), name: z.coerce.string().default(""), qty })).default([]),
+  tools: z.array(z.object({ name: z.coerce.string().trim(), qty })).default([]),
+  mutual_checks: lines,
+  self_checks: lines,
+  notes: lines,
+  params: lines,
+});
+
+export type RoutingStep = z.output<typeof RoutingStepSchema>;
+
+interface RoutingChunk {
+  header: string[];
+  rows: string[];
+}
+
+/// `routing-text` emits `# sheet: <name>` before each sheet; the first lines of a sheet are its
+/// title/header rows and are repeated as context in every later chunk of that sheet.
+export function splitRoutingText(text: string): RoutingChunk[] {
+  const sheets: string[][] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("# sheet:")) {
+      sheets.push([line]);
+    } else if (line.trim()) {
+      sheets.at(-1)?.push(line);
+    }
+  }
+  const chunks: RoutingChunk[] = [];
+  for (const sheet of sheets) {
+    const [marker, ...body] = sheet;
+    const header = [marker!, ...body.slice(0, HEADER_LINES)];
+    const data = body.slice(HEADER_LINES);
+    chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)] });
+    for (let i = CHUNK_ROWS; i < data.length; i += CHUNK_ROWS) {
+      chunks.push({ header, rows: data.slice(i, i + CHUNK_ROWS) });
+    }
+  }
+  return chunks;
+}
+
+function chunkPrompt(chunk: RoutingChunk): string {
+  const context = chunk.header.length
+    ? `以下表头行仅用于理解各列含义，不要输出表头行里的工序：\n${chunk.header.join("\n")}\n\n需要解析的行：\n`
+    : "";
+  return `把下面工艺路线行转成 JSON 数组。${FIELDS_SPEC}\n\n${context}${chunk.rows.join("\n")}`;
+}
+
+function extractJsonArray(reply: string): unknown {
+  const start = reply.indexOf("[");
+  const end = reply.lastIndexOf("]");
+  if (start < 0 || end <= start) {
+    throw new Error(`routing parser reply contains no JSON array: ${reply.slice(0, 200)}`);
+  }
+  return JSON.parse(reply.slice(start, end + 1));
+}
+
+/// One tool-less Pi session per chunk: the model sees only routing text (never the BOM or STEP tree).
+async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<RoutingStep[]> {
+  const loader = new DefaultResourceLoader({
+    cwd: scratchDir,
+    agentDir: getAgentDir(),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    systemPrompt: SYSTEM_PROMPT,
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd: scratchDir,
+    noTools: "all",
+    tools: [],
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(scratchDir),
+  });
+  try {
+    await session.prompt(chunkPrompt(chunk));
+    return z.array(RoutingStepSchema).parse(extractJsonArray(session.getLastAssistantText() ?? ""));
+  } finally {
+    session.dispose();
+  }
+}
+
+/// A row group split across two chunks yields the same op_code twice; its lists are concatenated.
+function mergeByOpCode(parts: RoutingStep[][]): RoutingStep[] {
+  const merged = new Map<string, RoutingStep>();
+  for (const step of parts.flat()) {
+    const prev = merged.get(step.op_code);
+    if (!prev) {
+      merged.set(step.op_code, step);
+      continue;
+    }
+    for (const key of ["steps", "materials", "tools", "mutual_checks", "self_checks", "notes", "params"] as const) {
+      (prev[key] as unknown[]).push(...(step[key] as unknown[]));
+    }
+  }
+  return [...merged.values()];
+}
+
+export async function parseRoutingText(text: string, scratchDir: string): Promise<RoutingStep[]> {
+  fs.mkdirSync(scratchDir, { recursive: true });
+  const chunks = splitRoutingText(text);
+  const results: RoutingStep[][] = new Array(chunks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const idx = next++;
+      results[idx] = await parseChunk(chunks[idx]!, scratchDir);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));
+  return mergeByOpCode(results);
+}

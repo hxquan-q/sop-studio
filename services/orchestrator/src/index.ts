@@ -25,7 +25,17 @@ async function runCliIfMain() {
     process.exit(1);
   }
 
-  const app = await buildOrchestratorServer({ authToken });
+  const argValue = (flag: string) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 ? args[idx + 1] : undefined;
+  };
+  const compilerDir = argValue("--compiler-dir");
+  const solidcraftBin = argValue("--solidcraft-bin");
+  const workDir = argValue("--work-dir");
+  // The import pipeline needs all three; without them the server only accepts JSON jobs.
+  const ingest = compilerDir && solidcraftBin && workDir ? { compilerDir, solidcraftBin, workDir } : undefined;
+
+  const app = await buildOrchestratorServer({ authToken, ingest });
   const address = await app.listen({ host: "127.0.0.1", port });
   // The desktop shell passes `--port 0` and reads the port the OS picked from this line.
   console.log(`${ORCHESTRATOR_NAME} listening on ${address}`);

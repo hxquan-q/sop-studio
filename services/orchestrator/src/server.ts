@@ -1,12 +1,29 @@
 import Fastify, { type FastifyInstance } from "fastify";
+import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { z } from "zod";
 import {
+  formatBomQty,
   SOPStepPostGuardrail,
   type CalloutPlacementDto,
   type CandidateStepOutput,
   type GuardrailScorecard,
   type OperationSliceDto,
 } from "./guardrails";
+import {
+  BACKDROP_SIZE_PX,
+  BomConservationError,
+  compileOperations,
+  exportWorkbook,
+  runIngestPipeline,
+  type IngestConfig,
+  type IngestRecord,
+} from "./ingest";
+import { RoutingStepSchema, type RoutingStep } from "./routing_parser";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -14,12 +31,17 @@ export interface EngineerSignoff {
   signed_at: string;
 }
 
+/// Station-sheet content that comes from the routing table rather than from the BOM/STEP slice.
+export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
+
 export interface StoredOperationState {
   slice: OperationSliceDto;
   candidate: CandidateStepOutput;
   scorecard: GuardrailScorecard;
   signoff?: EngineerSignoff;
   promptHistory: string[];
+  op_name?: string;
+  routing?: OperationRouting;
 }
 
 export interface StoredJobState {
@@ -28,15 +50,56 @@ export interface StoredJobState {
   bom_version: string;
   ecn_code?: string;
   operations: Map<string, StoredOperationState>;
+  backdrop_png?: string;
+  xlsx_path?: string;
 }
 
 export interface ServerBuildOptions {
   authToken?: string;
+  /// Enables the STP + routing + BOM import pipeline and workbook export; without it only JSON jobs exist.
+  ingest?: IngestConfig;
 }
 
-function synthesizeDefaultCandidate(slice: OperationSliceDto): CandidateStepOutput {
+interface JobMeta {
+  job_id: string;
+  product_code: string;
+  bom_version: string;
+  ecn_code?: string;
+  backdrop_png?: string;
+}
+
+interface OperationSeed {
+  slice: OperationSliceDto;
+  op_name?: string;
+  routing?: OperationRouting;
+  routingSteps?: string[];
+}
+
+type CreateJobResult =
+  | { ok: true; job: StoredJobState }
+  | { ok: false; status: 400 | 409 | 422; body: Record<string, string> };
+
+const INGEST_FILE_FIELDS = ["stp", "routing", "bom"] as const;
+const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+// job_id / product_code / bom_version become path segments of the exported workbook;
+// Windows strips a trailing dot, so "A." would alias "A".
+function isPathSegment(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(value) && !value.endsWith(".");
+}
+
+function invalidIdentifier(field: string) {
+  return {
+    error: "INVALID_IDENTIFIER",
+    code: "INVALID_IDENTIFIER",
+    field,
+    message: field,
+  };
+}
+
+function synthesizeDefaultCandidate(slice: OperationSliceDto, routingSteps: string[] = []): CandidateStepOutput {
   const partClauses = slice.active_parts.map(
-    (p) => `${p.bom_name} (${p.part_code}) × ${p.bom_qty} ${p.unit}`,
+    (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.bom_qty)} ${p.unit}`,
   );
   const constraintClauses = slice.authorized_constraints.map((c) => {
     const bits = [c.driver_bit, c.torque_spec].filter(Boolean).join(" ");
@@ -54,17 +117,20 @@ function synthesizeDefaultCandidate(slice: OperationSliceDto): CandidateStepOutp
   ]
     .filter(Boolean)
     .join("");
+  const instructionsText = routingSteps.length
+    ? [...routingSteps.map((s, i) => `${i + 1}、${s}`), `${routingSteps.length + 1}、${instructions}`].join("\n")
+    : instructions;
 
   const callouts: CalloutPlacementDto[] = slice.active_parts.slice(0, 6).map((p, idx) => ({
     id: `callout_${idx + 1}`,
-    label: `${p.bom_name.slice(0, 10)}×${p.bom_qty}`,
+    label: `${p.bom_name.slice(0, 10)}×${formatBomQty(p.bom_qty)}`,
     anchor_px: [360, 140 + idx * 70],
     box_rect_px: [24, 122 + idx * 70, 176, 158 + idx * 70],
     visible: true,
   }));
 
   return {
-    instructions_text: instructions,
+    instructions_text: instructionsText,
     callouts,
     active_bboxes_px: [[320, 110, 680, 560]],
     has_section_cut: false,
@@ -100,7 +166,43 @@ export async function buildOrchestratorServer(
   await app.register(websocket);
 
   const jobs = new Map<string, StoredJobState>();
+  const ingests = new Map<string, IngestRecord>();
   const guardrail = new SOPStepPostGuardrail();
+
+  // Re-importing an existing job_id would silently replace its manual instructions and
+  // sign-offs, and duplicate op_codes would silently drop all but the last slice.
+  const createJob = (meta: JobMeta, seeds: OperationSeed[]): CreateJobResult => {
+    const badField = (["job_id", "product_code", "bom_version"] as const).find((f) => !isPathSegment(meta[f]));
+    if (badField) {
+      return { ok: false, status: 400, body: invalidIdentifier(badField) };
+    }
+    if (jobs.has(meta.job_id)) {
+      return { ok: false, status: 409, body: { error: "JOB_EXISTS", code: "JOB_EXISTS" } };
+    }
+    const opMap = new Map<string, StoredOperationState>();
+    for (const seed of seeds) {
+      const { slice } = seed;
+      if (opMap.has(slice.op_code)) {
+        return {
+          ok: false,
+          status: 422,
+          body: { error: "DUPLICATE_OP_CODE", code: "DUPLICATE_OP_CODE", op_code: slice.op_code },
+        };
+      }
+      const candidate = synthesizeDefaultCandidate(slice, seed.routingSteps);
+      opMap.set(slice.op_code, {
+        slice: structuredClone(slice),
+        candidate,
+        scorecard: guardrail.evaluate(slice, candidate),
+        promptHistory: [],
+        op_name: seed.op_name,
+        routing: seed.routing,
+      });
+    }
+    const job: StoredJobState = { ...meta, operations: opMap };
+    jobs.set(meta.job_id, job);
+    return { ok: true, job };
+  };
 
   if (options.authToken) {
     const expected = `Bearer ${options.authToken}`;
@@ -139,36 +241,160 @@ export async function buildOrchestratorServer(
     };
   }>("/api/v1/jobs", async (req, reply) => {
     const { job_id, product_code, bom_version, ecn_code, operations } = req.body;
-    // Re-importing an existing job_id would silently replace its manual instructions and
-    // sign-offs, and duplicate op_codes would silently drop all but the last slice.
-    if (jobs.has(job_id)) {
-      return reply.code(409).send({ error: "JOB_EXISTS", code: "JOB_EXISTS" });
+    const result = createJob(
+      { job_id, product_code, bom_version, ecn_code },
+      operations.map((slice) => ({ slice })),
+    );
+    if (!result.ok) {
+      return reply.code(result.status).send(result.body);
     }
-    const opMap = new Map<string, StoredOperationState>();
-    for (const slice of operations) {
-      if (opMap.has(slice.op_code)) {
-        return reply
-          .code(422)
-          .send({ error: "DUPLICATE_OP_CODE", code: "DUPLICATE_OP_CODE", op_code: slice.op_code });
-      }
-      const candidate = synthesizeDefaultCandidate(slice);
-      const scorecard = guardrail.evaluate(slice, candidate);
-      opMap.set(slice.op_code, {
-        slice: structuredClone(slice),
-        candidate,
-        scorecard,
-        promptHistory: [],
-      });
-    }
-    jobs.set(job_id, {
-      job_id,
-      product_code,
-      bom_version,
-      ecn_code,
-      operations: opMap,
-    });
-    return { job_id, operation_count: opMap.size };
+    return { job_id, operation_count: result.job.operations.size };
   });
+
+  const ingestCfg = options.ingest;
+  if (ingestCfg) {
+    await app.register(multipart, { limits: { fileSize: 500 * 1024 * 1024 } });
+
+    app.post("/api/v1/ingest", async (req, reply) => {
+      const ingestId = randomUUID();
+      const dir = path.join(ingestCfg.workDir, "ingest", ingestId);
+      fs.mkdirSync(dir, { recursive: true });
+      const files: Partial<Record<(typeof INGEST_FILE_FIELDS)[number], string>> = {};
+      const fields: Record<string, string> = {};
+      for await (const part of req.parts()) {
+        if (part.type === "file") {
+          const field = INGEST_FILE_FIELDS.find((f) => f === part.fieldname);
+          if (!field) {
+            part.file.resume();
+            continue;
+          }
+          const target = path.join(dir, `${field}${path.extname(part.filename).toLowerCase()}`);
+          await pipeline(part.file, fs.createWriteStream(target));
+          if (part.file.truncated) {
+            fs.rmSync(dir, { recursive: true, force: true });
+            return reply.code(413).send({ error: "FILE_TOO_LARGE", code: "FILE_TOO_LARGE", field });
+          }
+          files[field] = target;
+        } else {
+          fields[part.fieldname] = String(part.value).trim();
+        }
+      }
+      const missing = [
+        ...INGEST_FILE_FIELDS.filter((f) => !files[f]),
+        ...(["product_code", "bom_version"] as const).filter((f) => !fields[f]),
+      ];
+      if (missing.length > 0) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        return reply.code(400).send({ error: "INGEST_FIELDS_MISSING", code: "INGEST_FIELDS_MISSING", missing });
+      }
+      const badField = (["product_code", "bom_version"] as const).find((f) => !isPathSegment(fields[f]));
+      if (badField) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        return reply.code(400).send(invalidIdentifier(badField));
+      }
+      const record: IngestRecord = {
+        ingest_id: ingestId,
+        product_code: fields.product_code!,
+        bom_version: fields.bom_version!,
+        dir,
+        files: { stp: files.stp!, routing: files.routing!, bom: files.bom! },
+        stages: { bom: { state: "running" }, routing: { state: "running" }, model: { state: "running" } },
+      };
+      ingests.set(ingestId, record);
+      void runIngestPipeline(ingestCfg, record);
+      return { ingest_id: ingestId };
+    });
+
+    app.get<{ Params: { ingestId: string } }>("/api/v1/ingest/:ingestId", async (req, reply) => {
+      const record = ingests.get(req.params.ingestId);
+      if (!record) {
+        return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+      }
+      return {
+        ingest_id: record.ingest_id,
+        product_code: record.product_code,
+        bom_version: record.bom_version,
+        stages: record.stages,
+        bom_rows: record.bom_rows ?? [],
+        routing_steps: record.routing_steps ?? [],
+        has_backdrop: Boolean(record.backdrop_png),
+      };
+    });
+
+    app.post<{ Params: { ingestId: string }; Body: { job_id?: string; routing_steps?: unknown } }>(
+      "/api/v1/ingest/:ingestId/confirm",
+      async (req, reply) => {
+        const record = ingests.get(req.params.ingestId);
+        if (!record) {
+          return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+        }
+        const jobId = (req.body.job_id ?? "").trim();
+        const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
+        if (!jobId || !parsed.success) {
+          return reply.code(400).send({
+            error: "INVALID_CONFIRM",
+            code: "INVALID_CONFIRM",
+            message: jobId ? parsed.error?.message : "job_id is required",
+          });
+        }
+        if (!isPathSegment(jobId)) {
+          return reply.code(400).send(invalidIdentifier("job_id"));
+        }
+        if (record.stages.bom.state !== "done" || record.stages.model.state === "running") {
+          return reply.code(409).send({
+            error: "INGEST_NOT_READY",
+            code: "INGEST_NOT_READY",
+            message: "BOM must be parsed and the model stage must have finished before confirming",
+          });
+        }
+        if (jobs.has(jobId)) {
+          return reply.code(409).send({ error: "JOB_EXISTS", code: "JOB_EXISTS" });
+        }
+        const steps = parsed.data;
+        const seen = new Set<string>();
+        for (const step of steps) {
+          if (seen.has(step.op_code)) {
+            return reply
+              .code(422)
+              .send({ error: "DUPLICATE_OP_CODE", code: "DUPLICATE_OP_CODE", op_code: step.op_code });
+          }
+          seen.add(step.op_code);
+        }
+        let slices: OperationSliceDto[];
+        try {
+          slices = (await compileOperations(ingestCfg, record, steps)) as OperationSliceDto[];
+        } catch (err) {
+          if (err instanceof BomConservationError) {
+            return reply.code(422).send({ error: "BOM_CONSERVATION", code: "BOM_CONSERVATION", message: err.message });
+          }
+          throw err;
+        }
+        const byCode = new Map(steps.map((s) => [s.op_code, s]));
+        const result = createJob(
+          {
+            job_id: jobId,
+            product_code: record.product_code,
+            bom_version: record.bom_version,
+            backdrop_png: record.backdrop_png,
+          },
+          slices.map((slice) => {
+            const step = byCode.get(slice.op_code)!;
+            const { std, tools, mutual_checks, self_checks, notes, params } = step;
+            return {
+              slice,
+              op_name: step.op_name,
+              routing: { std, tools, mutual_checks, self_checks, notes, params },
+              routingSteps: step.steps,
+            };
+          }),
+        );
+        if (!result.ok) {
+          return reply.code(result.status).send(result.body);
+        }
+        return { job_id: jobId, operation_count: result.job.operations.size };
+      },
+    );
+  }
 
   app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
@@ -179,9 +405,18 @@ export async function buildOrchestratorServer(
       job_id: job.job_id,
       product_code: job.product_code,
       bom_version: job.bom_version,
+      has_backdrop: Boolean(job.backdrop_png),
       blockers: computeReleaseBlockers(job),
       operations: Array.from(job.operations.values()),
     };
+  });
+
+  app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/backdrop", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job?.backdrop_png) {
+      return reply.code(404).send({ error: "BACKDROP_NOT_FOUND" });
+    }
+    return reply.type("image/png").send(fs.createReadStream(job.backdrop_png));
   });
 
   app.patch<{
@@ -300,12 +535,51 @@ export async function buildOrchestratorServer(
         blockers,
       });
     }
+    const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
+    if (ingestCfg) {
+      const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
+      await exportWorkbook(
+        ingestCfg,
+        {
+          product_code: job.product_code,
+          bom_version: job.bom_version,
+          backdrop_png: job.backdrop_png,
+          canvas: BACKDROP_SIZE_PX,
+          operations: Array.from(job.operations.values()).map((st) => ({
+            op_code: st.slice.op_code,
+            sheet_name: st.slice.sheet_name,
+            op_name: st.op_name ?? st.slice.sheet_name,
+            is_critical_star: st.slice.is_critical_star,
+            active_parts: st.slice.active_parts,
+            routing: st.routing,
+            instructions_text: st.candidate.instructions_text,
+            callouts: st.candidate.callouts,
+            signoff: st.signoff,
+          })),
+        },
+        outPath,
+      );
+      job.xlsx_path = outPath;
+    }
     return {
       status: "released",
       job_id: job.job_id,
-      xlsx_filename: `${job.product_code}_SOP_${job.bom_version}.xlsx`,
+      xlsx_filename: xlsxFilename,
       pdf_filename: `${job.product_code}_SOP_${job.bom_version}.pdf`,
+      download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
     };
+  });
+
+  app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/download", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job?.xlsx_path) {
+      return reply.code(404).send({ error: "EXPORT_NOT_FOUND" });
+    }
+    const filename = path.basename(job.xlsx_path);
+    return reply
+      .header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`)
+      .type(XLSX_MIME)
+      .send(fs.createReadStream(job.xlsx_path));
   });
 
   return app;
