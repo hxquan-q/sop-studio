@@ -33,6 +33,7 @@ const ERROR_CODES: Record<string, string> = {
   JOB_EXISTS: "作业号已存在",
   INVALID_IDENTIFIER: "作业号、产品编码和 BOM 版本只能包含字母、数字、. _ -，且不能以 . 开头或结尾",
   DUPLICATE_OP_CODE: "工步号重复",
+  INVALID_ROUTING_STEPS: "工艺路线数据不完整，无法分配物料",
   JOB_NOT_FOUND: "找不到该作业，编排服务重启后需重新导入",
   OP_NOT_FOUND: "找不到该工步",
   BOTH_ENGINEER_SIGNATURES_REQUIRED: "需要同时填写工艺与质量工程师",

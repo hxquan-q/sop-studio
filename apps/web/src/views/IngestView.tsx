@@ -1,5 +1,5 @@
 import { Button, Callout, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
-import { Box, ChevronRight, FileSpreadsheet, Info, ListOrdered, RotateCcw, Search, X } from "lucide-react";
+import { Box, ChevronRight, FileSpreadsheet, Info, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import type { BomRow, IngestDetail, IngestStageName, RoutingStep } from "../lib/api";
@@ -235,13 +235,32 @@ function RoutingReview({
   onConfirmed: (jobId: string, firstOp: string | undefined) => void;
 }) {
   const confirmIngest = useWorkbenchStore((s) => s.confirmIngest);
+  const api = useWorkbenchStore((s) => s.api);
   const [jobId, setJobId] = useState(`${detail.product_code}-${detail.bom_version}`);
   const [confirming, setConfirming] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestError, setSuggestError] = useState("");
+  const [suggested, setSuggested] = useState<Array<{ code: string; name: string; op_code: string; reason: string }>>(
+    [],
+  );
+  const latestSteps = useRef(steps);
+  latestSteps.current = steps;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const audit = auditMaterials(detail.bom_rows, steps);
   const dup = duplicateCodes(steps);
   const blocker = confirmBlocker(detail, dup, steps.some((s) => !s.op_code.trim()));
   const canConfirm = !blocker && Boolean(jobId.trim());
+  const opCodesValid = dup.size === 0 && steps.every((s) => s.op_code.trim());
+  const shownSuggested = suggested.filter((s) =>
+    steps.some((st) => st.op_code.trim() === s.op_code && st.materials.some((m) => m.code.trim() === s.code.trim())),
+  );
 
   const patchStep = (idx: number, patch: Partial<RoutingStep>) =>
     setSteps(steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
@@ -250,6 +269,42 @@ function RoutingReview({
     const step = steps[idx];
     if (!step) return;
     patchStep(idx, { materials: [...step.materials, { code: row.part_code, name: row.bom_name, qty: row.qty }] });
+  }
+
+  async function suggestAssignments() {
+    if (!api) return;
+    const requested = steps;
+    setSuggesting(true);
+    setSuggestError("");
+    try {
+      const { assignments } = await api.suggestMaterialOps(ingestId, requested);
+      // Re-upload unmounts this view and edits replace `steps`; a late reply must not overwrite either.
+      if (!mounted.current) return;
+      if (latestSteps.current !== requested) {
+        setSuggestError("等待期间工艺路线已改动，请重新分配");
+        return;
+      }
+      const rows = new Map(audit.unreferenced.map((r) => [r.part_code.trim(), r]));
+      const added = new Map<string, RoutingStep["materials"]>();
+      const applied: typeof suggested = [];
+      for (const a of assignments) {
+        const row = rows.get(a.code);
+        if (!row) continue;
+        added.set(a.op_code, [...(added.get(a.op_code) ?? []), { code: row.part_code, name: row.bom_name, qty: row.qty }]);
+        applied.push({ code: row.part_code, name: row.bom_name, op_code: a.op_code, reason: a.reason });
+      }
+      if (applied.length === 0) {
+        setSuggestError("未得到可用建议，请手动指派");
+        return;
+      }
+      setSteps(requested.map((s) => ({ ...s, materials: [...s.materials, ...(added.get(s.op_code.trim()) ?? [])] })));
+      setSuggested((prev) => [...prev.filter((p) => !applied.some((a) => a.code === p.code)), ...applied]);
+    } catch (err) {
+      if (!mounted.current) return;
+      setSuggestError(translateError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      if (mounted.current) setSuggesting(false);
+    }
   }
 
   async function confirm(e: FormEvent) {
@@ -284,6 +339,20 @@ function RoutingReview({
             <div>
               <strong>{audit.unreferenced.length} 项 BOM 物料未被工艺路线引用</strong>
               ，需指派到工序，否则 BOM 守恒校验不通过。
+              <div className="audit-actions">
+                <Button
+                  size="small"
+                  variant="outline"
+                  color="neutral"
+                  loading={suggesting}
+                  disabled={!api || !opCodesValid || suggesting}
+                  leadingIcon={<Sparkles size={14} />}
+                  onClick={() => void suggestAssignments()}
+                >
+                  按工序智能分配
+                </Button>
+                {suggestError ? <span className="audit-error">{suggestError}</span> : null}
+              </div>
               <ul className="audit-list">
                 {audit.unreferenced.map((row) => (
                   <li key={row.part_code}>
@@ -305,6 +374,23 @@ function RoutingReview({
                         </option>
                       ))}
                     </select>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </Callout>
+        ) : null}
+        {shownSuggested.length > 0 ? (
+          <Callout type="success">
+            <div>
+              <strong>已按工序分配 {shownSuggested.length} 项物料</strong>，请逐项核对；不合适的在下表物料列移除后重新指派。
+              <ul className="audit-list">
+                {shownSuggested.map((s) => (
+                  <li key={s.code}>
+                    <span className="mono">{s.code}</span>
+                    <span className="audit-name">{s.name}</span>
+                    <span className="mono">→ {s.op_code}</span>
+                    <span className="audit-name">{s.reason}</span>
                   </li>
                 ))}
               </ul>

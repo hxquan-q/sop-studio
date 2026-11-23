@@ -148,6 +148,12 @@ export interface IngestUpload {
   bom: File;
 }
 
+export interface MaterialAssignment {
+  code: string;
+  op_code: string;
+  reason: string;
+}
+
 export interface ReleaseBlocked {
   status: 409;
   code: "RELEASE_GATE_LOCKED";
@@ -171,6 +177,8 @@ export interface ApiClient {
   readonly endpoint: RuntimeEndpoint;
   startIngest(upload: IngestUpload): Promise<{ ingest_id: string }>;
   getIngest(ingestId: string): Promise<IngestDetail>;
+  /// Pi suggests one operation per BOM material the given routing does not reference.
+  suggestMaterialOps(ingestId: string, routingSteps: RoutingStep[]): Promise<{ assignments: MaterialAssignment[] }>;
   confirmIngest(
     ingestId: string,
     body: { job_id: string; routing_steps: RoutingStep[] },
@@ -249,6 +257,11 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       return parse(res);
     },
     getIngest: (ingestId) => call(`/ingest/${encodeURIComponent(ingestId)}`),
+    suggestMaterialOps: (ingestId, routingSteps) =>
+      call(`/ingest/${encodeURIComponent(ingestId)}/assign-materials`, {
+        method: "POST",
+        body: JSON.stringify({ routing_steps: routingSteps }),
+      }),
     confirmIngest: (ingestId, body) =>
       call(`/ingest/${encodeURIComponent(ingestId)}/confirm`, { method: "POST", body: JSON.stringify(body) }),
     getJob: (jobId) => call(`/jobs/${encodeURIComponent(jobId)}`),

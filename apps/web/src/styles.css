@@ -825,6 +825,17 @@ code,
   color: var(--sop-ink-2);
 }
 
+.audit-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.audit-error {
+  color: var(--sop-danger);
+}
+
 .native-select {
   height: 30px;
   padding: 0 28px 0 10px;
