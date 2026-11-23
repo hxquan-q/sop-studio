@@ -161,7 +161,7 @@ function normalizeSpec(value: string): string {
 }
 
 export class SOPStepPostGuardrail {
-  /// `processParams` 是工艺路线的工艺参数栏，与作业步骤一起写入工位表，受控工艺值可出现在任一处。
+  /// `processParams` 是作业步骤以外可写受控工艺值的位置：本页工艺参数栏，以及续页所属前页的步骤与参数。
   evaluate(
     slice: OperationSliceDto,
     candidate: CandidateStepOutput,
@@ -204,7 +204,14 @@ export class SOPStepPostGuardrail {
     }
     const combinedLabel = `${slice.sheet_name} ${text}`;
     const spec = normalizeSpec([text, ...processParams].join("\n"));
-    if ((combinedLabel.includes("焊接") || combinedLabel.includes("烙铁")) &&
+    // 物料名里的“焊接”（如“镀铜焊接 调试辅料”）不代表本工步要焊接；只用钎焊机的工步按档位控温，不适用烙铁 430±20 ℃。
+    const processLabel = slice.active_parts.reduce(
+      (label, part) => label.split(part.bom_name).join(""),
+      combinedLabel,
+    );
+    const ironSoldering = processLabel.includes("烙铁") ||
+      (processLabel.includes("焊接") && !/钎焊|钳焊/.test(processLabel));
+    if (ironSoldering &&
         (!spec.includes("430±20") || !spec.includes("3-5s"))) {
       g2Reasons.push("Soldering step must specify controlled '430±20 ℃' and '3–5 s'");
     }

@@ -16,7 +16,7 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
-import { buildOrchestratorServer } from "../src/server";
+import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -241,6 +241,18 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     expect(blockedExport.statusCode).toBe(409);
     expect(blockedExport.json().code).toBe("RELEASE_GATE_LOCKED");
 
+    // 默认候选不再虚构焊接参数，A06★ 须写入真实的 430±20 ℃ / 3–5 s 才能过 G2
+    const editRes = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/jobs/job-gate-1/operations/A06%E2%98%85",
+      headers: { authorization: "Bearer secret-ephemeral-token-123456" },
+      payload: {
+        instructions_text:
+          "使用工装 JIG-1149-A06 定位，领用盘头螺钉M2.5x6 (GG110301001234) × 4 PCS，用 T8 批头按 7±0.5 kgf.cm 锁紧，430±20 ℃ 烙铁焊接抽头 3–5 s。",
+      },
+    });
+    expect(editRes.statusCode).toBe(200);
+
     // Sign off A06★ with process & quality engineers
     const signRes = await app.inject({
       method: "POST",
@@ -263,5 +275,55 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     expect(okExport.statusCode).toBe(200);
     expect(okExport.json().status).toBe("released");
     await app.close();
+  });
+
+  it("scopes the G2 soldering rule to iron soldering and lets continuation pages inherit specs", () => {
+    const guardrail = new SOPStepPostGuardrail();
+    const plain = (sheet_name: string, bom_name = "盖板"): OperationSliceDto => ({
+      ...SAMPLE_SLICE,
+      op_code: "X01",
+      sheet_name,
+      is_critical_star: false,
+      authorized_constraints: [],
+      active_parts: [{ ...SAMPLE_SLICE.active_parts[0]!, bom_name, bom_qty: 1 }],
+    });
+    const candidate = (instructions_text: string): CandidateStepOutput => ({
+      instructions_text,
+      callouts: [],
+      active_bboxes_px: [],
+      has_section_cut: false,
+      vlm_clarity_passed: true,
+    });
+
+    const brazing = guardrail.evaluate(plain("P04 钎焊盖板"), candidate("盖板 × 1 PCS，钎焊机焊接，钳焊机温度：(2或3档)。"));
+    expect(brazing.gates.G2.passed).toBe(true);
+
+    const material = guardrail.evaluate(plain("T01 调试", "调试辅料镀铜焊接"), candidate("调试辅料镀铜焊接 × 1 PCS 涂覆。"));
+    expect(material.gates.G2.passed).toBe(true);
+
+    const iron = guardrail.evaluate(plain("A06 焊接抽头"), candidate("盖板 × 1 PCS，烙铁温度：430℃±20。"));
+    expect(iron.gates.G2.reasons).toEqual(["Soldering step must specify controlled '430±20 ℃' and '3–5 s'"]);
+
+    const page = (op_name: string, instructions_text: string, params: string[] = []) => ({
+      op_name,
+      candidate: candidate(instructions_text),
+      routing: { params } as unknown as OperationRouting,
+    });
+    const pages = new Map([
+      ["T05-1", page("互调测试", "按 2×43 dBm 测试互调。", ["IM≥109 dBm"])],
+      ["T05-2", page("互调测试", "", ["续页参数"])],
+      ["T06-1", page("包装", "装箱。")],
+      ["T06-2", page("互调测试", "")],
+    ]);
+    expect(processSpecSources(pages, "T05-2")).toEqual(["续页参数", "按 2×43 dBm 测试互调。", "IM≥109 dBm"]);
+    expect(processSpecSources(pages, "T05-1")).toEqual(["IM≥109 dBm"]);
+    expect(processSpecSources(pages, "T06-2")).toEqual([]);
+
+    const continuation = guardrail.evaluate(
+      plain("T05-2 互调测试"),
+      candidate("盖板 × 1 PCS 复测。"),
+      processSpecSources(pages, "T05-2"),
+    );
+    expect(continuation.gates.G2.passed).toBe(true);
   });
 });

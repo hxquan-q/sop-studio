@@ -100,6 +100,28 @@ function invalidIdentifier(field: string) {
   };
 }
 
+const PAGE_CODE = /^(.+)-(\d+)$/;
+
+type PageContent = Pick<StoredOperationState, "op_name" | "candidate" | "routing">;
+
+/// SOP 一道工序排不下时分页（T05-1、T05-2），续页常只剩工具表，受控工艺值写在同名的前页上。
+export function processSpecSources(operations: ReadonlyMap<string, PageContent>, opCode: string): string[] {
+  const own = operations.get(opCode)!;
+  const sources = [...(own.routing?.params ?? [])];
+  const page = PAGE_CODE.exec(opCode);
+  if (!page || !own.op_name) {
+    return sources;
+  }
+  for (const [code, other] of operations) {
+    const otherPage = PAGE_CODE.exec(code);
+    if (otherPage && otherPage[1] === page[1] && Number(otherPage[2]) < Number(page[2]) &&
+        other.op_name === own.op_name) {
+      sources.push(other.candidate.instructions_text, ...(other.routing?.params ?? []));
+    }
+  }
+  return sources;
+}
+
 function synthesizeDefaultCandidate(slice: OperationSliceDto, routingSteps: string[] = []): CandidateStepOutput {
   const partClauses = slice.active_parts.map(
     (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.bom_qty)} ${p.unit}`,
@@ -108,15 +130,10 @@ function synthesizeDefaultCandidate(slice: OperationSliceDto, routingSteps: stri
     const bits = [c.driver_bit, c.torque_spec].filter(Boolean).join(" ");
     return bits ? `按 ${bits} 受控锁紧` : "";
   });
-  const extraSolder =
-    slice.sheet_name.includes("焊接") || slice.sheet_name.includes("烙铁")
-      ? "烙铁温度 430±20 ℃ 焊接 3–5 s 并干冰清洁。"
-      : "";
   const instructions = [
     slice.jig_codes.length > 0 ? `使用工装 ${slice.jig_codes.join(", ")} 定位，` : "",
     partClauses.length > 0 ? `领用并装配 ${partClauses.join("；")}，` : `执行工序 ${slice.sheet_name}，`,
     constraintClauses.filter(Boolean).join("，"),
-    extraSolder,
   ]
     .filter(Boolean)
     .join("");
@@ -199,24 +216,29 @@ export async function buildOrchestratorServer(
     if (jobs.has(meta.job_id)) {
       return { ok: false, status: 409, body: { error: "JOB_EXISTS", code: "JOB_EXISTS" } };
     }
-    const opMap = new Map<string, StoredOperationState>();
+    const pages = new Map<string, PageContent & { slice: OperationSliceDto }>();
     for (const seed of seeds) {
       const { slice } = seed;
-      if (opMap.has(slice.op_code)) {
+      if (pages.has(slice.op_code)) {
         return {
           ok: false,
           status: 422,
           body: { error: "DUPLICATE_OP_CODE", code: "DUPLICATE_OP_CODE", op_code: slice.op_code },
         };
       }
-      const candidate = synthesizeDefaultCandidate(slice, seed.routingSteps);
-      opMap.set(slice.op_code, {
+      pages.set(slice.op_code, {
         slice: structuredClone(slice),
-        candidate,
-        scorecard: guardrail.evaluate(slice, candidate, seed.routing?.params),
-        promptHistory: [],
+        candidate: synthesizeDefaultCandidate(slice, seed.routingSteps),
         op_name: seed.op_name,
         routing: seed.routing,
+      });
+    }
+    const opMap = new Map<string, StoredOperationState>();
+    for (const [code, page] of pages) {
+      opMap.set(code, {
+        ...page,
+        scorecard: guardrail.evaluate(page.slice, page.candidate, processSpecSources(pages, code)),
+        promptHistory: [],
       });
     }
     const job: StoredJobState = { ...meta, operations: opMap };
@@ -494,7 +516,10 @@ export async function buildOrchestratorServer(
       opState.candidate.callouts = req.body.callouts;
       opState.signoff = undefined;
     }
-    opState.scorecard = guardrail.evaluate(opState.slice, opState.candidate, opState.routing?.params);
+    // 续页的 G2 引用前页内容，前页改动后同名续页的结论随之变化。
+    for (const [code, state] of job.operations) {
+      state.scorecard = guardrail.evaluate(state.slice, state.candidate, processSpecSources(job.operations, code));
+    }
     if (!opState.scorecard.allPassed) {
       if (!opState.slice.quality_flags.includes("MANUAL_EDIT_GUARDRAIL_FAIL")) {
         opState.slice.quality_flags.push("MANUAL_EDIT_GUARDRAIL_FAIL");
