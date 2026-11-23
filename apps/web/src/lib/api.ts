@@ -187,6 +187,6 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
     signoff: (jobId, opCode, body) =>
       call(`${opPath(jobId, opCode)}/signoff`, { method: "POST", body: JSON.stringify(body) }),
     exportJob: (jobId) =>
-      call(`/jobs/${encodeURIComponent(jobId)}/export`, { method: "POST" }),
+      call(`/jobs/${encodeURIComponent(jobId)}/export`, { method: "POST", body: "{}" }),
   };
 }
