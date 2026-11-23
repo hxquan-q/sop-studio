@@ -271,7 +271,7 @@ export function ReviewView() {
             loading={busy}
             onClick={() => void runRelease()}
           >
-            导出 XLSX + PDF
+            导出 XLSX
           </Button>
           <span className="export-hint">{locked ? `还有 ${job.blockers.length} 项阻塞` : "门禁已清空，可以导出"}</span>
         </div>
@@ -283,7 +283,7 @@ export function ReviewView() {
             <span>
               已生成放行包：
               <span className="mono">
-                {lastRelease.package.xlsx_filename} · {lastRelease.package.pdf_filename}
+                {lastRelease.package.xlsx_filename}
               </span>
             </span>
             {lastRelease.package.download_url ? (

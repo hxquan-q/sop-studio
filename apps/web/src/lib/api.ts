@@ -98,7 +98,6 @@ export interface ReleasePackage {
   status: "released";
   job_id: string;
   xlsx_filename: string;
-  pdf_filename: string;
   download_url?: string;
 }
 

@@ -14,7 +14,7 @@ This file is a router: read the hard rules first, then load ONLY the spec and sk
 7. **Zero-History Step Slices**: LLM workers never read full BOMs or full STEP trees; spawn ephemeral 0-history workers conditioned solely on a validated `OperationSlice` (`< 6,000` input tokens) from `ProductGraph`.
 8. **Never Save Templates with `openpyxl`**: `openpyxl` strips all DrawingML shapes. Fill cells via `xltpl` and inject editable `<xdr:grpSp>` (`ellipse` + `wedgeRoundRectCallout`) into `xl/drawings/drawingN.xml` via `zipfile + lxml` with `0` leader-line crossings.
 9. **Same-Source Web + Tauri v2**: `apps/web` owns 100% of UI code via `RuntimeTransport`. In Tauri v2 (`apps/desktop-tauri`), JS uses `Command.sidecar("binaries/...")` while Rust uses bare filename `app.shell().sidecar("...")`.
-10. **Mandatory Human Release Gate**: Block final XLSX/PDF release (`HTTP 409`) whenever `quality_flags` is non-empty, `ambiguity_flag` is true, or any `★` critical station lacks engineer sign-off.
+10. **Mandatory Human Release Gate**: Block final XLSX release (`HTTP 409`) whenever `quality_flags` is non-empty, `ambiguity_flag` is true, or any `★` critical station lacks engineer sign-off.
 
 ## Task Routing Table (Read Before Coding)
 
