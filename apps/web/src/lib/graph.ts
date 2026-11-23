@@ -1,6 +1,9 @@
 /**
  * Flattens the orchestrator's `OperationSlice[]` into the node/edge model `/graph` draws.
  * Kept pure and free of React so the same projection can be asserted in tests.
+ *
+ * Each part sits in the lane of the operation where it first appears; only lanes that own at
+ * least one part are drawn, packed left to right in operation order.
  */
 import type { Edge, Node } from "@xyflow/react";
 import type { OperationSlice } from "./api";
@@ -14,16 +17,41 @@ export interface PartFlowNode extends Record<string, unknown> {
   op_codes: string[];
 }
 
-export interface ProductFlowModel {
-  nodes: Node<PartFlowNode>[];
-  edges: Edge[];
+export interface PartLane extends Record<string, unknown> {
+  op_code: string;
+  sheet_name: string;
+  is_critical_star: boolean;
+  part_count: number;
+  /** Distinct operations that use any of this lane's parts. */
+  op_count: number;
 }
 
-const NODE_X_GAP = 260;
-const NODE_Y_GAP = 120;
+export interface ProductFlowModel {
+  nodes: Array<Node<PartFlowNode> | Node<PartLane>>;
+  edges: Edge[];
+  /** Every non-empty lane, regardless of the filter, so the filter list stays stable. */
+  lanes: PartLane[];
+  partCount: number;
+}
 
-export function buildProductFlow(operations: OperationSlice[]): ProductFlowModel {
+export interface ProductFlowFilter {
+  hiddenLanes?: ReadonlySet<string>;
+  query?: string;
+}
+
+export const PART_NODE_WIDTH = 200;
+const LANE_WIDTH = 232;
+const LANE_GAP = 32;
+const LANE_HEADER = 76;
+const PART_NODE_PITCH = 112;
+const LANE_PADDING = 16;
+
+export function buildProductFlow(
+  operations: OperationSlice[],
+  filter: ProductFlowFilter = {},
+): ProductFlowModel {
   const parts = new Map<string, PartFlowNode>();
+  const firstLane = new Map<string, string>();
   const edges = new Map<string, Edge>();
 
   operations.forEach((slice) => {
@@ -43,6 +71,7 @@ export function buildProductFlow(operations: OperationSlice[]): ProductFlowModel
         occurrence_count: part.occurrences.length,
         op_codes: [slice.op_code],
       });
+      firstLane.set(part.part_code, slice.op_code);
     });
 
     slice.authorized_constraints.forEach((edge) => {
@@ -57,23 +86,58 @@ export function buildProductFlow(operations: OperationSlice[]): ProductFlowModel
     });
   });
 
-  const nodes: Node<PartFlowNode>[] = [];
-  const columns = new Map<number, number>();
-  parts.forEach((part) => {
-    const column = part.op_codes.length > 0 ? operations.findIndex((o) => o.op_code === part.op_codes[0]) : 0;
-    const row = columns.get(column) ?? 0;
-    columns.set(column, row + 1);
-    nodes.push({
-      id: part.part_code,
-      position: { x: Math.max(column, 0) * NODE_X_GAP, y: row * NODE_Y_GAP },
-      data: part,
+  const lanes: PartLane[] = [];
+  const laneParts = new Map<string, PartFlowNode[]>();
+  operations.forEach((slice) => {
+    const owned = Array.from(parts.values()).filter((p) => firstLane.get(p.part_code) === slice.op_code);
+    if (owned.length === 0) return;
+    laneParts.set(slice.op_code, owned);
+    lanes.push({
+      op_code: slice.op_code,
+      sheet_name: slice.sheet_name,
+      is_critical_star: slice.is_critical_star,
+      part_count: owned.length,
+      op_count: new Set(owned.flatMap((p) => p.op_codes)).size,
     });
   });
 
-  // Constraint edges may point at historical parts, which never become nodes (only
-  // active_parts do); ReactFlow drops such edges with a console error, so drop them here.
-  const keptEdges = Array.from(edges.values()).filter(
-    (e) => parts.has(e.source) && parts.has(e.target),
-  );
-  return { nodes, edges: keptEdges };
+  const query = filter.query?.trim().toLowerCase() ?? "";
+  const matches = (p: PartFlowNode) =>
+    query === "" || p.part_code.toLowerCase().includes(query) || p.bom_name.toLowerCase().includes(query);
+
+  const nodes: ProductFlowModel["nodes"] = [];
+  const shown = new Set<string>();
+  let column = 0;
+  lanes.forEach((lane) => {
+    if (filter.hiddenLanes?.has(lane.op_code)) return;
+    const visible = (laneParts.get(lane.op_code) ?? []).filter(matches);
+    if (visible.length === 0) return;
+    const x = column * (LANE_WIDTH + LANE_GAP);
+    column += 1;
+    nodes.push({
+      id: `lane:${lane.op_code}`,
+      type: "lane",
+      position: { x, y: 0 },
+      data: lane,
+      width: LANE_WIDTH,
+      height: LANE_HEADER + visible.length * PART_NODE_PITCH + LANE_PADDING,
+      selectable: false,
+      draggable: false,
+      zIndex: -1,
+    });
+    visible.forEach((part, row) => {
+      shown.add(part.part_code);
+      nodes.push({
+        id: part.part_code,
+        type: "part",
+        position: { x: x + (LANE_WIDTH - PART_NODE_WIDTH) / 2, y: LANE_HEADER + row * PART_NODE_PITCH },
+        data: part,
+      });
+    });
+  });
+
+  // Constraint edges may point at historical or filtered-out parts, which have no node here;
+  // ReactFlow drops such edges with a console error, so drop them first.
+  const keptEdges = Array.from(edges.values()).filter((e) => shown.has(e.source) && shown.has(e.target));
+  return { nodes, edges: keptEdges, lanes, partCount: parts.size };
 }

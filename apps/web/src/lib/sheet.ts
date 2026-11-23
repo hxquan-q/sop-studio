@@ -26,9 +26,15 @@ function cell(v: string | number | undefined): SopSheetCell | undefined {
   return v === undefined || v === "" ? undefined : { v };
 }
 
+/** The compiler's sheet_name repeats the op_code as a prefix ("P01-1 预制盖板一"); the UI shows the code separately. */
+export function opName({ op_code, sheet_name }: { op_code: string; sheet_name: string }): string {
+  const rest = sheet_name.startsWith(op_code) ? sheet_name.slice(op_code.length).trim() : sheet_name;
+  return rest.replace(/^★\s*/, "");
+}
+
 export function buildStepSheet(slice: OperationSlice, instructions: string): SopSheet {
   const rows: string[][] = [
-    [`${slice.op_code} ${slice.sheet_name}`],
+    [`${slice.op_code} ${opName(slice)}`],
     [`产品通道 ${slice.channel}${slice.is_critical_star ? " · ★ 关键工位" : ""}`],
     [
       slice.jig_codes.length > 0
@@ -95,9 +101,10 @@ export function readInstructions(rows: Array<Array<string | number | null>>): st
     .join("\n");
 }
 
-/** The inverse of {@link readInstructions} for the 5x1 merged range: at most 5 lines. */
+/**
+ * The inverse of {@link readInstructions} for the 5x1 merged range A4:A8: the whole text goes
+ * into the visible top-left cell, as {@link buildStepSheet} writes it; the covered cells are cleared.
+ */
 export function instructionRowsFor(text: string): Array<Array<string>> {
-  const lines = text.split("\n").slice(0, 5);
-  while (lines.length < 5) lines.push("");
-  return lines.map((line) => [line]);
+  return [[text], [""], [""], [""], [""]];
 }

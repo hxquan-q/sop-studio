@@ -1,19 +1,33 @@
-import { createUniver, LocaleType, type FUniver } from "@univerjs/presets";
+import { Button, IconButton, toastManager } from "@raystack/apsara";
+import { createUniver, defaultTheme, LocaleType, type FUniver } from "@univerjs/presets";
 import { UniverSheetsCorePreset } from "@univerjs/presets/preset-sheets-core";
 import zhCN from "@univerjs/presets/preset-sheets-core/locales/zh-CN";
 import "@univerjs/preset-sheets-core/lib/index.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Box, ChevronLeft, ChevronRight, Eye, EyeOff, Maximize, MousePointer2, PencilLine, ZoomIn, ZoomOut } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Circle, Layer, Line, Rect, Stage, Text } from "react-konva";
 import { useNavigate, useParams } from "react-router-dom";
+import { CHANNEL_LABEL, NoJob, opCodeLabel, opName, StarMark, StatusDot, StatusText } from "../components/opStatus";
 import type { CalloutPlacementDto } from "../lib/api";
-import { boxAttachPoint, clampRect, describeCallout, countLeaderCrossings } from "../lib/callout";
+import { boxAttachPoint, clampRect, countLeaderCrossings, describeCallout } from "../lib/callout";
 import { buildStepSheet, instructionRowsFor, readInstructions } from "../lib/sheet";
 import { toUniverWorkbook, valuesToRows } from "../lib/univerSheet";
 import { useWorkbenchStore } from "../store/workbench";
 
 const CANVAS_W = 720;
 const CANVAS_H = 560;
-const INSTRUCTION_RANGE = "A4:A8";
+/** readInstructions takes sheet rows from the top, so read from A1; the block itself is A4:A8. */
+const INSTRUCTION_READ_RANGE = "A1:A8";
+const INSTRUCTION_WRITE_RANGE = "A4:A8";
+
+const INK = "#1d1d1f";
+const ACCENT = "#1d5c8f";
+const ANCHOR = "#d93025";
+const FRAME = "#e5e5e2";
+
+const ZOOM_MIN = 0.4;
+const ZOOM_MAX = 2;
+const ZOOM_STEP = 0.1;
 
 function UniverSheet({ opCode }: { opCode: string }) {
   const operation = useWorkbenchStore((s) => s.operation(opCode));
@@ -23,7 +37,7 @@ function UniverSheet({ opCode }: { opCode: string }) {
   // The server text as last written into the sheet; used to tell unsaved local edits
   // (which must not be clobbered) from a fresh server text worth syncing in.
   const appliedTextRef = useRef<string | null>(null);
-  const [status, setStatus] = useState<string>("");
+  const [saving, setSaving] = useState(false);
 
   const sheet = useMemo(
     () => (operation ? buildStepSheet(operation.slice, operation.candidate.instructions_text) : null),
@@ -40,10 +54,17 @@ function UniverSheet({ opCode }: { opCode: string }) {
     const container = containerRef.current;
     const current = sheetRef.current;
     if (!container || !current) return;
+    // Univer keeps per-container DOM state and disposes asynchronously; under StrictMode the
+    // second mount would share the first instance's container and render blank. Give each
+    // mount its own host element and tear the old instance down after the new one exists.
+    const host = document.createElement("div");
+    host.className = "sheet-host";
+    container.appendChild(host);
     const { univer, univerAPI } = createUniver({
       locale: LocaleType.ZH_CN,
       locales: { [LocaleType.ZH_CN]: zhCN },
-      presets: [UniverSheetsCorePreset({ container: container.id })],
+      theme: defaultTheme,
+      presets: [UniverSheetsCorePreset({ container: host })],
     });
     apiRef.current = univerAPI;
     const workbook = toUniverWorkbook(current, `${current.name} ${opCode}`);
@@ -52,22 +73,29 @@ function UniverSheet({ opCode }: { opCode: string }) {
     return () => {
       apiRef.current = null;
       appliedTextRef.current = null;
-      univer.dispose();
+      setTimeout(() => {
+        univer.dispose();
+        host.remove();
+      }, 0);
     };
     // `ready` mounts the workbook as soon as this opCode's sheet exists; later identity
     // changes of `sheet` are handled by the text-sync effect below, not a remount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opCode, ready]);
 
+  function readSheetText(api: FUniver): string | null {
+    const values = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_READ_RANGE)?.getValues();
+    return values ? readInstructions(valuesToRows(values)) : null;
+  }
+
   // Sync a changed server text into the live workbook — unless the user has unsaved
   // edits in the instruction block, which win until they save.
   useEffect(() => {
     const api = apiRef.current;
     if (!api || serverText == null || serverText === appliedTextRef.current) return;
-    const range = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_RANGE);
+    const range = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_WRITE_RANGE);
     if (!range) return;
-    const current = readInstructions(valuesToRows(range.getValues()));
-    if (current !== appliedTextRef.current) return; // local unsaved edits present
+    if (readSheetText(api) !== appliedTextRef.current) return; // local unsaved edits present
     range.setValues(instructionRowsFor(serverText) as never);
     appliedTextRef.current = serverText;
   }, [serverText]);
@@ -75,35 +103,35 @@ function UniverSheet({ opCode }: { opCode: string }) {
   async function save() {
     const api = apiRef.current;
     if (!api) return;
-    const values = api.getActiveWorkbook()?.getActiveSheet()?.getRange(INSTRUCTION_RANGE)?.getValues();
-    if (!values) return;
-    const text = readInstructions(valuesToRows(values));
+    const text = readSheetText(api);
+    if (text == null) return;
+    setSaving(true);
     try {
       await updateInstructions(opCode, text);
       // The saved text is now both the sheet content and the server text, so the
       // sync effect must treat the range as clean again.
       appliedTextRef.current = text;
-      setStatus("已保存工步说明");
+      toastManager.add({ title: "工步说明已保存并重新校验", type: "success" });
     } catch {
-      setStatus("");
       // the store surfaced the failure on its error channel
+    } finally {
+      setSaving(false);
     }
   }
 
-  if (!operation) {
-    return <p className="app-hint">未找到工步 {opCode}。</p>;
-  }
-
   return (
-    <div className="studio-sheet">
-      <div id={`univer_${opCode.replace(/[^A-Za-z0-9]/g, "_")}`} ref={containerRef} className="sheet-mount" />
-      <div className="form-actions">
-        <button type="button" onClick={() => void save()}>
+    <section className="card studio-card">
+      <header className="card-head">
+        <h2 className="card-title">工步表</h2>
+      </header>
+      <div ref={containerRef} className="sheet-mount" />
+      <footer className="card-foot">
+        <span className="hint">双击单元格编辑，工步说明位于 A4:A8 合并区。</span>
+        <Button variant="outline" color="neutral" leadingIcon={<PencilLine size={16} />} loading={saving} onClick={() => void save()}>
           保存工步说明
-        </button>
-        {status ? <span className="app-hint">{status}</span> : null}
-      </div>
-    </div>
+        </Button>
+      </footer>
+    </section>
   );
 }
 
@@ -112,16 +140,30 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
   const updateCallouts = useWorkbenchStore((s) => s.updateCallouts);
   const [callouts, setCallouts] = useState<CalloutPlacementDto[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const frameRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setCallouts(operation ? operation.candidate.callouts.map((c) => ({ ...c })) : []);
   }, [operation]);
+
+  function fitZoom() {
+    const width = frameRef.current?.clientWidth;
+    if (!width) return;
+    setZoom(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, (width - 2) / CANVAS_W)));
+  }
+
+  useLayoutEffect(fitZoom, []);
 
   if (!operation) return null;
 
   const crossings = countLeaderCrossings(callouts);
   const activeBoxes = operation.candidate.active_bboxes_px;
   const selectedCallout = callouts.find((c) => c.id === selected);
+  const readout = selectedCallout ? describeCallout(selectedCallout) : null;
+  const changeZoom = (delta: number) =>
+    setZoom((z) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round((z + delta) * 10) / 10)));
 
   function move(id: string, dx: number, dy: number) {
     setCallouts((prev) =>
@@ -141,107 +183,176 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
     );
   }
 
+  function toggleVisible(id: string) {
+    setCallouts((prev) => prev.map((c) => (c.id === id ? { ...c, visible: !c.visible } : c)));
+  }
+
+  async function save() {
+    setSaving(true);
+    try {
+      await updateCallouts(opCode, callouts);
+      if (!useWorkbenchStore.getState().error) toastManager.add({ title: "标注已保存并重新校验", type: "success" });
+    } catch {
+      // the store surfaced the failure on its error channel
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
-    <div className="studio-callouts">
-      <Stage width={CANVAS_W} height={CANVAS_H}>
-        <Layer>
-          <Rect x={0} y={0} width={CANVAS_W} height={CANVAS_H} fill="#f8fafc" stroke="#cbd5e1" />
-          {activeBoxes.map((box, i) => (
+    <section className="card studio-card">
+      <header className="card-head">
+        <h2 className="card-title">标注排版</h2>
+        <div className="card-actions">
+          <span className={`pill ${crossings > 0 ? "pill-danger" : "pill-success"}`}>
+            <span className="pill-dot" aria-hidden />
+            引线交叉 {crossings} 处
+          </span>
+          <Button disabled={crossings > 0} loading={saving} onClick={() => void save()}>
+            保存标注
+          </Button>
+        </div>
+      </header>
+      <div className="toolbar" role="toolbar" aria-label="标注工具">
+        <div className="toolbar-group">
+          <IconButton size={3} aria-label="选择并拖动标注" aria-pressed data-active>
+            <MousePointer2 size={17} />
+          </IconButton>
+          <IconButton
+            size={3}
+            aria-label={selectedCallout?.visible === false ? "显示选中标注" : "隐藏选中标注"}
+            disabled={!selectedCallout}
+            onClick={() => selectedCallout && toggleVisible(selectedCallout.id)}
+          >
+            {selectedCallout?.visible === false ? <Eye size={17} /> : <EyeOff size={17} />}
+          </IconButton>
+        </div>
+        <span className="toolbar-divider" aria-hidden />
+        <div className="toolbar-group">
+          <IconButton size={3} aria-label="缩小" disabled={zoom <= ZOOM_MIN} onClick={() => changeZoom(-ZOOM_STEP)}>
+            <ZoomOut size={17} />
+          </IconButton>
+          <span className="toolbar-zoom">{Math.round(zoom * 100)}%</span>
+          <IconButton size={3} aria-label="放大" disabled={zoom >= ZOOM_MAX} onClick={() => changeZoom(ZOOM_STEP)}>
+            <ZoomIn size={17} />
+          </IconButton>
+          <IconButton size={3} aria-label="适配宽度" onClick={fitZoom}>
+            <Maximize size={17} />
+          </IconButton>
+        </div>
+      </div>
+      <div ref={frameRef} className="canvas-frame">
+        <Stage width={CANVAS_W * zoom} height={CANVAS_H * zoom} scaleX={zoom} scaleY={zoom}>
+          <Layer>
             <Rect
-              key={`active_${i}`}
-              x={box[0]}
-              y={box[1]}
-              width={box[2] - box[0]}
-              height={box[3] - box[1]}
-              stroke="#0ea5e9"
-              dash={[6, 4]}
+              x={0}
+              y={0}
+              width={CANVAS_W}
+              height={CANVAS_H}
+              fill="#ffffff"
+              stroke={FRAME}
+              onMouseDown={() => setSelected(null)}
             />
-          ))}
-          {callouts
-            .filter((c) => c.visible)
-            .map((c) => {
-              const box = clampRect(c.box_rect_px);
-              const attach = boxAttachPoint(c.anchor_px, box);
-              const isSelected = selected === c.id;
-              return (
-                <Line
-                  key={`leader_${c.id}`}
-                  points={[c.anchor_px[0], c.anchor_px[1], attach[0], attach[1]]}
-                  stroke={isSelected ? "#e11d48" : "#334155"}
-                  strokeWidth={isSelected ? 2 : 1}
-                />
-              );
-            })}
-          {callouts.map((c) => {
-            const isSelected = selected === c.id;
-            const box = clampRect(c.box_rect_px);
-            return (
+            {activeBoxes.map((box, i) => (
               <Rect
-                key={`box_${c.id}`}
+                key={`active_${i}`}
                 x={box[0]}
                 y={box[1]}
                 width={box[2] - box[0]}
                 height={box[3] - box[1]}
-                stroke={isSelected ? "#e11d48" : "#1e293b"}
-                strokeWidth={isSelected ? 2 : 1}
-                fill="rgba(255,255,255,0.9)"
-                draggable
-                onMouseDown={() => setSelected(c.id)}
-                onDragEnd={(e) => move(c.id, e.target.x() - box[0], e.target.y() - box[1])}
-              />
-            );
-          })}
-          {callouts.map((c) => {
-            const box = clampRect(c.box_rect_px);
-            return (
-              <Text
-                key={`label_${c.id}`}
-                x={box[0] + 6}
-                y={box[1] + 6}
-                text={c.label}
-                fontSize={12}
-                fill="#0f172a"
-                listening={false}
-              />
-            );
-          })}
-          {callouts
-            .filter((c) => c.visible)
-            .map((c) => (
-              <Circle
-                key={`anchor_${c.id}`}
-                x={c.anchor_px[0]}
-                y={c.anchor_px[1]}
-                radius={6}
-                stroke="#e11d48"
-                strokeWidth={2}
+                stroke={ACCENT}
+                strokeWidth={1.25}
+                dash={[6, 4]}
                 listening={false}
               />
             ))}
-        </Layer>
-      </Stage>
-      <div className="callout-readouts">
-        <p>
-          引线交叉 <strong className={crossings > 0 ? "app-error" : undefined}>{crossings}</strong> 处
-        </p>
-        {selectedCallout ? (
-          <p>
-            {selectedCallout.id} · adj1{" "}
-            {describeCallout(selectedCallout).adj1} · adj2 {describeCallout(selectedCallout).adj2} ·{" "}
-            x {describeCallout(selectedCallout).emu.x} EMU / y {describeCallout(selectedCallout).emu.y} EMU
-          </p>
-        ) : (
-          <p className="app-hint">拖动标注框以调整位置，选中后显示 adj/EMU 读数。</p>
-        )}
-        <button
-          type="button"
-          disabled={crossings > 0}
-          onClick={() => void updateCallouts(opCode, callouts)}
-        >
-          保存标注
-        </button>
+            {callouts
+              .filter((c) => c.visible)
+              .map((c) => {
+                const box = clampRect(c.box_rect_px);
+                const attach = boxAttachPoint(c.anchor_px, box);
+                const isSelected = selected === c.id;
+                return (
+                  <Line
+                    key={`leader_${c.id}`}
+                    points={[c.anchor_px[0], c.anchor_px[1], attach[0], attach[1]]}
+                    stroke={isSelected ? ACCENT : INK}
+                    strokeWidth={isSelected ? 2 : 1}
+                    listening={false}
+                  />
+                );
+              })}
+            {callouts.map((c) => {
+              const isSelected = selected === c.id;
+              const box = clampRect(c.box_rect_px);
+              return (
+                <Rect
+                  key={`box_${c.id}`}
+                  x={box[0]}
+                  y={box[1]}
+                  width={box[2] - box[0]}
+                  height={box[3] - box[1]}
+                  stroke={isSelected ? ACCENT : INK}
+                  strokeWidth={isSelected ? 2 : 1}
+                  cornerRadius={4}
+                  fill="#ffffff"
+                  opacity={c.visible ? 1 : 0.35}
+                  draggable
+                  onMouseDown={() => setSelected(c.id)}
+                  onDragEnd={(e) => move(c.id, e.target.x() - box[0], e.target.y() - box[1])}
+                />
+              );
+            })}
+            {callouts.map((c) => {
+              const box = clampRect(c.box_rect_px);
+              return (
+                <Text
+                  key={`label_${c.id}`}
+                  x={box[0] + 8}
+                  y={box[1] + 6}
+                  text={c.label}
+                  fontSize={13}
+                  fontFamily="-apple-system, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif"
+                  fill={INK}
+                  opacity={c.visible ? 1 : 0.35}
+                  listening={false}
+                />
+              );
+            })}
+            {callouts
+              .filter((c) => c.visible)
+              .map((c) => (
+                <Circle
+                  key={`anchor_${c.id}`}
+                  x={c.anchor_px[0]}
+                  y={c.anchor_px[1]}
+                  radius={4.5}
+                  fill="#ffffff"
+                  stroke={ANCHOR}
+                  strokeWidth={1.5}
+                  listening={false}
+                />
+              ))}
+          </Layer>
+        </Stage>
       </div>
-    </div>
+      <footer className="callout-readout">
+        {selectedCallout && readout ? (
+          <>
+            <span className="mono">{selectedCallout.id}</span>
+            {selectedCallout.visible || operation.candidate.has_section_cut ? null : (
+              <span className="readout-warn">已隐藏 · 无剖切视图，G3 将不通过</span>
+            )}
+            <span>adj1 {readout.adj1}</span>
+            <span>adj2 {readout.adj2}</span>
+            <span>x {readout.emu.x} EMU</span>
+            <span>y {readout.emu.y} EMU</span>
+          </>
+        ) : (
+          <span className="hint">拖动标注框调整位置；选中后显示 adj 与 EMU 读数。虚线框为本工步新装零件。</span>
+        )}
+      </footer>
+    </section>
   );
 }
 
@@ -249,58 +360,98 @@ export function StudioView() {
   const params = useParams();
   const navigate = useNavigate();
   const job = useWorkbenchStore((s) => s.job);
-  const opCode = params.opCode ?? job?.operations[0]?.slice.op_code;
 
-  const operations = useMemo(
-    () => job?.operations.map((o) => o.slice) ?? [],
-    [job],
-  );
+  if (!job) return <NoJob />;
 
-  if (!job) {
-    return (
-      <section>
-        <h2>工步工作台</h2>
-        <p className="app-hint">尚未载入作业，请先在「导入」页创建或载入。</p>
-      </section>
-    );
-  }
-
+  const operations = job.operations;
+  const opCode = params.opCode ?? operations[0]?.slice.op_code;
   if (!opCode) {
     return (
-      <section>
-        <h2>工步工作台</h2>
-        <p className="app-hint">该作业没有工步切片。</p>
-      </section>
+      <div className="page">
+        <p className="hint">该作业没有工步切片。</p>
+      </div>
     );
   }
 
-  const current = job.operations.find((o) => o.slice.op_code === opCode);
+  const index = operations.findIndex((o) => o.slice.op_code === opCode);
+  const current = operations[index];
+  const go = (code: string) => navigate(`/studio/${encodeURIComponent(code)}`);
+  const prev = operations[index - 1]?.slice.op_code;
+  const next = operations[index + 1]?.slice.op_code;
 
   return (
-    <section>
-      <h2>
-        工步 {opCode}
-        {current?.slice.is_critical_star ? " ★" : ""}
-      </h2>
-      <div className="op-tabs">
-        {operations.map((slice) => (
-          <button
-            key={slice.op_code}
-            type="button"
-            className={slice.op_code === opCode ? "active" : undefined}
-            onClick={() => navigate(`/studio/${encodeURIComponent(slice.op_code)}`)}
-          >
-            {slice.op_code}
-          </button>
-        ))}
+    <div className="page studio">
+      <nav className="card op-rail" aria-label="工步导航">
+        <h2 className="card-title op-rail-title">工步导航</h2>
+        <ol className="op-rail-list">
+          {operations.map((op) => {
+            const code = op.slice.op_code;
+            return (
+              <li key={code}>
+                <button
+                  type="button"
+                  className="op-rail-item"
+                  aria-current={code === opCode ? "step" : undefined}
+                  onClick={() => go(code)}
+                >
+                  <StatusDot op={op} />
+                  <span className="op-rail-text">
+                    <span className="op-rail-code">
+                      {opCodeLabel(code)}
+                      {op.slice.is_critical_star ? <StarMark /> : null}
+                    </span>
+                    <span className="op-rail-name">{opName(op.slice)}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+
+      <div className="studio-main">
+        <header className="studio-head">
+          <div className="studio-title">
+            <h1 className="page-title">
+              {opCode ? opCodeLabel(opCode) : null} {current ? opName(current.slice) : "未找到该工步"}
+            </h1>
+            {current ? (
+              <div className="studio-tags">
+                {current.slice.is_critical_star ? (
+                  <span className="chip chip-star">
+                    <StarMark />
+                    关键工位
+                  </span>
+                ) : null}
+                <span className="chip">
+                  <Box size={15} strokeWidth={1.6} aria-hidden />
+                  {CHANNEL_LABEL[current.slice.channel] ?? current.slice.channel}
+                </span>
+                <span className="chip">
+                  <StatusText op={current} />
+                </span>
+              </div>
+            ) : null}
+          </div>
+          <div className="studio-nav">
+            <Button variant="outline" color="neutral" leadingIcon={<ChevronLeft size={16} />} disabled={!prev} onClick={() => prev && go(prev)}>
+              上一步
+            </Button>
+            <Button variant="outline" color="neutral" trailingIcon={<ChevronRight size={16} />} disabled={!next} onClick={() => next && go(next)}>
+              下一步
+            </Button>
+          </div>
+        </header>
+
+        {current ? (
+          <div className="studio-panels">
+            <UniverSheet key={`sheet_${opCode}`} opCode={opCode} />
+            <CalloutCanvas key={`callouts_${opCode}`} opCode={opCode} />
+          </div>
+        ) : (
+          <p className="hint">当前作业里没有工步 {opCode}，请从左侧工步导航选择。</p>
+        )}
       </div>
-      <div className="studio-grid">
-        <UniverSheet opCode={opCode} />
-        <CalloutCanvas opCode={opCode} />
-      </div>
-      <p className="app-hint">
-        3D 视口需先为 <code>apps/sop-viewport-web</code> 生成 wasm-bindgen glue，本页暂不挂载。
-      </p>
-    </section>
+    </div>
   );
 }

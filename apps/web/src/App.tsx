@@ -1,5 +1,8 @@
+import { Callout, Spinner } from "@raystack/apsara";
+import { CircleCheck, Download, Image, Layers, Network, type LucideIcon } from "lucide-react";
 import { useEffect } from "react";
-import { NavLink, Route, Routes } from "react-router-dom";
+import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { translateError } from "./lib/messages";
 import { useWorkbenchStore } from "./store/workbench";
 import { AssetsView } from "./views/AssetsView";
 import { GraphView } from "./views/GraphView";
@@ -7,59 +10,119 @@ import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
 import { StudioView } from "./views/StudioView";
 
-const BASE_NAV = [
-  { to: "/ingest", label: "导入" },
-  { to: "/graph", label: "产品图谱" },
-  { to: "/review", label: "审核放行" },
-  { to: "/assets", label: "素材" },
-];
+function JobSummary() {
+  const job = useWorkbenchStore((s) => s.job);
+  const loading = useWorkbenchStore((s) => s.loading);
+  return (
+    <div className="job-summary">
+      {job ? (
+        <>
+          <span className="job-summary-id">{job.job_id}</span>
+          <span className="job-summary-sep" aria-hidden>·</span>
+          <span>BOM {job.bom_version}</span>
+          <span className="job-summary-sep" aria-hidden>·</span>
+          <span>{job.operations.length} 道工步</span>
+          <span className="job-summary-divider" aria-hidden />
+          {job.blockers.length === 0 ? (
+            <span className="pill pill-success">放行门禁已清空</span>
+          ) : (
+            <span className="pill pill-warning">待处理 {job.blockers.length} 项</span>
+          )}
+        </>
+      ) : (
+        <span className="job-summary-empty">未打开作业</span>
+      )}
+      {loading ? <Spinner size={2} /> : null}
+    </div>
+  );
+}
+
+interface NavItem {
+  to: string;
+  section: string;
+  label: string;
+  Icon: LucideIcon;
+}
 
 export function AppShell() {
   const boot = useWorkbenchStore((s) => s.boot);
   const endpoint = useWorkbenchStore((s) => s.endpoint);
   const job = useWorkbenchStore((s) => s.job);
   const error = useWorkbenchStore((s) => s.error);
+  const location = useLocation();
 
   useEffect(() => {
     void boot();
   }, [boot]);
 
   const firstOp = job?.operations[0]?.slice.op_code;
+  const section = `/${location.pathname.split("/")[1] || "ingest"}`;
+
+  const items: NavItem[] = [
+    { to: "/ingest", section: "/ingest", label: "导入", Icon: Download },
+    { to: "/graph", section: "/graph", label: "产品图谱", Icon: Network },
+    {
+      to: firstOp ? `/studio/${encodeURIComponent(firstOp)}` : "/studio",
+      section: "/studio",
+      label: "工步工作台",
+      Icon: Layers,
+    },
+    { to: "/review", section: "/review", label: "审核放行", Icon: CircleCheck },
+    { to: "/assets", section: "/assets", label: "素材", Icon: Image },
+  ];
 
   return (
-    <div className="app-shell">
-      <aside className="app-nav">
-        <h1>SOP Studio</h1>
-        <nav>
-          {BASE_NAV.slice(0, 2).map((item) => (
-            <NavLink key={item.to} to={item.to}>
-              {item.label}
-            </NavLink>
-          ))}
-          <NavLink to={firstOp ? `/studio/${encodeURIComponent(firstOp)}` : "/studio"}>工步工作台</NavLink>
-          {BASE_NAV.slice(2).map((item) => (
-            <NavLink key={item.to} to={item.to}>
-              {item.label}
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <img className="brand-mark" src="/favicon.svg" width={28} height={28} alt="" />
+          <span className="brand-name">SOP Studio</span>
+        </div>
+        <nav className="nav" aria-label="主导航">
+          {items.map(({ to, section: key, label, Icon }) => (
+            <NavLink
+              key={key}
+              to={to}
+              className="nav-item"
+              aria-current={section === key ? "page" : undefined}
+              data-active={section === key || undefined}
+            >
+              <Icon size={20} strokeWidth={1.6} aria-hidden />
+              <span>{label}</span>
             </NavLink>
           ))}
         </nav>
-        <p className="app-hint">
-          {endpoint ? `通道 ${endpoint.mode}` : "正在连接运行时…"}
-          {job ? ` · 作业 ${job.job_id}` : ""}
-        </p>
-        {error ? <p className="app-error">{error}</p> : null}
       </aside>
-      <main className="app-main">
-        <Routes>
-          <Route path="/ingest" element={<IngestView />} />
-          <Route path="/graph" element={<GraphView />} />
-          <Route path="/studio" element={<StudioView />} />
-          <Route path="/studio/:opCode" element={<StudioView />} />
-          <Route path="/review" element={<ReviewView />} />
-          <Route path="/assets" element={<AssetsView />} />
-          <Route path="*" element={<IngestView />} />
-        </Routes>
-      </main>
+      <div className="main">
+        <header className="topbar">
+          <JobSummary />
+          <span className="runtime">
+            <span className={`runtime-dot${endpoint ? " is-ready" : ""}`} aria-hidden />
+            {endpoint ? endpoint.mode : "正在连接"}
+          </span>
+        </header>
+        {error ? (
+          <Callout
+            className="error-banner"
+            type="alert"
+            dismissible
+            onDismiss={() => useWorkbenchStore.setState({ error: null })}
+          >
+            {translateError(error)}
+          </Callout>
+        ) : null}
+        <main className="content">
+          <Routes>
+            <Route path="/ingest" element={<IngestView />} />
+            <Route path="/graph" element={<GraphView />} />
+            <Route path="/studio" element={<StudioView />} />
+            <Route path="/studio/:opCode" element={<StudioView />} />
+            <Route path="/review" element={<ReviewView />} />
+            <Route path="/assets" element={<AssetsView />} />
+            <Route path="*" element={<IngestView />} />
+          </Routes>
+        </main>
+      </div>
     </div>
   );
 }
