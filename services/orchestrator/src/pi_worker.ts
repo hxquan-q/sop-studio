@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   SessionManager,
-  VERSION as PI_SDK_VERSION,
+  VERSION as SDK_VERSION,
   type CreateAgentSessionOptions,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -12,6 +12,12 @@ import {
   type GuardrailScorecard,
   type OperationSliceDto,
 } from "./guardrails";
+
+// SDK 的 VERSION 取自 __dirname 最近的 package.json；单文件 SEA 里那是应用自己的 package.json，
+// 因此打包脚本注入它实际打包的 SDK 版本，未注入时（直接跑源码）回退到 SDK 导出的值。
+declare const __PI_SDK_VERSION__: string | undefined;
+const PI_SDK_VERSION =
+  typeof __PI_SDK_VERSION__ === "string" ? __PI_SDK_VERSION__ : SDK_VERSION;
 
 export class ForbiddenToolError extends Error {
   constructor(public readonly toolName: string) {

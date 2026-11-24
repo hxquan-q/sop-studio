@@ -73,6 +73,34 @@ async function stageOrchestrator(triple) {
   const dest = path.join(BINARIES, `sop-orchestrator-${triple}${exeSuffix(triple)}`);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-sea-"));
   try {
+    // The SDK derives its VERSION from the package.json next to `__dirname`, which inside a SEA
+    // bundle is the app's own; inject the version of the SDK this bundle actually contains.
+    // Walk node_modules like Node's own resolver so pnpm symlinks, hoisting and a deployed
+    // workspace all work; the package's exports map rejects the "/package.json" subpath.
+    let piSdkRoot;
+    for (
+      let dir = path.join(ROOT, "services", "orchestrator");
+      ;
+      dir = path.dirname(dir)
+    ) {
+      const candidate = path.join(
+        dir,
+        "node_modules",
+        "@earendil-works",
+        "pi-coding-agent",
+      );
+      if (fs.existsSync(path.join(candidate, "package.json"))) {
+        piSdkRoot = candidate;
+        break;
+      }
+      if (path.dirname(dir) === dir) {
+        throw new Error("@earendil-works/pi-coding-agent is not installed under services/orchestrator");
+      }
+    }
+    const piSdkVersion = JSON.parse(
+      fs.readFileSync(path.join(piSdkRoot, "package.json"), "utf8"),
+    ).version;
+
     const bundlePath = path.join(scratch, "orchestrator.cjs");
     await esbuild.build({
       entryPoints: [path.join(ROOT, "services", "orchestrator", "src", "index.ts")],
@@ -83,7 +111,10 @@ async function stageOrchestrator(triple) {
       target: "node22",
       // The dependency tree reads `import.meta.url` at load; SEA runs the entry as CommonJS, which
       // has no `import.meta`, so it is replaced by a value derived from `__filename`.
-      define: { "import.meta.url": "__IMPORT_META_URL__" },
+      define: {
+        "import.meta.url": "__IMPORT_META_URL__",
+        __PI_SDK_VERSION__: JSON.stringify(piSdkVersion),
+      },
       banner: { js: 'const __IMPORT_META_URL__ = require("node:url").pathToFileURL(__filename).href;' },
       logLevel: "warning",
     });
