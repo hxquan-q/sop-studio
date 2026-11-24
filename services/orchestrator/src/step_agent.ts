@@ -219,6 +219,15 @@ export interface PiStepAgentOptions {
   resolveModel?: () => Promise<StepModelSource | undefined>;
 }
 
+/// 本机 magpie 网关偶发返回空内容（实测 5 次生成中 2 次为空），仅在完全为空时重试一次。
+async function promptNonEmpty(run: () => Promise<string>): Promise<string> {
+  const reply = await run();
+  if (reply.trim()) return reply;
+  const retried = await run();
+  if (retried.trim()) return retried;
+  throw new AgentReplyError("EMPTY_REPLY_AFTER_RETRY");
+}
+
 /// 内置 Pi：每次调用一个无工具、内存会话的进程内 Pi。
 export function createPiStepAgent(scratchDir: string, options: PiStepAgentOptions = {}): StepAgent {
   fs.mkdirSync(scratchDir, { recursive: true });
@@ -236,26 +245,32 @@ export function createPiStepAgent(scratchDir: string, options: PiStepAgentOption
   };
 
   const author = (ctx: StepContext, feedback: string[], hooks: StreamHooks = {}) => {
-    const stream = hooks.onDelta ? new JsonFieldStream("instructions_text", hooks.onDelta) : undefined;
     return call(async (promptOpts) => {
-      const reply = await promptOnce(
-        SYSTEM_PROMPT,
-        buildAuthorPrompt(ctx, feedback),
-        scratchDir,
-        { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+      // 每次实际调用都用新的流状态，重试时不会把上一段的 buffer 拼接进来。
+      const stream = hooks.onDelta ? new JsonFieldStream("instructions_text", hooks.onDelta) : undefined;
+      const reply = await promptNonEmpty(() =>
+        promptOnce(
+          SYSTEM_PROMPT,
+          buildAuthorPrompt(ctx, feedback),
+          scratchDir,
+          { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+        ),
       );
       return parseReply(reply, AuthorReplySchema).instructions_text;
     }, hooks);
   };
 
   const chat = (ctx: StepContext, history: ChatTurn[], message: string, hooks: StreamHooks = {}) => {
-    const stream = hooks.onDelta ? new JsonFieldStream("reply", hooks.onDelta) : undefined;
     return call(async (promptOpts) => {
-      const reply = await promptOnce(
-        SYSTEM_PROMPT,
-        buildChatPrompt(ctx, history, message),
-        scratchDir,
-        { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+      // 同上：重试各自独立计数已推送的字段内容。
+      const stream = hooks.onDelta ? new JsonFieldStream("reply", hooks.onDelta) : undefined;
+      const reply = await promptNonEmpty(() =>
+        promptOnce(
+          SYSTEM_PROMPT,
+          buildChatPrompt(ctx, history, message),
+          scratchDir,
+          { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+        ),
       );
       const parsed = parseReply(reply, ChatReplySchema);
       return { reply: parsed.reply, instructions_text: parsed.instructions_text ?? undefined };
