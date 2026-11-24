@@ -106,7 +106,7 @@ export function ChatBubble({
 
 export function StreamingBubble({ text }: { text: string }) {
   return (
-    <li className="chat-msg chat-msg-assistant chat-streaming">
+    <li className="chat-msg chat-msg-assistant chat-streaming" aria-live="off">
       <p className="chat-text">
         {text}
         <span className="chat-cursor" aria-hidden />

@@ -130,7 +130,14 @@ export function ChatView() {
           </p>
         ) : null}
 
-        <ol ref={logRef} className="chat-log chat-thread-log">
+        <ol
+          ref={logRef}
+          className="chat-log chat-thread-log"
+          role="log"
+          aria-live="polite"
+          aria-label="对话记录"
+          aria-busy={busy}
+        >
           {messageCount === 0 && !pending ? (
             <li className="chat-empty hint">
               针对本工步提问或提出修改，例如“补一条焊点目检”。助手只看本工步的物料、工装和工艺路线；给出修改稿时会先过 G1–G4

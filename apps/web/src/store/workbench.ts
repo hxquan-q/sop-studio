@@ -219,6 +219,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   loadModels: async (refresh = false) => {
+    // 子路由的 effect 会先于 AppShell 的 boot() 执行；这里等运行时就绪再取目录。
+    if (!get().api) await get().boot();
     const { api } = get();
     if (!api) throw new Error("runtime transport is not ready");
     set({ modelsLoading: true });

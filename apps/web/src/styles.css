@@ -263,9 +263,20 @@ code,
   align-items: center;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
   font-size: 15px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.job-summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.job-summary > .pill {
+  flex: none;
 }
 
 .job-summary-id {
@@ -291,6 +302,7 @@ code,
 .runtime {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 8px;
   color: var(--sop-ink-2);
   font-size: 13px;
@@ -1765,11 +1777,18 @@ code,
 }
 
 .table-card {
-  overflow: hidden;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
 }
 
 .table-card table {
   width: 100%;
+  min-width: 720px;
+}
+
+.routing-table table {
+  min-width: 0;
 }
 
 .table-card th {
@@ -2129,7 +2148,8 @@ code,
   gap: 20px;
   max-width: none;
   height: calc(100vh - var(--sop-topbar-h) - 48px);
-  min-height: 520px;
+  height: calc(100dvh - var(--sop-topbar-h) - 48px);
+  min-height: min(520px, calc(100dvh - var(--sop-topbar-h) - 48px));
 }
 
 .chat-sessions {
@@ -2377,12 +2397,18 @@ code,
   overflow-wrap: anywhere;
 }
 
-.provider-list {
-  padding: 6px 22px 18px;
+.settings-catalog-tools {
+  padding: 14px 22px 0;
 }
 
-.provider-item {
-  padding: 12px 0;
+.settings-catalog-tools .select {
+  max-width: 360px;
+}
+
+.provider-list {
+  max-height: 440px;
+  padding: 6px 22px 18px;
+  overflow-y: auto;
 }
 
 .provider-item + .provider-item {
@@ -2394,6 +2420,33 @@ code,
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 12px;
+  padding: 12px 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.provider-head::-webkit-details-marker {
+  display: none;
+}
+
+.provider-head:hover .provider-name {
+  color: var(--sop-accent);
+}
+
+.provider-caret {
+  flex: none;
+  color: var(--sop-muted);
+  transition: transform 150ms ease;
+}
+
+.provider-item[open] > .provider-head .provider-caret {
+  transform: rotate(90deg);
+}
+
+.provider-count {
+  margin-left: auto;
+  color: var(--sop-muted);
+  font-size: 12.5px;
 }
 
 .provider-name {
@@ -2408,10 +2461,19 @@ code,
 }
 
 .provider-models {
-  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 0 14px 27px;
+}
+
+.provider-model {
+  padding: 3px 8px;
+  border: 1px solid var(--sop-line);
+  border-radius: 6px;
+  background: var(--sop-subtle);
   color: var(--sop-ink-2);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -2429,7 +2491,7 @@ code,
   }
 
   .chat-thread-card {
-    height: 620px;
+    height: min(620px, max(420px, calc(100dvh - 180px)));
   }
 }
 
@@ -2484,6 +2546,14 @@ code,
     max-height: 280px;
   }
 
+  .file-slot-name {
+    display: -webkit-box;
+    overflow: hidden;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
   .chat-panel {
     grid-column: auto;
   }
@@ -2526,9 +2596,14 @@ code,
   }
 
   .form-grid,
+  .settings-grid,
   .file-slots,
   .asset-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-catalog-tools .select {
+    max-width: none;
   }
 
   .job-summary > :nth-child(n + 3):not(.pill) {

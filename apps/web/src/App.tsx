@@ -105,6 +105,8 @@ export function AppShell() {
               key={key}
               to={to}
               className="nav-item"
+              title={label}
+              aria-label={label}
               aria-current={section === key ? "page" : undefined}
               data-active={section === key || undefined}
             >
