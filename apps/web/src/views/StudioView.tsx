@@ -135,7 +135,8 @@ function UniverSheet({ opCode }: { opCode: string }) {
   );
 }
 
-function useBackdrop(): HTMLImageElement | null {
+/// 本工序的 3D 视图（零件高亮、前序半透明）；没有对应实体的工序由服务端回退为整机图。
+function useOperationView(opCode: string): HTMLImageElement | null {
   const api = useWorkbenchStore((s) => s.api);
   const jobId = useWorkbenchStore((s) => s.job?.job_id);
   const hasBackdrop = useWorkbenchStore((s) => s.job?.has_backdrop ?? false);
@@ -147,7 +148,7 @@ function useBackdrop(): HTMLImageElement | null {
     let url: string | null = null;
     let cancelled = false;
     api
-      .fetchBlob(`/jobs/${encodeURIComponent(jobId)}/backdrop`)
+      .fetchBlob(`/jobs/${encodeURIComponent(jobId)}/operations/${encodeURIComponent(opCode)}/view`)
       .then((blob) => {
         if (cancelled) return;
         url = URL.createObjectURL(blob);
@@ -166,7 +167,7 @@ function useBackdrop(): HTMLImageElement | null {
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [api, jobId, hasBackdrop]);
+  }, [api, jobId, hasBackdrop, opCode]);
 
   return image;
 }
@@ -174,7 +175,7 @@ function useBackdrop(): HTMLImageElement | null {
 function CalloutCanvas({ opCode }: { opCode: string }) {
   const operation = useWorkbenchStore((s) => s.operation(opCode));
   const updateCallouts = useWorkbenchStore((s) => s.updateCallouts);
-  const backdrop = useBackdrop();
+  const backdrop = useOperationView(opCode);
   const [callouts, setCallouts] = useState<CalloutPlacementDto[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
