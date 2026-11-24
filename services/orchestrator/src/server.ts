@@ -25,6 +25,7 @@ import {
 } from "./ingest";
 import { RoutingStepSchema, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
+import { planOperationView, renderOperationViews, type EvalBody, type OperationView } from "./op_view";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -52,6 +53,8 @@ export interface StoredJobState {
   ecn_code?: string;
   operations: Map<string, StoredOperationState>;
   backdrop_png?: string;
+  /// 按工序渲染的 3D 视图（工序号 → png），后台生成；没有对应实体的工序不在其中，沿用整机图。
+  views?: Map<string, Promise<string>>;
   xlsx_path?: string;
 }
 
@@ -74,6 +77,7 @@ interface OperationSeed {
   op_name?: string;
   routing?: OperationRouting;
   routingSteps?: string[];
+  view?: OperationView;
 }
 
 type CreateJobResult =
@@ -122,7 +126,12 @@ export function processSpecSources(operations: ReadonlyMap<string, PageContent>,
   return sources;
 }
 
-function synthesizeDefaultCandidate(slice: OperationSliceDto, routingSteps: string[] = []): CandidateStepOutput {
+/// 标注位置取自本工序零件在 3D 视图中的投影；没有视图（无模型或零件无实体）时不标注。
+function synthesizeDefaultCandidate(
+  slice: OperationSliceDto,
+  routingSteps: string[] = [],
+  view?: OperationView,
+): CandidateStepOutput {
   const partClauses = slice.active_parts.map(
     (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.bom_qty)} ${p.unit}`,
   );
@@ -141,18 +150,10 @@ function synthesizeDefaultCandidate(slice: OperationSliceDto, routingSteps: stri
     ? [...routingSteps.map((s, i) => `${i + 1}、${s}`), `${routingSteps.length + 1}、${instructions}`].join("\n")
     : instructions;
 
-  const callouts: CalloutPlacementDto[] = slice.active_parts.slice(0, 6).map((p, idx) => ({
-    id: `callout_${idx + 1}`,
-    label: `${p.bom_name.slice(0, 10)}×${formatBomQty(p.bom_qty)}`,
-    anchor_px: [360, 140 + idx * 70],
-    box_rect_px: [24, 122 + idx * 70, 176, 158 + idx * 70],
-    visible: true,
-  }));
-
   return {
     instructions_text: instructionsText,
-    callouts,
-    active_bboxes_px: [[320, 110, 680, 560]],
+    callouts: view?.callouts ?? [],
+    active_bboxes_px: view?.active_bboxes_px ?? [],
     has_section_cut: false,
     vlm_clarity_passed: true,
   };
@@ -228,7 +229,7 @@ export async function buildOrchestratorServer(
       }
       pages.set(slice.op_code, {
         slice: structuredClone(slice),
-        candidate: synthesizeDefaultCandidate(slice, seed.routingSteps),
+        candidate: synthesizeDefaultCandidate(slice, seed.routingSteps, seed.view),
         op_name: seed.op_name,
         routing: seed.routing,
       });
@@ -439,6 +440,12 @@ export async function buildOrchestratorServer(
           }
           throw err;
         }
+        const bodies: EvalBody[] = record.eval_path
+          ? (JSON.parse(fs.readFileSync(record.eval_path, "utf8")) as { bodies: EvalBody[] }).bodies
+          : [];
+        const views = new Map<string, OperationView>(
+          bodies.length ? slices.map((slice) => [slice.op_code, planOperationView(bodies, slice, BACKDROP_SIZE_PX)]) : [],
+        );
         const byCode = new Map(steps.map((s) => [s.op_code, s]));
         const result = createJob(
           {
@@ -455,11 +462,22 @@ export async function buildOrchestratorServer(
               op_name: step.op_name,
               routing: { std, tools, mutual_checks, self_checks, notes, params },
               routingSteps: step.steps,
+              view: views.get(slice.op_code),
             };
           }),
         );
         if (!result.ok) {
           return reply.code(result.status).send(result.body);
+        }
+        if (views.size) {
+          result.job.views = renderOperationViews(
+            ingestCfg.solidcraftBin,
+            record.files.stp,
+            bodies,
+            views,
+            BACKDROP_SIZE_PX,
+            path.join(record.dir, "views", jobId),
+          );
         }
         return { job_id: jobId, operation_count: result.job.operations.size };
       },
@@ -475,18 +493,23 @@ export async function buildOrchestratorServer(
       job_id: job.job_id,
       product_code: job.product_code,
       bom_version: job.bom_version,
-      has_backdrop: Boolean(job.backdrop_png),
+      has_backdrop: Boolean(job.backdrop_png || job.views?.size),
       blockers: computeReleaseBlockers(job),
       operations: Array.from(job.operations.values()),
     };
   });
 
-  app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/backdrop", async (req, reply) => {
+  app.get<{ Params: { jobId: string; opCode: string } }>("/api/v1/jobs/:jobId/operations/:opCode/view", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
-    if (!job?.backdrop_png) {
-      return reply.code(404).send({ error: "BACKDROP_NOT_FOUND" });
+    if (!job) {
+      return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
-    return reply.type("image/png").send(fs.createReadStream(job.backdrop_png));
+    const render = job.views?.get(req.params.opCode);
+    const png = render ? await render : job.backdrop_png;
+    if (!png) {
+      return reply.code(404).send({ error: "VIEW_NOT_FOUND" });
+    }
+    return reply.type("image/png").send(fs.createReadStream(png));
   });
 
   app.patch<{
@@ -611,6 +634,9 @@ export async function buildOrchestratorServer(
     const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
     if (ingestCfg) {
       const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
+      const viewPngs = new Map(
+        await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
+      );
       await exportWorkbook(
         ingestCfg,
         {
@@ -627,6 +653,7 @@ export async function buildOrchestratorServer(
             routing: st.routing,
             instructions_text: st.candidate.instructions_text,
             callouts: st.candidate.callouts,
+            view_png: viewPngs.get(st.slice.op_code),
             signoff: st.signoff,
           })),
         },

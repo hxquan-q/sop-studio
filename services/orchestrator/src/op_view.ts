@@ -1,0 +1,247 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto, type PartNodeDto } from "./guardrails";
+
+const execFileAsync = promisify(execFile);
+
+type Vec3 = [number, number, number];
+type Rect = [number, number, number, number];
+
+export interface EvalBody {
+  name: string;
+  bbox?: { min: Vec3; max: Vec3 } | null;
+}
+
+/// solidcraft 正交轨道相机：Z 朝上，可见半高 = 0.4 × distance。
+export interface OrbitCamera {
+  target: Vec3;
+  yaw: number;
+  pitch: number;
+  distance: number;
+}
+
+export interface OperationView {
+  camera: OrbitCamera;
+  highlight: string[];
+  /// 前序工序已装上的实体，淡灰半透明衬托；其余尚未装配的实体隐藏。
+  context: string[];
+  callouts: CalloutPlacementDto[];
+  active_bboxes_px: Rect[];
+}
+
+/// 与 solidcraft 标准 iso 视角（右前上方）一致，和整机图朝向相同。
+const ISO_YAW = -Math.PI / 4;
+const ISO_PITCH = Math.atan(1 / Math.SQRT2);
+const MAX_CALLOUTS = 6;
+const BOX_W = 152;
+const BOX_H = 36;
+const BOX_PITCH = 70;
+const BOX_LEFT = 24;
+const MODEL_LEFT = 200;
+const MARGIN = 24;
+/// 放大到零件时至少保留整机适配视野的这一比例，看得出零件装在哪里。
+const MIN_CONTEXT = 0.35;
+/// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
+const RENDER_CONCURRENCY = 3;
+
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+
+function basis(yaw: number, pitch: number) {
+  const forward: Vec3 = [Math.sin(yaw) * Math.cos(pitch), Math.cos(yaw) * Math.cos(pitch), -Math.sin(pitch)];
+  const right: Vec3 = [Math.cos(yaw), -Math.sin(yaw), 0];
+  const up: Vec3 = [
+    right[1] * forward[2] - right[2] * forward[1],
+    right[2] * forward[0] - right[0] * forward[2],
+    right[0] * forward[1] - right[1] * forward[0],
+  ];
+  return { forward, right, up };
+}
+
+function corners(box: { min: Vec3; max: Vec3 }): Vec3[] {
+  const out: Vec3[] = [];
+  for (const x of [box.min[0], box.max[0]]) {
+    for (const y of [box.min[1], box.max[1]]) {
+      for (const z of [box.min[2], box.max[2]]) {
+        out.push([x, y, z]);
+      }
+    }
+  }
+  return out;
+}
+
+function screenExtent(points: Vec3[], right: Vec3, up: Vec3) {
+  const rs = points.map((p) => dot(p, right));
+  const us = points.map((p) => dot(p, up));
+  return { rMin: Math.min(...rs), rMax: Math.max(...rs), uMin: Math.min(...us), uMax: Math.max(...us) };
+}
+
+function center(box: { min: Vec3; max: Vec3 }): Vec3 {
+  return [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+}
+
+function permutations(n: number): number[][] {
+  if (n <= 1) return [[...Array(n).keys()]];
+  return permutations(n - 1).flatMap((perm) =>
+    Array.from({ length: n }, (_, i) => [...perm.slice(0, i), n - 1, ...perm.slice(i)]),
+  );
+}
+
+/// 等轴测视角对准本工序零件，标注圈落在零件包围盒中心的投影上，标注框排在左栏、引线互不交叉。
+/// 没有对应实体（测试、包装、虚拟耗材）时 highlight 为空，调用方沿用整机图，不标注。
+export function planOperationView(
+  bodies: EvalBody[],
+  slice: Pick<OperationSliceDto, "active_parts" | "historical_occurrences">,
+  [width, height]: [number, number],
+): OperationView {
+  const activeParts = slice.active_parts;
+  const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
+  for (const body of bodies) {
+    if (body.bbox) boxes.set(body.name, body.bbox);
+  }
+  const { forward, right, up } = basis(ISO_YAW, ISO_PITCH);
+  const partBodies = activeParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
+  const highlight = [...new Set(partBodies.flat())];
+  const lit = new Set(highlight);
+  const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
+
+  const whole = screenExtent([...boxes.values()].flatMap(corners), right, up);
+  const focusPoints = highlight.length ? highlight.flatMap((name) => corners(boxes.get(name)!)) : [...boxes.values()].flatMap(corners);
+  const focus = screenExtent(focusPoints, right, up);
+  const region: Rect = highlight.length
+    ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
+    : [MARGIN, MARGIN, width - MARGIN, height - MARGIN];
+  const regionW = region[2] - region[0];
+  const regionH = region[3] - region[1];
+  const fit = (e: typeof whole) => Math.min(regionW / Math.max(e.rMax - e.rMin, 1e-6), regionH / Math.max(e.uMax - e.uMin, 1e-6));
+  const scale = Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
+
+  const focusCenter3d = focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3);
+  const targetR = (focus.rMin + focus.rMax) / 2 - ((region[0] + region[2]) / 2 - width / 2) / scale;
+  const targetU = (focus.uMin + focus.uMax) / 2 - (height / 2 - (region[1] + region[3]) / 2) / scale;
+  const target = add(add(add([0, 0, 0], forward, dot(focusCenter3d, forward)), right, targetR), up, targetU);
+  const project = (p: Vec3): [number, number] => [
+    width / 2 + (dot(p, right) - targetR) * scale,
+    height / 2 - (dot(p, up) - targetU) * scale,
+  ];
+  const camera: OrbitCamera = { target, yaw: ISO_YAW, pitch: ISO_PITCH, distance: height / (0.8 * scale) };
+
+  // 多个物料可能对应同一实体；同一点引出两条引线会被 G4 判为交叉，只标第一项。
+  const anchors: Array<{ part: PartNodeDto; anchor: [number, number] }> = [];
+  activeParts.forEach((part, idx) => {
+    const first = partBodies[idx]![0];
+    if (!first || anchors.length >= MAX_CALLOUTS) return;
+    const [x, y] = project(center(boxes.get(first)!));
+    if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
+    anchors.push({ part, anchor: [Math.round(x), Math.round(y)] });
+  });
+  anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
+  const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
+  const slots: Rect[] = anchors.map((_, i) => [BOX_LEFT, top + i * BOX_PITCH, BOX_LEFT + BOX_W, top + i * BOX_PITCH + BOX_H]);
+  const build = (order: number[]): CalloutPlacementDto[] =>
+    anchors.map(({ part, anchor }, i) => ({
+      id: `callout_${i + 1}`,
+      label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.bom_qty)}`,
+      anchor_px: anchor,
+      box_rect_px: slots[order[i]!]!,
+      visible: true,
+    }));
+  let callouts = build(anchors.map((_, i) => i));
+  if (countSegmentCrossings(callouts) > 0) {
+    callouts = permutations(anchors.length)
+      .map(build)
+      .reduce((best, next) => (countSegmentCrossings(next) < countSegmentCrossings(best) ? next : best));
+  }
+
+  const active_bboxes_px: Rect[] = [];
+  if (highlight.length) {
+    const [x0, y0] = project(add(add([0, 0, 0], right, focus.rMin), up, focus.uMax));
+    const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
+    active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
+  }
+  return { camera, highlight, context, callouts, active_bboxes_px };
+}
+
+/// 本工序零件实色高亮，前序已装零件淡灰半透明，未装零件隐藏。
+export async function renderOperationView(
+  solidcraftBin: string,
+  stpPath: string,
+  bodies: EvalBody[],
+  view: OperationView,
+  [width, height]: [number, number],
+  outPng: string,
+): Promise<void> {
+  const shown = new Set([...view.highlight, ...view.context]);
+  const hidden = bodies.map((b) => b.name).filter((n) => !shown.has(n));
+  const scriptPath = `${outPng}.script.json`;
+  fs.writeFileSync(
+    scriptPath,
+    JSON.stringify({
+      commands: [
+        // solidcraft 对空 items 直接报错。
+        ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
+        ...(view.context.length
+          ? [{ command: "appearance.assign", params: { bodies: view.context, color: "#b8c0ca", opacity: 0.3 } }]
+          : []),
+        { command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } },
+      ],
+    }),
+  );
+  await execFileAsync(
+    solidcraftBin,
+    [
+      "snapshot",
+      scriptPath,
+      "--in",
+      stpPath,
+      "--out",
+      outPng,
+      "--width",
+      String(width),
+      "--height",
+      String(height),
+      "--no-grid",
+      "--no-axes",
+      "--camera",
+      JSON.stringify(view.camera),
+    ],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+}
+
+/// 只渲染有高亮实体的工序，最多同时跑 RENDER_CONCURRENCY 个；返回工序号 → 出图路径。
+export function renderOperationViews(
+  solidcraftBin: string,
+  stpPath: string,
+  bodies: EvalBody[],
+  views: ReadonlyMap<string, OperationView>,
+  size: [number, number],
+  outDir: string,
+): Map<string, Promise<string>> {
+  fs.mkdirSync(outDir, { recursive: true });
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  const acquire = () =>
+    active < RENDER_CONCURRENCY ? (active++, Promise.resolve()) : new Promise<void>((resolve) => waiting.push(resolve));
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  };
+  const renders = new Map<string, Promise<string>>();
+  let index = 0;
+  for (const [opCode, view] of views) {
+    if (!view.highlight.length) continue;
+    const outPng = path.join(outDir, `${++index}.png`);
+    const render = acquire()
+      .then(() => renderOperationView(solidcraftBin, stpPath, bodies, view, size, outPng))
+      .then(() => outPng)
+      .finally(release);
+    // 取图或导出时才 await；先标记已处理，避免渲染失败在无人等待时触发 unhandledRejection 使进程退出。
+    render.catch(() => {});
+    renders.set(opCode, render);
+  }
+  return renders;
+}
