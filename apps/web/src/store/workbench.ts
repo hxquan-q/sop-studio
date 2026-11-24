@@ -6,6 +6,8 @@ import {
   type CalloutPlacementDto,
   type ChatMessage,
   type JobDetail,
+  type ModelTestResult,
+  type ModelsResponse,
   type ReleasePackage,
   type RoutingStep,
   type StoredOperationState,
@@ -24,17 +26,30 @@ export interface WorkbenchState {
   loading: boolean;
   error: string | null;
   lastRelease: ReleaseOutcome | null;
+  /// 本机 Pi 的可用模型目录；只在设置页打开时加载。
+  models: ModelsResponse | null;
+  modelsLoading: boolean;
+  /// 生成流中每道工步正在写的作业内容。
+  generationDrafts: Record<string, string>;
+  generationStreaming: boolean;
+  /// 对话流中正在逐字输出的助手正文。
+  chatStream: { opCode: string; text: string } | null;
   boot: () => Promise<void>;
   confirmIngest: (ingestId: string, jobId: string, routingSteps: RoutingStep[]) => Promise<string>;
   loadJob: (jobId: string) => Promise<void>;
   /// 后台刷新：不切换 loading、不清除错误，供生成进度轮询和对话后同步使用。
   refreshJob: () => Promise<void>;
   generate: () => Promise<number>;
+  generateStream: () => Promise<number>;
   sendChat: (opCode: string, message: string) => Promise<ChatMessage>;
+  sendChatStream: (opCode: string, message: string) => Promise<ChatMessage>;
   updateInstructions: (opCode: string, text: string) => Promise<void>;
   updateCallouts: (opCode: string, callouts: CalloutPlacementDto[]) => Promise<void>;
   signoff: (opCode: string, pe: string, qe: string, clearFlags: boolean) => Promise<void>;
   release: () => Promise<ReleaseOutcome>;
+  loadModels: (refresh?: boolean) => Promise<void>;
+  saveDefaultModel: (provider: string, model: string) => Promise<void>;
+  testModel: (provider: string, model: string) => Promise<ModelTestResult>;
   operation: (opCode: string) => StoredOperationState | undefined;
 }
 
@@ -57,6 +72,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   loading: false,
   error: null,
   lastRelease: null,
+  models: null,
+  modelsLoading: false,
+  generationDrafts: {},
+  generationStreaming: false,
+  chatStream: null,
 
   boot: async () => {
     if (get().api) return;
@@ -126,6 +146,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return queued;
   },
 
+  generateStream: async () => {
+    const { api, jobId, generationStreaming } = get();
+    if (!api || !jobId) throw new Error("no job loaded");
+    if (generationStreaming) return 0;
+    set({ generationStreaming: true, generationDrafts: {}, error: null });
+    let queued = 0;
+    try {
+      await api.streamGenerate(jobId, {
+        onQueued: (operations) => {
+          queued = operations.length;
+        },
+        onDelta: (opCode, text) =>
+          set((s) => ({ generationDrafts: { ...s.generationDrafts, [opCode]: text } })),
+        onOp: (status) => {
+          if (status.state === "done" || status.state === "failed" || status.state === "skipped") {
+            set((s) => {
+              const drafts = { ...s.generationDrafts };
+              delete drafts[status.op_code];
+              return { generationDrafts: drafts };
+            });
+          }
+          void get().refreshJob();
+        },
+      });
+      return queued;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    } finally {
+      set({ generationStreaming: false, generationDrafts: {} });
+      await get().refreshJob();
+    }
+  },
+
   sendChat: async (opCode, message) => {
     const { api, jobId } = get();
     if (!api || !jobId) throw new Error("no job loaded");
@@ -139,6 +193,65 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     await get().refreshJob();
     return answer;
+  },
+
+  sendChatStream: async (opCode, message) => {
+    const { api, jobId } = get();
+    if (!api || !jobId) throw new Error("no job loaded");
+    set({ chatStream: { opCode, text: "" }, error: null });
+    try {
+      const answer = await api.streamChat(jobId, opCode, message, (delta) =>
+        set((s) =>
+          s.chatStream?.opCode === opCode
+            ? { chatStream: { opCode, text: s.chatStream.text + delta } }
+            : {},
+        ),
+      );
+      await get().refreshJob();
+      return answer;
+    } catch (e) {
+      // 对话失败的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
+      set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
+      throw e;
+    } finally {
+      set({ chatStream: null });
+    }
+  },
+
+  loadModels: async (refresh = false) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    set({ modelsLoading: true });
+    try {
+      const models = await api.listModels(refresh);
+      set({ models, modelsLoading: false });
+    } catch (e) {
+      set({ modelsLoading: false, error: errorMessage(e) });
+      throw e;
+    }
+  },
+
+  saveDefaultModel: async (provider, model) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      await api.setDefaultModel(provider, model);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+    await get().loadModels();
+  },
+
+  testModel: async (provider, model) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      return await api.testModel(provider, model);
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
   },
 
   updateInstructions: async (opCode, text) => {

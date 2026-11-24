@@ -4,8 +4,21 @@ import {
   SessionManager,
   createAgentSession,
   getAgentDir,
+  type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
+
+type SessionModel = NonNullable<Parameters<typeof createAgentSession>[0]>["model"];
+
+export interface PromptOnceOptions {
+  /// 应用级默认模型；不给时由 Pi 按自己的设置选择。
+  model?: SessionModel;
+  /// 模型目录必须和 model 来自同一个运行时，否则 provider 认证可能对不上。
+  modelRuntime?: ModelRuntime;
+  /// 助手回复的增量文本，用于 SSE 逐字输出。
+  onDelta?: (delta: string) => void;
+  signal?: AbortSignal;
+}
 
 /// Data rows per Pi call: one call for a whole routing table took ~190 s and ~47k output chars,
 /// so the table is split by rows and the chunks run in parallel.
@@ -98,7 +111,12 @@ export function extractJsonArray(reply: string): unknown {
 }
 
 /// One tool-less, in-memory Pi session per call; returns the last assistant text.
-export async function promptOnce(systemPrompt: string, prompt: string, scratchDir: string): Promise<string> {
+export async function promptOnce(
+  systemPrompt: string,
+  prompt: string,
+  scratchDir: string,
+  opts: PromptOnceOptions = {},
+): Promise<string> {
   const loader = new DefaultResourceLoader({
     cwd: scratchDir,
     agentDir: getAgentDir(),
@@ -116,11 +134,25 @@ export async function promptOnce(systemPrompt: string, prompt: string, scratchDi
     tools: [],
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(scratchDir),
+    ...(opts.model ? { model: opts.model } : {}),
+    ...(opts.modelRuntime ? { modelRuntime: opts.modelRuntime } : {}),
   });
+  const unsubscribe = opts.onDelta
+    ? session.subscribe((event) => {
+        if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+          opts.onDelta?.(event.assistantMessageEvent.delta);
+        }
+      })
+    : undefined;
+  const abort = () => void session.abort();
+  opts.signal?.addEventListener("abort", abort);
   try {
+    if (opts.signal?.aborted) throw new Error("PROMPT_ABORTED");
     await session.prompt(prompt);
     return session.getLastAssistantText() ?? "";
   } finally {
+    opts.signal?.removeEventListener("abort", abort);
+    unsubscribe?.();
     session.dispose();
   }
 }

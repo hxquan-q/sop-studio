@@ -5,7 +5,6 @@ import zhCN from "@univerjs/presets/preset-sheets-core/locales/zh-CN";
 import "@univerjs/preset-sheets-core/lib/index.css";
 import {
   Box,
-  Check,
   ChevronLeft,
   ChevronRight,
   Eye,
@@ -21,10 +20,10 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Circle, Image as KonvaImage, Layer, Line, Rect, Stage, Text } from "react-konva";
 import { useNavigate, useParams } from "react-router-dom";
+import { AUTHOR_LABEL, ChatBubble, generationNote, GatePills, StreamingBubble } from "../components/chat";
 import { CHANNEL_LABEL, isGenerating, NoJob, opCodeLabel, opName, StarMark, StatusDot, StatusText } from "../components/opStatus";
-import type { CalloutPlacementDto, ChatMessage, GuardrailScorecard, OperationAuthor, StoredOperationState } from "../lib/api";
+import type { CalloutPlacementDto } from "../lib/api";
 import { boxAttachPoint, clampRect, countLeaderCrossings, describeCallout } from "../lib/callout";
-import { translateReason } from "../lib/messages";
 import { buildStepSheet, instructionRowsFor, readInstructions } from "../lib/sheet";
 import { toUniverWorkbook, valuesToRows } from "../lib/univerSheet";
 import { useWorkbenchStore } from "../store/workbench";
@@ -414,100 +413,11 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
   );
 }
 
-const AUTHOR_LABEL: Record<OperationAuthor, string> = {
-  template: "导入模板",
-  agent: "智能体生成",
-  engineer: "工程师修改",
-};
-
-function generationNote(op: StoredOperationState): string | null {
-  const gen = op.generation;
-  if (!gen) return null;
-  switch (gen.state) {
-    case "queued":
-      return "排队等待智能体生成";
-    case "running":
-      return "智能体正在编写作业内容";
-    case "done":
-      return gen.attempts && gen.attempts > 1 ? `智能体已生成（重试 ${gen.attempts - 1} 次后通过校验）` : "智能体已生成";
-    case "skipped":
-      return "生成期间已手动修改，保留工程师版本";
-    case "failed":
-      if (gen.error?.startsWith("GUARDRAIL_REJECTED")) return "智能体生成未通过 G1/G2 校验，已保留模板";
-      if (gen.error === "INTERRUPTED") return "生成被服务重启中断，可重新生成";
-      if (gen.error?.startsWith("AGENT_BAD_REPLY")) return "智能体回复格式异常，可重新生成";
-      if (gen.error?.startsWith("CONTEXT_BUDGET_EXCEEDED")) return "本工序内容超出单工序上下文预算，无法自动生成";
-      return "智能体调用失败，请检查 Pi 的模型与认证配置后重新生成";
-  }
-}
-
-function GatePills({ scorecard }: { scorecard: GuardrailScorecard }) {
-  const reasons = Object.values(scorecard.gates).flatMap((g) => g.reasons);
-  return (
-    <>
-      <div className="chat-gates">
-        {(Object.entries(scorecard.gates) as Array<[string, { passed: boolean }]>).map(([gate, verdict]) => (
-          <span key={gate} className={`pill pill-sm ${verdict.passed ? "pill-success" : "pill-danger"}`}>
-            {gate}
-          </span>
-        ))}
-      </div>
-      {reasons.length > 0 ? (
-        <ul className="chat-reasons">
-          {reasons.map((r) => (
-            <li key={r}>{translateReason(r)}</li>
-          ))}
-        </ul>
-      ) : null}
-    </>
-  );
-}
-
-function ChatBubble({ message, opCode, currentText }: { message: ChatMessage; opCode: string; currentText: string }) {
-  const updateInstructions = useWorkbenchStore((s) => s.updateInstructions);
-  const [applying, setApplying] = useState(false);
-  const applied = message.proposal === currentText;
-
-  async function apply(text: string) {
-    setApplying(true);
-    try {
-      await updateInstructions(opCode, text);
-      toastManager.add({ title: "修改稿已写入工步并重新校验", type: "success" });
-    } catch {
-      // the store surfaced the failure on its error channel
-    } finally {
-      setApplying(false);
-    }
-  }
-
-  return (
-    <li className={`chat-msg chat-msg-${message.role}`}>
-      <p className="chat-text">{message.text}</p>
-      {message.proposal !== undefined ? (
-        <div className="chat-proposal">
-          <span className="chat-proposal-label">修改稿</span>
-          <pre className="chat-proposal-text">{message.proposal}</pre>
-          {message.proposal_scorecard ? <GatePills scorecard={message.proposal_scorecard} /> : null}
-          <Button
-            size="small"
-            variant={applied ? "outline" : "solid"}
-            color={applied ? "neutral" : "accent"}
-            leadingIcon={applied ? <Check size={14} /> : undefined}
-            disabled={applied}
-            loading={applying}
-            onClick={() => message.proposal !== undefined && void apply(message.proposal)}
-          >
-            {applied ? "已是当前内容" : "应用到工步"}
-          </Button>
-        </div>
-      ) : null}
-    </li>
-  );
-}
-
 function ChatPanel({ opCode }: { opCode: string }) {
   const operation = useWorkbenchStore((s) => s.operation(opCode));
-  const sendChat = useWorkbenchStore((s) => s.sendChat);
+  const sendChat = useWorkbenchStore((s) => s.sendChatStream);
+  const streamText = useWorkbenchStore((s) => (s.chatStream?.opCode === opCode ? s.chatStream.text : ""));
+  const busy = useWorkbenchStore((s) => s.chatStream !== null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const logRef = useRef<HTMLOListElement | null>(null);
@@ -516,7 +426,7 @@ function ChatPanel({ opCode }: { opCode: string }) {
   useEffect(() => {
     const log = logRef.current;
     if (log) log.scrollTop = log.scrollHeight;
-  }, [messageCount, pending]);
+  }, [messageCount, pending, streamText]);
 
   if (!operation) return null;
 
@@ -525,7 +435,7 @@ function ChatPanel({ opCode }: { opCode: string }) {
 
   async function send() {
     const message = draft.trim();
-    if (!message || pending) return;
+    if (!message || busy) return;
     setPending(message);
     setDraft("");
     try {
@@ -559,15 +469,17 @@ function ChatPanel({ opCode }: { opCode: string }) {
           <ChatBubble key={`${m.at}_${m.role}`} message={m} opCode={opCode} currentText={operation.candidate.instructions_text} />
         ))}
         {pending ? (
-          <>
-            <li className="chat-msg chat-msg-user">
-              <p className="chat-text">{pending}</p>
-            </li>
-            <li className="chat-msg chat-msg-assistant chat-thinking">
-              <Spinner size={1} />
-              正在思考…
-            </li>
-          </>
+          <li className="chat-msg chat-msg-user">
+            <p className="chat-text">{pending}</p>
+          </li>
+        ) : null}
+        {streamText ? (
+          <StreamingBubble text={streamText} />
+        ) : pending ? (
+          <li className="chat-msg chat-msg-assistant chat-thinking">
+            <Spinner size={1} />
+            正在思考…
+          </li>
         ) : null}
       </ol>
       <form
@@ -582,7 +494,7 @@ function ChatPanel({ opCode }: { opCode: string }) {
           rows={3}
           placeholder="输入消息，Enter 发送，Shift+Enter 换行"
           value={draft}
-          disabled={pending !== null}
+          disabled={busy}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -591,7 +503,7 @@ function ChatPanel({ opCode }: { opCode: string }) {
             }
           }}
         />
-        <IconButton type="submit" size={3} aria-label="发送" disabled={!draft.trim() || pending !== null}>
+        <IconButton type="submit" size={3} aria-label="发送" disabled={!draft.trim() || busy}>
           <SendHorizontal size={17} />
         </IconButton>
       </form>
@@ -603,13 +515,14 @@ export function StudioView() {
   const params = useParams();
   const navigate = useNavigate();
   const job = useWorkbenchStore((s) => s.job);
-  const generate = useWorkbenchStore((s) => s.generate);
-  const [queueing, setQueueing] = useState(false);
+  const generateStream = useWorkbenchStore((s) => s.generateStream);
+  const generationStreaming = useWorkbenchStore((s) => s.generationStreaming);
+  const opCode = params.opCode ?? job?.operations[0]?.slice.op_code;
+  const generationDraft = useWorkbenchStore((s) => (opCode ? s.generationDrafts[opCode] : undefined));
 
   if (!job) return <NoJob />;
 
   const operations = job.operations;
-  const opCode = params.opCode ?? operations[0]?.slice.op_code;
   if (!opCode) {
     return (
       <div className="page">
@@ -625,16 +538,17 @@ export function StudioView() {
   const next = operations[index + 1]?.slice.op_code;
   const generatable = operations.filter((o) => o.author === "template" && !o.signoff && !isGenerating(o)).length;
 
-  async function queueGeneration() {
-    setQueueing(true);
-    try {
-      const queued = await generate();
-      toastManager.add({ title: `已排队 ${queued} 道工步，由智能体逐道编写`, type: "success" });
-    } catch {
-      // the store surfaced the failure on its error channel
-    } finally {
-      setQueueing(false);
-    }
+  function queueGeneration() {
+    void generateStream()
+      .then((queued) =>
+        toastManager.add({
+          title: queued > 0 ? `智能体已完成 ${queued} 道工步` : "没有需要生成的工步",
+          type: "success",
+        }),
+      )
+      .catch(() => {
+        // the store surfaced the failure on its error channel
+      });
   }
 
   return (
@@ -697,8 +611,8 @@ export function StudioView() {
               color="neutral"
               leadingIcon={<Sparkles size={16} />}
               disabled={generatable === 0}
-              loading={queueing}
-              onClick={() => void queueGeneration()}
+              loading={generationStreaming}
+              onClick={queueGeneration}
             >
               用智能体生成（{generatable}）
             </Button>
@@ -712,10 +626,26 @@ export function StudioView() {
         </header>
 
         {current ? (
-          <div className="studio-panels">
-            <UniverSheet key={`sheet_${opCode}`} opCode={opCode} />
-            <CalloutCanvas key={`callouts_${opCode}`} opCode={opCode} />
-          </div>
+          <>
+            {generationDraft ? (
+              <section className="card live-draft" aria-label="智能体实时草稿">
+                <header className="card-head card-head-rule">
+                  <h2 className="card-title">
+                    <Spinner size={1} /> 智能体正在编写
+                  </h2>
+                  <span className="hint">逐字输出，完成后自动写入工步表</span>
+                </header>
+                <pre className="live-draft-text">
+                  {generationDraft}
+                  <span className="chat-cursor" aria-hidden />
+                </pre>
+              </section>
+            ) : null}
+            <div className="studio-panels">
+              <UniverSheet key={`sheet_${opCode}`} opCode={opCode} />
+              <CalloutCanvas key={`callouts_${opCode}`} opCode={opCode} />
+            </div>
+          </>
         ) : (
           <p className="hint">当前作业里没有工步 {opCode}，请从左侧工步导航选择。</p>
         )}

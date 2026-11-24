@@ -1,14 +1,16 @@
 import { Callout, Spinner } from "@raystack/apsara";
-import { CircleCheck, Download, Image, Layers, Network, type LucideIcon } from "lucide-react";
+import { CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
 import { useEffect } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
 import { useWorkbenchStore } from "./store/workbench";
 import { AssetsView } from "./views/AssetsView";
+import { ChatView } from "./views/ChatView";
 import { GraphView } from "./views/GraphView";
 import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
+import { SettingsView } from "./views/SettingsView";
 import { StudioView } from "./views/StudioView";
 
 const GENERATION_POLL_MS = 3000;
@@ -84,8 +86,10 @@ export function AppShell() {
       label: "工步工作台",
       Icon: Layers,
     },
+    { to: "/chat", section: "/chat", label: "对话", Icon: MessageSquare },
     { to: "/review", section: "/review", label: "审核放行", Icon: CircleCheck },
     { to: "/assets", section: "/assets", label: "素材", Icon: Image },
+    { to: "/settings", section: "/settings", label: "设置", Icon: Settings },
   ];
 
   return (
@@ -134,8 +138,11 @@ export function AppShell() {
             <Route path="/graph" element={<GraphView />} />
             <Route path="/studio" element={<StudioView />} />
             <Route path="/studio/:opCode" element={<StudioView />} />
+            <Route path="/chat" element={<ChatView />} />
+            <Route path="/chat/:opCode" element={<ChatView />} />
             <Route path="/review" element={<ReviewView />} />
             <Route path="/assets" element={<AssetsView />} />
+            <Route path="/settings" element={<SettingsView />} />
             <Route path="*" element={<IngestView />} />
           </Routes>
         </main>

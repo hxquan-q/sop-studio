@@ -6,7 +6,7 @@
 
 | 目录 | 作用 |
 | --- | --- |
-| `apps/web` | React 19 工作台：导入、工作台（5 视图 + 工步助手）、审核、工艺图、资产 |
+| `apps/web` | React 19 工作台：导入、工步工作台、独立对话页、审核、工艺图、资产、设置 |
 | `apps/desktop-tauri` | Tauri v2 桌面壳，随机端口拉起 `sop-orchestrator` sidecar 并注入一次性 token |
 | `services/orchestrator` | 本地 HTTP 服务：导入流水线、工步生成、逐工序对话、签署、导出 |
 | `services/sop-compiler` | `sop_cli`，按模板渲染 SOP xlsx 并回填图片 |
@@ -37,5 +37,9 @@ pnpm -C apps/desktop-tauri exec tauri build     # 产出安装包与免安装 ex
 ## 运行前提
 
 工步生成与对话复用本机 pi 的模型配置（`~/.pi/agent` 下的 `models.json` / `settings.json` / `auth.json`），默认取其中的默认模型。配置或模型服务不可用时，接口返回 `AGENT_UNAVAILABLE`，界面提示检查模型与认证配置。
+
+「设置」页会列出本机已安装的全部提供方与模型，可把某个模型保存为 SOP Studio 的应用级默认模型（写入应用数据目录的 `settings.json`，不改 `~/.pi/agent/settings.json`），并可直接测试一次真实调用。未设置、模型不存在或该提供方未认证时，回退到 Pi 全局默认模型。
+
+工步生成与逐工序对话通过 SSE 推送增量文本，界面逐字显示；生成过程中客户端断开不会中止后台任务，对话中断则不写入半截回复。独立的「对话」页按工步保存会话，切换工步不会串台，助手给出的修改稿仍会先过 G1–G4 校验，再由工程师决定是否套用。
 
 更细的架构约束见 `AGENTS.md` 与 `specs/`。

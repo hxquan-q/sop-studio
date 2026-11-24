@@ -1,6 +1,7 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,12 +25,20 @@ import {
   type IngestConfig,
   type IngestRecord,
 } from "./ingest";
-import { RoutingStepSchema, type RoutingStep } from "./routing_parser";
+import { RoutingStepSchema, promptOnce, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
 import { planOperationView, renderOperationViews, type EvalBody, type OperationView } from "./op_view";
 import { ContextBudgetExceededError, MasterScheduler } from "./pi_worker";
-import { AgentReplyError, createPiStepAgent, type StepAgent, type StepContext } from "./step_agent";
+import {
+  AgentReplyError,
+  createPiStepAgent,
+  type ChatReply,
+  type StepAgent,
+  type StepContext,
+} from "./step_agent";
 import { JobStore } from "./job_store";
+import { appSettingsPath, readAppSettings, writeAppSettings } from "./app_settings";
+import { listModels, resolveConfiguredModel } from "./models";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -254,7 +263,7 @@ export async function buildOrchestratorServer(
     if (req.method === "OPTIONS") {
       return reply
         .code(204)
-        .header("access-control-allow-methods", "GET, POST, PATCH")
+        .header("access-control-allow-methods", "GET, POST, PATCH, PUT")
         .header("access-control-allow-headers", "authorization, content-type")
         .send();
     }
@@ -270,7 +279,30 @@ export async function buildOrchestratorServer(
     cacheDbPath: path.join(dataRoot, "step_cache.sqlite"),
     scratchRoot: path.join(dataRoot, "steps"),
   });
-  const agent = options.agent ?? createPiStepAgent(path.join(dataRoot, "pi"));
+
+  // 模型目录只读本机 Pi 的配置，不访问网络；失败后清掉缓存，下次请求可重试。
+  let runtimePromise: Promise<ModelRuntime> | undefined;
+  const getModelRuntime = (refresh = false): Promise<ModelRuntime> => {
+    if (refresh) runtimePromise = undefined;
+    if (!runtimePromise) {
+      runtimePromise = ModelRuntime.create().catch((err) => {
+        runtimePromise = undefined;
+        throw err;
+      });
+    }
+    return runtimePromise;
+  };
+  // 设置里的模型无效或没有认证时返回 undefined，Pi 退回自己的默认模型。
+  const resolveStepModel = async () => {
+    try {
+      return resolveConfiguredModel(await getModelRuntime(), readAppSettings(dataRoot));
+    } catch (err) {
+      console.warn(`model settings unavailable: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  };
+
+  const agent = options.agent ?? createPiStepAgent(path.join(dataRoot, "pi"), { resolveModel: resolveStepModel });
   for (const persisted of store?.loadAll() ?? []) {
     const job = restoreJob(persisted as PersistedJob);
     jobs.set(job.job_id, job);
@@ -292,6 +324,50 @@ export async function buildOrchestratorServer(
     for (const [code, state] of job.operations) {
       state.scorecard = guardrail.evaluate(state.slice, state.candidate, processSpecSources(job.operations, code));
     }
+  };
+
+  const buildAssistantMessage = (
+    job: StoredJobState,
+    opState: StoredOperationState,
+    opCode: string,
+    answer: ChatReply,
+  ): ChatMessage => {
+    const assistant: ChatMessage = { role: "assistant", text: answer.reply, at: new Date().toISOString() };
+    if (answer.instructions_text !== undefined) {
+      assistant.proposal = answer.instructions_text;
+      assistant.proposal_scorecard = guardrail.evaluate(
+        opState.slice,
+        { ...opState.candidate, instructions_text: answer.instructions_text },
+        processSpecSources(job.operations, opCode),
+      );
+    }
+    return assistant;
+  };
+
+  // 生成流只推送“正在写的作业内容”；状态变化由 /generate/stream 轮询工序状态得到。
+  const draftListeners = new Map<string, Set<(opCode: string, text: string) => void>>();
+  const publishDraft = (jobId: string, opCode: string, text: string) => {
+    for (const listener of draftListeners.get(jobId) ?? []) listener(opCode, text);
+  };
+
+  const sseHead = (req: FastifyRequest, reply: FastifyReply) => {
+    reply.hijack();
+    const origin = req.headers.origin;
+    const cors =
+      origin && TAURI_ORIGINS.has(origin)
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      ...cors,
+    });
+  };
+  const sendEvent = (reply: FastifyReply, event: string, data: unknown) => {
+    if (reply.raw.writableEnded || reply.raw.destroyed) return;
+    reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
   // 只替换仍是模板的作业内容：排队或生成期间工程师改过的工序以工程师为准。
@@ -323,7 +399,17 @@ export async function buildOrchestratorServer(
             st.generation = { state: "running" };
             persist(job);
           }
-          const text = await agent.author(draft, feedback);
+          let live = "";
+          const stream = agent.authorStream;
+          const text = stream
+            ? await stream(draft, feedback, {
+                onDelta: (delta) => {
+                  if (!draftListeners.get(job.job_id)?.size) return;
+                  live += delta;
+                  publishDraft(job.job_id, opCode, live);
+                },
+              })
+            : await agent.author(draft, feedback);
           draft = { ...draft, instructions_text: text };
           return { ...st.candidate, instructions_text: text };
         },
@@ -357,7 +443,7 @@ export async function buildOrchestratorServer(
     persist(job);
   };
 
-  const queueGeneration = (job: StoredJobState): number => {
+  const queueGeneration = (job: StoredJobState): string[] => {
     const codes = [...job.operations]
       .filter(([, st]) => !engineerOwned(st) && st.generation?.state !== "queued" && st.generation?.state !== "running")
       .map(([code]) => code);
@@ -370,7 +456,7 @@ export async function buildOrchestratorServer(
     for (const code of codes) {
       void generateOperation(job, code);
     }
-    return codes.length;
+    return codes;
   };
 
   // Re-importing an existing job_id would silently replace its manual instructions and
@@ -437,6 +523,73 @@ export async function buildOrchestratorServer(
     status: "ok",
     node: process.version,
   }));
+
+  // `refresh=1` 丢弃缓存的目录，重新读本机 Pi 配置（设置页“重新读取”）。
+  app.get<{ Querystring: { refresh?: string } }>("/api/v1/models", async (req, reply) => {
+    try {
+      return listModels(await getModelRuntime(req.query.refresh === "1"), readAppSettings(dataRoot));
+    } catch (err) {
+      return reply.code(502).send({
+        error: "MODELS_UNAVAILABLE",
+        code: "MODELS_UNAVAILABLE",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 只改 SOP Studio 的应用级默认模型，不写 ~/.pi/agent/settings.json。
+  app.put<{ Body: { provider?: unknown; model?: unknown } }>("/api/v1/models/default", async (req, reply) => {
+    const provider = typeof req.body.provider === "string" ? req.body.provider.trim() : "";
+    const model = typeof req.body.model === "string" ? req.body.model.trim() : "";
+    if (!provider || !model) {
+      return reply.code(400).send({ error: "INVALID_MODEL_SELECTION", code: "INVALID_MODEL_SELECTION" });
+    }
+    let runtime: ModelRuntime;
+    try {
+      runtime = await getModelRuntime();
+    } catch (err) {
+      return reply.code(502).send({
+        error: "MODELS_UNAVAILABLE",
+        code: "MODELS_UNAVAILABLE",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!runtime.getModel(provider, model)) {
+      return reply.code(404).send({ error: "MODEL_NOT_FOUND", code: "MODEL_NOT_FOUND" });
+    }
+    writeAppSettings(dataRoot, { ...readAppSettings(dataRoot), defaultProvider: provider, defaultModel: model });
+    return { default: { provider, model } };
+  });
+
+  app.post<{ Body: { provider?: unknown; model?: unknown } }>("/api/v1/models/test", async (req, reply) => {
+    const provider = typeof req.body.provider === "string" ? req.body.provider.trim() : "";
+    const modelId = typeof req.body.model === "string" ? req.body.model.trim() : "";
+    if (!provider || !modelId) {
+      return reply.code(400).send({ error: "INVALID_MODEL_SELECTION", code: "INVALID_MODEL_SELECTION" });
+    }
+    let runtime: ModelRuntime;
+    try {
+      runtime = await getModelRuntime();
+    } catch (err) {
+      return { ok: false, latencyMs: 0, error: err instanceof Error ? err.message : String(err) };
+    }
+    const model = runtime.getModel(provider, modelId);
+    if (!model) {
+      return reply.code(404).send({ error: "MODEL_NOT_FOUND", code: "MODEL_NOT_FOUND" });
+    }
+    const started = Date.now();
+    const probeDir = path.join(dataRoot, "pi", "probe");
+    fs.mkdirSync(probeDir, { recursive: true });
+    try {
+      const text = await promptOnce("你是连通性检查助手。只回复 ok，不输出其他内容。", "只回复 ok", probeDir, {
+        model,
+        modelRuntime: runtime,
+      });
+      return { ok: true, latencyMs: Date.now() - started, reply: text.trim().slice(0, 200) };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - started, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
 
   app.get("/ws", { websocket: true }, (socket) => {
     socket.send(JSON.stringify({ type: "connected", ts: new Date().toISOString() }));
@@ -693,7 +846,84 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
-    return { queued: queueGeneration(job) };
+    return { queued: queueGeneration(job).length };
+  });
+
+  // 生成流：先排进队列，再把草稿文本和工步状态变化推给前端。
+  // 客户端断开不会中止后台生成，工步仍会写回作业。
+  app.post<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/generate/stream", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return reply.code(404).send({ error: "JOB_NOT_FOUND" });
+    }
+    const codes = queueGeneration(job);
+    sseHead(req, reply);
+    if (codes.length === 0) {
+      sendEvent(reply, "done", { queued: [] });
+      reply.raw.end();
+      return;
+    }
+
+    const queued = codes.map((code) => ({ op_code: code, state: job.operations.get(code)?.generation?.state ?? "queued" }));
+    sendEvent(reply, "queued", { operations: queued });
+
+    const terminal = new Set(["done", "failed", "skipped"]);
+    const lastState = new Map<string, string>();
+    for (const item of queued) lastState.set(item.op_code, item.state);
+
+    const onDraft = (opCode: string, text: string) => {
+      if (codes.includes(opCode)) sendEvent(reply, "delta", { op_code: opCode, text });
+    };
+    let listeners = draftListeners.get(job.job_id);
+    if (!listeners) {
+      listeners = new Set();
+      draftListeners.set(job.job_id, listeners);
+    }
+    const listenerSet = listeners;
+    listenerSet.add(onDraft);
+
+    let finished = false;
+    const stop = () => {
+      if (finished) return;
+      finished = true;
+      clearInterval(timer);
+      clearInterval(keepAlive);
+      listenerSet.delete(onDraft);
+      if (listenerSet.size === 0) draftListeners.delete(job.job_id);
+      reply.raw.off("close", onClose);
+    };
+    const finish = () => {
+      if (finished) return;
+      sendEvent(reply, "done", { queued: codes });
+      stop();
+      reply.raw.end();
+    };
+    const onClose = () => stop();
+    reply.raw.on("close", onClose);
+
+    const tick = () => {
+      let pending = false;
+      for (const code of codes) {
+        const gen = job.operations.get(code)?.generation;
+        const state = gen?.state ?? "queued";
+        if (lastState.get(code) !== state) {
+          lastState.set(code, state);
+          sendEvent(reply, "op", {
+            op_code: code,
+            state,
+            ...(gen?.attempts !== undefined ? { attempts: gen.attempts } : {}),
+            ...(gen?.error !== undefined ? { error: gen.error } : {}),
+          });
+        }
+        if (!terminal.has(state)) pending = true;
+      }
+      if (!pending) finish();
+    };
+    const timer = setInterval(tick, 400);
+    const keepAlive = setInterval(() => {
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.write(": ping\n\n");
+    }, 15000);
+    tick();
   });
 
   app.patch<{
@@ -816,19 +1046,70 @@ export async function buildOrchestratorServer(
       console.error(err);
       return reply.code(502).send({ error: "AGENT_UNAVAILABLE", code: "AGENT_UNAVAILABLE", message: err instanceof Error ? err.message : String(err) });
     }
-    const at = new Date().toISOString();
-    const assistant: ChatMessage = { role: "assistant", text: answer.reply, at };
-    if (answer.instructions_text !== undefined) {
-      assistant.proposal = answer.instructions_text;
-      assistant.proposal_scorecard = guardrail.evaluate(
-        opState.slice,
-        { ...opState.candidate, instructions_text: answer.instructions_text },
-        processSpecSources(job.operations, opCode),
-      );
-    }
-    opState.chat.push({ role: "user", text: message, at }, assistant);
+    const assistant = buildAssistantMessage(job, opState, opCode, answer);
+    opState.chat.push({ role: "user", text: message, at: new Date().toISOString() }, assistant);
     persist(job);
     return assistant;
+  });
+
+  // 对话流：正文边生成边推送；修改稿和分数卡只在 done 事件里给出完整结果。
+  app.post<{
+    Params: { jobId: string; opCode: string };
+    Body: { message?: unknown };
+  }>("/api/v1/jobs/:jobId/operations/:opCode/chat/stream", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return reply.code(404).send({ error: "JOB_NOT_FOUND" });
+    }
+    const opCode = req.params.opCode;
+    const opState = job.operations.get(opCode);
+    if (!opState) {
+      return reply.code(404).send({ error: "OP_NOT_FOUND" });
+    }
+    const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+    if (!message) {
+      return reply.code(400).send({ error: "INVALID_CHAT", code: "INVALID_CHAT", message: "message is required" });
+    }
+
+    sseHead(req, reply);
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    reply.raw.on("close", onClose);
+    try {
+      const ctx = stepContext(opState);
+      const history = opState.chat.map(({ role, text }) => ({ role, text }));
+      let answer: ChatReply;
+      if (agent.chatStream) {
+        answer = await agent.chatStream(ctx, history, message, {
+          onDelta: (delta) => sendEvent(reply, "delta", { text: delta }),
+          signal: controller.signal,
+        });
+      } else {
+        answer = await agent.chat(ctx, history, message);
+        sendEvent(reply, "delta", { text: answer.reply });
+      }
+      // 客户端可能在首个 token 前就断开；此时不落库半截对话。
+      if (controller.signal.aborted) return;
+      const assistant = buildAssistantMessage(job, opState, opCode, answer);
+      opState.chat.push({ role: "user", text: message, at: new Date().toISOString() }, assistant);
+      persist(job);
+      sendEvent(reply, "done", { message: assistant });
+    } catch (err) {
+      // 客户端主动断开时不必再回错误事件，半截回复也不写入会话记录。
+      if (!controller.signal.aborted) {
+        const code =
+          err instanceof ContextBudgetExceededError
+            ? "CONTEXT_BUDGET_EXCEEDED"
+            : err instanceof AgentReplyError
+              ? "AGENT_BAD_REPLY"
+              : "AGENT_UNAVAILABLE";
+        console.error(err);
+        sendEvent(reply, "error", { code, message: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      reply.raw.off("close", onClose);
+      reply.raw.end();
+    }
   });
 
   // Hard Ratchet #11 / R8_RELEASE_GATE: Block export with HTTP 409 when any flag or ★ sign-off is pending

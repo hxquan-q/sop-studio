@@ -2,7 +2,8 @@ import fs from "node:fs";
 import { z } from "zod";
 import { BANNED_VAGUE_WORDS, formatBomQty, type OperationSliceDto } from "./guardrails";
 import { ContextBudgetExceededError, estimatePromptTokenCount } from "./pi_worker";
-import { promptOnce } from "./routing_parser";
+import type { StepModelSource } from "./models";
+import { promptOnce, type PromptOnceOptions } from "./routing_parser";
 import type { OperationRouting } from "./server";
 
 /// 智能体只看到本工序的切片、工艺路线行和当前作业内容，不读整份 BOM 或 STEP 树。
@@ -23,10 +24,25 @@ export interface ChatReply {
   instructions_text?: string;
 }
 
+export interface StreamHooks {
+  /// 面向用户的增量文本：生成时是作业内容，对话时是回复正文（不含 JSON 包装）。
+  onDelta?: (delta: string) => void;
+  signal?: AbortSignal;
+}
+
 export interface StepAgent {
   /// `feedback` 是上一稿未通过 G1/G2 校验的原因，首稿为空。
   author(ctx: StepContext, feedback: string[]): Promise<string>;
   chat(ctx: StepContext, history: ChatTurn[], message: string): Promise<ChatReply>;
+  /// 与 author 相同，但同时把正在生成的作业内容逐字交给调用方。
+  authorStream?(ctx: StepContext, feedback: string[], hooks: StreamHooks): Promise<string>;
+  /// 与 chat 相同，但同时把回复正文逐字交给调用方。
+  chatStream?(
+    ctx: StepContext,
+    history: ChatTurn[],
+    message: string,
+    hooks: StreamHooks,
+  ): Promise<ChatReply>;
 }
 
 export class AgentReplyError extends Error {
@@ -146,18 +162,110 @@ const ChatReplySchema = z.object({
   instructions_text: z.string().trim().min(1).nullable().optional(),
 });
 
+/// 回复是 JSON，界面上要逐字显示的是其中某个字符串字段；只解到当前已到达的部分。
+function partialJsonField(buffer: string, field: string): string | null {
+  const match = new RegExp(`"${field}"\\s*:\\s*"`).exec(buffer);
+  if (!match) return null;
+  let i = match.index + match[0].length;
+  let out = "";
+  while (i < buffer.length) {
+    const ch = buffer[i]!;
+    if (ch === '"') break;
+    if (ch !== "\\") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const esc = buffer[i + 1];
+    if (esc === undefined) break;
+    if (esc === "n") out += "\n";
+    else if (esc === "t") out += "\t";
+    else if (esc === "r") out += "\r";
+    else if (esc === "b") out += "\b";
+    else if (esc === "f") out += "\f";
+    else if (esc === "u") {
+      if (i + 6 > buffer.length) break;
+      const code = Number.parseInt(buffer.slice(i + 2, i + 6), 16);
+      if (!Number.isNaN(code)) out += String.fromCharCode(code);
+      i += 6;
+      continue;
+    } else out += esc;
+    i += 2;
+  }
+  return out;
+}
+
+class JsonFieldStream {
+  private buffer = "";
+  private emitted = "";
+
+  constructor(
+    private readonly field: string,
+    private readonly emit: (delta: string) => void,
+  ) {}
+
+  push(delta: string): void {
+    this.buffer += delta;
+    const value = partialJsonField(this.buffer, this.field);
+    if (value === null || value.length <= this.emitted.length) return;
+    if (!value.startsWith(this.emitted)) return;
+    this.emit(value.slice(this.emitted.length));
+    this.emitted = value;
+  }
+}
+
+export interface PiStepAgentOptions {
+  /// 每次调用前解析当前设置的应用级默认模型；返回 undefined 时用 Pi 自己的默认模型。
+  resolveModel?: () => Promise<StepModelSource | undefined>;
+}
+
 /// 内置 Pi：每次调用一个无工具、内存会话的进程内 Pi。
-export function createPiStepAgent(scratchDir: string): StepAgent {
+export function createPiStepAgent(scratchDir: string, options: PiStepAgentOptions = {}): StepAgent {
   fs.mkdirSync(scratchDir, { recursive: true });
-  return {
-    author: async (ctx, feedback) => {
-      const reply = await promptOnce(SYSTEM_PROMPT, buildAuthorPrompt(ctx, feedback), scratchDir);
+
+  const call = async <T>(
+    run: (promptOpts: PromptOnceOptions) => Promise<T>,
+    hooks: StreamHooks = {},
+  ): Promise<T> => {
+    const resolved = await options.resolveModel?.();
+    return run({
+      ...(resolved ? { model: resolved.model, modelRuntime: resolved.runtime } : {}),
+      onDelta: hooks.onDelta,
+      signal: hooks.signal,
+    });
+  };
+
+  const author = (ctx: StepContext, feedback: string[], hooks: StreamHooks = {}) => {
+    const stream = hooks.onDelta ? new JsonFieldStream("instructions_text", hooks.onDelta) : undefined;
+    return call(async (promptOpts) => {
+      const reply = await promptOnce(
+        SYSTEM_PROMPT,
+        buildAuthorPrompt(ctx, feedback),
+        scratchDir,
+        { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+      );
       return parseReply(reply, AuthorReplySchema).instructions_text;
-    },
-    chat: async (ctx, history, message) => {
-      const reply = await promptOnce(SYSTEM_PROMPT, buildChatPrompt(ctx, history, message), scratchDir);
+    }, hooks);
+  };
+
+  const chat = (ctx: StepContext, history: ChatTurn[], message: string, hooks: StreamHooks = {}) => {
+    const stream = hooks.onDelta ? new JsonFieldStream("reply", hooks.onDelta) : undefined;
+    return call(async (promptOpts) => {
+      const reply = await promptOnce(
+        SYSTEM_PROMPT,
+        buildChatPrompt(ctx, history, message),
+        scratchDir,
+        { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
+      );
       const parsed = parseReply(reply, ChatReplySchema);
       return { reply: parsed.reply, instructions_text: parsed.instructions_text ?? undefined };
-    },
+    }, hooks);
+  };
+
+  return {
+    author: (ctx, feedback) => author(ctx, feedback),
+    chat: (ctx, history, message) => chat(ctx, history, message),
+    authorStream: (ctx, feedback, hooks) => author(ctx, feedback, hooks),
+    chatStream: (ctx, history, message, hooks) => chat(ctx, history, message, hooks),
   };
 }

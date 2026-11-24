@@ -4,6 +4,7 @@
  * release gate the review view shows is the one the server enforces.
  */
 import type { RuntimeEndpoint } from "./transport";
+import { readSse } from "./sse";
 
 export type MaterialTier = "exact" | "gb_fastener" | "pinyin_semantic" | "virtual_consumable";
 export type ConstraintKind = "mate" | "align" | "insert" | "thread_mate" | "containment";
@@ -103,6 +104,49 @@ export interface ChatMessage {
   proposal?: string;
   proposal_scorecard?: GuardrailScorecard;
   at: string;
+}
+
+export interface ModelOption {
+  id: string;
+  name: string;
+  contextWindow?: number;
+}
+
+export interface ProviderModels {
+  id: string;
+  name: string;
+  baseUrl?: string;
+  configured: boolean;
+  models: ModelOption[];
+}
+
+export interface ModelSelection {
+  provider: string;
+  model: string;
+}
+
+export interface ModelsResponse {
+  default: ModelSelection | null;
+  providers: ProviderModels[];
+  error?: string;
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  latencyMs: number;
+  reply?: string;
+  error?: string;
+}
+
+export interface GenerationQueuedItem {
+  op_code: string;
+  state: GenerationStatus["state"];
+}
+
+export interface GenerationStreamHandlers {
+  onQueued?: (operations: GenerationQueuedItem[]) => void;
+  onDelta?: (opCode: string, text: string) => void;
+  onOp?: (status: GenerationStatus & { op_code: string }) => void;
 }
 
 export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
@@ -220,6 +264,19 @@ export interface ApiClient {
   /// 把仍是导入模板的工序排进内置智能体的生成队列。
   generateJob(jobId: string): Promise<{ queued: number }>;
   chat(jobId: string, opCode: string, message: string): Promise<ChatMessage>;
+  listModels(refresh?: boolean): Promise<ModelsResponse>;
+  setDefaultModel(provider: string, model: string): Promise<{ default: ModelSelection }>;
+  testModel(provider: string, model: string): Promise<ModelTestResult>;
+  /// SSE 对话：正文逐字回调，完成后返回落库的助手消息。
+  streamChat(
+    jobId: string,
+    opCode: string,
+    message: string,
+    onDelta: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<ChatMessage>;
+  /// SSE 生成：草稿文本和工步状态变化逐条回调，全部完成后返回。
+  streamGenerate(jobId: string, handlers: GenerationStreamHandlers, signal?: AbortSignal): Promise<void>;
   /// Authenticated binary GET (backdrop png, exported xlsx); the token rides in headers, not the URL.
   fetchBlob(apiPath: string): Promise<Blob>;
 }
@@ -229,6 +286,15 @@ interface ErrorBody {
   code?: string;
   message?: string;
   blockers?: string[];
+}
+
+/// 截断或非法的事件数据按流中断处理，界面显示中文错误码。
+function parseSseJson<T>(data: string): T {
+  try {
+    return JSON.parse(data) as T;
+  } catch {
+    throw new ApiError(502, "STREAM_INCOMPLETE");
+  }
 }
 
 export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fetch): ApiClient {
@@ -260,6 +326,25 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       },
     });
     return parse<T>(res);
+  }
+
+  async function postSse(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+    const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...endpoint.headers },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      const err = (await res.json()) as ErrorBody;
+      throw new ApiError(
+        res.status,
+        err.code ?? err.error ?? `HTTP_${res.status}`,
+        err.blockers ?? [],
+        err.message,
+      );
+    }
+    return res;
   }
 
   // The orchestrator returns paths under /api/v1; the client base already ends there.
@@ -300,6 +385,49 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       call(`/jobs/${encodeURIComponent(jobId)}/generate`, { method: "POST", body: "{}" }),
     chat: (jobId, opCode, message) =>
       call(`${opPath(jobId, opCode)}/chat`, { method: "POST", body: JSON.stringify({ message }) }),
+    listModels: (refresh = false) => call(`/models${refresh ? "?refresh=1" : ""}`),
+    setDefaultModel: (provider, model) =>
+      call("/models/default", { method: "PUT", body: JSON.stringify({ provider, model }) }),
+    testModel: (provider, model) =>
+      call("/models/test", { method: "POST", body: JSON.stringify({ provider, model }) }),
+    streamChat: async (jobId, opCode, message, onDelta, signal) => {
+      const res = await postSse(`${opPath(jobId, opCode)}/chat/stream`, { message }, signal);
+      const outcome: { message?: ChatMessage; error?: ApiError } = {};
+      await readSse(res, ({ event, data }) => {
+        const payload = parseSseJson<Record<string, unknown>>(data);
+        if (event === "delta" && typeof payload.text === "string") onDelta(payload.text);
+        else if (event === "done" && payload.message && typeof payload.message === "object") {
+          outcome.message = payload.message as ChatMessage;
+        }
+        else if (event === "error") {
+          outcome.error = new ApiError(
+            502,
+            typeof payload.code === "string" ? payload.code : "AGENT_UNAVAILABLE",
+            [],
+            typeof payload.message === "string" ? payload.message : undefined,
+          );
+        }
+      });
+      if (outcome.error) throw outcome.error;
+      if (!outcome.message) throw new ApiError(502, "STREAM_INCOMPLETE");
+      return outcome.message;
+    },
+    streamGenerate: async (jobId, handlers, signal) => {
+      const res = await postSse(`/jobs/${encodeURIComponent(jobId)}/generate/stream`, {}, signal);
+      let finished = false;
+      await readSse(res, ({ event, data }) => {
+        const payload = parseSseJson<
+          | { operations: GenerationQueuedItem[] }
+          | { op_code: string; text: string }
+          | (GenerationStatus & { op_code: string })
+        >(data);
+        if (event === "queued" && "operations" in payload) handlers.onQueued?.(payload.operations);
+        else if (event === "delta" && "text" in payload) handlers.onDelta?.(payload.op_code, payload.text);
+        else if (event === "op" && "state" in payload) handlers.onOp?.(payload);
+        else if (event === "done") finished = true;
+      });
+      if (!finished) throw new ApiError(502, "STREAM_INCOMPLETE");
+    },
     fetchBlob: async (apiPath) => {
       const res = await doFetch(apiUrl(apiPath), { headers: endpoint.headers });
       if (!res.ok) {

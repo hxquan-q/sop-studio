@@ -457,4 +457,70 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect((await getOp(restarted, "job-agent-3")).op.generation).toEqual({ state: "failed", error: "INTERRUPTED" });
     await restarted.close();
   });
+
+  it("streams chat replies as SSE deltas and persists the final message", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
+    const agent: StepAgent = {
+      author: async () => GOOD_A06_TEXT,
+      chat: async () => ({ reply: "非流式回复" }),
+      chatStream: async (_ctx, _history, message, hooks) => {
+        for (const chunk of ["先确认", "工装编码", `：${message}`]) hooks.onDelta?.(chunk);
+        return { reply: `先确认工装编码：${message}`, instructions_text: `${GOOD_A06_TEXT}\n4、目视检查焊点` };
+      },
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    expect((await createJob(app, "job-stream-chat")).statusCode).toBe(200);
+
+    const res = await app.inject({
+      method: "POST",
+      url: `${opUrl("job-stream-chat")}/chat/stream`,
+      headers,
+      payload: { message: "补一条检查" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/event-stream");
+    expect(res.payload).toContain('event: delta\ndata: {"text":"先确认"}');
+    expect(res.payload).toContain('event: done\ndata: {"message":');
+    expect(res.payload).toContain("先确认工装编码：补一条检查");
+
+    const { op } = await getOp(app, "job-stream-chat");
+    expect(op.chat.map((m: { role: string }) => m.role)).toEqual(["user", "assistant"]);
+    expect(op.chat[1].text).toBe("先确认工装编码：补一条检查");
+    expect(op.chat[1].proposal_scorecard.allPassed).toBe(true);
+    await app.close();
+  });
+
+  it("streams generated instructions as SSE drafts and ends with the queued operations", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
+    const agent: StepAgent = {
+      author: async () => GOOD_A06_TEXT,
+      chat: async () => ({ reply: "" }),
+      authorStream: async (_ctx, _feedback, hooks) => {
+        // 等前端订阅草稿通道后再逐段推送。
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        for (const chunk of ["1、使用工装 JIG-1149-A06 定位\n", "2、领用盘头螺钉M2.5x6(GG110301001234) × 4 PCS\n"]) {
+          hooks.onDelta?.(chunk);
+        }
+        return GOOD_A06_TEXT;
+      },
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    expect((await createJob(app, "job-stream-gen")).statusCode).toBe(200);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-stream-gen/generate/stream",
+      headers,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/event-stream");
+    expect(res.payload).toContain('event: queued\ndata: {"operations":[{"op_code":"A06★","state":"queued"}]}');
+    expect(res.payload).toContain('event: delta\ndata: {"op_code":"A06★","text":"1、使用工装 JIG-1149-A06 定位');
+    expect(res.payload).toContain('event: done\ndata: {"queued":["A06★"]}');
+
+    const { op } = await getOp(app, "job-stream-gen");
+    expect(op.generation.state).toBe("done");
+    expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
+    await app.close();
+  });
 });
