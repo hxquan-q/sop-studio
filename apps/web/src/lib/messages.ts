@@ -7,6 +7,7 @@
 type Rule = [RegExp, (...groups: string[]) => string];
 
 const BLOCKER_RULES: Rule[] = [
+  [/^(.+): agent generation in progress$/, (op) => `${op}：智能体正在生成作业内容`],
   [/^(.+): unresolved ambiguity_flag$/, (op) => `${op}：存在未消除的歧义标记`],
   [/^(.+): unresolved quality_flags \[(.*)\]$/, (op, flags) => `${op}：存在未消除的质量标记（${flags}）`],
   [/^(.+): guardrail scorecard G1-G4 not all passed$/, (op) => `${op}：G1–G4 门禁未全部通过`],
@@ -34,8 +35,13 @@ const ERROR_CODES: Record<string, string> = {
   INVALID_IDENTIFIER: "作业号、产品编码和 BOM 版本只能包含字母、数字、. _ -，且不能以 . 开头或结尾",
   DUPLICATE_OP_CODE: "工步号重复",
   INVALID_ROUTING_STEPS: "工艺路线数据不完整，无法分配物料",
-  JOB_NOT_FOUND: "找不到该作业，编排服务重启后需重新导入",
+  JOB_NOT_FOUND: "找不到该作业",
   OP_NOT_FOUND: "找不到该工步",
+  INVALID_CHAT: "消息不能为空",
+  CONTEXT_BUDGET_EXCEEDED: "消息过长，超出单工序上下文预算",
+  AGENT_BAD_REPLY: "智能体回复格式异常，请重试",
+  AGENT_UNAVAILABLE: "智能体调用失败，请检查 Pi 的模型与认证配置",
+  GENERATION_IN_PROGRESS: "该工步正在由智能体生成，完成后再签字",
   BOTH_ENGINEER_SIGNATURES_REQUIRED: "需要同时填写工艺与质量工程师",
   RELEASE_GATE_LOCKED: "放行门禁锁定",
   "guardrail scorecard rejected the edit": "改动未通过 G1–G4 门禁校验",

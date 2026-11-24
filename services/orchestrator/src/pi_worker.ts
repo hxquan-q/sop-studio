@@ -170,6 +170,13 @@ export interface ScheduledStepResult {
   attempts: number;
 }
 
+export interface RunSliceOptions {
+  /// 缓存键；生成结果还取决于切片以外的输入（工艺路线、草稿）时由调用方给出，默认 slice_sha256。
+  cacheKey?: string;
+  /// 传给 G2 的作业步骤以外的受控工艺值，见 SOPStepPostGuardrail.evaluate。
+  processParams?: readonly string[];
+}
+
 export class MasterScheduler {
   private readonly db: DatabaseSync;
   private readonly maxConcurrency: number;
@@ -216,11 +223,13 @@ export class MasterScheduler {
   async runSlice(
     slice: OperationSliceDto,
     authorStep: (attempt: number, feedback: string[]) => Promise<CandidateStepOutput>,
+    opts: RunSliceOptions = {},
   ): Promise<ScheduledStepResult> {
+    const cacheKey = opts.cacheKey ?? slice.slice_sha256;
     const cachedStmt = this.db.prepare(
       "SELECT output_json, scorecard_json FROM step_cache WHERE slice_sha256 = ?",
     );
-    const cachedRow = cachedStmt.get(slice.slice_sha256) as
+    const cachedRow = cachedStmt.get(cacheKey) as
       | { output_json: string; scorecard_json: string }
       | undefined;
 
@@ -249,18 +258,18 @@ export class MasterScheduler {
       let lastScorecard!: GuardrailScorecard;
       let attempts = 0;
 
-      // Retry up to 2 times (max 3 total attempts) on G1-G4 failure
+      // 作者只写文字，G3/G4 只看标注；G1/G2 未过时带原因重试，最多 3 次。
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         attempts = attempt;
         lastOutput = await authorStep(attempt, feedback);
-        lastScorecard = this.guardrail.evaluate(slice, lastOutput);
-        if (lastScorecard.allPassed) {
+        lastScorecard = this.guardrail.evaluate(slice, lastOutput, opts.processParams);
+        if (lastScorecard.gates.G1.passed && lastScorecard.gates.G2.passed) {
           const insertStmt = this.db.prepare(`
             INSERT OR REPLACE INTO step_cache (slice_sha256, op_code, output_json, scorecard_json, created_at)
             VALUES (?, ?, ?, ?, ?)
           `);
           insertStmt.run(
-            slice.slice_sha256,
+            cacheKey,
             slice.op_code,
             JSON.stringify(lastOutput),
             JSON.stringify(lastScorecard),
@@ -274,12 +283,7 @@ export class MasterScheduler {
             attempts,
           };
         }
-        feedback = [
-          ...lastScorecard.gates.G1.reasons,
-          ...lastScorecard.gates.G2.reasons,
-          ...lastScorecard.gates.G3.reasons,
-          ...lastScorecard.gates.G4.reasons,
-        ];
+        feedback = [...lastScorecard.gates.G1.reasons, ...lastScorecard.gates.G2.reasons];
       }
 
       const flags = new Set(slice.quality_flags);

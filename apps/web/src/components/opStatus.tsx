@@ -10,7 +10,7 @@ export const CHANNEL_LABEL: Record<RenderChannel, string> = {
   asset_photo_qa: "实物照片质检",
 };
 
-export type OpStatus = "gate_failed" | "await_signoff" | "flagged" | "passed";
+export type OpStatus = "generating" | "gate_failed" | "await_signoff" | "flagged" | "passed";
 
 /** Critical op codes carry a trailing ★ ("A06★"); views render <StarMark /> beside the code instead. */
 export function opCodeLabel(code: string): string {
@@ -18,14 +18,20 @@ export function opCodeLabel(code: string): string {
 }
 
 export const STATUS_LABEL: Record<OpStatus, string> = {
+  generating: "生成中",
   gate_failed: "门禁未过",
   flagged: "待消除标记",
   await_signoff: "待会签",
   passed: "无阻塞",
 };
 
+export function isGenerating(op: StoredOperationState): boolean {
+  return op.generation?.state === "queued" || op.generation?.state === "running";
+}
+
 /** Mirrors the per-operation rules of the orchestrator's computeReleaseBlockers for display. */
 export function opStatus(op: StoredOperationState): OpStatus {
+  if (isGenerating(op)) return "generating";
   if (!op.scorecard.allPassed) return "gate_failed";
   if (op.slice.ambiguity_flag || op.slice.quality_flags.length > 0) return "flagged";
   if (op.slice.is_critical_star && !(op.signoff?.process_engineer && op.signoff.quality_engineer)) {

@@ -1,8 +1,9 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
@@ -26,6 +27,9 @@ import {
 import { RoutingStepSchema, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
 import { planOperationView, renderOperationViews, type EvalBody, type OperationView } from "./op_view";
+import { ContextBudgetExceededError, MasterScheduler } from "./pi_worker";
+import { AgentReplyError, createPiStepAgent, type StepAgent, type StepContext } from "./step_agent";
+import { JobStore } from "./job_store";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -36,12 +40,32 @@ export interface EngineerSignoff {
 /// Station-sheet content that comes from the routing table rather than from the BOM/STEP slice.
 export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
 
+/// 作业内容当前的出处：导入时的模板拼接、内置智能体生成、工程师手改（含采纳对话修改稿）。
+export type OperationAuthor = "template" | "agent" | "engineer";
+
+export interface GenerationStatus {
+  state: "queued" | "running" | "done" | "failed" | "skipped";
+  attempts?: number;
+  error?: string;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  /// 助手给出的完整修改稿；工程师采纳后经 PATCH 写入。
+  proposal?: string;
+  proposal_scorecard?: GuardrailScorecard;
+  at: string;
+}
+
 export interface StoredOperationState {
   slice: OperationSliceDto;
   candidate: CandidateStepOutput;
   scorecard: GuardrailScorecard;
   signoff?: EngineerSignoff;
-  promptHistory: string[];
+  author: OperationAuthor;
+  generation?: GenerationStatus;
+  chat: ChatMessage[];
   op_name?: string;
   routing?: OperationRouting;
 }
@@ -55,13 +79,21 @@ export interface StoredJobState {
   backdrop_png?: string;
   /// 按工序渲染的 3D 视图（工序号 → png），后台生成；没有对应实体的工序不在其中，沿用整机图。
   views?: Map<string, Promise<string>>;
+  /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
+  view_pngs: Record<string, string>;
   xlsx_path?: string;
 }
+
+type PersistedJob = Omit<StoredJobState, "operations" | "views"> & { operations: StoredOperationState[] };
 
 export interface ServerBuildOptions {
   authToken?: string;
   /// Enables the STP + routing + BOM import pipeline and workbook export; without it only JSON jobs exist.
   ingest?: IngestConfig;
+  /// 作业落盘、生成缓存和智能体临时目录所在；不给时作业只在内存里。
+  dataDir?: string;
+  /// 默认用内置 Pi；测试注入替身。
+  agent?: StepAgent;
 }
 
 interface JobMeta {
@@ -162,6 +194,9 @@ function synthesizeDefaultCandidate(
 export function computeReleaseBlockers(job: StoredJobState): string[] {
   const blockers: string[] = [];
   for (const [opCode, st] of job.operations.entries()) {
+    if (st.generation?.state === "queued" || st.generation?.state === "running") {
+      blockers.push(`${opCode}: agent generation in progress`);
+    }
     if (st.slice.ambiguity_flag) {
       blockers.push(`${opCode}: unresolved ambiguity_flag`);
     }
@@ -178,6 +213,28 @@ export function computeReleaseBlockers(job: StoredJobState): string[] {
     }
   }
   return blockers;
+}
+
+function serializeJob(job: StoredJobState): PersistedJob {
+  const { operations, views: _views, ...rest } = job;
+  return { ...rest, operations: [...operations.values()] };
+}
+
+/// 服务停止时还在排队或生成的工序不会再有结果，恢复为失败，可重新生成。
+function restoreJob(persisted: PersistedJob): StoredJobState {
+  const operations = new Map<string, StoredOperationState>();
+  for (const op of persisted.operations) {
+    if (op.generation?.state === "queued" || op.generation?.state === "running") {
+      op.generation = { state: "failed", error: "INTERRUPTED" };
+    }
+    operations.set(op.slice.op_code, op);
+  }
+  const views = new Map(Object.entries(persisted.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
+  return { ...persisted, operations, views };
+}
+
+function stepContext(st: StoredOperationState): StepContext {
+  return { slice: st.slice, op_name: st.op_name, routing: st.routing, instructions_text: st.candidate.instructions_text };
 }
 
 export async function buildOrchestratorServer(
@@ -206,6 +263,115 @@ export async function buildOrchestratorServer(
   const jobs = new Map<string, StoredJobState>();
   const ingests = new Map<string, IngestRecord>();
   const guardrail = new SOPStepPostGuardrail();
+  // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
+  const dataRoot = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-"));
+  const store = options.dataDir ? new JobStore(options.dataDir) : undefined;
+  const scheduler = new MasterScheduler({
+    cacheDbPath: path.join(dataRoot, "step_cache.sqlite"),
+    scratchRoot: path.join(dataRoot, "steps"),
+  });
+  const agent = options.agent ?? createPiStepAgent(path.join(dataRoot, "pi"));
+  for (const persisted of store?.loadAll() ?? []) {
+    const job = restoreJob(persisted as PersistedJob);
+    jobs.set(job.job_id, job);
+  }
+  let closed = false;
+  app.addHook("onClose", async () => {
+    closed = true;
+    scheduler.close();
+    store?.close();
+  });
+
+  // 关闭后仍在途的后台生成不再写已关闭的库。
+  const persist = (job: StoredJobState) => {
+    if (!closed) store?.save(job.job_id, serializeJob(job));
+  };
+
+  // 续页的 G2 引用前页内容，前页改动后同名续页的结论随之变化。
+  const rescore = (job: StoredJobState) => {
+    for (const [code, state] of job.operations) {
+      state.scorecard = guardrail.evaluate(state.slice, state.candidate, processSpecSources(job.operations, code));
+    }
+  };
+
+  // 只替换仍是模板的作业内容：排队或生成期间工程师改过的工序以工程师为准。
+  const engineerOwned = (st: StoredOperationState) => st.author !== "template" || st.signoff !== undefined;
+  const SKIP = Symbol("skip");
+  const generateOperation = async (job: StoredJobState, opCode: string) => {
+    const st = job.operations.get(opCode)!;
+    let draft = stepContext(st);
+    const cacheKey = createHash("sha256")
+      .update(
+        JSON.stringify([
+          st.slice.slice_sha256,
+          st.op_name,
+          st.routing,
+          draft.instructions_text,
+          processSpecSources(job.operations, opCode),
+        ]),
+      )
+      .digest("hex");
+    // 后台任务没有调用方等待，失败要记成工序状态而不是未处理的 rejection。
+    try {
+      const result = await scheduler.runSlice(
+        st.slice,
+        async (attempt, feedback) => {
+          if (attempt === 1) {
+            if (closed || engineerOwned(st)) {
+              throw SKIP;
+            }
+            st.generation = { state: "running" };
+            persist(job);
+          }
+          const text = await agent.author(draft, feedback);
+          draft = { ...draft, instructions_text: text };
+          return { ...st.candidate, instructions_text: text };
+        },
+        { cacheKey, processParams: processSpecSources(job.operations, opCode) },
+      );
+      // 缓存命中时 scorecard 是旧的，续页 G2 依赖的前页可能已变，按当前内容重新判。
+      const { G1, G2 } = guardrail.evaluate(st.slice, result.output, processSpecSources(job.operations, opCode)).gates;
+      if (engineerOwned(st)) {
+        st.generation = { state: "skipped", attempts: result.attempts };
+      } else if (!G1.passed || !G2.passed) {
+        st.generation = {
+          state: "failed",
+          attempts: result.attempts,
+          error: `GUARDRAIL_REJECTED: ${[...G1.reasons, ...G2.reasons].join("; ")}`,
+        };
+      } else {
+        st.candidate.instructions_text = result.output.instructions_text;
+        st.author = "agent";
+        rescore(job);
+        st.generation = { state: "done", attempts: result.attempts };
+      }
+    } catch (err) {
+      if (err === SKIP) {
+        st.generation = { state: "skipped" };
+      } else if (err instanceof ContextBudgetExceededError) {
+        st.generation = { state: "failed", error: `CONTEXT_BUDGET_EXCEEDED: ${err.message}` };
+      } else {
+        st.generation = { state: "failed", error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    persist(job);
+  };
+
+  const queueGeneration = (job: StoredJobState): number => {
+    const codes = [...job.operations]
+      .filter(([, st]) => !engineerOwned(st) && st.generation?.state !== "queued" && st.generation?.state !== "running")
+      .map(([code]) => code);
+    for (const code of codes) {
+      job.operations.get(code)!.generation = { state: "queued" };
+    }
+    if (codes.length) {
+      persist(job);
+    }
+    for (const code of codes) {
+      void generateOperation(job, code);
+    }
+    return codes.length;
+  };
 
   // Re-importing an existing job_id would silently replace its manual instructions and
   // sign-offs, and duplicate op_codes would silently drop all but the last slice.
@@ -239,11 +405,13 @@ export async function buildOrchestratorServer(
       opMap.set(code, {
         ...page,
         scorecard: guardrail.evaluate(page.slice, page.candidate, processSpecSources(pages, code)),
-        promptHistory: [],
+        author: "template",
+        chat: [],
       });
     }
-    const job: StoredJobState = { ...meta, operations: opMap };
+    const job: StoredJobState = { ...meta, operations: opMap, view_pngs: {} };
     jobs.set(meta.job_id, job);
+    persist(job);
     return { ok: true, job };
   };
 
@@ -470,7 +638,8 @@ export async function buildOrchestratorServer(
           return reply.code(result.status).send(result.body);
         }
         if (views.size) {
-          result.job.views = renderOperationViews(
+          const job = result.job;
+          job.views = renderOperationViews(
             ingestCfg.solidcraftBin,
             record.files.stp,
             bodies,
@@ -478,7 +647,14 @@ export async function buildOrchestratorServer(
             BACKDROP_SIZE_PX,
             path.join(record.dir, "views", jobId),
           );
+          for (const [opCode, render] of job.views) {
+            void render.then((png) => {
+              job.view_pngs[opCode] = png;
+              persist(job);
+            }, () => {});
+          }
         }
+        queueGeneration(result.job);
         return { job_id: jobId, operation_count: result.job.operations.size };
       },
     );
@@ -512,6 +688,14 @@ export async function buildOrchestratorServer(
     return reply.type("image/png").send(fs.createReadStream(png));
   });
 
+  app.post<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/generate", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return reply.code(404).send({ error: "JOB_NOT_FOUND" });
+    }
+    return { queued: queueGeneration(job) };
+  });
+
   app.patch<{
     Params: { jobId: string; opCode: string };
     Body: {
@@ -533,16 +717,14 @@ export async function buildOrchestratorServer(
     // text and callouts it was given for.
     if (typeof req.body.instructions_text === "string") {
       opState.candidate.instructions_text = req.body.instructions_text;
+      opState.author = "engineer";
       opState.signoff = undefined;
     }
     if (Array.isArray(req.body.callouts)) {
       opState.candidate.callouts = req.body.callouts;
       opState.signoff = undefined;
     }
-    // 续页的 G2 引用前页内容，前页改动后同名续页的结论随之变化。
-    for (const [code, state] of job.operations) {
-      state.scorecard = guardrail.evaluate(state.slice, state.candidate, processSpecSources(job.operations, code));
-    }
+    rescore(job);
     if (!opState.scorecard.allPassed) {
       if (!opState.slice.quality_flags.includes("MANUAL_EDIT_GUARDRAIL_FAIL")) {
         opState.slice.quality_flags.push("MANUAL_EDIT_GUARDRAIL_FAIL");
@@ -552,6 +734,7 @@ export async function buildOrchestratorServer(
         (f) => f !== "MANUAL_EDIT_GUARDRAIL_FAIL",
       );
     }
+    persist(job);
     return {
       op_code: opCode,
       scorecard: opState.scorecard,
@@ -582,6 +765,9 @@ export async function buildOrchestratorServer(
     if (!pe || !qe) {
       return reply.code(400).send({ error: "BOTH_ENGINEER_SIGNATURES_REQUIRED" });
     }
+    if (opState.generation?.state === "queued" || opState.generation?.state === "running") {
+      return reply.code(409).send({ error: "GENERATION_IN_PROGRESS", code: "GENERATION_IN_PROGRESS" });
+    }
     if (req.body.clear_flags) {
       opState.slice.ambiguity_flag = false;
       opState.slice.quality_flags = [];
@@ -591,13 +777,14 @@ export async function buildOrchestratorServer(
       quality_engineer: qe,
       signed_at: new Date().toISOString(),
     };
+    persist(job);
     return { op_code: opCode, signoff: opState.signoff };
   });
 
   app.post<{
     Params: { jobId: string; opCode: string };
-    Body: { prompt: string; pick_chips?: string[] };
-  }>("/api/v1/jobs/:jobId/operations/:opCode/prompt", async (req, reply) => {
+    Body: { message?: unknown };
+  }>("/api/v1/jobs/:jobId/operations/:opCode/chat", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
@@ -608,13 +795,40 @@ export async function buildOrchestratorServer(
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
     }
-    const chips = (req.body.pick_chips || []).join(" ");
-    opState.promptHistory.push(`${chips} ${req.body.prompt}`.trim());
-    return {
-      op_code: opCode,
-      accepted: true,
-      prompt_count: opState.promptHistory.length,
-    };
+    const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
+    if (!message) {
+      return reply.code(400).send({ error: "INVALID_CHAT", code: "INVALID_CHAT", message: "message is required" });
+    }
+    let answer;
+    try {
+      answer = await agent.chat(
+        stepContext(opState),
+        opState.chat.map(({ role, text }) => ({ role, text })),
+        message,
+      );
+    } catch (err) {
+      if (err instanceof ContextBudgetExceededError) {
+        return reply.code(422).send({ error: "CONTEXT_BUDGET_EXCEEDED", code: "CONTEXT_BUDGET_EXCEEDED", message: err.message });
+      }
+      if (err instanceof AgentReplyError) {
+        return reply.code(502).send({ error: "AGENT_BAD_REPLY", code: "AGENT_BAD_REPLY", message: err.message });
+      }
+      console.error(err);
+      return reply.code(502).send({ error: "AGENT_UNAVAILABLE", code: "AGENT_UNAVAILABLE", message: err instanceof Error ? err.message : String(err) });
+    }
+    const at = new Date().toISOString();
+    const assistant: ChatMessage = { role: "assistant", text: answer.reply, at };
+    if (answer.instructions_text !== undefined) {
+      assistant.proposal = answer.instructions_text;
+      assistant.proposal_scorecard = guardrail.evaluate(
+        opState.slice,
+        { ...opState.candidate, instructions_text: answer.instructions_text },
+        processSpecSources(job.operations, opCode),
+      );
+    }
+    opState.chat.push({ role: "user", text: message, at }, assistant);
+    persist(job);
+    return assistant;
   });
 
   // Hard Ratchet #11 / R8_RELEASE_GATE: Block export with HTTP 409 when any flag or ★ sign-off is pending
@@ -660,6 +874,7 @@ export async function buildOrchestratorServer(
         outPath,
       );
       job.xlsx_path = outPath;
+      persist(job);
     }
     return {
       status: "released",

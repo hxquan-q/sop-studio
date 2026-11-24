@@ -1,6 +1,6 @@
 import { Button, Callout, Input, Table, TextArea, toastManager, Tooltip } from "@raystack/apsara";
 import { ChevronDown, ChevronRight, CircleCheck, CircleX, Download, Flag, Layers, Lock, PenLine, Search, Star } from "lucide-react";
-import { Fragment, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { Segmented } from "../components/Segmented";
 import { NoJob, opCodeLabel, opName, opStatus, StarMark, StarTag, StatusText, type OpStatus } from "../components/opStatus";
@@ -106,8 +106,17 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
 
 function InstructionsEditor({ op }: { op: StoredOperationState }) {
   const updateInstructions = useWorkbenchStore((s) => s.updateInstructions);
-  const [text, setText] = useState(op.candidate.instructions_text);
+  const serverText = op.candidate.instructions_text;
+  const [text, setText] = useState(serverText);
+  const baseRef = useRef(serverText);
   const [busy, setBusy] = useState(false);
+
+  // 轮询带来智能体生成稿时，本地没有未保存修改就跟随服务端，避免旧模板覆盖生成稿。
+  useEffect(() => {
+    const prev = baseRef.current;
+    baseRef.current = serverText;
+    setText((cur) => (cur === prev ? serverText : cur));
+  }, [serverText]);
 
   async function save() {
     setBusy(true);

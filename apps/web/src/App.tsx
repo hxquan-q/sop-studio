@@ -2,6 +2,7 @@ import { Callout, Spinner } from "@raystack/apsara";
 import { CircleCheck, Download, Image, Layers, Network, type LucideIcon } from "lucide-react";
 import { useEffect } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
 import { useWorkbenchStore } from "./store/workbench";
 import { AssetsView } from "./views/AssetsView";
@@ -10,9 +11,12 @@ import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
 import { StudioView } from "./views/StudioView";
 
+const GENERATION_POLL_MS = 3000;
+
 function JobSummary() {
   const job = useWorkbenchStore((s) => s.job);
   const loading = useWorkbenchStore((s) => s.loading);
+  const generating = job ? job.operations.filter(isGenerating).length : 0;
   return (
     <div className="job-summary">
       {job ? (
@@ -23,7 +27,12 @@ function JobSummary() {
           <span className="job-summary-sep" aria-hidden>·</span>
           <span>{job.operations.length} 道工步</span>
           <span className="job-summary-divider" aria-hidden />
-          {job.blockers.length === 0 ? (
+          {generating > 0 ? (
+            <span className="pill pill-accent">
+              <Spinner size={1} />
+              智能体生成中 · 剩 {generating} 道
+            </span>
+          ) : job.blockers.length === 0 ? (
             <span className="pill pill-success">放行门禁已清空</span>
           ) : (
             <span className="pill pill-warning">待处理 {job.blockers.length} 项</span>
@@ -49,11 +58,19 @@ export function AppShell() {
   const endpoint = useWorkbenchStore((s) => s.endpoint);
   const job = useWorkbenchStore((s) => s.job);
   const error = useWorkbenchStore((s) => s.error);
+  const refreshJob = useWorkbenchStore((s) => s.refreshJob);
   const location = useLocation();
+  const generating = job?.operations.some(isGenerating) ?? false;
 
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  useEffect(() => {
+    if (!generating) return;
+    const timer = setInterval(() => void refreshJob(), GENERATION_POLL_MS);
+    return () => clearInterval(timer);
+  }, [generating, refreshJob]);
 
   const firstOp = job?.operations[0]?.slice.op_code;
   const section = `/${location.pathname.split("/")[1] || "ingest"}`;

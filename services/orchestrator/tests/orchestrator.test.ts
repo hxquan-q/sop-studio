@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -10,6 +10,7 @@ import {
   type OperationSliceDto,
 } from "../src/guardrails";
 import {
+  ContextBudgetExceededError,
   ForbiddenToolError,
   MasterScheduler,
   buildSolidCraftMcpArgs,
@@ -17,6 +18,7 @@ import {
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
+import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -325,5 +327,134 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
       processSpecSources(pages, "T05-2"),
     );
     expect(continuation.gates.G2.passed).toBe(true);
+  });
+});
+
+const GOOD_A06_TEXT =
+  "1、使用工装 JIG-1149-A06 定位\n2、领用盘头螺钉M2.5x6(GG110301001234) × 4 PCS，用 T8 批头按 7±0.5 kgf.cm 锁紧\n3、用 430±20 ℃ 烙铁焊接抽头 3–5 s";
+
+describe("Built-in step agent, per-operation chat & job persistence", () => {
+  const headers = { authorization: "Bearer agent-token" };
+  const createJob = (app: Awaited<ReturnType<typeof buildOrchestratorServer>>, jobId: string, slice = SAMPLE_SLICE) =>
+    app.inject({
+      method: "POST",
+      url: "/api/v1/jobs",
+      headers,
+      payload: { job_id: jobId, product_code: "ZX-1149KM", bom_version: "V1.01", operations: [slice] },
+    });
+  const getOp = async (app: Awaited<ReturnType<typeof buildOrchestratorServer>>, jobId: string) => {
+    const res = await app.inject({ method: "GET", url: `/api/v1/jobs/${jobId}`, headers });
+    return { job: res.json(), op: res.json().operations[0] };
+  };
+  const opUrl = (jobId: string) => `/api/v1/jobs/${jobId}/operations/A06%E2%98%85`;
+
+  it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {
+    const ctx = { slice: SAMPLE_SLICE, op_name: "焊接抽头", instructions_text: "草稿" };
+    expect(buildAuthorPrompt(ctx, ["Missing authorized driver bit 'T8'"])).toContain("Missing authorized driver bit 'T8'");
+    const longTurn = { role: "user" as const, text: "长".repeat(3000) };
+    const prompt = buildChatPrompt(ctx, [longTurn, longTurn, { role: "assistant", text: "最近一条" }], "改一下");
+    expect(prompt).toContain("最近一条");
+    expect(prompt.split("工程师：长").length - 1).toBe(1);
+    expect(() => buildChatPrompt(ctx, [], "长".repeat(20000))).toThrow(ContextBudgetExceededError);
+  });
+
+  it("generates text with retries, answers chat with a scored proposal and restores jobs after restart", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
+    const feedbacks: string[][] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const agent: StepAgent = {
+      author: async (_ctx, feedback) => {
+        await gate;
+        feedbacks.push(feedback);
+        return feedback.length ? GOOD_A06_TEXT : "1、领用盘头螺钉M2.5x6(GG110301001234) × 4 PCS 锁紧";
+      },
+      chat: async (ctx, history, message) => ({
+        reply: `第 ${history.length / 2 + 1} 轮：${message}`,
+        instructions_text: `${ctx.instructions_text}\n4、目视检查焊点`,
+      }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    expect((await createJob(app, "job-agent-1")).statusCode).toBe(200);
+    expect((await getOp(app, "job-agent-1")).op.author).toBe("template");
+
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-agent-1/generate", headers })).json()).toEqual({ queued: 1 });
+    const blocked = await app.inject({ method: "POST", url: "/api/v1/jobs/job-agent-1/export", headers });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().blockers).toContain("A06★: agent generation in progress");
+    release();
+
+    await vi.waitFor(async () => expect((await getOp(app, "job-agent-1")).op.generation.state).toBe("done"));
+    const generated = (await getOp(app, "job-agent-1")).op;
+    expect(generated.author).toBe("agent");
+    expect(generated.candidate.instructions_text).toBe(GOOD_A06_TEXT);
+    expect(generated.generation.attempts).toBe(2);
+    expect(generated.scorecard.allPassed).toBe(true);
+    expect(feedbacks[1]!.join(" ")).toMatch(/T8/);
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-agent-1/generate", headers })).json()).toEqual({ queued: 0 });
+
+    expect((await app.inject({ method: "POST", url: `${opUrl("job-agent-1")}/chat`, headers, payload: { message: " " } })).statusCode).toBe(400);
+    const chatRes = await app.inject({
+      method: "POST",
+      url: `${opUrl("job-agent-1")}/chat`,
+      headers,
+      payload: { message: "补一条焊点检查" },
+    });
+    expect(chatRes.statusCode).toBe(200);
+    const answer = chatRes.json();
+    expect(answer.text).toBe("第 1 轮：补一条焊点检查");
+    expect(answer.proposal).toBe(`${GOOD_A06_TEXT}\n4、目视检查焊点`);
+    expect(answer.proposal_scorecard.allPassed).toBe(true);
+    const patch = await app.inject({ method: "PATCH", url: opUrl("job-agent-1"), headers, payload: { instructions_text: answer.proposal } });
+    expect(patch.statusCode).toBe(200);
+    await app.close();
+
+    const restarted = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    const restored = (await getOp(restarted, "job-agent-1")).op;
+    expect(restored.author).toBe("engineer");
+    expect(restored.candidate.instructions_text).toBe(answer.proposal);
+    expect(restored.chat.map((m: { role: string }) => m.role)).toEqual(["user", "assistant"]);
+    expect((await createJob(restarted, "job-agent-1")).statusCode).toBe(409);
+    await restarted.close();
+  });
+
+  it("lets an engineer edit made during generation win and marks interrupted generation as failed", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const agent: StepAgent = {
+      author: async () => {
+        await gate;
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-agent-2");
+    await app.inject({ method: "POST", url: "/api/v1/jobs/job-agent-2/generate", headers });
+    await vi.waitFor(async () => expect((await getOp(app, "job-agent-2")).op.generation.state).toBe("running"));
+    const signDuringGeneration = await app.inject({
+      method: "POST",
+      url: `${opUrl("job-agent-2")}/signoff`,
+      headers,
+      payload: { process_engineer: "张工", quality_engineer: "李工" },
+    });
+    expect(signDuringGeneration.statusCode).toBe(409);
+    await app.inject({ method: "PATCH", url: opUrl("job-agent-2"), headers, payload: { instructions_text: "工程师手写" } });
+    release();
+    await vi.waitFor(async () => expect((await getOp(app, "job-agent-2")).op.generation.state).toBe("skipped"));
+    expect((await getOp(app, "job-agent-2")).op.candidate.instructions_text).toBe("工程师手写");
+
+    const hanging: StepAgent = { author: () => new Promise<string>(() => {}), chat: agent.chat };
+    const second = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent: hanging });
+    await createJob(second, "job-agent-3", { ...SAMPLE_SLICE, slice_sha256: "f".repeat(64) });
+    await second.inject({ method: "POST", url: "/api/v1/jobs/job-agent-3/generate", headers });
+    await vi.waitFor(async () => expect((await getOp(second, "job-agent-3")).op.generation.state).toBe("running"));
+    await app.close();
+    await second.close();
+
+    const restarted = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    expect((await getOp(restarted, "job-agent-3")).op.generation).toEqual({ state: "failed", error: "INTERRUPTED" });
+    await restarted.close();
   });
 });

@@ -81,9 +81,31 @@ export interface StoredOperationState {
   candidate: CandidateStepOutput;
   scorecard: GuardrailScorecard;
   signoff?: EngineerSignoff;
-  promptHistory: string[];
+  author: OperationAuthor;
+  generation?: GenerationStatus;
+  chat: ChatMessage[];
   op_name?: string;
+  routing?: OperationRouting;
 }
+
+/// 作业内容当前的出处：导入模板、内置智能体生成、工程师手改（含采纳的对话修改稿）。
+export type OperationAuthor = "template" | "agent" | "engineer";
+
+export interface GenerationStatus {
+  state: "queued" | "running" | "done" | "failed" | "skipped";
+  attempts?: number;
+  error?: string;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  proposal?: string;
+  proposal_scorecard?: GuardrailScorecard;
+  at: string;
+}
+
+export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
 
 export interface JobDetail {
   job_id: string;
@@ -195,6 +217,9 @@ export interface ApiClient {
     body: { process_engineer: string; quality_engineer: string; clear_flags?: boolean },
   ): Promise<{ op_code: string; signoff: EngineerSignoff }>;
   exportJob(jobId: string): Promise<ReleasePackage>;
+  /// 把仍是导入模板的工序排进内置智能体的生成队列。
+  generateJob(jobId: string): Promise<{ queued: number }>;
+  chat(jobId: string, opCode: string, message: string): Promise<ChatMessage>;
   /// Authenticated binary GET (backdrop png, exported xlsx); the token rides in headers, not the URL.
   fetchBlob(apiPath: string): Promise<Blob>;
 }
@@ -271,6 +296,10 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       call(`${opPath(jobId, opCode)}/signoff`, { method: "POST", body: JSON.stringify(body) }),
     exportJob: (jobId) =>
       call(`/jobs/${encodeURIComponent(jobId)}/export`, { method: "POST", body: "{}" }),
+    generateJob: (jobId) =>
+      call(`/jobs/${encodeURIComponent(jobId)}/generate`, { method: "POST", body: "{}" }),
+    chat: (jobId, opCode, message) =>
+      call(`${opPath(jobId, opCode)}/chat`, { method: "POST", body: JSON.stringify({ message }) }),
     fetchBlob: async (apiPath) => {
       const res = await doFetch(apiUrl(apiPath), { headers: endpoint.headers });
       if (!res.ok) {

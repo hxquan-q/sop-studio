@@ -47,7 +47,7 @@ async function runCliIfMain() {
   // The import pipeline needs a compiler, solidcraft and a work dir; without them the server only accepts JSON jobs.
   const ingest = compiler && solidcraftBin && workDir ? { ...compiler, solidcraftBin, workDir } : undefined;
 
-  const app = await buildOrchestratorServer({ authToken, ingest });
+  const app = await buildOrchestratorServer({ authToken, ingest, dataDir: workDir });
   const address = await app.listen({ host: "127.0.0.1", port });
   // The desktop shell passes `--port 0` and reads the port the OS picked from this line.
   console.log(`${ORCHESTRATOR_NAME} listening on ${address}`);

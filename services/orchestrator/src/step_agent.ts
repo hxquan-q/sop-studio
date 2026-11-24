@@ -1,0 +1,163 @@
+import fs from "node:fs";
+import { z } from "zod";
+import { BANNED_VAGUE_WORDS, formatBomQty, type OperationSliceDto } from "./guardrails";
+import { ContextBudgetExceededError, estimatePromptTokenCount } from "./pi_worker";
+import { promptOnce } from "./routing_parser";
+import type { OperationRouting } from "./server";
+
+/// 智能体只看到本工序的切片、工艺路线行和当前作业内容，不读整份 BOM 或 STEP 树。
+export interface StepContext {
+  slice: OperationSliceDto;
+  op_name?: string;
+  routing?: OperationRouting;
+  instructions_text: string;
+}
+
+export interface ChatTurn {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface ChatReply {
+  reply: string;
+  instructions_text?: string;
+}
+
+export interface StepAgent {
+  /// `feedback` 是上一稿未通过 G1/G2 校验的原因，首稿为空。
+  author(ctx: StepContext, feedback: string[]): Promise<string>;
+  chat(ctx: StepContext, history: ChatTurn[], message: string): Promise<ChatReply>;
+}
+
+export class AgentReplyError extends Error {
+  constructor(reply: string) {
+    super(`AGENT_BAD_REPLY: ${reply.slice(0, 200)}`);
+    this.name = "AgentReplyError";
+  }
+}
+
+const TOKEN_LIMIT = 6000;
+const CHAT_HISTORY_TURNS = 6;
+
+const SYSTEM_PROMPT =
+  "你是装配工艺文件编写助手，负责单道工序的作业内容。只依据给定的工序数据，不编造其中没有的物料、数量或工艺参数。" +
+  "你只输出一个 JSON 对象，不输出解释或代码块标记。";
+
+const WRITING_RULES = [
+  "作业内容写作规则：",
+  "1. 中文祈使句，每行一个动作，行首编号写成“1、”“2、”……",
+  "2. 每个物料写成“名称(编码) × 数量 单位”，数量与工序数据逐字一致，一个都不能漏。",
+  "3. 工装编码、扭矩、批头照抄原文。",
+  "4. 温度、时间、压力等工艺参数只照抄工序数据里已有的值。",
+  `5. 禁止出现：${BANNED_VAGUE_WORDS.join("、")}。`,
+  "6. 用烙铁焊接的工序写明 430±20 ℃ 与 3-5s；4310 法兰写明 7±0.5 与 26±1 kgf.cm 两段扭矩；互调测试写明 2×43dBm 与 ≥109dBm。",
+].join("\n");
+
+function contextPayload(ctx: StepContext): string {
+  const { slice } = ctx;
+  return JSON.stringify({
+    op_code: slice.op_code,
+    op_name: ctx.op_name ?? slice.sheet_name,
+    critical_station: slice.is_critical_star,
+    jig_codes: slice.jig_codes,
+    materials: slice.active_parts.map((p) => ({
+      code: p.part_code,
+      name: p.bom_name,
+      qty: formatBomQty(p.bom_qty),
+      unit: p.unit,
+    })),
+    constraints: slice.authorized_constraints
+      .filter((c) => c.torque_spec || c.driver_bit)
+      .map((c) => ({ part: c.source_id, torque: c.torque_spec, driver_bit: c.driver_bit })),
+    warnings: slice.allowed_warnings,
+    routing: ctx.routing,
+  });
+}
+
+function assertBudget(prompt: string): void {
+  const tokens = estimatePromptTokenCount(SYSTEM_PROMPT + prompt);
+  if (tokens >= TOKEN_LIMIT) {
+    throw new ContextBudgetExceededError(tokens);
+  }
+}
+
+export function buildAuthorPrompt(ctx: StepContext, feedback: string[]): string {
+  const prompt = [
+    WRITING_RULES,
+    `工序数据：${contextPayload(ctx)}`,
+    `当前草稿：\n${ctx.instructions_text}`,
+    feedback.length ? `上一稿未通过校验，原因：\n${feedback.join("\n")}` : "",
+    '在草稿基础上写出完整作业内容，输出 {"instructions_text": "..."}，换行用 \\n。',
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  assertBudget(prompt);
+  return prompt;
+}
+
+/// 历史从最早的一条开始丢弃，直到提示词落进单工序预算；只剩本轮消息仍超预算时报错。
+export function buildChatPrompt(ctx: StepContext, history: ChatTurn[], message: string): string {
+  const compose = (turns: ChatTurn[]) =>
+    [
+      WRITING_RULES,
+      `工序数据：${contextPayload(ctx)}`,
+      `当前作业内容：\n${ctx.instructions_text}`,
+      turns.length
+        ? `此前对话：\n${turns.map((t) => `${t.role === "user" ? "工程师" : "助手"}：${t.text}`).join("\n")}`
+        : "",
+      `工程师：${message}`,
+      "用简洁中文回答。需要修改作业内容时，在 instructions_text 给出修改后的完整作业内容，否则给 null。" +
+        '输出 {"reply": "...", "instructions_text": "..." 或 null}，换行用 \\n。',
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  let turns = history.slice(-CHAT_HISTORY_TURNS);
+  let prompt = compose(turns);
+  while (turns.length > 0 && estimatePromptTokenCount(SYSTEM_PROMPT + prompt) >= TOKEN_LIMIT) {
+    turns = turns.slice(1);
+    prompt = compose(turns);
+  }
+  assertBudget(prompt);
+  return prompt;
+}
+
+function parseReply<T>(reply: string, schema: z.ZodType<T>): T {
+  const start = reply.indexOf("{");
+  const end = reply.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    throw new AgentReplyError(reply);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(reply.slice(start, end + 1));
+  } catch {
+    throw new AgentReplyError(reply);
+  }
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new AgentReplyError(reply);
+  }
+  return parsed.data;
+}
+
+const AuthorReplySchema = z.object({ instructions_text: z.string().trim().min(1) });
+const ChatReplySchema = z.object({
+  reply: z.string().trim().min(1),
+  instructions_text: z.string().trim().min(1).nullable().optional(),
+});
+
+/// 内置 Pi：每次调用一个无工具、内存会话的进程内 Pi。
+export function createPiStepAgent(scratchDir: string): StepAgent {
+  fs.mkdirSync(scratchDir, { recursive: true });
+  return {
+    author: async (ctx, feedback) => {
+      const reply = await promptOnce(SYSTEM_PROMPT, buildAuthorPrompt(ctx, feedback), scratchDir);
+      return parseReply(reply, AuthorReplySchema).instructions_text;
+    },
+    chat: async (ctx, history, message) => {
+      const reply = await promptOnce(SYSTEM_PROMPT, buildChatPrompt(ctx, history, message), scratchDir);
+      const parsed = parseReply(reply, ChatReplySchema);
+      return { reply: parsed.reply, instructions_text: parsed.instructions_text ?? undefined };
+    },
+  };
+}

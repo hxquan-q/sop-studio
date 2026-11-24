@@ -4,6 +4,7 @@ import {
   createApiClient,
   type ApiClient,
   type CalloutPlacementDto,
+  type ChatMessage,
   type JobDetail,
   type ReleasePackage,
   type RoutingStep,
@@ -26,6 +27,10 @@ export interface WorkbenchState {
   boot: () => Promise<void>;
   confirmIngest: (ingestId: string, jobId: string, routingSteps: RoutingStep[]) => Promise<string>;
   loadJob: (jobId: string) => Promise<void>;
+  /// 后台刷新：不切换 loading、不清除错误，供生成进度轮询和对话后同步使用。
+  refreshJob: () => Promise<void>;
+  generate: () => Promise<number>;
+  sendChat: (opCode: string, message: string) => Promise<ChatMessage>;
   updateInstructions: (opCode: string, text: string) => Promise<void>;
   updateCallouts: (opCode: string, callouts: CalloutPlacementDto[]) => Promise<void>;
   signoff: (opCode: string, pe: string, qe: string, clearFlags: boolean) => Promise<void>;
@@ -91,6 +96,49 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (seq !== loadSeq) return;
       set({ loading: false, error: errorMessage(e) });
     }
+  },
+
+  refreshJob: async () => {
+    const { api, jobId } = get();
+    if (!api || !jobId) return;
+    const seq = loadSeq;
+    try {
+      const job = await api.getJob(jobId);
+      if (seq !== loadSeq || get().jobId !== jobId) return;
+      set({ job });
+    } catch (e) {
+      if (seq !== loadSeq || get().jobId !== jobId) return;
+      set({ error: errorMessage(e) });
+    }
+  },
+
+  generate: async () => {
+    const { api, jobId } = get();
+    if (!api || !jobId) throw new Error("no job loaded");
+    let queued: number;
+    try {
+      ({ queued } = await api.generateJob(jobId));
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+    await get().refreshJob();
+    return queued;
+  },
+
+  sendChat: async (opCode, message) => {
+    const { api, jobId } = get();
+    if (!api || !jobId) throw new Error("no job loaded");
+    let answer: ChatMessage;
+    try {
+      answer = await api.chat(jobId, opCode, message);
+    } catch (e) {
+      // 对话错误的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
+      set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
+      throw e;
+    }
+    await get().refreshJob();
+    return answer;
   },
 
   updateInstructions: async (opCode, text) => {

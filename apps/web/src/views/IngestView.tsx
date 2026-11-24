@@ -727,7 +727,7 @@ export function IngestView() {
           </div>
           <p className="hint hint-icon">
             <Info size={16} strokeWidth={1.6} aria-hidden />
-            编排服务重启后需重新导入
+            已确认的作业在服务重启后仍可打开；未确认的导入需重新上传
           </p>
         </section>
 
