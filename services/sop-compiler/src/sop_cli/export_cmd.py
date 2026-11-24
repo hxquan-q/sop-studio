@@ -177,11 +177,12 @@ def export_job(request: dict[str, Any], template: Path, out: Path) -> Path:
                     "change_date": change_date,
                 }
             )
-            if page == 0 and backdrop:
+            image = op.get("view_png") or backdrop
+            if page == 0 and image:
                 groups.append(
                     CalloutGroup(
                         sheet_name=sheet_name,
-                        composite_png_path=backdrop,
+                        composite_png_path=image,
                         canvas_size_px=canvas,
                         callouts=_placed_callouts(op.get("callouts") or []),
                         anchor_col_row=ANCHOR_COL_ROW,
