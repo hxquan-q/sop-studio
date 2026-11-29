@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-orchestrator-compiler:
+    name: Web, orchestrator and compiler
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Harness ratchets
+        run: python3 scripts/check_harness.py
+
+      - name: TypeScript typecheck
+        run: pnpm -r typecheck
+
+      - name: JavaScript unit and API tests
+        run: pnpm -r test
+
+      - name: Python compiler tests
+        run: uv run --project services/sop-compiler pytest
+
+      - name: Web production build
+        run: pnpm --filter @sop-studio/web build
+
+  rust-cleanroom:
+    name: Rust clean-room workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned SolidCraft source
+        uses: actions/cache@v4
+        with:
+          path: vendor/solidcraft
+          key: solidcraft-v0.44.1-e151d5ea6866fb055e011379153fb1cae0566f22
+
+      - name: Bootstrap pinned SolidCraft
+        run: node scripts/bootstrap_solidcraft.mjs
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            vendor/solidcraft
+
+      - name: Test sandboxed SOP authoring plugin
+        run: cargo test -p sop-authoring
+
+      - name: Check WASM viewport target
+        run: cargo check -p sop-viewport-web --target wasm32-unknown-unknown
+
+      - name: Verify clean-room brand split
+        run: python3 scripts/verify_brand_clean.py

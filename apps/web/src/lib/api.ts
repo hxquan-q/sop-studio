@@ -151,19 +151,60 @@ export interface GenerationStreamHandlers {
 
 export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
 
+export interface AuditEvent {
+  at: string;
+  actor: string;
+  action: string;
+  op_code?: string;
+  detail?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface JobDetail {
   job_id: string;
   product_code: string;
   bom_version: string;
+  ecn_code?: string;
+  updated_at: string;
   has_backdrop: boolean;
   blockers: string[];
   operations: StoredOperationState[];
+  audit: AuditEvent[];
+}
+
+export interface JobSummary {
+  job_id: string;
+  product_code: string;
+  bom_version: string;
+  ecn_code?: string;
+  operation_count: number;
+  blocker_count: number;
+  updated_at: string;
+}
+
+export interface EcnDiffReport {
+  ecn_code: string;
+  changed_part_codes: string[];
+  changed_bodies: string[];
+  stale_op_codes: string[];
+  preserved_op_codes: string[];
+  preserved_signoffs: Record<string, string>;
+  unaffected_cache_hit_rate: number;
+  revision_summary_line: string;
+}
+
+export interface EcnApplyResult {
+  job_id: string;
+  operation_count: number;
+  diff: EcnDiffReport;
 }
 
 export interface ReleasePackage {
   status: "released";
   job_id: string;
   xlsx_filename: string;
+  sha256?: string;
+  released_at?: string;
   download_url?: string;
 }
 
@@ -249,7 +290,12 @@ export interface ApiClient {
     ingestId: string,
     body: { job_id: string; routing_steps: RoutingStep[] },
   ): Promise<{ job_id: string; operation_count: number }>;
+  listJobs(): Promise<{ jobs: JobSummary[] }>;
   getJob(jobId: string): Promise<JobDetail>;
+  applyEcn(
+    jobId: string,
+    body: { ingest_id: string; new_job_id: string; ecn_code?: string; routing_steps: RoutingStep[] },
+  ): Promise<EcnApplyResult>;
   patchOperation(
     jobId: string,
     opCode: string,
@@ -258,7 +304,7 @@ export interface ApiClient {
   signoff(
     jobId: string,
     opCode: string,
-    body: { process_engineer: string; quality_engineer: string; clear_flags?: boolean },
+    body: { process_engineer: string; quality_engineer: string; clear_flags?: boolean; clear_flags_reason?: string },
   ): Promise<{ op_code: string; signoff: EngineerSignoff }>;
   exportJob(jobId: string): Promise<ReleasePackage>;
   /// 把仍是导入模板的工序排进内置智能体的生成队列。
@@ -374,7 +420,10 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       }),
     confirmIngest: (ingestId, body) =>
       call(`/ingest/${encodeURIComponent(ingestId)}/confirm`, { method: "POST", body: JSON.stringify(body) }),
+    listJobs: () => call("/jobs"),
     getJob: (jobId) => call(`/jobs/${encodeURIComponent(jobId)}`),
+    applyEcn: (jobId, body) =>
+      call(`/jobs/${encodeURIComponent(jobId)}/ecn/apply`, { method: "POST", body: JSON.stringify(body) }),
     patchOperation: (jobId, opCode, patch) =>
       call(opPath(jobId, opCode), { method: "PATCH", body: JSON.stringify(patch) }),
     signoff: (jobId, opCode, body) =>

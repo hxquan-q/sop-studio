@@ -276,6 +276,54 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     });
     expect(okExport.statusCode).toBe(200);
     expect(okExport.json().status).toBe("released");
+
+    const jobsRes = await app.inject({ method: "GET", url: "/api/v1/jobs", headers: { authorization: "Bearer secret-ephemeral-token-123456" } });
+    expect(jobsRes.statusCode).toBe(200);
+    expect(jobsRes.json().jobs[0]).toMatchObject({ job_id: "job-gate-1", operation_count: 1 });
+    const detailRes = await app.inject({ method: "GET", url: "/api/v1/jobs/job-gate-1", headers: { authorization: "Bearer secret-ephemeral-token-123456" } });
+    expect(detailRes.json().audit.map((a: { action: string }) => a.action)).toEqual(
+      expect.arrayContaining(["operation_edited", "operation_signed"]),
+    );
+    await app.close();
+  });
+
+  it("requires a reason when dual sign-off clears quality flags", async () => {
+    const app = await buildOrchestratorServer({ authToken: "audit-token" });
+    const headers = { authorization: "Bearer audit-token" };
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs",
+      headers,
+      payload: {
+        job_id: "job-audit-flags",
+        product_code: "SYN",
+        bom_version: "V1",
+        operations: [{ ...SAMPLE_SLICE, quality_flags: ["CHECK_REQUIRED"] }],
+      },
+    });
+    expect(createRes.statusCode).toBe(200);
+
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-audit-flags/operations/A06%E2%98%85/signoff",
+      headers,
+      payload: { process_engineer: "张工", quality_engineer: "李工", clear_flags: true },
+    });
+    expect(rejected.statusCode).toBe(400);
+    expect(rejected.json().code).toBe("CLEAR_FLAGS_REASON_REQUIRED");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-audit-flags/operations/A06%E2%98%85/signoff",
+      headers,
+      payload: { process_engineer: "张工", quality_engineer: "李工", clear_flags: true, clear_flags_reason: "已按图纸复核" },
+    });
+    expect(accepted.statusCode).toBe(200);
+    const detail = await app.inject({ method: "GET", url: "/api/v1/jobs/job-audit-flags", headers });
+    expect(detail.json().operations[0].slice.quality_flags).toEqual([]);
+    expect(detail.json().audit.map((a: { action: string }) => a.action)).toEqual(
+      expect.arrayContaining(["quality_flags_cleared", "operation_signed"]),
+    );
     await app.close();
   });
 

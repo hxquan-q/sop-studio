@@ -235,8 +235,12 @@ function RoutingReview({
   onConfirmed: (jobId: string, firstOp: string | undefined) => void;
 }) {
   const confirmIngest = useWorkbenchStore((s) => s.confirmIngest);
+  const jobs = useWorkbenchStore((s) => s.jobs);
   const api = useWorkbenchStore((s) => s.api);
   const [jobId, setJobId] = useState(`${detail.product_code}-${detail.bom_version}`);
+  const [ecnBaseline, setEcnBaseline] = useState("");
+  const [ecnCode, setEcnCode] = useState("");
+  const [confirmError, setConfirmError] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [suggesting, setSuggesting] = useState(false);
   const [suggestError, setSuggestError] = useState("");
@@ -313,10 +317,23 @@ function RoutingReview({
     const id = jobId.trim();
     const cleaned = steps.map((s) => ({ ...s, op_code: s.op_code.trim(), op_name: s.op_name.trim() }));
     setConfirming(true);
+    setConfirmError("");
     try {
-      await confirmIngest(ingestId, id, cleaned);
-    } catch {
-      // the store surfaced the failure on its error channel
+      if (ecnBaseline) {
+        if (!api) throw new Error("运行时连接未就绪");
+        await api.applyEcn(ecnBaseline, {
+          ingest_id: ingestId,
+          new_job_id: id,
+          ecn_code: ecnCode.trim() || undefined,
+          routing_steps: cleaned,
+        });
+        useWorkbenchStore.setState({ jobId: id, lastRelease: null });
+        await useWorkbenchStore.getState().loadJob(id);
+      } else {
+        await confirmIngest(ingestId, id, cleaned);
+      }
+    } catch (err) {
+      setConfirmError(translateError(err instanceof Error ? err.message : String(err)));
       return;
     } finally {
       setConfirming(false);
@@ -497,14 +514,29 @@ function RoutingReview({
       </div>
 
       <form className="card-foot card-foot-rule confirm-row" onSubmit={(e) => void confirm(e)}>
+        <Field label="ECN 基线作业">
+          <select className="native-select" value={ecnBaseline} onChange={(e) => setEcnBaseline(e.target.value)}>
+            <option value="">新建完整作业</option>
+            {jobs.map((j) => (
+              <option key={j.job_id} value={j.job_id}>
+                {j.job_id}（{j.operation_count} 工序）
+              </option>
+            ))}
+          </select>
+        </Field>
+        {ecnBaseline ? (
+          <Field label="ECN 编号">
+            <Input value={ecnCode} onChange={(e) => setEcnCode(e.target.value)} placeholder="例如 ECN-2026-001" />
+          </Field>
+        ) : null}
         <Field label="作业号" required>
           <Input value={jobId} onChange={(e) => setJobId(e.target.value)} placeholder="请输入作业号" />
         </Field>
         <span className="confirm-hint">
-          {blocker || (detail.stages.model.state === "error" ? "3D 模型失败，将不带底图生成" : "")}
+          {confirmError || blocker || (detail.stages.model.state === "error" ? "3D 模型失败，将不带底图生成" : "")}
         </span>
         <Button type="submit" disabled={!canConfirm} loading={confirming}>
-          生成 SOP 作业
+          {ecnBaseline ? "应用 ECN 重建" : "生成 SOP 作业"}
         </Button>
       </form>
     </section>
@@ -514,6 +546,7 @@ function RoutingReview({
 export function IngestView() {
   const navigate = useNavigate();
   const loadJob = useWorkbenchStore((s) => s.loadJob);
+  const jobs = useWorkbenchStore((s) => s.jobs);
   const api = useWorkbenchStore((s) => s.api);
 
   const [productCode, setProductCode] = useState("");
@@ -703,6 +736,31 @@ export function IngestView() {
               打开
             </Button>
           </form>
+
+          <div className="recent">
+            <h3 className="section-title">服务器作业</h3>
+            {jobs.length === 0 ? (
+              <p className="hint">服务器上还没有作业。</p>
+            ) : (
+              <ul className="recent-list">
+                {jobs.slice(0, 8).map((j) => (
+                  <li key={j.job_id}>
+                    <button type="button" className="recent-item" disabled={!api} onClick={() => void open(j.job_id)}>
+                      <span className="recent-text">
+                        <span className="recent-id">{j.job_id}</span>
+                        <span className="recent-op">
+                          {j.operation_count} 工序{j.blocker_count ? ` · ${j.blocker_count} 项待处理` : " · 可导出"}
+                          {j.ecn_code ? ` · ${j.ecn_code}` : ""}
+                        </span>
+                      </span>
+                      <span className="recent-date">{j.updated_at.slice(0, 10)}</span>
+                      <ChevronRight size={18} strokeWidth={1.6} aria-hidden />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           <div className="recent">
             <h3 className="section-title">最近打开</h3>

@@ -56,6 +56,7 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
   const signoff = useWorkbenchStore((s) => s.signoff);
   const [pe, setPe] = useState(op.signoff?.process_engineer ?? "");
   const [qe, setQe] = useState(op.signoff?.quality_engineer ?? "");
+  const [clearReason, setClearReason] = useState("");
   const [busy, setBusy] = useState(false);
   const ready = pe.trim() !== "" && qe.trim() !== "";
 
@@ -63,7 +64,7 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
     e.preventDefault();
     setBusy(true);
     try {
-      await signoff(op.slice.op_code, pe.trim(), qe.trim(), true);
+      await signoff(op.slice.op_code, pe.trim(), qe.trim(), true, clearReason.trim() || undefined);
     } catch {
       // the store surfaced the failure on its error channel
     } finally {
@@ -83,6 +84,13 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
         <span className="signoff-title">质量工程师</span>
         <Input size="small" placeholder="请输入姓名" value={qe} onChange={(e) => setQe(e.target.value)} />
       </label>
+      {(op.slice.ambiguity_flag || op.slice.quality_flags.length > 0) && (
+        <label className="signoff-row">
+          <span className="signoff-role">原因</span>
+          <span className="signoff-title">清除质量标记</span>
+          <Input size="small" placeholder="必填：说明处理依据" value={clearReason} onChange={(e) => setClearReason(e.target.value)} />
+        </label>
+      )}
       <Button
         type="submit"
         variant="outline"
@@ -294,6 +302,7 @@ export function ReviewView() {
               <span className="mono">
                 {lastRelease.package.xlsx_filename}
               </span>
+              {lastRelease.package.sha256 ? <span className="mono">SHA-256 {lastRelease.package.sha256.slice(0, 12)}…</span> : null}
             </span>
             {lastRelease.package.download_url ? (
               <Button
@@ -417,6 +426,26 @@ export function ReviewView() {
         </Table>
         {rows.length === 0 ? <p className="table-empty">没有符合条件的工步</p> : null}
       </div>
+
+      <section className="card">
+        <header className="card-head card-head-rule">
+          <h2 className="card-title">审计追踪</h2>
+          <span className="text-muted">{job.audit.length} 条记录</span>
+        </header>
+        {job.audit.length === 0 ? (
+          <p className="hint">还没有审计记录。</p>
+        ) : (
+          <ul className="audit-list">
+            {job.audit.slice(-8).reverse().map((a, idx) => (
+              <li key={`${a.at}-${idx}`}>
+                <span className="mono">{a.at.slice(0, 19).replace("T", " ")}</span>
+                <span className="audit-name">{a.action}{a.op_code ? ` · ${a.op_code}` : ""}</span>
+                <span>{a.actor}{a.detail ? `：${a.detail}` : ""}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }
