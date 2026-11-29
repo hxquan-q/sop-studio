@@ -121,3 +121,51 @@ def test_ecn_diff_marks_only_affected_slices_stale_and_keeps_100pct_unaffected_c
     assert report.preserved_signoffs == {"P01": "张建华", "A01": "张建华"}
     assert "A07★" not in report.preserved_signoffs
     assert "N01180" in report.revision_summary_line
+
+
+def test_ecn_diff_makes_operation_stale_when_installed_context_body_moves():
+    earlier = PartNode(
+        part_code="P-early",
+        bom_name="底座",
+        step_product_name="Base",
+        material_tier="exact",
+        bom_qty=1,
+        unit="PCS",
+        occurrences=["Body_Base"],
+    )
+    later_part = PartNode(
+        part_code="P-later",
+        bom_name="盖板",
+        step_product_name="Cover",
+        material_tier="exact",
+        bom_qty=1,
+        unit="PCS",
+        occurrences=["Body_Cover"],
+    )
+    op_early = OperationSlice(
+        op_code="A01",
+        sheet_name="A01 装底座",
+        is_critical_star=False,
+        channel="cad_3d",
+        active_parts=[earlier],
+    )
+    op_late = OperationSlice(
+        op_code="A02",
+        sheet_name="A02 装盖板",
+        is_critical_star=False,
+        channel="cad_3d",
+        active_parts=[later_part],
+        historical_occurrences=["Body_Base"],
+    )
+    graph = ProductGraph(product_code="SYN", bom_version="V1", parts=[earlier, later_part], operations=[op_early, op_late])
+    fp_base = {
+        "Body_Base": BodyFingerprint(body_name="Body_Base", area_mm2=1, bbox_min=[0, 0, 0], bbox_max=[1, 1, 1]),
+        "Body_Cover": BodyFingerprint(body_name="Body_Cover", area_mm2=1, bbox_min=[0, 0, 1], bbox_max=[1, 1, 2]),
+    }
+    fp_rev = {
+        "Body_Base": BodyFingerprint(body_name="Body_Base", area_mm2=1, bbox_min=[1, 0, 0], bbox_max=[2, 1, 1]),
+        "Body_Cover": fp_base["Body_Cover"].model_copy(deep=True),
+    }
+    report = compute_ecn_incremental_diff(graph, graph.model_copy(deep=True), fp_base, fp_rev, {})
+    assert report.stale_op_codes == ["A01", "A02"]
+    assert report.preserved_op_codes == []
