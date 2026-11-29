@@ -78,6 +78,7 @@ export interface StoredOperationState {
   chat: ChatMessage[];
   op_name?: string;
   routing?: OperationRouting;
+  routing_steps?: string[];
 }
 
 export interface AuditEvent {
@@ -152,6 +153,17 @@ function isPathSegment(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(value) && !value.endsWith(".");
 }
 
+function canonicalJson(value: unknown): string {
+  const sortValue = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sortValue);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, val]) => [k, sortValue(val)]));
+    }
+    return v;
+  };
+  return JSON.stringify(sortValue(value));
+}
+
 function invalidIdentifier(field: string) {
   return {
     error: "INVALID_IDENTIFIER",
@@ -163,7 +175,7 @@ function invalidIdentifier(field: string) {
 
 const PAGE_CODE = /^(.+)-(\d+)$/;
 
-type PageContent = Pick<StoredOperationState, "op_name" | "candidate" | "routing">;
+type PageContent = Pick<StoredOperationState, "op_name" | "candidate" | "routing" | "routing_steps">;
 
 /// SOP 一道工序排不下时分页（T05-1、T05-2），续页常只剩工具表，受控工艺值写在同名的前页上。
 export function processSpecSources(operations: ReadonlyMap<string, PageContent>, opCode: string): string[] {
@@ -292,6 +304,7 @@ export async function buildOrchestratorServer(
   });
 
   const jobs = new Map<string, StoredJobState>();
+  const exportingJobs = new Set<string>();
   const ingests = new Map<string, IngestRecord>();
   const guardrail = new SOPStepPostGuardrail();
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
@@ -519,6 +532,7 @@ export async function buildOrchestratorServer(
         candidate: synthesizeDefaultCandidate(slice, seed.routingSteps, seed.view),
         op_name: seed.op_name,
         routing: seed.routing,
+        routing_steps: [...(seed.routingSteps ?? [])],
       });
     }
     const opMap = new Map<string, StoredOperationState>();
@@ -903,6 +917,8 @@ export async function buildOrchestratorServer(
       })) as {
         stale_op_codes: string[];
         preserved_op_codes: string[];
+        preserved_signoffs: Record<string, string>;
+        unaffected_cache_hit_rate: number;
         revision_summary_line: string;
       };
       const preserved = new Set(report.preserved_op_codes);
@@ -917,6 +933,33 @@ export async function buildOrchestratorServer(
           : [],
       );
       const byCode = new Map(parsed.data.map((s) => [s.op_code, s]));
+      for (const step of parsed.data) {
+        const opCode = step.op_code;
+        if (!preserved.has(opCode)) continue;
+        const oldOp = baseline.operations.get(opCode);
+        const oldFingerprint = canonicalJson({ routing: oldOp?.routing ?? null, routing_steps: oldOp?.routing_steps ?? null });
+        const nextFingerprint = canonicalJson({
+          routing: {
+            std: step.std,
+            tools: step.tools,
+            mutual_checks: step.mutual_checks,
+            self_checks: step.self_checks,
+            notes: step.notes,
+            params: step.params,
+          },
+          routing_steps: step.steps,
+        });
+        if (!oldOp || oldFingerprint !== nextFingerprint) {
+          preserved.delete(opCode);
+          stale.add(opCode);
+        }
+      }
+      report.stale_op_codes = [...stale];
+      report.preserved_op_codes = [...preserved];
+      for (const opCode of report.stale_op_codes) delete report.preserved_signoffs[opCode];
+      const comparableCount = slices.filter((slice) => baseline.operations.has(slice.op_code)).length;
+      report.unaffected_cache_hit_rate = comparableCount === 0 ? 1 : preserved.size / comparableCount;
+
       const created = createJob(
         {
           job_id: newJobId,
@@ -952,8 +995,9 @@ export async function buildOrchestratorServer(
         if (baseline.view_pngs[opCode]) revised.view_pngs[opCode] = baseline.view_pngs[opCode];
       }
       rescore(revised);
+      const preservedViews = new Map(Object.entries(revised.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
       if (views.size) {
-        revised.views = renderOperationViews(
+        const renderedViews = renderOperationViews(
           ingestCfg.solidcraftBin,
           record.files.stp,
           bodies,
@@ -961,14 +1005,15 @@ export async function buildOrchestratorServer(
           BACKDROP_SIZE_PX,
           path.join(record.dir, "views", newJobId),
         );
-        for (const [opCode, render] of revised.views) {
+        revised.views = new Map([...preservedViews, ...renderedViews]);
+        for (const [opCode, render] of renderedViews) {
           void render.then((png) => {
             revised.view_pngs[opCode] = png;
             persist(revised);
           }, () => {});
         }
       } else {
-        revised.views = new Map(Object.entries(revised.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
+        revised.views = preservedViews;
       }
       appendAudit(revised, "ecn_applied", "local_user", report.revision_summary_line, undefined, {
         baseline_job_id: baseline.job_id,
@@ -1133,6 +1178,9 @@ export async function buildOrchestratorServer(
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
     }
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+    }
     // Any content change invalidates the sign-off: a signature must not predate the
     // text and callouts it was given for.
     const changed: string[] = [];
@@ -1184,6 +1232,9 @@ export async function buildOrchestratorServer(
     const opState = job.operations.get(opCode);
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
+    }
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
     }
     const pe = (req.body.process_engineer || "").trim();
     const qe = (req.body.quality_engineer || "").trim();
@@ -1328,71 +1379,93 @@ export async function buildOrchestratorServer(
         blockers,
       });
     }
-    const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
-    if (ingestCfg) {
-      const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
-      const viewPngs = new Map(
-        await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
-      );
-      await exportWorkbook(
-        ingestCfg,
-        {
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+    }
+    exportingJobs.add(job.job_id);
+    try {
+      const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
+      if (ingestCfg) {
+        const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
+        const operationSnapshots = Array.from(job.operations.values()).map((st) => ({
+          op_code: st.slice.op_code,
+          sheet_name: st.slice.sheet_name,
+          op_name: st.op_name ?? st.slice.sheet_name,
+          is_critical_star: st.slice.is_critical_star,
+          active_parts: structuredClone(st.slice.active_parts),
+          routing: st.routing ? structuredClone(st.routing) : undefined,
+          instructions_text: st.candidate.instructions_text,
+          callouts: structuredClone(st.candidate.callouts),
+          signoff: st.signoff ? structuredClone(st.signoff) : undefined,
+          slice_sha256: st.slice.slice_sha256,
+          quality_flags: [...st.slice.quality_flags],
+          ambiguity_flag: st.slice.ambiguity_flag,
+        }));
+        const viewPngs = new Map(
+          await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
+        );
+        await exportWorkbook(
+          ingestCfg,
+          {
+            product_code: job.product_code,
+            bom_version: job.bom_version,
+            backdrop_png: job.backdrop_png,
+            canvas: BACKDROP_SIZE_PX,
+            operations: operationSnapshots.map((st) => ({
+              op_code: st.op_code,
+              sheet_name: st.sheet_name,
+              op_name: st.op_name,
+              is_critical_star: st.is_critical_star,
+              active_parts: st.active_parts,
+              routing: st.routing,
+              instructions_text: st.instructions_text,
+              callouts: st.callouts,
+              view_png: viewPngs.get(st.op_code),
+              signoff: st.signoff,
+            })),
+          },
+          outPath,
+        );
+        job.xlsx_path = outPath;
+        const sha256 = createHash("sha256").update(fs.readFileSync(outPath)).digest("hex");
+        const releasedAt = new Date().toISOString();
+        const manifest = {
+          job_id: job.job_id,
           product_code: job.product_code,
           bom_version: job.bom_version,
-          backdrop_png: job.backdrop_png,
-          canvas: BACKDROP_SIZE_PX,
-          operations: Array.from(job.operations.values()).map((st) => ({
-            op_code: st.slice.op_code,
-            sheet_name: st.slice.sheet_name,
-            op_name: st.op_name ?? st.slice.sheet_name,
-            is_critical_star: st.slice.is_critical_star,
-            active_parts: st.slice.active_parts,
-            routing: st.routing,
-            instructions_text: st.candidate.instructions_text,
-            callouts: st.candidate.callouts,
-            view_png: viewPngs.get(st.slice.op_code),
-            signoff: st.signoff,
+          ecn_code: job.ecn_code,
+          xlsx_filename: xlsxFilename,
+          sha256,
+          released_at: releasedAt,
+          operations: operationSnapshots.map((op) => ({
+            op_code: op.op_code,
+            slice_sha256: op.slice_sha256,
+            signoff: op.signoff,
+            quality_flags: op.quality_flags,
+            ambiguity_flag: op.ambiguity_flag,
           })),
-        },
-        outPath,
-      );
-      job.xlsx_path = outPath;
-      const sha256 = createHash("sha256").update(fs.readFileSync(outPath)).digest("hex");
-      const releasedAt = new Date().toISOString();
-      const manifest = {
-        job_id: job.job_id,
-        product_code: job.product_code,
-        bom_version: job.bom_version,
-        ecn_code: job.ecn_code,
-        xlsx_filename: xlsxFilename,
-        sha256,
-        released_at: releasedAt,
-        operations: [...job.operations.entries()].map(([opCode, op]) => ({
-          op_code: opCode,
-          slice_sha256: op.slice.slice_sha256,
-          signoff: op.signoff,
-          quality_flags: op.slice.quality_flags,
-          ambiguity_flag: op.slice.ambiguity_flag,
-        })),
-      };
-      fs.writeFileSync(`${outPath}.manifest.json`, JSON.stringify(manifest, null, 2));
-      appendAudit(job, "job_exported", "local_user", `导出 ${xlsxFilename}`, undefined, { sha256 });
-      persist(job);
+        };
+        fs.writeFileSync(`${outPath}.manifest.json`, JSON.stringify(manifest, null, 2));
+        appendAudit(job, "job_exported", "local_user", `导出 ${xlsxFilename}`, undefined, { sha256 });
+        persist(job);
+        return {
+          status: "released",
+          job_id: job.job_id,
+          xlsx_filename: xlsxFilename,
+          sha256,
+          released_at: releasedAt,
+          download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
+        };
+      }
       return {
         status: "released",
         job_id: job.job_id,
         xlsx_filename: xlsxFilename,
-        sha256,
-        released_at: releasedAt,
         download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
       };
+    } finally {
+      exportingJobs.delete(job.job_id);
     }
-    return {
-      status: "released",
-      job_id: job.job_id,
-      xlsx_filename: xlsxFilename,
-      download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
-    };
   });
 
   app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/download", async (req, reply) => {
