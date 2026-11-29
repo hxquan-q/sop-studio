@@ -46,10 +46,13 @@ const ERROR_CODES: Record<string, string> = {
   INVALID_MODEL_SELECTION: "请选择提供方和模型",
   STREAM_INCOMPLETE: "流式响应中断，未收到完整结果",
   GENERATION_IN_PROGRESS: "该工步正在由智能体生成，完成后再签字",
+  EXPORT_IN_PROGRESS: "导出正在进行，完成后才能修改或签核",
   BOTH_ENGINEER_SIGNATURES_REQUIRED: "需要同时填写工艺与质量工程师",
+  CLEAR_FLAGS_REASON_REQUIRED: "清除质量标记必须填写处理原因",
   RELEASE_GATE_LOCKED: "放行门禁锁定",
   "guardrail scorecard rejected the edit": "改动未通过 G1–G4 门禁校验",
   "runtime transport is not ready": "尚未连接编排服务",
+  "No API key found for the selected model": "所选模型未配置 API Key，请在设置页检查 Pi 认证",
   "no job loaded": "还没有打开作业",
 };
 

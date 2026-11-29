@@ -33,10 +33,10 @@ export function isGenerating(op: StoredOperationState): boolean {
 export function opStatus(op: StoredOperationState): OpStatus {
   if (isGenerating(op)) return "generating";
   if (!op.scorecard.allPassed) return "gate_failed";
-  if (op.slice.ambiguity_flag || op.slice.quality_flags.length > 0) return "flagged";
   if (op.slice.is_critical_star && !(op.signoff?.process_engineer && op.signoff.quality_engineer)) {
     return "await_signoff";
   }
+  if (op.slice.ambiguity_flag || op.slice.quality_flags.length > 0) return "flagged";
   return "passed";
 }
 

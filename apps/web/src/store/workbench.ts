@@ -282,6 +282,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadJob(jobId);
+    set({ lastRelease: null });
   },
 
   updateCallouts: async (opCode, callouts) => {
@@ -298,7 +299,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await get().loadJob(jobId);
     // The server re-scores on every patch; take its verdict rather than recomputing it here.
     // Set after loadJob, which clears the error on success.
-    set({ error: allPassed ? null : "guardrail scorecard rejected the edit" });
+    set({ error: allPassed ? null : "guardrail scorecard rejected the edit", lastRelease: null });
   },
 
   signoff: async (opCode, pe, qe, clearFlags, clearFlagsReason) => {
@@ -316,6 +317,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadJob(jobId);
+    set({ lastRelease: null });
   },
 
   release: async () => {
@@ -325,6 +327,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const pkg = await api.exportJob(jobId);
       const outcome: ReleaseOutcome = { status: "released", package: pkg };
       set({ lastRelease: outcome, error: null });
+      await get().refreshJob();
       return outcome;
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {

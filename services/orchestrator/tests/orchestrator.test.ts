@@ -17,6 +17,7 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
+import { splitRoutingText } from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
@@ -570,5 +571,12 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(op.generation.state).toBe("done");
     expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
     await app.close();
+  });
+});
+
+
+describe("routing text preprocessing", () => {
+  it("does not create an LLM chunk for an empty sheet marker", () => {
+    expect(splitRoutingText("# sheet: routing-empty\n")).toEqual([]);
   });
 });
