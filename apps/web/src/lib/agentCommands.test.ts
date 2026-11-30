@@ -98,7 +98,7 @@ describe("parseCommand", () => {
     });
     expect(parseCommand("再改一下", context("human_review", { reviewOperations: [] }))).toEqual({
       type: "reply",
-      text: "没有尚未签署的工序可供修订。",
+      text: "我正在等待你逐工序验收；可发送“修订 OPxx 内容”或“签署 OPxx”。",
     });
   });
 });

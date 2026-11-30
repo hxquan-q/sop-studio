@@ -829,9 +829,6 @@ export function AgentChatView() {
           );
           return;
         }
-        case "download":
-          await downloadReleasedPackage();
-          return;
         case "revise":
           await pipelineState.revise(command.opCode, command.text);
           pipelineState.reply(`已向 ${command.opCode} 的 Agent 发送修订意见。`);
