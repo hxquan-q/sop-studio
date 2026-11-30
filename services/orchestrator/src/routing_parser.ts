@@ -71,6 +71,7 @@ export type RoutingStep = z.output<typeof RoutingStepSchema>;
 interface RoutingChunk {
   header: string[];
   rows: string[];
+  sheetIndex: number;
 }
 
 /// `routing-text` emits `# sheet: <name>` before each sheet; the first lines of a sheet are its
@@ -85,14 +86,14 @@ export function splitRoutingText(text: string): RoutingChunk[] {
     }
   }
   const chunks: RoutingChunk[] = [];
-  for (const sheet of sheets) {
+  for (const [sheetIndex, sheet] of sheets.entries()) {
     const [marker, ...body] = sheet;
     if (body.length === 0) continue;
     const header = [marker!, ...body.slice(0, HEADER_LINES)];
     const data = body.slice(HEADER_LINES);
-    chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)] });
+    chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)], sheetIndex });
     for (let i = CHUNK_ROWS; i < data.length; i += CHUNK_ROWS) {
-      chunks.push({ header, rows: data.slice(i, i + CHUNK_ROWS) });
+      chunks.push({ header, rows: data.slice(i, i + CHUNK_ROWS), sheetIndex });
     }
   }
   return chunks;
@@ -323,6 +324,16 @@ export function mergeRoutingSteps(parts: unknown[][]): RoutingStep[] {
   return mergeByOpCode([normalized.map((step) => RoutingStepSchema.parse(step))]);
 }
 
+export function mergeRoutingStepsBySheet(parts: Array<{ sheetIndex: number; rows: unknown[] }>): RoutingStep[] {
+  const grouped = new Map<number, unknown[][]>();
+  for (const part of parts) {
+    const group = grouped.get(part.sheetIndex) ?? [];
+    group.push(part.rows);
+    grouped.set(part.sheetIndex, group);
+  }
+  return [...grouped.values()].flatMap(mergeRoutingSteps);
+}
+
 export async function parseRoutingText(
   text: string,
   scratchDir: string,
@@ -342,5 +353,7 @@ export async function parseRoutingText(
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));
-  return mergeRoutingSteps(results);
+  return mergeRoutingStepsBySheet(
+    chunks.map((chunk, index) => ({ sheetIndex: chunk.sheetIndex, rows: results[index]! })),
+  );
 }

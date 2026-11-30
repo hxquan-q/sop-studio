@@ -17,7 +17,7 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
-import { mergeRoutingSteps, splitRoutingText } from "../src/routing_parser";
+import { mergeRoutingSteps, mergeRoutingStepsBySheet, splitRoutingText } from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
@@ -645,5 +645,36 @@ describe("routing text preprocessing", () => {
 
     expect(mergeRoutingSteps([[step(["安装支架"])], [step(["复核安装"])]]))
       .toMatchObject([{ op_code: "A01", steps: ["安装支架", "复核安装"] }]);
+  });
+
+  it("does not merge a leading continuation row across sheet boundaries", () => {
+    const step = (op_code: string, steps: string[]) => ({
+      op_code,
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    });
+    const sheets = splitRoutingText(
+      "# sheet: first\nrouting title\n工序号\t工序名称\t作业内容\nA01\t装配\t安装支架\n" +
+        "# sheet: second\nrouting title\n工序号\t工序名称\t作业内容\nB01\t装配\t复核安装",
+    );
+    const merged = mergeRoutingStepsBySheet([
+      { sheetIndex: sheets[0]!.sheetIndex, rows: [step("A01", ["安装支架"])] },
+      {
+        sheetIndex: sheets[1]!.sheetIndex,
+        rows: [step("", ["不应并入上一工作表"]), step("B01", ["复核安装"])],
+      },
+    ]);
+
+    expect(sheets.map((chunk) => chunk.sheetIndex)).toEqual([0, 1]);
+    expect(merged.map((entry) => entry.op_code)).toEqual(["A01", "B01"]);
+    expect(merged[0]?.steps).toEqual(["安装支架"]);
   });
 });
