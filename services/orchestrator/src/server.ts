@@ -155,6 +155,7 @@ export interface ServerBuildOptions {
   dataDir?: string;
   /// 默认用内置 Pi；测试注入替身。
   agent?: StepAgent;
+  agentRunner?: typeof runAgentTurn;
 }
 
 interface JobMeta {
@@ -1938,7 +1939,7 @@ export async function buildOrchestratorServer(
     };
     try {
       // runAgentTurn builds its prompt from the preceding history before these turns are appended.
-      const run = runAgentTurn({
+      const run = (options.agentRunner ?? runAgentTurn)({
         job,
         message,
         opCode,

@@ -24,10 +24,10 @@ import {
   parseRoutingText,
   splitRoutingText,
 } from "../src/routing_parser";
-import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
+import { buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 import { JobStore } from "../src/job_store";
-import type { AgentProposal } from "../src/agent_run";
+import { createAgentTools, type AgentProposal } from "../src/agent_run";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -610,6 +610,71 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(op.signoff).toBeUndefined();
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("streams a fake revision tool call, persists its approval, and accepts it once", async () => {
+    const jobId = "job-agent-http-proposal";
+    const agentRunner: NonNullable<ServerBuildOptions["agentRunner"]> = async (options) => {
+      const tool = createAgentTools(options.job, {
+        loadBodies: async () => null,
+        persist: options.persist,
+      }).find((item) => item.name === "propose_revision") as unknown as {
+        execute: (
+          id: string,
+          params: { op_code: string; instructions_text: string; reason: string },
+        ) => Promise<{ details: { approval: AgentProposal; data: unknown } }>;
+      };
+      const params = {
+        op_code: SAMPLE_SLICE.op_code,
+        instructions_text: "1、重新核对抽头片并锁紧。",
+        reason: "补充锁紧步骤",
+      };
+      options.onEvent({ event: "run_start", data: { run_id: "fake-run", model: "test" } });
+      options.onEvent({
+        event: "tool_start",
+        data: { id: "fake-call", name: "propose_revision", label: "提出作业指导修订", args: params },
+      });
+      const output = await tool.execute("fake-call", params);
+      const proposal = output.details.approval;
+      options.onEvent({
+        event: "tool_end",
+        data: { id: "fake-call", ok: true, summary: proposal.summary, data: output.details.data, ms: 1 },
+      });
+      options.onEvent({
+        event: "approval",
+        data: {
+          id: proposal.id,
+          action: proposal.action,
+          op_code: proposal.op_code,
+          payload: proposal.payload,
+          summary: proposal.summary,
+        },
+      });
+      options.onEvent({ event: "run_end", data: { ok: true, ms: 1 } });
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", agentRunner });
+    expect((await createJob(app, jobId)).statusCode).toBe(200);
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/${jobId}/agent/stream`,
+      headers,
+      payload: { message: "请补充工序内容" },
+    });
+    expect(streamed.statusCode).toBe(200);
+    expect(streamed.body).toContain("event: approval");
+    const job = await app.inject({ method: "GET", url: `/api/v1/jobs/${jobId}`, headers });
+    const proposal = job.json().agent_proposals[0] as AgentProposal;
+    expect(proposal).toMatchObject({ action: "revise_instructions", state: "pending" });
+    expect(proposal.base_instructions_sha256).toMatch(/^[\da-f]{64}$/u);
+
+    const acceptUrl = `/api/v1/jobs/${jobId}/agent/proposals/${proposal.id}/accept`;
+    expect((await app.inject({ method: "POST", url: acceptUrl, headers })).statusCode).toBe(200);
+    expect((await getOp(app, jobId)).op.candidate.instructions_text).toBe("1、重新核对抽头片并锁紧。");
+    const acceptAgain = await app.inject({ method: "POST", url: acceptUrl, headers });
+    expect(acceptAgain.statusCode).toBe(409);
+    expect(acceptAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    await app.close();
   });
 
   it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {
