@@ -700,4 +700,8 @@ describe("routing text preprocessing", () => {
 
     expect(() => parseChunkRows(JSON.stringify([invalidLeadingContinuation]))).toThrow();
   });
+
+  it("validates a sparse leading continuation row containing only steps", () => {
+    expect(parseChunkRows(JSON.stringify([{ steps: "复核焊点" }]))).toEqual([{ steps: "复核焊点" }]);
+  });
 });
