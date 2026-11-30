@@ -60,6 +60,18 @@ export function StationViewCallouts({ src, alt, callouts }: StationViewCalloutsP
                 stroke="#d93025"
                 strokeWidth="1.5"
               />
+              {callout.member_anchors_px?.map(([x, y], index) => (
+                <circle
+                  key={`${callout.id}-member-${index}`}
+                  data-member-anchor="true"
+                  cx={x}
+                  cy={y}
+                  r="2.5"
+                  fill="none"
+                  stroke="#d93025"
+                  strokeWidth="1"
+                />
+              ))}
             </g>
           );
         })}

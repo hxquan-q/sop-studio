@@ -458,7 +458,7 @@ function calloutLabel(bomName: string, suffix = ""): string {
 
 type RailSide = "left" | "right" | "top" | "bottom";
 export type CalloutAnchor = { label: string; anchor: [number, number] };
-type SolverCallout = CalloutAnchor & { index: number; rail: RailSide; box_rect_px: Rect };
+type SolverCallout = CalloutAnchor & { member_anchors_px?: [number, number][]; index: number; rail: RailSide; box_rect_px: Rect };
 
 function projectSlots(targets: number[], lo: number, hi: number, minPitch: number): number[] {
   const n = targets.length;
@@ -566,8 +566,13 @@ export function solveFourQuadrantCallouts(
     if (!swapped) break;
   }
   placed.sort((a, b) => a.index - b.index);
-  const result = placed.map(({ label, anchor, box_rect_px }, index) => ({
-    id: `callout_${index + 1}`, label, anchor_px: anchor, box_rect_px, visible: true,
+  const result = placed.map(({ label, anchor, member_anchors_px, box_rect_px }, index) => ({
+    id: `callout_${index + 1}`,
+    label,
+    anchor_px: anchor,
+    ...(member_anchors_px?.length ? { member_anchors_px } : {}),
+    box_rect_px,
+    visible: true,
   }));
   const crossings = countSegmentCrossings(result);
   if (crossings > 0) {
@@ -651,7 +656,14 @@ export function planOperationView(
   ];
   const camera: OrbitCamera = { target, yaw, pitch: viewPitch, distance: height / (0.8 * scale) };
 
-  const anchors: Array<{ partIndex: number; label: string; anchor: [number, number]; count: number; radius: number }> = [];
+  const anchors: Array<{
+    partIndex: number;
+    label: string;
+    anchor: [number, number];
+    member_anchors_px: [number, number][];
+    count: number;
+    radius: number;
+  }> = [];
   if (processOnly) {
     plannedParts.forEach((part, partIndex) => {
       const radius = partBodies[partIndex]!.length
@@ -672,18 +684,25 @@ export function planOperationView(
             (cluster.anchor[0] * cluster.count + projected[0]) / count,
             (cluster.anchor[1] * cluster.count + projected[1]) / count,
           ];
+          cluster.member_anchors_px.push(projected);
           cluster.count = count;
           cluster.radius = Math.min(cluster.radius, radius);
         } else {
-          anchors.push({ partIndex, label: part.label, anchor: projected, count: 1, radius });
+          anchors.push({ partIndex, label: part.label, anchor: projected, member_anchors_px: [projected], count: 1, radius });
         }
       }
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0] || a.partIndex - b.partIndex);
     anchors.splice(MAX_PROCESS_CALLOUTS);
     anchors.forEach((item, index) => {
-      item.label = calloutLabel(`${index + 1} ${plannedParts[item.partIndex]!.bom_name}`);
+      item.label = calloutLabel(
+        `${index + 1} ${plannedParts[item.partIndex]!.bom_name}`,
+        item.count > 1 ? `×${item.count}` : "",
+      );
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
+      if (item.count > 1) {
+        item.member_anchors_px = item.member_anchors_px.map(([x, y]) => [Math.round(x), Math.round(y)]);
+      }
     });
   } else {
     plannedParts.forEach((part, idx) => {

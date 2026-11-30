@@ -26,6 +26,7 @@ class PlacedCallout:
     box_rect_px: tuple[float, float, float, float]  # (x1, y1, x2, y2)
     adj1: int
     adj2: int
+    member_anchors_px: tuple[tuple[float, float], ...] = ()
 
 
 def compute_callout_adj(

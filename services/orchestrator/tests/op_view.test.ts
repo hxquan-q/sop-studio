@@ -341,7 +341,8 @@ describe("planOperationView", () => {
     expect(view.camera.pitch).toBeCloseTo(Math.PI / 2);
     expect(view.highlight).toEqual([]);
     expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
+    expect(view.callouts[0]?.label).toBe("1 调谐螺杆×2");
+    expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
@@ -358,6 +359,8 @@ describe("planOperationView", () => {
     );
 
     expect(view.callouts).toHaveLength(1);
+    expect(view.callouts[0]?.label).toBe("1 调谐螺杆×2");
+    expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 

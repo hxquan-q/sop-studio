@@ -17,6 +17,7 @@ describe("StationViewCallouts", () => {
             id: "callout_1",
             label: "1 抽头片",
             anchor_px: [20, 30],
+            member_anchors_px: [[18, 30], [22, 30]],
             box_rect_px: [100, 20, 220, 60],
             visible: true,
           },
@@ -37,6 +38,7 @@ describe("StationViewCallouts", () => {
     expect(screen.queryByText("2 隐藏标注")).toBeNull();
     expect(container.querySelector("line")?.getAttribute("x1")).toBe("20");
     expect(container.querySelector("circle")?.getAttribute("cx")).toBe("20");
+    expect(container.querySelectorAll("circle[data-member-anchor='true']")).toHaveLength(2);
     expect(container.querySelector("rect")?.getAttribute("x")).toBe("100");
   });
 });

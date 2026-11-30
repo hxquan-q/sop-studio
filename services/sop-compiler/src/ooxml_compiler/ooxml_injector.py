@@ -181,33 +181,36 @@ def _build_grp_sp_anchor(
 
     # Children 2..M: hollow #E11D48 2.25pt <xdr:sp prst="ellipse"> rings
     for c in callouts:
-        rx1, ry1, rx2, ry2 = c.ring_bbox_px
-        rx_emu = int(round(rx1 * EMU_PER_PX))
-        ry_emu = int(round(ry1 * EMU_PER_PX))
-        rw_emu = max(int(round((rx2 - rx1) * EMU_PER_PX)), EMU_PER_PX * 8)
-        rh_emu = max(int(round((ry2 - ry1) * EMU_PER_PX)), EMU_PER_PX * 8)
-
-        sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
-        nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
-        etree.SubElement(
-            nv_sp,
-            f"{{{xdr}}}cNvPr",
-            id=str(next_id),
-            name=f"SOP_Ring_{c.anchor_id}",
+        rings = [(f"SOP_Ring_{c.anchor_id}", c.ring_bbox_px)]
+        rings.extend(
+            (
+                f"SOP_Member_Ring_{c.anchor_id}_{index + 1}",
+                (x - 5.0, y - 5.0, x + 5.0, y + 5.0),
+            )
+            for index, (x, y) in enumerate(c.member_anchors_px)
         )
-        next_id += 1
-        etree.SubElement(nv_sp, f"{{{xdr}}}cNvSpPr")
+        for name, (rx1, ry1, rx2, ry2) in rings:
+            rx_emu = int(round(rx1 * EMU_PER_PX))
+            ry_emu = int(round(ry1 * EMU_PER_PX))
+            rw_emu = max(int(round((rx2 - rx1) * EMU_PER_PX)), EMU_PER_PX * 8)
+            rh_emu = max(int(round((ry2 - ry1) * EMU_PER_PX)), EMU_PER_PX * 8)
 
-        sp_pr = etree.SubElement(sp, f"{{{xdr}}}spPr")
-        s_xfrm = etree.SubElement(sp_pr, f"{{{a}}}xfrm")
-        etree.SubElement(s_xfrm, f"{{{a}}}off", x=str(rx_emu), y=str(ry_emu))
-        etree.SubElement(s_xfrm, f"{{{a}}}ext", cx=str(rw_emu), cy=str(rh_emu))
-        prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="ellipse")
-        etree.SubElement(prst, f"{{{a}}}avLst")
-        etree.SubElement(sp_pr, f"{{{a}}}noFill")
-        ln = etree.SubElement(sp_pr, f"{{{a}}}ln", w=str(ELLIPSE_STROKE_EMU))
-        sfill = etree.SubElement(ln, f"{{{a}}}solidFill")
-        etree.SubElement(sfill, f"{{{a}}}srgbClr", val="E11D48")
+            sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
+            nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
+            etree.SubElement(nv_sp, f"{{{xdr}}}cNvPr", id=str(next_id), name=name)
+            next_id += 1
+            etree.SubElement(nv_sp, f"{{{xdr}}}cNvSpPr")
+
+            sp_pr = etree.SubElement(sp, f"{{{xdr}}}spPr")
+            s_xfrm = etree.SubElement(sp_pr, f"{{{a}}}xfrm")
+            etree.SubElement(s_xfrm, f"{{{a}}}off", x=str(rx_emu), y=str(ry_emu))
+            etree.SubElement(s_xfrm, f"{{{a}}}ext", cx=str(rw_emu), cy=str(rh_emu))
+            prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="ellipse")
+            etree.SubElement(prst, f"{{{a}}}avLst")
+            etree.SubElement(sp_pr, f"{{{a}}}noFill")
+            ln = etree.SubElement(sp_pr, f"{{{a}}}ln", w=str(ELLIPSE_STROKE_EMU))
+            sfill = etree.SubElement(ln, f"{{{a}}}solidFill")
+            etree.SubElement(sfill, f"{{{a}}}srgbClr", val="E11D48")
 
     # Children M+1..N: editable <xdr:sp prst="wedgeRoundRectCallout"> bubbles with exact adj1/adj2
     for c in callouts:

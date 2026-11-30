@@ -198,6 +198,7 @@ def test_narrow_callout_tip_offsets_match_the_final_widened_box(tmp_path: Path):
         box_rect_px=original_box,
         adj1=adj1,
         adj2=adj2,
+        member_anchors_px=((98.0, 80.0), (102.0, 80.0)),
     )
     output_xlsx = tmp_path / "narrow_callout_output.xlsx"
     inject_editable_callout_groups(
@@ -213,6 +214,13 @@ def test_narrow_callout_tip_offsets_match_the_final_widened_box(tmp_path: Path):
     with zipfile.ZipFile(output_xlsx) as archive:
         drawing_name = next(name for name in archive.namelist() if name.startswith("xl/drawings/drawing") and name.endswith(".xml"))
         root = etree.fromstring(archive.read(drawing_name))
+
+    member_shapes = [
+        shape
+        for shape in root.findall(".//xdr:sp", namespaces=ns)
+        if shape.find("xdr:nvSpPr/xdr:cNvPr", namespaces=ns).attrib.get("name", "").startswith("SOP_Member_Ring_N1_")
+    ]
+    assert len(member_shapes) == 2
 
     shape = next(
         shape
