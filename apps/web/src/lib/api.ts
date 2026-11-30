@@ -112,21 +112,80 @@ export interface ModelOption {
   contextWindow?: number;
 }
 
+export type ChannelProtocol = "openai-completions" | "openai-responses" | "anthropic-messages";
+
+export type AgentTaskKind = "routing" | "material_assign" | "step_author" | "step_chat";
+
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export interface ChannelModelEntry {
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+}
+
+export interface AgentChannelDto {
+  id: string;
+  name: string;
+  protocol: ChannelProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  enabled: boolean;
+  models: ChannelModelEntry[];
+  headers?: Record<string, string>;
+}
+
+export interface ChannelPresetDto {
+  id: string;
+  name: string;
+  protocol: ChannelProtocol;
+  baseUrl: string;
+  requiresApiKey: boolean;
+  defaultModels: ChannelModelEntry[];
+}
+
+export interface ChannelUpsertInput {
+  id?: string;
+  name: string;
+  protocol: ChannelProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  enabled: boolean;
+  models: ChannelModelEntry[];
+  headers?: Record<string, string>;
+}
+
 export interface ProviderModels {
   id: string;
   name: string;
   baseUrl?: string;
   configured: boolean;
+  source?: "channel" | "pi";
+  protocol?: ChannelProtocol;
   models: ModelOption[];
 }
 
 export interface ModelSelection {
   provider: string;
   model: string;
+  thinkingLevel?: ThinkingLevel;
+}
+
+export interface RoutingUpdateInput {
+  default?: ModelSelection | null;
+  fallback?: ModelSelection | null;
+  taskRoutes?: Partial<Record<AgentTaskKind, ModelSelection | null>>;
 }
 
 export interface ModelsResponse {
   default: ModelSelection | null;
+  fallback?: ModelSelection | null;
+  taskRoutes?: Partial<Record<AgentTaskKind, ModelSelection>>;
+  channels?: AgentChannelDto[];
+  presets?: ChannelPresetDto[];
   providers: ProviderModels[];
   error?: string;
 }
@@ -312,6 +371,17 @@ export interface ApiClient {
   chat(jobId: string, opCode: string, message: string): Promise<ChatMessage>;
   listModels(refresh?: boolean): Promise<ModelsResponse>;
   setDefaultModel(provider: string, model: string): Promise<{ default: ModelSelection }>;
+  updateModelRouting(input: RoutingUpdateInput): Promise<{ models: ModelsResponse }>;
+  createChannel(input: ChannelUpsertInput): Promise<{ channel: AgentChannelDto; models: ModelsResponse }>;
+  updateChannel(id: string, input: ChannelUpsertInput): Promise<{ channel: AgentChannelDto; models: ModelsResponse }>;
+  deleteChannel(id: string): Promise<{ deleted: string; models: ModelsResponse }>;
+  fetchChannelModels(input: {
+    channelId?: string;
+    protocol: ChannelProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    headers?: Record<string, string>;
+  }): Promise<{ models: ChannelModelEntry[] }>;
   testModel(provider: string, model: string): Promise<ModelTestResult>;
   /// SSE 对话：正文逐字回调，完成后返回落库的助手消息。
   streamChat(
@@ -433,6 +503,16 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
     listModels: (refresh = false) => call(`/models${refresh ? "?refresh=1" : ""}`),
     setDefaultModel: (provider, model) =>
       call("/models/default", { method: "PUT", body: JSON.stringify({ provider, model }) }),
+    updateModelRouting: (input) =>
+      call("/models/routing", { method: "PUT", body: JSON.stringify(input) }),
+    createChannel: (input) =>
+      call("/channels", { method: "POST", body: JSON.stringify(input) }),
+    updateChannel: (id, input) =>
+      call(`/channels/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
+    deleteChannel: (id) =>
+      call(`/channels/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    fetchChannelModels: (input) =>
+      call("/channels/fetch-models", { method: "POST", body: JSON.stringify(input) }),
     testModel: (provider, model) =>
       call("/models/test", { method: "POST", body: JSON.stringify({ provider, model }) }),
     streamChat: async (jobId, opCode, message, onDelta, signal) => {

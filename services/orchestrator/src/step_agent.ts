@@ -217,6 +217,8 @@ class JsonFieldStream {
 export interface PiStepAgentOptions {
   /// 每次调用前解析当前设置的应用级默认模型；返回 undefined 时用 Pi 自己的默认模型。
   resolveModel?: () => Promise<StepModelSource | undefined>;
+  /// 按任务返回有序候选模型列表（任务覆盖 -> 全局默认 -> 备用渠道），主模型失败时自动回退。
+  resolveModelCandidates?: (task: "step_author" | "step_chat") => Promise<StepModelSource[]>;
 }
 
 /// 本机 magpie 网关偶发返回空内容（实测 5 次生成中 2 次为空），仅在完全为空时重试一次。
@@ -233,48 +235,79 @@ export function createPiStepAgent(scratchDir: string, options: PiStepAgentOption
   fs.mkdirSync(scratchDir, { recursive: true });
 
   const call = async <T>(
-    run: (promptOpts: PromptOnceOptions) => Promise<T>,
+    task: "step_author" | "step_chat",
+    run: (promptOpts: PromptOnceOptions, emitDelta: (delta: string) => void) => Promise<T>,
     hooks: StreamHooks = {},
   ): Promise<T> => {
-    const resolved = await options.resolveModel?.();
-    return run({
-      ...(resolved ? { model: resolved.model, modelRuntime: resolved.runtime } : {}),
-      onDelta: hooks.onDelta,
-      signal: hooks.signal,
-    });
+    let candidates: StepModelSource[];
+    if (options.resolveModelCandidates) {
+      candidates = await options.resolveModelCandidates(task);
+    } else {
+      const single = await options.resolveModel?.();
+      candidates = single ? [single] : [];
+    }
+    if (candidates.length === 0) {
+      return run({ onDelta: hooks.onDelta, signal: hooks.signal }, (d) => hooks.onDelta?.(d));
+    }
+    let lastErr: unknown;
+    for (const candidate of candidates) {
+      let emitted = false;
+      const emitDelta = (delta: string) => {
+        emitted = true;
+        hooks.onDelta?.(delta);
+      };
+      try {
+        return await run(
+          {
+            model: candidate.model,
+            modelRuntime: candidate.runtime,
+            ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
+            onDelta: emitDelta,
+            signal: hooks.signal,
+          },
+          emitDelta,
+        );
+      } catch (err) {
+        if (hooks.signal?.aborted || emitted) throw err;
+        lastErr = err;
+      }
+    }
+    throw lastErr;
   };
 
   const author = (ctx: StepContext, feedback: string[], hooks: StreamHooks = {}) => {
-    return call(async (promptOpts) => {
-      // 每次实际调用都用新的流状态，重试时不会把上一段的 buffer 拼接进来。
-      const stream = hooks.onDelta ? new JsonFieldStream("instructions_text", hooks.onDelta) : undefined;
-      const reply = await promptNonEmpty(() =>
-        promptOnce(
-          SYSTEM_PROMPT,
-          buildAuthorPrompt(ctx, feedback),
-          scratchDir,
-          { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
-        ),
-      );
-      return parseReply(reply, AuthorReplySchema).instructions_text;
-    }, hooks);
+    return call(
+      "step_author",
+      async (promptOpts, emitDelta) => {
+        const stream = hooks.onDelta ? new JsonFieldStream("instructions_text", emitDelta) : undefined;
+        const reply = await promptNonEmpty(() =>
+          promptOnce(SYSTEM_PROMPT, buildAuthorPrompt(ctx, feedback), scratchDir, {
+            ...promptOpts,
+            onDelta: (delta) => stream?.push(delta),
+          }),
+        );
+        return parseReply(reply, AuthorReplySchema).instructions_text;
+      },
+      hooks,
+    );
   };
 
   const chat = (ctx: StepContext, history: ChatTurn[], message: string, hooks: StreamHooks = {}) => {
-    return call(async (promptOpts) => {
-      // 同上：重试各自独立计数已推送的字段内容。
-      const stream = hooks.onDelta ? new JsonFieldStream("reply", hooks.onDelta) : undefined;
-      const reply = await promptNonEmpty(() =>
-        promptOnce(
-          SYSTEM_PROMPT,
-          buildChatPrompt(ctx, history, message),
-          scratchDir,
-          { ...promptOpts, onDelta: (delta) => stream?.push(delta) },
-        ),
-      );
-      const parsed = parseReply(reply, ChatReplySchema);
-      return { reply: parsed.reply, instructions_text: parsed.instructions_text ?? undefined };
-    }, hooks);
+    return call(
+      "step_chat",
+      async (promptOpts, emitDelta) => {
+        const stream = hooks.onDelta ? new JsonFieldStream("reply", emitDelta) : undefined;
+        const reply = await promptNonEmpty(() =>
+          promptOnce(SYSTEM_PROMPT, buildChatPrompt(ctx, history, message), scratchDir, {
+            ...promptOpts,
+            onDelta: (delta) => stream?.push(delta),
+          }),
+        );
+        const parsed = parseReply(reply, ChatReplySchema);
+        return { reply: parsed.reply, instructions_text: parsed.instructions_text ?? undefined };
+      },
+      hooks,
+    );
   };
 
   return {

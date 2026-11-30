@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { parseRoutingText, type RoutingStep } from "./routing_parser";
+import { parseRoutingText, type ResolveModelCandidates, type RoutingStep } from "./routing_parser";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,7 +81,11 @@ async function runStage(record: IngestRecord, name: IngestStageName, work: () =>
 }
 
 /// BOM parsing, routing extraction and the 3D backdrop run concurrently; each stage reports on its own.
-export async function runIngestPipeline(cfg: IngestConfig, record: IngestRecord): Promise<void> {
+export async function runIngestPipeline(
+  cfg: IngestConfig,
+  record: IngestRecord,
+  resolveRoutingModels?: ResolveModelCandidates,
+): Promise<void> {
   const { dir, files } = record;
   await Promise.all([
     runStage(record, "bom", async () => {
@@ -92,7 +96,11 @@ export async function runIngestPipeline(cfg: IngestConfig, record: IngestRecord)
     runStage(record, "routing", async () => {
       const out = path.join(dir, "routing.txt");
       await runSopCli(cfg, ["routing-text", "--file", files.routing, "--out", out]);
-      record.routing_steps = await parseRoutingText(fs.readFileSync(out, "utf8"), path.join(dir, "pi"));
+      record.routing_steps = await parseRoutingText(
+        fs.readFileSync(out, "utf8"),
+        path.join(dir, "pi"),
+        resolveRoutingModels,
+      );
     }),
     runStage(record, "model", async () => {
       const evalPath = path.join(dir, "eval.json");
