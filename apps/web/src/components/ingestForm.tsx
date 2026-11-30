@@ -1,8 +1,9 @@
 import { Button, Field as ApsaraField } from "@raystack/apsara";
 import { Box, FileSpreadsheet, ListOrdered } from "lucide-react";
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
+import type { FileKey } from "../lib/agentFileSlots";
 
-export type FileKey = "stp" | "routing" | "bom";
+export type { FileKey } from "../lib/agentFileSlots";
 
 export interface FileSlotSpec {
   key: FileKey;

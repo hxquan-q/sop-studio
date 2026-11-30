@@ -13,6 +13,7 @@ import { Bot, Check, ChevronLeft, ChevronRight, Paperclip, Send, X } from "lucid
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { IngestUpload } from "../lib/api";
 import { parseCommand } from "../lib/agentCommands";
+import { classifySlot } from "../lib/agentFileSlots";
 import { currentStage, deriveStages, STAGE_LABEL, STAGE_ORDER, STAGE_OWNER, type StageId, type StageStatus } from "../lib/agentPipeline";
 import { buildTimeline, type TimelineItem } from "../lib/agentTimeline";
 import { FILE_SLOTS, type FileKey } from "../components/ingestForm";
@@ -46,14 +47,6 @@ const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
 };
 
 let attachmentSequence = 0;
-
-function classifySlot(file: File, existing: AgentFileAttachment[]): FileKey {
-  const lowerName = file.name.toLocaleLowerCase();
-  if (/\.(?:stp|step)$/i.test(lowerName)) return "stp";
-  if (/(?:bom|物料|明细)/i.test(file.name)) return "bom";
-  if (/(?:工艺|路线|routing|process)/i.test(file.name)) return "routing";
-  return FILE_SLOTS.find((slot) => !existing.some((attachment) => attachment.slot === slot.key))?.key ?? "stp";
-}
 
 function baseName(file: File): string {
   return file.name.replace(/\.[^.]+$/, "");
@@ -388,7 +381,7 @@ export function AgentChatView() {
     setAttachments((previous) => {
       let next = [...previous];
       for (const file of files) {
-        const slot = classifySlot(file, next);
+        const slot = classifySlot(file.name, next.map((attachment) => attachment.slot));
         next = next.filter((attachment) => attachment.slot !== slot);
         next.push({ id: `file-${Date.now()}-${++attachmentSequence}`, file, slot });
       }
