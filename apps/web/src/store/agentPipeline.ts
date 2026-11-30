@@ -38,7 +38,6 @@ export interface AgentPipelineState {
 
 let runToken = 0;
 let pollTimer: number | null = null;
-let jobPollTimer: number | null = null;
 
 function readSigner(): { pe: string; qe: string } {
   try {
@@ -65,33 +64,6 @@ function clearPollTimer() {
   if (pollTimer === null) return;
   window.clearTimeout(pollTimer);
   pollTimer = null;
-}
-
-function clearJobPollTimer() {
-  if (jobPollTimer === null) return;
-  window.clearTimeout(jobPollTimer);
-  jobPollTimer = null;
-}
-
-function scheduleJobPoll(token: number, jobId: string) {
-  if (token !== runToken) return;
-  const job = useWorkbenchStore.getState().job;
-  if (
-    job?.job_id !== jobId ||
-    !job.operations.some((operation) => operation.generation?.state === "queued" || operation.generation?.state === "running")
-  ) {
-    clearJobPollTimer();
-    return;
-  }
-  clearJobPollTimer();
-  jobPollTimer = window.setTimeout(() => {
-    jobPollTimer = null;
-    void (async () => {
-      if (token !== runToken) return;
-      await useWorkbenchStore.getState().refreshJob();
-      scheduleJobPoll(token, jobId);
-    })();
-  }, 1500);
 }
 
 function scheduleIngestPoll(token: number, ingestId: string) {
@@ -154,7 +126,6 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   start: async (upload) => {
     const token = ++runToken;
     clearPollTimer();
-    clearJobPollTimer();
     clearWorkbenchJob();
     set({
       ingestId: null,
@@ -245,11 +216,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       if (token !== runToken) return;
 
       set({ confirming: false });
-      try {
-        await useWorkbenchStore.getState().generateStream();
-      } finally {
-        scheduleJobPoll(token, jobId);
-      }
+      await useWorkbenchStore.getState().generateStream();
     } catch (error) {
       if (token === runToken) set({ confirming: false, error: errorMessage(error) });
       throw error;
@@ -293,7 +260,6 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   reset: () => {
     runToken += 1;
     clearPollTimer();
-    clearJobPollTimer();
     clearWorkbenchJob();
     set({
       ingestId: null,
