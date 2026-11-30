@@ -105,6 +105,14 @@ export interface AuditEvent {
   metadata?: Record<string, unknown>;
 }
 
+export interface ViewRenderPlan {
+  stp_path: string;
+  body_names: string[];
+  size: [number, number];
+  out_dir: string;
+  views: Record<string, OperationView>;
+}
+
 export interface StoredJobState {
   job_id: string;
   product_code: string;
@@ -116,6 +124,7 @@ export interface StoredJobState {
   views?: Map<string, Promise<string>>;
   /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
   view_pngs: Record<string, string>;
+  view_plan?: ViewRenderPlan;
   xlsx_path?: string;
   product_graph?: unknown;
   body_fingerprints?: Record<string, unknown>;
@@ -291,13 +300,38 @@ function restoreJob(persisted: PersistedJob): StoredJobState {
     }
     operations.set(op.slice.op_code, op);
   }
-  const views = new Map(Object.entries(persisted.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
+  const view_pngs = { ...(persisted.view_pngs ?? {}) };
+  for (const [code, png] of Object.entries(view_pngs)) {
+    if (!fs.existsSync(png)) {
+      delete view_pngs[code];
+    }
+  }
+  const views = new Map(Object.entries(view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
   return {
     ...persisted,
     operations,
+    view_pngs,
     views,
     audit: persisted.audit ?? [],
     updated_at: persisted.updated_at ?? new Date().toISOString(),
+  };
+}
+
+function createViewRenderPlan(
+  stpPath: string,
+  bodyNames: string[],
+  size: [number, number],
+  outDir: string,
+  views: ReadonlyMap<string, OperationView>,
+): ViewRenderPlan | undefined {
+  const highlightedViews = [...views].filter(([, view]) => view.highlight.length > 0);
+  if (!highlightedViews.length) return undefined;
+  return {
+    stp_path: stpPath,
+    body_names: bodyNames,
+    size,
+    out_dir: outDir,
+    views: Object.fromEntries(highlightedViews),
   };
 }
 
@@ -333,6 +367,7 @@ export async function buildOrchestratorServer(
   const ingests = new Map<string, IngestRecord>();
   const ingestControllers = new Map<string, AbortController>();
   const guardrail = new SOPStepPostGuardrail();
+  const ingestCfg = options.ingest;
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
   const dataRoot = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-"));
   const store = options.dataDir ? new JobStore(options.dataDir) : undefined;
@@ -370,10 +405,6 @@ export async function buildOrchestratorServer(
     createPiStepAgent(path.join(dataRoot, "pi"), {
       resolveModelCandidates: (task) => resolveTaskModels(task),
     });
-  for (const persisted of store?.loadAll() ?? []) {
-    const job = restoreJob(persisted as PersistedJob);
-    jobs.set(job.job_id, job);
-  }
   let closed = false;
   app.addHook("onClose", async () => {
     closed = true;
@@ -393,6 +424,65 @@ export async function buildOrchestratorServer(
       console.error(`Failed to persist ${context} for job ${job.job_id}:`, err);
     }
   };
+  const startViewRenders = (
+    job: StoredJobState,
+    plan: ViewRenderPlan,
+    opCodes: string[],
+  ): Map<string, Promise<string>> => {
+    const selectedViews = new Map(
+      opCodes.flatMap((opCode) => {
+        const view = plan.views[opCode];
+        return view?.highlight.length ? [[opCode, view] as const] : [];
+      }),
+    );
+    if (!selectedViews.size) return new Map();
+    if (!fs.existsSync(plan.stp_path)) {
+      console.error(`Cannot render station views for ${job.job_id}: STEP file is missing: ${plan.stp_path}`);
+      return new Map();
+    }
+    if (!ingestCfg) {
+      console.error(`Cannot render station views for ${job.job_id}: ingest configuration is unavailable`);
+      return new Map();
+    }
+    let renders: Map<string, Promise<string>>;
+    try {
+      renders = renderOperationViews(
+        ingestCfg.solidcraftBin,
+        plan.stp_path,
+        plan.body_names,
+        selectedViews,
+        plan.size,
+        plan.out_dir,
+      );
+    } catch (err) {
+      console.error(`Failed to start station view renders for ${job.job_id}:`, err);
+      return new Map();
+    }
+    const jobViews = new Map(job.views ?? []);
+    for (const [opCode, render] of renders) {
+      jobViews.set(opCode, render);
+      void render.then(
+        (png) => {
+          job.view_pngs[opCode] = png;
+          persistInBackground(job, `rendered view ${opCode}`);
+        },
+        (err) => {
+          console.error(`Failed to render station view ${job.job_id}/${opCode}:`, err);
+        },
+      );
+    }
+    job.views = jobViews;
+    return renders;
+  };
+  for (const persisted of store?.loadAll() ?? []) {
+    const job = restoreJob(persisted as PersistedJob);
+    jobs.set(job.job_id, job);
+    if (!job.view_plan) continue;
+    const missingViews = Object.keys(job.view_plan.views).filter((opCode) => !job.view_pngs[opCode]);
+    if (missingViews.length) {
+      startViewRenders(job, job.view_plan, missingViews);
+    }
+  }
 
   const appendAudit = (
     job: StoredJobState,
@@ -999,7 +1089,6 @@ export async function buildOrchestratorServer(
     return { job_id, operation_count: result.job.operations.size };
   });
 
-  const ingestCfg = options.ingest;
   if (ingestCfg) {
     await app.register(multipart, { limits: { fileSize: 500 * 1024 * 1024 } });
 
@@ -1210,22 +1299,18 @@ export async function buildOrchestratorServer(
         if (!result.ok) {
           return reply.code(result.status).send(result.body);
         }
-        if (views.size) {
-          const job = result.job;
-          job.views = renderOperationViews(
-            ingestCfg.solidcraftBin,
-            record.files.stp,
-            bodies,
-            views,
-            BACKDROP_SIZE_PX,
-            path.join(record.dir, "views", jobId),
-          );
-          for (const [opCode, render] of job.views) {
-            void render.then((png) => {
-              job.view_pngs[opCode] = png;
-              persistInBackground(job, `rendered view ${opCode}`);
-            }, () => {});
-          }
+        const job = result.job;
+        const viewPlan = createViewRenderPlan(
+          record.files.stp,
+          bodies.map((body) => body.name),
+          BACKDROP_SIZE_PX,
+          path.join(record.dir, "views", jobId),
+          views,
+        );
+        if (viewPlan) {
+          job.view_plan = viewPlan;
+          persist(job);
+          startViewRenders(job, viewPlan, Object.keys(viewPlan.views));
         }
         queueGeneration(result.job);
         return { job_id: jobId, operation_count: result.job.operations.size };
@@ -1352,29 +1437,21 @@ export async function buildOrchestratorServer(
         nextOp.signoff = oldOp.signoff ? structuredClone(oldOp.signoff) : undefined;
         nextOp.author = oldOp.author;
         nextOp.chat = structuredClone(oldOp.chat);
-        if (baseline.view_pngs[opCode]) revised.view_pngs[opCode] = baseline.view_pngs[opCode];
+        const savedView = baseline.view_pngs[opCode];
+        if (savedView && fs.existsSync(savedView)) revised.view_pngs[opCode] = savedView;
       }
       rescore(revised);
-      const preservedViews = new Map(Object.entries(revised.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
-      if (views.size) {
-        const renderedViews = renderOperationViews(
-          ingestCfg.solidcraftBin,
-          record.files.stp,
-          bodies,
-          views,
-          BACKDROP_SIZE_PX,
-          path.join(record.dir, "views", newJobId),
-        );
-        revised.views = new Map([...preservedViews, ...renderedViews]);
-        for (const [opCode, render] of renderedViews) {
-          void render.then((png) => {
-            revised.view_pngs[opCode] = png;
-            persistInBackground(revised, `rendered view ${opCode}`);
-          }, () => {});
-        }
-      } else {
-        revised.views = preservedViews;
-      }
+      revised.views = new Map(
+        Object.entries(revised.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]),
+      );
+      const viewPlan = createViewRenderPlan(
+        record.files.stp,
+        bodies.map((body) => body.name),
+        BACKDROP_SIZE_PX,
+        path.join(record.dir, "views", newJobId),
+        views,
+      );
+      if (viewPlan) revised.view_plan = viewPlan;
       appendAudit(revised, "ecn_applied", "local_user", report.revision_summary_line, undefined, {
         baseline_job_id: baseline.job_id,
         ecn_code: ecnCode,
@@ -1382,6 +1459,10 @@ export async function buildOrchestratorServer(
         preserved_op_codes: report.preserved_op_codes,
       });
       persist(revised);
+      if (viewPlan) {
+        const missingViews = Object.keys(viewPlan.views).filter((opCode) => !revised.view_pngs[opCode]);
+        startViewRenders(revised, viewPlan, missingViews);
+      }
       queueGeneration(revised);
       return {
         job_id: newJobId,
@@ -1432,7 +1513,12 @@ export async function buildOrchestratorServer(
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
     const render = job.views?.get(req.params.opCode);
-    const png = render ? await render : job.backdrop_png;
+    let png: string | undefined;
+    try {
+      png = render ? await render : job.backdrop_png;
+    } catch {
+      png = job.backdrop_png;
+    }
     if (!png) {
       return reply.code(404).send({ error: "VIEW_NOT_FOUND" });
     }
@@ -1768,8 +1854,41 @@ export async function buildOrchestratorServer(
           ambiguity_flag: st.slice.ambiguity_flag,
         }));
         const viewPngs = new Map(
-          await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
+          await Promise.all(
+            [...(job.views ?? [])].map(async ([opCode, render]) => {
+              try {
+                const png = await render;
+                return [opCode, fs.existsSync(png) ? png : undefined] as const;
+              } catch {
+                return [opCode, undefined] as const;
+              }
+            }),
+          ),
         );
+        const plannedViewCodes = Object.keys(job.view_plan?.views ?? {});
+        const retryCodes = plannedViewCodes.filter((opCode) => !viewPngs.get(opCode));
+        if (retryCodes.length && job.view_plan) {
+          const retryRenders = startViewRenders(job, job.view_plan, retryCodes);
+          const retryPngs = await Promise.all(
+            retryCodes.map(async (opCode) => {
+              const render = retryRenders.get(opCode) ?? job.views?.get(opCode);
+              if (!render) return [opCode, undefined] as const;
+              try {
+                const png = await render;
+                return [opCode, fs.existsSync(png) ? png : undefined] as const;
+              } catch {
+                return [opCode, undefined] as const;
+              }
+            }),
+          );
+          for (const [opCode, png] of retryPngs) {
+            viewPngs.set(opCode, png);
+          }
+          const failedCodes = retryCodes.filter((opCode) => !viewPngs.get(opCode));
+          if (failedCodes.length) {
+            return reply.code(409).send({ error: "VIEW_RENDER_FAILED", op_codes: failedCodes });
+          }
+        }
         await exportWorkbook(
           ingestCfg,
           {

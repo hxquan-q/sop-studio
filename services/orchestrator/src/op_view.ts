@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +46,19 @@ const MARGIN = 24;
 const MIN_CONTEXT = 0.35;
 /// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
 const RENDER_CONCURRENCY = 3;
+let activeRenders = 0;
+const waitingRenders: Array<() => void> = [];
+
+const acquireRenderSlot = () =>
+  activeRenders < RENDER_CONCURRENCY
+    ? (activeRenders++, Promise.resolve())
+    : new Promise<void>((resolve) => waitingRenders.push(resolve));
+
+const releaseRenderSlot = () => {
+  const next = waitingRenders.shift();
+  if (next) next();
+  else activeRenders--;
+};
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
@@ -168,13 +182,13 @@ export function planOperationView(
 export async function renderOperationView(
   solidcraftBin: string,
   stpPath: string,
-  bodies: EvalBody[],
+  bodyNames: string[],
   view: OperationView,
   [width, height]: [number, number],
   outPng: string,
 ): Promise<void> {
   const shown = new Set([...view.highlight, ...view.context]);
-  const hidden = bodies.map((b) => b.name).filter((n) => !shown.has(n));
+  const hidden = bodyNames.filter((name) => !shown.has(name));
   const scriptPath = `${outPng}.script.json`;
   fs.writeFileSync(
     scriptPath,
@@ -215,32 +229,21 @@ export async function renderOperationView(
 export function renderOperationViews(
   solidcraftBin: string,
   stpPath: string,
-  bodies: EvalBody[],
+  bodyNames: string[],
   views: ReadonlyMap<string, OperationView>,
   size: [number, number],
   outDir: string,
 ): Map<string, Promise<string>> {
   fs.mkdirSync(outDir, { recursive: true });
-  let active = 0;
-  const waiting: Array<() => void> = [];
-  const acquire = () =>
-    active < RENDER_CONCURRENCY ? (active++, Promise.resolve()) : new Promise<void>((resolve) => waiting.push(resolve));
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  };
   const renders = new Map<string, Promise<string>>();
-  let index = 0;
   for (const [opCode, view] of views) {
     if (!view.highlight.length) continue;
-    const outPng = path.join(outDir, `${++index}.png`);
-    const render = acquire()
-      .then(() => renderOperationView(solidcraftBin, stpPath, bodies, view, size, outPng))
+    const fileCode = createHash("sha256").update(opCode).digest("hex").slice(0, 16);
+    const outPng = path.join(outDir, `${fileCode}.png`);
+    const render = acquireRenderSlot()
+      .then(() => renderOperationView(solidcraftBin, stpPath, bodyNames, view, size, outPng))
       .then(() => outPng)
-      .finally(release);
-    // 取图或导出时才 await；先标记已处理，避免渲染失败在无人等待时触发 unhandledRejection 使进程退出。
-    render.catch(() => {});
+      .finally(releaseRenderSlot);
     renders.set(opCode, render);
   }
   return renders;
