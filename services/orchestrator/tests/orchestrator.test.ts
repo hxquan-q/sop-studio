@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -24,7 +25,7 @@ import {
   parseRoutingText,
   splitRoutingText,
 } from "../src/routing_parser";
-import { buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
+import { buildGenerationCacheKey, buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 import { JobStore } from "../src/job_store";
 import { createAgentTools, type AgentProposal } from "../src/agent_run";
@@ -63,6 +64,30 @@ const SAMPLE_SLICE: OperationSliceDto = {
   quality_flags: [],
   slice_sha256: "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f",
 };
+
+describe("generation cache key", () => {
+  it("keeps the legacy input shape when no retry snapshot exists", () => {
+    const input = {
+      sliceSha256: "slice-hash",
+      opName: "A06",
+      routing: { std: "STD-1", tools: [], mutual_checks: [], self_checks: [], notes: [], params: [] } as OperationRouting,
+      instructionsText: "装配螺杆。",
+      processSources: ["7±0.5 kgf.cm"],
+    };
+    const legacyKey = createHash("sha256")
+      .update(JSON.stringify([
+        input.sliceSha256,
+        input.opName,
+        input.routing,
+        input.instructionsText,
+        input.processSources,
+      ]))
+      .digest("hex");
+
+    expect(buildGenerationCacheKey(input)).toBe(legacyKey);
+    expect(buildGenerationCacheKey({ ...input, snapshot: "retry-snapshot" })).not.toBe(legacyKey);
+  });
+});
 
 describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () => {
   it("verifies @earendil-works/pi-coding-agent >= 1.0.0, disables bash, and enforces < 6000 token budget", async () => {

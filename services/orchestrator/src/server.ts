@@ -75,6 +75,25 @@ export interface EngineerSignoff {
 /// Station-sheet content that comes from the routing table rather than from the BOM/STEP slice.
 export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
 
+export function buildGenerationCacheKey(input: {
+  sliceSha256: string;
+  opName: string | undefined;
+  routing: OperationRouting | undefined;
+  instructionsText: string;
+  processSources: unknown;
+  snapshot?: string;
+}): string {
+  const values: unknown[] = [
+    input.sliceSha256,
+    input.opName,
+    input.routing,
+    input.instructionsText,
+    input.processSources,
+  ];
+  if (input.snapshot !== undefined) values.push(input.snapshot);
+  return createHash("sha256").update(JSON.stringify(values)).digest("hex");
+}
+
 /// 作业内容当前的出处：导入时的模板拼接、内置智能体生成、工程师手改（含采纳对话修改稿）。
 export type OperationAuthor = "template" | "agent" | "engineer";
 
@@ -572,23 +591,19 @@ export async function buildOrchestratorServer(
       callouts: st.candidate.callouts,
     });
   const SKIP = Symbol("skip");
-  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string, force = false) => {
+  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string) => {
     const st = job.operations.get(opCode)!;
     const engineerEditedSinceRetry = () =>
       engineerOwned(st) && (retrySnapshot === undefined || generationInputSnapshot(st) !== retrySnapshot);
     let draft = stepContext(st);
-    const cacheKey = createHash("sha256")
-      .update(
-        JSON.stringify([
-          st.slice.slice_sha256,
-          st.op_name,
-          st.routing,
-          draft.instructions_text,
-          processSpecSources(job.operations, opCode),
-          force ? randomUUID() : undefined,
-        ]),
-      )
-      .digest("hex");
+    const cacheKey = buildGenerationCacheKey({
+      sliceSha256: st.slice.slice_sha256,
+      opName: st.op_name,
+      routing: st.routing,
+      instructionsText: draft.instructions_text,
+      processSources: processSpecSources(job.operations, opCode),
+      snapshot: retrySnapshot,
+    });
     // 后台任务没有调用方等待，失败要记成工序状态而不是未处理的 rejection。
     try {
       const result = await scheduler.runSlice(
@@ -2050,7 +2065,7 @@ export async function buildOrchestratorServer(
       const retrySnapshot = generationInputSnapshot(op);
       op.generation = { state: "queued" };
       persist(job);
-      await generateOperation(job, proposal.op_code, retrySnapshot, true);
+      await generateOperation(job, proposal.op_code, retrySnapshot);
       return { proposal, operation: job.operations.get(proposal.op_code) };
     },
   );
