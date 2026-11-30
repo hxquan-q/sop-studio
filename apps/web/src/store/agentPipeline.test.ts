@@ -7,6 +7,8 @@ import type { RuntimeEndpoint } from "../lib/transport";
 import { useWorkbenchStore } from "./workbench";
 import { useAgentPipelineStore } from "./agentPipeline";
 
+const originalConfirmIngest = useWorkbenchStore.getState().confirmIngest;
+
 const endpoint: RuntimeEndpoint = {
   mode: "web-bs",
   httpBase: "/api/v1",
@@ -211,6 +213,7 @@ describe("agent pipeline store", () => {
 
   afterEach(() => {
     useAgentPipelineStore.getState().reset();
+    useWorkbenchStore.setState({ confirmIngest: originalConfirmIngest });
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
