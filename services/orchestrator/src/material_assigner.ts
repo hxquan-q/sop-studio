@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import { z } from "zod";
 import type { BomRow } from "./ingest";
-import { extractJsonArray, promptOnce, type RoutingStep } from "./routing_parser";
+import {
+  extractJsonArray,
+  promptWithCandidates,
+  type ResolveModelCandidates,
+  type RoutingStep,
+} from "./routing_parser";
 
 const SYSTEM_PROMPT =
   "你是装配工艺工程师。根据各工序的名称、作业内容和已用物料，把工艺路线没有引用的 BOM 物料各指派到最合理的一道工序。" +
@@ -58,9 +63,15 @@ export async function suggestMaterialOps(
   materials: UnreferencedMaterial[],
   steps: RoutingStep[],
   scratchDir: string,
+  resolveCandidates?: ResolveModelCandidates,
 ): Promise<MaterialAssignment[]> {
   fs.mkdirSync(scratchDir, { recursive: true });
-  const reply = await promptOnce(SYSTEM_PROMPT, assignPrompt(materials, steps), scratchDir);
+  const reply = await promptWithCandidates(
+    SYSTEM_PROMPT,
+    assignPrompt(materials, steps),
+    scratchDir,
+    resolveCandidates,
+  );
   const parsed = z.array(AssignmentSchema).parse(extractJsonArray(reply));
   const codes = new Set(materials.map((m) => m.code));
   const ops = new Set(steps.map((s) => s.op_code));

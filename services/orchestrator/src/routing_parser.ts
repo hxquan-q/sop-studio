@@ -8,6 +8,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 
+import type { ThinkingLevel } from "./app_settings";
+
 type SessionModel = NonNullable<Parameters<typeof createAgentSession>[0]>["model"];
 
 export interface PromptOnceOptions {
@@ -15,6 +17,7 @@ export interface PromptOnceOptions {
   model?: SessionModel;
   /// 模型目录必须和 model 来自同一个运行时，否则 provider 认证可能对不上。
   modelRuntime?: ModelRuntime;
+  thinkingLevel?: ThinkingLevel;
   /// 助手回复的增量文本，用于 SSE 逐字输出。
   onDelta?: (delta: string) => void;
   signal?: AbortSignal;
@@ -136,6 +139,7 @@ export async function promptOnce(
     sessionManager: SessionManager.inMemory(scratchDir),
     ...(opts.model ? { model: opts.model } : {}),
     ...(opts.modelRuntime ? { modelRuntime: opts.modelRuntime } : {}),
+    ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
   });
   const unsubscribe = opts.onDelta
     ? session.subscribe((event) => {
@@ -157,9 +161,53 @@ export async function promptOnce(
   }
 }
 
+export type ResolveModelCandidates = () => Promise<
+  Array<{ model: SessionModel; runtime: ModelRuntime; thinkingLevel?: ThinkingLevel }>
+>;
+
+/// 按候选顺序调用模型；主模型失败且尚未触发中止时自动回退到下一个备用模型。
+export async function promptWithCandidates(
+  systemPrompt: string,
+  prompt: string,
+  scratchDir: string,
+  resolveCandidates?: ResolveModelCandidates,
+  opts: Omit<PromptOnceOptions, "model" | "modelRuntime"> = {},
+): Promise<string> {
+  const candidates = (await resolveCandidates?.()) ?? [];
+  if (candidates.length === 0) {
+    return promptOnce(systemPrompt, prompt, scratchDir, opts);
+  }
+  let lastErr: unknown;
+  for (const candidate of candidates) {
+    let emitted = false;
+    try {
+      return await promptOnce(systemPrompt, prompt, scratchDir, {
+        ...opts,
+        model: candidate.model,
+        modelRuntime: candidate.runtime,
+        ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
+        onDelta: opts.onDelta
+          ? (delta) => {
+              emitted = true;
+              opts.onDelta?.(delta);
+            }
+          : undefined,
+      });
+    } catch (err) {
+      if (opts.signal?.aborted || emitted) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 /// The model sees only routing text (never the BOM or STEP tree).
-async function parseChunk(chunk: RoutingChunk, scratchDir: string): Promise<RoutingStep[]> {
-  const reply = await promptOnce(SYSTEM_PROMPT, chunkPrompt(chunk), scratchDir);
+async function parseChunk(
+  chunk: RoutingChunk,
+  scratchDir: string,
+  resolveCandidates?: ResolveModelCandidates,
+): Promise<RoutingStep[]> {
+  const reply = await promptWithCandidates(SYSTEM_PROMPT, chunkPrompt(chunk), scratchDir, resolveCandidates);
   return z.array(RoutingStepSchema).parse(extractJsonArray(reply));
 }
 
@@ -179,7 +227,11 @@ function mergeByOpCode(parts: RoutingStep[][]): RoutingStep[] {
   return [...merged.values()];
 }
 
-export async function parseRoutingText(text: string, scratchDir: string): Promise<RoutingStep[]> {
+export async function parseRoutingText(
+  text: string,
+  scratchDir: string,
+  resolveCandidates?: ResolveModelCandidates,
+): Promise<RoutingStep[]> {
   fs.mkdirSync(scratchDir, { recursive: true });
   const chunks = splitRoutingText(text);
   const results: RoutingStep[][] = new Array(chunks.length);
@@ -187,7 +239,7 @@ export async function parseRoutingText(text: string, scratchDir: string): Promis
   const worker = async () => {
     while (next < chunks.length) {
       const idx = next++;
-      results[idx] = await parseChunk(chunks[idx]!, scratchDir);
+      results[idx] = await parseChunk(chunks[idx]!, scratchDir, resolveCandidates);
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));

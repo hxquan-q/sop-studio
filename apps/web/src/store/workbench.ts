@@ -2,14 +2,19 @@ import { create } from "zustand";
 import {
   ApiError,
   createApiClient,
+  type AgentChannelDto,
   type ApiClient,
   type CalloutPlacementDto,
+  type ChannelModelEntry,
+  type ChannelProtocol,
+  type ChannelUpsertInput,
   type ChatMessage,
   type JobDetail,
   type ModelTestResult,
   type ModelsResponse,
   type ReleasePackage,
   type RoutingStep,
+  type RoutingUpdateInput,
   type StoredOperationState,
 } from "../lib/api";
 import { resolveRuntimeEndpoint, type RuntimeEndpoint } from "../lib/transport";
@@ -49,6 +54,16 @@ export interface WorkbenchState {
   release: () => Promise<ReleaseOutcome>;
   loadModels: (refresh?: boolean) => Promise<void>;
   saveDefaultModel: (provider: string, model: string) => Promise<void>;
+  saveModelRouting: (input: RoutingUpdateInput) => Promise<void>;
+  createChannel: (input: ChannelUpsertInput) => Promise<AgentChannelDto>;
+  updateChannel: (id: string, input: ChannelUpsertInput) => Promise<AgentChannelDto>;
+  deleteChannel: (id: string) => Promise<void>;
+  fetchChannelModels: (input: {
+    channelId?: string;
+    protocol: ChannelProtocol;
+    baseUrl: string;
+    apiKey?: string;
+  }) => Promise<ChannelModelEntry[]>;
   testModel: (provider: string, model: string) => Promise<ModelTestResult>;
   operation: (opCode: string) => StoredOperationState | undefined;
 }
@@ -243,6 +258,68 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadModels();
+  },
+
+  saveModelRouting: async (input) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      const res = await api.updateModelRouting(input);
+      set({ models: res.models });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+  },
+
+  createChannel: async (input) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      const res = await api.createChannel(input);
+      set({ models: res.models });
+      return res.channel;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+  },
+
+  updateChannel: async (id, input) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      const res = await api.updateChannel(id, input);
+      set({ models: res.models });
+      return res.channel;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+  },
+
+  deleteChannel: async (id) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      const res = await api.deleteChannel(id);
+      set({ models: res.models });
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
+  },
+
+  fetchChannelModels: async (input) => {
+    const { api } = get();
+    if (!api) throw new Error("runtime transport is not ready");
+    try {
+      const res = await api.fetchChannelModels(input);
+      return res.models;
+    } catch (e) {
+      set({ error: errorMessage(e) });
+      throw e;
+    }
   },
 
   testModel: async (provider, model) => {

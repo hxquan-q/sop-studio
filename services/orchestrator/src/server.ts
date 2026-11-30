@@ -37,8 +37,23 @@ import {
   type StepContext,
 } from "./step_agent";
 import { JobStore } from "./job_store";
-import { appSettingsPath, readAppSettings, writeAppSettings } from "./app_settings";
-import { listModels, resolveConfiguredModel } from "./models";
+import {
+  readAppSettings,
+  writeAppSettings,
+  type AgentChannel,
+  type AgentTaskKind,
+  type ChannelProtocol,
+  type ModelRef,
+  type ThinkingLevel,
+} from "./app_settings";
+import {
+  CHANNEL_PRESETS,
+  fetchRemoteChannelModels,
+  listModels,
+  resolveModelCandidates,
+  syncChannelsToRuntime,
+  toChannelDto,
+} from "./models";
 
 export interface EngineerSignoff {
   process_engineer?: string;
@@ -282,7 +297,7 @@ export async function buildOrchestratorServer(
 
   // 模型目录只读本机 Pi 的配置，不访问网络；失败后清掉缓存，下次请求可重试。
   let runtimePromise: Promise<ModelRuntime> | undefined;
-  const getModelRuntime = (refresh = false): Promise<ModelRuntime> => {
+  const getModelRuntime = async (refresh = false): Promise<ModelRuntime> => {
     if (refresh) runtimePromise = undefined;
     if (!runtimePromise) {
       runtimePromise = ModelRuntime.create().catch((err) => {
@@ -290,19 +305,25 @@ export async function buildOrchestratorServer(
         throw err;
       });
     }
-    return runtimePromise;
+    const runtime = await runtimePromise;
+    syncChannelsToRuntime(runtime, readAppSettings(dataRoot).channels ?? []);
+    return runtime;
   };
-  // 设置里的模型无效或没有认证时返回 undefined，Pi 退回自己的默认模型。
-  const resolveStepModel = async () => {
+  const resolveTaskModels = async (task: AgentTaskKind) => {
     try {
-      return resolveConfiguredModel(await getModelRuntime(), readAppSettings(dataRoot));
+      const runtime = await getModelRuntime();
+      return resolveModelCandidates(runtime, readAppSettings(dataRoot), task);
     } catch (err) {
       console.warn(`model settings unavailable: ${err instanceof Error ? err.message : String(err)}`);
-      return undefined;
+      return [];
     }
   };
 
-  const agent = options.agent ?? createPiStepAgent(path.join(dataRoot, "pi"), { resolveModel: resolveStepModel });
+  const agent =
+    options.agent ??
+    createPiStepAgent(path.join(dataRoot, "pi"), {
+      resolveModelCandidates: (task) => resolveTaskModels(task),
+    });
   for (const persisted of store?.loadAll() ?? []) {
     const job = restoreJob(persisted as PersistedJob);
     jobs.set(job.job_id, job);
@@ -561,6 +582,244 @@ export async function buildOrchestratorServer(
     return { default: { provider, model } };
   });
 
+  const ChannelModelSchema = z.object({
+    id: z.string().trim().min(1),
+    name: z.string().trim().optional(),
+    contextWindow: z.number().int().positive().optional(),
+    maxTokens: z.number().int().positive().optional(),
+    reasoning: z.boolean().optional(),
+  });
+
+  const ChannelInputSchema = z.object({
+    id: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/).optional(),
+    name: z.string().trim().min(1).max(80),
+    protocol: z.enum(["openai-completions", "openai-responses", "anthropic-messages"]),
+    baseUrl: z.string().trim().url(),
+    apiKey: z.string().optional(),
+    enabled: z.boolean().default(true),
+    models: z.array(ChannelModelSchema).default([]),
+    headers: z.record(z.string(), z.string()).optional(),
+  });
+
+  const ModelRefSchema = z.object({
+    provider: z.string().trim().min(1),
+    model: z.string().trim().min(1),
+    thinkingLevel: z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]).optional(),
+  });
+
+  const RoutingBodySchema = z.object({
+    default: ModelRefSchema.nullable().optional(),
+    fallback: ModelRefSchema.nullable().optional(),
+    taskRoutes: z
+      .object({
+        routing: ModelRefSchema.nullable().optional(),
+        material_assign: ModelRefSchema.nullable().optional(),
+        step_author: ModelRefSchema.nullable().optional(),
+        step_chat: ModelRefSchema.nullable().optional(),
+      })
+      .optional(),
+  });
+
+  app.get("/api/v1/channels", async () => {
+    const settings = readAppSettings(dataRoot);
+    return {
+      channels: (settings.channels ?? []).map(toChannelDto),
+      presets: CHANNEL_PRESETS,
+      default:
+        settings.defaultProvider && settings.defaultModel
+          ? {
+              provider: settings.defaultProvider,
+              model: settings.defaultModel,
+              ...(settings.defaultThinkingLevel ? { thinkingLevel: settings.defaultThinkingLevel } : {}),
+            }
+          : null,
+      fallback:
+        settings.fallbackProvider && settings.fallbackModel
+          ? { provider: settings.fallbackProvider, model: settings.fallbackModel }
+          : null,
+      taskRoutes: settings.taskRoutes ?? {},
+    };
+  });
+
+  app.post("/api/v1/channels", async (req, reply) => {
+    const parsed = ChannelInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_CHANNEL",
+        code: "INVALID_CHANNEL",
+        message: parsed.error.issues[0]?.message ?? "渠道配置无效",
+      });
+    }
+    const settings = readAppSettings(dataRoot);
+    const channels = [...(settings.channels ?? [])];
+    const id = parsed.data.id ?? `ch-${randomUUID().slice(0, 8)}`;
+    if (channels.some((c) => c.id === id)) {
+      return reply.code(409).send({ error: "CHANNEL_ID_EXISTS", code: "CHANNEL_ID_EXISTS" });
+    }
+    const channel: AgentChannel = {
+      id,
+      name: parsed.data.name,
+      protocol: parsed.data.protocol,
+      baseUrl: parsed.data.baseUrl,
+      ...(parsed.data.apiKey?.trim() ? { apiKey: parsed.data.apiKey.trim() } : {}),
+      enabled: parsed.data.enabled,
+      models: parsed.data.models,
+      ...(parsed.data.headers && Object.keys(parsed.data.headers).length > 0 ? { headers: parsed.data.headers } : {}),
+    };
+    channels.push(channel);
+    const nextSettings = writeAppSettings(dataRoot, { ...settings, channels });
+    const runtime = await getModelRuntime();
+    return { channel: toChannelDto(channel), models: listModels(runtime, nextSettings) };
+  });
+
+  app.put<{ Params: { id: string } }>("/api/v1/channels/:id", async (req, reply) => {
+    const parsed = ChannelInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_CHANNEL",
+        code: "INVALID_CHANNEL",
+        message: parsed.error.issues[0]?.message ?? "渠道配置无效",
+      });
+    }
+    const settings = readAppSettings(dataRoot);
+    const channels = [...(settings.channels ?? [])];
+    const idx = channels.findIndex((c) => c.id === req.params.id);
+    if (idx < 0) {
+      return reply.code(404).send({ error: "CHANNEL_NOT_FOUND", code: "CHANNEL_NOT_FOUND" });
+    }
+    const existing = channels[idx]!;
+    // 未传 apiKey 字段时保留已存密钥；显式传空字符串则清空密钥。
+    const nextKey = parsed.data.apiKey === undefined ? existing.apiKey : parsed.data.apiKey.trim() || undefined;
+    const updated: AgentChannel = {
+      id: existing.id,
+      name: parsed.data.name,
+      protocol: parsed.data.protocol,
+      baseUrl: parsed.data.baseUrl,
+      ...(nextKey ? { apiKey: nextKey } : {}),
+      enabled: parsed.data.enabled,
+      models: parsed.data.models,
+      ...(parsed.data.headers && Object.keys(parsed.data.headers).length > 0 ? { headers: parsed.data.headers } : {}),
+    };
+    channels[idx] = updated;
+    const nextSettings = writeAppSettings(dataRoot, { ...settings, channels });
+    const runtime = await getModelRuntime();
+    return { channel: toChannelDto(updated), models: listModels(runtime, nextSettings) };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/v1/channels/:id", async (req, reply) => {
+    const settings = readAppSettings(dataRoot);
+    const channels = settings.channels ?? [];
+    if (!channels.some((c) => c.id === req.params.id)) {
+      return reply.code(404).send({ error: "CHANNEL_NOT_FOUND", code: "CHANNEL_NOT_FOUND" });
+    }
+    const remaining = channels.filter((c) => c.id !== req.params.id);
+    const nextTaskRoutes: Partial<Record<AgentTaskKind, ModelRef>> = {};
+    for (const [k, ref] of Object.entries(settings.taskRoutes ?? {})) {
+      if (ref && ref.provider !== req.params.id) {
+        nextTaskRoutes[k as AgentTaskKind] = ref;
+      }
+    }
+    const nextSettings = writeAppSettings(dataRoot, {
+      ...settings,
+      channels: remaining,
+      ...(settings.defaultProvider === req.params.id
+        ? { defaultProvider: undefined, defaultModel: undefined, defaultThinkingLevel: undefined }
+        : {}),
+      ...(settings.fallbackProvider === req.params.id
+        ? { fallbackProvider: undefined, fallbackModel: undefined }
+        : {}),
+      taskRoutes: Object.keys(nextTaskRoutes).length > 0 ? nextTaskRoutes : undefined,
+    });
+    const runtime = await getModelRuntime();
+    return { deleted: req.params.id, models: listModels(runtime, nextSettings) };
+  });
+
+  app.post<{
+    Body: {
+      channelId?: unknown;
+      protocol?: unknown;
+      baseUrl?: unknown;
+      apiKey?: unknown;
+      headers?: unknown;
+    };
+  }>("/api/v1/channels/fetch-models", async (req, reply) => {
+    const channelId = typeof req.body.channelId === "string" ? req.body.channelId.trim() : "";
+    const stored = channelId ? (readAppSettings(dataRoot).channels ?? []).find((c) => c.id === channelId) : undefined;
+    const protocol = (typeof req.body.protocol === "string" ? req.body.protocol : stored?.protocol) as
+      | ChannelProtocol
+      | undefined;
+    const baseUrl = typeof req.body.baseUrl === "string" ? req.body.baseUrl.trim() : stored?.baseUrl ?? "";
+    const apiKey = typeof req.body.apiKey === "string" ? req.body.apiKey.trim() || stored?.apiKey : stored?.apiKey;
+    const headers =
+      req.body.headers && typeof req.body.headers === "object" && !Array.isArray(req.body.headers)
+        ? (req.body.headers as Record<string, string>)
+        : stored?.headers;
+
+    if (!protocol || !baseUrl) {
+      return reply.code(400).send({ error: "INVALID_CHANNEL", code: "INVALID_CHANNEL", message: "缺少协议或 Base URL" });
+    }
+    try {
+      const models = await fetchRemoteChannelModels({ protocol, baseUrl, apiKey, headers });
+      return { models };
+    } catch (err) {
+      return reply.code(502).send({
+        error: "FETCH_MODELS_FAILED",
+        code: "FETCH_MODELS_FAILED",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.put("/api/v1/models/routing", async (req, reply) => {
+    const parsed = RoutingBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_MODEL_SELECTION",
+        code: "INVALID_MODEL_SELECTION",
+        message: parsed.error.issues[0]?.message ?? "路由配置无效",
+      });
+    }
+    const runtime = await getModelRuntime();
+    const checkRef = (ref: ModelRef | null | undefined) => !ref || Boolean(runtime.getModel(ref.provider, ref.model));
+    const { default: def, fallback, taskRoutes } = parsed.data;
+    if (
+      !checkRef(def) ||
+      !checkRef(fallback) ||
+      !checkRef(taskRoutes?.routing) ||
+      !checkRef(taskRoutes?.material_assign) ||
+      !checkRef(taskRoutes?.step_author) ||
+      !checkRef(taskRoutes?.step_chat)
+    ) {
+      return reply.code(404).send({ error: "MODEL_NOT_FOUND", code: "MODEL_NOT_FOUND" });
+    }
+    const prev = readAppSettings(dataRoot);
+    const nextTaskRoutes: Partial<Record<AgentTaskKind, ModelRef>> = { ...(prev.taskRoutes ?? {}) };
+    if (taskRoutes) {
+      for (const key of ["routing", "material_assign", "step_author", "step_chat"] as const) {
+        if (key in taskRoutes) {
+          const val = taskRoutes[key];
+          if (val) nextTaskRoutes[key] = val;
+          else delete nextTaskRoutes[key];
+        }
+      }
+    }
+    const nextSettings = writeAppSettings(dataRoot, {
+      ...prev,
+      ...(def !== undefined
+        ? {
+            defaultProvider: def?.provider,
+            defaultModel: def?.model,
+            defaultThinkingLevel: def?.thinkingLevel as ThinkingLevel | undefined,
+          }
+        : {}),
+      ...(fallback !== undefined
+        ? { fallbackProvider: fallback?.provider, fallbackModel: fallback?.model }
+        : {}),
+      taskRoutes: Object.keys(nextTaskRoutes).length > 0 ? nextTaskRoutes : undefined,
+    });
+    return { models: listModels(runtime, nextSettings) };
+  });
+
   app.post<{ Body: { provider?: unknown; model?: unknown } }>("/api/v1/models/test", async (req, reply) => {
     const provider = typeof req.body.provider === "string" ? req.body.provider.trim() : "";
     const modelId = typeof req.body.model === "string" ? req.body.model.trim() : "";
@@ -665,7 +924,7 @@ export async function buildOrchestratorServer(
         stages: { bom: { state: "running" }, routing: { state: "running" }, model: { state: "running" } },
       };
       ingests.set(ingestId, record);
-      void runIngestPipeline(ingestCfg, record);
+      void runIngestPipeline(ingestCfg, record, () => resolveTaskModels("routing"));
       return { ingest_id: ingestId };
     });
 
@@ -709,7 +968,11 @@ export async function buildOrchestratorServer(
         if (materials.length === 0) {
           return { assignments: [] };
         }
-        return { assignments: await suggestMaterialOps(materials, parsed.data, path.join(record.dir, "pi")) };
+        return {
+          assignments: await suggestMaterialOps(materials, parsed.data, path.join(record.dir, "pi"), () =>
+            resolveTaskModels("material_assign"),
+          ),
+        };
       },
     );
 
