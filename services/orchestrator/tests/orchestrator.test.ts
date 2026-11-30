@@ -498,6 +498,78 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     await restarted.close();
   });
 
+  it("requeues failed operations through generate but does not queue completed operations", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-retry-generate-"));
+    let shouldFail = true;
+    const agent: StepAgent = {
+      author: async () => {
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-retry-generate");
+
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 1 });
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-generate")).op.generation.state).toBe("failed"));
+
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-retry-generate/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 1 });
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-generate")).op.generation.state).toBe("done"));
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 0 });
+    await app.close();
+  });
+
+  it("requeues failed operations through generate/stream but does not queue completed operations", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-retry-stream-"));
+    let shouldFail = true;
+    const agent: StepAgent = {
+      author: async () => {
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-retry-stream");
+    const url = "/api/v1/jobs/job-retry-stream/generate/stream";
+
+    const first = await app.inject({ method: "POST", url, headers });
+    expect(first.statusCode).toBe(200);
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-stream")).op.generation.state).toBe("failed"));
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-retry-stream/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    const retried = await app.inject({ method: "POST", url, headers });
+    expect(retried.statusCode).toBe(200);
+    expect(retried.payload).toContain('"queued":["A06★"]');
+    expect((await getOp(app, "job-retry-stream")).op.generation.state).toBe("done");
+    const completed = await app.inject({ method: "POST", url, headers });
+    expect(completed.payload).toContain('"queued":[]');
+    await app.close();
+  });
+
   it("lets an engineer edit made during generation win and marks interrupted generation as failed", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
     let release!: () => void;

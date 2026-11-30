@@ -249,6 +249,9 @@ export function computeReleaseBlockers(job: StoredJobState): string[] {
     if (st.generation?.state === "queued" || st.generation?.state === "running") {
       blockers.push(`${opCode}: agent generation in progress`);
     }
+    if (st.generation?.state === "failed") {
+      blockers.push(`${opCode}: agent generation failed`);
+    }
     if (st.slice.ambiguity_flag) {
       blockers.push(`${opCode}: unresolved ambiguity_flag`);
     }
@@ -514,7 +517,13 @@ export async function buildOrchestratorServer(
 
   const queueGeneration = (job: StoredJobState): string[] => {
     const codes = [...job.operations]
-      .filter(([, st]) => !engineerOwned(st) && st.generation?.state !== "queued" && st.generation?.state !== "running")
+      .filter(
+        ([, st]) =>
+          !engineerOwned(st) &&
+          st.generation?.state !== "queued" &&
+          st.generation?.state !== "running" &&
+          st.generation?.state !== "done",
+      )
       .map(([code]) => code);
     for (const code of codes) {
       job.operations.get(code)!.generation = { state: "queued" };
