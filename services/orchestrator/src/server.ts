@@ -156,6 +156,7 @@ export interface ServerBuildOptions {
   /// 默认用内置 Pi；测试注入替身。
   agent?: StepAgent;
   agentRunner?: typeof runAgentTurn;
+  scheduler?: MasterScheduler;
 }
 
 interface JobMeta {
@@ -385,7 +386,7 @@ export async function buildOrchestratorServer(
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
   const dataRoot = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-"));
   const store = options.dataDir ? new JobStore(options.dataDir) : undefined;
-  const scheduler = new MasterScheduler({
+  const scheduler = options.scheduler ?? new MasterScheduler({
     cacheDbPath: path.join(dataRoot, "step_cache.sqlite"),
     scratchRoot: path.join(dataRoot, "steps"),
   });
@@ -2048,6 +2049,7 @@ export async function buildOrchestratorServer(
       updateStoredApprovalPart(job, proposal);
       op.signoff = undefined;
       const retrySnapshot = generationInputSnapshot(op);
+      op.generation = { state: "queued" };
       persist(job);
       await generateOperation(job, proposal.op_code, retrySnapshot, true);
       return { proposal, operation: job.operations.get(proposal.op_code) };

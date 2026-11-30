@@ -612,6 +612,96 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
+  it("blocks export while an accepted regeneration waits for a scheduler slot", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-queued-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-queued-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    operation.signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    store.save("job-agent-queued-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "queued-regenerate-proposal": {
+          id: "queued-regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const scheduler = new MasterScheduler({
+      cacheDbPath: path.join(dataDir, "busy-cache.sqlite"),
+      scratchRoot: path.join(dataDir, "busy-steps"),
+      maxConcurrency: 1,
+    });
+    let releaseBusy!: () => void;
+    const busyGate = new Promise<void>((resolve) => { releaseBusy = resolve; });
+    let markBusy!: () => void;
+    const busyStarted = new Promise<void>((resolve) => { markBusy = resolve; });
+    const busyRun = scheduler.runSlice(
+      SAMPLE_SLICE,
+      async () => {
+        markBusy();
+        await busyGate;
+        throw new Error("release busy scheduler slot");
+      },
+      { cacheKey: "busy" },
+    ).catch(() => undefined);
+    await busyStarted;
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      scheduler,
+      agent: {
+        author: async () => GOOD_A06_TEXT,
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accept = app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-queued-regenerate/agent/proposals/queued-regenerate-proposal/accept",
+      headers,
+    });
+    try {
+      const job = await app.inject({
+        method: "GET",
+        url: "/api/v1/jobs/job-agent-queued-regenerate",
+        headers,
+      });
+      expect(job.json().operations[0].generation.state).toBe("queued");
+      const exported = await app.inject({
+        method: "POST",
+        url: "/api/v1/jobs/job-agent-queued-regenerate/export",
+        headers,
+      });
+      expect(exported.statusCode).toBe(409);
+      expect(exported.json().blockers).toContain(`${SAMPLE_SLICE.op_code}: agent generation in progress`);
+    } finally {
+      releaseBusy();
+      await busyRun;
+      await accept;
+      await app.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("streams a fake revision tool call, persists its approval, and accepts it once", async () => {
     const jobId = "job-agent-http-proposal";
     const agentRunner: NonNullable<ServerBuildOptions["agentRunner"]> = async (options) => {
