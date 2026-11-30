@@ -20,6 +20,7 @@ import {
   BACKDROP_SIZE_PX,
   BomConservationError,
   compileOperations,
+  computeEcnDiff,
   exportWorkbook,
   runIngestPipeline,
   type IngestConfig,
@@ -92,6 +93,16 @@ export interface StoredOperationState {
   chat: ChatMessage[];
   op_name?: string;
   routing?: OperationRouting;
+  routing_steps?: string[];
+}
+
+export interface AuditEvent {
+  at: string;
+  actor: string;
+  action: string;
+  op_code?: string;
+  detail?: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface StoredJobState {
@@ -106,6 +117,10 @@ export interface StoredJobState {
   /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
   view_pngs: Record<string, string>;
   xlsx_path?: string;
+  product_graph?: unknown;
+  body_fingerprints?: Record<string, unknown>;
+  audit: AuditEvent[];
+  updated_at: string;
 }
 
 type PersistedJob = Omit<StoredJobState, "operations" | "views"> & { operations: StoredOperationState[] };
@@ -126,6 +141,8 @@ interface JobMeta {
   bom_version: string;
   ecn_code?: string;
   backdrop_png?: string;
+  product_graph?: unknown;
+  body_fingerprints?: Record<string, unknown>;
 }
 
 interface OperationSeed {
@@ -151,6 +168,17 @@ function isPathSegment(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(value) && !value.endsWith(".");
 }
 
+function canonicalJson(value: unknown): string {
+  const sortValue = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sortValue);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, val]) => [k, sortValue(val)]));
+    }
+    return v;
+  };
+  return JSON.stringify(sortValue(value));
+}
+
 function invalidIdentifier(field: string) {
   return {
     error: "INVALID_IDENTIFIER",
@@ -162,7 +190,7 @@ function invalidIdentifier(field: string) {
 
 const PAGE_CODE = /^(.+)-(\d+)$/;
 
-type PageContent = Pick<StoredOperationState, "op_name" | "candidate" | "routing">;
+type PageContent = Pick<StoredOperationState, "op_name" | "candidate" | "routing" | "routing_steps">;
 
 /// SOP 一道工序排不下时分页（T05-1、T05-2），续页常只剩工具表，受控工艺值写在同名的前页上。
 export function processSpecSources(operations: ReadonlyMap<string, PageContent>, opCode: string): string[] {
@@ -254,7 +282,13 @@ function restoreJob(persisted: PersistedJob): StoredJobState {
     operations.set(op.slice.op_code, op);
   }
   const views = new Map(Object.entries(persisted.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
-  return { ...persisted, operations, views };
+  return {
+    ...persisted,
+    operations,
+    views,
+    audit: persisted.audit ?? [],
+    updated_at: persisted.updated_at ?? new Date().toISOString(),
+  };
 }
 
 function stepContext(st: StoredOperationState): StepContext {
@@ -285,6 +319,7 @@ export async function buildOrchestratorServer(
   });
 
   const jobs = new Map<string, StoredJobState>();
+  const exportingJobs = new Set<string>();
   const ingests = new Map<string, IngestRecord>();
   const guardrail = new SOPStepPostGuardrail();
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
@@ -337,7 +372,20 @@ export async function buildOrchestratorServer(
 
   // 关闭后仍在途的后台生成不再写已关闭的库。
   const persist = (job: StoredJobState) => {
+    job.updated_at = new Date().toISOString();
     if (!closed) store?.save(job.job_id, serializeJob(job));
+  };
+
+  const appendAudit = (
+    job: StoredJobState,
+    action: string,
+    actor = "local_user",
+    detail?: string,
+    opCode?: string,
+    metadata?: Record<string, unknown>,
+  ) => {
+    job.audit.push({ at: new Date().toISOString(), actor, action, detail, op_code: opCode, metadata });
+    if (job.audit.length > 1000) job.audit.splice(0, job.audit.length - 1000);
   };
 
   // 续页的 G2 引用前页内容，前页改动后同名续页的结论随之变化。
@@ -505,6 +553,7 @@ export async function buildOrchestratorServer(
         candidate: synthesizeDefaultCandidate(slice, seed.routingSteps, seed.view),
         op_name: seed.op_name,
         routing: seed.routing,
+        routing_steps: [...(seed.routingSteps ?? [])],
       });
     }
     const opMap = new Map<string, StoredOperationState>();
@@ -516,7 +565,14 @@ export async function buildOrchestratorServer(
         chat: [],
       });
     }
-    const job: StoredJobState = { ...meta, operations: opMap, view_pngs: {} };
+    const job: StoredJobState = {
+      ...meta,
+      operations: opMap,
+      view_pngs: {},
+      audit: [],
+      updated_at: new Date().toISOString(),
+    };
+    appendAudit(job, "job_created", "local_user", `创建作业 ${meta.job_id}`);
     jobs.set(meta.job_id, job);
     persist(job);
     return { ok: true, job };
@@ -1016,8 +1072,10 @@ export async function buildOrchestratorServer(
           seen.add(step.op_code);
         }
         let slices: OperationSliceDto[];
+        let compiled: Awaited<ReturnType<typeof compileOperations>>;
         try {
-          slices = (await compileOperations(ingestCfg, record, steps)) as OperationSliceDto[];
+          compiled = await compileOperations(ingestCfg, record, steps);
+          slices = compiled.operations as OperationSliceDto[];
         } catch (err) {
           if (err instanceof BomConservationError) {
             return reply.code(422).send({ error: "BOM_CONSERVATION", code: "BOM_CONSERVATION", message: err.message });
@@ -1037,6 +1095,8 @@ export async function buildOrchestratorServer(
             product_code: record.product_code,
             bom_version: record.bom_version,
             backdrop_png: record.backdrop_png,
+            product_graph: compiled.graph,
+            body_fingerprints: compiled.body_fingerprints,
           },
           slices.map((slice) => {
             const step = byCode.get(slice.op_code)!;
@@ -1074,7 +1134,179 @@ export async function buildOrchestratorServer(
         return { job_id: jobId, operation_count: result.job.operations.size };
       },
     );
+    app.post<{
+      Params: { jobId: string };
+      Body: { ingest_id?: string; new_job_id?: string; ecn_code?: string; routing_steps?: unknown };
+    }>("/api/v1/jobs/:jobId/ecn/apply", async (req, reply) => {
+      const baseline = jobs.get(req.params.jobId);
+      if (!baseline) return reply.code(404).send({ error: "JOB_NOT_FOUND" });
+      if (!baseline.product_graph || !baseline.body_fingerprints) {
+        return reply.code(409).send({ error: "BASELINE_GRAPH_MISSING", code: "BASELINE_GRAPH_MISSING" });
+      }
+      const record = ingests.get(req.body.ingest_id ?? "");
+      if (!record) return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+      const newJobId = (req.body.new_job_id ?? "").trim();
+      const ecnCode = (req.body.ecn_code ?? "").trim() || undefined;
+      const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
+      if (!newJobId || !parsed.success) {
+        return reply.code(400).send({ error: "INVALID_ECN_APPLY", code: "INVALID_ECN_APPLY" });
+      }
+      if (!isPathSegment(newJobId)) return reply.code(400).send(invalidIdentifier("new_job_id"));
+      if (jobs.has(newJobId)) return reply.code(409).send({ error: "JOB_EXISTS", code: "JOB_EXISTS" });
+      if (record.stages.bom.state !== "done" || record.stages.model.state === "running") {
+        return reply.code(409).send({ error: "INGEST_NOT_READY", code: "INGEST_NOT_READY" });
+      }
+
+      let compiled: Awaited<ReturnType<typeof compileOperations>>;
+      try {
+        compiled = await compileOperations(ingestCfg, record, parsed.data, ecnCode);
+      } catch (err) {
+        if (err instanceof BomConservationError) {
+          return reply.code(422).send({ error: "BOM_CONSERVATION", code: "BOM_CONSERVATION", message: err.message });
+        }
+        throw err;
+      }
+      const signedOperations = Object.fromEntries(
+        [...baseline.operations.entries()]
+          .filter(([, op]) => op.signoff?.process_engineer)
+          .map(([code, op]) => [code, op.signoff!.process_engineer!]),
+      );
+      const report = (await computeEcnDiff(ingestCfg, path.join(record.dir, "ecn"), {
+        baseline_graph: baseline.product_graph,
+        revised_graph: compiled.graph,
+        baseline_fingerprints: baseline.body_fingerprints,
+        revised_fingerprints: compiled.body_fingerprints,
+        signed_operations: signedOperations,
+      })) as {
+        stale_op_codes: string[];
+        preserved_op_codes: string[];
+        preserved_signoffs: Record<string, string>;
+        unaffected_cache_hit_rate: number;
+        revision_summary_line: string;
+      };
+      const preserved = new Set(report.preserved_op_codes);
+      const stale = new Set(report.stale_op_codes);
+      const slices = compiled.operations as OperationSliceDto[];
+      const bodies: EvalBody[] = record.eval_path
+        ? (JSON.parse(fs.readFileSync(record.eval_path, "utf8")) as { bodies: EvalBody[] }).bodies
+        : [];
+      const views = new Map<string, OperationView>(
+        bodies.length && slices.length
+          ? slices.filter((s) => stale.has(s.op_code)).map((slice) => [slice.op_code, planOperationView(bodies, slice, BACKDROP_SIZE_PX)])
+          : [],
+      );
+      const byCode = new Map(parsed.data.map((s) => [s.op_code, s]));
+      for (const step of parsed.data) {
+        const opCode = step.op_code;
+        if (!preserved.has(opCode)) continue;
+        const oldOp = baseline.operations.get(opCode);
+        const oldFingerprint = canonicalJson({ routing: oldOp?.routing ?? null, routing_steps: oldOp?.routing_steps ?? null });
+        const nextFingerprint = canonicalJson({
+          routing: {
+            std: step.std,
+            tools: step.tools,
+            mutual_checks: step.mutual_checks,
+            self_checks: step.self_checks,
+            notes: step.notes,
+            params: step.params,
+          },
+          routing_steps: step.steps,
+        });
+        if (!oldOp || oldFingerprint !== nextFingerprint) {
+          preserved.delete(opCode);
+          stale.add(opCode);
+        }
+      }
+      report.stale_op_codes = [...stale];
+      report.preserved_op_codes = [...preserved];
+      for (const opCode of report.stale_op_codes) delete report.preserved_signoffs[opCode];
+      const comparableCount = slices.filter((slice) => baseline.operations.has(slice.op_code)).length;
+      report.unaffected_cache_hit_rate = comparableCount === 0 ? 1 : preserved.size / comparableCount;
+
+      const created = createJob(
+        {
+          job_id: newJobId,
+          product_code: record.product_code,
+          bom_version: record.bom_version,
+          ecn_code: ecnCode,
+          backdrop_png: record.backdrop_png,
+          product_graph: compiled.graph,
+          body_fingerprints: compiled.body_fingerprints,
+        },
+        slices.map((slice) => {
+          const step = byCode.get(slice.op_code)!;
+          const { std, tools, mutual_checks, self_checks, notes, params } = step;
+          return {
+            slice,
+            op_name: step.op_name,
+            routing: { std, tools, mutual_checks, self_checks, notes, params },
+            routingSteps: step.steps,
+            view: views.get(slice.op_code),
+          };
+        }),
+      );
+      if (!created.ok) return reply.code(created.status).send(created.body);
+      const revised = created.job;
+      for (const [opCode, nextOp] of revised.operations) {
+        const oldOp = baseline.operations.get(opCode);
+        if (!oldOp || !preserved.has(opCode)) continue;
+        nextOp.candidate = structuredClone(oldOp.candidate);
+        nextOp.scorecard = structuredClone(oldOp.scorecard);
+        nextOp.signoff = oldOp.signoff ? structuredClone(oldOp.signoff) : undefined;
+        nextOp.author = oldOp.author;
+        nextOp.chat = structuredClone(oldOp.chat);
+        if (baseline.view_pngs[opCode]) revised.view_pngs[opCode] = baseline.view_pngs[opCode];
+      }
+      rescore(revised);
+      const preservedViews = new Map(Object.entries(revised.view_pngs).map(([code, png]) => [code, Promise.resolve(png)]));
+      if (views.size) {
+        const renderedViews = renderOperationViews(
+          ingestCfg.solidcraftBin,
+          record.files.stp,
+          bodies,
+          views,
+          BACKDROP_SIZE_PX,
+          path.join(record.dir, "views", newJobId),
+        );
+        revised.views = new Map([...preservedViews, ...renderedViews]);
+        for (const [opCode, render] of renderedViews) {
+          void render.then((png) => {
+            revised.view_pngs[opCode] = png;
+            persist(revised);
+          }, () => {});
+        }
+      } else {
+        revised.views = preservedViews;
+      }
+      appendAudit(revised, "ecn_applied", "local_user", report.revision_summary_line, undefined, {
+        baseline_job_id: baseline.job_id,
+        ecn_code: ecnCode,
+        stale_op_codes: report.stale_op_codes,
+        preserved_op_codes: report.preserved_op_codes,
+      });
+      persist(revised);
+      queueGeneration(revised);
+      return {
+        job_id: newJobId,
+        operation_count: revised.operations.size,
+        diff: report,
+      };
+    });
   }
+
+  app.get("/api/v1/jobs", async () => ({
+    jobs: [...jobs.values()]
+      .map((job) => ({
+        job_id: job.job_id,
+        product_code: job.product_code,
+        bom_version: job.bom_version,
+        ecn_code: job.ecn_code,
+        operation_count: job.operations.size,
+        blocker_count: computeReleaseBlockers(job).length,
+        updated_at: job.updated_at,
+      }))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
+  }));
 
   app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
@@ -1085,9 +1317,12 @@ export async function buildOrchestratorServer(
       job_id: job.job_id,
       product_code: job.product_code,
       bom_version: job.bom_version,
+      ecn_code: job.ecn_code,
+      updated_at: job.updated_at,
       has_backdrop: Boolean(job.backdrop_png || job.views?.size),
       blockers: computeReleaseBlockers(job),
       operations: Array.from(job.operations.values()),
+      audit: job.audit,
     };
   });
 
@@ -1206,17 +1441,24 @@ export async function buildOrchestratorServer(
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
     }
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+    }
     // Any content change invalidates the sign-off: a signature must not predate the
     // text and callouts it was given for.
+    const changed: string[] = [];
     if (typeof req.body.instructions_text === "string") {
       opState.candidate.instructions_text = req.body.instructions_text;
       opState.author = "engineer";
       opState.signoff = undefined;
+      changed.push("instructions");
     }
     if (Array.isArray(req.body.callouts)) {
       opState.candidate.callouts = req.body.callouts;
       opState.signoff = undefined;
+      changed.push("callouts");
     }
+    if (changed.length) appendAudit(job, "operation_edited", "engineer", `修改 ${changed.join("+")}`, opCode);
     rescore(job);
     if (!opState.scorecard.allPassed) {
       if (!opState.slice.quality_flags.includes("MANUAL_EDIT_GUARDRAIL_FAIL")) {
@@ -1241,6 +1483,7 @@ export async function buildOrchestratorServer(
       process_engineer: string;
       quality_engineer: string;
       clear_flags?: boolean;
+      clear_flags_reason?: string;
     };
   }>("/api/v1/jobs/:jobId/operations/:opCode/signoff", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
@@ -1253,6 +1496,9 @@ export async function buildOrchestratorServer(
     if (!opState) {
       return reply.code(404).send({ error: "OP_NOT_FOUND" });
     }
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+    }
     const pe = (req.body.process_engineer || "").trim();
     const qe = (req.body.quality_engineer || "").trim();
     if (!pe || !qe) {
@@ -1261,15 +1507,22 @@ export async function buildOrchestratorServer(
     if (opState.generation?.state === "queued" || opState.generation?.state === "running") {
       return reply.code(409).send({ error: "GENERATION_IN_PROGRESS", code: "GENERATION_IN_PROGRESS" });
     }
+    const clearReason = (req.body.clear_flags_reason ?? "").trim();
     if (req.body.clear_flags) {
+      const hadFlags = opState.slice.ambiguity_flag || opState.slice.quality_flags.length > 0;
+      if (hadFlags && !clearReason) {
+        return reply.code(400).send({ error: "CLEAR_FLAGS_REASON_REQUIRED", code: "CLEAR_FLAGS_REASON_REQUIRED" });
+      }
       opState.slice.ambiguity_flag = false;
       opState.slice.quality_flags = [];
+      if (hadFlags) appendAudit(job, "quality_flags_cleared", qe, clearReason, opCode);
     }
     opState.signoff = {
       process_engineer: pe,
       quality_engineer: qe,
       signed_at: new Date().toISOString(),
     };
+    appendAudit(job, "operation_signed", `${pe}/${qe}`, "双人签核", opCode);
     persist(job);
     return { op_code: opCode, signoff: opState.signoff };
   });
@@ -1389,43 +1642,93 @@ export async function buildOrchestratorServer(
         blockers,
       });
     }
-    const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
-    if (ingestCfg) {
-      const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
-      const viewPngs = new Map(
-        await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
-      );
-      await exportWorkbook(
-        ingestCfg,
-        {
+    if (exportingJobs.has(job.job_id)) {
+      return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+    }
+    exportingJobs.add(job.job_id);
+    try {
+      const xlsxFilename = `${job.product_code}_SOP_${job.bom_version}.xlsx`;
+      if (ingestCfg) {
+        const outPath = path.join(ingestCfg.workDir, "exports", job.job_id, xlsxFilename);
+        const operationSnapshots = Array.from(job.operations.values()).map((st) => ({
+          op_code: st.slice.op_code,
+          sheet_name: st.slice.sheet_name,
+          op_name: st.op_name ?? st.slice.sheet_name,
+          is_critical_star: st.slice.is_critical_star,
+          active_parts: structuredClone(st.slice.active_parts),
+          routing: st.routing ? structuredClone(st.routing) : undefined,
+          instructions_text: st.candidate.instructions_text,
+          callouts: structuredClone(st.candidate.callouts),
+          signoff: st.signoff ? structuredClone(st.signoff) : undefined,
+          slice_sha256: st.slice.slice_sha256,
+          quality_flags: [...st.slice.quality_flags],
+          ambiguity_flag: st.slice.ambiguity_flag,
+        }));
+        const viewPngs = new Map(
+          await Promise.all([...(job.views ?? [])].map(async ([opCode, render]) => [opCode, await render] as const)),
+        );
+        await exportWorkbook(
+          ingestCfg,
+          {
+            product_code: job.product_code,
+            bom_version: job.bom_version,
+            backdrop_png: job.backdrop_png,
+            canvas: BACKDROP_SIZE_PX,
+            operations: operationSnapshots.map((st) => ({
+              op_code: st.op_code,
+              sheet_name: st.sheet_name,
+              op_name: st.op_name,
+              is_critical_star: st.is_critical_star,
+              active_parts: st.active_parts,
+              routing: st.routing,
+              instructions_text: st.instructions_text,
+              callouts: st.callouts,
+              view_png: viewPngs.get(st.op_code),
+              signoff: st.signoff,
+            })),
+          },
+          outPath,
+        );
+        job.xlsx_path = outPath;
+        const sha256 = createHash("sha256").update(fs.readFileSync(outPath)).digest("hex");
+        const releasedAt = new Date().toISOString();
+        const manifest = {
+          job_id: job.job_id,
           product_code: job.product_code,
           bom_version: job.bom_version,
-          backdrop_png: job.backdrop_png,
-          canvas: BACKDROP_SIZE_PX,
-          operations: Array.from(job.operations.values()).map((st) => ({
-            op_code: st.slice.op_code,
-            sheet_name: st.slice.sheet_name,
-            op_name: st.op_name ?? st.slice.sheet_name,
-            is_critical_star: st.slice.is_critical_star,
-            active_parts: st.slice.active_parts,
-            routing: st.routing,
-            instructions_text: st.candidate.instructions_text,
-            callouts: st.candidate.callouts,
-            view_png: viewPngs.get(st.slice.op_code),
-            signoff: st.signoff,
+          ecn_code: job.ecn_code,
+          xlsx_filename: xlsxFilename,
+          sha256,
+          released_at: releasedAt,
+          operations: operationSnapshots.map((op) => ({
+            op_code: op.op_code,
+            slice_sha256: op.slice_sha256,
+            signoff: op.signoff,
+            quality_flags: op.quality_flags,
+            ambiguity_flag: op.ambiguity_flag,
           })),
-        },
-        outPath,
-      );
-      job.xlsx_path = outPath;
-      persist(job);
+        };
+        fs.writeFileSync(`${outPath}.manifest.json`, JSON.stringify(manifest, null, 2));
+        appendAudit(job, "job_exported", "local_user", `导出 ${xlsxFilename}`, undefined, { sha256 });
+        persist(job);
+        return {
+          status: "released",
+          job_id: job.job_id,
+          xlsx_filename: xlsxFilename,
+          sha256,
+          released_at: releasedAt,
+          download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
+        };
+      }
+      return {
+        status: "released",
+        job_id: job.job_id,
+        xlsx_filename: xlsxFilename,
+        download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
+      };
+    } finally {
+      exportingJobs.delete(job.job_id);
     }
-    return {
-      status: "released",
-      job_id: job.job_id,
-      xlsx_filename: xlsxFilename,
-      download_url: job.xlsx_path ? `/api/v1/jobs/${encodeURIComponent(job.job_id)}/download` : undefined,
-    };
   });
 
   app.get<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/download", async (req, reply) => {

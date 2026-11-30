@@ -12,6 +12,7 @@ from product_graph.models import (
 from product_graph.persistence import ProductGraphStore
 from product_graph.reconciler import (
     BomConservationError,
+    _load_xls_bom_rows,
     reconcile_bom_step_routing,
     reconcile_zx1149_real_dataset,
 )
@@ -161,12 +162,43 @@ def test_bom_multiset_drift_rejected():
         )
 
 
+def test_synthetic_xls_bom_parser_skips_obsolete_and_nonpositive_rows(tmp_path: Path):
+    import xlwt
+
+    xls_path = tmp_path / "synthetic_bom.xls"
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("生产物料清单")
+    struck_font = xlwt.Font()
+    struck_font.struck_out = True
+    struck_style = xlwt.XFStyle()
+    struck_style.font = struck_font
+
+    def write_row(row: int, values: list[object], struck: bool = False) -> None:
+        for col, value in enumerate(values):
+            sheet.write(row, col, value, struck_style if struck else xlwt.Style.default_style)
+
+    write_row(3, ["序号", "物料编码", "物料名称", "", "数量", "单位"])
+    write_row(4, ["1", "SYN1001", "合成腔体 SGR8.000.0001", "", 1, "PC"])
+    write_row(5, ["2", "SYN2001", "合成螺钉 M2.5x6", "", 4, "PCS"])
+    write_row(6, ["3", "SYN9000", "ECN 作废物料", "", 9, "PCS"], struck=True)
+    write_row(7, ["4", "SYN9001", "零数量物料", "", 0, "PCS"])
+    book.save(str(xls_path))
+
+    rows = _load_xls_bom_rows(xls_path)
+    assert rows == [
+        {"part_code": "SYN1001", "bom_name": "合成腔体 SGR8.000.0001", "qty": 1.0, "unit": "PC", "bom_sheet": "生产物料清单"},
+        {"part_code": "SYN2001", "bom_name": "合成螺钉 M2.5x6", "qty": 4.0, "unit": "PCS", "bom_sheet": "生产物料清单"},
+    ]
+
+
 def test_sqlite_persistence_and_real_zx1149_dataset(tmp_path: Path):
-    xls_path = Path(r"D:\stp\bom\ZX-1149KM生产物料清单_V1.01.xls")
-    eval_path = Path(r"D:\stp\stp\ZX-1149_eval.json")
-    proc_path = Path(r"D:\stp\stp\process_1149.json")
+    import os
+
+    xls_path = Path(os.environ.get("SOP_ZX1149_BOM_XLS", r"D:\stp\bom\ZX-1149KM生产物料清单_V1.01.xls"))
+    eval_path = Path(os.environ.get("SOP_ZX1149_EVAL_JSON", r"D:\stp\stp\ZX-1149_eval.json"))
+    proc_path = Path(os.environ.get("SOP_ZX1149_PROCESS_JSON", r"D:\stp\stp\process_1149.json"))
     if not (xls_path.exists() and eval_path.exists() and proc_path.exists()):
-        pytest.skip("Real ZX-1149 dataset not present on this machine")
+        pytest.skip("Optional real ZX-1149 dataset paths are not configured")
 
     graph = reconcile_zx1149_real_dataset(
         bom_xls_path=xls_path,

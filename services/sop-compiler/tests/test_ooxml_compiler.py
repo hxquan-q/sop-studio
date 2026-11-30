@@ -4,8 +4,6 @@ from pathlib import Path
 import shutil
 import ezdxf
 from PIL import Image, ImageDraw
-import pytest
-
 from ooxml_compiler.callout_solver import (
     AnchorSpec,
     compute_callout_adj,
@@ -96,16 +94,26 @@ def test_four_quadrant_monotonic_rail_solver_guarantees_zero_crossings():
 
 
 def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp_path: Path):
-    real_v101 = Path(r"D:\stp\sop\ZX-1149KM_SGR.R.104.2545ZD（镀铜）_作业指导书_V1.01.xlsx")
-    if not real_v101.exists():
-        pytest.skip("Benchmark V1.01 SOP template not found")
+    import xlsxwriter
+
+    source_xlsx = tmp_path / "synthetic_shape_reference.xlsx"
+    workbook = xlsxwriter.Workbook(source_xlsx)
+    worksheet = workbook.add_worksheet("A06")
+    for idx in range(6):
+        worksheet.insert_textbox(
+            idx * 3,
+            1,
+            f"合成既有形状 {idx + 1}",
+            {"width": 120, "height": 32},
+        )
+    workbook.close()
 
     work_xlsx = tmp_path / "injected_v107.xlsx"
-    shutil.copy2(real_v101, work_xlsx)
+    shutil.copy2(source_xlsx, work_xlsx)
 
     before_counts = count_workbook_drawing_shapes(work_xlsx)
     total_before = sum(before_counts.values())
-    assert total_before > 500
+    assert total_before == 6
 
     comp_png = tmp_path / "step_a06.png"
     Image.new("RGB", (1200, 900), (255, 255, 255)).save(comp_png)

@@ -1,4 +1,4 @@
-import { Button, Callout, Input, Table, TextArea, toastManager, Tooltip } from "@raystack/apsara";
+import { Button, Input, Table, TextArea, toastManager } from "@raystack/apsara";
 import { ChevronDown, ChevronRight, CircleCheck, CircleX, Download, Flag, Layers, Lock, PenLine, Search, Star } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
@@ -27,13 +27,7 @@ function GateCell({ gate, verdict }: { gate: { key: GateKey; label: string }; ve
   ) : (
     <CircleX className="gate-icon gate-fail" size={20} strokeWidth={1.6} aria-label={label} />
   );
-  if (verdict.reasons.length === 0) return icon;
-  return (
-    <Tooltip>
-      <Tooltip.Trigger className="gate-trigger">{icon}</Tooltip.Trigger>
-      <Tooltip.Content>{uniqueReasons(verdict).join("；")}</Tooltip.Content>
-    </Tooltip>
-  );
+  return icon;
 }
 
 function uniqueReasons(verdict: GateVerdict): string[] {
@@ -56,6 +50,7 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
   const signoff = useWorkbenchStore((s) => s.signoff);
   const [pe, setPe] = useState(op.signoff?.process_engineer ?? "");
   const [qe, setQe] = useState(op.signoff?.quality_engineer ?? "");
+  const [clearReason, setClearReason] = useState("");
   const [busy, setBusy] = useState(false);
   const ready = pe.trim() !== "" && qe.trim() !== "";
 
@@ -63,9 +58,8 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
     e.preventDefault();
     setBusy(true);
     try {
-      await signoff(op.slice.op_code, pe.trim(), qe.trim(), true);
+      await signoff(op.slice.op_code, pe.trim(), qe.trim(), true, clearReason.trim() || undefined);
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -83,6 +77,13 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
         <span className="signoff-title">质量工程师</span>
         <Input size="small" placeholder="请输入姓名" value={qe} onChange={(e) => setQe(e.target.value)} />
       </label>
+      {(op.slice.ambiguity_flag || op.slice.quality_flags.length > 0) && (
+        <label className="signoff-row">
+          <span className="signoff-role">原因</span>
+          <span className="signoff-title">清除质量标记</span>
+          <Input size="small" placeholder="必填：说明处理依据" value={clearReason} onChange={(e) => setClearReason(e.target.value)} />
+        </label>
+      )}
       <Button
         type="submit"
         variant="outline"
@@ -97,7 +98,7 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
       {op.signoff ? (
         <p className="hint">
           已签：工艺 {op.signoff.process_engineer ?? "—"} / 质量 {op.signoff.quality_engineer ?? "—"} ·{" "}
-          <span className="mono">{op.signoff.signed_at}</span>
+          <span className="mono">{op.signoff.signed_at.slice(0, 16).replace("T", " ")}</span>
         </p>
       ) : null}
     </form>
@@ -123,7 +124,6 @@ function InstructionsEditor({ op }: { op: StoredOperationState }) {
     try {
       await updateInstructions(op.slice.op_code, text);
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -181,9 +181,9 @@ function OperationDetail({ op }: { op: StoredOperationState }) {
       </section>
       <section className="op-detail-col">
         <h4 className="field-label">
-          会签{op.slice.is_critical_star ? <span className="field-note">（<StarMark /> 工位双人会签）</span> : null}
+          会签
         </h4>
-        {op.slice.is_critical_star ? <SignoffForm op={op} /> : <p className="hint">非关键工位，无需会签。</p>}
+        {op.slice.is_critical_star ? <SignoffForm op={op} /> : null}
       </section>
       <section className="op-detail-col">
         <h4 className="field-label">工步说明</h4>
@@ -212,7 +212,6 @@ export function ReviewView() {
     try {
       await release();
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -262,7 +261,6 @@ export function ReviewView() {
     <div className="page">
       <header className="page-head">
         <h1 className="page-title">审核放行</h1>
-        <p className="page-subtitle">G1–G4 全部通过、标记已消除、★ 工位双人会签后才能导出</p>
       </header>
 
       <div className="review-summary">
@@ -287,13 +285,14 @@ export function ReviewView() {
       </div>
 
       {lastRelease?.status === "released" ? (
-        <Callout type="success" className="release-result">
+        <div className="status-panel status-success release-result">
           <div className="release-body">
             <span>
               已生成放行包：
               <span className="mono">
                 {lastRelease.package.xlsx_filename}
               </span>
+              {lastRelease.package.sha256 ? <span className="mono"> · SHA-256 {lastRelease.package.sha256.slice(0, 12)}…</span> : null}
             </span>
             {lastRelease.package.download_url ? (
               <Button
@@ -310,17 +309,17 @@ export function ReviewView() {
               </Button>
             ) : null}
           </div>
-        </Callout>
+        </div>
       ) : null}
       {lastRelease?.status === "blocked" ? (
-        <Callout type="alert" className="release-result">
+        <div className="status-panel status-danger release-result" role="alert">
           <strong>放行门禁锁定，未导出（HTTP 409）</strong>
           <ul className="blocker-list">
             {lastRelease.blockers.map((b) => (
               <li key={b}>{translateBlocker(b)}</li>
             ))}
           </ul>
-        </Callout>
+        </div>
       ) : null}
 
       <div className="review-toolbar">
@@ -351,7 +350,7 @@ export function ReviewView() {
               <Table.Head className="col-expand" aria-label="展开" />
               <Table.Head>工步</Table.Head>
               {GATES.map((g) => (
-                <Table.Head key={g.key} className="col-gate" title={g.label}>
+                <Table.Head key={g.key} className="col-gate">
                   {g.key}
                 </Table.Head>
               ))}
@@ -417,6 +416,26 @@ export function ReviewView() {
         </Table>
         {rows.length === 0 ? <p className="table-empty">没有符合条件的工步</p> : null}
       </div>
+
+      <section className="card">
+        <header className="card-head card-head-rule">
+          <h2 className="card-title">审计追踪</h2>
+          <span className="text-muted">{job.audit.length} 条记录</span>
+        </header>
+        {job.audit.length === 0 ? (
+          <p className="hint">还没有审计记录。</p>
+        ) : (
+          <ul className="audit-list">
+            {job.audit.slice(-8).reverse().map((a, idx) => (
+              <li key={`${a.at}-${idx}`}>
+                <span className="mono">{a.at.slice(0, 19).replace("T", " ")}</span>
+                <span className="audit-name">{a.action}{a.op_code ? ` · ${a.op_code}` : ""}</span>
+                <span>{a.actor}{a.detail ? `：${a.detail}` : ""}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }

@@ -127,7 +127,6 @@ function UniverSheet({ opCode }: { opCode: string }) {
       appliedTextRef.current = text;
       toastManager.add({ title: "工步说明已保存并重新校验", type: "success" });
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setSaving(false);
     }
@@ -140,7 +139,6 @@ function UniverSheet({ opCode }: { opCode: string }) {
       </header>
       <div ref={containerRef} className="sheet-mount" />
       <footer className="card-foot">
-        <span className="hint">双击单元格编辑，工步说明位于 A4:A8 合并区。</span>
         <Button variant="outline" color="neutral" leadingIcon={<PencilLine size={16} />} loading={saving} onClick={() => void save()}>
           保存工步说明
         </Button>
@@ -247,7 +245,6 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
       await updateCallouts(opCode, callouts);
       if (!useWorkbenchStore.getState().error) toastManager.add({ title: "标注已保存并重新校验", type: "success" });
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setSaving(false);
     }
@@ -405,9 +402,7 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
             <span>x {readout.emu.x} EMU</span>
             <span>y {readout.emu.y} EMU</span>
           </>
-        ) : (
-          <span className="hint">拖动标注框调整位置；选中后显示 adj 与 EMU 读数。虚线框为本工步新装零件。</span>
-        )}
+        ) : null}
       </footer>
     </section>
   );
@@ -546,9 +541,7 @@ export function StudioView() {
           type: "success",
         }),
       )
-      .catch(() => {
-        // the store surfaced the failure on its error channel
-      });
+      .catch(() => undefined);
   }
 
   return (
@@ -633,7 +626,6 @@ export function StudioView() {
                   <h2 className="card-title">
                     <Spinner size={1} /> 智能体正在编写
                   </h2>
-                  <span className="hint">逐字输出，完成后自动写入工步表</span>
                 </header>
                 <pre className="live-draft-text">
                   {generationDraft}
