@@ -144,8 +144,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const job = await api.getJob(jobId);
       if (seq !== loadSeq) return; // a newer load superseded this response
+      const clearRelease = get().jobId !== jobId;
       writeCurrentJobId(jobId);
-      set({ job, jobId, loading: false });
+      set({ job, jobId, loading: false, ...(clearRelease ? { lastRelease: null } : {}) });
     } catch (e) {
       if (seq !== loadSeq) return;
       if (e instanceof ApiError && e.status === 404 && readCurrentJobId() === jobId) {

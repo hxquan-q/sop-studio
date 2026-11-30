@@ -588,6 +588,11 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
   const release = useAgentPipelineStore((state) => state.release);
   const [busy, setBusy] = useState(false);
   const [downloadError, setDownloadError] = useState("");
+  const releasedOutcome =
+    outcome?.status === "released" &&
+    (!outcome.package.job_id || outcome.package.job_id === job?.job_id)
+      ? outcome
+      : null;
 
   async function runRelease() {
     setBusy(true);
@@ -601,13 +606,13 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
   }
 
   async function download() {
-    if (!api || outcome?.status !== "released") return;
-    const path = outcome.package.download_url ?? `/jobs/${encodeURIComponent(outcome.package.job_id)}/download`;
+    if (!api || !releasedOutcome) return;
+    const path = releasedOutcome.package.download_url ?? `/jobs/${encodeURIComponent(releasedOutcome.package.job_id)}/download`;
     try {
       const href = URL.createObjectURL(await api.fetchBlob(path));
       const link = document.createElement("a");
       link.href = href;
-      link.download = outcome.package.xlsx_filename;
+      link.download = releasedOutcome.package.xlsx_filename;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(href), 0);
     } catch (error) {
@@ -635,7 +640,7 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
       ) : null}
       {downloadError ? <div className="status-panel status-danger agent-message" role="status">{downloadError}</div> : null}
       <div className="agent-release-actions">
-        {outcome?.status === "released" ? (
+        {releasedOutcome ? (
           <>
             <Badge variant="success" icon={<CircleCheck size={14} />}>已放行</Badge>
             <Button

@@ -128,6 +128,22 @@ describe("workbench job session persistence", () => {
     expect(useWorkbenchStore.getState().error).toBeNull();
   });
 
+  it("clears a prior release on a job switch but keeps it on same-job refresh", async () => {
+    mockFetch();
+    await useWorkbenchStore.getState().boot();
+    const released = {
+      status: "released" as const,
+      package: { status: "released" as const, job_id: jobPayload.job_id, xlsx_filename: "release.xlsx" },
+    };
+    useWorkbenchStore.setState({ jobId: jobPayload.job_id, lastRelease: released });
+    await useWorkbenchStore.getState().loadJob(jobPayload.job_id);
+    expect(useWorkbenchStore.getState().lastRelease).toEqual(released);
+
+    useWorkbenchStore.setState({ jobId: "OTHER-JOB", lastRelease: released });
+    await useWorkbenchStore.getState().loadJob(jobPayload.job_id);
+    expect(useWorkbenchStore.getState().lastRelease).toBeNull();
+  });
+
   it("forgets the saved job when the server no longer has it", async () => {
     sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
     mockFetch(404);
