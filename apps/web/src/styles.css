@@ -3583,6 +3583,9 @@ button.agent-chat-job-item { cursor: pointer; }
 .agent-chat-card-head { margin-bottom: 12px; }
 .agent-chat-card-head h2,.agent-chat-signers h2 { margin: 0; font-size: 14px; font-weight: 650; }
 .agent-chat-card-actions { justify-content: flex-end; margin-top: 12px; }
+.agent-highlight-op-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; }
+.agent-highlight-op-option { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--sop-line); border-radius: 8px; }
+.agent-highlight-op-option input { accent-color: var(--sop-accent); }
 .agent-chat-import-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .agent-chat-import-slots { display: grid; gap: 6px; margin-top: 14px; }
 
@@ -4206,11 +4209,19 @@ button.agent-job-item { cursor: pointer; }
   overflow: hidden;
 }
 
+.main:has(.agent-chat-page) > .topbar {
+  flex: 0 0 var(--sop-topbar-h);
+}
+
 .content:has(.agent-chat-page) {
   flex: 1;
   height: auto;
   min-height: 0;
   overflow: hidden;
+}
+
+.main:has(.agent-chat-page) > .content {
+  flex: 1 1 0;
 }
 
 .agent-chat-page,
