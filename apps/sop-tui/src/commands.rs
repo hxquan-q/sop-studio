@@ -5,7 +5,7 @@ pub enum SlashCommand {
     ProbeMcp,
     LoadJob(String),
     GenerateSop,
-    Signoff { pe: String, qe: String },
+    Signoff { pe: String, qe: String, reason: Option<String> },
     Release,
     RefreshModels,
     TestModel { provider: String, model: String },
@@ -42,10 +42,18 @@ pub fn parse_input(raw: &str) -> Option<SlashCommand> {
         "/job" if !rest.is_empty() => Some(SlashCommand::LoadJob(rest.to_string())),
         "/gen" | "/generate" => Some(SlashCommand::GenerateSop),
         "/sign" | "/signoff" => {
-            let mut args = rest.split_whitespace();
-            let pe = args.next()?.to_string();
-            let qe = args.next()?.to_string();
-            Some(SlashCommand::Signoff { pe, qe })
+            let mut args = rest.splitn(3, char::is_whitespace);
+            let pe = args.next()?.trim().to_string();
+            let qe = args.next()?.trim().to_string();
+            if pe.is_empty() || qe.is_empty() {
+                return Some(SlashCommand::Help);
+            }
+            let reason = args
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(SlashCommand::Signoff { pe, qe, reason })
         }
         "/release" => Some(SlashCommand::Release),
         "/models" | "/channels" => Some(SlashCommand::RefreshModels),
@@ -95,10 +103,11 @@ mod tests {
         );
         assert_eq!(parse_input("/gen"), Some(SlashCommand::GenerateSop));
         assert_eq!(
-            parse_input("/sign 张工 李工"),
+            parse_input("/sign 张工 李工 已复核公差"),
             Some(SlashCommand::Signoff {
                 pe: "张工".to_string(),
                 qe: "李工".to_string(),
+                reason: Some("已复核公差".to_string()),
             })
         );
         assert_eq!(

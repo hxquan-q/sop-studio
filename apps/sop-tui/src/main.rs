@@ -9,7 +9,7 @@ use app::AppState;
 use clap::Parser;
 use client::{OrchestratorClient, StreamUpdate, load_local_settings_fallback};
 use commands::{SlashCommand, parse_input};
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -141,6 +141,7 @@ async fn run_tui(
 
         if event::poll(Duration::from_millis(50))?
             && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
         {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 state.should_quit = true;
@@ -253,7 +254,7 @@ async fn handle_command(
                 api_clone.stream_generate(&job_id, tx_clone).await;
             });
         }
-        SlashCommand::Signoff { pe, qe } => {
+        SlashCommand::Signoff { pe, qe, reason } => {
             let Some(job_id) = state.job.as_ref().map(|j| j.job_id.clone()) else {
                 state.push_log("[Error] 请先 /job <id> 加载作业");
                 return;
@@ -262,7 +263,10 @@ async fn handle_command(
                 state.push_log("[Error] 当前无选中工序");
                 return;
             };
-            match api.signoff(&job_id, &op_code, &pe, &qe).await {
+            match api
+                .signoff(&job_id, &op_code, &pe, &qe, reason.as_deref())
+                .await
+            {
                 Ok(msg) => state.push_log(format!("[Signoff] {msg}")),
                 Err(e) => state.push_log(format!("[Error] {e}")),
             }

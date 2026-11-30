@@ -34,8 +34,26 @@ impl OrchestratorClient {
         }
     }
 
+    fn is_safe_for_bearer_auth(&self) -> bool {
+        let lower = self.base_url.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("http://") {
+            let host_port = rest.split('/').next().unwrap_or("");
+            let host = if host_port.starts_with('[') {
+                host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+            } else {
+                host_port.split(':').next().unwrap_or("")
+            };
+            return matches!(host, "localhost" | "127.0.0.1" | "::1");
+        }
+        false
+    }
+
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(tok) = &self.token
+        if self.is_safe_for_bearer_auth()
+            && let Some(tok) = &self.token
             && !tok.trim().is_empty()
         {
             return req.bearer_auth(tok.trim());
@@ -99,28 +117,42 @@ impl OrchestratorClient {
         op_code: &str,
         pe: &str,
         qe: &str,
+        clear_flags_reason: Option<&str>,
     ) -> Result<String, String> {
         let url = format!(
             "{}/api/v1/jobs/{}/operations/{}/signoff",
             self.base_url, job_id, op_code
         );
+        let reason = clear_flags_reason.map(str::trim).filter(|s| !s.is_empty());
+        let body = if let Some(r) = reason {
+            json!({
+                "process_engineer": pe,
+                "quality_engineer": qe,
+                "clear_flags": true,
+                "clear_flags_reason": r
+            })
+        } else {
+            json!({
+                "process_engineer": pe,
+                "quality_engineer": qe,
+                "clear_flags": false
+            })
+        };
         let res = self
-            .apply_auth(self.http.post(&url).json(&json!({
-                "pe_engineer": pe,
-                "qe_engineer": qe,
-                "clear_flags": true
-            })))
+            .apply_auth(self.http.post(&url).json(&body))
             .send()
             .await
             .map_err(|e| format!("签署请求失败: {e}"))?;
         if !res.status().is_success() {
-            return Err(format!("签署失败: HTTP {}", res.status()));
+            let status = res.status();
+            let detail = res.text().await.unwrap_or_default();
+            return Err(format!("签署失败 (HTTP {status}): {detail}"));
         }
         Ok(format!("工序 {op_code} 已签署（PE: {pe} / QE: {qe}）"))
     }
 
     pub async fn release_job(&self, job_id: &str) -> Result<String, String> {
-        let url = format!("{}/api/v1/jobs/{}/release", self.base_url, job_id);
+        let url = format!("{}/api/v1/jobs/{}/export", self.base_url, job_id);
         let res = self
             .apply_auth(self.http.post(&url).json(&json!({})))
             .send()
