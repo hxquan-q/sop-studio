@@ -97,6 +97,15 @@ describe("workbench job session persistence", () => {
     expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
   });
 
+  it("keeps the tab selection when legacy storage access fails", () => {
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, "CURRENT-JOB");
+    vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+
+    expect(readCurrentJobId()).toBe("CURRENT-JOB");
+  });
+
   it("persists a successfully opened job in tab-scoped storage", async () => {
     mockFetch();
     await useWorkbenchStore.getState().boot();

@@ -9,8 +9,11 @@ export function readCurrentJobId(): string | null {
     const value = storageOrNull()?.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
     let legacy: string | null = null;
     if (typeof localStorage !== "undefined") {
-      legacy = localStorage.getItem(CURRENT_JOB_STORAGE_KEY)?.trim() || null;
-      if (legacy) localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
+      try {
+        legacy = localStorage.getItem(CURRENT_JOB_STORAGE_KEY)?.trim() || null;
+        if (legacy) localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
+      } catch {
+      }
     }
     if (value) return value;
     if (!legacy) return null;
