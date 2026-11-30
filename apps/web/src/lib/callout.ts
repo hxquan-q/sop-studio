@@ -1,3 +1,5 @@
+export const BACKDROP_SIZE_PX = [720, 560] as const;
+
 /**
  * Callout geometry, kept bit-for-bit identical to the Python compiler so that a callout dragged
  * in the browser reads back the same numbers the sheet is compiled with.

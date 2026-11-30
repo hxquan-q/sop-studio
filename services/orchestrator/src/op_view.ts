@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -40,12 +40,57 @@ export interface OperationView {
   active_bboxes_px: Rect[];
 }
 
+export type ProcessViewDirection =
+  | "positive-z"
+  | "negative-z"
+  | "positive-x"
+  | "negative-x"
+  | "positive-y"
+  | "negative-y"
+  | "iso";
+
+export interface ProcessViewDirectionScores {
+  positiveZ: number;
+  negativeZ: number;
+  positiveX: number;
+  negativeX: number;
+  positiveY: number;
+  negativeY: number;
+}
+
+export type ProcessViewPickHit = { body?: string | null; point?: Vec3 | null; depth?: number | null };
+export interface ProcessViewProbeTarget {
+  kind: "body" | "anchor";
+  point: Vec3;
+  body?: string;
+}
+export interface ProcessViewPickSample {
+  target: ProcessViewProbeTarget;
+  hit: ProcessViewPickHit | null;
+  origin: Vec3;
+  dir: Vec3;
+}
+export type ProcessViewDirectionKey = Exclude<ProcessViewDirection, "iso">;
+
+export interface ProcessViewDirectionMeasurement {
+  scores: ProcessViewDirectionScores;
+  firstHits: Record<ProcessViewDirectionKey, Array<{
+    kind: "body" | "anchor";
+    target: Vec3;
+    body: string;
+    point: Vec3 | null;
+    depth: number | null;
+  }>>;
+}
+
 /// 与 solidcraft 标准 iso 视角（右前上方）一致，和整机图朝向相同。
 const ISO_YAW = -Math.PI / 4;
 const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
 const MAX_PROCESS_CALLOUTS = 20;
-const CALLOUT_CLUSTER_RADIUS_PX = 28;
+const MAX_DIRECTION_PROBE_TARGETS = 12;
+const CALLOUT_CLUSTER_RADIUS_PX = 24;
+const ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX = 16;
 const BOX_W = 152;
 const BOX_H = 36;
 const BOX_LEFT = 24;
@@ -53,6 +98,7 @@ const MODEL_LEFT = 200;
 const MARGIN = 24;
 const CALLOUT_GUTTER_RATIO = 0.14;
 const MAX_CALLOUT_LABEL_CODEPOINTS = 8;
+const PROCESS_CONTEXT_FIT = 0.8;
 /// 放大到零件时至少保留整机适配视野的这一比例，看得出零件装在哪里。
 const MIN_CONTEXT = 0.35;
 /// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
@@ -73,6 +119,31 @@ const releaseRenderSlot = () => {
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+
+export function chooseProcessViewDirection(scores: ProcessViewDirectionScores): ProcessViewDirection {
+  const choices: Array<[ProcessViewDirection, number]> = [
+    ["positive-z", scores.positiveZ],
+    ["negative-z", scores.negativeZ],
+    ["positive-x", scores.positiveX],
+    ["negative-x", scores.negativeX],
+    ["positive-y", scores.positiveY],
+    ["negative-y", scores.negativeY],
+  ];
+  const best = choices.reduce((winner, choice) => choice[1] > winner[1] ? choice : winner);
+  return best[1] > 0 ? best[0] : "iso";
+}
+
+function processViewAngles(direction: ProcessViewDirection) {
+  switch (direction) {
+    case "positive-z": return { yaw: 0, pitch: Math.PI / 2 };
+    case "negative-z": return { yaw: Math.PI, pitch: -Math.PI / 2 };
+    case "positive-x": return { yaw: -Math.PI / 2, pitch: 0 };
+    case "negative-x": return { yaw: Math.PI / 2, pitch: 0 };
+    case "positive-y": return { yaw: Math.PI, pitch: 0 };
+    case "negative-y": return { yaw: 0, pitch: 0 };
+    case "iso": return { yaw: ISO_YAW, pitch: ISO_PITCH };
+  }
+}
 
 function basis(yaw: number, pitch: number) {
   const forward: Vec3 = [Math.sin(yaw) * Math.cos(pitch), Math.cos(yaw) * Math.cos(pitch), -Math.sin(pitch)];
@@ -105,6 +176,239 @@ function screenExtent(points: Vec3[], right: Vec3, up: Vec3) {
 
 function center(box: { min: Vec3; max: Vec3 }): Vec3 {
   return [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+}
+
+function normalizedBodyName(name: string): string {
+  return name.replace(/\s+\(stp:.*$/, "");
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+const PROCESS_VIEW_AXES = [
+  { direction: "positive-z", axis: 2, sign: 1 },
+  { direction: "negative-z", axis: 2, sign: -1 },
+  { direction: "positive-x", axis: 0, sign: 1 },
+  { direction: "negative-x", axis: 0, sign: -1 },
+  { direction: "positive-y", axis: 1, sign: 1 },
+  { direction: "negative-y", axis: 1, sign: -1 },
+] as const satisfies ReadonlyArray<{ direction: Exclude<ProcessViewDirection, "iso">; axis: 0 | 1 | 2; sign: 1 | -1 }>;
+
+export function scoreProcessViewPickHits(
+  hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
+  envelopeBodies: ReadonlySet<string>,
+): ProcessViewDirectionScores {
+  const normalizedEnvelopes = new Set([...envelopeBodies].map(normalizedBodyName));
+  const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
+    hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
+      if (!hit) return false;
+      if (target.kind === "anchor") {
+        const directionLength = Math.hypot(...dir);
+        if (directionLength === 0) return false;
+        if (hit.point) {
+          const delta = hit.point.map((coordinate, index) => coordinate - target.point[index]!) as Vec3;
+          return Math.abs(dot(delta, dir) / directionLength) <= 3;
+        }
+        if (typeof hit.depth !== "number") return false;
+        const anchorDepth = dot(
+          target.point.map((coordinate, index) => coordinate - origin[index]!) as Vec3,
+          dir,
+        ) / directionLength;
+        return Math.abs(hit.depth - anchorDepth) <= 3;
+      }
+      if (typeof hit.body !== "string") return false;
+      return normalizedBodyName(hit.body) === normalizedBodyName(target.body ?? "") ||
+        !normalizedEnvelopes.has(normalizedBodyName(hit.body));
+    }).length;
+  return {
+    positiveZ: score("positive-z"),
+    negativeZ: score("negative-z"),
+    positiveX: score("positive-x"),
+    negativeX: score("negative-x"),
+    positiveY: score("positive-y"),
+    negativeY: score("negative-y"),
+  };
+}
+
+export function processViewProbeTargets(
+  view: OperationView,
+  size: [number, number],
+  bodies: EvalBody[],
+  highlightParts: HighlightPart[],
+): ProcessViewProbeTarget[] {
+  const highlighted = new Set(view.highlight.map(normalizedBodyName));
+  const bodyTargets = bodies
+    .filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } =>
+      Boolean(body.bbox && highlighted.has(normalizedBodyName(body.name))),
+    )
+    .map((body) => ({ kind: "body" as const, point: center(body.bbox), body: body.name }));
+  const { right, up } = basis(view.camera.yaw, view.camera.pitch);
+  const scale = size[1] / (0.8 * view.camera.distance);
+  const targetR = dot(view.camera.target, right);
+  const targetU = dot(view.camera.target, up);
+  const project = (point: Vec3): [number, number] => [
+    size[0] / 2 + (dot(point, right) - targetR) * scale,
+    size[1] / 2 - (dot(point, up) - targetU) * scale,
+  ];
+  const projected = (point: Vec3) => project(point);
+  bodyTargets.sort((a, b) => {
+    const pointA = projected(a.point);
+    const pointB = projected(b.point);
+    return pointA[1] - pointB[1] || pointA[0] - pointB[0];
+  });
+  const clusters: Array<{ anchor: [number, number]; point: Vec3; radius: number }> = [];
+  for (const part of highlightParts) {
+    const bodyBacked = part.occurrences.some((name) => highlighted.has(normalizedBodyName(name)));
+    const radius = bodyBacked ? CALLOUT_CLUSTER_RADIUS_PX : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
+    for (const point of part.anchors_mm ?? []) {
+      const pointOnScreen = project(point);
+      const cluster = clusters.find((item) =>
+        Math.hypot(item.anchor[0] - pointOnScreen[0], item.anchor[1] - pointOnScreen[1]) <
+        Math.min(item.radius, radius),
+      );
+      if (cluster) {
+        cluster.radius = Math.min(cluster.radius, radius);
+      } else {
+        clusters.push({ anchor: pointOnScreen, point, radius });
+      }
+    }
+  }
+  clusters.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+  const anchorTargets: ProcessViewProbeTarget[] = clusters.slice(0, MAX_PROCESS_CALLOUTS).map((cluster) => ({
+    kind: "anchor",
+    point: cluster.point,
+  }));
+  const sample = <T,>(points: T[], count: number) => {
+    if (count >= points.length) return points;
+    return Array.from({ length: count }, (_, index) =>
+      points[Math.floor((index + 0.5) * points.length / count)]!,
+    );
+  };
+  const initialBodyCount = bodyTargets.length && anchorTargets.length
+    ? Math.min(2, bodyTargets.length)
+    : Math.min(MAX_DIRECTION_PROBE_TARGETS, bodyTargets.length);
+  const initialAnchorCount = Math.min(anchorTargets.length, MAX_DIRECTION_PROBE_TARGETS - initialBodyCount);
+  const remaining = MAX_DIRECTION_PROBE_TARGETS - initialBodyCount - initialAnchorCount;
+  const additionalBodyCount = Math.min(remaining, bodyTargets.length - initialBodyCount);
+  const bodyCount = initialBodyCount + additionalBodyCount;
+  const anchorCount = initialAnchorCount + Math.min(
+    remaining - additionalBodyCount,
+    anchorTargets.length - initialAnchorCount,
+  );
+  const sampledTargets = [...sample(bodyTargets, bodyCount), ...sample(anchorTargets, anchorCount)];
+  return [...new Map(sampledTargets.map((target) => [`${target.kind}:${target.body ?? ""}:${target.point.join(",")}`, target])).values()];
+}
+
+export async function measureProcessViewDirection(
+  solidcraftBin: string,
+  stpPath: string,
+  bodyNames: string[],
+  bodies: EvalBody[],
+  view: OperationView,
+  highlightParts: HighlightPart[],
+  envelopeBodies: ReadonlySet<string>,
+  size: [number, number],
+): Promise<ProcessViewDirectionMeasurement> {
+  const uniqueTargets = processViewProbeTargets(view, size, bodies, highlightParts);
+  const boxedBodies = bodies.filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } => Boolean(body.bbox));
+  const emptyHits: ProcessViewDirectionMeasurement["firstHits"] = {
+    "positive-z": [], "negative-z": [], "positive-x": [],
+    "negative-x": [], "positive-y": [], "negative-y": [],
+  };
+  const emptyScores: ProcessViewDirectionScores = {
+    positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0,
+  };
+  if (!boxedBodies.length || !uniqueTargets.length) return { scores: emptyScores, firstHits: emptyHits };
+  const min = [0, 1, 2].map((axis) => Math.min(...boxedBodies.map((body) => body.bbox.min[axis]!))) as Vec3;
+  const max = [0, 1, 2].map((axis) => Math.max(...boxedBodies.map((body) => body.bbox.max[axis]!))) as Vec3;
+  const margin = Math.max(1, ...max.map((value, axis) => value - min[axis]!)) + 1;
+  const visibilityCommands = operationViewCommands(view, bodyNames)
+    .filter((command) => command.command === "browser.visibility");
+  const probePath = `${stpPath}.${randomUUID()}.view-pick.json`;
+  try {
+    const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
+    let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
+    let stdout: string | undefined;
+    for (const [attempt, [offsetX, offsetY]] of rayOffsets.entries()) {
+      rays = uniqueTargets.flatMap(({ point }) => PROCESS_VIEW_AXES.map(({ axis, sign }) => {
+        const origin = [...point];
+        const dir: Vec3 = [0, 0, 0];
+        const crossAxes = [0, 1, 2].filter((index) => index !== axis);
+        origin[crossAxes[0]!] = origin[crossAxes[0]!]! + offsetX;
+        origin[crossAxes[1]!] = origin[crossAxes[1]!]! + offsetY;
+        origin[axis] = sign > 0 ? max[axis]! + margin : min[axis]! - margin;
+        dir[axis] = sign > 0 ? -1 : 1;
+        return { origin: origin as Vec3, dir };
+      }));
+      fs.writeFileSync(probePath, JSON.stringify({
+        commands: [
+          ...visibilityCommands,
+          { command: "view.pick", params: { rays } },
+        ],
+      }));
+      try {
+        ({ stdout } = await execFileAsync(
+          solidcraftBin,
+          ["run", probePath, "--in", stpPath, "--results"],
+          { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
+        ));
+        break;
+      } catch (error) {
+        const errorText = isObject(error) && typeof error.stderr === "string"
+          ? error.stderr
+          : error instanceof Error ? error.message : String(error);
+        if (!errorText.includes("no outward normal") || attempt === rayOffsets.length - 1) throw error;
+      }
+    }
+    if (stdout === undefined) throw new Error("SolidCraft did not complete the view.pick direction probe");
+    const result: unknown = JSON.parse(stdout);
+    const entries = Array.isArray(result)
+      ? result
+      : isObject(result) && Array.isArray(result.results) ? result.results : [];
+    const pick = entries.find((entry) =>
+      isObject(entry) && entry.frame === "rays" && Array.isArray(entry.hits),
+    );
+    const hits = isObject(pick) && Array.isArray(pick.hits) ? pick.hits : undefined;
+    if (!hits || hits.length !== rays.length) {
+      throw new Error("SolidCraft returned an incomplete view.pick result");
+    }
+    const hitsByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    const firstHits: ProcessViewDirectionMeasurement["firstHits"] = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    uniqueTargets.forEach((target, targetIndex) => {
+      PROCESS_VIEW_AXES.forEach(({ direction }, directionIndex) => {
+        const rayIndex = targetIndex * PROCESS_VIEW_AXES.length + directionIndex;
+        const rawHit = hits[rayIndex];
+        const hit = isObject(rawHit)
+          ? {
+              body: typeof rawHit.body === "string" ? rawHit.body : null,
+              point: Array.isArray(rawHit.point) && rawHit.point.length === 3
+                ? rawHit.point as Vec3
+                : null,
+              depth: typeof rawHit.depth === "number" ? rawHit.depth : null,
+            }
+          : null;
+        const ray = rays[rayIndex]!;
+        hitsByDirection[direction].push({ target, hit, origin: ray.origin, dir: ray.dir });
+        firstHits[direction].push({
+          kind: target.kind,
+          target: target.point,
+          body: hit?.body ?? "<no-hit>",
+          point: hit?.point ?? null,
+          depth: hit?.depth ?? null,
+        });
+      });
+    });
+    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits };
+  } finally {
+    fs.rmSync(probePath, { force: true });
+  }
 }
 
 function calloutLabel(bomName: string, suffix = ""): string {
@@ -242,6 +546,7 @@ export function planOperationView(
   slice: Pick<OperationSliceDto, "active_parts" | "historical_occurrences">,
   [width, height]: [number, number],
   highlightParts?: HighlightPart[],
+  processDirection?: ProcessViewDirection,
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
   const plannedParts = slice.active_parts.length > 0
@@ -263,8 +568,12 @@ export function planOperationView(
   for (const body of bodies) {
     if (body.bbox) boxes.set(body.name, body.bbox);
   }
-  const yaw = processOnly ? 0 : ISO_YAW;
-  const viewPitch = processOnly ? Math.PI / 2 : ISO_PITCH;
+  if (processOnly && plannedParts.length > 0 && processDirection === undefined) {
+    throw new Error("Process-only highlight views require a geometry-selected camera direction");
+  }
+  const processAngles = processOnly && processDirection ? processViewAngles(processDirection) : undefined;
+  const yaw = processAngles?.yaw ?? (processOnly ? 0 : ISO_YAW);
+  const viewPitch = processAngles?.pitch ?? (processOnly ? Math.PI / 2 : ISO_PITCH);
   const { forward, right, up } = basis(yaw, viewPitch);
   const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
   const highlight = [...new Set(partBodies.flat())];
@@ -274,10 +583,14 @@ export function planOperationView(
   const anchorTargets = processOnly ? plannedParts.flatMap((part) => part.anchors_mm) : [];
   const hasTargets = bodyTargets.length > 0 || anchorTargets.length > 0;
 
-  const whole = screenExtent([...boxes.values()].flatMap(corners), right, up);
+  const allBodyPoints = [...boxes.values()].flatMap(corners);
+  const visibleBodyPoints = [...new Set([...highlight, ...context])]
+    .flatMap((name) => boxes.has(name) ? corners(boxes.get(name)!) : []);
+  const framePoints = processOnly && hasTargets && visibleBodyPoints.length ? visibleBodyPoints : allBodyPoints;
+  const whole = screenExtent(framePoints, right, up);
   const focusPoints = hasTargets
     ? [...highlight.flatMap((name) => corners(boxes.get(name)!)), ...anchorTargets]
-    : [...boxes.values()].flatMap(corners);
+    : allBodyPoints;
   const focus = screenExtent(focusPoints, right, up);
   const region: Rect = hasTargets
     ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
@@ -285,7 +598,9 @@ export function planOperationView(
   const regionW = region[2] - region[0];
   const regionH = region[3] - region[1];
   const fit = (e: typeof whole) => Math.min(regionW / Math.max(e.rMax - e.rMin, 1e-6), regionH / Math.max(e.uMax - e.uMin, 1e-6));
-  const scale = Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
+  const scale = processOnly && hasTargets
+    ? Math.min(fit(focus), fit(whole) * PROCESS_CONTEXT_FIT)
+    : Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
 
   const focusCenter3d = focusPoints.length
     ? focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3)
@@ -299,9 +614,12 @@ export function planOperationView(
   ];
   const camera: OrbitCamera = { target, yaw, pitch: viewPitch, distance: height / (0.8 * scale) };
 
-  const anchors: Array<{ partIndex: number; label: string; anchor: [number, number]; count: number }> = [];
+  const anchors: Array<{ partIndex: number; label: string; anchor: [number, number]; count: number; radius: number }> = [];
   if (processOnly) {
     plannedParts.forEach((part, partIndex) => {
+      const radius = partBodies[partIndex]!.length
+        ? CALLOUT_CLUSTER_RADIUS_PX
+        : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
       const points = [
         ...partBodies[partIndex]!.map((name) => center(boxes.get(name)!)),
         ...part.anchors_mm,
@@ -309,7 +627,7 @@ export function planOperationView(
       for (const point of points) {
         const projected = project(point);
         const cluster = anchors.find((item) =>
-          Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < CALLOUT_CLUSTER_RADIUS_PX,
+          Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < Math.min(item.radius, radius),
         );
         if (cluster) {
           const count = cluster.count + 1;
@@ -318,8 +636,9 @@ export function planOperationView(
             (cluster.anchor[1] * cluster.count + projected[1]) / count,
           ];
           cluster.count = count;
+          cluster.radius = Math.min(cluster.radius, radius);
         } else {
-          anchors.push({ partIndex, label: part.label, anchor: projected, count: 1 });
+          anchors.push({ partIndex, label: part.label, anchor: projected, count: 1, radius });
         }
       }
     });
@@ -335,7 +654,7 @@ export function planOperationView(
       if (!first || anchors.length >= MAX_CALLOUTS) return;
       const [x, y] = project(center(boxes.get(first)!));
       if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-      anchors.push({ partIndex: idx, label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1 });
+      anchors.push({ partIndex: idx, label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1, radius: CALLOUT_CLUSTER_RADIUS_PX });
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
@@ -374,7 +693,7 @@ export function operationViewCommands(view: OperationView, bodyNames: string[]):
           params: {
             bodies: view.context,
             color: view.process_only ? "#c9ced6" : "#b8c0ca",
-            opacity: view.process_only ? 1 : 0.3,
+            opacity: view.process_only ? 0.35 : 0.3,
           },
         }]
       : []),

@@ -59,6 +59,7 @@ import { Message, MessageContent, MessageResponse } from "../components/ai-eleme
 import { Shimmer } from "../components/ai-elements/shimmer";
 import { AgentRunParts } from "../components/agent-run-parts";
 import { Confirmation } from "../components/ai-elements/confirmation";
+import { StationViewCallouts } from "../components/station-view-callouts";
 import { Suggestion, Suggestions } from "../components/ai-elements/suggestion";
 import { Task, TaskContent, TaskTrigger } from "../components/ai-elements/task";
 import { Tool, ToolContent, ToolHeader, ToolOutput, type ToolState } from "../components/ai-elements/tool";
@@ -1413,7 +1414,13 @@ export function AgentChatView() {
                       <div className="agent-station-detail">
                         <div className="agent-station-view" aria-busy={currentView?.loading || undefined}>
                           {currentView?.loading ? <div className="agent-station-skeleton"><span /><span /><span /></div> :
-                            currentView?.url ? <img src={currentView.url} alt={`${selectedOperation.slice.op_code} 工位视图`} /> :
+                            currentView?.url ? (
+                              <StationViewCallouts
+                                src={currentView.url}
+                                alt={`${selectedOperation.slice.op_code} 工位视图`}
+                                callouts={selectedOperation.candidate.callouts}
+                              />
+                            ) :
                               <p role={currentView?.error ? "alert" : undefined}>{currentView?.error ? `工位视图加载失败：${currentView.error}` : "暂无工位视图"}</p>}
                         </div>
                         {selectedOperation.slice.active_parts.length === 0 ? (

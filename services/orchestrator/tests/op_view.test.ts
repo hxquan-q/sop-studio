@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { countSegmentCrossings, type PartNodeDto } from "../src/guardrails";
-import { operationViewCommands, planOperationView, solveFourQuadrantCallouts } from "../src/op_view";
+import {
+  chooseProcessViewDirection,
+  operationViewCommands,
+  planOperationView,
+  processViewProbeTargets,
+  scoreProcessViewPickHits,
+  solveFourQuadrantCallouts,
+} from "../src/op_view";
 
 describe("planOperationView", () => {
   it("lays out twenty scattered anchors with no crossings or box overlaps", () => {
@@ -40,6 +47,155 @@ describe("planOperationView", () => {
     ]);
   });
 
+  it("chooses the side with more visible highlight probes and keeps the connector edge at the bottom", () => {
+    const empty = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
+    const direction = chooseProcessViewDirection({ ...empty, negativeZ: 1 });
+    expect(direction).toBe("negative-z");
+    expect(chooseProcessViewDirection({ ...empty, positiveZ: 1, negativeZ: 1 })).toBe("positive-z");
+    expect(chooseProcessViewDirection(empty)).toBe("iso");
+
+    const view = planOperationView(
+      [{ name: "Screw", bbox: { min: [-2, -2, 1], max: [2, 2, 3] } }],
+      { active_parts: [], historical_occurrences: ["Screw"] },
+      [800, 600],
+      [{ part_code: "P1", bom_name: "螺杆", occurrences: ["Screw"] }],
+      direction,
+    );
+    expect(view.camera.yaw).toBeCloseTo(Math.PI);
+    expect(view.camera.pitch).toBeCloseTo(-Math.PI / 2);
+    const { forward, right } = {
+      forward: [
+        Math.sin(view.camera.yaw) * Math.cos(view.camera.pitch),
+        Math.cos(view.camera.yaw) * Math.cos(view.camera.pitch),
+        -Math.sin(view.camera.pitch),
+      ],
+      right: [Math.cos(view.camera.yaw), -Math.sin(view.camera.yaw), 0],
+    };
+    const screenUpY = right[2]! * forward[0]! - right[0]! * forward[2]!;
+    expect(screenUpY).toBeGreaterThan(0.99);
+  });
+
+  it("scores fake first-hit B-Rep picks against envelope bodies", () => {
+    const fakePick = {
+      "positive-z": [
+        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Screw (stp:1/Screw:2)" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Post" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Housing" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3.1] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+      ],
+      "negative-z": [
+        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Cover", depth: 12.5 }, origin: [0, 0, -10] as [number, number, number], dir: [0, 0, 1] as [number, number, number] },
+      ],
+      "positive-x": [],
+      "negative-x": [],
+      "positive-y": [],
+      "negative-y": [],
+    };
+    const scores = scoreProcessViewPickHits(fakePick, new Set(["Cover", "Housing"]));
+
+    expect(scores).toEqual({
+      positiveZ: 3,
+      negativeZ: 1,
+      positiveX: 0,
+      negativeX: 0,
+      positiveY: 0,
+      negativeY: 0,
+    });
+    expect(chooseProcessViewDirection(scores)).toBe("positive-z");
+  });
+
+  it("uses all highlighted body centres and one exact anchor per projected cluster", () => {
+    const bodies = [
+      { name: "Screw", bbox: { min: [20, 20, 20] as [number, number, number], max: [22, 22, 22] as [number, number, number] } },
+      { name: "Housing", bbox: { min: [-500, -500, -500] as [number, number, number], max: [500, 500, 500] as [number, number, number] } },
+    ];
+    const anchors = Array.from({ length: 157 }, (_, index) => [index * 10_000, 0, 0] as [number, number, number]);
+    const parts = [{ part_code: "P1", bom_name: "调谐螺杆", occurrences: ["Screw"], anchors_mm: anchors }];
+    const size: [number, number] = [800, 600];
+    const view = planOperationView(
+      bodies,
+      { active_parts: [], historical_occurrences: ["Screw", "Housing"] },
+      size,
+      parts,
+      "positive-z",
+    );
+
+    const targets = processViewProbeTargets(view, size, bodies, parts);
+    expect(targets).toHaveLength(12);
+    expect(targets[0]).toMatchObject({ kind: "body", point: [21, 21, 21] });
+    expect(targets.slice(1).every((target) =>
+      target.kind === "anchor" && target.point[1] === 0 && target.point[2] === 0,
+    )).toBe(true);
+  });
+
+  it("keeps anchor-only screw positions apart at the 16-pixel merge radius", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-125, -125, -10], max: [125, 125, 10] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "S1",
+        bom_name: "调谐螺杆",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0], [20, 0, 0]],
+      }],
+      "positive-z",
+    );
+
+    expect(view.callouts).toHaveLength(2);
+    expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("renders process-only context as light grey x-ray", () => {
+    const commands = operationViewCommands({
+      camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 1 },
+      process_only: true,
+      highlight: ["Tap"],
+      context: ["Housing"],
+      callouts: [],
+      active_bboxes_px: [],
+    }, ["Tap", "Housing"]);
+    expect(commands.find((command) => command.command === "appearance.assign")).toMatchObject({
+      params: { bodies: ["Housing"], color: "#c9ced6", opacity: 0.35 },
+    });
+  });
+
+  it("frames the installed context without letting hidden eval bodies change the zoom", () => {
+    const bodies = [
+      { name: "Housing", bbox: { min: [-100, -200, 0] as [number, number, number], max: [100, 200, 30] as [number, number, number] } },
+      { name: "Screw", bbox: { min: [0, -100, 30] as [number, number, number], max: [10, -90, 40] as [number, number, number] } },
+    ];
+    const slice = { active_parts: [], historical_occurrences: ["Housing", "Screw"] };
+    const parts = [{ part_code: "P1", bom_name: "螺杆", occurrences: ["Screw"] }];
+    const view = planOperationView(bodies, slice, [800, 600], parts, "negative-z");
+    const withHiddenBody = planOperationView(
+      [...bodies, { name: "Future", bbox: { min: [10_000, 10_000, 0], max: [20_000, 20_000, 10] } }],
+      slice,
+      [800, 600],
+      parts,
+      "negative-z",
+    );
+
+    expect(withHiddenBody.camera.distance).toBeCloseTo(view.camera.distance);
+    expect(withHiddenBody.camera.target).toEqual(view.camera.target);
+  });
+
+  it("centers process-only framing on the highlighted bodies", () => {
+    const view = planOperationView(
+      [
+        { name: "Housing", bbox: { min: [100, -100, 0] as [number, number, number], max: [300, 100, 20] as [number, number, number] } },
+        { name: "Tap", bbox: { min: [-80, -10, 0] as [number, number, number], max: [-60, 10, 10] as [number, number, number] } },
+      ],
+      { active_parts: [], historical_occurrences: ["Housing", "Tap"] },
+      [800, 600],
+      [{ part_code: "P1", bom_name: "抽头片", occurrences: ["Tap"] }],
+      "negative-z",
+    );
+
+    expect(Math.abs(view.camera.target[0] - -70)).toBeLessThan(Math.abs(view.camera.target[0] - 200));
+  });
+
   it("uses the station quantity in active-part callout labels", () => {
     const part: PartNodeDto = {
       part_code: "P1",
@@ -72,6 +228,7 @@ describe("planOperationView", () => {
       { active_parts: [], historical_occurrences: ["Screw_1", "Housing"] },
       [800, 600],
       [{ part_code: "P1", bom_name: "调谐螺杆", occurrences: ["Screw_1"] }],
+      "positive-z",
     );
 
     expect(view.highlight).toEqual(["Screw_1"]);
@@ -84,7 +241,7 @@ describe("planOperationView", () => {
     expect(countSegmentCrossings(view.callouts)).toBe(0);
     expect(operationViewCommands(view, ["Screw_1", "Housing", "Future"])).toContainEqual({
       command: "appearance.assign",
-      params: { bodies: ["Housing"], color: "#c9ced6", opacity: 1 },
+      params: { bodies: ["Housing"], color: "#c9ced6", opacity: 0.35 },
     });
     expect(operationViewCommands(view, ["Screw_1", "Housing", "Future"])).toContainEqual({
       command: "appearance.assign",
@@ -107,6 +264,7 @@ describe("planOperationView", () => {
         occurrences: [],
         anchors_mm: [[0, 0, 0], [1, 0, 0]],
       }],
+      "positive-z",
     );
 
     expect(view.process_only).toBe(true);
@@ -126,18 +284,19 @@ describe("planOperationView", () => {
         { part_code: "SCREW-A", bom_name: "调谐螺杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
         { part_code: "SCREW-B", bom_name: "调谐光杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
       ],
+      "positive-z",
     );
 
     expect(view.callouts).toHaveLength(1);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
-  it("numbers up to 20 occurrence clusters on one zero-crossing rail", () => {
+  it("numbers up to 20 occurrence clusters with no crossings", () => {
     const bodies = Array.from({ length: 20 }, (_, index) => ({
       name: `tap-${index + 1}`,
       bbox: {
-        min: [0, index * 100, 0] as [number, number, number],
-        max: [1, index * 100 + 1, 1] as [number, number, number],
+        min: [(index % 4) * 100, Math.floor(index / 4) * 100, 0] as [number, number, number],
+        max: [(index % 4) * 100 + 1, Math.floor(index / 4) * 100 + 1, 1] as [number, number, number],
       },
     }));
     const view = planOperationView(
@@ -145,6 +304,7 @@ describe("planOperationView", () => {
       { active_parts: [], historical_occurrences: bodies.map((body) => body.name) },
       [800, 600],
       [{ part_code: "TAPS", bom_name: "抽头片", occurrences: bodies.map((body) => body.name) }],
+      "positive-z",
     );
 
     expect(view.callouts).toHaveLength(20);
@@ -183,6 +343,7 @@ describe("planOperationView", () => {
       { active_parts: [], historical_occurrences: ["Housing"] },
       [800, 600],
       [{ part_code: "P1", bom_name: "外壳零件名称非常长", occurrences: ["Housing"] }],
+      "positive-z",
     );
 
     expect(view.callouts[0]?.label).toMatch(/^1 /);

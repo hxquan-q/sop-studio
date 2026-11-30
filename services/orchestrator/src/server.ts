@@ -28,8 +28,16 @@ import {
 } from "./ingest";
 import { RoutingStepSchema, extractJsonObject, promptOnce, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
-import { planOperationView, renderOperationViews, type EvalBody, type HighlightPart, type OperationView } from "./op_view";
-import { highlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import {
+  chooseProcessViewDirection,
+  measureProcessViewDirection,
+  planOperationView,
+  renderOperationViews,
+  type EvalBody,
+  type HighlightPart,
+  type OperationView,
+} from "./op_view";
+import { envelopeOccurrenceNames, highlightCandidates, resolveHighlightParts } from "./highlight_parts";
 import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount } from "./pi_worker";
 import {
   AgentReplyError,
@@ -470,7 +478,9 @@ export async function buildOrchestratorServer(
     const selectedViews = new Map(
       opCodes.flatMap((opCode) => {
         const view = plan.views[opCode];
-        return view?.highlight.length ? [[opCode, view] as const] : [];
+        return view && (view.highlight.length > 0 || view.callouts.length > 0)
+          ? [[opCode, view] as const]
+          : [];
       }),
     );
     if (!selectedViews.size) return new Map();
@@ -2255,10 +2265,56 @@ export async function buildOrchestratorServer(
         if (!selection.ok) {
           return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
         }
-        const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts);
-        if (!view.callouts.length || (selection.parts.some((part) => part.occurrences.length > 0) && !view.highlight.length)) {
+        const provisionalView = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, "positive-z");
+        if (!provisionalView.callouts.length || (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length)) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
+        const emptyScores = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
+        let measurement: Awaited<ReturnType<typeof measureProcessViewDirection>> = {
+          scores: emptyScores,
+          firstHits: {
+            "positive-z": [], "negative-z": [], "positive-x": [],
+            "negative-x": [], "positive-y": [], "negative-y": [],
+          },
+        };
+        let probed = false;
+        if (ingestCfg && fs.existsSync(job.view_plan.stp_path) && fs.existsSync(ingestCfg.solidcraftBin)) {
+          probed = true;
+          try {
+            measurement = await measureProcessViewDirection(
+              ingestCfg.solidcraftBin,
+              job.view_plan.stp_path,
+              job.view_plan.body_names,
+              bodies,
+              provisionalView,
+              selection.parts,
+              envelopeOccurrenceNames(job, proposal.op_code, bodies),
+              job.view_plan.size,
+            );
+          } catch (error) {
+            console.error(`Failed to probe process-only highlight visibility for ${proposal.op_code}:`, error);
+            return reply.code(503).send({
+              error: "VIEW_DIRECTION_UNAVAILABLE",
+              code: "VIEW_DIRECTION_UNAVAILABLE",
+              message: "无法判断工位高亮的可见方向，请重试",
+            });
+          }
+        }
+        const directionScores = measurement.scores;
+        const direction = chooseProcessViewDirection(directionScores);
+        if (probed && directionScores.positiveZ === 0 && directionScores.negativeZ === 0) {
+          console.warn(
+            `Process-only view first-hit samples for ${proposal.op_code}: ` +
+            JSON.stringify(Object.fromEntries(Object.entries(measurement.firstHits).map(([key, hits]) => [key, hits.slice(0, 5)]))),
+          );
+        }
+        const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, direction);
+        console.info(
+          `Process-only view direction for ${proposal.op_code}: ${direction} ` +
+          `(+Z ${directionScores.positiveZ}, -Z ${directionScores.negativeZ}, ` +
+          `+X ${directionScores.positiveX}, -X ${directionScores.negativeX}, ` +
+          `+Y ${directionScores.positiveY}, -Y ${directionScores.negativeY})`,
+        );
         op.highlight_parts = selection.parts;
         proposal.payload = { ...proposal.payload, parts: selection.parts };
         op.candidate.callouts = view.callouts;
@@ -2277,6 +2333,8 @@ export async function buildOrchestratorServer(
         appendAudit(job, "highlight_parts_accepted", "engineer", "采纳无物料工位实体高亮", proposal.op_code, {
           agent_proposal_id: proposal.id,
           part_codes: selection.parts.map((part) => part.part_code),
+          view_direction: direction,
+          view_direction_scores: directionScores,
         });
         persist(job);
         const renders = startViewRenders(job, job.view_plan, [proposal.op_code]);

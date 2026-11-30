@@ -93,6 +93,14 @@ function isEnvelopePart(part: HighlightPart, bodies: EvalBody[]): boolean {
   return coversAxes >= 2;
 }
 
+export function envelopeOccurrenceNames(job: StoredJobState, opCode: string, bodies: EvalBody[]): Set<string> {
+  return new Set(
+    collectCandidates(job, opCode, bodies)
+      .filter((part) => isEnvelopePart(part, bodies))
+      .flatMap((part) => part.occurrences),
+  );
+}
+
 export interface HighlightCandidateRow {
   part_code: string;
   bom_name: string;
