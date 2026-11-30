@@ -744,7 +744,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(after.slice.slice_sha256).toBe(before.slice.slice_sha256);
     expect(after.signoff).toBeUndefined();
     expect(after.candidate.callouts.map((callout: { label: string }) => callout.label)).toEqual([
-      highlightBomName.slice(0, 10),
+      `${Array.from(highlightBomName).slice(0, 7).join("")}…`,
     ]);
     expect(after.scorecard.gates.G4.passed).toBe(true);
     expect(countSegmentCrossings(after.candidate.callouts)).toBe(0);

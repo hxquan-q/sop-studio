@@ -48,6 +48,7 @@ const BOX_PITCH = 70;
 const BOX_LEFT = 24;
 const MODEL_LEFT = 200;
 const MARGIN = 24;
+const MAX_CALLOUT_LABEL_CODEPOINTS = 8;
 /// 放大到零件时至少保留整机适配视野的这一比例，看得出零件装在哪里。
 const MIN_CONTEXT = 0.35;
 /// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
@@ -109,6 +110,15 @@ function permutations(n: number): number[][] {
   );
 }
 
+function calloutLabel(bomName: string, suffix = ""): string {
+  const name = Array.from(bomName.trim());
+  const suffixLength = Array.from(suffix).length;
+  const maxNameLength = Math.max(0, MAX_CALLOUT_LABEL_CODEPOINTS - suffixLength);
+  if (name.length <= maxNameLength) return `${name.join("")}${suffix}`;
+  if (maxNameLength === 0) return suffix;
+  return `${maxNameLength === 1 ? "" : name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
+}
+
 /// 等轴测视角对准本工序零件，标注圈落在零件包围盒中心的投影上，标注框排在左栏、引线互不交叉。
 /// 没有对应实体（测试、包装、虚拟耗材）时 highlight 为空，调用方沿用整机图，不标注。
 export function planOperationView(
@@ -120,11 +130,11 @@ export function planOperationView(
   const plannedParts = slice.active_parts.length > 0
     ? slice.active_parts.map((part) => ({
         occurrences: part.occurrences,
-        label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.station_qty ?? part.bom_qty)}`,
+        label: calloutLabel(part.bom_name, `×${formatBomQty(part.station_qty ?? part.bom_qty)}`),
       }))
     : (highlightParts ?? []).map((part) => ({
         occurrences: part.occurrences,
-        label: part.bom_name.slice(0, 10),
+        label: calloutLabel(part.bom_name),
       }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
   for (const body of bodies) {
