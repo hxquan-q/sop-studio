@@ -5,7 +5,7 @@ export type HighlightSelection =
   | { ok: true; parts: HighlightPart[] }
   | { ok: false; code: string; message: string };
 
-export function highlightCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
+function collectCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
   const operation = job.operations.get(opCode);
   if (!operation || operation.slice.active_parts.length > 0 || !bodies) return [];
 
@@ -47,6 +47,41 @@ export function highlightCandidates(job: StoredJobState, opCode: string, bodies:
     .filter((part) => part.occurrences.length > 0);
 }
 
+function isEnvelopePart(part: HighlightPart, bodies: EvalBody[]): boolean {
+  const boxes = bodies.filter((body) => body.bbox);
+  if (boxes.length === 0) return false;
+  const wholeMin = [Infinity, Infinity, Infinity];
+  const wholeMax = [-Infinity, -Infinity, -Infinity];
+  for (const body of boxes) {
+    for (let axis = 0; axis < 3; axis += 1) {
+      wholeMin[axis] = Math.min(wholeMin[axis]!, body.bbox!.min[axis]!);
+      wholeMax[axis] = Math.max(wholeMax[axis]!, body.bbox!.max[axis]!);
+    }
+  }
+  const occurrences = new Set(part.occurrences);
+  const partBodies = boxes.filter((body) => occurrences.has(body.name));
+  if (partBodies.length === 0) return false;
+  const partMin = [Infinity, Infinity, Infinity];
+  const partMax = [-Infinity, -Infinity, -Infinity];
+  for (const body of partBodies) {
+    for (let axis = 0; axis < 3; axis += 1) {
+      partMin[axis] = Math.min(partMin[axis]!, body.bbox!.min[axis]!);
+      partMax[axis] = Math.max(partMax[axis]!, body.bbox!.max[axis]!);
+    }
+  }
+  const coversAxes = wholeMax.reduce((count, max, axis) => {
+    const extent = max - wholeMin[axis]!;
+    const partExtent = partMax[axis]! - partMin[axis]!;
+    return count + (extent > 0 && partExtent / extent >= 0.7 ? 1 : 0);
+  }, 0);
+  return coversAxes >= 2;
+}
+
+export function highlightCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
+  if (!bodies) return [];
+  return collectCandidates(job, opCode, bodies).filter((part) => !isEnvelopePart(part, bodies));
+}
+
 export function resolveHighlightParts(
   job: StoredJobState,
   opCode: string,
@@ -66,9 +101,18 @@ export function resolveHighlightParts(
   if (new Set(codes).size !== codes.length) {
     return { ok: false, code: "DUPLICATE_HIGHLIGHT_PARTS", message: "高亮零件编码不能重复" };
   }
-  const candidates = new Map(highlightCandidates(job, opCode, bodies).map((part) => [part.part_code, part]));
+  const allCandidates = collectCandidates(job, opCode, bodies);
+  const envelopeCodes = new Set(allCandidates.filter((part) => bodies && isEnvelopePart(part, bodies)).map((part) => part.part_code));
+  const candidates = new Map(allCandidates.filter((part) => !envelopeCodes.has(part.part_code)).map((part) => [part.part_code, part]));
   const parts = codes.map((code) => candidates.get(code));
   if (parts.some((part) => !part)) {
+    if (codes.some((code) => envelopeCodes.has(code))) {
+      return {
+        ok: false,
+        code: "INVALID_HIGHLIGHT_PARTS",
+        message: "不能高亮覆盖整机范围的外壳或盖板，请选择工序实际操作的具体零件",
+      };
+    }
     return { ok: false, code: "INVALID_HIGHLIGHT_PARTS", message: "选择的零件未在本工序历史装配实体中找到" };
   }
   return { ok: true, parts: parts as HighlightPart[] };

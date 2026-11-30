@@ -486,7 +486,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       sheet_name: `${opCode} 调试`,
       is_critical_star: false,
       active_parts: [],
-      historical_occurrences: ["Housing_Base"],
+      historical_occurrences: ["Housing_Base", "Screw_1", "Post_1"],
       authorized_constraints: [],
       slice_sha256: `slice-${opCode}`,
     }));
@@ -503,7 +503,11 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     fs.mkdirSync(ingestDir, { recursive: true });
     const evalPath = path.join(ingestDir, "eval.json");
     fs.writeFileSync(evalPath, JSON.stringify({
-      bodies: [{ name: "Housing_Base", bbox: { min: [0, 0, 0], max: [10, 10, 10] } }],
+      bodies: [
+        { name: "Housing_Base", bbox: { min: [0, 0, 0], max: [100, 100, 100] } },
+        { name: "Screw_1", bbox: { min: [10, 10, 10], max: [15, 15, 15] } },
+        { name: "Post_1", bbox: { min: [30, 30, 30], max: [35, 35, 35] } },
+      ],
     }));
     const stpPath = path.join(ingestDir, "product.stp");
     fs.writeFileSync(stpPath, "");
@@ -530,16 +534,15 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       operations,
       eval_path: evalPath,
       product_graph: {
-        parts: [{
-          part_code: "HOUSING",
-          bom_name: highlightBomName,
-          bom_qty: 1,
-          occurrences: ["Housing_Base"],
-        }],
+        parts: [
+          { part_code: "HOUSING", bom_name: highlightBomName, bom_qty: 1, occurrences: ["Housing_Base"] },
+          { part_code: "SCREW", bom_name: "调谐螺杆", bom_qty: 1, occurrences: ["Screw_1"] },
+          { part_code: "POST", bom_name: "谐振柱", bom_qty: 1, occurrences: ["Post_1"] },
+        ],
       },
       view_plan: {
         stp_path: stpPath,
-        body_names: ["Housing_Base"],
+        body_names: ["Housing_Base", "Screw_1", "Post_1"],
         size: [720, 560],
         out_dir: path.join(dataDir, "views", jobId),
         views: {},
@@ -656,14 +659,15 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
   it("creates bounded strict-JSON highlight suggestions and reports per-operation failures", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
     await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);
-    const calls: Array<{ opCode: string; prompt: string }> = [];
+    const calls: Array<{ opCode: string; system: string; prompt: string }> = [];
+    let a06Calls = 0;
     const app = await buildOrchestratorServer({
       authToken: "agent-token",
       dataDir,
-      highlightSuggestionRunner: async (_system, prompt, opCode) => {
-        calls.push({ opCode, prompt });
+      highlightSuggestionRunner: async (system, prompt, opCode) => {
+        calls.push({ opCode, system, prompt });
         return opCode === "A06"
-          ? JSON.stringify({ part_codes: ["HOUSING"], reason: "便于确认外壳位置" })
+          ? JSON.stringify({ part_codes: [a06Calls++ === 0 ? "SCREW" : "POST"], reason: "工序实际操作的零件" })
           : "not strict JSON";
       },
     });
@@ -677,15 +681,17 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(result.json().proposals).toHaveLength(1);
     expect(result.json().failures).toMatchObject([{ op_code: "T01", code: "HIGHLIGHT_SUGGESTION_FAILED" }]);
     expect(calls).toHaveLength(2);
-    expect(calls[0]?.prompt).toContain("HOUSING");
-    expect(calls[0]?.prompt).toContain(highlightBomName.slice(0, 24));
+    expect(calls[0]?.prompt).toContain("SCREW");
+    expect(calls[0]?.prompt).toContain("POST");
+    expect(calls[0]?.system).toContain("不得选择外壳或盖板");
     expect(calls[0]?.prompt).not.toContain(highlightBomName);
     const stored = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-suggestions", headers });
     expect(stored.json().agent_proposals[0]).toMatchObject({
       action: "highlight_parts",
       op_code: "A06",
       state: "pending",
-      payload: { parts: [{ part_code: "HOUSING", occurrences: ["Housing_Base"] }] },
+      summary: "A06：建议高亮 1 个零件",
+      payload: { parts: [{ part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["Screw_1"] }] },
     });
     const retry = await app.inject({
       method: "POST",
@@ -695,6 +701,39 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     });
     expect(retry.json().proposals).toEqual([]);
     expect(calls).toHaveLength(2);
+
+    const firstProposalId = result.json().proposals[0].id;
+    const acceptFirst = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/job-highlight-suggestions/agent/proposals/${firstProposalId}/accept`,
+      headers,
+    });
+    expect(acceptFirst.statusCode).toBe(200);
+    const resuggest = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06"] },
+    });
+    expect(resuggest.json().proposals).toMatchObject([
+      { action: "highlight_parts", op_code: "A06", state: "pending", summary: "A06：建议高亮 1 个零件" },
+    ]);
+    const secondProposalId = resuggest.json().proposals[0].id;
+    const acceptSecond = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/job-highlight-suggestions/agent/proposals/${secondProposalId}/accept`,
+      headers,
+    });
+    expect(acceptSecond.statusCode).toBe(200);
+    const afterResuggest = await app.inject({
+      method: "GET",
+      url: "/api/v1/jobs/job-highlight-suggestions",
+      headers,
+    });
+    expect(afterResuggest.json().operations[0].highlight_parts).toMatchObject([
+      { part_code: "POST", occurrences: ["Post_1"] },
+    ]);
+    expect(afterResuggest.json().operations[0].candidate.callouts).toMatchObject([{ label: "谐振柱" }]);
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
@@ -706,7 +745,11 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       action: "highlight_parts",
       op_code: "A06",
       payload: {
-        parts: [{ part_code: code, bom_name: "ignored", occurrences: ["ignored"] }],
+        parts: [{
+          part_code: code,
+          bom_name: code === "SCREW" ? "调谐螺杆" : "ignored",
+          occurrences: [code === "SCREW" ? "Screw_1" : "ignored"],
+        }],
         reason: "便于调试定位",
       },
       summary: "建议高亮",
@@ -714,7 +757,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       at: "2026-01-01T00:00:00.000Z",
     });
     const { stpPath } = await seedHighlightJob("job-highlight-accept", dataDir, ["A06"], [
-      proposal("highlight-valid", "HOUSING"),
+      proposal("highlight-valid", "SCREW"),
       proposal("highlight-invalid", "UNKNOWN"),
     ]);
     const app = await buildOrchestratorServer({
@@ -736,15 +779,15 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(accepted.statusCode).toBe(200);
     const after = (await getOp(app, "job-highlight-accept")).op;
     expect(after.highlight_parts).toEqual([{
-      part_code: "HOUSING",
-      bom_name: highlightBomName,
-      occurrences: ["Housing_Base"],
+      part_code: "SCREW",
+      bom_name: "调谐螺杆",
+      occurrences: ["Screw_1"],
     }]);
     expect(after.slice.active_parts).toEqual(before.slice.active_parts);
     expect(after.slice.slice_sha256).toBe(before.slice.slice_sha256);
     expect(after.signoff).toBeUndefined();
     expect(after.candidate.callouts.map((callout: { label: string }) => callout.label)).toEqual([
-      `${Array.from(highlightBomName).slice(0, 7).join("")}…`,
+      "调谐螺杆",
     ]);
     expect(after.scorecard.gates.G4.passed).toBe(true);
     expect(countSegmentCrossings(after.candidate.callouts)).toBe(0);

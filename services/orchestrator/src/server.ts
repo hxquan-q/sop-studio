@@ -1927,7 +1927,7 @@ export async function buildOrchestratorServer(
     const proposals: AgentProposal[] = [];
     const failures: Array<{ op_code: string; code: string; message: string }> = [];
     const systemPrompt =
-      "你是制造业 SOP 工艺助手。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 8 个候选编码。";
+      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 8 个候选编码。";
     const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
 
     for (const opCode of codes) {
@@ -1940,12 +1940,17 @@ export async function buildOrchestratorServer(
         failures.push({ op_code: opCode, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY", message: "该工序已有物料，不能设置无物料高亮" });
         continue;
       }
-      const existing = Object.values(job.agent_proposals ?? {}).some((proposal) =>
+      const pending = Object.values(job.agent_proposals ?? {}).some((proposal) =>
         proposal.op_code === opCode &&
         proposal.action === "highlight_parts" &&
-        (proposal.state === "pending" || proposal.state === "accepted"),
+        proposal.state === "pending",
       );
-      if (existing || operation.highlight_parts?.length) continue;
+      const accepted = Object.values(job.agent_proposals ?? {}).some((proposal) =>
+        proposal.op_code === opCode &&
+        proposal.action === "highlight_parts" &&
+        proposal.state === "accepted",
+      );
+      if (pending || (requested === undefined && (accepted || operation.highlight_parts?.length))) continue;
       try {
         if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
         const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
@@ -2010,7 +2015,7 @@ export async function buildOrchestratorServer(
           action: "highlight_parts",
           op_code: opCode,
           payload: { parts: selection.parts, reason: parsed.data.reason },
-          summary: `${opCode}：建议高亮 ${selection.parts.map((part) => part.bom_name).join("、")}`.slice(0, 180),
+          summary: `${opCode}：建议高亮 ${selection.parts.length} 个零件`,
           state: "pending",
           at: new Date().toISOString(),
         };

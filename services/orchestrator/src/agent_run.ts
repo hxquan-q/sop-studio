@@ -555,7 +555,7 @@ export function createAgentTools(
           action: "highlight_parts",
           op_code: params.op_code,
           payload: { parts: selection.parts, reason: params.reason.slice(0, 500) },
-          summary: `${params.op_code}：建议高亮 ${selection.parts.map((part) => part.bom_name).join("、")}`.slice(0, 180),
+          summary: `${params.op_code}：建议高亮 ${selection.parts.length} 个零件`,
           state: "pending",
           at: new Date().toISOString(),
         };

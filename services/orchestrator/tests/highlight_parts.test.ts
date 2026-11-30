@@ -33,7 +33,10 @@ function fixture() {
   const bodies = [
     ...parts.slice(0, 8).map((part, index) => ({
       name: `body-${index + 1}`,
-      bbox: { min: [index * 20, 0, 0] as [number, number, number], max: [index * 20 + 10, 10, 10] as [number, number, number] },
+      bbox: {
+        min: [index * 20, index * 20, index * 20] as [number, number, number],
+        max: [index * 20 + 10, index * 20 + 10, index * 20 + 10] as [number, number, number],
+      },
     })),
   ];
   return { job, parts, bodies };
@@ -41,14 +44,39 @@ function fixture() {
 
 describe("process-only highlight candidates", () => {
   it("keeps only prior installed part occurrences present in SolidCraft eval", () => {
-    const { job } = fixture();
+    const { job, bodies } = fixture();
     expect(highlightCandidates(job, "T01", [
-      { name: "body-1", bbox: { min: [0, 0, 0], max: [10, 10, 10] } },
-      { name: "body-2", bbox: { min: [0, 0, 0], max: [10, 10, 10] } },
+      ...bodies.slice(0, 2),
     ])).toEqual([
       { part_code: "P1", bom_name: "零件1", occurrences: ["body-1"] },
       { part_code: "P2", bom_name: "零件2", occurrences: ["body-2"] },
     ]);
+  });
+
+  it("excludes envelope parts while keeping a small operation part", () => {
+    const { job } = fixture();
+    const operation = job.operations.get("T01")!;
+    operation.slice.historical_occurrences = ["housing", "screw"];
+    job.product_graph = {
+      parts: [
+        { part_code: "HOUSING", bom_name: "外壳", occurrences: ["housing"] },
+        { part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["screw"] },
+      ],
+    };
+    const bodies = [
+      { name: "housing", bbox: { min: [0, 0, 0] as [number, number, number], max: [100, 100, 100] as [number, number, number] } },
+      { name: "screw", bbox: { min: [10, 10, 10] as [number, number, number], max: [15, 15, 15] as [number, number, number] } },
+    ];
+
+    expect(highlightCandidates(job, "T01", bodies)).toEqual([
+      { part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["screw"] },
+    ]);
+    expect(resolveHighlightParts(job, "T01", ["HOUSING"], bodies)).toMatchObject({
+      ok: false,
+      code: "INVALID_HIGHLIGHT_PARTS",
+      message: "不能高亮覆盖整机范围的外壳或盖板，请选择工序实际操作的具体零件",
+    });
+    expect(resolveHighlightParts(job, "T01", ["SCREW"], bodies)).toMatchObject({ ok: true });
   });
 
   it("rejects active stations, duplicate or excessive codes, and unknown eval bodies", () => {

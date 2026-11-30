@@ -256,7 +256,10 @@ describe("Agent read-only job tools", () => {
     };
     let persistCalls = 0;
     const tool = createAgentTools(job, {
-      loadBodies: async () => [{ name: "螺杆实体", bbox: { min: [0, 0, 0], max: [1, 1, 1] } }],
+      loadBodies: async () => [
+        { name: "Product", bbox: { min: [0, 0, 0], max: [100, 100, 100] } },
+        { name: "螺杆实体", bbox: { min: [10, 10, 10], max: [11, 11, 11] } },
+      ],
       persist: () => { persistCalls += 1; },
     }).find((candidate) => candidate.name === "propose_highlight") as unknown as {
       execute: (id: string, params: { op_code: string; part_codes: string[]; reason: string }) => Promise<{
