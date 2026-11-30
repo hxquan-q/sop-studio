@@ -1,0 +1,13 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 40,
+        "width": 20,
+        "height": 4,
+        "name": "Synthetic Bracket"
+      }
+    }
+  ]
+}

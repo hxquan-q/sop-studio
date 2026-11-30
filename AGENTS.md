@@ -29,6 +29,7 @@ This file is a router: read the hard rules first, then load ONLY the spec and sk
 | Pi 1.0 orchestrator, MCP pool, 6-view pose check, 4-gate guardrails | `specs/04_pi_sdk_orchestrator_and_guardrails.md` | `skills/sop-rf-torque-spec/SKILL.md` |
 | Dual-pass GPU+DXF render, 4-quadrant zero-crossing rails, OOXML ZIP injection | `specs/05_ooxml_compiler_and_callout_math.md` | `skills/sop-callout-layout/SKILL.md` |
 | React 19 + Univer + Konva 5-view UI, Tauri v2 sidecars, ECN diff rebuild | `specs/06_web_workbench_and_tauri_shell.md` | `skills/sop-ecndiff/SKILL.md` |
+| Rust SOP TUI agent-led pipeline, human acceptance, and headless scripts | `specs/07_tui_agent_led_pipeline.md` | — |
 
 ## Execution Loop
 Pick the first `"pending"` milestone in `feature_list.json` -> read its routed spec & skill -> write tests first -> implement -> run `verify_cmd` + `python3 scripts/check_harness.py` -> mark `"passed"` -> commit atomically.
