@@ -43,6 +43,8 @@ describe("planOperationView", () => {
     );
     expect(view.proxy_bodies).toEqual(["supportSmall", "supportNear"]);
     expect(view.highlight).toEqual(["supportSmall", "supportNear"]);
+    expect(processViewProbeTargets(view, [800, 600], bodies, [part]).find((target) => target.kind === "anchor"))
+      .toMatchObject({ kind: "anchor", proxy_body: "supportSmall" });
   });
 
   it("lays out twenty scattered anchors with no crossings or box overlaps", () => {
@@ -126,14 +128,16 @@ describe("planOperationView", () => {
     expect(screenUpY).toBeGreaterThan(0.99);
   });
 
-  it("scores fake first-hit B-Rep picks against envelope bodies", () => {
+  it("scores only target bodies, expanded target boxes, anchors, and their proxies", () => {
     const fakePick = {
       "positive-z": [
         { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Screw (stp:1/Screw:2)" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
         { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Post" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
         { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Housing" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw", bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] } }, hit: { body: "Decoy", point: [3.9, 0, 0] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
         { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
         { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3.1] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
+        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number], proxy_body: "Support" }, hit: { body: "Support", point: [0, 0, 5] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
       ],
       "negative-z": [
         { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Cover", depth: 12.5 }, origin: [0, 0, -10] as [number, number, number], dir: [0, 0, 1] as [number, number, number] },
@@ -143,10 +147,10 @@ describe("planOperationView", () => {
       "positive-y": [],
       "negative-y": [],
     };
-    const scores = scoreProcessViewPickHits(fakePick, new Set(["Cover", "Housing"]));
+    const scores = scoreProcessViewPickHits(fakePick);
 
     expect(scores).toEqual({
-      positiveZ: 3,
+      positiveZ: 4,
       negativeZ: 1,
       positiveX: 0,
       negativeX: 0,

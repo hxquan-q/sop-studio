@@ -65,6 +65,8 @@ export interface ProcessViewProbeTarget {
   kind: "body" | "anchor";
   point: Vec3;
   body?: string;
+  bbox?: { min: Vec3; max: Vec3 };
+  proxy_body?: string;
 }
 export interface ProcessViewPickSample {
   target: ProcessViewProbeTarget;
@@ -271,13 +273,13 @@ const PROCESS_VIEW_AXES = [
 
 export function scoreProcessViewPickHits(
   hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
-  envelopeBodies: ReadonlySet<string>,
 ): ProcessViewDirectionScores {
-  const normalizedEnvelopes = new Set([...envelopeBodies].map(normalizedBodyName));
   const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
     hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
       if (!hit) return false;
       if (target.kind === "anchor") {
+        if (target.proxy_body && hit.body &&
+            normalizedBodyName(hit.body) === normalizedBodyName(target.proxy_body)) return true;
         const directionLength = Math.hypot(...dir);
         if (directionLength === 0) return false;
         if (hit.point) {
@@ -291,9 +293,12 @@ export function scoreProcessViewPickHits(
         ) / directionLength;
         return Math.abs(hit.depth - anchorDepth) <= 3;
       }
-      if (typeof hit.body !== "string") return false;
-      return normalizedBodyName(hit.body) === normalizedBodyName(target.body ?? "") ||
-        !normalizedEnvelopes.has(normalizedBodyName(hit.body));
+      if (typeof hit.body === "string" && (
+        normalizedBodyName(hit.body) === normalizedBodyName(target.body ?? "") ||
+        (target.proxy_body !== undefined && normalizedBodyName(hit.body) === normalizedBodyName(target.proxy_body))
+      )) return true;
+      return Boolean(target.bbox && hit.point &&
+        hit.point.every((value, axis) => value >= target.bbox!.min[axis]! - 3 && value <= target.bbox!.max[axis]! + 3));
     }).length;
   return {
     positiveZ: score("positive-z"),
@@ -316,7 +321,7 @@ export function processViewProbeTargets(
     .filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } =>
       Boolean(body.bbox && highlighted.has(normalizedBodyName(body.name))),
     )
-    .map((body) => ({ kind: "body" as const, point: center(body.bbox), body: body.name }));
+    .map((body) => ({ kind: "body" as const, point: center(body.bbox), body: body.name, bbox: body.bbox }));
   const { right, up } = basis(view.camera.yaw, view.camera.pitch);
   const scale = size[1] / (0.8 * view.camera.distance);
   const targetR = dot(view.camera.target, right);
@@ -331,7 +336,7 @@ export function processViewProbeTargets(
     const pointB = projected(b.point);
     return pointA[1] - pointB[1] || pointA[0] - pointB[0];
   });
-  const clusters: Array<{ anchor: [number, number]; point: Vec3; radius: number }> = [];
+  const clusters: Array<{ anchor: [number, number]; point: Vec3; radius: number; proxy_body?: string }> = [];
   for (const part of highlightParts) {
     const bodyBacked = part.occurrences.some((name) => highlighted.has(normalizedBodyName(name)));
     const radius = bodyBacked ? CALLOUT_CLUSTER_RADIUS_PX : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
@@ -341,10 +346,14 @@ export function processViewProbeTargets(
         Math.hypot(item.anchor[0] - pointOnScreen[0], item.anchor[1] - pointOnScreen[1]) <
         Math.min(item.radius, radius),
       );
+      const proxyBody = view.anchor_proxies?.find((proxy) =>
+        proxy.anchor_mm.every((coordinate, axis) => coordinate === point[axis]),
+      )?.body;
       if (cluster) {
         cluster.radius = Math.min(cluster.radius, radius);
+        cluster.proxy_body ??= proxyBody;
       } else {
-        clusters.push({ anchor: pointOnScreen, point, radius });
+        clusters.push({ anchor: pointOnScreen, point, radius, ...(proxyBody ? { proxy_body: proxyBody } : {}) });
       }
     }
   }
@@ -352,6 +361,7 @@ export function processViewProbeTargets(
   const anchorTargets: ProcessViewProbeTarget[] = clusters.slice(0, MAX_PROCESS_CALLOUTS).map((cluster) => ({
     kind: "anchor",
     point: cluster.point,
+    ...(cluster.proxy_body ? { proxy_body: cluster.proxy_body } : {}),
   }));
   const sample = <T,>(points: T[], count: number) => {
     if (count >= points.length) return points;
@@ -381,7 +391,7 @@ export async function measureProcessViewDirection(
   bodies: EvalBody[],
   view: OperationView,
   highlightParts: HighlightPart[],
-  envelopeBodies: ReadonlySet<string>,
+  _envelopeBodies: ReadonlySet<string>,
   size: [number, number],
 ): Promise<ProcessViewDirectionMeasurement> {
   const uniqueTargets = processViewProbeTargets(view, size, bodies, highlightParts);
@@ -479,7 +489,7 @@ export async function measureProcessViewDirection(
         });
       });
     });
-    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits };
+    return { scores: scoreProcessViewPickHits(hitsByDirection), firstHits };
   } finally {
     fs.rmSync(probePath, { force: true });
   }
