@@ -115,7 +115,11 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
   return reply(waitingFor(ctx.stage));
 }
 
-const EXPLICIT_COMMAND = /^(?:\/?(?:新建(?:会话)?|new|全部采纳|accept\s+all|全部拒绝|reject\s+all|确认|confirm|签署|sign|采纳|adopt|修订|revise|放行|release|下载|download))(?=\s|$)/iu;
+const COMMAND_ARGUMENT = "[\\p{L}\\d][\\p{L}\\d._-]*";
+const EXPLICIT_COMMAND = new RegExp(
+  `^\\/?(?:新建(?:会话)?|new|全部采纳|accept\\s+all|全部拒绝|reject\\s+all|确认(?:\\s+${COMMAND_ARGUMENT})?|confirm(?:\\s+${COMMAND_ARGUMENT})?|签署\\s+${OP_CODE}|sign\\s+${OP_CODE}|采纳\\s+${OP_CODE}|adopt\\s+${OP_CODE}|修订\\s+${OP_CODE}\\s+.+|revise\\s+${OP_CODE}\\s+.+|放行|release|下载(?:\\s+XLSX)?|download(?:\\s+XLSX)?)$`,
+  "iu",
+);
 
 export function isExplicitCommand(text: string): boolean {
   return EXPLICIT_COMMAND.test(text.trim());
