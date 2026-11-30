@@ -360,8 +360,12 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
   const latestProposalMessage = operation.chat
     .filter((message) => message.role === "assistant" && message.proposal !== undefined)
     .at(-1);
+  const latestAssistantText = operation.chat
+    .filter((message) => message.role === "assistant")
+    .at(-1)?.text;
   const latestProposal = latestProposalMessage?.proposal;
   const hasProposal = latestProposal !== undefined && latestProposal !== operation.candidate.instructions_text;
+  const streamText = chatStream?.opCode === operation.slice.op_code ? chatStream.text : latestAssistantText;
   const signerReady = Boolean(signer.pe.trim() && signer.qe.trim());
 
   async function run(action: "approve" | "revise" | "adopt") {
@@ -435,9 +439,7 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
           </Button>
         </div>
       ) : null}
-      {chatStream?.opCode === operation.slice.op_code && chatStream.text ? (
-        <div className="agent-chat-stream" role="status">{chatStream.text}</div>
-      ) : null}
+      {streamText ? <div className="agent-chat-stream" role="status">{streamText}</div> : null}
       <div className="agent-chat-review-actions">
         {operation.slice.quality_flags.length > 0 ? (
           <Field label="清除原因">
