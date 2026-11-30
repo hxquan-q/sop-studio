@@ -1,9 +1,13 @@
-import type { EvalBody, HighlightPart } from "./op_view";
+import type { EvalBody, HighlightPart, Vec3 } from "./op_view";
 import type { StoredJobState } from "./server";
 
 export type HighlightSelection =
   | { ok: true; parts: HighlightPart[] }
   | { ok: false; code: string; message: string };
+
+function isVec3(value: unknown): value is Vec3 {
+  return Array.isArray(value) && value.length === 3 && value.every((coordinate) => typeof coordinate === "number" && Number.isFinite(coordinate));
+}
 
 function collectCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
   const operation = job.operations.get(opCode);
@@ -12,39 +16,51 @@ function collectCandidates(job: StoredJobState, opCode: string, bodies: EvalBody
   const historical = new Set(operation.slice.historical_occurrences);
   const evalNames = new Set(bodies.filter((body) => body.bbox).map((body) => body.name));
   const graphParts = (job.product_graph as { parts?: unknown[] } | undefined)?.parts ?? [];
-  const partsByCode = new Map<string, { part_code: string; bom_name: string; occurrences: string[] }>();
+  const entries = [...job.operations.entries()];
+  const operationIndex = entries.findIndex(([code]) => code === opCode);
+  if (operationIndex < 0) return [];
+  const installedParts = new Map<string, HighlightPart>();
 
-  for (const value of graphParts) {
-    if (!value || typeof value !== "object") continue;
-    const part = value as { part_code?: unknown; bom_name?: unknown; occurrences?: unknown };
-    if (typeof part.part_code !== "string" || typeof part.bom_name !== "string" || !Array.isArray(part.occurrences)) continue;
-    partsByCode.set(part.part_code, {
-      part_code: part.part_code,
-      bom_name: part.bom_name,
-      occurrences: part.occurrences.filter((name): name is string => typeof name === "string"),
-    });
-  }
-
-  if (partsByCode.size === 0) {
-    for (const operation of job.operations.values()) {
-      for (const part of operation.slice.active_parts) {
-        if (!partsByCode.has(part.part_code)) {
-          partsByCode.set(part.part_code, {
-            part_code: part.part_code,
-            bom_name: part.bom_name,
-            occurrences: part.occurrences,
-          });
-        }
-      }
+  for (const [, priorOperation] of entries.slice(0, operationIndex)) {
+    for (const part of priorOperation.slice.active_parts) {
+      const existing = installedParts.get(part.part_code);
+      installedParts.set(part.part_code, {
+        part_code: part.part_code,
+        bom_name: part.bom_name || existing?.bom_name || part.part_code,
+        occurrences: [...new Set([...(existing?.occurrences ?? []), ...part.occurrences])],
+        anchors_mm: [
+          ...(existing?.anchors_mm ?? []),
+          ...(part.synthesized_anchors_mm ?? []).filter(isVec3),
+        ],
+      });
     }
   }
 
-  return [...partsByCode.values()]
-    .map((part) => ({
-      ...part,
-      occurrences: [...new Set(part.occurrences.filter((name) => historical.has(name) && evalNames.has(name)))],
-    }))
-    .filter((part) => part.occurrences.length > 0);
+  for (const value of graphParts) {
+    if (!value || typeof value !== "object") continue;
+    const part = value as { part_code?: unknown; bom_name?: unknown; occurrences?: unknown; synthesized_anchors_mm?: unknown };
+    if (typeof part.part_code !== "string" || !installedParts.has(part.part_code)) continue;
+    const installed = installedParts.get(part.part_code)!;
+    installedParts.set(part.part_code, {
+      ...installed,
+      bom_name: typeof part.bom_name === "string" ? part.bom_name : installed.bom_name,
+      occurrences: Array.isArray(part.occurrences)
+        ? part.occurrences.filter((name): name is string => typeof name === "string")
+        : installed.occurrences,
+      anchors_mm: Array.isArray(part.synthesized_anchors_mm)
+        ? part.synthesized_anchors_mm.filter(isVec3)
+        : installed.anchors_mm,
+    });
+  }
+
+  return [...installedParts.values()]
+    .map((part) => {
+      const occurrences = [...new Set(part.occurrences.filter((name) => historical.has(name) && evalNames.has(name)))];
+      const anchors = [...new Map((part.anchors_mm ?? []).map((anchor) => [anchor.join(","), anchor])).values()];
+      const { anchors_mm: _anchors, ...candidate } = part;
+      return { ...candidate, occurrences, ...(anchors.length ? { anchors_mm: anchors } : {}) };
+    })
+    .filter((part) => part.occurrences.length > 0 || (part.anchors_mm?.length ?? 0) > 0);
 }
 
 function isEnvelopePart(part: HighlightPart, bodies: EvalBody[]): boolean {

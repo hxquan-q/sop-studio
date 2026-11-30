@@ -7,7 +7,7 @@ import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type Ope
 
 const execFileAsync = promisify(execFile);
 
-type Vec3 = [number, number, number];
+export type Vec3 = [number, number, number];
 type Rect = [number, number, number, number];
 
 export interface EvalBody {
@@ -19,6 +19,7 @@ export interface HighlightPart {
   part_code: string;
   bom_name: string;
   occurrences: string[];
+  anchors_mm?: Vec3[];
 }
 
 /// solidcraft 正交轨道相机：Z 朝上，可见半高 = 0.4 × distance。

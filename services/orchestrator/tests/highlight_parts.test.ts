@@ -26,7 +26,7 @@ function fixture() {
   const job = {
     product_graph: { parts },
     operations: new Map([
-      ["OP-1", operation("OP-1", [parts[0]!], [])],
+      ["OP-1", operation("OP-1", [parts[0]!, parts[1]!], [])],
       ["T01", operation("T01", [], ["body-1", "body-2", "body-9", "not-in-eval"])],
     ]),
   } as unknown as StoredJobState;
@@ -53,10 +53,39 @@ describe("process-only highlight candidates", () => {
     ]);
   });
 
+  it("includes an installed synthesized-anchor part without a STEP occurrence", () => {
+    const screw = {
+      part_code: "SCREW",
+      bom_name: "调谐螺杆 SGR8.926",
+      occurrences: [],
+      synthesized_anchors_mm: [[4, 5, 6]],
+    };
+    const job = {
+      product_graph: { parts: [screw] },
+      operations: new Map([
+        ["A03", operation("A03", [screw], [])],
+        ["T01", operation("T01", [], [])],
+      ]),
+    } as unknown as StoredJobState;
+
+    expect(highlightCandidates(job, "T01", [
+      { name: "Housing", bbox: { min: [0, 0, 0], max: [10, 10, 10] } },
+    ])).toEqual([{
+      part_code: "SCREW",
+      bom_name: "调谐螺杆 SGR8.926",
+      occurrences: [],
+      anchors_mm: [[4, 5, 6]],
+    }]);
+  });
+
   it("excludes envelope parts while keeping a small operation part", () => {
     const { job } = fixture();
     const operation = job.operations.get("T01")!;
     operation.slice.historical_occurrences = ["housing", "screw"];
+    job.operations.get("OP-1")!.slice.active_parts = [
+      { part_code: "HOUSING", bom_name: "外壳", occurrences: ["housing"], synthesized_anchors_mm: [] },
+      { part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["screw"], synthesized_anchors_mm: [] },
+    ] as unknown as typeof operation.slice.active_parts;
     job.product_graph = {
       parts: [
         { part_code: "HOUSING", bom_name: "外壳", occurrences: ["housing"] },
