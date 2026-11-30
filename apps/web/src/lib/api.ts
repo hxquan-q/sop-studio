@@ -5,6 +5,27 @@
  */
 import type { RuntimeEndpoint } from "./transport";
 import { readSse } from "./sse";
+import type { AgentRunPart, AgentSseEvent } from "./agentRun";
+export type { AgentSseEvent } from "./agentRun";
+
+export interface AgentProposal {
+  id: string;
+  action: "revise_instructions" | "regenerate";
+  op_code: string;
+  payload: Record<string, unknown>;
+  summary: string;
+  state: "pending" | "accepted" | "rejected";
+  base_instructions_sha256?: string;
+  at: string;
+}
+
+export interface StoredAgentChatTurn {
+  id: string;
+  role: "user" | "assistant";
+  parts: AgentRunPart[];
+  at: string;
+  after_item_id?: string;
+}
 
 export type MaterialTier = "exact" | "gb_fastener" | "pinyin_semantic" | "virtual_consumable";
 export type ConstraintKind = "mate" | "align" | "insert" | "thread_mate" | "containment";
@@ -238,6 +259,8 @@ export interface JobDetail {
   qty_discrepancies?: QtyDiscrepancy[];
   operations: StoredOperationState[];
   audit: AuditEvent[];
+  agent_chat?: StoredAgentChatTurn[];
+  agent_proposals?: AgentProposal[];
 }
 
 export interface JobSummary {
@@ -402,6 +425,14 @@ export interface ApiClient {
     onDelta: (text: string) => void,
     signal?: AbortSignal,
   ): Promise<ChatMessage>;
+  streamAgentRun(
+    jobId: string,
+    input: { message: string; op_code?: string; after_item_id?: string },
+    onEvent: (event: AgentSseEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  acceptProposal(jobId: string, proposalId: string): Promise<{ proposal: AgentProposal }>;
+  rejectProposal(jobId: string, proposalId: string): Promise<{ proposal: AgentProposal }>;
   /// SSE 生成：草稿文本和工步状态变化逐条回调，全部完成后返回。
   streamGenerate(jobId: string, handlers: GenerationStreamHandlers, signal?: AbortSignal): Promise<void>;
   /// Authenticated binary GET (backdrop png, exported xlsx); the token rides in headers, not the URL.
@@ -550,6 +581,38 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       if (!outcome.message) throw new ApiError(502, "STREAM_INCOMPLETE");
       return outcome.message;
     },
+    streamAgentRun: async (jobId, input, onEvent, signal) => {
+      const res = await postSse(`/jobs/${encodeURIComponent(jobId)}/agent/stream`, input, signal);
+      let ended = false;
+      const eventNames = new Set([
+        "run_start",
+        "reasoning_delta",
+        "reasoning_end",
+        "text_delta",
+        "tool_start",
+        "tool_end",
+        "approval",
+        "run_end",
+        "error",
+      ]);
+      await readSse(res, ({ event, data }) => {
+        if (!eventNames.has(event)) return;
+        const payload = parseSseJson<unknown>(data);
+        onEvent({ event, data: payload } as AgentSseEvent);
+        if (event === "run_end") ended = true;
+      });
+      if (!ended && !signal?.aborted) throw new ApiError(502, "STREAM_INCOMPLETE");
+    },
+    acceptProposal: (jobId, proposalId) =>
+      call(`/jobs/${encodeURIComponent(jobId)}/agent/proposals/${encodeURIComponent(proposalId)}/accept`, {
+        method: "POST",
+        body: "{}",
+      }),
+    rejectProposal: (jobId, proposalId) =>
+      call(`/jobs/${encodeURIComponent(jobId)}/agent/proposals/${encodeURIComponent(proposalId)}/reject`, {
+        method: "POST",
+        body: "{}",
+      }),
     streamGenerate: async (jobId, handlers, signal) => {
       const res = await postSse(`/jobs/${encodeURIComponent(jobId)}/generate/stream`, {}, signal);
       let finished = false;

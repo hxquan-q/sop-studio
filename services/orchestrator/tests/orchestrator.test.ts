@@ -24,8 +24,10 @@ import {
   parseRoutingText,
   splitRoutingText,
 } from "../src/routing_parser";
-import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
+import { buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
+import { JobStore } from "../src/job_store";
+import { createAgentTools, type AgentProposal } from "../src/agent_run";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -450,6 +452,230 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     return { job: res.json(), op: res.json().operations[0] };
   };
   const opUrl = (jobId: string) => `/api/v1/jobs/${jobId}/operations/A06%E2%98%85`;
+
+  it("validates Agent stream jobs, messages, and context budget before opening SSE", async () => {
+    const app = await buildOrchestratorServer({ authToken: "agent-token" });
+    const unknown = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/missing/agent/stream",
+      headers,
+      payload: { message: "查询工序" },
+    });
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.json().code).toBe("JOB_NOT_FOUND");
+
+    await createJob(app, "job-agent-stream");
+    const empty = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-stream/agent/stream",
+      headers,
+      payload: { message: "  " },
+    });
+    expect(empty.statusCode).toBe(400);
+    expect(empty.json().code).toBe("INVALID_AGENT_MESSAGE");
+
+    const overBudget = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-stream/agent/stream",
+      headers,
+      payload: { message: "长".repeat(20_000) },
+    });
+    expect(overBudget.statusCode).toBe(422);
+    expect(overBudget.json().code).toBe("CONTEXT_BUDGET_EXCEEDED");
+    await app.close();
+  });
+
+  it("rejects repeat or cross-action transitions of Agent proposals", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-proposal-state-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-proposal-state")).statusCode).toBe(200);
+    await seed.close();
+
+    const proposal = (id: string, state: AgentProposal["state"]): AgentProposal => ({
+      id,
+      action: "revise_instructions",
+      op_code: SAMPLE_SLICE.op_code,
+      payload: {
+        old_instructions_text: SAMPLE_SLICE.sheet_name,
+        instructions_text: "修订后的作业指导。",
+        reason: "明确作业内容",
+      },
+      summary: "明确作业内容",
+      state,
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    store.save("job-agent-proposal-state", {
+      ...stored,
+      agent_proposals: {
+        "proposal-rejected": proposal("proposal-rejected", "pending"),
+        "proposal-accepted": proposal("proposal-accepted", "pending"),
+        "proposal-stale": {
+          ...proposal("proposal-stale", "pending"),
+          base_instructions_sha256: "0".repeat(64),
+        },
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    const proposalUrl = (id: string, action: "accept" | "reject") =>
+      `/api/v1/jobs/job-agent-proposal-state/agent/proposals/${id}/${action}`;
+    const original = (await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text;
+    const stale = await app.inject({
+      method: "POST",
+      url: proposalUrl("proposal-stale", "accept"),
+      headers,
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().code).toBe("PROPOSAL_STALE");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe(original);
+
+    const rejected = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "reject"), headers });
+    expect(rejected.statusCode).toBe(200);
+    const rejectAgain = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "reject"), headers });
+    expect(rejectAgain.statusCode).toBe(409);
+    expect(rejectAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    const acceptRejected = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "accept"), headers });
+    expect(acceptRejected.statusCode).toBe(409);
+    expect(acceptRejected.json().code).toBe("PROPOSAL_NOT_PENDING");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe(original);
+
+    const accepted = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "accept"), headers });
+    expect(accepted.statusCode).toBe(200);
+    const acceptAgain = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "accept"), headers });
+    expect(acceptAgain.statusCode).toBe(409);
+    expect(acceptAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    const rejectAccepted = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "reject"), headers });
+    expect(rejectAccepted.statusCode).toBe(409);
+    expect(rejectAccepted.json().code).toBe("PROPOSAL_NOT_PENDING");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe("修订后的作业指导。");
+
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("regenerates an already-generated and signed operation when its proposal is accepted", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    operation.signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    const originalCandidate = operation.candidate as Record<string, unknown>;
+    operation.candidate = { ...originalCandidate, instructions_text: "旧版作业指导。" };
+    store.save("job-agent-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "regenerate-proposal": {
+          id: "regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      agent: {
+        author: async () => GOOD_A06_TEXT,
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-regenerate/agent/proposals/regenerate-proposal/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const { op } = await getOp(app, "job-agent-regenerate");
+    expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
+    expect(op.signoff).toBeUndefined();
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("streams a fake revision tool call, persists its approval, and accepts it once", async () => {
+    const jobId = "job-agent-http-proposal";
+    const agentRunner: NonNullable<ServerBuildOptions["agentRunner"]> = async (options) => {
+      const tool = createAgentTools(options.job, {
+        loadBodies: async () => null,
+        persist: options.persist,
+      }).find((item) => item.name === "propose_revision") as unknown as {
+        execute: (
+          id: string,
+          params: { op_code: string; instructions_text: string; reason: string },
+        ) => Promise<{ details: { approval: AgentProposal; data: unknown } }>;
+      };
+      const params = {
+        op_code: SAMPLE_SLICE.op_code,
+        instructions_text: "1、重新核对抽头片并锁紧。",
+        reason: "补充锁紧步骤",
+      };
+      options.onEvent({ event: "run_start", data: { run_id: "fake-run", model: "test" } });
+      options.onEvent({
+        event: "tool_start",
+        data: { id: "fake-call", name: "propose_revision", label: "提出作业指导修订", args: params },
+      });
+      const output = await tool.execute("fake-call", params);
+      const proposal = output.details.approval;
+      options.onEvent({
+        event: "tool_end",
+        data: { id: "fake-call", ok: true, summary: proposal.summary, data: output.details.data, ms: 1 },
+      });
+      options.onEvent({
+        event: "approval",
+        data: {
+          id: proposal.id,
+          action: proposal.action,
+          op_code: proposal.op_code,
+          payload: proposal.payload,
+          summary: proposal.summary,
+        },
+      });
+      options.onEvent({ event: "run_end", data: { ok: true, ms: 1 } });
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", agentRunner });
+    expect((await createJob(app, jobId)).statusCode).toBe(200);
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/${jobId}/agent/stream`,
+      headers,
+      payload: { message: "请补充工序内容" },
+    });
+    expect(streamed.statusCode).toBe(200);
+    expect(streamed.body).toContain("event: approval");
+    const job = await app.inject({ method: "GET", url: `/api/v1/jobs/${jobId}`, headers });
+    const proposal = job.json().agent_proposals[0] as AgentProposal;
+    expect(proposal).toMatchObject({ action: "revise_instructions", state: "pending" });
+    expect(proposal.base_instructions_sha256).toMatch(/^[\da-f]{64}$/u);
+
+    const acceptUrl = `/api/v1/jobs/${jobId}/agent/proposals/${proposal.id}/accept`;
+    expect((await app.inject({ method: "POST", url: acceptUrl, headers })).statusCode).toBe(200);
+    expect((await getOp(app, jobId)).op.candidate.instructions_text).toBe("1、重新核对抽头片并锁紧。");
+    const acceptAgain = await app.inject({ method: "POST", url: acceptUrl, headers });
+    expect(acceptAgain.statusCode).toBe(409);
+    expect(acceptAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    await app.close();
+  });
 
   it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {
     const ctx = { slice: SAMPLE_SLICE, op_name: "焊接抽头", instructions_text: "草稿" };

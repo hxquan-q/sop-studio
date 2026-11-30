@@ -188,7 +188,10 @@ export function SettingsView() {
       return true;
     }
     if (draft.models.length !== savedChannel.models.length) return true;
-    return draft.models.some((m, i) => m.id !== savedChannel.models[i]?.id);
+    return draft.models.some((m, i) =>
+      m.id !== savedChannel.models[i]?.id ||
+      Boolean(m.reasoning) !== Boolean(savedChannel.models[i]?.reasoning),
+    );
   }, [draft, savedChannel]);
 
   const catalogTotal = catalog.reduce((n, g) => n + g.shown.length, 0);
@@ -551,6 +554,20 @@ export function SettingsView() {
                 {draft.models.map((m) => (
                   <span key={m.id} className="model-chip">
                     <span className="mono">{m.id}</span>
+                    <label className="model-chip-reasoning">
+                      <input
+                        type="checkbox"
+                        aria-label={`启用 ${m.id} 的推理`}
+                        checked={Boolean(m.reasoning)}
+                        onChange={(event) => setDraft((prev) => ({
+                          ...prev,
+                          models: prev.models.map((model) =>
+                            model.id === m.id ? { ...model, reasoning: event.target.checked } : model,
+                          ),
+                        }))}
+                      />
+                      <span>推理</span>
+                    </label>
                     <button
                       type="button"
                       className="model-chip-remove"

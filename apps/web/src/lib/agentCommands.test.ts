@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseCommand, type AgentCommandContext } from "./agentCommands";
+import { isExplicitCommand, parseCommand, type AgentCommandContext } from "./agentCommands";
 
 function context(
   stage: AgentCommandContext["stage"] = "human_confirm",
@@ -46,6 +46,7 @@ describe("parseCommand", () => {
     expect(parseCommand("采纳 OP10", context("human_review"))).toEqual({ type: "adopt", opCode: "OP10" });
     expect(parseCommand("release", context("release"))).toEqual({ type: "release" });
     expect(parseCommand("放行", context("release"))).toEqual({ type: "release" });
+    expect(parseCommand("下载 XLSX", context("release"))).toEqual({ type: "download" });
   });
 
   it("resolves real routing operation codes case-insensitively", () => {
@@ -59,11 +60,8 @@ describe("parseCommand", () => {
     });
     expect(parseCommand("签署 P02", routingOperations)).toEqual({ type: "sign", opCode: "P02" });
     expect(parseCommand("签署 OP10A", routingOperations)).toEqual({ type: "sign", opCode: "OP10A" });
-    expect(parseCommand("@T04-1 加一步复核", routingOperations)).toEqual({
-      type: "revise",
-      opCode: "T04-1",
-      text: "加一步复核",
-    });
+    expect(parseCommand("@T04-1 加一步复核", routingOperations).type).toBe("reply");
+    expect(isExplicitCommand("@T04-1 加一步复核")).toBe(false);
     expect(parseCommand("采纳 pa04", routingOperations)).toEqual({ type: "adopt", opCode: "PA04" });
     expect(parseCommand("签署 P99", routingOperations)).toEqual({
       type: "reply",
@@ -76,22 +74,17 @@ describe("parseCommand", () => {
     expect(parseCommand("new", context("release"))).toEqual({ type: "new" });
   });
 
-  it("parses explicit revise forms and free text for the latest unsigned review", () => {
-    expect(parseCommand("@OP10 补充目检要求", context("human_review"))).toEqual({
-      type: "revise",
-      opCode: "OP10",
-      text: "补充目检要求",
-    });
+  it("parses only explicit revision commands and leaves ordinary review questions for Agent", () => {
     expect(parseCommand("修订 OP20 补充尺寸复核", context("human_review"))).toEqual({
       type: "revise",
       opCode: "OP20",
       text: "补充尺寸复核",
     });
-    expect(parseCommand("请把检验要求写清楚", context("human_review"))).toEqual({
-      type: "revise",
-      opCode: "OP20",
-      text: "请把检验要求写清楚",
-    });
+    expect(parseCommand("A10-1 用到哪些实体？尺寸多大？", context("human_review")).type).toBe("reply");
+    expect(parseCommand("请把检验要求写清楚", context("human_review")).type).toBe("reply");
+    expect(isExplicitCommand("签署 P99")).toBe(true);
+    expect(parseCommand("签署 P99", context("human_review"))).toEqual({ type: "reply", text: "未找到工序 P99" });
+    expect(isExplicitCommand("A10-1 需要签署吗？")).toBe(false);
   });
 
   it("answers with the current wait state for unrecognized or out-of-stage commands", () => {
@@ -105,7 +98,7 @@ describe("parseCommand", () => {
     });
     expect(parseCommand("再改一下", context("human_review", { reviewOperations: [] }))).toEqual({
       type: "reply",
-      text: "没有尚未签署的工序可供修订。",
+      text: "我正在等待你逐工序验收；可发送“修订 OPxx 内容”或“签署 OPxx”。",
     });
   });
 });

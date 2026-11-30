@@ -11,7 +11,7 @@ import {
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
 import { agentWelcomeText } from "../lib/agentWelcome";
-import { parseCommand } from "../lib/agentCommands";
+import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
 import { deriveStageSuggestions, type StageSuggestion } from "../lib/agentSuggestions";
 import { classifySlot } from "../lib/agentFileSlots";
@@ -55,6 +55,7 @@ import {
 } from "../components/ai-elements/conversation";
 import { Message, MessageContent, MessageResponse } from "../components/ai-elements/message";
 import { Shimmer } from "../components/ai-elements/shimmer";
+import { AgentRunParts } from "../components/agent-run-parts";
 import { Suggestion, Suggestions } from "../components/ai-elements/suggestion";
 import { Task, TaskContent, TaskTrigger } from "../components/ai-elements/task";
 import { Tool, ToolContent, ToolHeader, ToolOutput, type ToolState } from "../components/ai-elements/tool";
@@ -509,10 +510,15 @@ export function AgentChatView() {
   } | null>(null);
 
   const job = workbench.job;
+  const agentTurns = job ? pipeline.agentTurnsByJob[job.job_id] ?? [] : [];
   const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
   useEffect(() => {
     setArtifactOpen(Boolean(job || activeIngest));
   }, [job?.job_id, activeIngest]);
+
+  useEffect(() => {
+    if (job?.agent_chat) pipeline.hydrateAgentTurns(job.job_id, job.agent_chat);
+  }, [job?.job_id, job?.agent_chat, pipeline.hydrateAgentTurns]);
 
   const stages = deriveStages({
     ingestId: pipeline.ingestId,
@@ -539,6 +545,7 @@ export function AgentChatView() {
     generationStreaming: workbench.generationStreaming,
     lastRelease: workbench.lastRelease,
     transcript: pipeline.transcript,
+    agentTurns,
     drafts: workbench.generationDrafts,
     chatStream: workbench.chatStream,
   }), [
@@ -550,6 +557,7 @@ export function AgentChatView() {
     pipeline.suggestions,
     pipeline.confirming,
     pipeline.transcript,
+    agentTurns,
     workbench.generationStreaming,
     workbench.generationDrafts,
     workbench.chatStream,
@@ -757,6 +765,25 @@ export function AgentChatView() {
       return;
     }
 
+    if (command.type === "reply" && currentWorkbench.job && !isExplicitCommand(value)) {
+      const mentionedCode = value.match(/@([^\s]+)/u)?.[1]?.replace(/[.,，。；;!?！？]+$/u, "");
+      const opCode = currentWorkbench.job.operations.find(
+        (operation) => operation.slice.op_code === mentionedCode,
+      )?.slice.op_code;
+      try {
+        await pipelineState.runAgent(currentWorkbench.job.job_id, value, opCode);
+      } catch (error) {
+        pipelineState.reply(error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+
+    if (command.type === "reply" && isExplicitCommand(value)) {
+      pipelineState.say(value);
+      pipelineState.reply(command.text);
+      return;
+    }
+
     pipelineState.say(value, command.type === "sign" ? "sign" : undefined);
     if (!currentWorkbench.job && !pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
       await startImport();
@@ -764,7 +791,7 @@ export function AgentChatView() {
     }
 
     try {
-      if (value === "下载 XLSX") {
+      if (command.type === "download" || value === "下载 XLSX") {
         await downloadReleasedPackage();
         return;
       }
@@ -840,6 +867,10 @@ export function AgentChatView() {
   }
 
   function sendComposer() {
+    if (pipeline.activeAgentRunId) {
+      pipeline.stopAgentRun();
+      return;
+    }
     if (!composerValue.trim() || sending) return;
     const text = composerValue;
     setComposerValue("");
@@ -931,6 +962,23 @@ export function AgentChatView() {
       body = item.role === "agent"
         ? <MessageResponse>{entry.text}</MessageResponse>
         : <p className="agent-user-text">{entry.text}</p>;
+    } else if (item.kind === "agent_run" && item.agentTurn) {
+      body = (
+        <AgentRunParts
+          turn={item.agentTurn}
+          onSelectOperation={selectOperation}
+          onAcceptProposal={(proposalId) => {
+            if (!job) return;
+            void useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposalId)
+              .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
+          }}
+          onRejectProposal={(proposalId) => {
+            if (!job) return;
+            void useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposalId)
+              .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
+          }}
+        />
+      );
     } else if (item.kind === "sign_summary") {
       const codes = item.signOps ?? [];
       body = (
@@ -1188,9 +1236,13 @@ export function AgentChatView() {
                       event.target.value = "";
                     }}
                   />
-                  <Button type="submit" disabled={sending || !composerValue.trim()}>
-                    <Send size={14} aria-hidden="true" />
-                    发送
+                  <Button
+                    type="submit"
+                    aria-label={pipeline.activeAgentRunId ? "停止" : "发送"}
+                    disabled={pipeline.activeAgentRunId ? false : sending || !composerValue.trim()}
+                  >
+                    {pipeline.activeAgentRunId ? <X size={14} aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
+                    {pipeline.activeAgentRunId ? "停止" : "发送"}
                   </Button>
                 </div>
               </form>

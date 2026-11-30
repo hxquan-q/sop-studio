@@ -80,7 +80,7 @@ describe("ModelRuntime sync, candidate routing, and /models fetch", () => {
         baseUrl: "https://api.example.com/v1",
         apiKey: "sk-primary-12345678",
         enabled: true,
-        models: [{ id: "gpt-4o-mini" }, { id: "gpt-4o" }],
+        models: [{ id: "gpt-4o-mini", reasoning: true }, { id: "gpt-4o" }],
       },
       {
         id: "ch-local",
@@ -104,6 +104,7 @@ describe("ModelRuntime sync, candidate routing, and /models fetch", () => {
     syncChannelsToRuntime(runtime, channels);
 
     expect(runtime.getModel("ch-primary", "gpt-4o-mini")).toBeDefined();
+    expect(runtime.getModel("ch-primary", "gpt-4o-mini")?.reasoning).toBe(true);
     expect(runtime.hasConfiguredAuth("ch-primary")).toBe(true);
     expect(runtime.hasConfiguredAuth("ch-local")).toBe(true);
     expect(runtime.getModel("ch-disabled", "claude-sonnet-4-5")).toBeUndefined();

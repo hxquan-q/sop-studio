@@ -1,4 +1,5 @@
 import type { JobDetail } from "./api";
+import type { AgentRunTurn } from "./agentRun";
 import { currentStage, deriveStages, type PipelineContext, type StageId } from "./agentPipeline";
 
 export interface TranscriptEntry {
@@ -19,7 +20,8 @@ export type TimelineKind =
   | "review_board"
   | "release_card"
   | "sign_summary"
-  | "text";
+  | "text"
+  | "agent_run";
 
 export interface TimelineItem {
   id: string;
@@ -27,11 +29,13 @@ export interface TimelineItem {
   kind: TimelineKind;
   at?: string;
   signOps?: string[];
+  agentTurn?: AgentRunTurn;
 }
 
 export interface TimelineContext extends PipelineContext {
   ingestId?: string | null;
   transcript: TranscriptEntry[];
+  agentTurns?: AgentRunTurn[];
   drafts: Record<string, string>;
   chatStream: { opCode: string; text: string } | null;
 }
@@ -123,8 +127,27 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
   }
 
   const availableIds = new Set(items.map((item) => item.id));
+  const dynamicEntries: Array<{ item: TimelineItem; afterItemId: string; order: string }> =
+    transcriptTimelineItems(ctx.transcript).map((entry) => ({
+    ...entry,
+    order: entry.item.at ?? "",
+  }));
+  for (const turn of ctx.agentTurns ?? []) {
+    dynamicEntries.push({
+      item: {
+        id: turn.id,
+        role: turn.role === "user" ? "user" : "agent",
+        kind: "agent_run" as const,
+        at: turn.at,
+        agentTurn: turn,
+      },
+      afterItemId: turn.afterItemId ?? "welcome",
+      order: turn.at ?? "",
+    });
+  }
+  dynamicEntries.sort((a, b) => a.order.localeCompare(b.order));
   const entriesByAnchor = new Map<string, TimelineItem[]>();
-  for (const entry of transcriptTimelineItems(ctx.transcript)) {
+  for (const entry of dynamicEntries) {
     const anchor = availableIds.has(entry.afterItemId) ? entry.afterItemId : "welcome";
     const anchored = entriesByAnchor.get(anchor) ?? [];
     anchored.push(entry.item);

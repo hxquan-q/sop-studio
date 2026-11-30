@@ -48,6 +48,16 @@ import {
   type ThinkingLevel,
 } from "./app_settings";
 import {
+  buildAgentPrompt,
+  loadEvalBodies,
+  resolveJobEvalPath,
+  runAgentTurn,
+  type AgentProposal,
+  type AgentRunPart,
+  type AgentSseEvent,
+  type StoredAgentChatTurn,
+} from "./agent_run";
+import {
   CHANNEL_PRESETS,
   fetchRemoteChannelModels,
   listModels,
@@ -125,9 +135,12 @@ export interface StoredJobState {
   /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
   view_pngs: Record<string, string>;
   view_plan?: ViewRenderPlan;
+  eval_path?: string;
   xlsx_path?: string;
   product_graph?: unknown;
   body_fingerprints?: Record<string, unknown>;
+  agent_chat?: StoredAgentChatTurn[];
+  agent_proposals?: Record<string, AgentProposal>;
   audit: AuditEvent[];
   updated_at: string;
 }
@@ -142,6 +155,7 @@ export interface ServerBuildOptions {
   dataDir?: string;
   /// 默认用内置 Pi；测试注入替身。
   agent?: StepAgent;
+  agentRunner?: typeof runAgentTurn;
 }
 
 interface JobMeta {
@@ -557,7 +571,7 @@ export async function buildOrchestratorServer(
       callouts: st.candidate.callouts,
     });
   const SKIP = Symbol("skip");
-  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string) => {
+  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string, force = false) => {
     const st = job.operations.get(opCode)!;
     const engineerEditedSinceRetry = () =>
       engineerOwned(st) && (retrySnapshot === undefined || generationInputSnapshot(st) !== retrySnapshot);
@@ -570,6 +584,7 @@ export async function buildOrchestratorServer(
           st.routing,
           draft.instructions_text,
           processSpecSources(job.operations, opCode),
+          force ? randomUUID() : undefined,
         ]),
       )
       .digest("hex");
@@ -1300,6 +1315,7 @@ export async function buildOrchestratorServer(
           return reply.code(result.status).send(result.body);
         }
         const job = result.job;
+        if (record.eval_path) job.eval_path = record.eval_path;
         const viewPlan = createViewRenderPlan(
           record.files.stp,
           bodies.map((body) => body.name),
@@ -1429,6 +1445,7 @@ export async function buildOrchestratorServer(
       );
       if (!created.ok) return reply.code(created.status).send(created.body);
       const revised = created.job;
+      if (record.eval_path) revised.eval_path = record.eval_path;
       for (const [opCode, nextOp] of revised.operations) {
         const oldOp = baseline.operations.get(opCode);
         if (!oldOp || !preserved.has(opCode)) continue;
@@ -1504,6 +1521,8 @@ export async function buildOrchestratorServer(
       qty_discrepancies: qtyDiscrepancies,
       operations: Array.from(job.operations.values()),
       audit: job.audit,
+      agent_chat: job.agent_chat ?? [],
+      agent_proposals: Object.values(job.agent_proposals ?? {}),
     };
   });
 
@@ -1816,6 +1835,241 @@ export async function buildOrchestratorServer(
       reply.raw.end();
     }
   });
+
+  const appendAgentEvent = (turn: StoredAgentChatTurn, event: AgentSseEvent) => {
+    if (event.event === "reasoning_delta") {
+      const last = turn.parts.at(-1);
+      if (last?.kind === "reasoning") {
+        last.text = `${last.text}${event.data.text}`.slice(-4000);
+        last.streaming = true;
+      } else {
+        turn.parts.push({ kind: "reasoning", text: event.data.text.slice(-4000), streaming: true });
+      }
+    } else if (event.event === "reasoning_end") {
+      const last = [...turn.parts].reverse().find((part) => part.kind === "reasoning");
+      if (last?.kind === "reasoning") {
+        last.ms = event.data.ms;
+        last.streaming = false;
+      }
+    } else if (event.event === "text_delta") {
+      const last = turn.parts.at(-1);
+      if (last?.kind === "text") last.text += event.data.text;
+      else turn.parts.push({ kind: "text", text: event.data.text });
+    } else if (event.event === "tool_start") {
+      turn.parts.push({
+        kind: "tool",
+        id: event.data.id,
+        name: event.data.name,
+        label: event.data.label,
+        args: event.data.args,
+        state: "running",
+      });
+    } else if (event.event === "tool_end") {
+      const tool = [...turn.parts].reverse().find((part) => part.kind === "tool" && part.id === event.data.id);
+      if (tool?.kind === "tool") {
+        tool.state = event.data.ok ? "done" : "error";
+        tool.summary = event.data.summary;
+        tool.data = event.data.data;
+        tool.ms = event.data.ms;
+      }
+    } else if (event.event === "approval") {
+      turn.parts.push({
+        kind: "approval",
+        id: event.data.id,
+        action: event.data.action,
+        op_code: event.data.op_code,
+        summary: event.data.summary,
+        payload: event.data.payload,
+        state: "pending",
+      });
+    } else if (event.event === "error") {
+      turn.parts.push({ kind: "text", text: `${event.data.code}: ${event.data.message}` });
+    } else if (event.event === "run_end") {
+      for (const part of turn.parts) {
+        if (part.kind === "reasoning") part.streaming = false;
+      }
+    }
+  };
+
+  app.post<{
+    Params: { jobId: string };
+    Body: { message?: unknown; op_code?: unknown; after_item_id?: unknown };
+  }>("/api/v1/jobs/:jobId/agent/stream", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
+    const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    const opCode = typeof req.body?.op_code === "string" ? req.body.op_code.trim() || undefined : undefined;
+    const afterItemId = typeof req.body?.after_item_id === "string" ? req.body.after_item_id.slice(0, 120) : undefined;
+    if (!message) {
+      return reply.code(400).send({ error: "INVALID_AGENT_MESSAGE", code: "INVALID_AGENT_MESSAGE", message: "message is required" });
+    }
+    try {
+      buildAgentPrompt(job, message, opCode);
+    } catch (error) {
+      if ((error as { code?: string }).code === "CONTEXT_BUDGET_EXCEEDED") {
+        return reply.code(422).send({
+          error: "CONTEXT_BUDGET_EXCEEDED",
+          code: "CONTEXT_BUDGET_EXCEEDED",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    }
+
+    sseHead(req, reply);
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    const keepAlive = setInterval(() => {
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.write(": ping\n\n");
+    }, 15000);
+    reply.raw.on("close", onClose);
+    const userTurn: StoredAgentChatTurn = {
+      id: randomUUID(),
+      role: "user",
+      parts: [{ kind: "text", text: message }],
+      at: new Date().toISOString(),
+      ...(afterItemId ? { after_item_id: afterItemId } : {}),
+    };
+    const assistantTurn: StoredAgentChatTurn = {
+      id: randomUUID(),
+      role: "assistant",
+      parts: [],
+      at: new Date().toISOString(),
+      ...(afterItemId ? { after_item_id: afterItemId } : {}),
+    };
+    try {
+      // runAgentTurn builds its prompt from the preceding history before these turns are appended.
+      const run = (options.agentRunner ?? runAgentTurn)({
+        job,
+        message,
+        opCode,
+        scratchDir: path.join(dataRoot, "agent-runs", job.job_id),
+        resolveModels: () => resolveTaskModels("step_chat"),
+        loadBodies: () => loadEvalBodies(resolveJobEvalPath(job, dataRoot)),
+        persist,
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (controller.signal.aborted || reply.raw.destroyed) return;
+          appendAgentEvent(assistantTurn, event);
+          sendEvent(reply, event.event, event.data);
+        },
+      });
+      job.agent_chat ??= [];
+      job.agent_chat.push(userTurn, assistantTurn);
+      await run;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const code = (error as { code?: string }).code === "CONTEXT_BUDGET_EXCEEDED"
+          ? "CONTEXT_BUDGET_EXCEEDED"
+          : "AGENT_UNAVAILABLE";
+        const event: AgentSseEvent = {
+          event: "error",
+          data: { code, message: error instanceof Error ? error.message : String(error) },
+        };
+        appendAgentEvent(assistantTurn, event);
+        sendEvent(reply, event.event, event.data);
+      }
+    } finally {
+      clearInterval(keepAlive);
+      reply.raw.off("close", onClose);
+      if (controller.signal.aborted) {
+        for (const part of assistantTurn.parts) {
+          if (part.kind === "reasoning") part.streaming = false;
+          if (part.kind === "tool" && part.state === "running") {
+            part.state = "error";
+            part.summary = "已停止";
+          }
+        }
+      }
+      for (const part of assistantTurn.parts) {
+        if (part.kind === "reasoning") part.text = part.text.slice(-4000);
+      }
+      if (job.agent_chat?.includes(assistantTurn)) persist(job);
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+    }
+  });
+
+  const updateStoredApprovalPart = (job: StoredJobState, proposal: AgentProposal) => {
+    for (const turn of job.agent_chat ?? []) {
+      for (const part of turn.parts) {
+        if (part.kind === "approval" && part.id === proposal.id) part.state = proposal.state;
+      }
+    }
+  };
+
+  app.post<{ Params: { jobId: string; id: string } }>(
+    "/api/v1/jobs/:jobId/agent/proposals/:id/accept",
+    async (req, reply) => {
+      const job = jobs.get(req.params.jobId);
+      if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
+      const proposal = job.agent_proposals?.[req.params.id];
+      if (!proposal) return reply.code(404).send({ error: "PROPOSAL_NOT_FOUND", code: "PROPOSAL_NOT_FOUND" });
+      if (proposal.state !== "pending") {
+        return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+      }
+      const op = job.operations.get(proposal.op_code);
+      if (!op) return reply.code(404).send({ error: "OP_NOT_FOUND", code: "OP_NOT_FOUND" });
+      if (exportingJobs.has(job.job_id)) {
+        return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
+      }
+      if (proposal.action === "revise_instructions") {
+        if (
+          proposal.base_instructions_sha256 &&
+          createHash("sha256").update(op.candidate.instructions_text).digest("hex") !== proposal.base_instructions_sha256
+        ) {
+          return reply.code(409).send({ error: "PROPOSAL_STALE", code: "PROPOSAL_STALE" });
+        }
+        const nextText = proposal.payload.instructions_text;
+        if (typeof nextText !== "string") return reply.code(422).send({ error: "INVALID_PROPOSAL", code: "INVALID_PROPOSAL" });
+        op.candidate.instructions_text = nextText;
+        op.author = "engineer";
+        if (op.generation?.state === "failed" && nextText.trim()) op.generation = { state: "skipped" };
+        op.signoff = undefined;
+        appendAudit(job, "operation_edited", "engineer", "采纳 Agent 作业指导修订", proposal.op_code, {
+          agent_proposal_id: proposal.id,
+        });
+        rescore(job);
+        if (!op.scorecard.allPassed) {
+          if (!op.slice.quality_flags.includes("MANUAL_EDIT_GUARDRAIL_FAIL")) {
+            op.slice.quality_flags.push("MANUAL_EDIT_GUARDRAIL_FAIL");
+          }
+        } else {
+          op.slice.quality_flags = op.slice.quality_flags.filter((flag) => flag !== "MANUAL_EDIT_GUARDRAIL_FAIL");
+        }
+        proposal.state = "accepted";
+        updateStoredApprovalPart(job, proposal);
+        persist(job);
+        return { proposal, scorecard: op.scorecard, quality_flags: op.slice.quality_flags };
+      }
+      if (op.generation?.state === "queued" || op.generation?.state === "running") {
+        return reply.code(409).send({ error: "GENERATION_IN_PROGRESS", code: "GENERATION_IN_PROGRESS" });
+      }
+      proposal.state = "accepted";
+      updateStoredApprovalPart(job, proposal);
+      op.signoff = undefined;
+      const retrySnapshot = generationInputSnapshot(op);
+      persist(job);
+      await generateOperation(job, proposal.op_code, retrySnapshot, true);
+      return { proposal, operation: job.operations.get(proposal.op_code) };
+    },
+  );
+
+  app.post<{ Params: { jobId: string; id: string } }>(
+    "/api/v1/jobs/:jobId/agent/proposals/:id/reject",
+    async (req, reply) => {
+      const job = jobs.get(req.params.jobId);
+      if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
+      const proposal = job.agent_proposals?.[req.params.id];
+      if (!proposal) return reply.code(404).send({ error: "PROPOSAL_NOT_FOUND", code: "PROPOSAL_NOT_FOUND" });
+      if (proposal.state !== "pending") {
+        return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+      }
+      proposal.state = "rejected";
+      updateStoredApprovalPart(job, proposal);
+      persist(job);
+      return { proposal };
+    },
+  );
 
   // Hard Ratchet #11 / R8_RELEASE_GATE: Block export with HTTP 409 when any flag or ★ sign-off is pending
   app.post<{ Params: { jobId: string } }>("/api/v1/jobs/:jobId/export", async (req, reply) => {

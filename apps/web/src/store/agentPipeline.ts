@@ -7,9 +7,10 @@ import {
   type AssignmentDecision,
   type SuggestedAssignment,
 } from "../lib/agentPipeline";
-import type { IngestDetail, IngestUpload } from "../lib/api";
+import { ApiError, type IngestDetail, type IngestUpload, type StoredAgentChatTurn } from "../lib/api";
 import type { TranscriptEntry } from "../lib/agentTimeline";
 import { clearCurrentJobId } from "../lib/jobSession";
+import { applyAgentEvent, type AgentRunTurn } from "../lib/agentRun";
 import type { ReleaseOutcome } from "./workbench";
 import { useWorkbenchStore } from "./workbench";
 
@@ -26,6 +27,9 @@ export interface AgentPipelineState {
   error: string | null;
   signer: { pe: string; qe: string };
   transcript: TranscriptEntry[];
+  agentTurnsByJob: Record<string, AgentRunTurn[]>;
+  activeAgentRunId: string | null;
+  activeAgentRunJobId: string | null;
   start: (upload: IngestUpload) => Promise<void>;
   suggest: () => Promise<void>;
   decide: (code: string, decision: AssignmentDecision) => void;
@@ -35,6 +39,11 @@ export interface AgentPipelineState {
   setSigner: (pe: string, qe: string) => void;
   say: (text: string, tag?: TranscriptEntry["tag"]) => void;
   reply: (text: string, tag?: TranscriptEntry["tag"]) => void;
+  hydrateAgentTurns: (jobId: string, turns: StoredAgentChatTurn[]) => void;
+  runAgent: (jobId: string, message: string, opCode?: string, afterItemId?: string) => Promise<void>;
+  stopAgentRun: () => void;
+  acceptAgentProposal: (jobId: string, proposalId: string) => Promise<void>;
+  rejectAgentProposal: (jobId: string, proposalId: string) => Promise<void>;
   approve: (opCode: string, clearReason?: string) => Promise<void>;
   revise: (opCode: string, text: string) => Promise<void>;
   adopt: (opCode: string) => Promise<void>;
@@ -45,6 +54,8 @@ export interface AgentPipelineState {
 let runToken = 0;
 let pollTimer: number | null = null;
 let transcriptSequence = 0;
+let agentRunSequence = 0;
+let agentRunController: AbortController | null = null;
 
 function readSigner(): { pe: string; qe: string } {
   try {
@@ -166,6 +177,40 @@ function appendTranscript(role: TranscriptEntry["role"], text: string, tag?: Tra
   useAgentPipelineStore.setState((state) => ({ transcript: [...state.transcript, entry] }));
 }
 
+function storedAgentTurn(turn: StoredAgentChatTurn): AgentRunTurn {
+  const active = turn.parts.some(
+    (part) => part.kind === "tool" && part.state === "running" ||
+      part.kind === "reasoning" && part.streaming,
+  );
+  const failed = turn.parts.some(
+    (part) => part.kind === "text" && /^(?:AGENT_|CONTEXT_)/u.test(part.text),
+  );
+  return {
+    id: turn.id,
+    role: turn.role === "user" ? "user" : "assistant",
+    status: active ? "running" : failed ? "error" : "done",
+    parts: turn.parts,
+    at: turn.at,
+    afterItemId: turn.after_item_id ?? "welcome",
+  };
+}
+
+function updateProposalPart(
+  turns: AgentRunTurn[],
+  proposalId: string,
+  state: "accepted" | "rejected" | "stale",
+  error?: string,
+): AgentRunTurn[] {
+  return turns.map((turn) => ({
+    ...turn,
+    parts: turn.parts.map((part) =>
+      part.kind === "approval" && part.id === proposalId
+        ? { ...part, state, ...(error ? { error } : {}) }
+        : part,
+    ),
+  }));
+}
+
 export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   ingestId: null,
   ingest: null,
@@ -177,6 +222,9 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   error: null,
   signer: readSigner(),
   transcript: [],
+  agentTurnsByJob: {},
+  activeAgentRunId: null,
+  activeAgentRunJobId: null,
 
   start: async (upload) => {
     const token = ++runToken;
@@ -293,6 +341,160 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
 
   say: (text, tag) => appendTranscript("user", text, tag),
   reply: (text, tag) => appendTranscript("agent", text, tag),
+
+  hydrateAgentTurns: (jobId, turns) => {
+    if (get().activeAgentRunJobId === jobId) return;
+    set((state) => ({
+      agentTurnsByJob: {
+        ...state.agentTurnsByJob,
+        [jobId]: turns.map(storedAgentTurn),
+      },
+    }));
+  },
+
+  runAgent: async (jobId, message, opCode, afterItemId = currentTimelineAnchor()) => {
+    if (agentRunController) throw new Error("Agent 正在运行");
+    const api = getWorkbenchApi();
+    const controller = new AbortController();
+    agentRunController = controller;
+    const runId = `agent-run-${Date.now()}-${++agentRunSequence}`;
+    const at = new Date().toISOString();
+    const userTurn: AgentRunTurn = {
+      id: `${runId}-user`,
+      role: "user",
+      status: "done",
+      parts: [{ kind: "text", text: message }],
+      at,
+      afterItemId,
+    };
+    const assistantTurn: AgentRunTurn = {
+      id: runId,
+      role: "assistant",
+      status: "running",
+      parts: [],
+      at: new Date().toISOString(),
+      afterItemId,
+    };
+    set((state) => ({
+      agentTurnsByJob: {
+        ...state.agentTurnsByJob,
+        [jobId]: [...(state.agentTurnsByJob[jobId] ?? []), userTurn, assistantTurn],
+      },
+      activeAgentRunId: runId,
+      activeAgentRunJobId: jobId,
+    }));
+    try {
+      await api.streamAgentRun(
+        jobId,
+        { message, ...(opCode ? { op_code: opCode } : {}), after_item_id: afterItemId },
+        (event) => {
+          set((state) => ({
+            agentTurnsByJob: {
+              ...state.agentTurnsByJob,
+              [jobId]: (state.agentTurnsByJob[jobId] ?? []).map((turn) =>
+                turn.id === runId ? applyAgentEvent(turn, event) : turn,
+              ),
+            },
+          }));
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: (state.agentTurnsByJob[jobId] ?? []).map((turn) =>
+              turn.id === runId && turn.status === "running"
+                ? applyAgentEvent(turn, { event: "run_end", data: { ok: false, ms: 0 } })
+                : turn,
+            ),
+          },
+        }));
+      }
+      const workbench = useWorkbenchStore.getState();
+      if (workbench.jobId === jobId) await workbench.refreshJob();
+    } catch (error) {
+      if (controller.signal.aborted) {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: (state.agentTurnsByJob[jobId] ?? []).map((turn) =>
+              turn.id === runId && turn.status === "running"
+                ? applyAgentEvent(turn, { event: "run_end", data: { ok: false, ms: 0 } })
+                : turn,
+            ),
+          },
+        }));
+      } else {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: (state.agentTurnsByJob[jobId] ?? []).map((turn) =>
+              turn.id === runId
+                ? applyAgentEvent(turn, {
+                    event: "error",
+                    data: {
+                      code: error instanceof ApiError ? error.code : "AGENT_UNAVAILABLE",
+                      message: errorMessage(error),
+                    },
+                  })
+                : turn,
+            ),
+          },
+        }));
+      }
+    } finally {
+      if (agentRunController === controller) agentRunController = null;
+      set({ activeAgentRunId: null, activeAgentRunJobId: null });
+    }
+  },
+
+  stopAgentRun: () => agentRunController?.abort(),
+
+  acceptAgentProposal: async (jobId, proposalId) => {
+    try {
+      await getWorkbenchApi().acceptProposal(jobId, proposalId);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "PROPOSAL_STALE") {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: updateProposalPart(
+              state.agentTurnsByJob[jobId] ?? [],
+              proposalId,
+              "stale",
+              "作业内容已更新，此提案已过期，请重新向 Agent 提出修改。",
+            ),
+          },
+        }));
+        return;
+      }
+      throw error;
+    }
+    set((state) => ({
+      agentTurnsByJob: {
+        ...state.agentTurnsByJob,
+        [jobId]: updateProposalPart(state.agentTurnsByJob[jobId] ?? [], proposalId, "accepted"),
+      },
+    }));
+    const workbench = useWorkbenchStore.getState();
+    if (workbench.jobId === jobId) {
+      await workbench.refreshJob();
+      useWorkbenchStore.setState({ lastRelease: null });
+    }
+  },
+
+  rejectAgentProposal: async (jobId, proposalId) => {
+    await getWorkbenchApi().rejectProposal(jobId, proposalId);
+    set((state) => ({
+      agentTurnsByJob: {
+        ...state.agentTurnsByJob,
+        [jobId]: updateProposalPart(state.agentTurnsByJob[jobId] ?? [], proposalId, "rejected"),
+      },
+    }));
+    const workbench = useWorkbenchStore.getState();
+    if (workbench.jobId === jobId) await workbench.refreshJob();
+  },
 
   approve: async (opCode, clearReason) => {
     const { signer } = get();

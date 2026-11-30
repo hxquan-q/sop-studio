@@ -14,6 +14,7 @@ export type AgentCommand =
   | { type: "sign"; opCode: string }
   | { type: "adopt"; opCode: string }
   | { type: "release" }
+  | { type: "download" }
   | { type: "new" }
   | { type: "revise"; opCode: string; text: string }
   | { type: "reply"; text: string };
@@ -93,9 +94,11 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
     return ctx.stage === "release" ? { type: "release" } : reply(waitingFor(ctx.stage));
   }
 
-  const explicitRevision = input.startsWith("@")
-    ? new RegExp(`^@${OP_CODE}\\s+(.+)$`, "i").exec(input)
-    : new RegExp(`^(?:\\/?修订|\\/?revise)\\s+${OP_CODE}\\s+(.+)$`, "i").exec(input);
+  if (/^(?:\/?下载(?:\s+XLSX)?|\/?download(?:\s+XLSX)?)$/i.test(input)) {
+    return ctx.stage === "release" ? { type: "download" } : reply(waitingFor(ctx.stage));
+  }
+
+  const explicitRevision = new RegExp(`^(?:\\/?修订|\\/?revise)\\s+${OP_CODE}\\s+(.+)$`, "i").exec(input);
   if (explicitRevision) {
     if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
     const opCode = resolveOperation(explicitRevision[1]!, ctx);
@@ -109,12 +112,11 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
     };
   }
 
-  if (isReviewStage(ctx.stage)) {
-    const operation = [...ctx.reviewOperations].reverse().find((candidate) => !candidate.signed);
-    return operation
-      ? { type: "revise", opCode: operation.opCode, text: input }
-      : reply("没有尚未签署的工序可供修订。");
-  }
-
   return reply(waitingFor(ctx.stage));
+}
+
+const EXPLICIT_COMMAND = /^(?:\/?(?:新建(?:会话)?|new|全部采纳|accept\s+all|全部拒绝|reject\s+all|确认|confirm|签署|sign|采纳|adopt|修订|revise|放行|release|下载|download))(?=\s|$)/iu;
+
+export function isExplicitCommand(text: string): boolean {
+  return EXPLICIT_COMMAND.test(text.trim());
 }
