@@ -165,6 +165,13 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
           : ctx.suggestions !== null
             ? { state: "done" }
             : { state: "pending" };
+  const reviewComplete =
+    jobLoaded &&
+    (ctx.job?.blockers.length ?? 0) === 0 &&
+    (ctx.job?.operations.every(
+      (operation) => Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer),
+    ) ??
+      false);
 
   const stages: Record<StageId, StageStatus> = {
     import: ctx.uploading
@@ -195,10 +202,10 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
         : { state: "pending" },
     human_review: !jobLoaded
       ? { state: "pending" }
-      : (ctx.job?.blockers.length ?? 0) > 0
-        ? { state: "awaiting_human" }
-        : { state: "done" },
-    release: !jobLoaded || (ctx.job?.blockers.length ?? 0) > 0
+      : reviewComplete
+        ? { state: "done" }
+        : { state: "awaiting_human" },
+    release: !reviewComplete
       ? { state: "pending" }
       : ctx.lastRelease?.status === "released"
         ? { state: "done" }

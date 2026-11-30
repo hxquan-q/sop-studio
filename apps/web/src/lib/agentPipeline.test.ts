@@ -54,7 +54,10 @@ function ingest(overrides: Partial<IngestDetail> = {}): IngestDetail {
 
 function job(
   overrides: Omit<Partial<JobDetail>, "operations"> & {
-    operations?: Array<{ generation?: { state: string } }>;
+    operations?: Array<{
+      generation?: { state: string };
+      signoff?: { process_engineer?: string; quality_engineer?: string };
+    }>;
   } = {},
 ): JobDetail {
   return {
@@ -254,6 +257,20 @@ describe("agent pipeline stage derivation", () => {
       "awaiting_human",
     );
     expect(deriveStages(context({ job: job(), lastRelease: { status: "released" } })).release.state).toBe("done");
+  });
+
+  it("requires every operation to have both engineer signoffs before review completes", () => {
+    const unsigned = job({ operations: [{ signoff: { process_engineer: "张工" } }] });
+    const waiting = deriveStages(context({ job: unsigned }));
+    expect(waiting.human_review.state).toBe("awaiting_human");
+    expect(waiting.release.state).toBe("pending");
+
+    const signed = job({
+      operations: [{ signoff: { process_engineer: "张工", quality_engineer: "李工" } }],
+    });
+    const ready = deriveStages(context({ job: signed }));
+    expect(ready.human_review.state).toBe("done");
+    expect(ready.release.state).toBe("awaiting_human");
   });
 
   it("returns the first stage that is not complete", () => {
