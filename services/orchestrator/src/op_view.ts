@@ -707,12 +707,12 @@ export function planOperationView(
   const camera: OrbitCamera = { target, yaw, pitch: viewPitch, distance: height / (0.8 * scale) };
 
   const anchors: Array<{
-    partIndex: number;
     label: string;
     anchor: [number, number];
     member_anchors_px?: [number, number][];
     count: number;
     radius: number;
+    partCounts?: Map<number, number>;
   }> = [];
   if (processOnly) {
     plannedParts.forEach((part, partIndex) => {
@@ -726,7 +726,6 @@ export function planOperationView(
       for (const point of points) {
         const projected = project(point);
         const cluster = anchors.find((item) =>
-          item.partIndex === partIndex &&
           Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < Math.min(item.radius, radius),
         );
         if (cluster) {
@@ -738,18 +737,28 @@ export function planOperationView(
           (cluster.member_anchors_px ??= []).push(projected);
           cluster.count = count;
           cluster.radius = Math.min(cluster.radius, radius);
+          cluster.partCounts!.set(partIndex, (cluster.partCounts!.get(partIndex) ?? 0) + 1);
         } else {
-          anchors.push({ partIndex, label: part.label, anchor: projected, member_anchors_px: [projected], count: 1, radius });
+          anchors.push({
+            label: part.label,
+            anchor: projected,
+            member_anchors_px: [projected],
+            count: 1,
+            radius,
+            partCounts: new Map([[partIndex, 1]]),
+          });
         }
       }
     });
-    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0] || a.partIndex - b.partIndex);
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
     anchors.splice(MAX_PROCESS_CALLOUTS);
     anchors.forEach((item, index) => {
-      item.label = calloutLabel(
-        `${index + 1} ${plannedParts[item.partIndex]!.bom_name}`,
-        item.count > 1 ? `×${item.count}` : "",
-      );
+      const partCounts = [...(item.partCounts ?? [])].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+      const firstName = plannedParts[partCounts[0]![0]]!.bom_name;
+      const suffix = partCounts.length > 1
+        ? `等${partCounts.length}种\u00d7${item.count}`
+        : item.count > 1 ? `\u00d7${item.count}` : "";
+      item.label = calloutLabel(`${index + 1} ${firstName}`, suffix);
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
       if (item.count > 1) {
         item.member_anchors_px = (item.member_anchors_px ?? []).map(([x, y]) => [Math.round(x), Math.round(y)]);
@@ -761,7 +770,7 @@ export function planOperationView(
       if (!first || anchors.length >= MAX_CALLOUTS) return;
       const [x, y] = project(center(boxes.get(first)!));
       if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-      anchors.push({ partIndex: idx, label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1, radius: CALLOUT_CLUSTER_RADIUS_PX });
+      anchors.push({ label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1, radius: CALLOUT_CLUSTER_RADIUS_PX });
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }

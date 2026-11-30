@@ -485,20 +485,41 @@ describe("planOperationView", () => {
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
-  it("keeps coincident anchors from different selected parts separate", () => {
+  it("clusters coincident anchors from different selected parts with a mixed label", () => {
     const view = planOperationView(
       [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
       { active_parts: [], historical_occurrences: ["Housing"] },
       [800, 600],
       [
         { part_code: "SCREW-A", bom_name: "A", occurrences: [], anchors_mm: [[0, 0, 0]] },
-        { part_code: "SCREW-B", bom_name: "B", occurrences: [], anchors_mm: [[0, 10, 0]] },
+        { part_code: "SCREW-B", bom_name: "B", occurrences: [], anchors_mm: [[0, 0, 0]] },
       ],
       "positive-z",
     );
 
-    expect(view.callouts).toHaveLength(2);
-    expect(new Set(view.callouts.map((callout) => callout.label.slice(2)))).toEqual(new Set(["A", "B"]));
+    expect(view.callouts).toHaveLength(1);
+    expect(view.callouts[0]?.label).toBe("1 A等2种×2");
+    expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
+    expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("merges the 25 T01-like shared-target leaders before the normal crossing check", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      Array.from({ length: 25 }, (_, index) => ({
+        part_code: `SCREW-${index}`,
+        bom_name: `P${index}`,
+        occurrences: [],
+        anchors_mm: [[0, 0, 0] as [number, number, number]],
+      })),
+      "positive-z",
+    );
+
+    expect(view.callouts).toHaveLength(1);
+    expect(view.callouts[0]?.member_anchors_px).toHaveLength(25);
+    expect(view.callouts[0]?.label).toContain("×25");
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
