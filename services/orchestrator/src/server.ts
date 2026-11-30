@@ -26,7 +26,7 @@ import {
   type IngestConfig,
   type IngestRecord,
 } from "./ingest";
-import { RoutingStepSchema, promptOnce, type RoutingStep } from "./routing_parser";
+import { RoutingStepSchema, extractJsonObject, promptOnce, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
 import { planOperationView, renderOperationViews, type EvalBody, type HighlightPart, type OperationView } from "./op_view";
 import { highlightCandidates, resolveHighlightParts } from "./highlight_parts";
@@ -34,6 +34,7 @@ import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount }
 import {
   AgentReplyError,
   createPiStepAgent,
+  promptNonEmpty,
   type ChatReply,
   type StepAgent,
   type StepContext,
@@ -1976,11 +1977,16 @@ export async function buildOrchestratorServer(
           let lastError: unknown;
           for (const candidate of attempts) {
             try {
-              answer = await promptOnce(systemPrompt, prompt, scratchDir, candidate ? {
+              const promptOptions = candidate ? {
                 model: candidate.model,
                 modelRuntime: candidate.runtime,
                 ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
-              } : {});
+              } : {};
+              answer = await promptNonEmpty(() => {
+                return promptOnce(systemPrompt, prompt, scratchDir, {
+                  ...promptOptions,
+                });
+              });
               break;
             } catch (error) {
               lastError = error;
@@ -1991,7 +1997,7 @@ export async function buildOrchestratorServer(
         const parsed = z.object({
           part_codes: z.array(z.string().trim().min(1)).min(1).max(8),
           reason: z.string().trim().min(1).max(500),
-        }).strict().safeParse(JSON.parse(answer));
+        }).strict().safeParse(extractJsonObject(answer));
         if (!parsed.success) throw Object.assign(new Error("模型输出不符合高亮建议 JSON 格式"), { code: "INVALID_SUGGESTION_JSON" });
         const candidateCodes = new Set(candidates.map((part) => part.part_code));
         if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
