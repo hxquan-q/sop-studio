@@ -79,7 +79,7 @@ function contextPayload(ctx: StepContext): string {
     materials: slice.active_parts.map((p) => ({
       code: p.part_code,
       name: p.bom_name,
-      qty: formatBomQty(p.bom_qty),
+      qty: formatBomQty(p.station_qty ?? p.bom_qty),
       unit: p.unit,
     })),
     constraints: slice.authorized_constraints
