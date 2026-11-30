@@ -3195,7 +3195,12 @@ code,
 }
 
 .agent-review-table {
-  min-width: 1180px;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.agent-review-table th:nth-child(1) {
+  width: 28%;
 }
 
 .agent-signer-fields {
@@ -3228,10 +3233,12 @@ code,
 
 .agent-op-actions {
   display: flex;
-  min-width: 220px;
+  min-width: 0;
+  width: 100%;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+  margin-top: 10px;
 }
 
 .agent-op-actions > .field {
@@ -3243,6 +3250,11 @@ code,
   width: 100%;
   align-items: flex-end;
   gap: 6px;
+}
+
+.agent-revise textarea {
+  min-width: 0;
+  flex: 1;
 }
 
 .agent-revise textarea {

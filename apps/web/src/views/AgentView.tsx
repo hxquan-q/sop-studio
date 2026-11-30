@@ -593,7 +593,6 @@ function ReviewPanel({ job }: { job: JobDetail | null }) {
                   <Table.Head>门禁</Table.Head>
                   <Table.Head>质量标记</Table.Head>
                   <Table.Head>签署人</Table.Head>
-                  <Table.Head>验收</Table.Head>
                 </Table.Row>
               </Table.Header>
               <Table.Body>
@@ -605,6 +604,7 @@ function ReviewPanel({ job }: { job: JobDetail | null }) {
                         {operation.slice.is_critical_star ? <StarMark /> : null}
                       </div>
                       <span className="agent-op-name">{operation.op_name ?? opName(operation.slice)}</span>
+                      <ReviewOperationActions operation={operation} signerReady={signerReady} />
                     </Table.Cell>
                     <Table.Cell>
                       <Badge size="small" variant={generationVariant(operation)}>
@@ -624,9 +624,6 @@ function ReviewPanel({ job }: { job: JobDetail | null }) {
                     <Table.Cell>
                       <span>PE {operation.signoff?.process_engineer ?? "—"}</span>
                       <span>QE {operation.signoff?.quality_engineer ?? "—"}</span>
-                    </Table.Cell>
-                    <Table.Cell>
-                      <ReviewOperationActions operation={operation} signerReady={signerReady} />
                     </Table.Cell>
                   </Table.Row>
                 ))}
