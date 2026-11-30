@@ -29,6 +29,7 @@ import { buildGenerationCacheKey, buildOrchestratorServer, processSpecSources, t
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 import { JobStore } from "../src/job_store";
 import { createAgentTools, type AgentProposal } from "../src/agent_run";
+import type { ProcessViewDirectionMeasurement } from "../src/op_view";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -889,6 +890,66 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     });
     expect(blocked.statusCode).toBe(409);
     expect(blocked.json()).toMatchObject({ error: "VIEW_RENDER_FAILED", op_codes: ["A06"] });
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("does not accept a proposal rejected while direction probing is in flight", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-accept-race-"));
+    const proposal: AgentProposal = {
+      id: "highlight-race",
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: {
+        parts: [{ part_code: "SCREW", bom_name: "è°ƒè°èžºæ†", occurrences: ["Screw_1"] }],
+        reason: "æµ‹è¯•å¹¶å‘çŠ¶æ€",
+      },
+      summary: "å»ºè®®é«˜äº®",
+      state: "pending",
+      at: "2026-01-01T00:00:00.000Z",
+    };
+    const { stpPath } = await seedHighlightJob("job-highlight-accept-race", dataDir, ["A06"], [proposal]);
+    const solidcraftBin = path.join(dataDir, "solidcraft");
+    fs.writeFileSync(solidcraftBin, "");
+    let startProbe!: () => void;
+    const probeStarted = new Promise<void>((resolve) => { startProbe = resolve; });
+    let finishProbe!: (measurement: ProcessViewDirectionMeasurement) => void;
+    const probeResult = new Promise<ProcessViewDirectionMeasurement>((resolve) => { finishProbe = resolve; });
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: ["node"],
+        templatePath: path.join(dataDir, "template.xlsx"),
+        solidcraftBin,
+        workDir: dataDir,
+      },
+      processViewDirectionMeasurer: async () => {
+        startProbe();
+        return probeResult;
+      },
+    });
+    const proposalUrl = `/api/v1/jobs/job-highlight-accept-race/agent/proposals/${proposal.id}`;
+    const accepting = app.inject({ method: "POST", url: `${proposalUrl}/accept`, headers });
+    await probeStarted;
+    const rejected = await app.inject({ method: "POST", url: `${proposalUrl}/reject`, headers });
+    expect(rejected.statusCode).toBe(200);
+    finishProbe({
+      scores: { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 },
+      firstHits: {
+        "positive-z": [],
+        "negative-z": [],
+        "positive-x": [],
+        "negative-x": [],
+        "positive-y": [],
+        "negative-y": [],
+      },
+    });
+
+    const accepted = await accepting;
+    expect(accepted.statusCode).toBe(409);
+    const job = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept-race", headers });
+    expect(job.json().agent_proposals).toMatchObject([{ id: proposal.id, state: "rejected" }]);
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

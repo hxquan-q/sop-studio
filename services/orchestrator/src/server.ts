@@ -187,6 +187,7 @@ export interface ServerBuildOptions {
   agent?: StepAgent;
   agentRunner?: typeof runAgentTurn;
   highlightSuggestionRunner?: (systemPrompt: string, prompt: string, opCode: string) => Promise<string>;
+  processViewDirectionMeasurer?: typeof measureProcessViewDirection;
   scheduler?: MasterScheduler;
 }
 
@@ -2283,7 +2284,7 @@ export async function buildOrchestratorServer(
         if (ingestCfg && fs.existsSync(job.view_plan.stp_path) && fs.existsSync(ingestCfg.solidcraftBin)) {
           probed = true;
           try {
-            measurement = await measureProcessViewDirection(
+            measurement = await (options.processViewDirectionMeasurer ?? measureProcessViewDirection)(
               ingestCfg.solidcraftBin,
               job.view_plan.stp_path,
               job.view_plan.body_names,
@@ -2294,6 +2295,9 @@ export async function buildOrchestratorServer(
               job.view_plan.size,
             );
           } catch (error) {
+            if (proposal.state !== "pending") {
+              return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+            }
             console.error(`Failed to probe process-only highlight visibility for ${proposal.op_code}:`, error);
             return reply.code(503).send({
               error: "VIEW_DIRECTION_UNAVAILABLE",
@@ -2301,6 +2305,9 @@ export async function buildOrchestratorServer(
               message: "无法判断工位高亮的可见方向，请重试",
             });
           }
+        }
+        if (proposal.state !== "pending") {
+          return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
         }
         const directionScores = measurement.scores;
         const direction = chooseProcessViewDirection(directionScores);
