@@ -2961,6 +2961,381 @@ code,
   }
 }
 
+.agent-page {
+  max-width: none;
+}
+
+.agent-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+
+.agent-rail {
+  position: sticky;
+  top: calc(var(--sop-topbar-h) + 20px);
+  padding: 18px;
+}
+
+.agent-rail-heading {
+  margin: 0 4px 12px;
+  color: var(--sop-ink-2);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.agent-stage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+}
+
+.agent-stage-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 8px;
+  border-radius: 9px;
+}
+
+.agent-stage-item[data-current] {
+  background: var(--sop-accent-soft);
+}
+
+.agent-stage-label {
+  min-width: 0;
+  color: var(--sop-ink-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.agent-stage-item[data-current] .agent-stage-label {
+  color: var(--sop-accent);
+  font-weight: 600;
+}
+
+.agent-workflow {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.agent-current-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-current-heading,
+.agent-release-actions,
+.agent-table-actions,
+.agent-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-form-actions {
+  justify-content: flex-end;
+  padding: 16px 22px 20px;
+}
+
+.agent-card {
+  min-width: 0;
+}
+
+.agent-import-fields,
+.agent-signer-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 20px 22px 0;
+}
+
+.agent-file-slots {
+  padding-top: 16px;
+}
+
+.agent-message {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 16px 22px 0;
+}
+
+.agent-summary-data {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  color: var(--sop-ink-2);
+}
+
+.agent-summary-data > span {
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--sop-subtle);
+}
+
+.agent-card > .agent-summary-data {
+  padding: 18px 22px;
+}
+
+.agent-stage-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 18px 22px 0;
+}
+
+.agent-parse-pill {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--sop-line);
+  border-radius: 9px;
+  background: var(--sop-subtle);
+}
+
+.agent-stage-error {
+  color: var(--sop-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.agent-parse-counts {
+  display: flex;
+  gap: 28px;
+  padding: 18px 22px 20px;
+}
+
+.agent-parse-counts > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.agent-parse-counts strong {
+  font-size: 20px;
+}
+
+.agent-table-scroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.agent-table {
+  width: 100%;
+}
+
+.agent-table th,
+.agent-table td {
+  vertical-align: top;
+}
+
+.agent-table-actions {
+  justify-content: flex-end;
+  padding: 14px 20px 0;
+}
+
+.agent-assignment-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-decision-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-confirm-form {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 14px;
+  padding: 18px 22px 20px;
+  border-top: 1px solid var(--sop-line);
+}
+
+.agent-confirm-form > .field {
+  width: min(360px, 100%);
+}
+
+.agent-op-name {
+  display: block;
+  margin-top: 3px;
+  color: var(--sop-ink-2);
+  font-size: 12px;
+}
+
+.agent-draft {
+  max-height: 220px;
+  min-width: 240px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--sop-font);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.agent-review-table {
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.agent-review-table th:nth-child(1) {
+  width: 28%;
+}
+
+.agent-signer-fields {
+  max-width: 720px;
+}
+
+.agent-blockers {
+  margin: 16px 22px 20px;
+}
+
+.agent-blocker-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-blockers ul {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+.agent-op-code,
+.agent-flags {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.agent-flags {
+  flex-wrap: wrap;
+}
+
+.agent-op-actions {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.agent-op-actions > .field {
+  width: 100%;
+}
+
+.agent-revise {
+  display: flex;
+  width: 100%;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.agent-revise textarea {
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-revise textarea {
+  min-height: 54px;
+}
+
+.agent-release-actions {
+  justify-content: flex-end;
+  padding: 18px 22px 20px;
+}
+
+.agent-completed-summary {
+  overflow: hidden;
+  border: 1px solid var(--sop-line);
+  border-radius: var(--sop-radius);
+  background: var(--sop-surface);
+  box-shadow: var(--sop-shadow);
+}
+
+.agent-completed-summary > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.agent-completed-summary[open] > summary {
+  border-bottom: 1px solid var(--sop-line);
+}
+
+.agent-summary-content {
+  padding: 14px 16px;
+}
+
+@media (max-width: 1280px) {
+  .agent-layout {
+    grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 991px) {
+  .agent-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-rail {
+    position: static;
+  }
+
+  .agent-stage-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .agent-import-fields,
+  .agent-signer-fields,
+  .agent-stage-pills {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-confirm-form {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .agent-confirm-form > .field {
+    width: 100%;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;

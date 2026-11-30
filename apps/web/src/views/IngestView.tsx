@@ -1,7 +1,8 @@
 import { Button, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
-import { Box, ChevronRight, FileSpreadsheet, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { ChevronRight, RotateCcw, Search, Sparkles, X } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
+import { FILE_SLOTS, Field, FileSlot, type FileKey } from "../components/ingestForm";
 import type { BomRow, IngestDetail, IngestStageName, RoutingStep } from "../lib/api";
 import { translateError } from "../lib/messages";
 import { useWorkbenchStore } from "../store/workbench";
@@ -43,104 +44,11 @@ function studioPathFor(opCode: string | undefined): string {
   return opCode ? `/studio/${encodeURIComponent(opCode)}` : "/studio";
 }
 
-type FileKey = "stp" | "routing" | "bom";
-
-interface FileSlotSpec {
-  key: FileKey;
-  label: string;
-  /** Browser-enforced extensions for the hidden file input; intentionally not rendered as helper text. */
-  accept: string;
-  icon: ReactNode;
-}
-
-const FILE_SLOTS: FileSlotSpec[] = [
-  { key: "stp", label: "3D 模型", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
-  {
-    key: "routing",
-    label: "工艺路线",
-    accept: ".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md",
-    icon: <ListOrdered size={22} strokeWidth={1.5} />,
-  },
-  { key: "bom", label: "生产 BOM", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
-];
-
 const STAGES: Array<{ key: IngestStageName; label: string; running: string }> = [
   { key: "bom", label: "BOM 解析", running: "解析中" },
   { key: "routing", label: "工艺路线解析", running: "智能体解析中，约 1–2 分钟" },
   { key: "model", label: "3D 模型与底图", running: "求值与渲染中，大文件约 5–10 分钟" },
 ];
-
-function Field({ label, required, children }: { label: string; required?: boolean; children: ReactNode }) {
-  return (
-    <label className="field">
-      <span className="field-label">
-        {label}
-        {required ? <span className="field-required" aria-hidden> *</span> : null}
-      </span>
-      {children}
-    </label>
-  );
-}
-
-function FileSlot({
-  slot,
-  file,
-  disabled,
-  onPick,
-}: {
-  slot: (typeof FILE_SLOTS)[number];
-  file: File | null;
-  disabled: boolean;
-  onPick: (file: File) => void;
-}) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const [dragging, setDragging] = useState(false);
-
-  function onDrop(e: DragEvent<HTMLButtonElement>) {
-    e.preventDefault();
-    setDragging(false);
-    const dropped = e.dataTransfer.files[0];
-    if (dropped && !disabled) onPick(dropped);
-  }
-
-  return (
-    <>
-      <button
-        type="button"
-        className="file-slot"
-        data-dragging={dragging || undefined}
-        data-filled={file ? true : undefined}
-        disabled={disabled}
-        onClick={() => inputRef.current?.click()}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={onDrop}
-      >
-        <span className="file-slot-icon" aria-hidden>
-          {slot.icon}
-        </span>
-        <span className="file-slot-text">
-          <span className="file-slot-label">{slot.label}</span>
-          <span className="file-slot-name">{file ? file.name : "拖入或点击选择"}</span>
-        </span>
-      </button>
-      <input
-        ref={inputRef}
-        type="file"
-        accept={slot.accept}
-        hidden
-        onChange={(e) => {
-          const picked = e.target.files?.[0];
-          if (picked) onPick(picked);
-          e.target.value = "";
-        }}
-      />
-    </>
-  );
-}
 
 function StagePill({ stage, detail }: { stage: (typeof STAGES)[number]; detail: IngestDetail }) {
   const st = detail.stages[stage.key];
