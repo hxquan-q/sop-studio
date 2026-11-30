@@ -635,8 +635,20 @@ export function solveFourQuadrantCallouts(
   const yHi = height - gutterH - boxH * 0.5 - 4;
   const xLo = gutterW + boxW * 0.5 + 6;
   const xHi = width - gutterW - boxW * 0.5 - 6;
+  const sideCapacity = Math.max(1, Math.floor((yHi - yLo) / (boxH + gap)) + 1);
   const slotCallouts = () => {
     for (const side of ["left", "right"] as const) {
+      const sideItems = placed.filter((item) => item.rail === side);
+      const overflow = sideItems.length - sideCapacity;
+      if (overflow > 0) {
+        const distanceFromRail = (item: SolverCallout) =>
+          side === "left" ? item.anchor[0] : width - item.anchor[0];
+        for (const item of [...sideItems]
+          .sort((a, b) => distanceFromRail(b) - distanceFromRail(a) || a.index - b.index)
+          .slice(0, overflow)) {
+          item.rail = item.anchor[1] < height / 2 ? "top" : "bottom";
+        }
+      }
       const items = placed
         .filter((item) => item.rail === side)
         .sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
@@ -745,6 +757,17 @@ export function solveFourQuadrantCallouts(
   const crossings = countSegmentCrossings(result);
   if (crossings > 0) {
     throw new Error(`Four-quadrant callout solver left ${crossings} leader-line crossing(s)`);
+  }
+  let boxOverlaps = 0;
+  for (let i = 0; i < result.length; i += 1) {
+    for (let j = i + 1; j < result.length; j += 1) {
+      const a = result[i]!.box_rect_px;
+      const b = result[j]!.box_rect_px;
+      if (a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]) boxOverlaps += 1;
+    }
+  }
+  if (boxOverlaps > 0) {
+    throw new Error(`Four-quadrant callout solver left ${boxOverlaps} overlapping callout box(es)`);
   }
   return result;
 }
