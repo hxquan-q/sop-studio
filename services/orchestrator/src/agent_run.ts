@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import {
   DefaultResourceLoader,
   SessionManager,
@@ -193,7 +194,21 @@ export function mapPiEvent(event: AgentSessionEvent, state: PiEventMapState): Ag
 }
 
 const truncate = (value: unknown, max = 240): string =>
-  (Array.isArray(value) ? value.join("；") : String(value ?? "")).slice(0, max);
+  readableValue(value).slice(0, max);
+
+function readableValue(value: unknown): string {
+  if (Array.isArray(value)) return value.map(readableValue).join("；");
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (typeof record.name === "string") {
+      const qty = record.qty == null ? "" : ` × ${readableValue(record.qty)}`;
+      const unit = typeof record.unit === "string" && record.unit ? ` ${record.unit}` : "";
+      return `${record.name}${qty}${unit}`;
+    }
+    return Object.entries(record).map(([key, item]) => `${key}：${readableValue(item)}`).join("，");
+  }
+  return String(value ?? "");
+}
 
 function isSigned(op: StoredOperationState): boolean {
   return Boolean(op.signoff?.process_engineer && op.signoff.quality_engineer);
@@ -296,14 +311,18 @@ export function inspectBodies(
   options: { part_code?: string; op_code?: string },
 ) {
   if (!bodies?.length) return { ok: false, summary: "该作业没有 SolidCraft 解析结果", count: 0, bodies: [], union: null };
+  const operation = options.op_code ? job.operations.get(options.op_code) : undefined;
   const names = options.op_code
-    ? new Set(job.operations.get(options.op_code)?.slice.active_parts.flatMap((part) => part.occurrences) ?? [])
+    ? new Set(operation?.slice.active_parts.flatMap((part) => part.occurrences) ?? [])
     : undefined;
   const codes = options.part_code
     ? new Set([...job.operations.values()]
         .flatMap((op) => op.slice.active_parts.filter((part) => part.part_code === options.part_code).flatMap((part) => part.occurrences)))
     : undefined;
   const matched = bodies.filter((body) => body.bbox && (!names || names.has(body.name)) && (!codes || codes.has(body.name)));
+  const reportInstalled = operation?.slice.active_parts.length === 0;
+  const historicalNames = reportInstalled ? new Set(operation.slice.historical_occurrences) : undefined;
+  const installed = historicalNames ? bodies.filter((body) => body.bbox && historicalNames.has(body.name)) : [];
   const mins = [Infinity, Infinity, Infinity];
   const maxs = [-Infinity, -Infinity, -Infinity];
   for (const body of matched) {
@@ -314,8 +333,20 @@ export function inspectBodies(
   }
   return {
     ok: true,
-    summary: `匹配到 ${matched.length} 个实体`,
+    summary: reportInstalled
+      ? `本工序无物料，${matched.length} 个实体；已有安装实体 ${installed.length} 个`
+      : `匹配到 ${matched.length} 个实体`,
     count: matched.length,
+    ...(reportInstalled
+      ? {
+          installed_count: installed.length,
+          installed_bodies: installed.slice(0, 20).map((body) => ({
+            name: body.name,
+            bbox_mm: body.bbox,
+            size_mm: body.bbox!.min.map((value, index) => body.bbox!.max[index]! - value),
+          })),
+        }
+      : {}),
     bodies: matched.slice(0, 20).map((body) => ({
       name: body.name,
       bbox_mm: body.bbox,
@@ -508,6 +539,18 @@ export async function loadEvalBodies(evalPath?: string): Promise<EvalBody[] | nu
   } catch {
     return null;
   }
+}
+
+export function resolveJobEvalPath(job: StoredJobState, dataRoot: string): string | undefined {
+  const reference = job.view_plan?.stp_path ?? job.eval_path;
+  const pathApi = reference?.includes("\\") ? path.win32 : path;
+  const ingestId = reference ? pathApi.basename(pathApi.dirname(reference)) : "";
+  const candidates = [
+    /^[\da-f-]+$/iu.test(ingestId) ? path.join(dataRoot, "ingest", ingestId, "eval.json") : undefined,
+    job.eval_path,
+    job.view_plan ? pathApi.join(pathApi.dirname(job.view_plan.stp_path), "eval.json") : undefined,
+  ];
+  return candidates.find((candidate): candidate is string => Boolean(candidate && fs.existsSync(candidate)));
 }
 
 export async function runAgentTurn(options: {

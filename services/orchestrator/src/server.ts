@@ -50,6 +50,7 @@ import {
 import {
   buildAgentPrompt,
   loadEvalBodies,
+  resolveJobEvalPath,
   runAgentTurn,
   type AgentProposal,
   type AgentRunPart,
@@ -1942,7 +1943,7 @@ export async function buildOrchestratorServer(
         opCode,
         scratchDir: path.join(dataRoot, "agent-runs", job.job_id),
         resolveModels: () => resolveTaskModels("step_chat"),
-        loadBodies: () => loadEvalBodies(job.eval_path),
+        loadBodies: () => loadEvalBodies(resolveJobEvalPath(job, dataRoot)),
         persist,
         signal: controller.signal,
         onEvent: (event) => {

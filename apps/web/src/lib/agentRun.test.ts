@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { applyAgentEvent, groupParts, type AgentRunTurn } from "./agentRun";
+import { applyAgentEvent, formatReasoningDuration, groupParts, type AgentRunTurn } from "./agentRun";
+
+describe("formatReasoningDuration", () => {
+  it("keeps one decimal below ten seconds", () => {
+    expect(formatReasoningDuration(600)).toBe("思考了 0.6 秒");
+    expect(formatReasoningDuration(9500)).toBe("思考了 9.5 秒");
+    expect(formatReasoningDuration(10_000)).toBe("思考了 10 秒");
+  });
+});
 
 function turn(): AgentRunTurn {
   return { id: "run-1", role: "assistant", status: "running", parts: [] };

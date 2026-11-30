@@ -18,6 +18,11 @@ export type AgentSseEvent =
   | { event: "run_end"; data: { ok: boolean; ms: number } }
   | { event: "error"; data: { code: string; message: string } };
 
+export function formatReasoningDuration(ms?: number): string {
+  const seconds = Math.max(0, ms ?? 0) / 1000;
+  return `思考了 ${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} 秒`;
+}
+
 export type AgentRunPart =
   | { kind: "reasoning"; text: string; ms?: number; streaming: boolean }
   | { kind: "text"; text: string }

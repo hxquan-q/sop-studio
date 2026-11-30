@@ -2,6 +2,7 @@
 
 import { Brain, ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
+import { formatReasoningDuration } from "../../lib/agentRun";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../ui/shadcn/collapsible";
 import { Shimmer } from "./shimmer";
 
@@ -15,7 +16,7 @@ export function Reasoning({ text, ms, streaming }: { text: string; ms?: number; 
   const label = streaming ? (
     <Shimmer>思考中…</Shimmer>
   ) : (
-    <span>{`思考了 ${Math.max(0, Math.round((ms ?? 0) / 1000))} 秒`}</span>
+    <span>{formatReasoningDuration(ms)}</span>
   );
 
   return (

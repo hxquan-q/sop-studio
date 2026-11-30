@@ -18,7 +18,9 @@ import {
   inspectBodies,
   jobOverview,
   listOperations,
+  loadEvalBodies,
   mapPiEvent,
+  resolveJobEvalPath,
   searchBom,
 } from "../src/agent_run";
 import type { StoredJobState, StoredOperationState } from "../src/server";
@@ -75,7 +77,7 @@ function fixtureJob(): StoredJobState {
     generation: { state: "done" },
     chat: [],
     op_name: "装配螺杆",
-    routing: { std: "STD-1", tools: ["T1"], mutual_checks: [], self_checks: [], notes: [], params: [] },
+    routing: { std: "STD-1", tools: [{ name: "扭力扳手", qty: 2 }], mutual_checks: [], self_checks: [], notes: [], params: [] },
     routing_steps: ["按位置装入"],
   } as unknown as StoredOperationState;
   return {
@@ -104,9 +106,11 @@ describe("Agent read-only job tools", () => {
     expect(listOperations(job, "unsigned")).toHaveLength(1);
     expect(getOperation(job, "A06")).toMatchObject({
       instructions_text: "1、将螺杆装入。",
+      routing: { tools: "扭力扳手 × 2" },
       active_parts: [{ part_code: "SCREW-1", qty: 2, occurrence_count: 1 }],
       gates: { G3: { passed: false, reasons: ["未检查"] } },
     });
+    expect(JSON.stringify(getOperation(job, "A06"))).not.toContain("[object Object]");
     expect(getOperation(job, "missing")).toBeNull();
   });
 
@@ -125,6 +129,62 @@ describe("Agent read-only job tools", () => {
       count: 1,
       bodies: [{ name: "螺杆实体", size_mm: [3, 4, 5] }],
       union: { min: [1, 2, 3], max: [4, 6, 8], size: [3, 4, 5] },
+    });
+  });
+
+  it("loads eval bodies for a restored job and reports historical installed bodies", async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-eval-restore-"));
+    scratchDirs.push(dataRoot);
+    const ingestId = "b19f286c-86dd-4fe0-a928-f7386f38c699";
+    const evalDir = path.join(dataRoot, "ingest", ingestId);
+    fs.mkdirSync(evalDir, { recursive: true });
+    fs.writeFileSync(path.join(evalDir, "eval.json"), JSON.stringify({
+      bodies: [
+        { name: "螺杆实体", bbox: { min: [0, 0, 0], max: [10, 10, 10] } },
+        { name: "Housing_Base", bbox: { min: [0, 0, 0], max: [20, 20, 20] } },
+      ],
+    }));
+
+    const job = fixtureJob();
+    const original = job.operations.get("A06")!;
+    const a06 = {
+      ...original,
+      slice: { ...original.slice, active_parts: [], historical_occurrences: ["Housing_Base"] },
+    } as StoredOperationState;
+    const a10 = {
+      ...original,
+      slice: {
+        ...original.slice,
+        op_code: "A10-1",
+        active_parts: [{ ...original.slice.active_parts[0]!, occurrences: ["螺杆实体"] }],
+        historical_occurrences: [],
+      },
+    } as StoredOperationState;
+    job.operations = new Map([["A06", a06], ["A10-1", a10]]);
+    job.view_plan = {
+      stp_path: path.win32.join("C:\\Users\\Customer\\work", "ingest", ingestId, "stp.stp"),
+      body_names: ["螺杆实体", "Housing_Base"],
+      size: [100, 100],
+      out_dir: "views",
+      views: {},
+    };
+
+    const evalPath = resolveJobEvalPath(job, dataRoot);
+    expect(evalPath).toBe(path.join(evalDir, "eval.json"));
+    const bodies = await loadEvalBodies(evalPath);
+    const a10Bodies = inspectBodies(job, bodies, { op_code: "A10-1" });
+    expect(a10Bodies).toMatchObject({
+      ok: true,
+      count: 1,
+      bodies: [{ name: "螺杆实体", size_mm: [10, 10, 10] }],
+    });
+    expect(a10Bodies).not.toHaveProperty("installed_count");
+    expect(inspectBodies(job, bodies, { op_code: "A06" })).toMatchObject({
+      ok: true,
+      summary: "本工序无物料，0 个实体；已有安装实体 1 个",
+      count: 0,
+      installed_count: 1,
+      installed_bodies: [{ name: "Housing_Base" }],
     });
   });
 
