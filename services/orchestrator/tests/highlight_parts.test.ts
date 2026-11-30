@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { highlightCandidates, resolveHighlightParts } from "../src/highlight_parts";
+import { highlightCandidates, listHighlightCandidates, resolveHighlightParts } from "../src/highlight_parts";
 import type { StoredJobState, StoredOperationState } from "../src/server";
 
 function operation(
@@ -68,13 +68,27 @@ describe("process-only highlight candidates", () => {
       ]),
     } as unknown as StoredJobState;
 
-    expect(highlightCandidates(job, "T01", [
-      { name: "Housing", bbox: { min: [0, 0, 0], max: [10, 10, 10] } },
-    ])).toEqual([{
+    const bodies = [
+      {
+        name: "Housing",
+        bbox: {
+          min: [0, 0, 0] as [number, number, number],
+          max: [10, 10, 10] as [number, number, number],
+        },
+      },
+    ];
+    expect(highlightCandidates(job, "T01", bodies)).toEqual([{
       part_code: "SCREW",
       bom_name: "调谐螺杆 SGR8.926",
       occurrences: [],
       anchors_mm: [[4, 5, 6]],
+    }]);
+    expect(listHighlightCandidates(job, "T01", bodies)).toEqual([{
+      part_code: "SCREW",
+      bom_name: "调谐螺杆 SGR8.926",
+      kind: "anchor",
+      count: 1,
+      envelope: false,
     }]);
   });
 
@@ -100,12 +114,38 @@ describe("process-only highlight candidates", () => {
     expect(highlightCandidates(job, "T01", bodies)).toEqual([
       { part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["screw"] },
     ]);
+    expect(listHighlightCandidates(job, "T01", bodies)).toEqual([
+      { part_code: "SCREW", bom_name: "调谐螺杆", kind: "body", count: 1, envelope: false },
+      { part_code: "HOUSING", bom_name: "外壳", kind: "body", count: 1, envelope: true },
+    ]);
     expect(resolveHighlightParts(job, "T01", ["HOUSING"], bodies)).toMatchObject({
       ok: false,
       code: "INVALID_HIGHLIGHT_PARTS",
       message: "不能高亮覆盖整机范围的外壳或盖板，请选择工序实际操作的具体零件",
     });
     expect(resolveHighlightParts(job, "T01", ["SCREW"], bodies)).toMatchObject({ ok: true });
+  });
+
+  it("bounds candidate rows to eighty", () => {
+    const { job } = fixture();
+    const parts = Array.from({ length: 100 }, (_, index) => ({
+      part_code: `C${index + 1}`,
+      bom_name: `零件${index + 1}`,
+      occurrences: [`candidate-${index + 1}`],
+    }));
+    const prior = job.operations.get("OP-1")!;
+    prior.slice.active_parts = parts as unknown as typeof prior.slice.active_parts;
+    job.product_graph = { parts };
+    const bodies = parts.map((part, index) => ({
+      name: part.occurrences[0]!,
+      bbox: {
+        min: [index * 2, index * 2, index * 2] as [number, number, number],
+        max: [index * 2 + 1, index * 2 + 1, index * 2 + 1] as [number, number, number],
+      },
+    }));
+    job.operations.get("T01")!.slice.historical_occurrences = bodies.map((body) => body.name);
+
+    expect(listHighlightCandidates(job, "T01", bodies)).toHaveLength(80);
   });
 
   it("rejects active stations, duplicate or excessive codes, and unknown eval bodies", () => {

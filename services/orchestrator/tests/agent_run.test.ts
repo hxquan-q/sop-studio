@@ -94,6 +94,31 @@ function fixtureJob(): StoredJobState {
   };
 }
 
+function installEarlierPart(
+  job: StoredJobState,
+  opCode: string,
+  partCode: string,
+  bomName: string,
+  occurrence: string,
+): void {
+  const operation = job.operations.get(opCode)!;
+  const prior = {
+    ...operation,
+    slice: {
+      ...operation.slice,
+      op_code: `${opCode}-PRIOR`,
+      active_parts: [{ part_code: partCode, bom_name: bomName, occurrences: [occurrence], synthesized_anchors_mm: [] }],
+      historical_occurrences: [],
+    },
+  } as unknown as StoredOperationState;
+  const entries: Array<[string, StoredOperationState]> = [[`${opCode}-PRIOR`, prior]];
+  for (const [code, existing] of job.operations) {
+    if (code !== opCode) entries.push([code, existing]);
+  }
+  entries.push([opCode, operation]);
+  job.operations = new Map(entries);
+}
+
 describe("Agent read-only job tools", () => {
   it("keeps bounded tool results structured and marks truncation", () => {
     const bounded = boundToolData({
@@ -254,6 +279,7 @@ describe("Agent read-only job tools", () => {
     job.product_graph = {
       parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
     };
+    installEarlierPart(job, "A06", "SCREW-1", "螺杆", "螺杆实体");
     let persistCalls = 0;
     const tool = createAgentTools(job, {
       loadBodies: async () => [
@@ -292,6 +318,34 @@ describe("Agent read-only job tools", () => {
     expect(persistCalls).toBe(1);
   });
 
+  it("lists bounded highlight candidates through the read-only Agent tool", async () => {
+    const job = fixtureJob();
+    const operation = job.operations.get("A06")!;
+    operation.slice.active_parts = [];
+    operation.slice.historical_occurrences = ["螺杆实体"];
+    job.product_graph = {
+      parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
+    };
+    installEarlierPart(job, "A06", "SCREW-1", "螺杆", "螺杆实体");
+    const tool = createAgentTools(job, {
+      loadBodies: async () => [
+        { name: "Product", bbox: { min: [0, 0, 0], max: [100, 100, 100] } },
+        { name: "螺杆实体", bbox: { min: [10, 10, 10], max: [11, 11, 11] } },
+      ],
+      persist: () => { throw new Error("read-only tool must not persist"); },
+    }).find((candidate) => candidate.name === "list_highlight_candidates") as unknown as {
+      execute: (id: string, params: { op_code: string }) => Promise<{
+        details: { data: { candidates: unknown[] } };
+      }>;
+    };
+
+    const result = await tool.execute("list", { op_code: "A06" });
+
+    expect(result.details.data.candidates).toEqual([
+      { part_code: "SCREW-1", bom_name: "螺杆", kind: "body", count: 1, envelope: false },
+    ]);
+  });
+
   it("exposes exactly the custom allowlist to the active Pi session", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agent-run-test-"));
     scratchDirs.push(cwd);
@@ -315,7 +369,7 @@ describe("Agent read-only job tools", () => {
       sessionManager: SessionManager.inMemory(cwd),
     });
     enforceAgentToolAllowlist(session);
-    expect(AGENT_TOOL_NAMES).toHaveLength(8);
+    expect(AGENT_TOOL_NAMES).toHaveLength(9);
     expect(session.getActiveToolNames().sort()).toEqual([...AGENT_TOOL_NAMES].sort());
   });
 });

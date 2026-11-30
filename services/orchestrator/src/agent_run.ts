@@ -14,7 +14,7 @@ import { Type } from "typebox";
 import { estimatePromptTokenCount } from "./pi_worker";
 import type { StepModelSource } from "./models";
 import type { EvalBody } from "./op_view";
-import { resolveHighlightParts } from "./highlight_parts";
+import { listHighlightCandidates, resolveHighlightParts } from "./highlight_parts";
 import type { StoredJobState, StoredOperationState } from "./server";
 
 export const AGENT_TOOL_NAMES = [
@@ -26,6 +26,7 @@ export const AGENT_TOOL_NAMES = [
   "propose_revision",
   "propose_regenerate",
   "propose_highlight",
+  "list_highlight_candidates",
 ] as const;
 
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number];
@@ -94,6 +95,7 @@ const TOOL_LABEL: Record<AgentToolName, string> = {
   propose_revision: "提出作业指导修订",
   propose_regenerate: "提出重新生成",
   propose_highlight: "提出工位实体高亮",
+  list_highlight_candidates: "列出高亮候选零件",
 };
 
 export interface PiEventMapState {
@@ -539,6 +541,26 @@ export function createAgentTools(
       },
     }),
     defineTool({
+      name: "list_highlight_candidates",
+      label: TOOL_LABEL.list_highlight_candidates,
+      description: "只读列出无物料工序已安装的高亮候选零件，最多 80 项，并标记包络件。",
+      parameters: Type.Object({ op_code: Type.String() }),
+      async execute(_id, params) {
+        const operation = job.operations.get(params.op_code);
+        if (!operation) return toolOutput(`未找到工序 ${params.op_code}`, { ok: false, code: "OP_NOT_FOUND" });
+        if (operation.slice.active_parts.length > 0) {
+          return toolOutput("只有无物料工序可以查询高亮候选", { ok: false, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY" });
+        }
+        const bodies = await options.loadBodies();
+        if (!bodies) return toolOutput("SolidCraft eval 不可用", { ok: false, code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        const candidates = listHighlightCandidates(job, params.op_code, bodies);
+        return toolOutput(`找到 ${candidates.length} 个已安装高亮候选零件`, {
+          op_code: params.op_code,
+          candidates,
+        });
+      },
+    }),
+    defineTool({
       name: "propose_highlight",
       label: TOOL_LABEL.propose_highlight,
       description: "为没有当前物料的工序提交已安装实体高亮建议，不会改变工序物料或数量；必须只选择历史已安装的实体。",
@@ -572,7 +594,7 @@ export function createAgentTools(
 }
 
 const AGENT_SYSTEM_PROMPT =
-  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。通常用不超过 6 行的短句或要点回答，除非用户要求详细说明；简短回答不要加标题。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。用户询问无物料工序应关注哪些已安装实体时，可用 propose_highlight 提交可视化建议；该工具只创建待审批提案，不影响工序物料。调用 propose_* 后仅用不超过两句话提示用户查看提案卡，不要重述提案内容。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
+  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。通常用不超过 6 行的短句或要点回答，除非用户要求详细说明；简短回答不要加标题。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。用户询问无物料工序应关注哪些已安装实体时，先用 list_highlight_candidates 查询可选零件，再用 propose_highlight 提交可视化建议；该工具只创建待审批提案，不影响工序物料。调用 propose_* 后仅用不超过两句话提示用户查看提案卡，不要重述提案内容。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
 
 export function buildAgentPrompt(
   job: StoredJobState,

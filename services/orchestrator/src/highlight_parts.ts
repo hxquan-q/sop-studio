@@ -93,9 +93,36 @@ function isEnvelopePart(part: HighlightPart, bodies: EvalBody[]): boolean {
   return coversAxes >= 2;
 }
 
+export interface HighlightCandidateRow {
+  part_code: string;
+  bom_name: string;
+  kind: "body" | "anchor";
+  count: number;
+  envelope: boolean;
+}
+
+export function listHighlightCandidates(
+  job: StoredJobState,
+  opCode: string,
+  bodies: EvalBody[] | null,
+): HighlightCandidateRow[] {
+  if (!bodies) return [];
+  return collectCandidates(job, opCode, bodies)
+    .map((part) => ({
+      part_code: part.part_code,
+      bom_name: part.bom_name.slice(0, 180),
+      kind: part.occurrences.length > 0 ? "body" as const : "anchor" as const,
+      count: part.occurrences.length > 0 ? part.occurrences.length : part.anchors_mm?.length ?? 0,
+      envelope: isEnvelopePart(part, bodies),
+    }))
+    .sort((a, b) => Number(a.envelope) - Number(b.envelope))
+    .slice(0, 80);
+}
+
 export function highlightCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
   if (!bodies) return [];
-  return collectCandidates(job, opCode, bodies).filter((part) => !isEnvelopePart(part, bodies));
+  const candidates = new Set(listHighlightCandidates(job, opCode, bodies).filter((part) => !part.envelope).map((part) => part.part_code));
+  return collectCandidates(job, opCode, bodies).filter((part) => candidates.has(part.part_code));
 }
 
 export function resolveHighlightParts(
@@ -118,8 +145,10 @@ export function resolveHighlightParts(
     return { ok: false, code: "DUPLICATE_HIGHLIGHT_PARTS", message: "高亮零件编码不能重复" };
   }
   const allCandidates = collectCandidates(job, opCode, bodies);
-  const envelopeCodes = new Set(allCandidates.filter((part) => bodies && isEnvelopePart(part, bodies)).map((part) => part.part_code));
-  const candidates = new Map(allCandidates.filter((part) => !envelopeCodes.has(part.part_code)).map((part) => [part.part_code, part]));
+  const listed = listHighlightCandidates(job, opCode, bodies);
+  const envelopeCodes = new Set(listed.filter((part) => part.envelope).map((part) => part.part_code));
+  const selectableCodes = new Set(listed.filter((part) => !part.envelope).map((part) => part.part_code));
+  const candidates = new Map(allCandidates.filter((part) => selectableCodes.has(part.part_code)).map((part) => [part.part_code, part]));
   const parts = codes.map((code) => candidates.get(code));
   if (parts.some((part) => !part)) {
     if (codes.some((code) => envelopeCodes.has(code))) {
