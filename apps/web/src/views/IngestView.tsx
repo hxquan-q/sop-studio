@@ -513,7 +513,15 @@ function RoutingReview({
                   </span>
                 </Table.Cell>
                 <Table.Cell className="col-steps">
-                  {step.steps.length} 步
+                  {step.steps.length === 0 ? (
+                    "—"
+                  ) : (
+                    <ol className="routing-step-lines">
+                      {step.steps.map((line, stepIdx) => (
+                        <li key={stepIdx}>{line}</li>
+                      ))}
+                    </ol>
+                  )}
                 </Table.Cell>
               </Table.Row>
             ))}

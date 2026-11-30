@@ -936,10 +936,16 @@ code,
 }
 
 .col-steps {
-  width: 96px;
+  width: 32%;
   color: var(--sop-ink-2);
-  text-align: right !important;
-  white-space: nowrap;
+  white-space: normal;
+}
+
+.routing-step-lines {
+  max-height: 160px;
+  margin: 0;
+  padding-left: 18px;
+  overflow: auto;
 }
 
 .material-chips {
