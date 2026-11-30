@@ -112,7 +112,6 @@ export function selectProcessCalloutClusters<T extends ProcessCalloutCluster>(
 ): T[] {
   const selected: T[] = [];
   for (let partIndex = 0; partIndex < partCount && selected.length < limit; partIndex += 1) {
-    if (selected.some((cluster) => cluster.partCounts.has(partIndex))) continue;
     const candidate = clusters
       .filter((cluster) => cluster.partCounts.has(partIndex) && !selected.includes(cluster))
       .sort((a, b) =>

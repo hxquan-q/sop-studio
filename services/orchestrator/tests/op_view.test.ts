@@ -560,6 +560,22 @@ describe("planOperationView", () => {
     expect(selected.some(({ id }) => id === "B-small")).toBe(true);
   });
 
+  it("covers each part with its largest cluster before filling by total count", () => {
+    const clusters = [
+      { id: "A-large", count: 10, partCounts: new Map([[0, 6], [1, 4]]) },
+      { id: "C-large", count: 9, partCounts: new Map([[0, 1], [2, 8]]) },
+      { id: "B-large", count: 8, partCounts: new Map([[1, 5], [2, 3]]) },
+      { id: "A-second", count: 7, partCounts: new Map([[0, 5], [2, 2]]) },
+      { id: "C-second", count: 6, partCounts: new Map([[1, 1], [2, 5]]) },
+      { id: "A-third", count: 4, partCounts: new Map([[0, 4]]) },
+    ];
+    const selected = selectProcessCalloutClusters(clusters, 3, 5);
+
+    expect(selected.map(({ id }) => id)).toEqual([
+      "A-large", "B-large", "C-large", "A-second", "C-second",
+    ]);
+  });
+
   it("numbers up to 20 occurrence clusters with no crossings", () => {
     const bodies = Array.from({ length: 20 }, (_, index) => ({
       name: `tap-${index + 1}`,
