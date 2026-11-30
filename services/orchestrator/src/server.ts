@@ -386,6 +386,13 @@ export async function buildOrchestratorServer(
     job.updated_at = new Date().toISOString();
     if (!closed) store?.save(job.job_id, serializeJob(job));
   };
+  const persistInBackground = (job: StoredJobState, context: string) => {
+    try {
+      persist(job);
+    } catch (err) {
+      console.error(`Failed to persist ${context} for job ${job.job_id}:`, err);
+    }
+  };
 
   const appendAudit = (
     job: StoredJobState,
@@ -486,7 +493,7 @@ export async function buildOrchestratorServer(
               throw SKIP;
             }
             st.generation = { state: "running" };
-            persist(job);
+            persistInBackground(job, `generation state for ${opCode}`);
           }
           let live = "";
           const stream = agent.authorStream;
@@ -533,7 +540,7 @@ export async function buildOrchestratorServer(
         st.generation = { state: "failed", error: err instanceof Error ? err.message : String(err) };
       }
     }
-    persist(job);
+    persistInBackground(job, `generation result for ${opCode}`);
   };
 
   const queueGeneration = (job: StoredJobState): string[] => {
@@ -558,7 +565,9 @@ export async function buildOrchestratorServer(
       persist(job);
     }
     for (const code of codes) {
-      void generateOperation(job, code, retrySnapshots.get(code));
+      void generateOperation(job, code, retrySnapshots.get(code)).catch((err) => {
+        console.error(`Background generation failed for ${job.job_id}/${code}:`, err);
+      });
     }
     return codes;
   };
@@ -1214,7 +1223,7 @@ export async function buildOrchestratorServer(
           for (const [opCode, render] of job.views) {
             void render.then((png) => {
               job.view_pngs[opCode] = png;
-              persist(job);
+              persistInBackground(job, `rendered view ${opCode}`);
             }, () => {});
           }
         }
@@ -1360,7 +1369,7 @@ export async function buildOrchestratorServer(
         for (const [opCode, render] of renderedViews) {
           void render.then((png) => {
             revised.view_pngs[opCode] = png;
-            persist(revised);
+            persistInBackground(revised, `rendered view ${opCode}`);
           }, () => {});
         }
       } else {

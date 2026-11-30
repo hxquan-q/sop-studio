@@ -200,6 +200,7 @@ export class MasterScheduler {
     this.scratchRoot = opts.scratchRoot;
     fs.mkdirSync(path.dirname(opts.cacheDbPath), { recursive: true });
     this.db = new DatabaseSync(opts.cacheDbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS step_cache (
         slice_sha256 TEXT PRIMARY KEY,
