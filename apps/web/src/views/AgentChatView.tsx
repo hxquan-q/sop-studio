@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { AgentProposal, IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
-import type { AgentRunPart } from "../lib/agentRun";
+import type { AgentRunPart, AgentRunTurn } from "../lib/agentRun";
 import { agentWelcomeText } from "../lib/agentWelcome";
 import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
@@ -94,6 +94,8 @@ const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
   done: "完成",
   failed: "失败",
 };
+
+const EMPTY_AGENT_TURNS: AgentRunTurn[] = [];
 
 const STAGE_SHORT_LABEL: Record<StageId, string> = {
   import: "导入",
@@ -279,7 +281,7 @@ function proposalApprovalPart(
   };
 }
 
-function AssignmentTask({
+export function AssignmentTask({
   jobId,
   isConfirmStage,
   onJobIdChange,
@@ -303,7 +305,7 @@ function AssignmentTask({
   const highlightProposals = job?.agent_proposals?.filter(
     (proposal) => proposal.action === "highlight_parts",
   ) ?? [];
-  const jobAgentTurns = useAgentPipelineStore((state) => state.agentTurnsByJob[job?.job_id ?? ""] ?? []);
+  const jobAgentTurns = useAgentPipelineStore((state) => state.agentTurnsByJob[job?.job_id ?? ""] ?? EMPTY_AGENT_TURNS);
   const highlightRenderState = new Map(jobAgentTurns.flatMap((turn) => turn.parts)
     .filter((part): part is Extract<AgentRunPart, { kind: "approval" }> => part.kind === "approval")
     .map((part) => [part.id, { renderStatus: part.render_status, error: part.error }] as const));
