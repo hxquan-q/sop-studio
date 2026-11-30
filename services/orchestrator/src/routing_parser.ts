@@ -60,10 +60,10 @@ export const RoutingStepSchema = z.object({
   steps: lines,
   materials: z.array(z.object({ code: z.coerce.string().trim(), name: z.coerce.string().default(""), qty })).default([]),
   tools: z.array(z.object({ name: z.coerce.string().trim(), qty })).default([]),
-  mutual_checks: lines.default([]),
-  self_checks: lines.default([]),
-  notes: lines.default([]),
-  params: lines.default([]),
+  mutual_checks: lines,
+  self_checks: lines,
+  notes: lines,
+  params: lines,
 });
 
 export type RoutingStep = z.output<typeof RoutingStepSchema>;
@@ -191,7 +191,20 @@ export function parseChunkRows(reply: string): unknown[] {
   const rows = mergeEmptyOpCodeRows([value], true);
   rows.forEach((row, index) => {
     if (index === 0 && isRawRoutingStep(row) && !rawOpCode(row)) {
-      RoutingStepSchema.parse({ op_name: "", is_key: false, ...row, op_code: "_continuation" });
+      RoutingStepSchema.parse({
+        op_name: "",
+        is_key: false,
+        std: "",
+        steps: [],
+        materials: [],
+        tools: [],
+        mutual_checks: [],
+        self_checks: [],
+        notes: [],
+        params: [],
+        ...row,
+        op_code: "_continuation",
+      });
       return;
     }
     RoutingStepSchema.parse(row);

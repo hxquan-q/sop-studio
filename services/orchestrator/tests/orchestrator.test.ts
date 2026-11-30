@@ -840,6 +840,9 @@ describe("routing text preprocessing", () => {
     expect(merged[0]?.steps).toEqual(["安装支架", "复核安装", "确认扭矩"]);
     expect(merged[0]?.materials).toEqual([{ code: "P1", name: "螺钉", qty: 2 }]);
     expect(merged[0]?.tools).toEqual([{ name: "电批", qty: 1 }]);
+    expect(
+      mergeRoutingSteps([[step("A02"), { steps: ["复核扭矩"] }]])[0]?.steps,
+    ).toEqual(["安装支架", "复核扭矩"]);
   });
 
   it("merges duplicate operation codes across chunks", () => {
@@ -913,4 +916,26 @@ describe("routing text preprocessing", () => {
   it("validates a sparse leading continuation row containing only steps", () => {
     expect(parseChunkRows(JSON.stringify([{ steps: "复核焊点" }]))).toEqual([{ steps: "复核焊点" }]);
   });
+
+  it("rejects a numbered operation that omits notes", () => {
+    expect(() =>
+      parseChunkRows(
+        JSON.stringify([
+          {
+            op_code: "A01",
+            op_name: "装配",
+            is_key: false,
+            std: "",
+            steps: ["安装支架"],
+            materials: [],
+            tools: [],
+            mutual_checks: [],
+            self_checks: [],
+            params: [],
+          },
+        ]),
+      ),
+    ).toThrow();
+  });
+
 });
