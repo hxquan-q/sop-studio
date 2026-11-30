@@ -3211,6 +3211,12 @@ code,
   margin: 16px 22px 20px;
 }
 
+.agent-blocker-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .agent-blockers ul {
   display: flex;
   flex-direction: column;

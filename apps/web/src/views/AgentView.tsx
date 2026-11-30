@@ -572,12 +572,7 @@ function ReviewPanel({ job }: { job: JobDetail | null }) {
           </Field>
         </div>
         {job.blockers.length > 0 ? (
-          <div className="status-panel status-warning agent-blockers">
-            <strong>放行阻塞项</strong>
-            <ul>
-              {job.blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}
-            </ul>
-          </div>
+          <BlockerList label="放行阻塞项" blockers={job.blockers} />
         ) : null}
       </section>
       <section className="card agent-card">
@@ -647,6 +642,12 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
     (!outcome.package.job_id || outcome.package.job_id === job?.job_id)
       ? outcome
       : null;
+  const releaseBlockers =
+    outcome?.status === "blocked"
+      ? outcome.blockers
+      : outcome?.status === "released"
+        ? []
+        : job?.blockers ?? [];
 
   async function runRelease() {
     setBusy(true);
@@ -680,17 +681,11 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
         <h2 className="card-title">人工放行</h2>
         {job ? <span className="text-muted mono">{job.job_id}</span> : null}
       </header>
-      {job?.blockers.length ? (
-        <div className="status-panel status-warning agent-blockers">
-          <strong>放行阻塞项</strong>
-          <ul>{job.blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}</ul>
-        </div>
-      ) : null}
-      {outcome?.status === "blocked" ? (
-        <div className="status-panel status-danger agent-blockers">
-          <strong>放行未通过</strong>
-          <ul>{outcome.blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}</ul>
-        </div>
+      {releaseBlockers.length > 0 ? (
+        <BlockerList
+          label={outcome?.status === "blocked" ? "放行未通过" : "放行阻塞项"}
+          blockers={releaseBlockers}
+        />
       ) : null}
       {downloadError ? <div className="status-panel status-danger agent-message" role="status">{downloadError}</div> : null}
       <div className="agent-release-actions">
@@ -717,6 +712,20 @@ function ReleasePanel({ job }: { job: JobDetail | null }) {
         )}
       </div>
     </section>
+  );
+}
+
+function BlockerList({ label, blockers }: { label: string; blockers: string[] }) {
+  return (
+    <div className="agent-blockers">
+      <div className="agent-blocker-heading">
+        <strong>{label}</strong>
+        <Badge size="small" variant="danger">{blockers.length}</Badge>
+      </div>
+      <ul>
+        {blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}
+      </ul>
+    </div>
   );
 }
 
