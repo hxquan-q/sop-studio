@@ -516,7 +516,7 @@ function RoutingReview({
                   {step.steps.length === 0 ? (
                     "—"
                   ) : (
-                    <ol className="routing-step-lines">
+                    <ol className="routing-step-lines" tabIndex={0}>
                       {step.steps.map((line, stepIdx) => (
                         <li key={stepIdx}>{line}</li>
                       ))}

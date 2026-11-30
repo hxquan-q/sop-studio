@@ -1909,9 +1909,6 @@ code,
   min-width: 720px;
 }
 
-.routing-table table {
-  min-width: 0;
-}
 
 .table-card th {
   background: var(--sop-surface);
