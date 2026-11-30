@@ -99,6 +99,12 @@ export interface ProcessCalloutCluster {
   partCounts: ReadonlyMap<number, number>;
 }
 
+export interface MergeableProcessCalloutCluster extends ProcessCalloutCluster {
+  anchor: [number, number];
+  radius: number;
+  member_anchors_px?: [number, number][];
+}
+
 export function selectProcessCalloutClusters<T extends ProcessCalloutCluster>(
   clusters: T[],
   partCount: number,
@@ -123,6 +129,50 @@ export function selectProcessCalloutClusters<T extends ProcessCalloutCluster>(
   }
   return selected;
 }
+
+export function mergeProcessCalloutClusters<T extends MergeableProcessCalloutCluster>(clusters: T[]): T[] {
+  const merged = [...clusters];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < merged.length && !changed; i += 1) {
+      for (let j = i + 1; j < merged.length; j += 1) {
+        const a = merged[i]!;
+        const b = merged[j]!;
+        const samePixel =
+          Math.round(a.anchor[0]) === Math.round(b.anchor[0]) &&
+          Math.round(a.anchor[1]) === Math.round(b.anchor[1]);
+        if (!samePixel && Math.hypot(a.anchor[0] - b.anchor[0], a.anchor[1] - b.anchor[1]) >= Math.min(a.radius, b.radius)) {
+          continue;
+        }
+        const count = a.count + b.count;
+        const partCounts = new Map(a.partCounts);
+        for (const [partIndex, memberCount] of b.partCounts) {
+          partCounts.set(partIndex, (partCounts.get(partIndex) ?? 0) + memberCount);
+        }
+        merged[i] = {
+          ...a,
+          anchor: [
+            (a.anchor[0] * a.count + b.anchor[0] * b.count) / count,
+            (a.anchor[1] * a.count + b.anchor[1] * b.count) / count,
+          ],
+          count,
+          radius: Math.min(a.radius, b.radius),
+          partCounts,
+          member_anchors_px: [
+            ...(a.member_anchors_px ?? []),
+            ...(b.member_anchors_px ?? []),
+          ],
+        };
+        merged.splice(j, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return merged;
+}
+
 const CALLOUT_CLUSTER_RADIUS_PX = 24;
 const ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX = 16;
 const BOX_W = 152;
@@ -574,36 +624,41 @@ export function solveFourQuadrantCallouts(
   const boxW = Math.min(Math.max(110, gutterW - 16), gutterW - 8);
   const boxH = 34;
   const gap = 12;
-  const buckets: Record<RailSide, Array<CalloutAnchor & { index: number }>> = {
-    left: [], right: [], top: [], bottom: [],
-  };
-  anchors.forEach((anchor, index) => buckets[nearestRail(anchor.anchor, width, height)].push({ ...anchor, index }));
-  const placed: SolverCallout[] = [];
+  const placed: SolverCallout[] = anchors.map((anchor, index) => ({
+    ...anchor,
+    index,
+    rail: nearestRail(anchor.anchor, width, height),
+    box_rect_px: [0, 0, 0, 0] as Rect,
+  }));
   const yLo = gutterH + boxH * 0.5 + 4;
   const yHi = height - gutterH - boxH * 0.5 - 4;
-  for (const side of ["left", "right"] as const) {
-    const items = buckets[side].sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
-    const ys = projectSlots(items.map((item) => item.anchor[1]), yLo, yHi, boxH + gap);
-    const x1 = side === "left" ? 8 : width - 8 - boxW;
-    items.forEach((item, index) => placed.push({
-      ...item, rail: side,
-      box_rect_px: [x1, ys[index]! - boxH * 0.5, x1 + boxW, ys[index]! + boxH * 0.5],
-    }));
-  }
   const xLo = gutterW + boxW * 0.5 + 6;
   const xHi = width - gutterW - boxW * 0.5 - 6;
-  for (const side of ["top", "bottom"] as const) {
-    const items = buckets[side].sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
-    if (items.length === 0) continue;
-    const availW = Math.max(xHi - xLo, 40);
-    const boxWidth = Math.min(boxW, Math.max(1, (availW - (items.length - 1) * gap) / items.length));
-    const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
-    const y1 = side === "top" ? 8 : height - 8 - boxH;
-    items.forEach((item, index) => placed.push({
-      ...item, rail: side,
-      box_rect_px: [xs[index]! - boxWidth * 0.5, y1, xs[index]! + boxWidth * 0.5, y1 + boxH],
-    }));
-  }
+  const slotCallouts = () => {
+    for (const side of ["left", "right"] as const) {
+      const items = placed
+        .filter((item) => item.rail === side)
+        .sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+      const ys = projectSlots(items.map((item) => item.anchor[1]), yLo, yHi, boxH + gap);
+      const x1 = side === "left" ? 8 : width - 8 - boxW;
+      items.forEach((item, index) => {
+        item.box_rect_px = [x1, ys[index]! - boxH * 0.5, x1 + boxW, ys[index]! + boxH * 0.5];
+      });
+    }
+    for (const side of ["top", "bottom"] as const) {
+      const items = placed
+        .filter((item) => item.rail === side)
+        .sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
+      if (items.length === 0) continue;
+      const availW = Math.max(xHi - xLo, 40);
+      const boxWidth = Math.min(boxW, Math.max(1, (availW - (items.length - 1) * gap) / items.length));
+      const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
+      const y1 = side === "top" ? 8 : height - 8 - boxH;
+      items.forEach((item, index) => {
+        item.box_rect_px = [xs[index]! - boxWidth * 0.5, y1, xs[index]! + boxWidth * 0.5, y1 + boxH];
+      });
+    }
+  };
   const attachment = (callout: SolverCallout): [number, number] => [
     Math.min(Math.max(callout.anchor[0], callout.box_rect_px[0]), callout.box_rect_px[2]),
     Math.min(Math.max(callout.anchor[1], callout.box_rect_px[1]), callout.box_rect_px[3]),
@@ -626,19 +681,56 @@ export function solveFourQuadrantCallouts(
       (Math.abs(d3) <= 1e-6 && on(q, q2, p)) ||
       (Math.abs(d4) <= 1e-6 && on(q, q2, p2));
   };
-  for (let pass = 0; pass < placed.length * 2; pass += 1) {
-    let swapped = false;
-    for (let i = 0; i < placed.length; i += 1) {
-      for (let j = i + 1; j < placed.length; j += 1) {
-        if (intersects(placed[i]!, placed[j]!)) {
-          [placed[i]!.box_rect_px, placed[j]!.box_rect_px] =
-            [placed[j]!.box_rect_px, placed[i]!.box_rect_px];
-          [placed[i]!.rail, placed[j]!.rail] = [placed[j]!.rail, placed[i]!.rail];
-          swapped = true;
+  const swapCalloutBoxes = () => {
+    for (let pass = 0; pass < placed.length * 2; pass += 1) {
+      let swapped = false;
+      for (let i = 0; i < placed.length; i += 1) {
+        for (let j = i + 1; j < placed.length; j += 1) {
+          if (intersects(placed[i]!, placed[j]!)) {
+            [placed[i]!.box_rect_px, placed[j]!.box_rect_px] =
+              [placed[j]!.box_rect_px, placed[i]!.box_rect_px];
+            [placed[i]!.rail, placed[j]!.rail] = [placed[j]!.rail, placed[i]!.rail];
+            swapped = true;
+          }
         }
       }
+      if (!swapped) break;
     }
-    if (!swapped) break;
+  };
+  const crossingPairs = (): Array<[SolverCallout, SolverCallout]> => {
+    const pairs: Array<[SolverCallout, SolverCallout]> = [];
+    for (let i = 0; i < placed.length; i += 1) {
+      for (let j = i + 1; j < placed.length; j += 1) {
+        if (intersects(placed[i]!, placed[j]!)) pairs.push([placed[i]!, placed[j]!]);
+      }
+    }
+    return pairs;
+  };
+  const distanceFromRail = (callout: SolverCallout): number => {
+    switch (callout.rail) {
+      case "left": return callout.anchor[0];
+      case "right": return width - callout.anchor[0];
+      case "top": return callout.anchor[1];
+      case "bottom": return height - callout.anchor[1];
+    }
+  };
+  const perpendicularRail = (callout: SolverCallout): RailSide => {
+    if (callout.rail === "top" || callout.rail === "bottom") {
+      return callout.anchor[0] < width / 2 ? "left" : "right";
+    }
+    return callout.anchor[1] < height / 2 ? "top" : "bottom";
+  };
+  slotCallouts();
+  swapCalloutBoxes();
+  for (let round = 0; round < 4; round += 1) {
+    const pairs = crossingPairs();
+    if (pairs.length === 0) break;
+    for (const [a, b] of pairs) {
+      const toMove = distanceFromRail(a) > distanceFromRail(b) ? a : b;
+      toMove.rail = perpendicularRail(toMove);
+    }
+    slotCallouts();
+    swapCalloutBoxes();
   }
   placed.sort((a, b) => a.index - b.index);
   const result = placed.map(({ label, anchor, member_anchors_px, box_rect_px }, index) => ({
@@ -780,6 +872,7 @@ export function planOperationView(
         }
       }
     });
+    anchors.splice(0, anchors.length, ...mergeProcessCalloutClusters(anchors));
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
     anchors.splice(
       0,
