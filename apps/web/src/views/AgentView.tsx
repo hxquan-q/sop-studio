@@ -422,9 +422,10 @@ function ReviewOperationActions({ operation, signerReady }: { operation: StoredO
   const [clearReason, setClearReason] = useState("");
   const [feedback, setFeedback] = useState("");
   const [busyAction, setBusyAction] = useState<"approve" | "revise" | "adopt" | null>(null);
-  const latestProposal = operation.chat
+  const latestProposalMessage = operation.chat
     .filter((message) => message.role === "assistant" && message.proposal !== undefined)
-    .at(-1)?.proposal;
+    .at(-1);
+  const latestProposal = latestProposalMessage?.proposal;
   const hasProposal = latestProposal !== undefined && latestProposal !== operation.candidate.instructions_text;
 
   async function run(action: "approve" | "revise" | "adopt") {
@@ -469,15 +470,27 @@ function ReviewOperationActions({ operation, signerReady }: { operation: StoredO
         {operation.signoff ? "重新签署" : "签署"}
       </Button>
       {hasProposal ? (
-        <Button
-          size="small"
-          variant="outline"
-          color="accent"
-          loading={busyAction === "adopt"}
-          onClick={() => void run("adopt")}
-        >
-          采纳修改稿
-        </Button>
+        <>
+          <TextArea
+            className="agent-proposal-preview"
+            size="small"
+            value={latestProposal}
+            readOnly
+            aria-label={`${operation.slice.op_code} 修改稿预览`}
+          />
+          {latestProposalMessage?.proposal_scorecard ? (
+            <GatePills scorecard={latestProposalMessage.proposal_scorecard} />
+          ) : null}
+          <Button
+            size="small"
+            variant="outline"
+            color="accent"
+            loading={busyAction === "adopt"}
+            onClick={() => void run("adopt")}
+          >
+            采纳修改稿
+          </Button>
+        </>
       ) : null}
       <div className="agent-revise">
         <TextArea
