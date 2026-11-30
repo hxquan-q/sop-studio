@@ -1,4 +1,5 @@
 use crate::app::{ActiveTab, AppState};
+use crate::pipeline::{Owner, StageId, StageStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -18,6 +19,7 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
 
     draw_tabs(frame, app, chunks[0]);
     match app.tab {
+        ActiveTab::Pipeline => draw_pipeline(frame, app, chunks[1]),
         ActiveTab::Workbench => draw_workbench(frame, app, chunks[1]),
         ActiveTab::Kernel => draw_kernel(frame, app, chunks[1]),
         ActiveTab::Channels => draw_channels(frame, app, chunks[1]),
@@ -28,9 +30,10 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
 
 fn draw_tabs(frame: &mut Frame, app: &AppState, area: Rect) {
     let titles = [
-        "1: Agent 工作台",
-        "2: SolidCraft 内核",
-        "3: Agent 渠道与路由",
+        "1: Agent 流水线",
+        "2: Agent 工作台",
+        "3: SolidCraft 内核",
+        "4: Agent 渠道与路由",
     ]
     .into_iter()
     .map(Line::from)
@@ -51,6 +54,159 @@ fn draw_tabs(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_widget(tabs, area);
 }
 
+fn draw_pipeline(frame: &mut Frame, app: &AppState, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+        .split(area);
+    let stage_items = app
+        .pipeline
+        .stages
+        .iter()
+        .map(|(stage, status)| {
+            let owner = if stage.owner() == Owner::Agent {
+                "[Agent]"
+            } else {
+                "[人工]"
+            };
+            let marker = match status {
+                StageStatus::Pending => "·",
+                StageStatus::Running => "…",
+                StageStatus::AwaitingHuman => "◉",
+                StageStatus::Done => "✓",
+                StageStatus::Failed(_) => "!",
+            };
+            ListItem::new(format!("{marker} {owner} {}", stage_name(*stage)))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        List::new(stage_items).block(Block::default().borders(Borders::ALL).title(" 流水线阶段 ")),
+        cols[0],
+    );
+
+    let mut lines = Vec::new();
+    let current = app.pipeline.current();
+    if let Some(ingest) = &app.ingest_status {
+        lines.push(Line::from(format!(
+            "导入 {} · BOM {} · 版本 {} · STEP 背景 {}",
+            ingest.ingest_id,
+            ingest.product_code,
+            ingest.bom_version,
+            if ingest.has_backdrop { "已就绪" } else { "无" }
+        )));
+        lines.push(Line::from(format!(
+            "解析状态：BOM {} / Routing {} / Model {} · BOM 行 {} · 工序 {}",
+            ingest.stages.bom.state,
+            ingest.stages.routing.state,
+            ingest.stages.model.state,
+            ingest.bom_rows.len(),
+            ingest.routing_steps.len()
+        )));
+    } else {
+        lines.push(Line::from("尚无导入记录"));
+    }
+    lines.push(Line::from(format!(
+        "产品 {} · BOM 版本 {} · 当前 {}",
+        if app.pipeline.product_code.is_empty() {
+            "—"
+        } else {
+            &app.pipeline.product_code
+        },
+        if app.pipeline.bom_version.is_empty() {
+            "—"
+        } else {
+            &app.pipeline.bom_version
+        },
+        stage_name(current)
+    )));
+    lines.push(Line::from("物料建议：序号 物料编码 → 工序 · Agent 理由 · 决定"));
+    for (index, (assignment, decision)) in app.pipeline.assignments.iter().enumerate() {
+        lines.push(Line::from(format!(
+            "{}. {} → {} · {} · {}",
+            index + 1,
+            assignment.code,
+            assignment.op_code,
+            assignment.reason,
+            assignment_name(*decision)
+        )));
+    }
+    lines.push(Line::from("工序复核：编号 ★ 生成 G1-G4 标记 · 质量标记 · PE/QE"));
+    if let Some(job) = &app.job {
+        for operation in &job.operations {
+            let critical = if operation.slice.is_critical_star { "★" } else { "—" };
+            let generation = operation
+                .generation
+                .as_ref()
+                .map(|value| value.state.as_str())
+                .unwrap_or("—");
+            let gates = ["G1", "G2", "G3", "G4"]
+                .iter()
+                .map(|gate| {
+                    let mark = operation
+                        .scorecard
+                        .gates
+                        .get(*gate)
+                        .map(|verdict| if verdict.passed { "✓" } else { "!" })
+                        .unwrap_or("·");
+                    format!("{gate}{mark}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let flags = if operation.slice.quality_flags.is_empty() {
+                "—".to_string()
+            } else {
+                operation.slice.quality_flags.join(",")
+            };
+            let pe = operation
+                .signoff
+                .as_ref()
+                .and_then(|signoff| signoff.process_engineer.as_deref())
+                .unwrap_or("—");
+            let qe = operation
+                .signoff
+                .as_ref()
+                .and_then(|signoff| signoff.quality_engineer.as_deref())
+                .unwrap_or("—");
+            lines.push(Line::from(format!(
+                "{} {critical} {generation} {gates} flags:{flags} PE:{pe} QE:{qe}",
+                operation.slice.op_code
+            )));
+        }
+        lines.push(Line::from("阻塞项："));
+        if job.blockers.is_empty() {
+            lines.push(Line::from("—"));
+        } else {
+            lines.extend(job.blockers.iter().map(|blocker| Line::from(blocker.as_str())));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(" 作业上下文 ")),
+        cols[1],
+    );
+}
+
+fn stage_name(stage: StageId) -> &'static str {
+    match stage {
+        StageId::Import => "导入",
+        StageId::AgentParse => "解析 BOM / Routing / STEP",
+        StageId::AgentAssign => "物料建议",
+        StageId::HumanConfirmRouting => "确认工艺路线",
+        StageId::AgentGenerate => "生成 SOP",
+        StageId::HumanReview => "人工复核",
+        StageId::Release => "发布",
+    }
+}
+
+fn assignment_name(decision: crate::pipeline::AssignmentDecision) -> &'static str {
+    match decision {
+        crate::pipeline::AssignmentDecision::Pending => "待决定",
+        crate::pipeline::AssignmentDecision::Accepted => "接受",
+        crate::pipeline::AssignmentDecision::Rejected => "拒绝",
+    }
+}
+
 fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -64,7 +220,7 @@ fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
             .enumerate()
             .map(|(idx, op)| {
                 let star = if op.slice.is_critical_star { "★ " } else { "  " };
-                let gate = if op.scorecard.overall_pass { "OK" } else { "!!" };
+                let gate = if op.scorecard.all_passed { "OK" } else { "!!" };
                 let signed = if op.signoff.is_some() { "✓" } else { "·" };
                 let style = if idx == app.selected_op {
                     Style::default()
@@ -81,7 +237,7 @@ fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
                 .style(style)
             })
             .collect(),
-        None => vec![ListItem::new("未加载作业（输入 /job <id> 或 /eval <stp>）")],
+        None => vec![ListItem::new("未加载作业")],
     };
 
     let op_title = app
@@ -106,21 +262,63 @@ fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
                 .map(|p| format!("{} x{}", p.bom_name, p.bom_qty))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let gates = op
+                .scorecard
+                .gates
+                .iter()
+                .map(|(name, verdict)| {
+                    format!(
+                        "{name}: {}{}",
+                        if verdict.passed { "通过" } else { "未通过" },
+                        if verdict.reasons.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", verdict.reasons.join("、"))
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let signoff = op
+                .signoff
+                .as_ref()
+                .map(|value| {
+                    format!(
+                        "PE: {} / QE: {}",
+                        value.process_engineer.as_deref().unwrap_or("—"),
+                        value.quality_engineer.as_deref().unwrap_or("—")
+                    )
+                })
+                .unwrap_or_else(|| "未签署".to_string());
+            let generation = op
+                .generation
+                .as_ref()
+                .map(|value| value.state.as_str())
+                .unwrap_or("—");
+            let proposal = op
+                .chat
+                .iter()
+                .rev()
+                .any(|entry| entry.role == "assistant" && entry.proposal.is_some());
             format!(
-                "工序: {} {}\n物料: {}\n质量标记: {}\n\n{}",
+                "工序: {} {}\n物料: {}\n质量标记: {}\n歧义标记: {}\n生成状态: {}\n{}\n{}\n{}\n{}",
                 op.slice.op_code,
                 op.op_name,
                 if parts.is_empty() { "无" } else { &parts },
-                if op.quality_flags.is_empty() {
+                if op.slice.quality_flags.is_empty() {
                     "通过".to_string()
                 } else {
-                    op.quality_flags.join(", ")
+                    op.slice.quality_flags.join(", ")
                 },
+                op.slice.ambiguity_flag,
+                generation,
+                gates,
+                signoff,
+                if proposal { "有可采纳修改稿" } else { "" },
                 op.candidate.instructions_text
             )
         }
-        None => "选中工序后显示 SOP 工步与物料切片；或直接输入 /eval <path.stp> 检查 3D B-Rep 实体。"
-            .to_string(),
+        None => "无工序详情".to_string(),
     };
     let detail = Paragraph::new(detail_text)
         .wrap(Wrap { trim: false })
@@ -180,9 +378,7 @@ fn draw_kernel(frame: &mut Frame, app: &AppState, area: Rect) {
                 .style(style)
             })
             .collect(),
-        _ => vec![ListItem::new(
-            "尚未加载 STEP 模型。输入 /eval <path.stp> 调用 SolidCraft 内核解析 B-Rep 实体。",
-        )],
+        _ => vec![ListItem::new("尚未加载 STEP 模型")],
     };
     let body_title = app
         .eval_summary
@@ -219,7 +415,7 @@ fn draw_channels(frame: &mut Frame, app: &AppState, area: Rect) {
         .split(area);
 
     let ch_items: Vec<ListItem> = if app.models.channels.is_empty() {
-        vec![ListItem::new("暂无自定义渠道（输入 /models 刷新，或在 Web/桌面设置页创建）")]
+        vec![ListItem::new("暂无自定义渠道")]
     } else {
         app.models
             .channels
@@ -306,12 +502,19 @@ fn draw_input(frame: &mut Frame, app: &AppState, area: Rect) {
     let input = Paragraph::new(format!("> {}", app.input)).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" Agent 指令 / 对话 (/eval /mcp /job /gen /sign /release /test /models) "),
+            .title(" Agent 指令 / 对话 "),
     );
     frame.render_widget(input, area);
 }
 
 fn draw_status(frame: &mut Frame, app: &AppState, area: Rect) {
+    if app.tab == ActiveTab::Pipeline {
+        frame.render_widget(
+            Paragraph::new(app.pipeline.next_action_hint()),
+            area,
+        );
+        return;
+    }
     let line = Line::from(vec![
         Span::styled(" Orchestrator: ", Style::default().fg(Color::DarkGray)),
         Span::raw(&app.orchestrator_url),

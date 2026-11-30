@@ -1,11 +1,12 @@
 use crate::types::{
-    AgentChannelDto, ChannelModelEntry, JobDetail, ModelSelection, ModelTestResult, ModelsResponse,
+    AgentChannelDto, ChannelModelEntry, IngestStatus, JobDetail, MaterialAssignment, ModelSelection,
+    ModelTestResult, ModelsResponse,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,13 @@ pub enum StreamUpdate {
     ChatDone(String),
     GenDelta { op_code: String, text: String },
     GenOpDone { op_code: String, state: String },
+    IngestProgress(IngestStatus),
+    IngestReady(IngestStatus),
+    IngestFailed(String),
+    AssignmentsReady(Vec<MaterialAssignment>),
+    JobLoaded(JobDetail),
+    GenAllDone,
+    ActionFinished,
     Status(String),
     Error(String),
 }
@@ -96,8 +104,206 @@ impl OrchestratorClient {
             .map_err(|e| format!("解析测试结果失败: {e}"))
     }
 
+    pub async fn start_ingest(
+        &self,
+        stp: &Path,
+        routing: &Path,
+        bom: &Path,
+        product_code: &str,
+        bom_version: &str,
+    ) -> Result<String, String> {
+        let url = format!("{}/api/v1/ingest", self.base_url);
+        let form = reqwest::multipart::Form::new()
+            .file("stp", stp)
+            .await
+            .map_err(|e| format!("读取 STEP 文件失败: {e}"))?
+            .file("routing", routing)
+            .await
+            .map_err(|e| format!("读取工艺路线文件失败: {e}"))?
+            .file("bom", bom)
+            .await
+            .map_err(|e| format!("读取 BOM 文件失败: {e}"))?
+            .text("product_code", product_code.to_string())
+            .text("bom_version", bom_version.to_string());
+        let res = self
+            .apply_auth(self.http.post(&url).multipart(form))
+            .send()
+            .await
+            .map_err(|e| format!("启动导入失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("导入失败 (HTTP {status}): {body}"));
+        }
+        let body = res
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("解析导入响应失败: {e}"))?;
+        body.get("ingest_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "导入响应缺少 ingest_id".to_string())
+    }
+
+    pub async fn get_ingest(&self, ingest_id: &str) -> Result<IngestStatus, String> {
+        let url = format!(
+            "{}/api/v1/ingest/{}",
+            self.base_url,
+            encode_path_segment(ingest_id)
+        );
+        let res = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| format!("读取导入状态失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("读取导入状态失败 (HTTP {status}): {body}"));
+        }
+        res.json::<IngestStatus>()
+            .await
+            .map_err(|e| format!("解析导入状态失败: {e}"))
+    }
+
+    pub async fn suggest_materials(
+        &self,
+        ingest_id: &str,
+        routing_steps: &[Value],
+    ) -> Result<Vec<MaterialAssignment>, String> {
+        let url = format!(
+            "{}/api/v1/ingest/{}/assign-materials",
+            self.base_url,
+            encode_path_segment(ingest_id)
+        );
+        let res = self
+            .apply_auth(
+                self.http
+                    .post(&url)
+                    .json(&json!({ "routing_steps": routing_steps })),
+            )
+            .send()
+            .await
+            .map_err(|e| format!("物料建议请求失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("物料建议失败 (HTTP {status}): {body}"));
+        }
+        let body = res
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("解析物料建议失败: {e}"))?;
+        serde_json::from_value(body.get("assignments").cloned().unwrap_or_else(|| json!([])))
+            .map_err(|e| format!("解析物料建议失败: {e}"))
+    }
+
+    pub async fn confirm_ingest(
+        &self,
+        ingest_id: &str,
+        job_id: &str,
+        routing_steps: &[Value],
+    ) -> Result<(String, usize), String> {
+        let url = format!(
+            "{}/api/v1/ingest/{}/confirm",
+            self.base_url,
+            encode_path_segment(ingest_id)
+        );
+        let res = self
+            .apply_auth(
+                self.http.post(&url).json(&json!({
+                    "job_id": job_id,
+                    "routing_steps": routing_steps
+                })),
+            )
+            .send()
+            .await
+            .map_err(|e| format!("确认导入失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("确认导入失败 (HTTP {status}): {body}"));
+        }
+        let body = res
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("解析确认响应失败: {e}"))?;
+        let confirmed_id = body
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or(job_id)
+            .to_string();
+        let operation_count = body
+            .get("operation_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        Ok((confirmed_id, operation_count))
+    }
+
+    pub async fn patch_instructions(
+        &self,
+        job_id: &str,
+        op_code: &str,
+        instructions_text: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/jobs/{}/operations/{}",
+            self.base_url,
+            encode_path_segment(job_id),
+            encode_path_segment(op_code)
+        );
+        let res = self
+            .apply_auth(
+                self.http
+                    .patch(&url)
+                    .json(&json!({ "instructions_text": instructions_text })),
+            )
+            .send()
+            .await
+            .map_err(|e| format!("更新工序草稿失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("更新工序草稿失败 (HTTP {status}): {body}"));
+        }
+        Ok(())
+    }
+
+    pub async fn download_export(
+        &self,
+        job_id: &str,
+        out_path: &Path,
+    ) -> Result<PathBuf, String> {
+        let url = format!(
+            "{}/api/v1/jobs/{}/download",
+            self.base_url,
+            encode_path_segment(job_id)
+        );
+        let res = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| format!("下载 XLSX 失败: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("下载 XLSX 失败 (HTTP {status}): {body}"));
+        }
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 XLSX 响应失败: {e}"))?;
+        std::fs::write(out_path, bytes)
+            .map_err(|e| format!("写入 XLSX 失败 ({}): {e}", out_path.display()))?;
+        Ok(out_path.to_path_buf())
+    }
+
     pub async fn get_job(&self, job_id: &str) -> Result<JobDetail, String> {
-        let url = format!("{}/api/v1/jobs/{}", self.base_url, job_id);
+        let url = format!(
+            "{}/api/v1/jobs/{}",
+            self.base_url,
+            encode_path_segment(job_id)
+        );
         let res = self
             .apply_auth(self.http.get(&url))
             .send()
@@ -121,7 +327,9 @@ impl OrchestratorClient {
     ) -> Result<String, String> {
         let url = format!(
             "{}/api/v1/jobs/{}/operations/{}/signoff",
-            self.base_url, job_id, op_code
+            self.base_url,
+            encode_path_segment(job_id),
+            encode_path_segment(op_code)
         );
         let reason = clear_flags_reason.map(str::trim).filter(|s| !s.is_empty());
         let body = if let Some(r) = reason {
@@ -152,7 +360,11 @@ impl OrchestratorClient {
     }
 
     pub async fn release_job(&self, job_id: &str) -> Result<String, String> {
-        let url = format!("{}/api/v1/jobs/{}/export", self.base_url, job_id);
+        let url = format!(
+            "{}/api/v1/jobs/{}/export",
+            self.base_url,
+            encode_path_segment(job_id)
+        );
         let res = self
             .apply_auth(self.http.post(&url).json(&json!({})))
             .send()
@@ -161,6 +373,23 @@ impl OrchestratorClient {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
         if !status.is_success() {
+            if status == reqwest::StatusCode::CONFLICT
+                && let Ok(value) = serde_json::from_str::<Value>(&body)
+                && value.get("code").and_then(Value::as_str) == Some("RELEASE_GATE_LOCKED")
+            {
+                let blockers = value
+                    .get("blockers")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    })
+                    .unwrap_or_default();
+                return Err(format!("发布被拦截，未解决阻塞项: {blockers}"));
+            }
             return Err(format!("发布拦截 (HTTP {status}): {body}"));
         }
         Ok(format!("发布完成: {body}"))
@@ -175,7 +404,9 @@ impl OrchestratorClient {
     ) {
         let url = format!(
             "{}/api/v1/jobs/{}/operations/{}/chat/stream",
-            self.base_url, job_id, op_code
+            self.base_url,
+            encode_path_segment(job_id),
+            encode_path_segment(op_code)
         );
         let res = match self
             .apply_auth(self.http.post(&url).json(&json!({ "message": message })))
@@ -219,13 +450,22 @@ impl OrchestratorClient {
                             let _ = tx.send(StreamUpdate::ChatDelta(t.to_string()));
                         }
                     } else if current_event == "done" {
-                        let reply = val
-                            .get("message")
+                        let message = val.get("message");
+                        let reply = message
                             .and_then(|m| m.get("text"))
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
                         let _ = tx.send(StreamUpdate::ChatDone(reply));
+                        if message
+                            .and_then(|m| m.get("proposal"))
+                            .and_then(Value::as_str)
+                            .is_some()
+                        {
+                            let _ = tx.send(StreamUpdate::Status(
+                                "有可采纳修改稿，可使用 /adopt".to_string(),
+                            ));
+                        }
                     } else if current_event == "error" {
                         let msg = val
                             .get("message")
@@ -240,7 +480,11 @@ impl OrchestratorClient {
     }
 
     pub async fn stream_generate(&self, job_id: &str, tx: UnboundedSender<StreamUpdate>) {
-        let url = format!("{}/api/v1/jobs/{}/generate/stream", self.base_url, job_id);
+        let url = format!(
+            "{}/api/v1/jobs/{}/generate/stream",
+            self.base_url,
+            encode_path_segment(job_id)
+        );
         let res = match self
             .apply_auth(self.http.post(&url).json(&json!({})))
             .send()
@@ -303,12 +547,24 @@ impl OrchestratorClient {
                             .to_string();
                         let _ = tx.send(StreamUpdate::GenOpDone { op_code, state });
                     } else if current_event == "done" {
-                        let _ = tx.send(StreamUpdate::Status("全部工序生成完成".to_string()));
+                        let _ = tx.send(StreamUpdate::GenAllDone);
                     }
                 }
             }
         }
     }
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::new();
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 pub fn load_local_settings_fallback() -> Option<ModelsResponse> {
