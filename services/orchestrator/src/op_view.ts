@@ -279,30 +279,23 @@ export function scoreProcessViewPickHits(
   const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
     hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
       if (!hit) return false;
-      if (target.kind === "anchor") {
-        if (target.proxy_body && hit.body &&
-            normalizedBodyName(hit.body) === normalizedBodyName(target.proxy_body)) return true;
-        const directionLength = Math.hypot(...dir);
-        if (directionLength === 0) return false;
-        if (hit.point) {
-          const delta = hit.point.map((coordinate, index) => coordinate - target.point[index]!) as Vec3;
-          return Math.abs(dot(delta, dir) / directionLength) <= 3;
-        }
-        if (typeof hit.depth !== "number") return false;
-        const anchorDepth = dot(
-          target.point.map((coordinate, index) => coordinate - origin[index]!) as Vec3,
-          dir,
-        ) / directionLength;
-        return Math.abs(hit.depth - anchorDepth) <= 3;
-      }
+      const directionLength = Math.hypot(...dir);
+      if (directionLength === 0) return false;
+      const rayDepth = (point: Vec3) =>
+        dot(point.map((coordinate, index) => coordinate - origin[index]!) as Vec3, dir) / directionLength;
+      const targetDepth = rayDepth(target.point);
+      const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
+      if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return false;
+
       const hitBodyName = typeof hit.body === "string" ? normalizedBodyName(hit.body) : undefined;
       if (hitBodyName && (
-        hitBodyName === normalizedBodyName(target.body ?? "") ||
+        (target.body !== undefined && hitBodyName === normalizedBodyName(target.body)) ||
         (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
       )) return true;
-      if (hitBodyName && envelopeBodyNames.has(hitBodyName)) return false;
-      return Boolean(target.bbox && hit.point &&
-        hit.point.every((value, axis) => value >= target.bbox!.min[axis]! - 3 && value <= target.bbox!.max[axis]! + 3));
+
+      const behindTarget = hitDepth >= targetDepth - 3;
+      if (hitBodyName && envelopeBodyNames.has(hitBodyName)) return behindTarget;
+      return behindTarget;
     }).length;
   return {
     positiveZ: score("positive-z"),

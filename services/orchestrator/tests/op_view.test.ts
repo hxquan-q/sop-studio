@@ -9,7 +9,21 @@ import {
   resolveSupportingBodyProxies,
   scoreProcessViewPickHits,
   solveFourQuadrantCallouts,
+  type ProcessViewPickSample,
 } from "../src/op_view";
+
+const scorePositiveZ = (samples: ProcessViewPickSample[], envelopeBodies: string[] = []) =>
+  scoreProcessViewPickHits(
+    {
+      "positive-z": samples,
+      "negative-z": [],
+      "positive-x": [],
+      "negative-x": [],
+      "positive-y": [],
+      "negative-y": [],
+    },
+    new Set(envelopeBodies),
+  ).positiveZ;
 
 describe("planOperationView", () => {
   it("maps anchor-only parts to the smallest containing or nearest installed non-envelope body", () => {
@@ -172,69 +186,89 @@ describe("planOperationView", () => {
     expect(screenUpY).toBeGreaterThan(0.99);
   });
 
-  it("scores only target bodies, expanded target boxes, anchors, and their proxies", () => {
-    const fakePick = {
-      "positive-z": [
-        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Screw (stp:1/Screw:2)" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Post" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw" }, hit: { body: "Housing" }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "body" as const, point: [0, 0, 0] as [number, number, number], body: "Screw", bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] } }, hit: { body: "Decoy", point: [3.9, 0, 0] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Housing", point: [0, 0, 3.1] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number], proxy_body: "Support" }, hit: { body: "Support", point: [0, 0, 5] as [number, number, number] }, origin: [0, 0, 10] as [number, number, number], dir: [0, 0, -1] as [number, number, number] },
-      ],
-      "negative-z": [
-        { target: { kind: "anchor" as const, point: [0, 0, 0] as [number, number, number] }, hit: { body: "Cover", depth: 12.5 }, origin: [0, 0, -10] as [number, number, number], dir: [0, 0, 1] as [number, number, number] },
-      ],
-      "positive-x": [],
-      "negative-x": [],
-      "positive-y": [],
-      "negative-y": [],
+  it("rejects a cover hit 10 mm in front even inside the expanded body bbox", () => {
+    const frontHit: ProcessViewPickSample = {
+      target: {
+        kind: "body",
+        point: [0, 0, 0],
+        body: "Screw",
+        bbox: { min: [-1, -1, -13], max: [1, 1, 7] },
+      },
+      hit: { body: "Cover", point: [0, 0, 10] },
+      origin: [0, 0, 100],
+      dir: [0, 0, -1],
     };
-    const scores = scoreProcessViewPickHits(fakePick, new Set(["Housing", "Cover"]));
+    const behindHit: ProcessViewPickSample = {
+      ...frontHit,
+      hit: { body: "Cover", point: [0, 0, -40] },
+    };
 
-    expect(scores).toEqual({
-      positiveZ: 4,
-      negativeZ: 1,
-      positiveX: 0,
-      negativeX: 0,
-      positiveY: 0,
-      negativeY: 0,
-    });
-    expect(chooseProcessViewDirection(scores)).toBe("positive-z");
+    expect(scorePositiveZ([frontHit], ["Cover"])).toBe(0);
+    expect(scorePositiveZ([behindHit], ["Cover"])).toBe(1);
   });
 
-  it("does not score an envelope hit inside a body target's expanded bbox", () => {
-    const hits = {
-      "positive-z": [{
-        target: {
-          kind: "body" as const,
-          point: [0, 0, 0] as [number, number, number],
-          body: "Screw",
-          bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] },
-        },
-        hit: { body: "Cover", point: [0, 0, 0] as [number, number, number] },
-        origin: [0, 0, 10] as [number, number, number],
-        dir: [0, 0, -1] as [number, number, number],
-      }, {
-        target: {
-          kind: "body" as const,
-          point: [0, 0, 0] as [number, number, number],
-          body: "Cover",
-          bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] },
-        },
-        hit: { body: "Cover", point: [0, 0, 0] as [number, number, number] },
-        origin: [0, 0, 10] as [number, number, number],
-        dir: [0, 0, -1] as [number, number, number],
-      }],
-      "negative-z": [],
-      "positive-x": [],
-      "negative-x": [],
-      "positive-y": [],
-      "negative-y": [],
+  it("scores an anchor hit 40 mm behind it, but not one 50 mm in front", () => {
+    const anchor: ProcessViewPickSample["target"] = {
+      kind: "anchor",
+      point: [0, 0, 0],
+    };
+    const origin: [number, number, number] = [0, 0, 100];
+    const dir: [number, number, number] = [0, 0, -2];
+
+    expect(scorePositiveZ([
+      { target: anchor, hit: { body: "Post", point: [0, 0, -40] }, origin, dir },
+      { target: anchor, hit: { body: "Cover", point: [0, 0, 50] }, origin, dir },
+    ])).toBe(1);
+  });
+
+  it("scores a body-target ray that misses the thin target and hits the floor behind", () => {
+    const target: ProcessViewPickSample["target"] = {
+      kind: "body",
+      point: [0, 0, 0],
+      body: "Screw",
+      bbox: { min: [-0.1, -0.1, -0.1], max: [0.1, 0.1, 0.1] },
     };
 
-    expect(scoreProcessViewPickHits(hits, new Set(["Cover"])).positiveZ).toBe(1);
+    expect(scorePositiveZ([{
+      target,
+      hit: { body: "Floor", depth: 140 },
+      origin: [0, 0, 100],
+      dir: [0, 0, -1],
+    }])).toBe(1);
+  });
+
+  it("does not score a null hit or a hit with no usable depth", () => {
+    const target: ProcessViewPickSample["target"] = {
+      kind: "anchor",
+      point: [0, 0, 0],
+    };
+    const base = {
+      target,
+      origin: [0, 0, 100] as [number, number, number],
+      dir: [0, 0, -1] as [number, number, number],
+    };
+
+    expect(scorePositiveZ([
+      { ...base, hit: null },
+      { ...base, hit: { body: "Floor" } },
+    ])).toBe(0);
+  });
+
+  it("scores exact target and proxy body hits even when they are in front of the target", () => {
+    expect(scorePositiveZ([
+      {
+        target: { kind: "body", point: [0, 0, 0], body: "Screw" },
+        hit: { body: "Screw (stp:1/Screw:2)", point: [0, 0, 50] },
+        origin: [0, 0, 100],
+        dir: [0, 0, -1],
+      },
+      {
+        target: { kind: "anchor", point: [0, 0, 0], proxy_body: "Support" },
+        hit: { body: "Support (stp:1/Support:2)", point: [0, 0, 50] },
+        origin: [0, 0, 100],
+        dir: [0, 0, -1],
+      },
+    ])).toBe(2);
   });
 
   it("uses all highlighted body centres and one exact anchor per projected cluster", () => {
