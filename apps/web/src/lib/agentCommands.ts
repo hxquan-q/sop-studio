@@ -1,0 +1,112 @@
+import type { StageId } from "./agentPipeline";
+
+export interface AgentCommandContext {
+  stage: StageId;
+  defaultJobId: string;
+  signerReady: boolean;
+  reviewOperations: Array<{ opCode: string; signed: boolean }>;
+}
+
+export type AgentCommand =
+  | { type: "accept_all" }
+  | { type: "reject_all" }
+  | { type: "confirm"; jobId: string }
+  | { type: "sign"; opCode: string }
+  | { type: "adopt"; opCode: string }
+  | { type: "release" }
+  | { type: "new" }
+  | { type: "revise"; opCode: string; text: string }
+  | { type: "reply"; text: string };
+
+function waitingFor(stage: StageId): string {
+  switch (stage) {
+    case "import":
+      return "我正在等待 STP、BOM 和工艺路线文件。";
+    case "agent_parse":
+      return "我正在解析 BOM、工艺路线和 3D 模型。";
+    case "agent_assign":
+      return "我正在等待 Agent 完成物料匹配。";
+    case "human_confirm":
+      return "我正在等待你确认物料分配并生成工序。";
+    case "agent_generate":
+      return "Agent 正在逐工序生成作业内容。";
+    case "human_review":
+      return "我正在等待你逐工序验收；可发送“修订 OPxx 内容”或“签署 OPxx”。";
+    case "release":
+      return "我正在等待放行导出或下载 XLSX。";
+  }
+}
+
+function isAssignmentStage(stage: StageId) {
+  return stage === "human_confirm";
+}
+
+function isReviewStage(stage: StageId) {
+  return stage === "human_review";
+}
+
+function reply(text: string): AgentCommand {
+  return { type: "reply", text };
+}
+
+export function parseCommand(text: string, ctx: AgentCommandContext): AgentCommand {
+  const input = text.trim();
+
+  if (/^(?:\/?新建|\/?new)$/i.test(input)) return { type: "new" };
+  if (/^(?:\/?全部采纳|\/?accept\s+all)$/i.test(input)) {
+    return isAssignmentStage(ctx.stage) ? { type: "accept_all" } : reply(waitingFor(ctx.stage));
+  }
+  if (/^(?:\/?全部拒绝|\/?reject\s+all)$/i.test(input)) {
+    return isAssignmentStage(ctx.stage) ? { type: "reject_all" } : reply(waitingFor(ctx.stage));
+  }
+
+  const confirmMatch = /^(?:\/?确认|\/?confirm)(?:\s+(.+))?$/i.exec(input);
+  if (confirmMatch) {
+    if (!isAssignmentStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    const jobId = confirmMatch[1]?.trim() || ctx.defaultJobId.trim();
+    return jobId ? { type: "confirm", jobId } : reply("请填写作业号后再确认。");
+  }
+
+  const signMatch = /^(?:\/?签署|\/?sign)\s+(OP[\w.-]+)$/i.exec(input);
+  if (signMatch) {
+    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    if (!ctx.signerReady) return reply("请先填写 PE 和 QE 签署人");
+    const opCode = signMatch[1];
+    return opCode ? { type: "sign", opCode: opCode.toUpperCase() } : reply(waitingFor(ctx.stage));
+  }
+
+  const adoptMatch = /^(?:\/?采纳|\/?adopt)\s+(OP[\w.-]+)$/i.exec(input);
+  if (adoptMatch) {
+    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    const opCode = adoptMatch[1];
+    return opCode ? { type: "adopt", opCode: opCode.toUpperCase() } : reply(waitingFor(ctx.stage));
+  }
+
+  if (/^(?:\/?放行|\/?release)$/i.test(input)) {
+    return ctx.stage === "release" ? { type: "release" } : reply(waitingFor(ctx.stage));
+  }
+
+  const explicitRevision = input.startsWith("@")
+    ? /^@(OP[\w.-]+)\s+(.+)$/i.exec(input)
+    : /^(?:\/?修订|\/?revise)\s+(OP[\w.-]+)\s+(.+)$/i.exec(input);
+  if (explicitRevision) {
+    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    const opCode = explicitRevision[1];
+    const revision = explicitRevision[2];
+    if (!opCode || !revision) return reply(waitingFor(ctx.stage));
+    return {
+      type: "revise",
+      opCode: opCode.toUpperCase(),
+      text: revision.trim(),
+    };
+  }
+
+  if (isReviewStage(ctx.stage)) {
+    const operation = [...ctx.reviewOperations].reverse().find((candidate) => !candidate.signed);
+    return operation
+      ? { type: "revise", opCode: operation.opCode, text: input }
+      : reply("没有尚未签署的工序可供修订。");
+  }
+
+  return reply(waitingFor(ctx.stage));
+}

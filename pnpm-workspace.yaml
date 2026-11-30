@@ -4,5 +4,6 @@ packages:
   - "services/orchestrator"
 allowBuilds:
   '@google/genai': true
+  '@tailwindcss/oxide': true
   esbuild: true
   protobufjs: true
