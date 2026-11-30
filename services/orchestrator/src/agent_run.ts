@@ -126,6 +126,39 @@ function serializeBounded(value: unknown, maxLength = 4000): unknown {
   }
 }
 
+export function boundToolData(value: unknown): unknown {
+  for (const [arrayLimit, stringLimit] of [[60, 600], [30, 300], [15, 150], [5, 80]] as const) {
+    let truncated = false;
+    const visit = (item: unknown, key = ""): unknown => {
+      if (typeof item === "string") {
+        if (item.length <= stringLimit) return item;
+        truncated = true;
+        return item.slice(0, stringLimit);
+      }
+      if (Array.isArray(item)) {
+        const limit = /^(?:bodies|installed_bodies)$/u.test(key) ? Math.min(20, arrayLimit) : arrayLimit;
+        if (item.length > limit) truncated = true;
+        return item.slice(0, limit).map((child) => visit(child));
+      }
+      if (item && typeof item === "object") {
+        const entries = Object.entries(item as Record<string, unknown>);
+        if (entries.length > 60) truncated = true;
+        return Object.fromEntries(entries.slice(0, 60).map(([childKey, child]) => [childKey, visit(child, childKey)]));
+      }
+      return item;
+    };
+    const bounded = visit(value);
+    const result = Array.isArray(bounded)
+      ? { items: bounded, ...(truncated ? { truncated: true } : {}) }
+      : bounded && typeof bounded === "object"
+        ? { ...(bounded as Record<string, unknown>), ...(truncated ? { truncated: true } : {}) }
+        : { value: bounded, ...(truncated ? { truncated: true } : {}) };
+    if (JSON.stringify(result).length <= 3900) return result;
+    truncated = true;
+  }
+  return { truncated: true };
+}
+
 function toolSummary(value: unknown): string {
   if (!value || typeof value !== "object") return "工具执行完成";
   const result = value as { content?: Array<{ text?: string }>; details?: { summary?: unknown } };
@@ -171,7 +204,7 @@ export function mapPiEvent(event: AgentSessionEvent, state: PiEventMapState): Ag
         id: event.toolCallId,
         ok: !event.isError,
         summary: toolSummary(result),
-        data: serializeBounded(details?.data ?? result),
+        data: boundToolData(details?.data ?? result),
         ms: Math.max(0, event.durationMs ?? state.now() - startedAt),
       },
     };
@@ -368,7 +401,7 @@ function toolOutput(summary: string, data: unknown): ToolOutput {
   }
   return {
     content: [{ type: "text", text: `${summary}\n${serialized.slice(0, 4000)}` }],
-    details: { summary, data: serializeBounded(data) },
+    details: { summary, data: boundToolData(data) },
   };
 }
 

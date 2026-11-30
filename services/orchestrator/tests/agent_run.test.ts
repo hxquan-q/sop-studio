@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   AGENT_TOOL_NAMES,
+  boundToolData,
   createAgentTools,
   createPiEventMapState,
   enforceAgentToolAllowlist,
@@ -92,6 +93,18 @@ function fixtureJob(): StoredJobState {
 }
 
 describe("Agent read-only job tools", () => {
+  it("keeps bounded tool results structured and marks truncation", () => {
+    const bounded = boundToolData({
+      rows: Array.from({ length: 80 }, (_, index) => ({ op_code: `OP${index}`, name: "工序".repeat(400) })),
+      bodies: Array.from({ length: 25 }, (_, index) => ({ name: `BODY${index}`, size: [1, 2, 3] })),
+    }) as { rows: Array<{ name: string }>; bodies: unknown[]; truncated?: boolean };
+    expect(bounded.rows.length).toBeLessThanOrEqual(60);
+    expect(bounded.rows[0]?.name.length).toBeLessThanOrEqual(600);
+    expect(bounded.bodies.length).toBeLessThanOrEqual(20);
+    expect(bounded.truncated).toBe(true);
+    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(4000);
+  });
+
   it("summarizes the job and bounds filtered operation lists", () => {
     const job = fixtureJob();
     expect(jobOverview(job)).toMatchObject({
@@ -310,6 +323,7 @@ describe("mapPiEvent", () => {
     } as AgentSessionEvent, state);
     expect(mapped.map((event) => event.event)).toEqual(["tool_end", "approval"]);
     const data = mapped[0]!.data as { data: unknown };
+    expect(data.data).toMatchObject({ truncated: true, preview: expect.any(String) });
     expect(JSON.stringify(data.data).length).toBeLessThanOrEqual(4000);
   });
 });
