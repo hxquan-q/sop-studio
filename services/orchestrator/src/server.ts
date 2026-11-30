@@ -2047,7 +2047,6 @@ export async function buildOrchestratorServer(
       }
       proposal.state = "accepted";
       updateStoredApprovalPart(job, proposal);
-      op.signoff = undefined;
       const retrySnapshot = generationInputSnapshot(op);
       op.generation = { state: "queued" };
       persist(job);

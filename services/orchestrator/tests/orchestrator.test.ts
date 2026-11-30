@@ -702,6 +702,71 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     }
   });
 
+  it("preserves the existing instructions and sign-off when regeneration fails", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-failed-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    const signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    operation.signoff = signoff;
+    const originalCandidate = operation.candidate as Record<string, unknown>;
+    operation.candidate = { ...originalCandidate, instructions_text: "旧版作业指导。" };
+    store.save("job-agent-failed-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "failed-regenerate-proposal": {
+          id: "failed-regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      agent: {
+        author: async () => { throw new Error("generator unavailable"); },
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-failed-regenerate/agent/proposals/failed-regenerate-proposal/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const { op } = await getOp(app, "job-agent-failed-regenerate");
+    expect(op.candidate.instructions_text).toBe("旧版作业指导。");
+    expect(op.signoff).toEqual(signoff);
+    expect(op.generation.state).toBe("failed");
+    const exported = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-failed-regenerate/export",
+      headers,
+    });
+    expect(exported.statusCode).toBe(409);
+    expect(exported.json().blockers).toContain(`${SAMPLE_SLICE.op_code}: agent generation failed`);
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it("streams a fake revision tool call, persists its approval, and accepts it once", async () => {
     const jobId = "job-agent-http-proposal";
     const agentRunner: NonNullable<ServerBuildOptions["agentRunner"]> = async (options) => {
