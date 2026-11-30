@@ -1,11 +1,14 @@
 import { create } from "zustand";
 import {
   buildSuggestions,
+  currentStage,
+  deriveStages,
   mergeAcceptedAssignments,
   type AssignmentDecision,
   type SuggestedAssignment,
 } from "../lib/agentPipeline";
 import type { IngestDetail, IngestUpload } from "../lib/api";
+import type { TranscriptEntry } from "../lib/agentTimeline";
 import { clearCurrentJobId } from "../lib/jobSession";
 import type { ReleaseOutcome } from "./workbench";
 import { useWorkbenchStore } from "./workbench";
@@ -22,6 +25,7 @@ export interface AgentPipelineState {
   confirming: boolean;
   error: string | null;
   signer: { pe: string; qe: string };
+  transcript: TranscriptEntry[];
   start: (upload: IngestUpload) => Promise<void>;
   suggest: () => Promise<void>;
   decide: (code: string, decision: AssignmentDecision) => void;
@@ -29,6 +33,8 @@ export interface AgentPipelineState {
   reassign: (code: string, opCode: string) => void;
   confirm: (jobId: string) => Promise<void>;
   setSigner: (pe: string, qe: string) => void;
+  say: (text: string) => void;
+  reply: (text: string) => void;
   approve: (opCode: string, clearReason?: string) => Promise<void>;
   revise: (opCode: string, text: string) => Promise<void>;
   adopt: (opCode: string) => Promise<void>;
@@ -38,6 +44,7 @@ export interface AgentPipelineState {
 
 let runToken = 0;
 let pollTimer: number | null = null;
+let transcriptSequence = 0;
 
 function readSigner(): { pe: string; qe: string } {
   try {
@@ -112,6 +119,62 @@ function clearWorkbenchJob() {
   useWorkbenchStore.setState({ jobId: null, job: null, lastRelease: null });
 }
 
+function currentTimelineAnchor() {
+  const pipeline = useAgentPipelineStore.getState();
+  const workbench = useWorkbenchStore.getState();
+  const stage = currentStage(
+    deriveStages({
+      ingestId: pipeline.ingestId,
+      ingest: pipeline.ingest,
+      uploading: pipeline.uploading,
+      suggesting: pipeline.suggesting,
+      suggestError: pipeline.suggestError,
+      suggestions: pipeline.suggestions,
+      confirming: pipeline.confirming,
+      job: workbench.job,
+      generationStreaming: workbench.generationStreaming,
+      lastRelease: workbench.lastRelease,
+    }),
+  );
+
+  switch (stage) {
+    case "import":
+      return "import_card";
+    case "agent_parse":
+      return "parse";
+    case "agent_assign":
+    case "human_confirm":
+      return "assign_card";
+    case "agent_generate": {
+      const operation = workbench.job?.operations.find(
+        (candidate) =>
+          candidate.generation?.state === "queued" || candidate.generation?.state === "running",
+      );
+      return operation ? `generate:${operation.slice.op_code}` : "generate";
+    }
+    case "human_review": {
+      const operation = [...(workbench.job?.operations ?? [])].reverse().find(
+        (candidate) =>
+          !candidate.signoff?.process_engineer || !candidate.signoff.quality_engineer,
+      );
+      return operation ? `review:${operation.slice.op_code}` : "review";
+    }
+    case "release":
+      return "release_card";
+  }
+}
+
+function appendTranscript(role: TranscriptEntry["role"], text: string) {
+  const entry: TranscriptEntry = {
+    id: `transcript-${Date.now()}-${++transcriptSequence}`,
+    role,
+    text,
+    afterItemId: currentTimelineAnchor(),
+    at: new Date().toISOString(),
+  };
+  useAgentPipelineStore.setState((state) => ({ transcript: [...state.transcript, entry] }));
+}
+
 export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   ingestId: null,
   ingest: null,
@@ -122,6 +185,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   confirming: false,
   error: null,
   signer: readSigner(),
+  transcript: [],
 
   start: async (upload) => {
     const token = ++runToken;
@@ -232,6 +296,9 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
     set({ signer });
   },
 
+  say: (text) => appendTranscript("user", text),
+  reply: (text) => appendTranscript("agent", text),
+
   approve: async (opCode, clearReason) => {
     const { signer } = get();
     const pe = signer.pe.trim();
@@ -270,6 +337,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       suggestError: null,
       confirming: false,
       error: null,
+      transcript: [],
     });
   },
 }));

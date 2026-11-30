@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import { parseCommand, type AgentCommandContext } from "./agentCommands";
+
+function context(
+  stage: AgentCommandContext["stage"] = "human_confirm",
+  overrides: Partial<AgentCommandContext> = {},
+): AgentCommandContext {
+  return {
+    stage,
+    defaultJobId: "ZX-1149-V1.01",
+    signerReady: true,
+    reviewOperations: [
+      { opCode: "OP10", signed: true },
+      { opCode: "OP20", signed: false },
+    ],
+    ...overrides,
+  };
+}
+
+describe("parseCommand", () => {
+  it.each(["全部采纳", "accept all", "/accept all"])("parses acceptance command %s", (text) => {
+    expect(parseCommand(text, context())).toEqual({ type: "accept_all" });
+  });
+
+  it.each(["全部拒绝", "reject all"])("parses rejection command %s", (text) => {
+    expect(parseCommand(text, context())).toEqual({ type: "reject_all" });
+  });
+
+  it("parses confirm with an optional job id and uses the default id", () => {
+    expect(parseCommand("确认", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V1.01" });
+    expect(parseCommand("/confirm ZX-1149-V2", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V2" });
+  });
+
+  it("parses signing and reports missing signer identity", () => {
+    expect(parseCommand("签署 OP10", context("human_review"))).toEqual({ type: "sign", opCode: "OP10" });
+    expect(
+      parseCommand("sign OP10", context("human_review", { signerReady: false })),
+    ).toEqual({ type: "reply", text: "请先填写 PE 和 QE 签署人" });
+  });
+
+  it("parses adoption and release commands", () => {
+    expect(parseCommand("采纳 OP10", context("human_review"))).toEqual({ type: "adopt", opCode: "OP10" });
+    expect(parseCommand("release", context("release"))).toEqual({ type: "release" });
+    expect(parseCommand("放行", context("release"))).toEqual({ type: "release" });
+  });
+
+  it("parses new conversation commands from any stage", () => {
+    expect(parseCommand("新建", context("human_review"))).toEqual({ type: "new" });
+    expect(parseCommand("new", context("release"))).toEqual({ type: "new" });
+  });
+
+  it("parses explicit revise forms and free text for the latest unsigned review", () => {
+    expect(parseCommand("@OP10 补充目检要求", context("human_review"))).toEqual({
+      type: "revise",
+      opCode: "OP10",
+      text: "补充目检要求",
+    });
+    expect(parseCommand("修订 OP20 补充尺寸复核", context("human_review"))).toEqual({
+      type: "revise",
+      opCode: "OP20",
+      text: "补充尺寸复核",
+    });
+    expect(parseCommand("请把检验要求写清楚", context("human_review"))).toEqual({
+      type: "revise",
+      opCode: "OP20",
+      text: "请把检验要求写清楚",
+    });
+  });
+
+  it("answers with the current wait state for unrecognized or out-of-stage commands", () => {
+    expect(parseCommand("全部采纳", context("agent_parse"))).toEqual({
+      type: "reply",
+      text: "我正在解析 BOM、工艺路线和 3D 模型。",
+    });
+    expect(parseCommand("随便说点什么", context("human_confirm"))).toEqual({
+      type: "reply",
+      text: "我正在等待你确认物料分配并生成工序。",
+    });
+    expect(parseCommand("再改一下", context("human_review", { reviewOperations: [] }))).toEqual({
+      type: "reply",
+      text: "没有尚未签署的工序可供修订。",
+    });
+  });
+});

@@ -10,7 +10,7 @@ import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
 import { SettingsView } from "./views/SettingsView";
 
-const AgentView = lazy(() => import("./views/AgentView").then((m) => ({ default: m.AgentView })));
+const AgentChatView = lazy(() => import("./views/AgentChatView").then((m) => ({ default: m.AgentChatView })));
 const AssetsView = lazy(() => import("./views/AssetsView").then((m) => ({ default: m.AssetsView })));
 const GraphView = lazy(() => import("./views/GraphView").then((m) => ({ default: m.GraphView })));
 const StudioView = lazy(() => import("./views/StudioView").then((m) => ({ default: m.StudioView })));
@@ -99,7 +99,7 @@ export function AppShell() {
   const section = `/${location.pathname.split("/")[1] || "agent"}`;
 
   const items: NavItem[] = [
-    { to: "/agent", section: "/agent", label: "Agent 驾驶舱", Icon: Bot },
+    { to: "/agent", section: "/agent", label: "Agent", Icon: Bot },
     { to: "/ingest", section: "/ingest", label: "导入", Icon: Download },
     { to: "/graph", section: "/graph", label: "产品图谱", Icon: Network },
     {
@@ -162,7 +162,7 @@ export function AppShell() {
           <RouteErrorBoundary>
           <Suspense fallback={<div className="route-loading"><Spinner size={3} /></div>}>
           <Routes>
-            <Route path="/agent" element={<AgentView />} />
+            <Route path="/agent" element={<AgentChatView />} />
             <Route path="/ingest" element={<IngestView />} />
             <Route path="/graph" element={<GraphView />} />
             <Route path="/studio" element={<StudioView />} />
@@ -172,7 +172,7 @@ export function AppShell() {
             <Route path="/review" element={<ReviewView />} />
             <Route path="/assets" element={<AssetsView />} />
             <Route path="/settings" element={<SettingsView />} />
-            <Route path="*" element={<AgentView />} />
+            <Route path="*" element={<AgentChatView />} />
           </Routes>
           </Suspense>
           </RouteErrorBoundary>

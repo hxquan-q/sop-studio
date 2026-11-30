@@ -1,0 +1,182 @@
+import { describe, expect, it } from "vitest";
+import type { IngestDetail, JobDetail, StoredOperationState } from "./api";
+import type { PipelineContext } from "./agentPipeline";
+import { buildTimeline, type TimelineContext } from "./agentTimeline";
+
+function ingest(state: "running" | "done" = "done"): IngestDetail {
+  return {
+    ingest_id: "ingest-1",
+    product_code: "ZX-1149",
+    bom_version: "V1.01",
+    stages: {
+      bom: { state },
+      routing: { state },
+      model: { state },
+    },
+    bom_rows: [],
+    routing_steps: [],
+    has_backdrop: false,
+  };
+}
+
+function operation(
+  opCode: string,
+  state: "queued" | "running" | "done" | "failed" | "skipped",
+): StoredOperationState {
+  return {
+    slice: {
+      op_code: opCode,
+      sheet_name: opCode,
+      is_critical_star: false,
+      channel: "cad_3d",
+      jig_codes: [],
+      active_parts: [],
+      historical_occurrences: [],
+      authorized_constraints: [],
+      allowed_warnings: [],
+      ambiguity_flag: false,
+      quality_flags: [],
+      slice_sha256: "test",
+    },
+    candidate: {
+      instructions_text: `${opCode} instructions`,
+      callouts: [],
+      active_bboxes_px: [],
+      has_section_cut: false,
+      vlm_clarity_passed: true,
+    },
+    scorecard: {
+      allPassed: true,
+      gates: {
+        G1: { passed: true, reasons: [] },
+        G2: { passed: true, reasons: [] },
+        G3: { passed: true, reasons: [] },
+        G4: { passed: true, reasons: [] },
+      },
+    },
+    author: "agent",
+    generation: { state },
+    chat: [],
+  };
+}
+
+function job(operations: StoredOperationState[], blockers: string[] = []): JobDetail {
+  return {
+    job_id: "ZX-1149-V1.01",
+    product_code: "ZX-1149",
+    bom_version: "V1.01",
+    updated_at: "2026-01-01T00:00:00.000Z",
+    has_backdrop: false,
+    blockers,
+    operations,
+    audit: [],
+  };
+}
+
+function context(overrides: Partial<TimelineContext> = {}): TimelineContext {
+  const base: PipelineContext = {
+    ingest: null,
+    uploading: false,
+    suggesting: false,
+    suggestError: null,
+    suggestions: null,
+    confirming: false,
+    job: null,
+    generationStreaming: false,
+    lastRelease: null,
+  };
+  return {
+    ...base,
+    ingestId: null,
+    transcript: [],
+    drafts: {},
+    chatStream: null,
+    ...overrides,
+  };
+}
+
+describe("buildTimeline", () => {
+  it("starts with the welcome and import card while no ingest exists", () => {
+    expect(buildTimeline(context()).map(({ id, kind }) => [id, kind])).toEqual([
+      ["welcome", "welcome"],
+      ["import_card", "import_card"],
+    ]);
+  });
+
+  it("shows parse before assignment, and assignment only when suggestions exist or are running", () => {
+    const parsing = buildTimeline(context({ ingestId: "ingest-1", ingest: ingest("running") }));
+    expect(parsing.map((item) => item.kind)).toEqual(["welcome", "parse"]);
+
+    const suggesting = buildTimeline(
+      context({ ingestId: "ingest-1", ingest: ingest(), suggesting: true }),
+    );
+    expect(suggesting.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
+
+    const assigned = buildTimeline(
+      context({ ingestId: "ingest-1", ingest: ingest(), suggestions: [] }),
+    );
+    expect(assigned.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
+  });
+
+  it("shows each generation item before completed review cards and waits for review before release", () => {
+    const partiallyGenerated = buildTimeline(
+      context({
+        job: job([operation("OP10", "running"), operation("OP20", "done")], ["阻塞"]),
+      }),
+    );
+    expect(partiallyGenerated.map((item) => item.id)).toEqual([
+      "welcome",
+      "generate:OP10",
+      "generate:OP20",
+      "review:OP20",
+    ]);
+
+    const readyForReview = buildTimeline(
+      context({
+        job: job([operation("OP10", "done"), operation("OP20", "done")], ["阻塞"]),
+      }),
+    );
+    expect(readyForReview.map((item) => item.id)).toEqual([
+      "welcome",
+      "generate:OP10",
+      "generate:OP20",
+      "review:OP10",
+      "review:OP20",
+      "release_card",
+    ]);
+  });
+
+  it("interleaves transcript entries after their stage anchor in insertion order", () => {
+    const items = buildTimeline(
+      context({
+        ingestId: "ingest-1",
+        ingest: ingest(),
+        suggestions: [],
+        transcript: [
+          { id: "t1", role: "user", text: "全部采纳", afterItemId: "assign_card", at: "2026-01-01T00:00:00.000Z" },
+          { id: "t2", role: "agent", text: "已全部采纳", afterItemId: "assign_card", at: "2026-01-01T00:00:01.000Z" },
+        ],
+      }),
+    );
+    const assignmentIndex = items.findIndex((item) => item.id === "assign_card");
+    expect(items.slice(assignmentIndex, assignmentIndex + 3).map((item) => item.id)).toEqual([
+      "assign_card",
+      "t1",
+      "t2",
+    ]);
+    expect(items.slice(assignmentIndex + 1).map((item) => item.role)).toEqual(["user", "agent"]);
+  });
+
+  it("keeps transcript visible when its original import card has advanced", () => {
+    const items = buildTimeline(
+      context({
+        ingestId: "ingest-1",
+        ingest: ingest("running"),
+        transcript: [
+          { id: "t1", role: "user", text: "开始", afterItemId: "import_card", at: "2026-01-01T00:00:00.000Z" },
+        ],
+      }),
+    );
+    expect(items.map((item) => item.id)).toEqual(["welcome", "t1", "parse"]);
+  });
+});

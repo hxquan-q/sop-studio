@@ -56,6 +56,7 @@ export interface SuggestedAssignment {
 }
 
 export interface PipelineContext {
+  ingestId?: string | null;
   ingest: IngestDetail | null;
   uploading: boolean;
   suggesting: boolean;
@@ -141,11 +142,13 @@ function failedParse(ingest: IngestDetail): StageStatus | null {
 
 export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus> {
   const jobLoaded = ctx.job !== null;
+  const ingestId = ctx.ingestId ?? null;
   const ingest = ctx.ingest;
   const parseFailure = ingest ? failedParse(ingest) : null;
   const parseRunning =
-    ingest !== null &&
-    (ingest.stages.bom.state === "running" || ingest.stages.routing.state === "running");
+    (ingestId !== null && ingest === null) ||
+    (ingest !== null &&
+      (ingest.stages.bom.state === "running" || ingest.stages.routing.state === "running"));
   const parseDone =
     ingest !== null && ingest.stages.bom.state === "done" && ingest.stages.routing.state === "done";
   const generationRunning =
@@ -179,10 +182,10 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
   const stages: Record<StageId, StageStatus> = {
     import: ctx.uploading
       ? { state: "running" }
-      : ingest || jobLoaded
+      : ingestId || ingest || jobLoaded
         ? { state: "done" }
         : { state: "pending" },
-    agent_parse: jobLoaded && !ingest
+    agent_parse: jobLoaded && !ingest && !ingestId
       ? { state: "done" }
       : parseFailure ??
         (parseRunning
