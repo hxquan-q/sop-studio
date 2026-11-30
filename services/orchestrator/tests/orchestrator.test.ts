@@ -772,12 +772,13 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     const result = await app.inject({
       method: "POST",
       url: "/api/v1/jobs/job-highlight-progress/highlight-suggestions",
-      headers: { ...headers, accept: "text/event-stream" },
+      headers: { ...headers, accept: "text/event-stream", origin: "tauri://localhost" },
       payload: { op_codes: ["A06", "T01"] },
     });
 
     expect(result.statusCode).toBe(200);
     expect(result.headers["content-type"]).toContain("text/event-stream");
+    expect(result.headers["access-control-allow-origin"]).toBe("tauri://localhost");
     expect(result.body).toContain('event: progress\ndata: {"op_code":"A06","index":1,"total":2,"state":"running"}');
     expect(result.body).toContain('"op_code":"A06","index":1,"total":2,"state":"failed"');
     expect(result.body).toContain('"op_code":"T01","index":2,"total":2,"state":"skipped"');

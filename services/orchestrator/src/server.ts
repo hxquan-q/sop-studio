@@ -1942,13 +1942,7 @@ export async function buildOrchestratorServer(
     const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
     const streaming = req.headers.accept?.includes("text/event-stream") ?? false;
     if (streaming) {
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-        "x-accel-buffering": "no",
-      });
+      sseHead(req, reply);
       reply.raw.flushHeaders?.();
     }
     const writeEvent = (event: string, data: unknown) => {
