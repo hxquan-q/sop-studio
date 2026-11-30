@@ -93,6 +93,7 @@ const CALLOUT_CLUSTER_RADIUS_PX = 24;
 const ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX = 16;
 const BOX_W = 152;
 const BOX_H = 36;
+const BOX_PITCH = 70;
 const BOX_LEFT = 24;
 const MODEL_LEFT = 200;
 const MARGIN = 24;
@@ -176,6 +177,41 @@ function screenExtent(points: Vec3[], right: Vec3, up: Vec3) {
 
 function center(box: { min: Vec3; max: Vec3 }): Vec3 {
   return [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
+}
+
+function permutations(n: number): number[][] {
+  if (n <= 1) return [[...Array(n).keys()]];
+  return permutations(n - 1).flatMap((perm) =>
+    Array.from({ length: n }, (_, i) => [...perm.slice(0, i), n - 1, ...perm.slice(i)]),
+  );
+}
+
+export function layoutActivePartCallouts(
+  height: number,
+  anchors: Array<{ label: string; anchor: [number, number] }>,
+): CalloutPlacementDto[] {
+  const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
+  const slots: Rect[] = anchors.map((_, index) => [
+    BOX_LEFT,
+    top + index * BOX_PITCH,
+    BOX_LEFT + BOX_W,
+    top + index * BOX_PITCH + BOX_H,
+  ]);
+  const build = (order: number[]): CalloutPlacementDto[] =>
+    anchors.map(({ label, anchor }, index) => ({
+      id: `callout_${index + 1}`,
+      label,
+      anchor_px: anchor,
+      box_rect_px: slots[order[index]!]!,
+      visible: true,
+    }));
+  let callouts = build(anchors.map((_, index) => index));
+  if (countSegmentCrossings(callouts) > 0) {
+    callouts = permutations(anchors.length)
+      .map(build)
+      .reduce((best, next) => (countSegmentCrossings(next) < countSegmentCrossings(best) ? next : best));
+  }
+  return callouts;
 }
 
 function normalizedBodyName(name: string): string {
@@ -659,22 +695,11 @@ export function planOperationView(
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
-  const availableHeight = Math.max(BOX_H, height - MARGIN * 2);
-  const gap = anchors.length > 1 ? Math.min(6, availableHeight / (anchors.length * 3)) : 0;
-  const boxHeight = Math.min(BOX_H, (availableHeight - gap * Math.max(anchors.length - 1, 0)) / Math.max(anchors.length, 1));
-  const pitch = boxHeight + gap;
-  const top = Math.max(MARGIN, (height - (boxHeight * anchors.length + gap * Math.max(anchors.length - 1, 0))) / 2);
   const callouts: CalloutPlacementDto[] = !includeCallouts
     ? []
-    : processOnly && anchors.length > 0
-      ? solveFourQuadrantCallouts([width, height], anchors)
-      : anchors.map(({ label, anchor }, index) => ({
-        id: `callout_${index + 1}`,
-        label,
-        anchor_px: anchor,
-        box_rect_px: [BOX_LEFT, Math.round(top + index * pitch), BOX_LEFT + BOX_W, Math.round(top + index * pitch + boxHeight)],
-        visible: true,
-      }));
+    : processOnly
+      ? anchors.length > 0 ? solveFourQuadrantCallouts([width, height], anchors) : []
+      : layoutActivePartCallouts(height, anchors);
 
   const active_bboxes_px: Rect[] = [];
   if (highlight.length && !processOnly) {

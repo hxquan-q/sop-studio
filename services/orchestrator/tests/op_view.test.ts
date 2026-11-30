@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { countSegmentCrossings, type PartNodeDto } from "../src/guardrails";
 import {
   chooseProcessViewDirection,
+  layoutActivePartCallouts,
   operationViewCommands,
   planOperationView,
   processViewProbeTargets,
@@ -261,6 +262,30 @@ describe("planOperationView", () => {
 
     expect(view.callouts[0]?.label).toBe("螺钉×2");
     expect(view.active_bboxes_px).toHaveLength(1);
+  });
+
+  it("uses a crossing-free slot permutation for three crossing active-part anchors", () => {
+    const anchors = [
+      { label: "Part 1", anchor: [-50, 0] as [number, number] },
+      { label: "Part 2", anchor: [-50, 100] as [number, number] },
+      { label: "Part 3", anchor: [0, 200] as [number, number] },
+    ];
+
+    const ySortedSlots = anchors.map(({ label, anchor }, index) => {
+      const top = 212 + index * 70;
+      return {
+        id: `callout_${index + 1}`,
+        label,
+        anchor_px: anchor,
+        box_rect_px: [24, top, 176, top + 36] as [number, number, number, number],
+        visible: true,
+      };
+    });
+    expect(countSegmentCrossings(ySortedSlots)).toBe(1);
+
+    const callouts = layoutActivePartCallouts(600, anchors);
+
+    expect(countSegmentCrossings(callouts)).toBe(0);
   });
 
   it("highlights installed parts at process-only stations without a quantity label", () => {
