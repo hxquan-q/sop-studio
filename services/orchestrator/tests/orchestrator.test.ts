@@ -17,7 +17,12 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
-import { mergeRoutingSteps, mergeRoutingStepsBySheet, splitRoutingText } from "../src/routing_parser";
+import {
+  mergeRoutingSteps,
+  mergeRoutingStepsBySheet,
+  parseChunkRows,
+  splitRoutingText,
+} from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
@@ -676,5 +681,23 @@ describe("routing text preprocessing", () => {
     expect(sheets.map((chunk) => chunk.sheetIndex)).toEqual([0, 1]);
     expect(merged.map((entry) => entry.op_code)).toEqual(["A01", "B01"]);
     expect(merged[0]?.steps).toEqual(["安装支架"]);
+  });
+
+  it("validates leading continuation rows before accepting the chunk", () => {
+    const invalidLeadingContinuation = {
+      op_code: "",
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps: 42,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    };
+
+    expect(() => parseChunkRows(JSON.stringify([invalidLeadingContinuation]))).toThrow();
   });
 });

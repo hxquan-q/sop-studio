@@ -185,12 +185,15 @@ function mergeEmptyOpCodeRows(parts: unknown[][], keepLeading = false): unknown[
   return rows;
 }
 
-function parseChunkRows(reply: string): unknown[] {
+export function parseChunkRows(reply: string): unknown[] {
   const value = extractJsonArray(reply);
   if (!Array.isArray(value)) throw new Error("Routing response must be a JSON array");
   const rows = mergeEmptyOpCodeRows([value], true);
   rows.forEach((row, index) => {
-    if (index === 0 && isRawRoutingStep(row) && !rawOpCode(row)) return;
+    if (index === 0 && isRawRoutingStep(row) && !rawOpCode(row)) {
+      RoutingStepSchema.parse({ ...row, op_code: "_continuation" });
+      return;
+    }
     RoutingStepSchema.parse(row);
   });
   return rows;
