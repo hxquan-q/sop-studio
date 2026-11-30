@@ -356,7 +356,9 @@ export function inspectBodies(
   const matched = bodies.filter((body) => body.bbox && (!names || names.has(body.name)) && (!codes || codes.has(body.name)));
   const reportInstalled = operation?.slice.active_parts.length === 0;
   const historicalNames = reportInstalled ? new Set(operation.slice.historical_occurrences) : undefined;
-  const installed = historicalNames ? bodies.filter((body) => body.bbox && historicalNames.has(body.name)) : [];
+  const installed = historicalNames
+    ? bodies.filter((body) => body.bbox && historicalNames.has(body.name) && (!codes || codes.has(body.name)))
+    : [];
   const mins = [Infinity, Infinity, Infinity];
   const maxs = [-Infinity, -Infinity, -Infinity];
   for (const body of matched) {

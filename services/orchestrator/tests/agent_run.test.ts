@@ -327,3 +327,40 @@ describe("mapPiEvent", () => {
     expect(JSON.stringify(data.data).length).toBeLessThanOrEqual(4000);
   });
 });
+
+describe("Agent tool result filtering and bounds", () => {
+  it("filters installed historical bodies by the requested part code", () => {
+    const job = fixtureJob();
+    const operation = job.operations.get("A06")!;
+    const activePart = operation.slice.active_parts[0]!;
+    operation.slice.active_parts = [];
+    operation.slice.historical_occurrences = ["螺杆实体", "盖板实体"];
+    job.operations.set("T01", {
+      ...operation,
+      slice: {
+        ...operation.slice,
+        op_code: "T01",
+        active_parts: [{ ...activePart, part_code: "SCREW-1", occurrences: ["螺杆实体"] }],
+      },
+    });
+    job.operations.set("T02", {
+      ...operation,
+      slice: {
+        ...operation.slice,
+        op_code: "T02",
+        active_parts: [{ ...activePart, part_code: "COVER-1", occurrences: ["盖板实体"] }],
+      },
+    });
+    const bodies = [
+      { name: "螺杆实体", bbox: { min: [0, 0, 0], max: [1, 1, 1] } },
+      { name: "盖板实体", bbox: { min: [0, 0, 0], max: [10, 10, 1] } },
+    ] as unknown as NonNullable<Parameters<typeof inspectBodies>[1]>;
+
+    expect(inspectBodies(job, bodies, { op_code: "A06", part_code: "SCREW-1" })).toMatchObject({
+      count: 0,
+      installed_count: 1,
+      installed_bodies: [{ name: "螺杆实体" }],
+    });
+  });
+
+});
