@@ -324,6 +324,7 @@ export async function buildOrchestratorServer(
   const jobs = new Map<string, StoredJobState>();
   const exportingJobs = new Set<string>();
   const ingests = new Map<string, IngestRecord>();
+  const ingestControllers = new Map<string, AbortController>();
   const guardrail = new SOPStepPostGuardrail();
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
   const dataRoot = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-"));
@@ -1009,12 +1010,17 @@ export async function buildOrchestratorServer(
         ingest_id: ingestId,
         product_code: fields.product_code!,
         bom_version: fields.bom_version!,
+        cancelled: false,
         dir,
         files: { stp: files.stp!, routing: files.routing!, bom: files.bom! },
         stages: { bom: { state: "running" }, routing: { state: "running" }, model: { state: "running" } },
       };
       ingests.set(ingestId, record);
-      void runIngestPipeline(ingestCfg, record, () => resolveTaskModels("routing"));
+      const controller = new AbortController();
+      ingestControllers.set(ingestId, controller);
+      void runIngestPipeline(ingestCfg, record, () => resolveTaskModels("routing"), controller.signal).finally(() => {
+        if (ingestControllers.get(ingestId) === controller) ingestControllers.delete(ingestId);
+      });
       return { ingest_id: ingestId };
     });
 
@@ -1031,7 +1037,24 @@ export async function buildOrchestratorServer(
         bom_rows: record.bom_rows ?? [],
         routing_steps: record.routing_steps ?? [],
         has_backdrop: Boolean(record.backdrop_png),
+        cancelled: record.cancelled,
       };
+    });
+
+    app.delete<{ Params: { ingestId: string } }>("/api/v1/ingest/:ingestId", async (req, reply) => {
+      const record = ingests.get(req.params.ingestId);
+      if (!record) {
+        return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+      }
+      record.cancelled = true;
+      for (const stageName of ["bom", "routing", "model"] as const) {
+        if (record.stages[stageName].state === "running") {
+          record.stages[stageName] = { state: "error", error: "CANCELLED" };
+        }
+      }
+      const controller = ingestControllers.get(req.params.ingestId);
+      if (controller && !controller.signal.aborted) controller.abort();
+      return { ingest_id: record.ingest_id, state: "cancelled" };
     });
 
     app.post<{ Params: { ingestId: string }; Body: { routing_steps?: unknown } }>(

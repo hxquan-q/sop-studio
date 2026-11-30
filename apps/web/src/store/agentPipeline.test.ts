@@ -129,6 +129,9 @@ function createHarness() {
       pollCount += 1;
       return jsonResponse(ingestDetail(pollCount === 1 ? "running" : "done"));
     }
+    if (url === "/api/v1/ingest/ingest-1" && method === "DELETE") {
+      return jsonResponse({ ingest_id: "ingest-1", state: "cancelled" });
+    }
     if (url === "/api/v1/ingest/ingest-1/assign-materials" && method === "POST") {
       return jsonResponse({
         assignments: [{ code: "SCREW", op_code: "OP10", reason: "用于固定支架" }],
@@ -248,6 +251,24 @@ describe("agent pipeline store", () => {
         decision: "pending",
       },
     ]);
+  });
+
+  it("cancels an in-progress ingest when the pipeline resets", async () => {
+    const { requests } = createHarness();
+    await useAgentPipelineStore.getState().start({
+      product_code: "ZX-1149",
+      bom_version: "V1.01",
+      stp: new File(["synthetic"], "model.step"),
+      routing: new File(["synthetic"], "routing.csv"),
+      bom: new File(["synthetic"], "bom.xls"),
+    });
+
+    useAgentPipelineStore.getState().reset();
+    await vi.waitFor(() => {
+      expect(
+        requests.some((request) => request.url === "/api/v1/ingest/ingest-1" && request.init?.method === "DELETE"),
+      ).toBe(true);
+    });
   });
 
   it("merges accepted suggestions into confirm and starts generation streaming", async () => {

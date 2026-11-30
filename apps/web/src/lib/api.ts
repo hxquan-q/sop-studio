@@ -300,6 +300,7 @@ export interface IngestDetail {
   ingest_id: string;
   product_code: string;
   bom_version: string;
+  cancelled?: boolean;
   stages: Record<IngestStageName, IngestStage>;
   bom_rows: BomRow[];
   routing_steps: RoutingStep[];
@@ -343,6 +344,7 @@ export interface ApiClient {
   readonly endpoint: RuntimeEndpoint;
   startIngest(upload: IngestUpload): Promise<{ ingest_id: string }>;
   getIngest(ingestId: string): Promise<IngestDetail>;
+  cancelIngest(ingestId: string): Promise<{ ingest_id: string; state: "cancelled" }>;
   /// Pi suggests one operation per BOM material the given routing does not reference.
   suggestMaterialOps(ingestId: string, routingSteps: RoutingStep[]): Promise<{ assignments: MaterialAssignment[] }>;
   confirmIngest(
@@ -479,6 +481,8 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       return parse(res);
     },
     getIngest: (ingestId) => call(`/ingest/${encodeURIComponent(ingestId)}`),
+    cancelIngest: (ingestId) =>
+      call(`/ingest/${encodeURIComponent(ingestId)}`, { method: "DELETE" }),
     suggestMaterialOps: (ingestId, routingSteps) =>
       call(`/ingest/${encodeURIComponent(ingestId)}/assign-materials`, {
         method: "POST",

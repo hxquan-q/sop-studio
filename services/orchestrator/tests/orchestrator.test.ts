@@ -675,6 +675,80 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
     await app.close();
   });
+
+  it("cancels an active ingest and returns 404 for unknown ingest IDs", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-ingest-cancel-"));
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: [process.execPath, "-e", "setTimeout(() => {}, 60000)"],
+        templatePath: path.join(dataDir, "unused-template.xlsx"),
+        solidcraftBin: process.execPath,
+        workDir: path.join(dataDir, "ingest-work"),
+      },
+    });
+    const unknown = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/ingest/unknown",
+      headers,
+    });
+    expect(unknown.statusCode).toBe(404);
+
+    const boundary = "sop-ingest-cancel-boundary";
+    const payload = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="product_code"',
+      "",
+      "ZX-1149",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="bom_version"',
+      "",
+      "V1.01",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="stp"; filename="model.step"',
+      "Content-Type: application/octet-stream",
+      "",
+      "synthetic step",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="routing"; filename="routing.csv"',
+      "Content-Type: text/csv",
+      "",
+      "synthetic routing",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="bom"; filename="bom.xls"',
+      "Content-Type: application/octet-stream",
+      "",
+      "synthetic bom",
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+    const started = await app.inject({
+      method: "POST",
+      url: "/api/v1/ingest",
+      headers: { ...headers, "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload,
+    });
+    expect(started.statusCode).toBe(200);
+    const ingestId = started.json().ingest_id as string;
+    const abortSpy = vi.spyOn(AbortController.prototype, "abort");
+
+    const cancelled = await app.inject({ method: "DELETE", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(cancelled.statusCode).toBe(200);
+    expect(cancelled.json()).toEqual({ ingest_id: ingestId, state: "cancelled" });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+
+    const detail = await app.inject({ method: "GET", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(detail.json().cancelled).toBe(true);
+    const stages = detail.json().stages as Record<string, { state: string }>;
+    expect(Object.values(stages).some((stage) => stage.state === "running")).toBe(false);
+    const repeated = await app.inject({ method: "DELETE", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(repeated.json()).toEqual({ ingest_id: ingestId, state: "cancelled" });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+
+    abortSpy.mockRestore();
+    await app.close();
+  });
 });
 
 
