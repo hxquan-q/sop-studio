@@ -21,6 +21,7 @@ import {
   mergeRoutingSteps,
   mergeRoutingStepsBySheet,
   parseChunkRows,
+  parseRoutingText,
   splitRoutingText,
 } from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
@@ -936,6 +937,22 @@ describe("routing text preprocessing", () => {
         ]),
       ),
     ).toThrow();
+  });
+
+  it("does not dispatch another routing chunk after cancellation", async () => {
+    const rows = Array.from({ length: 13 }, (_, index) => `A${String(index + 1).padStart(2, "0")}\t装配\t常规作业`);
+    const text = `# sheet: synthetic\nrouting title\n工序号\t工序名称\t作业内容\n${rows.join("\n")}`;
+    expect(splitRoutingText(text)).toHaveLength(2);
+    const controller = new AbortController();
+    const resolveCandidates = vi.fn(async () => {
+      controller.abort();
+      return [];
+    });
+
+    await expect(
+      parseRoutingText(text, path.join(os.tmpdir(), "sop-routing-aborted-test"), resolveCandidates, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(resolveCandidates).toHaveBeenCalledTimes(1);
   });
 
 });

@@ -103,6 +103,7 @@ export async function runIngestPipeline(
         fs.readFileSync(out, "utf8"),
         path.join(dir, "pi"),
         resolveRoutingModels,
+        signal,
       );
     }),
     runStage(record, "model", async () => {

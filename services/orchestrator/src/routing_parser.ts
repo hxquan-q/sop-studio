@@ -68,6 +68,16 @@ export const RoutingStepSchema = z.object({
 
 export type RoutingStep = z.output<typeof RoutingStepSchema>;
 
+function abortError(): Error {
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError();
+}
+
 interface RoutingChunk {
   header: string[];
   rows: string[];
@@ -250,9 +260,13 @@ export async function promptOnce(
   const abort = () => void session.abort();
   opts.signal?.addEventListener("abort", abort);
   try {
-    if (opts.signal?.aborted) throw new Error("PROMPT_ABORTED");
+    throwIfAborted(opts.signal);
     await session.prompt(prompt);
+    throwIfAborted(opts.signal);
     return session.getLastAssistantText() ?? "";
+  } catch (err) {
+    if (opts.signal?.aborted) throw abortError();
+    throw err;
   } finally {
     opts.signal?.removeEventListener("abort", abort);
     unsubscribe?.();
@@ -274,6 +288,7 @@ export async function promptWithCandidates<T = string>(
   parse?: (reply: string) => T,
 ): Promise<T> {
   const candidates = (await resolveCandidates?.()) ?? [];
+  throwIfAborted(opts.signal);
   const finalize = (reply: string): T => (parse ? parse(reply) : (reply as unknown as T));
   if (candidates.length === 0) {
     return finalize(await promptOnce(systemPrompt, prompt, scratchDir, opts));
@@ -308,13 +323,14 @@ async function parseChunk(
   chunk: RoutingChunk,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
+  signal?: AbortSignal,
 ): Promise<unknown[]> {
   return promptWithCandidates<unknown[]>(
     SYSTEM_PROMPT,
     chunkPrompt(chunk),
     scratchDir,
     resolveCandidates,
-    {},
+    { signal },
     parseChunkRows,
   );
 }
@@ -354,7 +370,9 @@ export async function parseRoutingText(
   text: string,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
+  signal?: AbortSignal,
 ): Promise<RoutingStep[]> {
+  throwIfAborted(signal);
   fs.mkdirSync(scratchDir, { recursive: true });
   const chunks = splitRoutingText(text);
   if (chunks.length === 0) {
@@ -364,11 +382,13 @@ export async function parseRoutingText(
   let next = 0;
   const worker = async () => {
     while (next < chunks.length) {
+      throwIfAborted(signal);
       const idx = next++;
-      results[idx] = await parseChunk(chunks[idx]!, scratchDir, resolveCandidates);
+      results[idx] = await parseChunk(chunks[idx]!, scratchDir, resolveCandidates, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));
+  throwIfAborted(signal);
   return mergeRoutingStepsBySheet(
     chunks.map((chunk, index) => ({ sheetIndex: chunk.sheetIndex, rows: results[index]! })),
   );
