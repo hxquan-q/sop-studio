@@ -15,7 +15,7 @@ import type { IngestUpload } from "../lib/api";
 import { parseCommand } from "../lib/agentCommands";
 import { classifySlot } from "../lib/agentFileSlots";
 import { currentStage, deriveStages, STAGE_LABEL, STAGE_ORDER, STAGE_OWNER, type StageId, type StageStatus } from "../lib/agentPipeline";
-import { buildTimeline, type TimelineItem } from "../lib/agentTimeline";
+import { buildTimeline, canReleaseAtStage, type TimelineItem } from "../lib/agentTimeline";
 import { FILE_SLOTS, type FileKey } from "../components/ingestForm";
 import {
   type AgentFileAttachment,
@@ -198,6 +198,7 @@ function AgentCardContent({
   isConfirmStage,
   onConfirm,
   job,
+  canRelease,
 }: {
   item: TimelineItem;
   isFirstReview: boolean;
@@ -217,6 +218,7 @@ function AgentCardContent({
   isConfirmStage: boolean;
   onConfirm: (jobId: string) => void;
   job: ReturnType<typeof useWorkbenchStore.getState>["job"];
+  canRelease: boolean;
 }) {
   if (item.kind === "import_card") {
     return (
@@ -258,7 +260,7 @@ function AgentCardContent({
       </>
     );
   }
-  if (item.kind === "release_card") return <ReleaseCard job={job} />;
+  if (item.kind === "release_card") return <ReleaseCard job={job} canRelease={canRelease} />;
   return null;
 }
 
@@ -620,6 +622,7 @@ export function AgentChatView() {
           isConfirmStage={activeStage === "human_confirm"}
           onConfirm={(newJobId) => void confirm(newJobId)}
           job={job}
+          canRelease={canReleaseAtStage(activeStage)}
         />
       );
     }

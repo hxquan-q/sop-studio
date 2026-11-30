@@ -1,5 +1,5 @@
 import type { JobDetail } from "./api";
-import { currentStage, deriveStages, type PipelineContext } from "./agentPipeline";
+import { currentStage, deriveStages, type PipelineContext, type StageId } from "./agentPipeline";
 
 export interface TranscriptEntry {
   id: string;
@@ -37,6 +37,10 @@ function isGenerating(state: string | undefined) {
   return state === "queued" || state === "running";
 }
 
+export function canReleaseAtStage(stage: StageId): boolean {
+  return stage === "release";
+}
+
 function generationItems(job: JobDetail) {
   return job.operations.map((operation) => ({
     id: `generate:${operation.slice.op_code}`,
@@ -68,7 +72,7 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
   if (ctx.job) {
     items.push(...generationItems(ctx.job), ...reviewItems(ctx.job));
     const activeStage = currentStage(deriveStages(ctx));
-    if (activeStage === "release") {
+    if (activeStage === "human_review" || canReleaseAtStage(activeStage)) {
       items.push({ id: "release_card", role: "agent", kind: "release_card" });
     }
   }

@@ -488,7 +488,7 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
   );
 }
 
-export function ReleaseCard({ job }: { job: JobDetail | null }) {
+export function ReleaseCard({ job, canRelease }: { job: JobDetail | null; canRelease: boolean }) {
   const api = useWorkbenchStore((state) => state.api);
   const outcome = useWorkbenchStore((state) => state.lastRelease);
   const release = useAgentPipelineStore((state) => state.release);
@@ -562,7 +562,7 @@ export function ReleaseCard({ job }: { job: JobDetail | null }) {
             </Button>
           </>
         ) : (
-          <ShimmerButton disabled={!job || busy} onClick={() => void runRelease()}>
+          <ShimmerButton disabled={!canRelease || !job || busy} onClick={() => void runRelease()}>
             {busy ? <Spinner size={1} aria-label="放行中" /> : <FileCheck2 size={15} />}放行导出
           </ShimmerButton>
         )}
