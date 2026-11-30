@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,5 +86,28 @@ describe("renderOperationViews concurrency", () => {
 
     expect(maxActiveRenders).toBe(3);
     expect(activeRenders).toBe(0);
+  });
+
+  it("uses a short stable SHA-256 filename for each operation", async () => {
+    const opCode = "A10-1";
+    const view: OperationView = {
+      camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 100 },
+      highlight: ["body-A10-1"],
+      context: [],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const renders = renderOperationViews(
+      "stub-solidcraft",
+      path.join(dataDir, "model.step"),
+      ["body-A10-1"],
+      new Map([[opCode, view]]),
+      [720, 560],
+      path.join(dataDir, "hashed"),
+    );
+
+    const png = await renders.get(opCode);
+    const expected = `${createHash("sha256").update(opCode).digest("hex").slice(0, 16)}.png`;
+    expect(path.basename(png!)).toBe(expected);
   });
 });

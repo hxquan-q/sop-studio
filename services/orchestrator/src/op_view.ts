@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -237,7 +238,7 @@ export function renderOperationViews(
   const renders = new Map<string, Promise<string>>();
   for (const [opCode, view] of views) {
     if (!view.highlight.length) continue;
-    const fileCode = [...opCode].map((character) => character.codePointAt(0)!.toString(16)).join("_");
+    const fileCode = createHash("sha256").update(opCode).digest("hex").slice(0, 16);
     const outPng = path.join(outDir, `${fileCode}.png`);
     const render = acquireRenderSlot()
       .then(() => renderOperationView(solidcraftBin, stpPath, bodyNames, view, size, outPng))
