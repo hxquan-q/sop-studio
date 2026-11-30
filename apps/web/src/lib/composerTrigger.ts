@@ -17,7 +17,7 @@ export function detectComposerTrigger(text: string, caret: number): ComposerTrig
     }
 
     const query = prefix.slice(index + 1);
-    if (char === "@" && /\s/u.test(query)) continue;
+    if (/\s/u.test(query)) continue;
     candidate = { kind: char === "/" ? "command" : "op", query, start: index };
   }
 

@@ -29,6 +29,7 @@ function Badge({
   return (
     <Component
       data-slot="badge"
+      data-variant={variant ?? "default"}
       className={cn(badgeVariants({ variant }), className)}
       {...props}
     />

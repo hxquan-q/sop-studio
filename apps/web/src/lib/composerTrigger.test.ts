@@ -15,6 +15,7 @@ describe("detectComposerTrigger", () => {
   it("does not treat an in-word marker or a completed operation reference as an autocomplete trigger", () => {
     expect(detectComposerTrigger("mail@example.com", 8)).toBeNull();
     expect(detectComposerTrigger("@A10-1 ", 7)).toBeNull();
+    expect(detectComposerTrigger("/确认 ZX-1149", 13)).toBeNull();
     expect(detectComposerTrigger("plain message", 13)).toBeNull();
   });
 });

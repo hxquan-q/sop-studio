@@ -91,7 +91,7 @@ export function AppShell() {
       return null;
     }
   });
-  const navigationCollapsed = location.pathname === "/agent" || (navigationPreference ?? false);
+  const navigationCollapsed = navigationPreference ?? location.pathname === "/agent";
   const generating = job?.operations.some(isGenerating) ?? false;
 
   useEffect(() => {

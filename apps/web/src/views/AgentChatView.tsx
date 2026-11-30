@@ -3,15 +3,14 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  CircleCheck,
-  FileText,
   LoaderCircle,
   Paperclip,
   Send,
   X,
 } from "lucide-react";
-import { IconButton } from "@raystack/apsara";
+import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
+import { agentWelcomeText } from "../lib/agentWelcome";
 import { parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
 import { deriveStageSuggestions, type StageSuggestion } from "../lib/agentSuggestions";
@@ -56,7 +55,7 @@ import {
 import { Message, MessageContent, MessageResponse } from "../components/ai-elements/message";
 import { Shimmer } from "../components/ai-elements/shimmer";
 import { Suggestion, Suggestions } from "../components/ai-elements/suggestion";
-import { Task, TaskContent, TaskItem, TaskTrigger } from "../components/ai-elements/task";
+import { Task, TaskContent, TaskTrigger } from "../components/ai-elements/task";
 import { Tool, ToolContent, ToolHeader, ToolOutput, type ToolState } from "../components/ai-elements/tool";
 import { Badge } from "../components/ui/shadcn/badge";
 import { Button } from "../components/ui/shadcn/button";
@@ -88,6 +87,16 @@ const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
   awaiting_human: "待人工",
   done: "完成",
   failed: "失败",
+};
+
+const STAGE_SHORT_LABEL: Record<StageId, string> = {
+  import: "导入",
+  agent_parse: "解析",
+  agent_assign: "匹配",
+  human_confirm: "确认",
+  agent_generate: "生成",
+  human_review: "验收",
+  release: "放行",
 };
 
 const COMMAND_OPTIONS = [
@@ -145,27 +154,62 @@ function StageStepper({
     <ol className="agent-stage-stepper" aria-label="SOP 流程">
       {STAGE_ORDER.map((stage, index) => {
         const status = statuses[stage];
-        const OwnerIcon = STAGE_OWNER[stage] === "agent" ? FileText : CircleCheck;
         return (
           <li
             className="agent-stage"
             data-current={stage === active || undefined}
             data-state={status.state}
             aria-current={stage === active ? "step" : undefined}
+            aria-label={`${STAGE_LABEL[stage]}：${STAGE_STATE_LABEL[status.state]}`}
             key={stage}
           >
-            <span className="agent-stage-icon" aria-label={STAGE_STATE_LABEL[status.state]} role="img">
+            <span className="agent-stage-icon" aria-hidden="true">
               {status.state === "done" ? <Check size={13} aria-hidden="true" /> :
                 status.state === "failed" ? <X size={13} aria-hidden="true" /> :
                   status.state === "running" ? <LoaderCircle size={13} aria-hidden="true" /> : index + 1}
             </span>
-            <span className="agent-stage-name">{STAGE_LABEL[stage]}</span>
-            <span className="agent-stage-owner"><OwnerIcon size={11} aria-hidden="true" />{STAGE_OWNER[stage] === "agent" ? "Agent" : "人工"}</span>
+            <span className="agent-stage-name">{STAGE_SHORT_LABEL[stage]}</span>
+            {stage === active ? (
+              <span className="agent-stage-owner">{STAGE_OWNER[stage] === "agent" ? "Agent" : "人工"}</span>
+            ) : null}
+            {index < STAGE_ORDER.length - 1 ? <span className="agent-stage-connector" aria-hidden="true" /> : null}
           </li>
         );
       })}
     </ol>
   );
+}
+
+function ScrollToLatest({ jobId }: { jobId: string | null }) {
+  const { scrollToBottom } = useStickToBottomContext();
+  useEffect(() => {
+    if (!jobId) return;
+    const frame = requestAnimationFrame(() => scrollToBottom());
+    return () => cancelAnimationFrame(frame);
+  }, [jobId, scrollToBottom]);
+  return null;
+}
+
+function instructionSteps(text: string): string[] | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (/^1[、.．]\s*/u.test(trimmed)) {
+    return trimmed
+      .split(/(?=\d+[、.．]\s*)/u)
+      .map((step) => step.replace(/^\d+[、.．]\s*/u, "").trim())
+      .filter(Boolean);
+  }
+  const lines = trimmed.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  return lines.length > 1 ? lines : null;
+}
+
+function InstructionText({ text }: { text: string }) {
+  const steps = instructionSteps(text);
+  return steps ? (
+    <ol className="agent-instructions-list">
+      {steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
+    </ol>
+  ) : <MessageResponse>{text || "暂无作业指导内容。"}</MessageResponse>;
 }
 
 function ParseTool({
@@ -243,7 +287,6 @@ function AssignmentTask({
         </span>
       </TaskTrigger>
       <TaskContent>
-        <TaskItem>保留现有逐项采纳、驳回、重指派和作业号确认控件。</TaskItem>
         <AssignCard
           jobId={jobId}
           isConfirmStage={isConfirmStage}
@@ -271,11 +314,16 @@ function GenerationBatch({
   onRegenerate: () => void;
 }) {
   const done = job.operations.filter((operation) => operation.generation?.state === "done").length;
+  const allDone = job.operations.length > 0 && done === job.operations.length;
+  const operations = [...job.operations].sort(
+    (left, right) =>
+      Number(left.generation?.state === "done") - Number(right.generation?.state === "done"),
+  );
   return (
-    <ChainOfThought defaultOpen>
+    <ChainOfThought defaultOpen={!allDone}>
       <ChainOfThoughtHeader>逐工序生成 · {done}/{job.operations.length} 完成</ChainOfThoughtHeader>
       <ChainOfThoughtContent>
-        {job.operations.map((operation) => {
+        {operations.map((operation) => {
           const opCode = operation.slice.op_code;
           const state = operation.generation?.state;
           const running = state === "queued" || state === "running" || (generationStreaming && Boolean(drafts[opCode]));
@@ -298,7 +346,6 @@ function GenerationBatch({
                   </Badge>
                 </button>
               }
-              description={running ? undefined : operation.candidate.instructions_text ? "作业内容已保存" : undefined}
             >
               {running ? (
                 <Shimmer className="agent-running-label">{drafts[opCode] ? "Agent 正在生成作业内容…" : "排队等待生成…"}</Shimmer>
@@ -872,7 +919,16 @@ export function AgentChatView() {
     let body: ReactNode = null;
 
     if (item.kind === "welcome") {
-      body = <MessageResponse>我在等 STP、BOM 和工艺路线文件。附上文件后即可开始。</MessageResponse>;
+      body = (
+        <MessageResponse>
+          {agentWelcomeText(
+            job,
+            Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading),
+            workbench.lastRelease?.status === "released" &&
+              workbench.lastRelease.package.job_id === job?.job_id,
+          )}
+        </MessageResponse>
+      );
     } else if (item.kind === "text" && entry) {
       body = item.role === "agent"
         ? <MessageResponse>{entry.text}</MessageResponse>
@@ -910,6 +966,7 @@ export function AgentChatView() {
     } else if (item.kind === "generate_batch" && job) {
       body = (
         <GenerationBatch
+          key={job.job_id}
           job={job}
           drafts={workbench.generationDrafts}
           generationStreaming={workbench.generationStreaming}
@@ -1056,7 +1113,15 @@ export function AgentChatView() {
                 <span className="agent-job-id">{item.job_id}</span>
                 <span className="agent-job-meta">
                   <span>BOM {item.bom_version}</span>
-                  <Badge variant={item.blocker_count > 0 ? "destructive" : "secondary"}>{item.blocker_count}</Badge>
+                  <span className="agent-job-status">
+                    <span
+                      className="agent-job-status-dot"
+                      data-blocked={item.blocker_count > 0 || undefined}
+                      aria-label={item.blocker_count > 0 ? "有阻塞项" : "无阻塞项"}
+                      role="img"
+                    />
+                    {item.blocker_count > 0 ? <Badge variant="destructive">{item.blocker_count}</Badge> : null}
+                  </span>
                 </span>
               </button>
             ))}
@@ -1066,16 +1131,10 @@ export function AgentChatView() {
 
       <main className="agent-conversation-column">
         <header className="agent-conversation-header">
-          <div className="agent-job-heading">
-            <strong>{(job?.job_id ?? pipeline.ingest?.product_code ?? productCode) || "新会话"}</strong>
-            <span>·</span>
-            <span>BOM {(job?.bom_version ?? pipeline.ingest?.bom_version ?? bomVersion) || "—"}</span>
-            <span>·</span>
-            <span>{job?.operations.length ?? pipeline.ingest?.routing_steps.length ?? 0} 道工序</span>
-          </div>
           <StageStepper active={activeStage} statuses={stages} />
         </header>
         <Conversation className="agent-conversation">
+          <ScrollToLatest jobId={job?.job_id ?? null} />
           <ConversationContent className="agent-conversation-content" aria-label="Agent 对话">
             {items.map(renderTimelineItem)}
           </ConversationContent>
@@ -1210,9 +1269,9 @@ export function AgentChatView() {
                         <section className="agent-station-section">
                           <h3>作业指导</h3>
                           {workbench.generationDrafts[selectedOperation.slice.op_code] ? (
-                            <pre className="agent-instructions-draft">{workbench.generationDrafts[selectedOperation.slice.op_code]}</pre>
+                            <InstructionText text={workbench.generationDrafts[selectedOperation.slice.op_code]!} />
                           ) : (
-                            <MessageResponse>{selectedOperation.candidate.instructions_text || "暂无作业指导内容。"}</MessageResponse>
+                            <InstructionText text={selectedOperation.candidate.instructions_text} />
                           )}
                         </section>
                         <section className="agent-station-section">
