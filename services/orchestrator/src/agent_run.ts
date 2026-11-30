@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -36,6 +36,7 @@ export interface AgentProposal {
   payload: Record<string, unknown>;
   summary: string;
   state: "pending" | "accepted" | "rejected";
+  base_instructions_sha256?: string;
   at: string;
 }
 
@@ -462,6 +463,7 @@ export function createAgentTools(
           },
           summary: `${params.op_code}：${params.reason.slice(0, 160)}`,
           state: "pending",
+          base_instructions_sha256: createHash("sha256").update(op.candidate.instructions_text).digest("hex"),
           at: new Date().toISOString(),
         };
         job.agent_proposals ??= {};

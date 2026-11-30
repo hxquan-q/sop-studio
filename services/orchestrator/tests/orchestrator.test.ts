@@ -511,6 +511,10 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       agent_proposals: {
         "proposal-rejected": proposal("proposal-rejected", "pending"),
         "proposal-accepted": proposal("proposal-accepted", "pending"),
+        "proposal-stale": {
+          ...proposal("proposal-stale", "pending"),
+          base_instructions_sha256: "0".repeat(64),
+        },
       },
     });
     store.close();
@@ -519,6 +523,14 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     const proposalUrl = (id: string, action: "accept" | "reject") =>
       `/api/v1/jobs/job-agent-proposal-state/agent/proposals/${id}/${action}`;
     const original = (await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text;
+    const stale = await app.inject({
+      method: "POST",
+      url: proposalUrl("proposal-stale", "accept"),
+      headers,
+    });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().code).toBe("PROPOSAL_STALE");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe(original);
 
     const rejected = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "reject"), headers });
     expect(rejected.statusCode).toBe(200);

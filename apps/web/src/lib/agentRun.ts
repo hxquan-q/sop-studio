@@ -44,7 +44,8 @@ export type AgentRunPart =
       op_code: string;
       summary: string;
       payload: Record<string, unknown>;
-      state: "pending" | "accepted" | "rejected";
+      state: "pending" | "accepted" | "rejected" | "stale";
+      error?: string;
     };
 
 export interface AgentRunTurn {

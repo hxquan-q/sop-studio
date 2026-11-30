@@ -15,6 +15,7 @@ export interface AgentProposal {
   payload: Record<string, unknown>;
   summary: string;
   state: "pending" | "accepted" | "rejected";
+  base_instructions_sha256?: string;
   at: string;
 }
 

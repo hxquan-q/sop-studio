@@ -198,12 +198,15 @@ function storedAgentTurn(turn: StoredAgentChatTurn): AgentRunTurn {
 function updateProposalPart(
   turns: AgentRunTurn[],
   proposalId: string,
-  state: "accepted" | "rejected",
+  state: "accepted" | "rejected" | "stale",
+  error?: string,
 ): AgentRunTurn[] {
   return turns.map((turn) => ({
     ...turn,
     parts: turn.parts.map((part) =>
-      part.kind === "approval" && part.id === proposalId ? { ...part, state } : part,
+      part.kind === "approval" && part.id === proposalId
+        ? { ...part, state, ...(error ? { error } : {}) }
+        : part,
     ),
   }));
 }
@@ -449,7 +452,25 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   stopAgentRun: () => agentRunController?.abort(),
 
   acceptAgentProposal: async (jobId, proposalId) => {
-    await getWorkbenchApi().acceptProposal(jobId, proposalId);
+    try {
+      await getWorkbenchApi().acceptProposal(jobId, proposalId);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "PROPOSAL_STALE") {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: updateProposalPart(
+              state.agentTurnsByJob[jobId] ?? [],
+              proposalId,
+              "stale",
+              "作业内容已更新，此提案已过期，请重新向 Agent 提出修改。",
+            ),
+          },
+        }));
+        return;
+      }
+      throw error;
+    }
     set((state) => ({
       agentTurnsByJob: {
         ...state.agentTurnsByJob,

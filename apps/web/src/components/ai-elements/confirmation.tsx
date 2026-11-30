@@ -23,9 +23,10 @@ export function Confirmation({
       <div className="agent-run-confirmation-heading">
         <strong>{part.summary}</strong>
         <span className="agent-run-confirmation-state">
-          {part.state === "pending" ? "待审批" : part.state === "accepted" ? "已采纳" : "已拒绝"}
+          {part.state === "pending" ? "待审批" : part.state === "accepted" ? "已采纳" : part.state === "rejected" ? "已拒绝" : "已过期"}
         </span>
       </div>
+      {part.error ? <p className="agent-run-confirmation-error" role="status">{part.error}</p> : null}
       {canShowDiff ? (
         <div className="agent-run-confirmation-diff">
           <div>

@@ -182,6 +182,9 @@ function createHarness() {
         },
       });
     }
+    if (url === "/api/v1/jobs/ZX-1149-V1.01/agent/proposals/proposal-stale/accept" && method === "POST") {
+      return jsonResponse({ code: "PROPOSAL_STALE", error: "PROPOSAL_STALE" }, 409);
+    }
     if (url === "/api/v1/jobs/ZX-1149-V1.01" && method === "GET") {
       return jsonResponse(currentJob);
     }
@@ -421,7 +424,38 @@ describe("agent pipeline store", () => {
 
     expect(useWorkbenchStore.getState().lastRelease).toBeNull();
     expect(useWorkbenchStore.getState().job).toMatchObject({ job_id: jobId });
-    expect(requests.some((request) => request.url === `/api/v1/jobs/${jobId}` && request.init?.method === "GET")).toBe(true);
+    expect(requests.some((request) => request.url === `/api/v1/jobs/${jobId}` && (!request.init?.method || request.init.method === "GET"))).toBe(true);
+  });
+
+  it("marks an out-of-date proposal stale when acceptance is rejected", async () => {
+    createHarness();
+    const jobId = "ZX-1149-V1.01";
+    useAgentPipelineStore.setState({
+      agentTurnsByJob: {
+        [jobId]: [{
+          id: "run-1",
+          role: "assistant",
+          status: "done",
+          parts: [{
+            kind: "approval",
+            id: "proposal-stale",
+            action: "revise_instructions",
+            op_code: "OP10",
+            summary: "更新工序",
+            payload: { instructions_text: "过期内容" },
+            state: "pending",
+          }],
+        }],
+      },
+    });
+
+    await useAgentPipelineStore.getState().acceptAgentProposal(jobId, "proposal-stale");
+
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).toMatchObject({
+      kind: "approval",
+      state: "stale",
+      error: "作业内容已更新，此提案已过期，请重新向 Agent 提出修改。",
+    });
   });
 
   it("does not patch instructions when the latest proposal is already current", async () => {

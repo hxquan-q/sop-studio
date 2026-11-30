@@ -2012,6 +2012,12 @@ export async function buildOrchestratorServer(
         return reply.code(409).send({ error: "EXPORT_IN_PROGRESS", code: "EXPORT_IN_PROGRESS" });
       }
       if (proposal.action === "revise_instructions") {
+        if (
+          proposal.base_instructions_sha256 &&
+          createHash("sha256").update(op.candidate.instructions_text).digest("hex") !== proposal.base_instructions_sha256
+        ) {
+          return reply.code(409).send({ error: "PROPOSAL_STALE", code: "PROPOSAL_STALE" });
+        }
         const nextText = proposal.payload.instructions_text;
         if (typeof nextText !== "string") return reply.code(422).send({ error: "INVALID_PROPOSAL", code: "INVALID_PROPOSAL" });
         op.candidate.instructions_text = nextText;
