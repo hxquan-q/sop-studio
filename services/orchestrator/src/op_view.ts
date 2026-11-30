@@ -168,13 +168,13 @@ export function planOperationView(
 export async function renderOperationView(
   solidcraftBin: string,
   stpPath: string,
-  bodies: EvalBody[],
+  bodyNames: string[],
   view: OperationView,
   [width, height]: [number, number],
   outPng: string,
 ): Promise<void> {
   const shown = new Set([...view.highlight, ...view.context]);
-  const hidden = bodies.map((b) => b.name).filter((n) => !shown.has(n));
+  const hidden = bodyNames.filter((name) => !shown.has(name));
   const scriptPath = `${outPng}.script.json`;
   fs.writeFileSync(
     scriptPath,
@@ -215,7 +215,7 @@ export async function renderOperationView(
 export function renderOperationViews(
   solidcraftBin: string,
   stpPath: string,
-  bodies: EvalBody[],
+  bodyNames: string[],
   views: ReadonlyMap<string, OperationView>,
   size: [number, number],
   outDir: string,
@@ -231,16 +231,14 @@ export function renderOperationViews(
     else active--;
   };
   const renders = new Map<string, Promise<string>>();
-  let index = 0;
   for (const [opCode, view] of views) {
     if (!view.highlight.length) continue;
-    const outPng = path.join(outDir, `${++index}.png`);
+    const fileCode = [...opCode].map((character) => character.codePointAt(0)!.toString(16)).join("_");
+    const outPng = path.join(outDir, `${fileCode}.png`);
     const render = acquire()
-      .then(() => renderOperationView(solidcraftBin, stpPath, bodies, view, size, outPng))
+      .then(() => renderOperationView(solidcraftBin, stpPath, bodyNames, view, size, outPng))
       .then(() => outPng)
       .finally(release);
-    // 取图或导出时才 await；先标记已处理，避免渲染失败在无人等待时触发 unhandledRejection 使进程退出。
-    render.catch(() => {});
     renders.set(opCode, render);
   }
   return renders;
