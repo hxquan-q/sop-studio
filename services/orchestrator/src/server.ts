@@ -224,7 +224,7 @@ function synthesizeDefaultCandidate(
   view?: OperationView,
 ): CandidateStepOutput {
   const partClauses = slice.active_parts.map(
-    (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.bom_qty)} ${p.unit}`,
+    (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.station_qty ?? p.bom_qty)} ${p.unit}`,
   );
   const constraintClauses = slice.authorized_constraints.map((c) => {
     const bits = [c.driver_bit, c.torque_spec].filter(Boolean).join(" ");
@@ -452,9 +452,18 @@ export async function buildOrchestratorServer(
 
   // 只替换仍是模板的作业内容：排队或生成期间工程师改过的工序以工程师为准。
   const engineerOwned = (st: StoredOperationState) => st.author !== "template" || st.signoff !== undefined;
+  const generationInputSnapshot = (st: StoredOperationState) =>
+    JSON.stringify({
+      author: st.author,
+      signoff: st.signoff,
+      instructions_text: st.candidate.instructions_text,
+      callouts: st.candidate.callouts,
+    });
   const SKIP = Symbol("skip");
-  const generateOperation = async (job: StoredJobState, opCode: string) => {
+  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string) => {
     const st = job.operations.get(opCode)!;
+    const engineerEditedSinceRetry = () =>
+      engineerOwned(st) && (retrySnapshot === undefined || generationInputSnapshot(st) !== retrySnapshot);
     let draft = stepContext(st);
     const cacheKey = createHash("sha256")
       .update(
@@ -473,7 +482,7 @@ export async function buildOrchestratorServer(
         st.slice,
         async (attempt, feedback) => {
           if (attempt === 1) {
-            if (closed || engineerOwned(st)) {
+            if (closed || engineerEditedSinceRetry()) {
               throw SKIP;
             }
             st.generation = { state: "running" };
@@ -497,7 +506,7 @@ export async function buildOrchestratorServer(
       );
       // 缓存命中时 scorecard 是旧的，续页 G2 依赖的前页可能已变，按当前内容重新判。
       const { G1, G2 } = guardrail.evaluate(st.slice, result.output, processSpecSources(job.operations, opCode)).gates;
-      if (engineerOwned(st)) {
+      if (engineerEditedSinceRetry()) {
         st.generation = { state: "skipped", attempts: result.attempts };
       } else if (!G1.passed || !G2.passed) {
         st.generation = {
@@ -508,6 +517,7 @@ export async function buildOrchestratorServer(
       } else {
         st.candidate.instructions_text = result.output.instructions_text;
         st.author = "agent";
+        st.signoff = undefined;
         rescore(job);
         st.generation = { state: "done", attempts: result.attempts };
       }
@@ -524,15 +534,20 @@ export async function buildOrchestratorServer(
   };
 
   const queueGeneration = (job: StoredJobState): string[] => {
-    const codes = [...job.operations]
-      .filter(
-        ([, st]) =>
-          !engineerOwned(st) &&
-          st.generation?.state !== "queued" &&
-          st.generation?.state !== "running" &&
-          st.generation?.state !== "done",
-      )
-      .map(([code]) => code);
+    const eligible = [...job.operations].filter(
+      ([, st]) =>
+        (!engineerOwned(st) || st.generation?.state === "failed") &&
+        st.generation?.state !== "queued" &&
+        st.generation?.state !== "running" &&
+        st.generation?.state !== "done",
+    );
+    const codes = eligible.map(([code]) => code);
+    const retrySnapshots = new Map<string, string | undefined>(
+      eligible.map(
+        ([code, st]) =>
+          [code, st.generation?.state === "failed" ? generationInputSnapshot(st) : undefined] as const,
+      ),
+    );
     for (const code of codes) {
       job.operations.get(code)!.generation = { state: "queued" };
     }
@@ -540,7 +555,7 @@ export async function buildOrchestratorServer(
       persist(job);
     }
     for (const code of codes) {
-      void generateOperation(job, code);
+      void generateOperation(job, code, retrySnapshots.get(code));
     }
     return codes;
   };

@@ -16,6 +16,7 @@ export interface PartNode {
   step_product_name: string | null;
   material_tier: MaterialTier;
   bom_qty: number;
+  station_qty?: number | null;
   unit: string;
   occurrences: string[];
   synthesized_anchors_mm: number[][];

@@ -68,6 +68,20 @@ def _fmt_qty(qty: float) -> int | float:
     return int(qty) if float(qty).is_integer() else qty
 
 
+def _material_rows(active_parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "seq": i + 1,
+            "code": part["part_code"],
+            "name": part["bom_name"],
+            "qty": _fmt_qty(
+                part["station_qty"] if part.get("station_qty") is not None else part["bom_qty"]
+            ),
+        }
+        for i, part in enumerate(active_parts)
+    ]
+
+
 def _sheet_name(base: str, page: int, used: set[str]) -> str:
     clean = SHEET_NAME_FORBIDDEN.sub("_", base).strip("'") or "SOP"
     suffix = f"-{page}" if page > 1 else ""
@@ -123,10 +137,7 @@ def export_job(request: dict[str, Any], template: Path, out: Path) -> Path:
         routing = op.get("routing") or {}
         signoff = op.get("signoff") or {}
         steps = _step_rows(op.get("instructions_text") or "")
-        mats = [
-            {"seq": i + 1, "code": p["part_code"], "name": p["bom_name"], "qty": _fmt_qty(p["bom_qty"])}
-            for i, p in enumerate(op.get("active_parts") or [])
-        ]
+        mats = _material_rows(op.get("active_parts") or [])
         tools = [
             {"seq": i + 1, "name": t["name"], "qty": "" if t.get("qty") is None else _fmt_qty(t["qty"])}
             for i, t in enumerate(routing.get("tools") or [])

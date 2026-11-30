@@ -118,6 +118,28 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     expect(slice.active_parts[0]?.occurrences).toHaveLength(300);
   });
 
+  it("checks the station-stated quantity in G1", () => {
+    const slice = {
+      ...SAMPLE_SLICE,
+      active_parts: [
+        {
+          ...SAMPLE_SLICE.active_parts[0]!,
+          bom_qty: 9.5,
+          station_qty: 2,
+        },
+      ],
+    };
+    const report = new SOPStepPostGuardrail().evaluate(slice, {
+      instructions_text: "盘头螺钉M2.5x6 (GG110301001234) × 2 PCS",
+      callouts: [],
+      active_bboxes_px: [],
+      has_section_cut: false,
+      vlm_clarity_passed: true,
+    });
+
+    expect(report.gates.G1.passed).toBe(true);
+  });
+
   it("rejects vague words ('拧紧即可', '适量') and enforces exact RF torque & soldering specs in G1-G4", () => {
     const guardrail = new SOPStepPostGuardrail();
     expect(BANNED_VAGUE_WORDS).toContain("拧紧即可");
@@ -608,11 +630,13 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     await app.close();
   });
 
-  it("keeps a failed generation blocker when an engineer saves blank instructions", async () => {
+  it("keeps a failed blocker on blank save and lets that engineer-owned operation retry", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-blank-"));
+    let shouldFail = true;
     const agent: StepAgent = {
       author: async () => {
-        throw new Error("synthetic generation failure");
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
       },
       chat: async () => ({ reply: "" }),
     };
@@ -636,6 +660,20 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     const result = await getOp(app, "job-failed-blank");
     expect(result.op.generation.state).toBe("failed");
     expect(result.job.blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    const retry = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-failed-blank/generate",
+      headers,
+    });
+    expect(retry.json()).toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-blank")).op.generation.state).toBe("done"),
+    );
+    const regenerated = await getOp(app, "job-failed-blank");
+    expect(regenerated.op.author).toBe("agent");
+    expect(regenerated.job.blockers).not.toContain("A06★: agent generation failed");
     await app.close();
   });
 

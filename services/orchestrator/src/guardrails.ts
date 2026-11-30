@@ -4,6 +4,7 @@ export interface PartNodeDto {
   step_product_name: string | null;
   material_tier: "exact" | "gb_fastener" | "pinyin_semantic" | "virtual_consumable";
   bom_qty: number;
+  station_qty?: number | null;
   unit: string;
   occurrences: string[];
   synthesized_anchors_mm: number[][];
@@ -176,11 +177,11 @@ export class SOPStepPostGuardrail {
       if (!hasIdentity) {
         g1Reasons.push(`Missing active part '${part.bom_name}' (${part.part_code})`);
       }
-      const qtyStr = formatBomQty(part.bom_qty);
+      const qtyStr = formatBomQty(part.station_qty ?? part.bom_qty);
       const qtyRegex = new RegExp(`(?<!\\d)${qtyStr.replace(".", "\\.")}(?!\\d)`);
       if (!qtyRegex.test(text)) {
         g1Reasons.push(
-          `Missing exact BOM quantity '${qtyStr}' for part '${part.part_code}'`,
+          `Missing exact station quantity '${qtyStr}' for part '${part.part_code}'`,
         );
       }
     }

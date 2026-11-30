@@ -20,6 +20,7 @@ class PartNode(BaseModel):
     material_tier: MaterialTier
     bom_qty: float
     unit: str
+    station_qty: float | None = None
     occurrences: list[str] = Field(default_factory=list)
     synthesized_anchors_mm: list[list[float]] = Field(default_factory=list)
 

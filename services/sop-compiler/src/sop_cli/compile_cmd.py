@@ -14,48 +14,61 @@ from product_graph.reconciler import reconcile_bom_step_routing
 def _allocations(
     bom_rows: list[dict[str, Any]],
     routing_steps: list[dict[str, Any]],
-) -> tuple[list[dict[str, float]], list[QtyDiscrepancy]]:
-    """Keep stated quantities and split the remaining BOM quantity across unstated references."""
+) -> tuple[list[dict[str, float]], list[dict[str, float]], list[QtyDiscrepancy]]:
+    """Conserve BOM allocations while retaining separately stated routing quantities."""
     bom_qty: dict[str, float] = defaultdict(float)
     for row in bom_rows:
         bom_qty[str(row["part_code"]).strip()] += float(row["qty"])
 
     refs: dict[str, list[tuple[int, float | None]]] = defaultdict(list)
+    stated_quantities: list[dict[str, float]] = [{} for _ in routing_steps]
+    stated_totals: dict[str, float] = defaultdict(float)
+    stated_op_codes: dict[str, list[str]] = defaultdict(list)
     for idx, step in enumerate(routing_steps):
         for mat in step.get("materials") or []:
             code = str(mat["code"]).strip()
             if code in bom_qty:
                 qty = mat.get("qty")
-                refs[code].append((idx, None if qty is None else float(qty)))
+                stated_qty = None if qty is None else float(qty)
+                refs[code].append((idx, stated_qty))
+                if stated_qty is not None:
+                    stated_quantities[idx][code] = stated_quantities[idx].get(code, 0.0) + stated_qty
+                    stated_totals[code] += stated_qty
+                    op_code = str(step.get("op_code") or "")
+                    if op_code not in stated_op_codes[code]:
+                        stated_op_codes[code].append(op_code)
 
     allocs: list[dict[str, float]] = [{} for _ in routing_steps]
     discrepancies: list[QtyDiscrepancy] = []
     for code, total in bom_qty.items():
         entries = refs.get(code, [])
-        stated = [(idx, qty) for idx, qty in entries if qty is not None]
-        unstated = [idx for idx, qty in entries if qty is None]
-        stated_total = sum(qty for _, qty in stated)
-        for idx, qty in stated:
-            allocs[idx][code] = allocs[idx].get(code, 0.0) + qty
-        if unstated:
-            remainder = max(total - stated_total, 0.0)
-            per = round(remainder / len(unstated), 6)
-            for k, idx in enumerate(unstated):
-                share = round(remainder - per * (len(unstated) - 1), 6) if k == len(unstated) - 1 else per
-                allocs[idx][code] = round(allocs[idx].get(code, 0.0) + share, 6)
+        if not entries:
+            continue
+        stated = [qty for _, qty in entries]
+        if all(qty is not None for qty in stated) and abs(
+            sum(qty for qty in stated if qty is not None) - total
+        ) <= 1e-5:
+            for idx, qty in entries:
+                if qty is not None:
+                    allocs[idx][code] = allocs[idx].get(code, 0.0) + qty
+            continue
+        per = round(total / len(entries), 6)
+        for k, (idx, _) in enumerate(entries):
+            share = round(total - per * (len(entries) - 1), 6) if k == len(entries) - 1 else per
+            allocs[idx][code] = round(allocs[idx].get(code, 0.0) + share, 6)
 
-        op_indices = list(dict.fromkeys(idx for idx, _ in entries))
-        allocated_total = sum(allocs[idx].get(code, 0.0) for idx in op_indices)
-        if abs(allocated_total - total) > 1e-5:
+    for code, total in bom_qty.items():
+        stated_total = stated_totals.get(code)
+        if stated_total is not None and abs(stated_total - total) > 1e-5:
             discrepancies.append(
                 QtyDiscrepancy(
                     part_code=code,
                     bom_qty=total,
-                    allocated_qty=allocated_total,
-                    op_codes=[str(routing_steps[idx].get("op_code") or "") for idx in op_indices],
+                    allocated_qty=stated_total,
+                    op_codes=stated_op_codes[code],
                 )
             )
-    return allocs, discrepancies
+    return allocs, stated_quantities, discrepancies
 
 
 def compile_graph(request: dict[str, Any]) -> ProductGraph:
@@ -64,7 +77,7 @@ def compile_graph(request: dict[str, Any]) -> ProductGraph:
     eval_path = request.get("step_eval_path")
     step_bodies = json.loads(Path(eval_path).read_text(encoding="utf-8")).get("bodies", []) if eval_path else []
 
-    allocs, qty_discrepancies = _allocations(bom_rows, routing_steps)
+    allocs, stated_quantities, qty_discrepancies = _allocations(bom_rows, routing_steps)
     specs: list[dict[str, Any]] = []
     for idx, step in enumerate(routing_steps):
         op_code = str(step["op_code"])
@@ -74,6 +87,7 @@ def compile_graph(request: dict[str, Any]) -> ProductGraph:
                 "sheet_name": f"{op_code} {step.get('op_name') or ''}".strip(),
                 "is_critical_star": bool(step.get("is_key")),
                 "part_allocations": allocs[idx],
+                "stated_quantities": stated_quantities[idx],
                 "depends_on": [str(routing_steps[idx - 1]["op_code"])] if idx > 0 else [],
             }
         )
@@ -85,7 +99,6 @@ def compile_graph(request: dict[str, Any]) -> ProductGraph:
         step_bodies=step_bodies,
         routing_steps=specs,
         ecn_code=request.get("ecn_code"),
-        qty_discrepancy_codes={item.part_code for item in qty_discrepancies},
     )
     graph.qty_discrepancies = qty_discrepancies
     return graph

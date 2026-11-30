@@ -333,7 +333,7 @@ function RoutingReview({
         {audit.rebalanced.length > 0 ? (
           <section className="status-panel status-warning">
             <div>
-              <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时按 BOM 数量在引用工序间均分。
+              <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时 BOM 用量在引用工序间均分用于守恒校验，作业指导书物料表按工艺路线用量显示。
               <ul className="routing-audit-list">
                 {audit.rebalanced.map((r) => (
                   <li key={r.code}>
