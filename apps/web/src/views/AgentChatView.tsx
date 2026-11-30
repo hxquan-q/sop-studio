@@ -631,7 +631,6 @@ export function AgentChatView() {
         className="agent-chat-item"
         key={item.id}
         messageId={item.id}
-        scrollAnchor={index === items.length - 1}
       >
         <BlurFade className="agent-chat-fade" duration={0.35}>
         <Message
