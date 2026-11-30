@@ -384,21 +384,20 @@ describe("planOperationView", () => {
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
-  it("merges coincident anchors across selected parts before assigning callout rails", () => {
+  it("keeps coincident anchors from different selected parts separate", () => {
     const view = planOperationView(
       [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
       { active_parts: [], historical_occurrences: ["Housing"] },
       [800, 600],
       [
-        { part_code: "SCREW-A", bom_name: "调谐螺杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
-        { part_code: "SCREW-B", bom_name: "调谐光杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        { part_code: "SCREW-A", bom_name: "A", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        { part_code: "SCREW-B", bom_name: "B", occurrences: [], anchors_mm: [[0, 10, 0]] },
       ],
       "positive-z",
     );
 
-    expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("1 调谐螺杆×2");
-    expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
+    expect(view.callouts).toHaveLength(2);
+    expect(new Set(view.callouts.map((callout) => callout.label.slice(2)))).toEqual(new Set(["A", "B"]));
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 

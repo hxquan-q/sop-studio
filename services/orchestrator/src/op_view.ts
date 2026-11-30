@@ -729,6 +729,7 @@ export function planOperationView(
       for (const point of points) {
         const projected = project(point);
         const cluster = anchors.find((item) =>
+          item.partIndex === partIndex &&
           Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < Math.min(item.radius, radius),
         );
         if (cluster) {
