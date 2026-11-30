@@ -98,7 +98,7 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
       {op.signoff ? (
         <p className="hint">
           已签：工艺 {op.signoff.process_engineer ?? "—"} / 质量 {op.signoff.quality_engineer ?? "—"} ·{" "}
-          <span className="mono">{op.signoff.signed_at}</span>
+          <span className="mono">{op.signoff.signed_at.slice(0, 16).replace("T", " ")}</span>
         </p>
       ) : null}
     </form>

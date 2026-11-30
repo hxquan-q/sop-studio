@@ -378,7 +378,7 @@ function RoutingReview({
                 </Button>
                 {suggestError ? <span className="audit-error">{suggestError}</span> : null}
               </div>
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.unreferenced.map((row) => (
                   <li key={row.part_code}>
                     <span className="mono">{row.part_code}</span>
@@ -409,7 +409,7 @@ function RoutingReview({
           <section className="status-panel status-success">
             <div>
               <strong>已按工序分配 {shownSuggested.length} 项物料</strong>，请逐项核对；不合适的在下表物料列移除后重新指派。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {shownSuggested.map((s) => (
                   <li key={s.code}>
                     <span className="mono">{s.code}</span>
@@ -426,7 +426,7 @@ function RoutingReview({
           <section className="status-panel status-warning">
             <div>
               <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时按 BOM 数量在引用工序间均分。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.rebalanced.map((r) => (
                   <li key={r.code}>
                     <span className="mono">{r.code}</span>
@@ -444,7 +444,7 @@ function RoutingReview({
           <section className="status-panel">
             <div>
               <strong>{audit.unknown.length} 个编码不在 BOM 中</strong>，编译时忽略，可在下表中移除。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.unknown.map((u) => (
                   <li key={u.code}>
                     <span className="mono">{u.code}</span>
@@ -464,7 +464,7 @@ function RoutingReview({
               <Table.Head className="col-op-code">工序号</Table.Head>
               <Table.Head className="col-op-name">工序名称</Table.Head>
               <Table.Head className="col-key">关键 ★</Table.Head>
-              <Table.Head>物料</Table.Head>
+              <Table.Head className="col-materials">物料</Table.Head>
               <Table.Head className="col-steps">作业步骤</Table.Head>
             </Table.Row>
           </Table.Header>
@@ -495,7 +495,7 @@ function RoutingReview({
                     onCheckedChange={(checked) => patchStep(idx, { is_key: checked })}
                   />
                 </Table.Cell>
-                <Table.Cell>
+                <Table.Cell className="col-materials">
                   <span className="material-chips">
                     {step.materials.map((m, mIdx) => (
                       <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip">
