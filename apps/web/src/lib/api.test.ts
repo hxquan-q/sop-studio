@@ -31,10 +31,12 @@ describe("Agent run API", () => {
   it("streams typed events and posts proposal decisions", async () => {
     const calls: string[] = [];
     const requestBodies: Array<string | null> = [];
+    const requestHeaders: Headers[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       calls.push(url);
       requestBodies.push(typeof init?.body === "string" ? init.body : null);
+      requestHeaders.push(new Headers(init?.headers));
       if (url.endsWith("/agent/stream")) {
         return new Response(
           'event: run_start\ndata: {"run_id":"r1","model":"test"}\n\n' +
@@ -43,7 +45,11 @@ describe("Agent run API", () => {
         );
       }
       if (url.endsWith("/highlight-suggestions")) {
-        return new Response(JSON.stringify({ proposals: [], failures: [] }));
+        return new Response(
+          'event: progress\ndata: {"op_code":"A06","index":1,"total":1,"state":"running"}\n\n' +
+            'event: result\ndata: {"proposals":[],"failures":[]}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
       }
       return new Response(JSON.stringify({
         proposal: {
@@ -59,6 +65,7 @@ describe("Agent run API", () => {
     };
     const api = createApiClient(endpoint, fetchImpl);
     const events: string[] = [];
+    const highlightProgress: string[] = [];
     await api.streamAgentRun(
       "ZX-1149",
       { message: "查一下", op_code: "A06", after_item_id: "review_board" },
@@ -66,9 +73,10 @@ describe("Agent run API", () => {
     );
     await api.acceptProposal("ZX-1149", "p1");
     await api.rejectProposal("ZX-1149", "p1");
-    await api.suggestHighlights("ZX-1149", ["A06"]);
+    await api.suggestHighlights("ZX-1149", ["A06"], (progress) => highlightProgress.push(`${progress.op_code}:${progress.state}`));
 
     expect(events).toEqual(["run_start", "run_end"]);
+    expect(highlightProgress).toEqual(["A06:running"]);
     expect(calls).toEqual([
       "/api/v1/jobs/ZX-1149/agent/stream",
       "/api/v1/jobs/ZX-1149/agent/proposals/p1/accept",
@@ -76,5 +84,6 @@ describe("Agent run API", () => {
       "/api/v1/jobs/ZX-1149/highlight-suggestions",
     ]);
     expect(requestBodies[3]).toBe(JSON.stringify({ op_codes: ["A06"] }));
+    expect(requestHeaders[3]?.get("accept")).toBe("text/event-stream");
   });
 });

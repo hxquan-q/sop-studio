@@ -1924,20 +1924,53 @@ export async function buildOrchestratorServer(
     const codes = requested === undefined
       ? [...job.operations.values()].filter((op) => op.slice.active_parts.length === 0).map((op) => op.slice.op_code)
       : [...new Set(requested as string[])];
+    if (codes.length > 80) return reply.code(400).send({ error: "TOO_MANY_OP_CODES", code: "TOO_MANY_OP_CODES" });
     const proposals: AgentProposal[] = [];
     const failures: Array<{ op_code: string; code: string; message: string }> = [];
     const systemPrompt =
       "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 20 个候选编码。";
     const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+    const streaming = req.headers.accept?.includes("text/event-stream") ?? false;
+    if (streaming) {
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      reply.raw.flushHeaders?.();
+    }
+    const writeEvent = (event: string, data: unknown) => {
+      if (streaming && !reply.raw.destroyed) {
+        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+    const progress = (opCode: string, index: number, state: "running" | "done" | "failed" | "skipped") => {
+      writeEvent("progress", { op_code: opCode, index: index + 1, total: codes.length, state });
+    };
+    let stopAfterModelError = false;
 
-    for (const opCode of codes) {
+    for (const [index, opCode] of codes.entries()) {
+      if (stopAfterModelError) {
+        failures.push({
+          op_code: opCode,
+          code: "SKIPPED_AFTER_MODEL_ERROR",
+          message: "前序模型调用发生认证、预算或服务错误，已停止后续建议",
+        });
+        progress(opCode, index, "skipped");
+        continue;
+      }
+      progress(opCode, index, "running");
       const operation = job.operations.get(opCode);
       if (!operation) {
         failures.push({ op_code: opCode, code: "OP_NOT_FOUND", message: `未找到工序 ${opCode}` });
+        progress(opCode, index, "failed");
         continue;
       }
       if (operation.slice.active_parts.length > 0) {
         failures.push({ op_code: opCode, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY", message: "该工序已有物料，不能设置无物料高亮" });
+        progress(opCode, index, "failed");
         continue;
       }
       const pending = Object.values(job.agent_proposals ?? {}).some((proposal) =>
@@ -1950,7 +1983,10 @@ export async function buildOrchestratorServer(
         proposal.action === "highlight_parts" &&
         proposal.state === "accepted",
       );
-      if (pending || (requested === undefined && (accepted || operation.highlight_parts?.length))) continue;
+      if (pending || (requested === undefined && (accepted || operation.highlight_parts?.length))) {
+        progress(opCode, index, "skipped");
+        continue;
+      }
       try {
         if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
         const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
@@ -2023,15 +2059,32 @@ export async function buildOrchestratorServer(
         job.agent_proposals[proposal.id] = proposal;
         persist(job);
         proposals.push(proposal);
+        progress(opCode, index, "done");
       } catch (error) {
+        const errorCode = (error as { code?: string }).code ?? "HIGHLIGHT_SUGGESTION_FAILED";
+        const errorMessage = error instanceof Error ? error.message : String(error);
         failures.push({
           op_code: opCode,
-          code: (error as { code?: string }).code ?? "HIGHLIGHT_SUGGESTION_FAILED",
-          message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+          code: errorCode,
+          message: errorMessage.slice(0, 300),
         });
+        progress(opCode, index, "failed");
+        if (
+          errorCode === "CONTEXT_BUDGET_EXCEEDED" ||
+          /^Pi assistant error:/iu.test(errorMessage) ||
+          /(?:\b401\b|\b402\b|\b403\b|\b429\b|budget|unauthori[sz]ed|authentication|api key|credential|provider|model unavailable)/iu.test(errorMessage)
+        ) {
+          stopAfterModelError = true;
+        }
       }
     }
-    return { proposals, failures };
+    const result = { proposals, failures };
+    if (streaming) {
+      writeEvent("result", result);
+      reply.raw.end();
+      return reply;
+    }
+    return result;
   });
 
   app.post<{
@@ -2189,6 +2242,9 @@ export async function buildOrchestratorServer(
           return reply.code(422).send({ error: "VIEW_PLAN_UNAVAILABLE", code: "VIEW_PLAN_UNAVAILABLE" });
         }
         const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+        if (!bodies) {
+          return reply.code(422).send({ error: "SOLIDCRAFT_EVAL_UNAVAILABLE", code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        }
         const submittedParts = proposal.payload.parts;
         const codes = Array.isArray(submittedParts)
           ? submittedParts.map((part) =>
@@ -2199,11 +2255,8 @@ export async function buildOrchestratorServer(
         if (!selection.ok) {
           return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
         }
-        if (!bodies) {
-          return reply.code(422).send({ error: "SOLIDCRAFT_EVAL_UNAVAILABLE", code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        }
         const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts);
-        if (!view.highlight.length || !view.callouts.length) {
+        if (!view.callouts.length || (selection.parts.some((part) => part.occurrences.length > 0) && !view.highlight.length)) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
         op.highlight_parts = selection.parts;

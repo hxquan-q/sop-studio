@@ -7,7 +7,13 @@ import {
   type AssignmentDecision,
   type SuggestedAssignment,
 } from "../lib/agentPipeline";
-import { ApiError, type IngestDetail, type IngestUpload, type StoredAgentChatTurn } from "../lib/api";
+import {
+  ApiError,
+  type HighlightSuggestionProgress,
+  type IngestDetail,
+  type IngestUpload,
+  type StoredAgentChatTurn,
+} from "../lib/api";
 import type { TranscriptEntry } from "../lib/agentTimeline";
 import { clearCurrentJobId } from "../lib/jobSession";
 import { applyAgentEvent, type AgentRunTurn } from "../lib/agentRun";
@@ -25,6 +31,7 @@ export interface AgentPipelineState {
   suggestError: string | null;
   highlightSuggestionsLoading: Record<string, boolean>;
   highlightSuggestionsError: Record<string, string>;
+  highlightSuggestionsProgress: Record<string, HighlightSuggestionProgress>;
   confirming: boolean;
   error: string | null;
   signer: { pe: string; qe: string };
@@ -203,15 +210,37 @@ function updateProposalPart(
   proposalId: string,
   state: "accepted" | "rejected" | "stale",
   error?: string,
+  renderStatus?: "rendering" | "failed",
 ): AgentRunTurn[] {
   return turns.map((turn) => ({
     ...turn,
     parts: turn.parts.map((part) =>
       part.kind === "approval" && part.id === proposalId
-        ? { ...part, state, ...(error ? { error } : {}) }
+        ? {
+            ...part,
+            state,
+            render_status: renderStatus,
+            error,
+          }
         : part,
     ),
   }));
+}
+
+async function waitForHighlightView(jobId: string, opCode: string): Promise<void> {
+  const api = getWorkbenchApi();
+  const path = `/api/v1/jobs/${encodeURIComponent(jobId)}/operations/${encodeURIComponent(opCode)}/view`;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      await api.fetchBlob(path);
+      return;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) continue;
+      throw error;
+    }
+  }
+  throw new Error("等待工位视图渲染超时");
 }
 
 export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
@@ -223,6 +252,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   suggestError: null,
   highlightSuggestionsLoading: {},
   highlightSuggestionsError: {},
+  highlightSuggestionsProgress: {},
   confirming: false,
   error: null,
   signer: readSigner(),
@@ -244,6 +274,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       suggestError: null,
       highlightSuggestionsLoading: {},
       highlightSuggestionsError: {},
+      highlightSuggestionsProgress: {},
       confirming: false,
       error: null,
     });
@@ -282,12 +313,21 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   },
 
   suggestHighlights: async (jobId, opCodes) => {
-    set((state) => ({
-      highlightSuggestionsLoading: { ...state.highlightSuggestionsLoading, [jobId]: true },
-      highlightSuggestionsError: { ...state.highlightSuggestionsError, [jobId]: "" },
-    }));
+    set((state) => {
+      const progress = { ...state.highlightSuggestionsProgress };
+      delete progress[jobId];
+      return {
+        highlightSuggestionsLoading: { ...state.highlightSuggestionsLoading, [jobId]: true },
+        highlightSuggestionsError: { ...state.highlightSuggestionsError, [jobId]: "" },
+        highlightSuggestionsProgress: progress,
+      };
+    });
     try {
-      const result = await getWorkbenchApi().suggestHighlights(jobId, opCodes);
+      const result = await getWorkbenchApi().suggestHighlights(jobId, opCodes, (progress) => {
+        set((state) => ({
+          highlightSuggestionsProgress: { ...state.highlightSuggestionsProgress, [jobId]: progress },
+        }));
+      });
       set((state) => {
         const errors = { ...state.highlightSuggestionsError };
         if (result.failures.length) {
@@ -363,7 +403,6 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       if (token !== runToken) return;
 
       set({ confirming: false });
-      void get().suggestHighlights(jobId).catch(() => {});
       await useWorkbenchStore.getState().generateStream();
     } catch (error) {
       if (token === runToken) set({ confirming: false, error: errorMessage(error) });
@@ -493,8 +532,12 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   stopAgentRun: () => agentRunController?.abort(),
 
   acceptAgentProposal: async (jobId, proposalId) => {
+    let highlightRenderOpCode: string | null = null;
     try {
-      await getWorkbenchApi().acceptProposal(jobId, proposalId);
+      const result = await getWorkbenchApi().acceptProposal(jobId, proposalId);
+      if (result.render_pending && result.proposal.action === "highlight_parts") {
+        highlightRenderOpCode = result.proposal.op_code;
+      }
     } catch (error) {
       if (error instanceof ApiError && error.code === "PROPOSAL_STALE") {
         set((state) => ({
@@ -515,13 +558,44 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
     set((state) => ({
       agentTurnsByJob: {
         ...state.agentTurnsByJob,
-        [jobId]: updateProposalPart(state.agentTurnsByJob[jobId] ?? [], proposalId, "accepted"),
+        [jobId]: updateProposalPart(
+          state.agentTurnsByJob[jobId] ?? [],
+          proposalId,
+          "accepted",
+          undefined,
+          highlightRenderOpCode ? "rendering" : undefined,
+        ),
       },
     }));
     const workbench = useWorkbenchStore.getState();
     if (workbench.jobId === jobId) {
       await workbench.refreshJob();
       useWorkbenchStore.setState({ lastRelease: null });
+    }
+    if (highlightRenderOpCode) {
+      void waitForHighlightView(jobId, highlightRenderOpCode).then(async () => {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: updateProposalPart(state.agentTurnsByJob[jobId] ?? [], proposalId, "accepted"),
+          },
+        }));
+        const currentWorkbench = useWorkbenchStore.getState();
+        if (currentWorkbench.jobId === jobId) await currentWorkbench.refreshJob();
+      }).catch((error) => {
+        set((state) => ({
+          agentTurnsByJob: {
+            ...state.agentTurnsByJob,
+            [jobId]: updateProposalPart(
+              state.agentTurnsByJob[jobId] ?? [],
+              proposalId,
+              "accepted",
+              error instanceof Error ? error.message : String(error),
+              "failed",
+            ),
+          },
+        }));
+      });
     }
   },
 
@@ -584,6 +658,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       suggestError: null,
       highlightSuggestionsLoading: {},
       highlightSuggestionsError: {},
+      highlightSuggestionsProgress: {},
       confirming: false,
       error: null,
       transcript: [],

@@ -20,6 +20,7 @@ import { hasInstructionStepMarkers, splitInstructionSteps } from "../lib/instruc
 import {
   currentStage,
   deriveStages,
+  mergeAcceptedAssignments,
   STAGE_LABEL,
   STAGE_ORDER,
   STAGE_OWNER,
@@ -259,7 +260,11 @@ function ParseTool({
   );
 }
 
-function proposalApprovalPart(proposal: AgentProposal): Extract<AgentRunPart, { kind: "approval" }> {
+function proposalApprovalPart(
+  proposal: AgentProposal,
+  renderStatus?: "rendering" | "failed",
+  error?: string,
+): Extract<AgentRunPart, { kind: "approval" }> {
   return {
     kind: "approval",
     id: proposal.id,
@@ -268,6 +273,8 @@ function proposalApprovalPart(proposal: AgentProposal): Extract<AgentRunPart, { 
     summary: proposal.summary,
     payload: proposal.payload,
     state: proposal.state,
+    render_status: renderStatus,
+    error,
   };
 }
 
@@ -283,15 +290,36 @@ function AssignmentTask({
   onConfirm: (jobId: string) => void;
 }) {
   const suggestions = useAgentPipelineStore((state) => state.suggestions);
+  const ingest = useAgentPipelineStore((state) => state.ingest);
   const job = useWorkbenchStore((state) => state.job);
   const suggesting = useAgentPipelineStore((state) => state.suggesting);
+  const highlightProgress = useAgentPipelineStore((state) => state.highlightSuggestionsProgress[job?.job_id ?? ""]);
   const pending = suggestions?.filter((suggestion) => suggestion.decision === "pending").length ?? 0;
   const accepted = suggestions?.filter((suggestion) => suggestion.decision === "accepted").length ?? 0;
   const highlightLoading = useAgentPipelineStore((state) => state.highlightSuggestionsLoading[job?.job_id ?? ""] ?? false);
   const highlightError = useAgentPipelineStore((state) => state.highlightSuggestionsError[job?.job_id ?? ""]);
+  const [selectedHighlightOps, setSelectedHighlightOps] = useState<string[]>([]);
   const highlightProposals = job?.agent_proposals?.filter(
-    (proposal) => proposal.action === "highlight_parts" && proposal.state === "pending",
+    (proposal) => proposal.action === "highlight_parts",
   ) ?? [];
+  const jobAgentTurns = useAgentPipelineStore((state) => state.agentTurnsByJob[job?.job_id ?? ""] ?? []);
+  const highlightRenderState = new Map(jobAgentTurns.flatMap((turn) => turn.parts)
+    .filter((part): part is Extract<AgentRunPart, { kind: "approval" }> => part.kind === "approval")
+    .map((part) => [part.id, { renderStatus: part.render_status, error: part.error }] as const));
+  const highlightOperations = job
+    ? job.operations
+      .filter((operation) => operation.slice.active_parts.length === 0)
+      .map((operation) => ({ op_code: operation.slice.op_code, op_name: operation.op_name ?? operation.slice.sheet_name }))
+    : ingest
+      ? mergeAcceptedAssignments(ingest.routing_steps, suggestions ?? [])
+        .filter((step) => step.materials.length === 0)
+        .map((step) => ({ op_code: step.op_code, op_name: step.op_name }))
+      : [];
+
+  useEffect(() => {
+    setSelectedHighlightOps([]);
+  }, [jobId, ingest?.ingest_id]);
+
   return (
     <Task defaultOpen>
       <TaskTrigger>
@@ -307,37 +335,67 @@ function AssignmentTask({
           onJobIdChange={onJobIdChange}
           onConfirm={onConfirm}
         />
-        <section className="agent-chat-card agent-highlight-suggestions">
-          <div className="agent-chat-card-head">
-            <h2>无物料工位高亮建议</h2>
-            {job ? (
+        {(isConfirmStage || job) ? (
+          <section className="agent-chat-card agent-highlight-suggestions">
+            <div className="agent-chat-card-head">
+              <h2>无物料工位高亮建议</h2>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={highlightLoading}
-                onClick={() => void useAgentPipelineStore.getState().suggestHighlights(job.job_id).catch(() => {})}
+                disabled={!job || highlightLoading || selectedHighlightOps.length === 0}
+                onClick={() => {
+                  if (job) void useAgentPipelineStore.getState()
+                    .suggestHighlights(job.job_id, selectedHighlightOps)
+                    .catch(() => {});
+                }}
               >
-                {highlightLoading ? "正在生成建议" : highlightError ? "重试" : "建议高亮零件"}
+                {highlightLoading
+                  ? highlightProgress?.state === "running"
+                    ? `正在生成 ${highlightProgress.op_code}（${highlightProgress.index}/${highlightProgress.total}）`
+                    : "正在生成建议"
+                  : highlightError ? "重试" : "生成高亮建议"}
               </Button>
+            </div>
+            <div className="agent-highlight-op-list">
+              {highlightOperations.map((operation) => (
+                <label className="agent-highlight-op-option" key={operation.op_code}>
+                  <input
+                    type="checkbox"
+                    checked={selectedHighlightOps.includes(operation.op_code)}
+                    disabled={highlightLoading}
+                    onChange={(event) => setSelectedHighlightOps((current) =>
+                      event.target.checked
+                        ? [...current, operation.op_code]
+                        : current.filter((code) => code !== operation.op_code),
+                    )}
+                  />
+                  <span><strong>{operation.op_code}</strong> {operation.op_name}</span>
+                </label>
+              ))}
+            </div>
+            {highlightOperations.length === 0 ? <p className="agent-empty-note">暂无无物料工序。</p> : null}
+            {!job ? <p className="agent-empty-note">先完成物料确认，再为勾选的工序生成建议；不影响物料确认。</p> : null}
+            {highlightError ? <p className="agent-chat-card-error" role="alert">{highlightError}</p> : null}
+            {highlightProposals.map((proposal) => (
+              <Confirmation
+                key={proposal.id}
+                part={proposalApprovalPart(
+                  proposal,
+                  highlightRenderState.get(proposal.id)?.renderStatus,
+                  highlightRenderState.get(proposal.id)?.error,
+                )}
+                onAccept={() => void useAgentPipelineStore.getState().acceptAgentProposal(job!.job_id, proposal.id)
+                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+                onReject={() => void useAgentPipelineStore.getState().rejectAgentProposal(job!.job_id, proposal.id)
+                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+              />
+            ))}
+            {job && highlightProposals.length === 0 && !highlightLoading && !highlightError ? (
+              <p className="agent-empty-note">暂无待审批的高亮建议。</p>
             ) : null}
-          </div>
-          {!job ? <p className="agent-empty-note">确认物料后生成建议；不影响工序物料确认。</p> : null}
-          {highlightError ? <p className="agent-chat-card-error" role="alert">{highlightError}</p> : null}
-          {highlightProposals.map((proposal) => (
-            <Confirmation
-              key={proposal.id}
-              part={proposalApprovalPart(proposal)}
-              onAccept={() => void useAgentPipelineStore.getState().acceptAgentProposal(job!.job_id, proposal.id)
-                .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
-              onReject={() => void useAgentPipelineStore.getState().rejectAgentProposal(job!.job_id, proposal.id)
-                .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
-            />
-          ))}
-          {job && highlightProposals.length === 0 && !highlightLoading && !highlightError ? (
-            <p className="agent-empty-note">暂无待审批的高亮建议。</p>
-          ) : null}
-        </section>
+          </section>
+        ) : null}
       </TaskContent>
     </Task>
   );
@@ -562,6 +620,10 @@ export function AgentChatView() {
 
   const job = workbench.job;
   const agentTurns = job ? pipeline.agentTurnsByJob[job.job_id] ?? [] : [];
+  const highlightRenderState = new Map(agentTurns.flatMap((turn) => turn.parts)
+    .filter((part): part is Extract<AgentRunPart, { kind: "approval" }> => part.kind === "approval")
+    .map((part) => [part.id, { renderStatus: part.render_status, error: part.error }] as const));
+  const selectedHighlightProgress = job ? pipeline.highlightSuggestionsProgress[job.job_id] : undefined;
   const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
   useEffect(() => {
     setArtifactOpen(Boolean(job || activeIngest));
@@ -1366,19 +1428,26 @@ export function AgentChatView() {
                                 .suggestHighlights(job.job_id, [selectedOperation.slice.op_code])
                                 .catch(() => {})}
                             >
-                              {pipeline.highlightSuggestionsLoading[job.job_id] ? "正在生成建议" : "建议高亮零件"}
+                              {pipeline.highlightSuggestionsLoading[job.job_id]
+                                ? selectedHighlightProgress?.state === "running"
+                                  ? `正在生成建议（${selectedHighlightProgress.index}/${selectedHighlightProgress.total}）`
+                                  : "正在生成建议"
+                                : "建议高亮零件"}
                             </Button>
                             {pipeline.highlightSuggestionsError[job.job_id] ? (
                               <p className="agent-chat-card-error" role="alert">{pipeline.highlightSuggestionsError[job.job_id]}</p>
                             ) : null}
                             {job.agent_proposals?.filter((proposal) =>
                               proposal.action === "highlight_parts" &&
-                              proposal.op_code === selectedOperation.slice.op_code &&
-                              proposal.state === "pending",
+                              proposal.op_code === selectedOperation.slice.op_code,
                             ).map((proposal) => (
                               <Confirmation
                                 key={proposal.id}
-                                part={proposalApprovalPart(proposal)}
+                                part={proposalApprovalPart(
+                                  proposal,
+                                  highlightRenderState.get(proposal.id)?.renderStatus,
+                                  highlightRenderState.get(proposal.id)?.error,
+                                )}
                                 onAccept={() => void useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposal.id)
                                   .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
                                 onReject={() => void useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposal.id)

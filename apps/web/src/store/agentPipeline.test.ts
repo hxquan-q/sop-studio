@@ -140,6 +140,14 @@ function createHarness() {
     if (url === "/api/v1/ingest/ingest-1/confirm" && method === "POST") {
       return jsonResponse({ job_id: "ZX-1149-V1.01", operation_count: 1 });
     }
+    if (url === "/api/v1/jobs/ZX-1149-V1.01/highlight-suggestions" && method === "POST") {
+      return new Response(
+        'event: progress\ndata: {"op_code":"OP10","index":1,"total":1,"state":"running"}\n\n' +
+          'event: progress\ndata: {"op_code":"OP10","index":1,"total":1,"state":"done"}\n\n' +
+          'event: result\ndata: {"proposals":[],"failures":[]}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }
     if (url === "/api/v1/jobs/ZX-1149-V1.01/generate/stream" && method === "POST") {
       currentJob = jobDetail("done");
       return new Response(
@@ -178,6 +186,19 @@ function createHarness() {
           payload: { instructions_text: "更新后的内容" },
           summary: "更新工序",
           state: "accepted",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      });
+    }
+    if (url === "/api/v1/jobs/ZX-1149-V1.01/agent/proposals/proposal-rejected/reject" && method === "POST") {
+      return jsonResponse({
+        proposal: {
+          id: "proposal-rejected",
+          action: "revise_instructions",
+          op_code: "OP10",
+          payload: { instructions_text: "更新后的内容" },
+          summary: "更新工序",
+          state: "rejected",
           at: "2026-01-01T00:00:00.000Z",
         },
       });
@@ -316,8 +337,26 @@ describe("agent pipeline store", () => {
       qty: 2,
     });
     expect(requests.some((request) => request.url.endsWith("/jobs/ZX-1149-V1.01/generate/stream"))).toBe(true);
+    expect(requests.some((request) => request.url.endsWith("/highlight-suggestions"))).toBe(false);
     expect(useWorkbenchStore.getState().job?.operations[0]?.generation?.state).toBe("done");
     expect(useWorkbenchStore.getState().generationStreaming).toBe(false);
+  });
+
+  it("records per-operation progress from the highlight suggestion stream", async () => {
+    const { requests } = createHarness();
+    const jobId = "ZX-1149-V1.01";
+    useWorkbenchStore.setState({ jobId, job: jobDetail("done") });
+
+    await useAgentPipelineStore.getState().suggestHighlights(jobId, ["OP10"]);
+
+    expect(useAgentPipelineStore.getState().highlightSuggestionsProgress[jobId]).toEqual({
+      op_code: "OP10",
+      index: 1,
+      total: 1,
+      state: "done",
+    });
+    expect(useAgentPipelineStore.getState().highlightSuggestionsLoading[jobId]).toBe(false);
+    expect(requests.some((request) => request.url.endsWith("/highlight-suggestions"))).toBe(true);
   });
 
   it("reassigns a suggestion and accepts it", () => {
@@ -425,6 +464,40 @@ describe("agent pipeline store", () => {
     expect(useWorkbenchStore.getState().lastRelease).toBeNull();
     expect(useWorkbenchStore.getState().job).toMatchObject({ job_id: jobId });
     expect(requests.some((request) => request.url === `/api/v1/jobs/${jobId}` && (!request.init?.method || request.init.method === "GET"))).toBe(true);
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).toMatchObject({
+      kind: "approval",
+      state: "accepted",
+    });
+  });
+
+  it("keeps rejected proposal cards and records the rejected state", async () => {
+    createHarness();
+    const jobId = "ZX-1149-V1.01";
+    useAgentPipelineStore.setState({
+      agentTurnsByJob: {
+        [jobId]: [{
+          id: "run-1",
+          role: "assistant",
+          status: "done",
+          parts: [{
+            kind: "approval",
+            id: "proposal-rejected",
+            action: "revise_instructions",
+            op_code: "OP10",
+            summary: "更新工序",
+            payload: { instructions_text: "更新后的内容" },
+            state: "pending",
+          }],
+        }],
+      },
+    });
+
+    await useAgentPipelineStore.getState().rejectAgentProposal(jobId, "proposal-rejected");
+
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).toMatchObject({
+      kind: "approval",
+      state: "rejected",
+    });
   });
 
   it("marks an out-of-date proposal stale when acceptance is rejected", async () => {
