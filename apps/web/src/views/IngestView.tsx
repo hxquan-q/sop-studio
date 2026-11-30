@@ -1,5 +1,5 @@
-import { Button, Callout, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
-import { Box, ChevronRight, FileSpreadsheet, Info, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
+import { Button, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
+import { Box, ChevronRight, FileSpreadsheet, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import type { BomRow, IngestDetail, IngestStageName, RoutingStep } from "../lib/api";
@@ -45,16 +45,23 @@ function studioPathFor(opCode: string | undefined): string {
 
 type FileKey = "stp" | "routing" | "bom";
 
-const FILE_SLOTS: Array<{ key: FileKey; label: string; hint: string; accept: string; icon: ReactNode }> = [
-  { key: "stp", label: "3D 模型", hint: ".stp / .step", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
+interface FileSlotSpec {
+  key: FileKey;
+  label: string;
+  /** Browser-enforced extensions for the hidden file input; intentionally not rendered as helper text. */
+  accept: string;
+  icon: ReactNode;
+}
+
+const FILE_SLOTS: FileSlotSpec[] = [
+  { key: "stp", label: "3D 模型", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
   {
     key: "routing",
     label: "工艺路线",
-    hint: ".xlsx / .xls / .csv / .txt",
     accept: ".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md",
     icon: <ListOrdered size={22} strokeWidth={1.5} />,
   },
-  { key: "bom", label: "生产 BOM", hint: ".xls", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
+  { key: "bom", label: "生产 BOM", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
 ];
 
 const STAGES: Array<{ key: IngestStageName; label: string; running: string }> = [
@@ -117,7 +124,7 @@ function FileSlot({
         </span>
         <span className="file-slot-text">
           <span className="file-slot-label">{slot.label}</span>
-          <span className="file-slot-name">{file ? file.name : `拖入或点击选择 ${slot.hint}`}</span>
+          <span className="file-slot-name">{file ? file.name : "拖入或点击选择"}</span>
         </span>
       </button>
       <input
@@ -352,7 +359,7 @@ function RoutingReview({
 
       <div className="audit-notes">
         {audit.unreferenced.length > 0 ? (
-          <Callout type="alert">
+          <section className="status-panel status-danger" role="alert">
             <div>
               <strong>{audit.unreferenced.length} 项 BOM 物料未被工艺路线引用</strong>
               ，需指派到工序，否则 BOM 守恒校验不通过。
@@ -395,10 +402,10 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {shownSuggested.length > 0 ? (
-          <Callout type="success">
+          <section className="status-panel status-success">
             <div>
               <strong>已按工序分配 {shownSuggested.length} 项物料</strong>，请逐项核对；不合适的在下表物料列移除后重新指派。
               <ul className="audit-list">
@@ -412,10 +419,10 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {audit.rebalanced.length > 0 ? (
-          <Callout type="attention">
+          <section className="status-panel status-warning">
             <div>
               <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时按 BOM 数量在引用工序间均分。
               <ul className="audit-list">
@@ -430,10 +437,10 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {audit.unknown.length > 0 ? (
-          <Callout type="normal">
+          <section className="status-panel">
             <div>
               <strong>{audit.unknown.length} 个编码不在 BOM 中</strong>，编译时忽略，可在下表中移除。
               <ul className="audit-list">
@@ -445,7 +452,7 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
       </div>
 
@@ -647,7 +654,6 @@ export function IngestView() {
     <div className="page">
       <header className="page-head">
         <h1 className="page-title">导入作业</h1>
-        <p className="page-subtitle">上传 3D 模型、工艺路线和生产 BOM，核对解析结果后生成工位 SOP</p>
       </header>
 
       <div className="ingest-grid">
@@ -700,9 +706,9 @@ export function IngestView() {
           ) : null}
 
           {uploadError ? (
-            <Callout type="alert" className="upload-error">
+            <div className="status-panel status-danger upload-error" role="alert">
               {uploadError}
-            </Callout>
+            </div>
           ) : null}
 
           {ingestId ? null : (
@@ -783,10 +789,6 @@ export function IngestView() {
               </ul>
             )}
           </div>
-          <p className="hint hint-icon">
-            <Info size={16} strokeWidth={1.6} aria-hidden />
-            已确认的作业在服务重启后仍可打开；未确认的导入需重新上传
-          </p>
         </section>
 
         {ingestId && detail && steps ? (

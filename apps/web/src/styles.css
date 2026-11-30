@@ -319,8 +319,49 @@ code,
   background: var(--sop-success);
 }
 
+.status-panel {
+  padding: 12px 14px;
+  border: 1px solid var(--sop-line);
+  border-radius: var(--sop-radius);
+  background: var(--sop-subtle);
+  color: var(--sop-ink);
+}
+
+.status-success {
+  border-color: #b8d7bd;
+  background: var(--sop-success-soft);
+  color: var(--sop-success);
+}
+
+.status-danger {
+  border-color: #efc0bc;
+  background: var(--sop-danger-soft);
+  color: var(--sop-danger);
+}
+
+.status-warning {
+  border-color: #ecc9a5;
+  background: var(--sop-warning-soft);
+  color: var(--sop-warning);
+}
+
 .error-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
   margin: 16px 28px 0;
+}
+
+.error-dismiss {
+  flex: none;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
 }
 
 .content {
@@ -693,10 +734,6 @@ code,
   color: var(--sop-danger);
 }
 
-.field-note {
-  color: var(--sop-ink-2);
-  font-weight: 400;
-}
 
 .file-slots {
   display: grid;
@@ -1871,13 +1908,6 @@ code,
   color: var(--sop-danger);
 }
 
-.gate-trigger {
-  display: inline-flex;
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: help;
-}
 
 .detail-row > td {
   padding: 0 16px 16px !important;
@@ -2299,20 +2329,6 @@ code,
   overflow: hidden;
 }
 
-.settings-note {
-  padding: 16px 22px 0;
-  color: var(--sop-ink-2);
-  font-size: 13.5px;
-  line-height: 1.7;
-}
-
-.settings-note code {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--sop-subtle);
-  font-family: var(--sop-mono);
-  font-size: 12px;
-}
 
 .settings-callout {
   margin: 14px 22px 0;

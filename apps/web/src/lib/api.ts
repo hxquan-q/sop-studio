@@ -347,8 +347,6 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
   const doFetch = fetchImpl ?? fetch;
 
   async function parse<T>(res: Response): Promise<T> {
-    // Every route replies 200 with JSON (or 4xx/5xx with a JSON error body); a
-    // malformed or empty body is a real failure and must not be masked as `{}`.
     const body: unknown = await res.json();
     if (!res.ok) {
       const err = body as ErrorBody;
@@ -393,7 +391,6 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
     return res;
   }
 
-  // The orchestrator returns paths under /api/v1; the client base already ends there.
   const apiUrl = (apiPath: string) => `${endpoint.httpBaseUrl}${apiPath.replace(/^\/api\/v1/, "")}`;
 
   const opPath = (jobId: string, opCode: string) =>
@@ -408,7 +405,6 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       form.append("stp", upload.stp);
       form.append("routing", upload.routing);
       form.append("bom", upload.bom);
-      // No content-type header: the browser sets the multipart boundary itself.
       const res = await doFetch(apiUrl("/ingest"), { method: "POST", body: form, headers: endpoint.headers });
       return parse(res);
     },

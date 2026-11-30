@@ -41,7 +41,6 @@ export function buildStepSheet(slice: OperationSlice, instructions: string): Sop
         ? `工装 ${slice.jig_codes.join(", ")}`
         : "无专用工装",
     ],
-    // rows 3..7 host the merged instruction block
   ];
 
   const parts = slice.active_parts.map(

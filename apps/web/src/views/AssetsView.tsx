@@ -109,7 +109,6 @@ export function AssetsView() {
     <div className="page">
       <header className="page-head page-head-inline">
         <h1 className="page-title">素材</h1>
-        <p className="page-subtitle">每道工步的出图通道与排版产物</p>
       </header>
       <div className="assets-toolbar">
         <Segmented<RenderChannel | "all">

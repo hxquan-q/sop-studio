@@ -1,4 +1,4 @@
-import { Button, Callout, Spinner, toastManager } from "@raystack/apsara";
+import { Button, Spinner, toastManager } from "@raystack/apsara";
 import { CheckCircle2, ChevronRight, RefreshCw, Settings, TriangleAlert, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { ModelTestResult } from "../lib/api";
@@ -81,7 +81,6 @@ export function SettingsView() {
       await saveDefaultModel(provider, selectedModel);
       toastManager.add({ title: "默认模型已保存", type: "success" });
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setSaving(false);
     }
@@ -94,7 +93,6 @@ export function SettingsView() {
     try {
       setTestResult(await testModel(provider, selectedModel));
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setTesting(false);
     }
@@ -107,7 +105,6 @@ export function SettingsView() {
           <h1 className="page-title">
             <Settings size={22} strokeWidth={1.7} aria-hidden /> 设置
           </h1>
-          <p className="page-subtitle">应用级配置，只影响 SOP Studio 的智能体调用。</p>
         </div>
       </header>
 
@@ -126,15 +123,10 @@ export function SettingsView() {
           </Button>
         </header>
 
-        <p className="settings-note">
-          模型来自本机 Pi 已安装的提供方与认证。这里的选择写入 SOP Studio 自己的设置文件，
-          不修改 <code>~/.pi/agent/settings.json</code>。未选择时跟随 Pi 全局默认模型。
-        </p>
-
         {models?.error ? (
-          <Callout type="alert" className="settings-callout">
+          <div className="status-panel status-danger settings-callout" role="alert">
             Pi 模型目录提示：{models.error}
-          </Callout>
+          </div>
         ) : null}
 
         {!models && modelsLoading ? (
@@ -144,15 +136,15 @@ export function SettingsView() {
         ) : null}
 
         {!models && !modelsLoading && loadError ? (
-          <Callout type="alert" className="settings-callout">
+          <div className="status-panel status-danger settings-callout" role="alert">
             读取本机模型失败：{loadError}
-          </Callout>
+          </div>
         ) : null}
 
         {models && models.providers.length === 0 ? (
-          <Callout type="alert" className="settings-callout">
+          <div className="status-panel status-danger settings-callout" role="alert">
             没有读到可用模型。请确认本机 Pi 已安装模型提供方并完成认证。
-          </Callout>
+          </div>
         ) : null}
 
         {models && models.providers.length > 0 ? (
@@ -207,11 +199,6 @@ export function SettingsView() {
                     </option>
                   ))}
                 </select>
-                <span className="field-note">
-                  {normalizedQuery
-                    ? `匹配 ${matchedModels.length} / ${providerModels.length} 个模型`
-                    : `共 ${providerModels.length} 个模型`}
-                </span>
               </div>
             </div>
 

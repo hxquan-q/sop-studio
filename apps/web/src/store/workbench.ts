@@ -115,7 +115,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const payload = await api.listJobs();
       set({ jobs: payload.jobs });
     } catch {
-      // 作业列表是辅助入口；失败时保留手动输入路径。
     }
   },
 
@@ -203,7 +202,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       answer = await api.chat(jobId, opCode, message);
     } catch (e) {
-      // 对话错误的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
       set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
       throw e;
     }
@@ -226,7 +224,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       await get().refreshJob();
       return answer;
     } catch (e) {
-      // 对话失败的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
       set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
       throw e;
     } finally {
@@ -297,8 +294,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadJob(jobId);
-    // The server re-scores on every patch; take its verdict rather than recomputing it here.
-    // Set after loadJob, which clears the error on success.
     set({ error: allPassed ? null : "guardrail scorecard rejected the edit", lastRelease: null });
   },
 

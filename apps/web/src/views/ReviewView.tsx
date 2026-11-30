@@ -1,4 +1,4 @@
-import { Button, Callout, Input, Table, TextArea, toastManager, Tooltip } from "@raystack/apsara";
+import { Button, Input, Table, TextArea, toastManager } from "@raystack/apsara";
 import { ChevronDown, ChevronRight, CircleCheck, CircleX, Download, Flag, Layers, Lock, PenLine, Search, Star } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
@@ -27,13 +27,7 @@ function GateCell({ gate, verdict }: { gate: { key: GateKey; label: string }; ve
   ) : (
     <CircleX className="gate-icon gate-fail" size={20} strokeWidth={1.6} aria-label={label} />
   );
-  if (verdict.reasons.length === 0) return icon;
-  return (
-    <Tooltip>
-      <Tooltip.Trigger className="gate-trigger">{icon}</Tooltip.Trigger>
-      <Tooltip.Content>{uniqueReasons(verdict).join("；")}</Tooltip.Content>
-    </Tooltip>
-  );
+  return icon;
 }
 
 function uniqueReasons(verdict: GateVerdict): string[] {
@@ -66,7 +60,6 @@ function SignoffForm({ op }: { op: StoredOperationState }) {
     try {
       await signoff(op.slice.op_code, pe.trim(), qe.trim(), true, clearReason.trim() || undefined);
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -131,7 +124,6 @@ function InstructionsEditor({ op }: { op: StoredOperationState }) {
     try {
       await updateInstructions(op.slice.op_code, text);
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -189,9 +181,9 @@ function OperationDetail({ op }: { op: StoredOperationState }) {
       </section>
       <section className="op-detail-col">
         <h4 className="field-label">
-          会签{op.slice.is_critical_star ? <span className="field-note">（<StarMark /> 工位双人会签）</span> : null}
+          会签
         </h4>
-        {op.slice.is_critical_star ? <SignoffForm op={op} /> : <p className="hint">非关键工位，无需会签。</p>}
+        {op.slice.is_critical_star ? <SignoffForm op={op} /> : null}
       </section>
       <section className="op-detail-col">
         <h4 className="field-label">工步说明</h4>
@@ -220,7 +212,6 @@ export function ReviewView() {
     try {
       await release();
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setBusy(false);
     }
@@ -270,7 +261,6 @@ export function ReviewView() {
     <div className="page">
       <header className="page-head">
         <h1 className="page-title">审核放行</h1>
-        <p className="page-subtitle">G1–G4 全部通过、标记已消除、★ 工位双人会签后才能导出</p>
       </header>
 
       <div className="review-summary">
@@ -295,7 +285,7 @@ export function ReviewView() {
       </div>
 
       {lastRelease?.status === "released" ? (
-        <Callout type="success" className="release-result">
+        <div className="status-panel status-success release-result">
           <div className="release-body">
             <span>
               已生成放行包：
@@ -319,17 +309,17 @@ export function ReviewView() {
               </Button>
             ) : null}
           </div>
-        </Callout>
+        </div>
       ) : null}
       {lastRelease?.status === "blocked" ? (
-        <Callout type="alert" className="release-result">
+        <div className="status-panel status-danger release-result" role="alert">
           <strong>放行门禁锁定，未导出（HTTP 409）</strong>
           <ul className="blocker-list">
             {lastRelease.blockers.map((b) => (
               <li key={b}>{translateBlocker(b)}</li>
             ))}
           </ul>
-        </Callout>
+        </div>
       ) : null}
 
       <div className="review-toolbar">
