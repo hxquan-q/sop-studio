@@ -572,13 +572,14 @@ export async function measureProcessViewDirection(
   }
 }
 
-function calloutLabel(bomName: string, suffix = ""): string {
+function calloutLabel(bomName: string, suffix = "", prefix = ""): string {
   const name = Array.from(bomName.trim());
+  const prefixLength = Array.from(prefix).length;
   const suffixLength = Array.from(suffix).length;
-  const maxNameLength = Math.max(0, MAX_CALLOUT_LABEL_CODEPOINTS - suffixLength);
-  if (name.length <= maxNameLength) return `${name.join("")}${suffix}`;
-  if (maxNameLength === 0) return suffix;
-  return `${maxNameLength === 1 ? "" : name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
+  const maxNameLength = MAX_CALLOUT_LABEL_CODEPOINTS - prefixLength - suffixLength;
+  if (maxNameLength < 2) return `${prefix}${suffix}`;
+  if (name.length <= maxNameLength) return `${prefix}${name.join("")}${suffix}`;
+  return `${prefix}${name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
 }
 
 type RailSide = "left" | "right" | "top" | "bottom";
@@ -886,7 +887,7 @@ export function planOperationView(
       const suffix = partCounts.length > 1
         ? `等${partCounts.length}种\u00d7${item.count}`
         : item.count > 1 ? `\u00d7${item.count}` : "";
-      item.label = calloutLabel(`${index + 1} ${firstName}`, suffix);
+      item.label = calloutLabel(firstName, suffix, `${index + 1} `);
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
       if (item.count > 1) {
         item.member_anchors_px = (item.member_anchors_px ?? []).map(([x, y]) => [Math.round(x), Math.round(y)]);

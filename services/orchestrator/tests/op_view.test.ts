@@ -499,9 +499,30 @@ describe("planOperationView", () => {
     );
 
     expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("1 A等2种×2");
+    expect(view.callouts[0]?.label).toBe("1 等2种×2");
     expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("preserves the cluster number and mixed-count suffix when the name does not fit", () => {
+    const parts = Array.from({ length: 10 }, (_, index) => ({
+      part_code: `SCREW-${index}`,
+      bom_name: `Part ${index}`,
+      occurrences: [],
+      anchors_mm: [[0, 0, 0] as [number, number, number]],
+    }));
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      parts,
+      "positive-z",
+    );
+    const label = view.callouts[0]?.label ?? "";
+
+    expect(view.callouts).toHaveLength(1);
+    expect(label.startsWith("1 ")).toBe(true);
+    expect(label.endsWith("等10种×10")).toBe(true);
   });
 
   it("merges the 25 T01-like shared-target leaders before the normal crossing check", () => {
