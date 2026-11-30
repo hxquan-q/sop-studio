@@ -296,6 +296,31 @@ describe("agent pipeline store", () => {
     });
   });
 
+  it("clears a job that finishes confirmation after the pipeline has been reset", async () => {
+    createHarness();
+    useAgentPipelineStore.setState({
+      ingestId: "ingest-1",
+      ingest: ingestDetail(),
+      suggestions: [{ code: "SCREW", name: "固定螺钉", qty: 2, op_code: "OP10", reason: "匹配", decision: "accepted" }],
+    });
+    let finishConfirmation: (() => void) | undefined;
+    useWorkbenchStore.setState({
+      confirmIngest: async (_ingestId, jobId) => {
+        await new Promise<void>((resolve) => { finishConfirmation = resolve; });
+        useWorkbenchStore.setState({ jobId, job: jobDetail() });
+        return jobId;
+      },
+    });
+
+    const confirmation = useAgentPipelineStore.getState().confirm("ZX-1149-V1.01");
+    useAgentPipelineStore.getState().reset();
+    finishConfirmation?.();
+    await confirmation;
+
+    expect(useWorkbenchStore.getState().jobId).toBeNull();
+    expect(useWorkbenchStore.getState().job).toBeNull();
+  });
+
   it("persists signer identity and uses it for approve", async () => {
     const { requests } = createHarness();
     useWorkbenchStore.setState({ jobId: "ZX-1149-V1.01", job: jobDetail() });

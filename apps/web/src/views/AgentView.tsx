@@ -841,7 +841,7 @@ export function AgentView() {
       <header className="page-head">
         <h1 className="page-title">Agent 驾驶舱</h1>
         {pipeline.ingestId || job ? (
-          <Button variant="outline" onClick={() => pipeline.reset()}>
+          <Button variant="outline" disabled={pipeline.confirming} onClick={() => pipeline.reset()}>
             新建导入
           </Button>
         ) : null}

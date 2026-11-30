@@ -235,7 +235,10 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
     try {
       const routingSteps = mergeAcceptedAssignments(ingest.routing_steps, suggestions);
       await useWorkbenchStore.getState().confirmIngest(ingestId, jobId, routingSteps);
-      if (token !== runToken) return;
+      if (token !== runToken) {
+        if (useWorkbenchStore.getState().jobId === jobId) clearWorkbenchJob();
+        return;
+      }
 
       const workbench = useWorkbenchStore.getState();
       if (workbench.job?.job_id !== jobId) await workbench.loadJob(jobId);
