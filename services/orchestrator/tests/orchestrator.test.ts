@@ -91,6 +91,32 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     expect(mcpArgs).toContain("strict");
   });
 
+  it("compacts occurrence lists in the initial prompt without mutating the full slice", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-pi-compact-test-"));
+    const slice = {
+      ...SAMPLE_SLICE,
+      active_parts: Array.from({ length: 5 }, (_, partIndex) => ({
+        ...SAMPLE_SLICE.active_parts[0]!,
+        part_code: `PART-${partIndex}`,
+        occurrences: Array.from(
+          { length: 300 },
+          (_, occurrenceIndex) => `SGR-${partIndex}-${occurrenceIndex}-${"O".repeat(40)}`,
+        ),
+      })),
+    };
+
+    const cfg = await createIsolatedPiWorkerConfig(slice, tmpDir);
+    const payload = JSON.parse(cfg.initialPrompt.split("\n").at(-1)!) as {
+      active_parts: Array<{ occurrence_count: number; occurrences: string[] }>;
+    };
+
+    expect(cfg.estimatedPromptTokens).toBeLessThan(6000);
+    expect(payload.active_parts).toHaveLength(5);
+    expect(payload.active_parts[0]?.occurrence_count).toBe(300);
+    expect(payload.active_parts[0]?.occurrences).toEqual(slice.active_parts[0]?.occurrences.slice(0, 5));
+    expect(slice.active_parts[0]?.occurrences).toHaveLength(300);
+  });
+
   it("rejects vague words ('拧紧即可', '适量') and enforces exact RF torque & soldering specs in G1-G4", () => {
     const guardrail = new SOPStepPostGuardrail();
     expect(BANNED_VAGUE_WORDS).toContain("拧紧即可");

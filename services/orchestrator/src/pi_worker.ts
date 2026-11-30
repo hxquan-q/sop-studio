@@ -117,7 +117,11 @@ export async function createIsolatedPiWorkerConfig(
     is_critical_star: slice.is_critical_star,
     channel: slice.channel,
     jig_codes: slice.jig_codes,
-    active_parts: slice.active_parts,
+    active_parts: slice.active_parts.map((part) => ({
+      ...part,
+      occurrence_count: part.occurrences.length,
+      occurrences: part.occurrences.slice(0, 5),
+    })),
     authorized_constraints: slice.authorized_constraints,
     allowed_warnings: slice.allowed_warnings,
   });
