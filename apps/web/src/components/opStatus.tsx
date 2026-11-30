@@ -42,7 +42,7 @@ export function opStatus(op: StoredOperationState): OpStatus {
 
 export function StatusDot({ op }: { op: StoredOperationState }) {
   const status = opStatus(op);
-  return <span className={`status-dot status-${status}`} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />;
+  return <span className={`status-dot status-${status}`} aria-label={STATUS_LABEL[status]} />;
 }
 
 export function StatusText({ op }: { op: StoredOperationState }) {

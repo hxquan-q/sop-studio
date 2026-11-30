@@ -29,7 +29,7 @@ function PartNode({ data, selected }: NodeProps<Node<PartFlowNode>>) {
     <div className="part-node" data-selected={selected || undefined}>
       <Handle type="target" position={Position.Left} />
       <div className="part-node-head">
-        <span className="part-node-name" title={data.bom_name}>
+        <span className="part-node-name">
           {data.bom_name.split("\\")[0]}
         </span>
         <span className="part-node-qty">

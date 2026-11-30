@@ -298,7 +298,7 @@ export function SettingsView() {
                   </summary>
                   <div className="provider-models">
                     {shown.map((m) => (
-                      <span key={m.id} className="provider-model" title={m.id}>
+                      <span key={m.id} className="provider-model">
                         {m.name}
                       </span>
                     ))}

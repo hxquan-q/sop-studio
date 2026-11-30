@@ -243,6 +243,7 @@ function RoutingReview({
 }) {
   const confirmIngest = useWorkbenchStore((s) => s.confirmIngest);
   const jobs = useWorkbenchStore((s) => s.jobs);
+  const refreshJobs = useWorkbenchStore((s) => s.refreshJobs);
   const api = useWorkbenchStore((s) => s.api);
   const [jobId, setJobId] = useState(`${detail.product_code}-${detail.bom_version}`);
   const [ecnBaseline, setEcnBaseline] = useState("");
@@ -497,7 +498,7 @@ function RoutingReview({
                 <Table.Cell>
                   <span className="material-chips">
                     {step.materials.map((m, mIdx) => (
-                      <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip" title={m.name}>
+                      <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip">
                         {m.code}×{m.qty ?? "?"}
                         <button
                           type="button"
@@ -511,7 +512,7 @@ function RoutingReview({
                     ))}
                   </span>
                 </Table.Cell>
-                <Table.Cell className="col-steps" title={step.steps.join("\n")}>
+                <Table.Cell className="col-steps">
                   {step.steps.length} 步
                 </Table.Cell>
               </Table.Row>
@@ -554,6 +555,7 @@ export function IngestView() {
   const navigate = useNavigate();
   const loadJob = useWorkbenchStore((s) => s.loadJob);
   const jobs = useWorkbenchStore((s) => s.jobs);
+  const refreshJobs = useWorkbenchStore((s) => s.refreshJobs);
   const api = useWorkbenchStore((s) => s.api);
 
   const [productCode, setProductCode] = useState("");
@@ -570,6 +572,10 @@ export function IngestView() {
   const [recent, setRecent] = useState<RecentJob[]>(readRecent);
 
   const anyRunning = detail === null || STAGES.some((s) => detail.stages[s.key].state === "running");
+
+  useEffect(() => {
+    void refreshJobs();
+  }, [refreshJobs]);
 
   useEffect(() => {
     if (!api || !ingestId || !anyRunning) return;

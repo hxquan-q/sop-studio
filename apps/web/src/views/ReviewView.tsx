@@ -292,7 +292,7 @@ export function ReviewView() {
               <span className="mono">
                 {lastRelease.package.xlsx_filename}
               </span>
-              {lastRelease.package.sha256 ? <span className="mono">SHA-256 {lastRelease.package.sha256.slice(0, 12)}…</span> : null}
+              {lastRelease.package.sha256 ? <span className="mono"> · SHA-256 {lastRelease.package.sha256.slice(0, 12)}…</span> : null}
             </span>
             {lastRelease.package.download_url ? (
               <Button
@@ -350,7 +350,7 @@ export function ReviewView() {
               <Table.Head className="col-expand" aria-label="展开" />
               <Table.Head>工步</Table.Head>
               {GATES.map((g) => (
-                <Table.Head key={g.key} className="col-gate" title={g.label}>
+                <Table.Head key={g.key} className="col-gate">
                   {g.key}
                 </Table.Head>
               ))}
