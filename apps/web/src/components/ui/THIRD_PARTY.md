@@ -10,6 +10,7 @@ Agent UI vendor sources are adapted with app-relative imports, local tokens, and
 | `components/ai-elements/shimmer.tsx` | `packages/elements/src/shimmer.tsx` | Apache-2.0 |
 | `components/ai-elements/artifact.tsx` | `packages/elements/src/artifact.tsx` | Apache-2.0 |
 | `components/ai-elements/chain-of-thought.tsx` | `packages/elements/src/chain-of-thought.tsx` | Apache-2.0 |
+| `components/ai-elements/reasoning.tsx` | Adapted from `packages/elements/src/reasoning.tsx` | Apache-2.0 |
 | `components/ui/shadcn/button.tsx` | `packages/shadcn-ui/components/ui/button.tsx` | MIT |
 | `components/ui/shadcn/badge.tsx` | `packages/shadcn-ui/components/ui/badge.tsx` | MIT |
 | `components/ui/shadcn/collapsible.tsx` | `packages/shadcn-ui/components/ui/collapsible.tsx` | MIT |

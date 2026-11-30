@@ -30,7 +30,7 @@ export function Tool({ className, state = "pending", ...props }: ToolProps) {
   return <Collapsible data-tool-state={state} className={cn("rounded-md border bg-card", className)} {...props} />;
 }
 
-export function ToolHeader({ title, state, detail }: { title: string; state: ToolState; detail?: string }) {
+export function ToolHeader({ title, state, detail }: { title: ReactNode; state: ToolState; detail?: string }) {
   const Icon = stateIcon[state];
   return (
     <CollapsibleTrigger type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left">

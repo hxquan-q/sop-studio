@@ -451,6 +451,38 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
   };
   const opUrl = (jobId: string) => `/api/v1/jobs/${jobId}/operations/A06%E2%98%85`;
 
+  it("validates Agent stream jobs, messages, and context budget before opening SSE", async () => {
+    const app = await buildOrchestratorServer({ authToken: "agent-token" });
+    const unknown = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/missing/agent/stream",
+      headers,
+      payload: { message: "查询工序" },
+    });
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.json().code).toBe("JOB_NOT_FOUND");
+
+    await createJob(app, "job-agent-stream");
+    const empty = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-stream/agent/stream",
+      headers,
+      payload: { message: "  " },
+    });
+    expect(empty.statusCode).toBe(400);
+    expect(empty.json().code).toBe("INVALID_AGENT_MESSAGE");
+
+    const overBudget = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-stream/agent/stream",
+      headers,
+      payload: { message: "长".repeat(20_000) },
+    });
+    expect(overBudget.statusCode).toBe(422);
+    expect(overBudget.json().code).toBe("CONTEXT_BUDGET_EXCEEDED");
+    await app.close();
+  });
+
   it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {
     const ctx = { slice: SAMPLE_SLICE, op_name: "焊接抽头", instructions_text: "草稿" };
     expect(buildAuthorPrompt(ctx, ["Missing authorized driver bit 'T8'"])).toContain("Missing authorized driver bit 'T8'");

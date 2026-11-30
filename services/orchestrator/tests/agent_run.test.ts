@@ -1,0 +1,255 @@
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  SessionManager,
+  type AgentSessionEvent,
+} from "@earendil-works/pi-coding-agent";
+import {
+  AGENT_TOOL_NAMES,
+  createAgentTools,
+  createPiEventMapState,
+  enforceAgentToolAllowlist,
+  getOperation,
+  inspectBodies,
+  jobOverview,
+  listOperations,
+  mapPiEvent,
+  searchBom,
+} from "../src/agent_run";
+import type { StoredJobState, StoredOperationState } from "../src/server";
+
+const scratchDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of scratchDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function fixtureJob(): StoredJobState {
+  const operation = {
+    slice: {
+      op_code: "A06",
+      sheet_name: "装配",
+      is_critical_star: true,
+      channel: "cad_3d",
+      jig_codes: [],
+      active_parts: [{
+        part_code: "SCREW-1",
+        bom_name: "螺杆",
+        step_product_name: null,
+        material_tier: "exact",
+        bom_qty: 4,
+        station_qty: 2,
+        unit: "件",
+        occurrences: ["螺杆实体"],
+        synthesized_anchors_mm: [],
+      }],
+      historical_occurrences: [],
+      authorized_constraints: [],
+      allowed_warnings: [],
+      ambiguity_flag: false,
+      quality_flags: [],
+      slice_sha256: "slice",
+    },
+    candidate: {
+      instructions_text: "1、将螺杆装入。",
+      callouts: [],
+      active_bboxes_px: [],
+      has_section_cut: false,
+      vlm_clarity_passed: true,
+    },
+    scorecard: {
+      allPassed: true,
+      gates: {
+        G1: { passed: true, reasons: [] },
+        G2: { passed: true, reasons: [] },
+        G3: { passed: false, reasons: ["未检查"] },
+        G4: { passed: true, reasons: [] },
+      },
+    },
+    author: "agent",
+    generation: { state: "done" },
+    chat: [],
+    op_name: "装配螺杆",
+    routing: { std: "STD-1", tools: ["T1"], mutual_checks: [], self_checks: [], notes: [], params: [] },
+    routing_steps: ["按位置装入"],
+  } as unknown as StoredOperationState;
+  return {
+    job_id: "JOB-1",
+    product_code: "P-1",
+    bom_version: "V1",
+    operations: new Map([["A06", operation]]),
+    view_pngs: {},
+    audit: [],
+    updated_at: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+describe("Agent read-only job tools", () => {
+  it("summarizes the job and bounds filtered operation lists", () => {
+    const job = fixtureJob();
+    expect(jobOverview(job)).toMatchObject({
+      job_id: "JOB-1",
+      bom_version: "V1",
+      operation_count: 1,
+      critical_count: 1,
+      generated_count: 1,
+      signed_count: 0,
+    });
+    expect(listOperations(job, "critical")).toMatchObject([{ op_code: "A06", critical: true, gates_passed: 3, signed: false }]);
+    expect(listOperations(job, "unsigned")).toHaveLength(1);
+    expect(getOperation(job, "A06")).toMatchObject({
+      instructions_text: "1、将螺杆装入。",
+      active_parts: [{ part_code: "SCREW-1", qty: 2, occurrence_count: 1 }],
+      gates: { G3: { passed: false, reasons: ["未检查"] } },
+    });
+    expect(getOperation(job, "missing")).toBeNull();
+  });
+
+  it("searches distinct BOM parts and returns exact SolidCraft extents", () => {
+    const job = fixtureJob();
+    expect(searchBom(job, "螺杆")).toEqual([{
+      part_code: "SCREW-1",
+      name: "螺杆",
+      ops: [{ op_code: "A06", qty: 2, unit: "件" }],
+    }]);
+    expect(inspectBodies(job, null, {})).toMatchObject({ ok: false, summary: "该作业没有 SolidCraft 解析结果" });
+    expect(inspectBodies(job, [{
+      name: "螺杆实体",
+      bbox: { min: [1, 2, 3], max: [4, 6, 8] },
+    }], { part_code: "SCREW-1" })).toMatchObject({
+      count: 1,
+      bodies: [{ name: "螺杆实体", size_mm: [3, 4, 5] }],
+      union: { min: [1, 2, 3], max: [4, 6, 8], size: [3, 4, 5] },
+    });
+  });
+
+  it("stores revision and regeneration proposals without mutating operation content", async () => {
+    const job = fixtureJob();
+    const originalInstructions = job.operations.get("A06")!.candidate.instructions_text;
+    let persistCalls = 0;
+    const tools = createAgentTools(job, {
+      loadBodies: async () => null,
+      persist: () => { persistCalls += 1; },
+    });
+    const revision = tools.find((tool) => tool.name === "propose_revision") as unknown as {
+      execute: (id: string, params: { op_code: string; instructions_text: string; reason: string }) => Promise<{
+        details: { approval: { id: string; action: string; state: string } };
+      }>;
+    };
+    const revisionResult = await revision.execute("revision-call", {
+      op_code: "A06",
+      instructions_text: "1、补充螺杆锁紧力矩。",
+      reason: "明确锁紧要求",
+    });
+    expect(revisionResult.details.approval).toMatchObject({ action: "revise_instructions", state: "pending" });
+    expect(job.operations.get("A06")!.candidate.instructions_text).toBe(originalInstructions);
+
+    const regenerate = tools.find((tool) => tool.name === "propose_regenerate") as unknown as {
+      execute: (id: string, params: { op_code: string; reason: string }) => Promise<{
+        details: { approval: { id: string; action: string; state: string } };
+      }>;
+    };
+    const regenerateResult = await regenerate.execute("regenerate-call", {
+      op_code: "A06",
+      reason: "工艺内容需要重新生成",
+    });
+    expect(regenerateResult.details.approval).toMatchObject({ action: "regenerate", state: "pending" });
+    expect(job.operations.get("A06")!.generation).toEqual({ state: "done" });
+    expect(Object.keys(job.agent_proposals ?? {})).toHaveLength(2);
+    expect(persistCalls).toBe(2);
+  });
+
+  it("exposes exactly the custom allowlist to the active Pi session", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agent-run-test-"));
+    scratchDirs.push(cwd);
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir: getAgentDir(),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPrompt: "test",
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd,
+      noTools: "all",
+      tools: [...AGENT_TOOL_NAMES],
+      customTools: createAgentTools(fixtureJob(), { loadBodies: async () => null, persist: () => {} }),
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(cwd),
+    });
+    enforceAgentToolAllowlist(session);
+    expect(session.getActiveToolNames().sort()).toEqual([...AGENT_TOOL_NAMES].sort());
+  });
+});
+
+describe("mapPiEvent", () => {
+  it("maps thinking and text deltas into Agent events", () => {
+    let now = 1000;
+    const state = createPiEventMapState(() => now);
+    const event = (assistantMessageEvent: unknown) => ({
+      type: "message_update",
+      assistantMessageEvent,
+    }) as AgentSessionEvent;
+    expect(mapPiEvent(event({ type: "thinking_start", contentIndex: 0 }), state)).toEqual([]);
+    now = 1800;
+    expect(mapPiEvent(event({ type: "thinking_delta", contentIndex: 0, delta: "先核对工序" }), state)).toEqual([
+      { event: "reasoning_delta", data: { text: "先核对工序" } },
+    ]);
+    expect(mapPiEvent(event({ type: "thinking_end", contentIndex: 0 }), state)).toEqual([
+      { event: "reasoning_end", data: { ms: 800 } },
+    ]);
+    expect(mapPiEvent(event({ type: "text_delta", contentIndex: 0, delta: "工序 A06" }), state)).toEqual([
+      { event: "text_delta", data: { text: "工序 A06" } },
+    ]);
+  });
+
+  it("maps tool lifecycle and approval events with bounded output", () => {
+    let now = 250;
+    const state = createPiEventMapState(() => now);
+    expect(mapPiEvent({
+      type: "tool_execution_start",
+      toolCallId: "t1",
+      toolName: "get_operation",
+      args: { op_code: "A06" },
+    } as AgentSessionEvent, state)).toMatchObject([{
+      event: "tool_start",
+      data: { id: "t1", name: "get_operation", label: "查看工序详情", args: { op_code: "A06" } },
+    }]);
+    now = 500;
+    const mapped = mapPiEvent({
+      type: "tool_execution_end",
+      toolCallId: "t1",
+      toolName: "propose_revision",
+      isError: false,
+      durationMs: 250,
+      result: {
+        content: [{ type: "text", text: "已提出修订" }],
+        details: {
+          summary: "A06：补充扭矩说明",
+          data: { preview: "x".repeat(10000) },
+          approval: {
+            id: "p1",
+            action: "revise_instructions",
+            op_code: "A06",
+            payload: { instructions_text: "新文本" },
+            summary: "A06：补充扭矩说明",
+            state: "pending",
+            at: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      },
+    } as AgentSessionEvent, state);
+    expect(mapped.map((event) => event.event)).toEqual(["tool_end", "approval"]);
+    const data = mapped[0]!.data as { data: unknown };
+    expect(JSON.stringify(data.data).length).toBeLessThanOrEqual(4000);
+  });
+});

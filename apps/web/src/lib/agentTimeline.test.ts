@@ -184,6 +184,38 @@ describe("buildTimeline", () => {
     expect(items.slice(assignmentIndex + 1).map((item) => item.role)).toEqual(["user", "agent"]);
   });
 
+  it("interleaves Agent run turns after their send-time anchor", () => {
+    const items = buildTimeline(
+      context({
+        agentTurns: [
+          {
+            id: "run-user",
+            role: "user",
+            status: "done",
+            parts: [{ kind: "text", text: "A06 做什么？" }],
+            at: "2026-01-01T00:00:00.000Z",
+            afterItemId: "import_card",
+          },
+          {
+            id: "run-assistant",
+            role: "assistant",
+            status: "done",
+            parts: [{ kind: "text", text: "已查询工序。" }],
+            at: "2026-01-01T00:00:01.000Z",
+            afterItemId: "import_card",
+          },
+        ],
+      }),
+    );
+    const importIndex = items.findIndex((item) => item.id === "import_card");
+    expect(items.slice(importIndex, importIndex + 3).map((item) => item.id)).toEqual([
+      "import_card",
+      "run-user",
+      "run-assistant",
+    ]);
+    expect(items[importIndex + 2]?.agentTurn?.parts[0]).toEqual({ kind: "text", text: "已查询工序。" });
+  });
+
   it("folds consecutive successful sign transcript entries into a summary item", () => {
     const items = buildTimeline(
       context({

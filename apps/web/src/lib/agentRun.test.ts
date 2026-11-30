@@ -1,0 +1,87 @@
+import { describe, expect, it } from "vitest";
+import { applyAgentEvent, groupParts, type AgentRunTurn } from "./agentRun";
+
+function turn(): AgentRunTurn {
+  return { id: "run-1", role: "assistant", status: "running", parts: [] };
+}
+
+describe("applyAgentEvent", () => {
+  it("reduces streamed reasoning, text, tools and approvals into parts", () => {
+    let current = turn();
+    current = applyAgentEvent(current, { event: "reasoning_delta", data: { text: "先核对 " } });
+    current = applyAgentEvent(current, { event: "reasoning_delta", data: { text: "A06" } });
+    current = applyAgentEvent(current, { event: "reasoning_end", data: { ms: 1200 } });
+    current = applyAgentEvent(current, { event: "text_delta", data: { text: "工序有螺杆。" } });
+    current = applyAgentEvent(current, {
+      event: "tool_start",
+      data: { id: "tool-1", name: "get_operation", label: "查看工序详情", args: { op_code: "A06" } },
+    });
+    current = applyAgentEvent(current, {
+      event: "tool_end",
+      data: { id: "tool-1", ok: true, summary: "已读取 A06", data: { op_code: "A06" }, ms: 40 },
+    });
+    current = applyAgentEvent(current, {
+      event: "approval",
+      data: {
+        id: "proposal-1",
+        action: "revise_instructions",
+        op_code: "A06",
+        summary: "补充扭矩说明",
+        payload: { instructions_text: "新文本" },
+      },
+    });
+    current = applyAgentEvent(current, { event: "run_end", data: { ok: true, ms: 2000 } });
+
+    expect(current.status).toBe("done");
+    expect(current.parts).toEqual([
+      { kind: "reasoning", text: "先核对 A06", ms: 1200, streaming: false },
+      { kind: "text", text: "工序有螺杆。" },
+      {
+        kind: "tool",
+        id: "tool-1",
+        name: "get_operation",
+        label: "查看工序详情",
+        args: { op_code: "A06" },
+        state: "done",
+        summary: "已读取 A06",
+        data: { op_code: "A06" },
+        ms: 40,
+      },
+      {
+        kind: "approval",
+        id: "proposal-1",
+        action: "revise_instructions",
+        op_code: "A06",
+        summary: "补充扭矩说明",
+        payload: { instructions_text: "新文本" },
+        state: "pending",
+      },
+    ]);
+  });
+
+  it("records errors and closes any active reasoning part", () => {
+    const current = applyAgentEvent(
+      applyAgentEvent(turn(), { event: "reasoning_delta", data: { text: "正在思考" } }),
+      { event: "error", data: { code: "AGENT_UNAVAILABLE", message: "服务不可用" } },
+    );
+    expect(current.status).toBe("error");
+    expect(current.parts).toEqual([
+      { kind: "reasoning", text: "正在思考", streaming: false },
+      { kind: "text", text: "AGENT_UNAVAILABLE: 服务不可用" },
+    ]);
+  });
+});
+
+describe("groupParts", () => {
+  it("groups only consecutive tools into one activity group", () => {
+    const grouped = groupParts([
+      { kind: "text", text: "先查工序。" },
+      { kind: "tool", id: "t1", name: "get_operation", label: "查看工序", args: {}, state: "done" },
+      { kind: "tool", id: "t2", name: "inspect_bodies", label: "实体查询", args: {}, state: "done" },
+      { kind: "reasoning", text: "还需确认", streaming: true },
+      { kind: "tool", id: "t3", name: "search_bom", label: "搜索 BOM", args: {}, state: "running" },
+    ]);
+    expect(grouped.map((part) => part.kind)).toEqual(["text", "tool_group", "reasoning", "tool_group"]);
+    expect(grouped[1]).toMatchObject({ kind: "tool_group", tools: [{ id: "t1" }, { id: "t2" }] });
+  });
+});
