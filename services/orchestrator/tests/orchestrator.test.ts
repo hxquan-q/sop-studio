@@ -16,6 +16,7 @@ import {
   MasterScheduler,
   buildSolidCraftMcpArgs,
   createIsolatedPiWorkerConfig,
+  estimatePromptTokenCount,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
 import {
@@ -678,6 +679,20 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
   it("creates bounded strict-JSON highlight suggestions and reports per-operation failures", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
     await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const a06 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "A06")!;
+    a06.routing = {
+      std: "",
+      tools: [],
+      mutual_checks: ["互检确认抽头片位置"],
+      self_checks: ["自检确认零件贴合"],
+      notes: [],
+      params: ["参数符合工艺要求"],
+    };
+    store.save("job-highlight-suggestions", { ...stored, operations });
+    store.close();
     const calls: Array<{ opCode: string; system: string; prompt: string }> = [];
     let a06Calls = 0;
     const app = await buildOrchestratorServer({
@@ -703,6 +718,11 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(calls[0]?.prompt).toContain("SCREW");
     expect(calls[0]?.prompt).toContain("POST");
     expect(calls[0]?.system).toContain("不得选择外壳或盖板");
+    expect(calls[0]?.system).toContain("优先选择名称与工序步骤或检查中提到对象相符的候选零件");
+    expect(calls[0]?.prompt).toContain("互检确认抽头片位置");
+    expect(calls[0]?.prompt).toContain("自检确认零件贴合");
+    expect(calls[0]?.prompt).toContain("参数符合工艺要求");
+    expect(estimatePromptTokenCount(`${calls[0]?.system}\n${calls[0]?.prompt}`)).toBeLessThan(6000);
     expect(calls[0]?.prompt).not.toContain(highlightBomName);
     const stored = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-suggestions", headers });
     expect(stored.json().agent_proposals[0]).toMatchObject({

@@ -1988,7 +1988,7 @@ export async function buildOrchestratorServer(
     const proposals: AgentProposal[] = [];
     const failures: Array<{ op_code: string; code: string; message: string }> = [];
     const systemPrompt =
-      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 20 个候选编码。";
+      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。优先选择名称与工序步骤或检查中提到对象相符的候选零件；仅当文本明确要求时才包括其他候选。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 20 个候选编码。";
     const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
     const streaming = req.headers.accept?.includes("text/event-stream") ?? false;
     if (streaming) {
@@ -2047,17 +2047,31 @@ export async function buildOrchestratorServer(
         if (!candidates.length) {
           throw Object.assign(new Error("本工序没有可用的已安装实体候选"), { code: "NO_INSTALLED_CANDIDATES" });
         }
-        const prompt = [
-          `工序：${(operation.op_name ?? operation.slice.sheet_name).slice(0, 120)}`,
-          `工序号：${opCode}`,
-          `工艺标准：${(operation.routing?.std ?? "").slice(0, 200)}`,
-          `工艺步骤：${(operation.routing_steps ?? []).slice(0, 20).map((step) => step.slice(0, 200)).join("\n")}`,
-          `备注：${(operation.routing?.notes ?? []).slice(0, 12).map((note) => note.slice(0, 160)).join("\n")}`,
-          `可选的已安装零件：${JSON.stringify(candidates.map((part) => ({
-            part_code: part.part_code,
-            bom_name: part.bom_name.slice(0, 24),
-          })))}`,
-        ].join("\n");
+        const routing = operation.routing;
+        const candidateList = JSON.stringify(candidates.map((part) => [part.part_code, part.bom_name.slice(0, 24)]));
+        let maxItems = 12;
+        let maxChars = 160;
+        const buildPrompt = () => {
+          const list = (values: string[] | undefined) =>
+            (values ?? []).slice(0, maxItems).map((value) => value.slice(0, maxChars)).join("\n");
+          return [
+            `工序：${(operation.op_name ?? operation.slice.sheet_name).slice(0, 120)}`,
+            `工序号：${opCode}`,
+            `工艺标准：${(routing?.std ?? "").slice(0, 200)}`,
+            `工艺步骤：${list(operation.routing_steps)}`,
+            `互检要求：${list(routing?.mutual_checks)}`,
+            `自检要求：${list(routing?.self_checks)}`,
+            `工艺参数：${list(routing?.params)}`,
+            `备注：${list(routing?.notes)}`,
+            `可选的已安装零件（编码、名称）：${candidateList}`,
+          ].join("\n");
+        };
+        let prompt = buildPrompt();
+        while (estimatePromptTokenCount(systemPrompt + prompt) >= 6000 && (maxChars > 32 || maxItems > 1)) {
+          if (maxChars > 32) maxChars = Math.max(32, Math.floor(maxChars / 2));
+          else maxItems -= 1;
+          prompt = buildPrompt();
+        }
         if (estimatePromptTokenCount(systemPrompt + prompt) >= 6000) {
           throw Object.assign(new Error("高亮建议提示超过 6000 token 上限"), { code: "CONTEXT_BUDGET_EXCEEDED" });
         }
