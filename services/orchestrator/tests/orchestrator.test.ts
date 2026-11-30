@@ -544,6 +544,62 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
+  it("regenerates an already-generated and signed operation when its proposal is accepted", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    operation.signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    const originalCandidate = operation.candidate as Record<string, unknown>;
+    operation.candidate = { ...originalCandidate, instructions_text: "旧版作业指导。" };
+    store.save("job-agent-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "regenerate-proposal": {
+          id: "regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      agent: {
+        author: async () => GOOD_A06_TEXT,
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-regenerate/agent/proposals/regenerate-proposal/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const { op } = await getOp(app, "job-agent-regenerate");
+    expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
+    expect(op.signoff).toBeUndefined();
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {
     const ctx = { slice: SAMPLE_SLICE, op_name: "焊接抽头", instructions_text: "草稿" };
     expect(buildAuthorPrompt(ctx, ["Missing authorized driver bit 'T8'"])).toContain("Missing authorized driver bit 'T8'");

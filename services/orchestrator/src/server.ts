@@ -570,7 +570,7 @@ export async function buildOrchestratorServer(
       callouts: st.candidate.callouts,
     });
   const SKIP = Symbol("skip");
-  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string) => {
+  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string, force = false) => {
     const st = job.operations.get(opCode)!;
     const engineerEditedSinceRetry = () =>
       engineerOwned(st) && (retrySnapshot === undefined || generationInputSnapshot(st) !== retrySnapshot);
@@ -583,6 +583,7 @@ export async function buildOrchestratorServer(
           st.routing,
           draft.instructions_text,
           processSpecSources(job.operations, opCode),
+          force ? randomUUID() : undefined,
         ]),
       )
       .digest("hex");
@@ -2038,8 +2039,10 @@ export async function buildOrchestratorServer(
       }
       proposal.state = "accepted";
       updateStoredApprovalPart(job, proposal);
+      op.signoff = undefined;
+      const retrySnapshot = generationInputSnapshot(op);
       persist(job);
-      await generateOperation(job, proposal.op_code);
+      await generateOperation(job, proposal.op_code, retrySnapshot, true);
       return { proposal, operation: job.operations.get(proposal.op_code) };
     },
   );
