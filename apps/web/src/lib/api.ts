@@ -436,7 +436,7 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
     const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
       ...init,
       headers: {
-        "content-type": "application/json",
+        ...(init.body == null ? {} : { "content-type": "application/json" }),
         ...endpoint.headers,
         ...(init.headers ?? {}),
       },

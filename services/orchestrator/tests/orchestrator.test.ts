@@ -769,6 +769,14 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     });
     expect(started.statusCode).toBe(200);
     const ingestId = started.json().ingest_id as string;
+    const jsonDelete = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/ingest/${ingestId}`,
+      headers: { ...headers, "content-type": "application/json" },
+    });
+    expect(jsonDelete.statusCode).toBe(400);
+    expect(jsonDelete.json().code).toBe("FST_ERR_CTP_EMPTY_JSON_BODY");
+
     const abortSpy = vi.spyOn(AbortController.prototype, "abort");
 
     const cancelled = await app.inject({ method: "DELETE", url: `/api/v1/ingest/${ingestId}`, headers });
