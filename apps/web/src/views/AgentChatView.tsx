@@ -497,7 +497,7 @@ export function AgentChatView() {
     }
 
     pipelineState.say(value);
-    if (!pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
+    if (!workbench.job && !pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
       await startImport();
       return;
     }
@@ -717,6 +717,9 @@ export function AgentChatView() {
               aria-current={entry.job_id === jobId ? "page" : undefined}
               onClick={() => {
                 useAgentPipelineStore.getState().reset();
+                setAttachments([]);
+                setProductCode("");
+                setBomVersion("");
                 void loadJob(entry.job_id);
               }}
             >
