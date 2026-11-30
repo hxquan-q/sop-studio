@@ -284,6 +284,22 @@ function highlightRenderStateForJob(job: JobDetail | null) {
   if (!job) return renderState;
   for (const proposal of job.agent_proposals ?? []) {
     if (proposal.action !== "highlight_parts" || proposal.state !== "accepted") continue;
+    const operation = job.operations.find((item) => item.slice.op_code === proposal.op_code);
+    const currentParts = operation?.highlight_parts ?? [];
+    const proposalParts = proposal.payload.parts;
+    if (!currentParts.length || !Array.isArray(proposalParts)) continue;
+    const proposalPartCodes = proposalParts.flatMap((part) =>
+      typeof part === "object" && part !== null && "part_code" in part && typeof part.part_code === "string"
+        ? [part.part_code]
+        : [],
+    );
+    const currentPartCodes = new Set(currentParts.map((part) => part.part_code));
+    if (
+      proposalPartCodes.length !== proposalParts.length ||
+      currentPartCodes.size !== currentParts.length ||
+      proposalPartCodes.length !== currentParts.length ||
+      !proposalPartCodes.every((partCode) => currentPartCodes.has(partCode))
+    ) continue;
     const status = job.view_render_status?.[proposal.op_code];
     if (status?.status === "rendering") renderState.set(proposal.id, { renderStatus: "rendering" });
     if (status?.status === "failed") {
