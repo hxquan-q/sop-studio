@@ -11,7 +11,7 @@ import {
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
 import { agentWelcomeText } from "../lib/agentWelcome";
-import { parseCommand } from "../lib/agentCommands";
+import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
 import { deriveStageSuggestions, type StageSuggestion } from "../lib/agentSuggestions";
 import { classifySlot } from "../lib/agentFileSlots";
@@ -765,7 +765,7 @@ export function AgentChatView() {
       return;
     }
 
-    if (command.type === "reply" && currentWorkbench.job && value !== "下载 XLSX") {
+    if (command.type === "reply" && currentWorkbench.job && !isExplicitCommand(value)) {
       const mentionedCode = value.match(/@([^\s]+)/u)?.[1]?.replace(/[.,，。；;!?！？]+$/u, "");
       const opCode = currentWorkbench.job.operations.find(
         (operation) => operation.slice.op_code === mentionedCode,
@@ -778,6 +778,12 @@ export function AgentChatView() {
       return;
     }
 
+    if (command.type === "reply" && isExplicitCommand(value)) {
+      pipelineState.say(value);
+      pipelineState.reply(command.text);
+      return;
+    }
+
     pipelineState.say(value, command.type === "sign" ? "sign" : undefined);
     if (!currentWorkbench.job && !pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
       await startImport();
@@ -785,7 +791,7 @@ export function AgentChatView() {
     }
 
     try {
-      if (value === "下载 XLSX") {
+      if (command.type === "download" || value === "下载 XLSX") {
         await downloadReleasedPackage();
         return;
       }
@@ -823,6 +829,9 @@ export function AgentChatView() {
           );
           return;
         }
+        case "download":
+          await downloadReleasedPackage();
+          return;
         case "revise":
           await pipelineState.revise(command.opCode, command.text);
           pipelineState.reply(`已向 ${command.opCode} 的 Agent 发送修订意见。`);
