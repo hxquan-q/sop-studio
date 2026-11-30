@@ -136,11 +136,16 @@ describe("Agent read-only job tools", () => {
       name: "螺杆",
       ops: [{ op_code: "A06", qty: 2, unit: "件" }],
     }]);
-    expect(inspectBodies(job, null, {})).toMatchObject({ ok: false, summary: "该作业没有 SolidCraft 解析结果" });
+    expect(inspectBodies(job, null, {})).toMatchObject({
+      ok: false,
+      summary: "该作业没有 SolidCraft 解析结果",
+      solidcraft_count: 0,
+    });
     expect(inspectBodies(job, [{
       name: "螺杆实体",
       bbox: { min: [1, 2, 3], max: [4, 6, 8] },
     }], { part_code: "SCREW-1" })).toMatchObject({
+      solidcraft_count: 1,
       count: 1,
       bodies: [{ name: "螺杆实体", size_mm: [3, 4, 5] }],
       union: { min: [1, 2, 3], max: [4, 6, 8], size: [3, 4, 5] },
@@ -190,13 +195,15 @@ describe("Agent read-only job tools", () => {
     const a10Bodies = inspectBodies(job, bodies, { op_code: "A10-1" });
     expect(a10Bodies).toMatchObject({
       ok: true,
+      solidcraft_count: 2,
       count: 1,
       bodies: [{ name: "螺杆实体", size_mm: [10, 10, 10] }],
     });
     expect(a10Bodies).not.toHaveProperty("installed_count");
     expect(inspectBodies(job, bodies, { op_code: "A06" })).toMatchObject({
       ok: true,
-      summary: "本工序无物料，0 个实体；已有安装实体 1 个",
+      summary: "SolidCraft 解析共 2 个实体；本工序无物料，0 个实体；已有安装实体 1 个",
+      solidcraft_count: 2,
       count: 0,
       installed_count: 1,
       installed_bodies: [{ name: "Housing_Base" }],

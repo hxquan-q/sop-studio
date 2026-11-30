@@ -347,7 +347,9 @@ export function inspectBodies(
   bodies: EvalBody[] | null,
   options: { part_code?: string; op_code?: string },
 ) {
-  if (!bodies?.length) return { ok: false, summary: "该作业没有 SolidCraft 解析结果", count: 0, bodies: [], union: null };
+  if (!bodies?.length) {
+    return { ok: false, summary: "该作业没有 SolidCraft 解析结果", solidcraft_count: 0, count: 0, bodies: [], union: null };
+  }
   const operation = options.op_code ? job.operations.get(options.op_code) : undefined;
   const names = options.op_code
     ? new Set(operation?.slice.active_parts.flatMap((part) => part.occurrences) ?? [])
@@ -373,8 +375,9 @@ export function inspectBodies(
   return {
     ok: true,
     summary: reportInstalled
-      ? `本工序无物料，${matched.length} 个实体；已有安装实体 ${installed.length} 个`
+      ? `SolidCraft 解析共 ${bodies.length} 个实体；本工序无物料，${matched.length} 个实体；已有安装实体 ${installed.length} 个`
       : `匹配到 ${matched.length} 个实体`,
+    solidcraft_count: bodies.length,
     count: matched.length,
     ...(reportInstalled
       ? {
@@ -465,7 +468,7 @@ export function createAgentTools(
     defineTool({
       name: "inspect_bodies",
       label: TOOL_LABEL.inspect_bodies,
-      description: "查询 SolidCraft 解析的实体边界框，可按物料编码或工序筛选。",
+      description: "查询 SolidCraft 解析实体总数及边界框；count 是筛选匹配数，solidcraft_count 是解析总数。",
       parameters: Type.Object({
         part_code: Type.Optional(Type.String()),
         op_code: Type.Optional(Type.String()),
