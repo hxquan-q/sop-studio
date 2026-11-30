@@ -572,8 +572,19 @@ describe("planOperationView", () => {
     const selected = selectProcessCalloutClusters(clusters, 3, 5);
 
     expect(selected.map(({ id }) => id)).toEqual([
-      "A-large", "B-large", "C-large", "A-second", "C-second",
+      "A-large", "C-large", "B-large", "A-second", "C-second",
     ]);
+  });
+
+  it("does not spend another slot on a part already covered by a mixed cluster", () => {
+    const clusters = [
+      { id: "mixed", count: 8, partCounts: new Map([[0, 5], [1, 3]]) },
+      { id: "next-largest", count: 4, partCounts: new Map([[0, 4]]) },
+      { id: "part-1-redundant", count: 3, partCounts: new Map([[1, 3]]) },
+    ];
+    const selected = selectProcessCalloutClusters(clusters, 2, 2);
+
+    expect(selected.map(({ id }) => id)).toEqual(["mixed", "next-largest"]);
   });
 
   it("numbers up to 20 occurrence clusters with no crossings", () => {
