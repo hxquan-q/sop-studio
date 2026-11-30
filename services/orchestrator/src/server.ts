@@ -424,21 +424,25 @@ export async function buildOrchestratorServer(
       console.error(`Failed to persist ${context} for job ${job.job_id}:`, err);
     }
   };
-  const startViewRenders = (job: StoredJobState, plan: ViewRenderPlan, opCodes: string[]) => {
+  const startViewRenders = (
+    job: StoredJobState,
+    plan: ViewRenderPlan,
+    opCodes: string[],
+  ): Map<string, Promise<string>> => {
     const selectedViews = new Map(
       opCodes.flatMap((opCode) => {
         const view = plan.views[opCode];
         return view?.highlight.length ? [[opCode, view] as const] : [];
       }),
     );
-    if (!selectedViews.size) return;
+    if (!selectedViews.size) return new Map();
     if (!fs.existsSync(plan.stp_path)) {
       console.error(`Cannot render station views for ${job.job_id}: STEP file is missing: ${plan.stp_path}`);
-      return;
+      return new Map();
     }
     if (!ingestCfg) {
       console.error(`Cannot render station views for ${job.job_id}: ingest configuration is unavailable`);
-      return;
+      return new Map();
     }
     let renders: Map<string, Promise<string>>;
     try {
@@ -452,7 +456,7 @@ export async function buildOrchestratorServer(
       );
     } catch (err) {
       console.error(`Failed to start station view renders for ${job.job_id}:`, err);
-      return;
+      return new Map();
     }
     const jobViews = new Map(job.views ?? []);
     for (const [opCode, render] of renders) {
@@ -468,6 +472,7 @@ export async function buildOrchestratorServer(
       );
     }
     job.views = jobViews;
+    return renders;
   };
   for (const persisted of store?.loadAll() ?? []) {
     const job = restoreJob(persisted as PersistedJob);
@@ -1855,6 +1860,30 @@ export async function buildOrchestratorServer(
             }),
           ),
         );
+        const plannedViewCodes = Object.keys(job.view_plan?.views ?? {});
+        const retryCodes = plannedViewCodes.filter((opCode) => !viewPngs.get(opCode));
+        if (retryCodes.length && job.view_plan) {
+          const retryRenders = startViewRenders(job, job.view_plan, retryCodes);
+          const retryPngs = await Promise.all(
+            retryCodes.map(async (opCode) => {
+              const render = retryRenders.get(opCode) ?? job.views?.get(opCode);
+              if (!render) return [opCode, undefined] as const;
+              try {
+                const png = await render;
+                return [opCode, fs.existsSync(png) ? png : undefined] as const;
+              } catch {
+                return [opCode, undefined] as const;
+              }
+            }),
+          );
+          for (const [opCode, png] of retryPngs) {
+            viewPngs.set(opCode, png);
+          }
+          const failedCodes = retryCodes.filter((opCode) => !viewPngs.get(opCode));
+          if (failedCodes.length) {
+            return reply.code(409).send({ error: "VIEW_RENDER_FAILED", op_codes: failedCodes });
+          }
+        }
         await exportWorkbook(
           ingestCfg,
           {

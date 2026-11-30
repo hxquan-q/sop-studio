@@ -49,7 +49,7 @@ const authHeaders = { authorization: "Bearer view-test-token" };
 const tempDirs: string[] = [];
 const renderCalls: Array<{ outPath: string; highlight: string[]; hidden?: string[] }> = [];
 const exportedRequests: ExportRequest[] = [];
-let failOperationCode: string | undefined;
+const failuresRemaining = new Map<string, number>();
 let renderFailure: Error | undefined;
 
 function makeTempDir(): string {
@@ -146,7 +146,7 @@ async function exportJob(app: Awaited<ReturnType<typeof buildOrchestratorServer>
 beforeEach(() => {
   renderCalls.length = 0;
   exportedRequests.length = 0;
-  failOperationCode = undefined;
+  failuresRemaining.clear();
   renderFailure = undefined;
   mocks.execFile.mockReset();
   mocks.exportWorkbook.mockReset();
@@ -166,7 +166,9 @@ beforeEach(() => {
       hidden: script.commands.find((command) => command.command === "browser.visibility")?.params.items,
     });
     const opCode = renderCalls.at(-1)?.highlight[0]?.replace("body-", "");
-    if (opCode === failOperationCode) {
+    const failures = failuresRemaining.get(opCode ?? "") ?? 0;
+    if (failures > 0) {
+      failuresRemaining.set(opCode!, failures - 1);
       queueMicrotask(() => callback(renderFailure ?? new Error("synthetic view render failure"), "", ""));
     } else {
       fs.writeFileSync(outPath, "synthetic png");
@@ -225,11 +227,11 @@ describe("operation view render recovery", () => {
     }
   });
 
-  it("logs a failed render and exports the backdrop for that operation only", async () => {
+  it("retries a failed planned render once and exports its view", async () => {
     const dataDir = makeTempDir();
     const plan = makePlan(dataDir);
     seedJob(dataDir, plan);
-    failOperationCode = "OP-200";
+    failuresRemaining.set("OP-200", 1);
     const renderError = (renderFailure = new Error("synthetic view render failure"));
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const app = await buildOrchestratorServer({
@@ -243,18 +245,36 @@ describe("operation view render recovery", () => {
       expect(response.statusCode).toBe(200);
       expect(log).toHaveBeenCalledWith(expect.stringContaining("OP-200"), renderError);
       const exported = exportedRequests[0]!;
-      expect(exported.backdrop_png).toBe(path.join(dataDir, "backdrop.png"));
-      const renderedByOperation = new Map(
-        renderCalls.map((call) => [call.highlight[0]!.replace("body-", ""), call.outPath]),
+      const op200Renders = renderCalls.filter((call) => call.highlight[0] === "body-OP-200");
+      expect(op200Renders).toHaveLength(2);
+      expect(exported.operations.find((op) => op.op_code === "OP-200")?.view_png).toBe(
+        op200Renders[1]?.outPath,
       );
-      expect(exported.operations.map((op) => [op.op_code, op.view_png])).toEqual([
-        ["OP-100", renderedByOperation.get("OP-100")],
-        ["OP-200", undefined],
-        ["OP-300", renderedByOperation.get("OP-300")],
-      ]);
+      expect(fs.existsSync(op200Renders[1]!.outPath)).toBe(true);
     } finally {
       await app.close();
       log.mockRestore();
+    }
+  });
+
+  it("returns VIEW_RENDER_FAILED without exporting when a retry still fails", async () => {
+    const dataDir = makeTempDir();
+    const plan = makePlan(dataDir);
+    seedJob(dataDir, plan);
+    failuresRemaining.set("OP-200", 2);
+    const app = await buildOrchestratorServer({
+      authToken: "view-test-token",
+      dataDir,
+      ingest: makeIngestConfig(dataDir),
+    });
+
+    try {
+      const response = await exportJob(app);
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "VIEW_RENDER_FAILED", op_codes: ["OP-200"] });
+      expect(exportedRequests).toEqual([]);
+    } finally {
+      await app.close();
     }
   });
 
