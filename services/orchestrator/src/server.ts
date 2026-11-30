@@ -1562,11 +1562,19 @@ export async function buildOrchestratorServer(
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
     const render = job.views?.get(req.params.opCode);
+    const plannedView = job.view_plan?.views[req.params.opCode];
+    const expectsStationView = Boolean(plannedView && (plannedView.highlight.length > 0 || plannedView.callouts.length > 0));
     let png: string | undefined;
     try {
-      png = render ? await render : job.backdrop_png;
+      png = render ? await render : expectsStationView ? undefined : job.backdrop_png;
     } catch {
+      if (expectsStationView) {
+        return reply.code(503).send({ error: "VIEW_RENDER_FAILED", code: "VIEW_RENDER_FAILED" });
+      }
       png = job.backdrop_png;
+    }
+    if (expectsStationView && !png) {
+      return reply.code(503).send({ error: "VIEW_RENDER_FAILED", code: "VIEW_RENDER_FAILED" });
     }
     if (!png) {
       return reply.code(404).send({ error: "VIEW_NOT_FOUND" });

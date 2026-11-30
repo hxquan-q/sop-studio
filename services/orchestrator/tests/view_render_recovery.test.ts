@@ -278,7 +278,7 @@ describe("operation view render recovery", () => {
     }
   });
 
-  it("serves the backdrop when an operation view render rejects", async () => {
+  it("returns a render failure instead of the backdrop when a station view render rejects", async () => {
     const dataDir = makeTempDir();
     const plan = makePlan(dataDir);
     seedJob(dataDir, plan);
@@ -296,8 +296,8 @@ describe("operation view render recovery", () => {
         url: "/api/v1/jobs/job-view-recovery/operations/OP-200/view",
         headers: authHeaders,
       });
-      expect(response.statusCode).toBe(200);
-      expect(response.payload).toBe("synthetic png backdrop.png");
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toMatchObject({ error: "VIEW_RENDER_FAILED" });
     } finally {
       await app.close();
       log.mockRestore();
