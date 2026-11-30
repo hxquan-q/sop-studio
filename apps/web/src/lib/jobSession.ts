@@ -7,13 +7,15 @@ function storageOrNull(): Storage | null {
 export function readCurrentJobId(): string | null {
   try {
     const value = storageOrNull()?.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
+    let legacy: string | null = null;
+    if (typeof localStorage !== "undefined") {
+      legacy = localStorage.getItem(CURRENT_JOB_STORAGE_KEY)?.trim() || null;
+      if (legacy) localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
+    }
     if (value) return value;
-    if (typeof localStorage === "undefined") return null;
-    const legacy = localStorage.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
     if (!legacy) return null;
     try {
       storageOrNull()?.setItem(CURRENT_JOB_STORAGE_KEY, legacy);
-      localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
     } catch {
     }
     return legacy;
@@ -25,7 +27,9 @@ export function readCurrentJobId(): string | null {
 export function writeCurrentJobId(jobId: string): void {
   try {
     const value = jobId.trim();
-    if (value) storageOrNull()?.setItem(CURRENT_JOB_STORAGE_KEY, value);
+    if (!value) return;
+    storageOrNull()?.setItem(CURRENT_JOB_STORAGE_KEY, value);
+    if (typeof localStorage !== "undefined") localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
   } catch {
   }
 }
@@ -33,6 +37,7 @@ export function writeCurrentJobId(jobId: string): void {
 export function clearCurrentJobId(): void {
   try {
     storageOrNull()?.removeItem(CURRENT_JOB_STORAGE_KEY);
+    if (typeof localStorage !== "undefined") localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
   } catch {
   }
 }

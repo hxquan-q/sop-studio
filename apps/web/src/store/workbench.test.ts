@@ -89,6 +89,14 @@ describe("workbench job session persistence", () => {
     expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
   });
 
+  it("drops the obsolete cross-tab key even when this tab already has a job", () => {
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, "CURRENT-JOB");
+    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, "OBSOLETE-JOB");
+
+    expect(readCurrentJobId()).toBe("CURRENT-JOB");
+    expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
+  });
+
   it("persists a successfully opened job in tab-scoped storage", async () => {
     mockFetch();
     await useWorkbenchStore.getState().boot();
