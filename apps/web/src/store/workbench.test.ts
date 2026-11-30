@@ -55,15 +55,17 @@ function mockFetch(jobStatus = 200) {
 describe("workbench job session persistence", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     resetStore();
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it("restores the current job after browser refresh", async () => {
-    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
     const fetchMock = mockFetch();
 
     await useWorkbenchStore.getState().boot();
@@ -76,17 +78,19 @@ describe("workbench job session persistence", () => {
     );
   });
 
-  it("persists a successfully opened job", async () => {
+  it("persists a successfully opened job in tab-scoped storage", async () => {
     mockFetch();
     await useWorkbenchStore.getState().boot();
 
     await useWorkbenchStore.getState().loadJob(jobPayload.job_id);
 
     expect(readCurrentJobId()).toBe(jobPayload.job_id);
+    expect(sessionStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBe(jobPayload.job_id);
+    expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
   });
 
   it("forgets the saved job when the server no longer has it", async () => {
-    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
     mockFetch(404);
 
     await useWorkbenchStore.getState().boot();

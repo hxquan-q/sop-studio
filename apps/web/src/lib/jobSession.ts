@@ -1,7 +1,7 @@
 export const CURRENT_JOB_STORAGE_KEY = "sop-studio.current-job";
 
 function storageOrNull(): Storage | null {
-  return typeof localStorage === "undefined" ? null : localStorage;
+  return typeof sessionStorage === "undefined" ? null : sessionStorage;
 }
 
 export function readCurrentJobId(): string | null {
