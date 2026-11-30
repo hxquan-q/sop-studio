@@ -63,6 +63,13 @@ export type AgentRunPartGroup =
 
 export function applyAgentEvent(turn: AgentRunTurn, event: AgentSseEvent): AgentRunTurn {
   const parts = [...turn.parts];
+  const closeParts = (markToolsStopped: boolean) => parts.map((part) => {
+    if (part.kind === "reasoning") return { ...part, streaming: false };
+    if (markToolsStopped && part.kind === "tool" && part.state === "running") {
+      return { ...part, state: "error" as const, summary: "已停止" };
+    }
+    return part;
+  });
   switch (event.event) {
     case "run_start":
       return { ...turn, status: "running" };
@@ -128,14 +135,14 @@ export function applyAgentEvent(turn: AgentRunTurn, event: AgentSseEvent): Agent
       return {
         ...turn,
         status: event.data.ok ? "done" : "error",
-        parts: parts.map((part) => part.kind === "reasoning" ? { ...part, streaming: false } : part),
+        parts: closeParts(!event.data.ok),
       };
     case "error":
       parts.push({ kind: "text", text: `${event.data.code}: ${event.data.message}` });
       return {
         ...turn,
         status: "error",
-        parts: parts.map((part) => part.kind === "reasoning" ? { ...part, streaming: false } : part),
+        parts: closeParts(true),
       };
   }
 }

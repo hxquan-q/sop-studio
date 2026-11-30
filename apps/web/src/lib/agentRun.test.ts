@@ -69,14 +69,35 @@ describe("applyAgentEvent", () => {
 
   it("records errors and closes any active reasoning part", () => {
     const current = applyAgentEvent(
-      applyAgentEvent(turn(), { event: "reasoning_delta", data: { text: "正在思考" } }),
+      applyAgentEvent(
+        applyAgentEvent(turn(), { event: "reasoning_delta", data: { text: "正在思考" } }),
+        { event: "tool_start", data: { id: "tool-1", name: "get_operation", label: "查看工序", args: {} } },
+      ),
       { event: "error", data: { code: "AGENT_UNAVAILABLE", message: "服务不可用" } },
     );
     expect(current.status).toBe("error");
     expect(current.parts).toEqual([
       { kind: "reasoning", text: "正在思考", streaming: false },
+      {
+        kind: "tool",
+        id: "tool-1",
+        name: "get_operation",
+        label: "查看工序",
+        args: {},
+        state: "error",
+        summary: "已停止",
+      },
       { kind: "text", text: "AGENT_UNAVAILABLE: 服务不可用" },
     ]);
+  });
+
+  it("marks running tools stopped when a run ends unsuccessfully", () => {
+    const started = applyAgentEvent(turn(), {
+      event: "tool_start",
+      data: { id: "tool-1", name: "inspect_bodies", label: "实体查询", args: {} },
+    });
+    const stopped = applyAgentEvent(started, { event: "run_end", data: { ok: false, ms: 1 } });
+    expect(stopped.parts[0]).toMatchObject({ kind: "tool", state: "error", summary: "已停止" });
   });
 });
 

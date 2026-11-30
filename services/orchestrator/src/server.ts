@@ -1976,7 +1976,7 @@ export async function buildOrchestratorServer(
           if (part.kind === "reasoning") part.streaming = false;
           if (part.kind === "tool" && part.state === "running") {
             part.state = "error";
-            part.summary = "运行已中止";
+            part.summary = "已停止";
           }
         }
       }
