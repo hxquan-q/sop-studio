@@ -570,6 +570,43 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     await app.close();
   });
 
+  it("clears a failed generation blocker when an engineer saves and signs instructions", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-edit-"));
+    const agent: StepAgent = {
+      author: async () => {
+        throw new Error("synthetic generation failure");
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-failed-edit");
+
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-failed-edit/generate", headers })).json())
+      .toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-edit")).op.generation.state).toBe("failed"),
+    );
+    expect((await getOp(app, "job-failed-edit")).job.blockers).toContain("A06★: agent generation failed");
+
+    const edited = await app.inject({
+      method: "PATCH",
+      url: opUrl("job-failed-edit"),
+      headers,
+      payload: { instructions_text: GOOD_A06_TEXT },
+    });
+    expect(edited.statusCode).toBe(200);
+
+    const signed = await app.inject({
+      method: "POST",
+      url: `${opUrl("job-failed-edit")}/signoff`,
+      headers,
+      payload: { process_engineer: "张工", quality_engineer: "李工" },
+    });
+    expect(signed.statusCode).toBe(200);
+    expect((await getOp(app, "job-failed-edit")).job.blockers).not.toContain("A06★: agent generation failed");
+    await app.close();
+  });
+
   it("lets an engineer edit made during generation win and marks interrupted generation as failed", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
     let release!: () => void;
