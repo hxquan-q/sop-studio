@@ -346,16 +346,16 @@ export function processViewProbeTargets(
     const radius = bodyBacked ? CALLOUT_CLUSTER_RADIUS_PX : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
     for (const point of part.anchors_mm ?? []) {
       const pointOnScreen = project(point);
-      const cluster = clusters.find((item) =>
-        Math.hypot(item.anchor[0] - pointOnScreen[0], item.anchor[1] - pointOnScreen[1]) <
-        Math.min(item.radius, radius),
-      );
       const proxyBody = view.anchor_proxies?.find((proxy) =>
         proxy.anchor_mm.every((coordinate, axis) => coordinate === point[axis]),
       )?.body;
+      const cluster = clusters.find((item) =>
+        (item.proxy_body ?? undefined) === proxyBody &&
+        Math.hypot(item.anchor[0] - pointOnScreen[0], item.anchor[1] - pointOnScreen[1]) <
+        Math.min(item.radius, radius),
+      );
       if (cluster) {
         cluster.radius = Math.min(cluster.radius, radius);
-        cluster.proxy_body ??= proxyBody;
       } else {
         clusters.push({ anchor: pointOnScreen, point, radius, ...(proxyBody ? { proxy_body: proxyBody } : {}) });
       }

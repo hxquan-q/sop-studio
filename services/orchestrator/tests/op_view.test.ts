@@ -47,6 +47,40 @@ describe("planOperationView", () => {
       .toMatchObject({ kind: "anchor", proxy_body: "supportSmall" });
   });
 
+  it("keeps each probe anchor paired with its own supporting-body proxy", () => {
+    const bodies = [
+      { name: "Housing", bbox: { min: [-100, -100, -100] as [number, number, number], max: [100, 100, 100] as [number, number, number] } },
+      { name: "supportA", bbox: { min: [-0.5, -0.5, -0.5] as [number, number, number], max: [0.5, 0.5, 0.5] as [number, number, number] } },
+      { name: "supportB", bbox: { min: [4.5, -0.5, -0.5] as [number, number, number], max: [5.5, 0.5, 0.5] as [number, number, number] } },
+    ];
+    const part = {
+      part_code: "SCREW",
+      bom_name: "Screw",
+      occurrences: [],
+      anchors_mm: [[0, 0, 0], [5, 0, 0]] as [number, number, number][],
+    };
+    const view = planOperationView(
+      bodies,
+      { active_parts: [], historical_occurrences: ["Housing", "supportA", "supportB"] },
+      [800, 600],
+      [part],
+      "positive-z",
+      true,
+      new Set(["Housing"]),
+    );
+
+    expect(view.anchor_proxies).toEqual([
+      { anchor_mm: [0, 0, 0], body: "supportA" },
+      { anchor_mm: [5, 0, 0], body: "supportB" },
+    ]);
+    expect(processViewProbeTargets(view, [800, 600], bodies, [part])
+      .filter((target) => target.kind === "anchor"))
+      .toEqual([
+        { kind: "anchor", point: [0, 0, 0], proxy_body: "supportA" },
+        { kind: "anchor", point: [5, 0, 0], proxy_body: "supportB" },
+      ]);
+  });
+
   it("lays out twenty scattered anchors with no crossings or box overlaps", () => {
     const coords: Array<[number, number]> = [
       [310, 220], [295, 640], [330, 410], [280, 260], [340, 580],
