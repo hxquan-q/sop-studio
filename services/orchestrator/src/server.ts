@@ -1927,7 +1927,7 @@ export async function buildOrchestratorServer(
     const proposals: AgentProposal[] = [];
     const failures: Array<{ op_code: string; code: string; message: string }> = [];
     const systemPrompt =
-      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 8 个候选编码。";
+      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 20 个候选编码。";
     const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
 
     for (const opCode of codes) {
@@ -2000,7 +2000,7 @@ export async function buildOrchestratorServer(
           if (answer === undefined) throw lastError ?? new Error("没有可用的 step_chat 模型");
         }
         const parsed = z.object({
-          part_codes: z.array(z.string().trim().min(1)).min(1).max(8),
+          part_codes: z.array(z.string().trim().min(1)).min(1).max(20),
           reason: z.string().trim().min(1).max(500),
         }).strict().safeParse(extractJsonObject(answer));
         if (!parsed.success) throw Object.assign(new Error("模型输出不符合高亮建议 JSON 格式"), { code: "INVALID_SUGGESTION_JSON" });

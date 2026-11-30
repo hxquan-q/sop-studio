@@ -109,9 +109,9 @@ export function resolveHighlightParts(
   if (operation.slice.active_parts.length > 0) {
     return { ok: false, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY", message: "只有无物料工序可以设置实体高亮" };
   }
-  if (!Array.isArray(partCodes) || partCodes.length < 1 || partCodes.length > 8 ||
+  if (!Array.isArray(partCodes) || partCodes.length < 1 || partCodes.length > 20 ||
       partCodes.some((code) => typeof code !== "string" || !code.trim())) {
-    return { ok: false, code: "INVALID_HIGHLIGHT_PARTS", message: "高亮零件必须是 1 至 8 个有效物料编码" };
+    return { ok: false, code: "INVALID_HIGHLIGHT_PARTS", message: "高亮零件必须是 1 至 20 个有效物料编码" };
   }
   const codes = partCodes as string[];
   if (new Set(codes).size !== codes.length) {

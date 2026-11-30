@@ -544,7 +544,7 @@ export function createAgentTools(
       description: "为没有当前物料的工序提交已安装实体高亮建议，不会改变工序物料或数量；必须只选择历史已安装的实体。",
       parameters: Type.Object({
         op_code: Type.String(),
-        part_codes: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
+        part_codes: Type.Array(Type.String(), { minItems: 1, maxItems: 20 }),
         reason: Type.String(),
       }),
       async execute(_id, params) {

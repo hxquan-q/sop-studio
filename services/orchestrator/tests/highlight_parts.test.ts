@@ -18,7 +18,7 @@ function operation(
 }
 
 function fixture() {
-  const parts = Array.from({ length: 9 }, (_, index) => ({
+  const parts = Array.from({ length: 20 }, (_, index) => ({
     part_code: `P${index + 1}`,
     bom_name: `零件${index + 1}`,
     occurrences: [`body-${index + 1}`],
@@ -31,7 +31,7 @@ function fixture() {
     ]),
   } as unknown as StoredJobState;
   const bodies = [
-    ...parts.slice(0, 8).map((part, index) => ({
+    ...parts.map((part, index) => ({
       name: `body-${index + 1}`,
       bbox: {
         min: [index * 20, index * 20, index * 20] as [number, number, number],
@@ -112,9 +112,20 @@ describe("process-only highlight candidates", () => {
     const { job, bodies } = fixture();
     expect(resolveHighlightParts(job, "OP-1", ["P1"], bodies).ok).toBe(false);
     expect(resolveHighlightParts(job, "T01", ["P1", "P1"], bodies).ok).toBe(false);
-    expect(resolveHighlightParts(job, "T01", Array.from({ length: 9 }, (_, i) => `P${i + 1}`), bodies).ok).toBe(false);
+    expect(resolveHighlightParts(job, "T01", Array.from({ length: 21 }, (_, i) => `P${i + 1}`), bodies).ok).toBe(false);
     expect(resolveHighlightParts(job, "T01", ["P9"], bodies).ok).toBe(false);
     expect(resolveHighlightParts(job, "T01", ["UNKNOWN"], bodies).ok).toBe(false);
+  });
+
+  it("accepts twenty installed codes", () => {
+    const { job, parts, bodies } = fixture();
+    const priorOperation = job.operations.get("OP-1")!;
+    priorOperation.slice.active_parts = parts as unknown as typeof priorOperation.slice.active_parts;
+    job.operations.get("T01")!.slice.historical_occurrences = bodies.map((body) => body.name);
+    const result = resolveHighlightParts(job, "T01", parts.map((part) => part.part_code), bodies);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.parts).toHaveLength(20);
   });
 
   it("resolves valid codes to the exact installed body occurrences", () => {
