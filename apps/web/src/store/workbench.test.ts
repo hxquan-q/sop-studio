@@ -89,6 +89,19 @@ describe("workbench job session persistence", () => {
     expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
   });
 
+  it("opens the job even when storage rejects the write", async () => {
+    mockFetch();
+    await useWorkbenchStore.getState().boot();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    });
+
+    await useWorkbenchStore.getState().loadJob(jobPayload.job_id);
+
+    expect(useWorkbenchStore.getState().job?.job_id).toBe(jobPayload.job_id);
+    expect(useWorkbenchStore.getState().error).toBeNull();
+  });
+
   it("forgets the saved job when the server no longer has it", async () => {
     sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
     mockFetch(404);

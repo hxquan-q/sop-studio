@@ -5,17 +5,25 @@ function storageOrNull(): Storage | null {
 }
 
 export function readCurrentJobId(): string | null {
-  const value = storageOrNull()?.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
-  return value ? value : null;
+  try {
+    const value = storageOrNull()?.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
+    return value ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 export function writeCurrentJobId(jobId: string): void {
-  const storage = storageOrNull();
-  if (!storage) return;
-  const value = jobId.trim();
-  if (value) storage.setItem(CURRENT_JOB_STORAGE_KEY, value);
+  try {
+    const value = jobId.trim();
+    if (value) storageOrNull()?.setItem(CURRENT_JOB_STORAGE_KEY, value);
+  } catch {
+  }
 }
 
 export function clearCurrentJobId(): void {
-  storageOrNull()?.removeItem(CURRENT_JOB_STORAGE_KEY);
+  try {
+    storageOrNull()?.removeItem(CURRENT_JOB_STORAGE_KEY);
+  } catch {
+  }
 }
