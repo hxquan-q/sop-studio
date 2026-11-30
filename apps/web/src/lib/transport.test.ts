@@ -72,6 +72,87 @@ describe("RuntimeTransport dual-mode resolution (M0)", () => {
     ).rejects.toThrow(/Invalid sidecar auth token/i);
   });
 
+  it("retries sidecar endpoint discovery until the port is reported", async () => {
+    const win: WindowLike = {
+      location: { protocol: "http:", host: "tauri.localhost" },
+      __TAURI_INTERNALS__: {},
+    };
+    const notReady = new Error("sop-orchestrator did not report a port yet");
+    let calls = 0;
+    let elapsedMs = 0;
+
+    const endpoint = await createTransport(
+      win,
+      async () => {
+        calls += 1;
+        if (calls <= 2) throw notReady;
+        return { port: 49215, token: "a1b2c3d4e5f60718" };
+      },
+      {
+        retryIntervalMs: 250,
+        timeoutMs: 30_000,
+        sleep: async (ms) => {
+          elapsedMs += ms;
+        },
+        now: () => elapsedMs,
+      },
+    );
+
+    expect(calls).toBe(3);
+    expect(elapsedMs).toBe(500);
+    expect(endpoint.mode).toBe("tauri-offline");
+    expect(endpoint.httpBase).toBe("http://127.0.0.1:49215/api/v1");
+  });
+
+  it("rejects with the last not-ready error after the retry timeout", async () => {
+    const win: WindowLike = {
+      location: { protocol: "http:", host: "tauri.localhost" },
+      __TAURI_INTERNALS__: {},
+    };
+    const notReady = new Error("sop-orchestrator did not report a port yet");
+    let calls = 0;
+    let elapsedMs = 0;
+
+    await expect(
+      createTransport(
+        win,
+        async () => {
+          calls += 1;
+          throw notReady;
+        },
+        {
+          retryIntervalMs: 250,
+          timeoutMs: 500,
+          sleep: async (ms) => {
+            elapsedMs += ms;
+          },
+          now: () => elapsedMs,
+        },
+      ),
+    ).rejects.toBe(notReady);
+
+    expect(calls).toBe(3);
+    expect(elapsedMs).toBe(500);
+  });
+
+  it("does not retry sidecar endpoint errors other than not-ready", async () => {
+    const win: WindowLike = {
+      location: { protocol: "http:", host: "tauri.localhost" },
+      __TAURI_INTERNALS__: {},
+    };
+    const failure = new Error("permission denied");
+    let calls = 0;
+
+    await expect(
+      createTransport(win, async () => {
+        calls += 1;
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+
+    expect(calls).toBe(1);
+  });
+
   it("enforces Tauri v2 JS vs Rust sidecar path rule and blocks path traversal", () => {
     expect(resolveSidecarCommandTarget("solidcraft-cli", "js")).toBe("binaries/solidcraft-cli");
     expect(resolveSidecarCommandTarget("solidcraft-cli", "rust")).toBe("solidcraft-cli");
