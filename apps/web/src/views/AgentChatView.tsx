@@ -716,10 +716,11 @@ export function AgentChatView() {
               key={entry.job_id}
               aria-current={entry.job_id === jobId ? "page" : undefined}
               onClick={() => {
-                useAgentPipelineStore.getState().reset();
                 setAttachments([]);
                 setProductCode("");
                 setBomVersion("");
+                if (entry.job_id === jobId) return;
+                useAgentPipelineStore.getState().reset();
                 void loadJob(entry.job_id);
               }}
             >
