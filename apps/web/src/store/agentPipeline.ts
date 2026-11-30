@@ -582,7 +582,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
         }));
         const currentWorkbench = useWorkbenchStore.getState();
         if (currentWorkbench.jobId === jobId) await currentWorkbench.refreshJob();
-      }).catch((error) => {
+      }).catch(async (error) => {
         set((state) => ({
           agentTurnsByJob: {
             ...state.agentTurnsByJob,
@@ -595,6 +595,8 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
             ),
           },
         }));
+        const currentWorkbench = useWorkbenchStore.getState();
+        if (currentWorkbench.jobId === jobId) await currentWorkbench.refreshJob().catch(() => {});
       });
     }
   },

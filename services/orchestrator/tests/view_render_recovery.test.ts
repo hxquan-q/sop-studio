@@ -298,6 +298,16 @@ describe("operation view render recovery", () => {
       });
       expect(response.statusCode).toBe(503);
       expect(response.json()).toMatchObject({ error: "VIEW_RENDER_FAILED" });
+
+      const job = await app.inject({
+        method: "GET",
+        url: "/api/v1/jobs/job-view-recovery",
+        headers: authHeaders,
+      });
+      expect(job.json().view_render_status["OP-200"]).toEqual({
+        status: "failed",
+        error: "synthetic view render failure",
+      });
     } finally {
       await app.close();
       log.mockRestore();

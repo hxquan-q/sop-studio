@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { AgentProposal, IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
-import type { AgentRunPart, AgentRunTurn } from "../lib/agentRun";
+import type { AgentRunPart } from "../lib/agentRun";
 import { agentWelcomeText } from "../lib/agentWelcome";
 import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
@@ -94,8 +94,6 @@ const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
   done: "完成",
   failed: "失败",
 };
-
-const EMPTY_AGENT_TURNS: AgentRunTurn[] = [];
 
 const STAGE_SHORT_LABEL: Record<StageId, string> = {
   import: "导入",
@@ -281,6 +279,20 @@ function proposalApprovalPart(
   };
 }
 
+function highlightRenderStateForJob(job: JobDetail | null) {
+  const renderState = new Map<string, { renderStatus: "rendering" | "failed"; error?: string }>();
+  if (!job) return renderState;
+  for (const proposal of job.agent_proposals ?? []) {
+    if (proposal.action !== "highlight_parts" || proposal.state !== "accepted") continue;
+    const status = job.view_render_status?.[proposal.op_code];
+    if (status?.status === "rendering") renderState.set(proposal.id, { renderStatus: "rendering" });
+    if (status?.status === "failed") {
+      renderState.set(proposal.id, { renderStatus: "failed", error: status.error });
+    }
+  }
+  return renderState;
+}
+
 export function AssignmentTask({
   jobId,
   isConfirmStage,
@@ -305,10 +317,7 @@ export function AssignmentTask({
   const highlightProposals = job?.agent_proposals?.filter(
     (proposal) => proposal.action === "highlight_parts",
   ) ?? [];
-  const jobAgentTurns = useAgentPipelineStore((state) => state.agentTurnsByJob[job?.job_id ?? ""] ?? EMPTY_AGENT_TURNS);
-  const highlightRenderState = new Map(jobAgentTurns.flatMap((turn) => turn.parts)
-    .filter((part): part is Extract<AgentRunPart, { kind: "approval" }> => part.kind === "approval")
-    .map((part) => [part.id, { renderStatus: part.render_status, error: part.error }] as const));
+  const highlightRenderState = highlightRenderStateForJob(job);
   const highlightOperations = job
     ? job.operations
       .filter((operation) => operation.slice.active_parts.length === 0)
@@ -623,9 +632,7 @@ export function AgentChatView() {
 
   const job = workbench.job;
   const agentTurns = job ? pipeline.agentTurnsByJob[job.job_id] ?? [] : [];
-  const highlightRenderState = new Map(agentTurns.flatMap((turn) => turn.parts)
-    .filter((part): part is Extract<AgentRunPart, { kind: "approval" }> => part.kind === "approval")
-    .map((part) => [part.id, { renderStatus: part.render_status, error: part.error }] as const));
+  const highlightRenderState = highlightRenderStateForJob(job);
   const selectedHighlightProgress = job ? pipeline.highlightSuggestionsProgress[job.job_id] : undefined;
   const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
   useEffect(() => {

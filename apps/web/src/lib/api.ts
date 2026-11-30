@@ -274,6 +274,10 @@ export interface JobDetail {
   audit: AuditEvent[];
   agent_chat?: StoredAgentChatTurn[];
   agent_proposals?: AgentProposal[];
+  view_render_status?: Record<string, {
+    status: "pending" | "rendering" | "ready" | "failed";
+    error?: string;
+  }>;
 }
 
 export interface JobSummary {

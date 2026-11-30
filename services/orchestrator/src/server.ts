@@ -164,6 +164,7 @@ export interface StoredJobState {
   views?: Map<string, Promise<string>>;
   /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
   view_pngs: Record<string, string>;
+  view_render_errors?: Record<string, string>;
   view_plan?: ViewRenderPlan;
   eval_path?: string;
   xlsx_path?: string;
@@ -358,10 +359,28 @@ function restoreJob(persisted: PersistedJob): StoredJobState {
     ...persisted,
     operations,
     view_pngs,
+    view_render_errors: { ...(persisted.view_render_errors ?? {}) },
     views,
     audit: persisted.audit ?? [],
     updated_at: persisted.updated_at ?? new Date().toISOString(),
   };
+}
+
+function operationViewRenderStatus(job: StoredJobState): Record<string, {
+  status: "pending" | "rendering" | "ready" | "failed";
+  error?: string;
+}> {
+  return Object.fromEntries(
+    Object.entries(job.view_plan?.views ?? {})
+      .filter(([, view]) => view.highlight.length > 0 || view.callouts.length > 0)
+      .map(([opCode]) => {
+        if (job.view_pngs[opCode]) return [opCode, { status: "ready" as const }];
+        const error = job.view_render_errors?.[opCode];
+        if (error) return [opCode, { status: "failed" as const, error }];
+        if (job.views?.has(opCode)) return [opCode, { status: "rendering" as const }];
+        return [opCode, { status: "pending" as const }];
+      }),
+  );
 }
 
 export function createViewRenderPlan(
@@ -485,12 +504,23 @@ export async function buildOrchestratorServer(
       }),
     );
     if (!selectedViews.size) return new Map();
+    job.view_render_errors = { ...(job.view_render_errors ?? {}) };
+    for (const opCode of selectedViews.keys()) delete job.view_render_errors[opCode];
+    const markRenderStartFailure = (error: string) => {
+      job.view_render_errors = {
+        ...(job.view_render_errors ?? {}),
+        ...Object.fromEntries([...selectedViews.keys()].map((opCode) => [opCode, error])),
+      };
+      persistInBackground(job, "failed to start station view renders");
+    };
     if (!fs.existsSync(plan.stp_path)) {
       console.error(`Cannot render station views for ${job.job_id}: STEP file is missing: ${plan.stp_path}`);
+      markRenderStartFailure(`STEP file is missing: ${plan.stp_path}`);
       return new Map();
     }
     if (!ingestCfg) {
       console.error(`Cannot render station views for ${job.job_id}: ingest configuration is unavailable`);
+      markRenderStartFailure("Ingest configuration is unavailable");
       return new Map();
     }
     let renders: Map<string, Promise<string>>;
@@ -505,6 +535,7 @@ export async function buildOrchestratorServer(
       );
     } catch (err) {
       console.error(`Failed to start station view renders for ${job.job_id}:`, err);
+      markRenderStartFailure(err instanceof Error ? err.message : String(err));
       return new Map();
     }
     const jobViews = new Map(job.views ?? []);
@@ -513,10 +544,18 @@ export async function buildOrchestratorServer(
       void render.then(
         (png) => {
           job.view_pngs[opCode] = png;
+          const errors = { ...(job.view_render_errors ?? {}) };
+          delete errors[opCode];
+          job.view_render_errors = errors;
           persistInBackground(job, `rendered view ${opCode}`);
         },
         (err) => {
           console.error(`Failed to render station view ${job.job_id}/${opCode}:`, err);
+          job.view_render_errors = {
+            ...(job.view_render_errors ?? {}),
+            [opCode]: err instanceof Error ? err.message : String(err),
+          };
+          persistInBackground(job, `failed to render view ${opCode}`);
         },
       );
     }
@@ -749,6 +788,7 @@ export async function buildOrchestratorServer(
       ...meta,
       operations: opMap,
       view_pngs: {},
+      view_render_errors: {},
       audit: [],
       updated_at: new Date().toISOString(),
     };
@@ -1554,6 +1594,7 @@ export async function buildOrchestratorServer(
       audit: job.audit,
       agent_chat: job.agent_chat ?? [],
       agent_proposals: Object.values(job.agent_proposals ?? {}),
+      view_render_status: operationViewRenderStatus(job),
     };
   });
 
