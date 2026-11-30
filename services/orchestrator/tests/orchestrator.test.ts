@@ -784,6 +784,24 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(repeated.json()).toEqual({ ingest_id: ingestId, state: "cancelled" });
     expect(abortSpy).toHaveBeenCalledTimes(1);
 
+    const assignCancelled = await app.inject({
+      method: "POST",
+      url: `/api/v1/ingest/${ingestId}/assign-materials`,
+      headers,
+      payload: { routing_steps: [] },
+    });
+    expect(assignCancelled.statusCode).toBe(409);
+    expect(assignCancelled.json()).toEqual({ error: "INGEST_CANCELLED" });
+
+    const confirmCancelled = await app.inject({
+      method: "POST",
+      url: `/api/v1/ingest/${ingestId}/confirm`,
+      headers,
+      payload: { job_id: "cancelled-job", routing_steps: [] },
+    });
+    expect(confirmCancelled.statusCode).toBe(409);
+    expect(confirmCancelled.json()).toEqual({ error: "INGEST_CANCELLED" });
+
     abortSpy.mockRestore();
     await app.close();
   });

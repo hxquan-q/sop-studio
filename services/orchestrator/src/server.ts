@@ -1064,6 +1064,9 @@ export async function buildOrchestratorServer(
         if (!record) {
           return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
         }
+        if (record.cancelled) {
+          return reply.code(409).send({ error: "INGEST_CANCELLED" });
+        }
         const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
         if (!parsed.success) {
           return reply
@@ -1095,6 +1098,9 @@ export async function buildOrchestratorServer(
         const record = ingests.get(req.params.ingestId);
         if (!record) {
           return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+        }
+        if (record.cancelled) {
+          return reply.code(409).send({ error: "INGEST_CANCELLED" });
         }
         const jobId = (req.body.job_id ?? "").trim();
         const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
