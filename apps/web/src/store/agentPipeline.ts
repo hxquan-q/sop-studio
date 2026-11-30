@@ -254,9 +254,9 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   },
 
   setSigner: (pe, qe) => {
-    const signer = { pe: pe.trim(), qe: qe.trim() };
+    const signer = { pe, qe };
     try {
-      localStorage.setItem(SIGNER_STORAGE_KEY, JSON.stringify(signer));
+      localStorage.setItem(SIGNER_STORAGE_KEY, JSON.stringify({ pe: pe.trim(), qe: qe.trim() }));
     } catch {
     }
     set({ signer });

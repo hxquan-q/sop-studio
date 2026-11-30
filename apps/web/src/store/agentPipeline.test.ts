@@ -299,10 +299,11 @@ describe("agent pipeline store", () => {
   it("persists signer identity and uses it for approve", async () => {
     const { requests } = createHarness();
     useWorkbenchStore.setState({ jobId: "ZX-1149-V1.01", job: jobDetail() });
-    useAgentPipelineStore.getState().setSigner("张工", "李工");
+    useAgentPipelineStore.getState().setSigner(" 张工 ", " 李工 ");
 
     await useAgentPipelineStore.getState().approve("OP10", "检查依据");
 
+    expect(useAgentPipelineStore.getState().signer).toEqual({ pe: " 张工 ", qe: " 李工 " });
     const signoffRequest = requests.find((request) => request.url.endsWith("/operations/OP10/signoff"));
     expect(JSON.parse(String(signoffRequest?.init?.body))).toEqual({
       process_engineer: "张工",
