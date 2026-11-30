@@ -166,23 +166,25 @@ export type ResolveModelCandidates = () => Promise<
   Array<{ model: SessionModel; runtime: ModelRuntime; thinkingLevel?: ThinkingLevel }>
 >;
 
-/// 按候选顺序调用模型；主模型失败且尚未触发中止时自动回退到下一个备用模型。
-export async function promptWithCandidates(
+/// 按候选顺序调用模型；主模型失败或输出未通过校验且尚未流式输出时自动回退到下一个备用模型。
+export async function promptWithCandidates<T = string>(
   systemPrompt: string,
   prompt: string,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
   opts: Omit<PromptOnceOptions, "model" | "modelRuntime"> = {},
-): Promise<string> {
+  parse?: (reply: string) => T,
+): Promise<T> {
   const candidates = (await resolveCandidates?.()) ?? [];
+  const finalize = (reply: string): T => (parse ? parse(reply) : (reply as unknown as T));
   if (candidates.length === 0) {
-    return promptOnce(systemPrompt, prompt, scratchDir, opts);
+    return finalize(await promptOnce(systemPrompt, prompt, scratchDir, opts));
   }
   let lastErr: unknown;
   for (const candidate of candidates) {
     let emitted = false;
     try {
-      return await promptOnce(systemPrompt, prompt, scratchDir, {
+      const reply = await promptOnce(systemPrompt, prompt, scratchDir, {
         ...opts,
         model: candidate.model,
         modelRuntime: candidate.runtime,
@@ -194,6 +196,7 @@ export async function promptWithCandidates(
             }
           : undefined,
       });
+      return finalize(reply);
     } catch (err) {
       if (opts.signal?.aborted || emitted) throw err;
       lastErr = err;
@@ -208,8 +211,14 @@ async function parseChunk(
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
 ): Promise<RoutingStep[]> {
-  const reply = await promptWithCandidates(SYSTEM_PROMPT, chunkPrompt(chunk), scratchDir, resolveCandidates);
-  return z.array(RoutingStepSchema).parse(extractJsonArray(reply));
+  return promptWithCandidates(
+    SYSTEM_PROMPT,
+    chunkPrompt(chunk),
+    scratchDir,
+    resolveCandidates,
+    {},
+    (reply) => z.array(RoutingStepSchema).parse(extractJsonArray(reply)),
+  );
 }
 
 /// A row group split across two chunks yields the same op_code twice; its lists are concatenated.

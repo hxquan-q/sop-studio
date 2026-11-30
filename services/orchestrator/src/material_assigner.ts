@@ -66,13 +66,14 @@ export async function suggestMaterialOps(
   resolveCandidates?: ResolveModelCandidates,
 ): Promise<MaterialAssignment[]> {
   fs.mkdirSync(scratchDir, { recursive: true });
-  const reply = await promptWithCandidates(
+  const parsed = await promptWithCandidates(
     SYSTEM_PROMPT,
     assignPrompt(materials, steps),
     scratchDir,
     resolveCandidates,
+    {},
+    (reply) => z.array(AssignmentSchema).parse(extractJsonArray(reply)),
   );
-  const parsed = z.array(AssignmentSchema).parse(extractJsonArray(reply));
   const codes = new Set(materials.map((m) => m.code));
   const ops = new Set(steps.map((s) => s.op_code));
   const seen = new Set<string>();
