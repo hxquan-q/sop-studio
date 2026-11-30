@@ -518,6 +518,9 @@ export async function buildOrchestratorServer(
         st.candidate.instructions_text = result.output.instructions_text;
         st.author = "agent";
         st.signoff = undefined;
+        st.slice.quality_flags = st.slice.quality_flags.filter(
+          (flag) => flag !== "MANUAL_EDIT_GUARDRAIL_FAIL",
+        );
         rescore(job);
         st.generation = { state: "done", attempts: result.attempts };
       }

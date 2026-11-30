@@ -659,6 +659,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
 
     const result = await getOp(app, "job-failed-blank");
     expect(result.op.generation.state).toBe("failed");
+    expect(result.op.slice.quality_flags).toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
     expect(result.job.blockers).toContain("A06★: agent generation failed");
 
     shouldFail = false;
@@ -673,6 +674,8 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     );
     const regenerated = await getOp(app, "job-failed-blank");
     expect(regenerated.op.author).toBe("agent");
+    expect(regenerated.op.slice.quality_flags).not.toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
+    expect(regenerated.job.blockers.join(" ")).not.toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
     expect(regenerated.job.blockers).not.toContain("A06★: agent generation failed");
     await app.close();
   });
