@@ -18,7 +18,7 @@ export type AgentCommand =
   | { type: "revise"; opCode: string; text: string }
   | { type: "reply"; text: string };
 
-const OP_CODE = "([A-Za-z]{1,4}\\d+(?:[-.]\\d+)*)";
+const OP_CODE = "([A-Za-z]{1,4}\\d+[A-Za-z0-9.-]*)";
 
 function waitingFor(stage: StageId): string {
   switch (stage) {

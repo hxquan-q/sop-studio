@@ -50,9 +50,11 @@ describe("parseCommand", () => {
         { opCode: "P02", signed: false },
         { opCode: "T04-1", signed: false },
         { opCode: "PA04", signed: false },
+        { opCode: "OP10A", signed: false },
       ],
     });
     expect(parseCommand("签署 P02", routingOperations)).toEqual({ type: "sign", opCode: "P02" });
+    expect(parseCommand("签署 OP10A", routingOperations)).toEqual({ type: "sign", opCode: "OP10A" });
     expect(parseCommand("@T04-1 加一步复核", routingOperations)).toEqual({
       type: "revise",
       opCode: "T04-1",
