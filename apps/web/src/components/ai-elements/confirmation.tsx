@@ -26,7 +26,15 @@ export function Confirmation({
       <div className="agent-run-confirmation-heading">
         <strong>{part.summary}</strong>
         <span className="agent-run-confirmation-state">
-          {part.state === "pending" ? "待审批" : part.state === "accepted" ? "已采纳" : part.state === "rejected" ? "已拒绝" : "已过期"}
+          {part.render_status === "rendering"
+            ? "渲染中"
+            : part.render_status === "failed"
+              ? "失败"
+              : part.state === "pending"
+                ? "待审批"
+                : part.state === "accepted"
+                  ? "已采纳"
+                  : part.state === "rejected" ? "已拒绝" : "已过期"}
         </span>
       </div>
       {part.error ? <p className="agent-run-confirmation-error" role="status">{part.error}</p> : null}

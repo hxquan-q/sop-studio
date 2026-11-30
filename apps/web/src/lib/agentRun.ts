@@ -45,6 +45,7 @@ export type AgentRunPart =
       summary: string;
       payload: Record<string, unknown>;
       state: "pending" | "accepted" | "rejected" | "stale";
+      render_status?: "rendering" | "failed";
       error?: string;
     };
 
