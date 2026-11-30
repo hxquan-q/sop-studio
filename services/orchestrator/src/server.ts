@@ -1513,7 +1513,12 @@ export async function buildOrchestratorServer(
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
     const render = job.views?.get(req.params.opCode);
-    const png = render ? await render : job.backdrop_png;
+    let png: string | undefined;
+    try {
+      png = render ? await render : job.backdrop_png;
+    } catch {
+      png = job.backdrop_png;
+    }
     if (!png) {
       return reply.code(404).send({ error: "VIEW_NOT_FOUND" });
     }
