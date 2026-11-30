@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import type { AgentRunPart } from "../../lib/agentRun";
 import { Button } from "../ui/shadcn/button";
 
@@ -11,15 +12,25 @@ export function Confirmation({
   onReject,
 }: {
   part: ApprovalPart;
-  onAccept: () => void;
-  onReject: () => void;
+  onAccept: () => void | Promise<void>;
+  onReject: () => void | Promise<void>;
 }) {
+  const [requestInFlight, setRequestInFlight] = useState(false);
   const oldText = part.payload.old_instructions_text;
   const newText = part.payload.instructions_text;
   const canShowDiff = typeof oldText === "string" || typeof newText === "string";
   const highlightParts = part.action === "highlight_parts" && Array.isArray(part.payload.parts)
     ? part.payload.parts.filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object")
     : [];
+  const runAction = async (action: () => void | Promise<void>) => {
+    if (requestInFlight) return;
+    setRequestInFlight(true);
+    try {
+      await action();
+    } finally {
+      setRequestInFlight(false);
+    }
+  };
 
   return (
     <section className="agent-run-confirmation" aria-label="Agent 建议审批">
@@ -73,8 +84,8 @@ export function Confirmation({
       )}
       {part.state === "pending" ? (
         <div className="agent-run-confirmation-actions">
-          <Button type="button" size="sm" onClick={onAccept}>采纳</Button>
-          <Button type="button" size="sm" variant="outline" onClick={onReject}>拒绝</Button>
+          <Button type="button" size="sm" disabled={requestInFlight} onClick={() => void runAction(onAccept)}>采纳</Button>
+          <Button type="button" size="sm" variant="outline" disabled={requestInFlight} onClick={() => void runAction(onReject)}>拒绝</Button>
         </div>
       ) : null}
     </section>

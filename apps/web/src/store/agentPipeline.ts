@@ -208,7 +208,7 @@ function storedAgentTurn(turn: StoredAgentChatTurn): AgentRunTurn {
 function updateProposalPart(
   turns: AgentRunTurn[],
   proposalId: string,
-  state: "accepted" | "rejected" | "stale",
+  state: "pending" | "accepted" | "rejected" | "stale",
   error?: string,
   renderStatus?: "rendering" | "failed",
 ): AgentRunTurn[] {
@@ -539,6 +539,25 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
         highlightRenderOpCode = result.proposal.op_code;
       }
     } catch (error) {
+      if (error instanceof ApiError && error.code === "PROPOSAL_NOT_PENDING") {
+        const refreshedJob = await getWorkbenchApi().getJob(jobId);
+        const workbench = useWorkbenchStore.getState();
+        if (workbench.jobId === jobId) useWorkbenchStore.setState({ job: refreshedJob });
+        const actual = refreshedJob.agent_proposals?.find((proposal) => proposal.id === proposalId);
+        if (actual && ["pending", "accepted", "rejected", "stale"].includes(actual.state)) {
+          set((state) => ({
+            agentTurnsByJob: {
+              ...state.agentTurnsByJob,
+              [jobId]: updateProposalPart(
+                state.agentTurnsByJob[jobId] ?? [],
+                proposalId,
+                actual.state as "pending" | "accepted" | "rejected" | "stale",
+              ),
+            },
+          }));
+        }
+        return;
+      }
       if (error instanceof ApiError && error.code === "PROPOSAL_STALE") {
         set((state) => ({
           agentTurnsByJob: {

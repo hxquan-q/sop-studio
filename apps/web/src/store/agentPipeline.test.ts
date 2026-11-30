@@ -206,6 +206,9 @@ function createHarness() {
     if (url === "/api/v1/jobs/ZX-1149-V1.01/agent/proposals/proposal-stale/accept" && method === "POST") {
       return jsonResponse({ code: "PROPOSAL_STALE", error: "PROPOSAL_STALE" }, 409);
     }
+    if (url === "/api/v1/jobs/ZX-1149-V1.01/agent/proposals/proposal-not-pending/accept" && method === "POST") {
+      return jsonResponse({ code: "PROPOSAL_NOT_PENDING", error: "PROPOSAL_NOT_PENDING" }, 409);
+    }
     if (url === "/api/v1/jobs/ZX-1149-V1.01" && method === "GET") {
       return jsonResponse(currentJob);
     }
@@ -228,7 +231,7 @@ function createHarness() {
     chatStream: null,
   });
 
-  return { requests, fetchMock };
+  return { requests, fetchMock, setCurrentJob: (job: JobDetail) => { currentJob = job; } };
 }
 
 describe("agent pipeline store", () => {
@@ -529,6 +532,50 @@ describe("agent pipeline store", () => {
       state: "stale",
       error: "作业内容已更新，此提案已过期，请重新向 Agent 提出修改。",
     });
+  });
+
+  it("refreshes the job and applies the actual status after a proposal is no longer pending", async () => {
+    const { requests, setCurrentJob } = createHarness();
+    const jobId = "ZX-1149-V1.01";
+    const proposal = {
+      id: "proposal-not-pending",
+      action: "revise_instructions",
+      op_code: "OP10",
+      payload: { instructions_text: "Already decided" },
+      summary: "Revise operation",
+      state: "rejected",
+      at: "2026-01-01T00:00:00.000Z",
+    };
+    const job = { ...jobDetail(), agent_proposals: [proposal] } as unknown as JobDetail;
+    setCurrentJob(job);
+    useWorkbenchStore.setState({ jobId, job });
+    useAgentPipelineStore.setState({
+      agentTurnsByJob: {
+        [jobId]: [{
+          id: "run-not-pending",
+          role: "assistant",
+          status: "done",
+          parts: [{
+            kind: "approval",
+            id: proposal.id,
+            action: "revise_instructions",
+            op_code: "OP10",
+            summary: proposal.summary,
+            payload: proposal.payload,
+            state: "pending",
+          }],
+        }],
+      },
+    });
+
+    await useAgentPipelineStore.getState().acceptAgentProposal(jobId, proposal.id);
+
+    expect(requests.some((request) => request.url === `/api/v1/jobs/${jobId}`)).toBe(true);
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).toMatchObject({
+      kind: "approval",
+      state: "rejected",
+    });
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).not.toHaveProperty("error");
   });
 
   it("does not patch instructions when the latest proposal is already current", async () => {

@@ -427,9 +427,9 @@ export function AssignmentTask({
                   highlightRenderState.get(proposal.id)?.renderStatus,
                   highlightRenderState.get(proposal.id)?.error,
                 )}
-                onAccept={() => void useAgentPipelineStore.getState().acceptAgentProposal(job!.job_id, proposal.id)
+                onAccept={() => useAgentPipelineStore.getState().acceptAgentProposal(job!.job_id, proposal.id)
                   .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
-                onReject={() => void useAgentPipelineStore.getState().rejectAgentProposal(job!.job_id, proposal.id)
+                onReject={() => useAgentPipelineStore.getState().rejectAgentProposal(job!.job_id, proposal.id)
                   .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
               />
             ))}
@@ -1122,12 +1122,12 @@ export function AgentChatView() {
           onSelectOperation={selectOperation}
           onAcceptProposal={(proposalId) => {
             if (!job) return;
-            void useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposalId)
+            return useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposalId)
               .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
           }}
           onRejectProposal={(proposalId) => {
             if (!job) return;
-            void useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposalId)
+            return useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposalId)
               .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
           }}
         />
@@ -1494,9 +1494,9 @@ export function AgentChatView() {
                                   highlightRenderState.get(proposal.id)?.renderStatus,
                                   highlightRenderState.get(proposal.id)?.error,
                                 )}
-                                onAccept={() => void useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposal.id)
+                                onAccept={() => useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposal.id)
                                   .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
-                                onReject={() => void useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposal.id)
+                                onReject={() => useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposal.id)
                                   .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
                               />
                             ))}

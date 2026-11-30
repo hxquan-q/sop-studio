@@ -15,8 +15,8 @@ export function AgentRunParts({
 }: {
   turn: AgentRunTurn;
   onSelectOperation: (opCode: string) => void;
-  onAcceptProposal: (proposalId: string) => void;
-  onRejectProposal: (proposalId: string) => void;
+  onAcceptProposal: (proposalId: string) => void | Promise<void>;
+  onRejectProposal: (proposalId: string) => void | Promise<void>;
 }) {
   if (turn.role === "user") {
     return <p className="agent-user-text">{turn.parts.find((part) => part.kind === "text")?.text ?? ""}</p>;
