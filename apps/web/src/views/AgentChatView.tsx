@@ -478,9 +478,10 @@ export function AgentChatView() {
     const command = parseCommand(value, {
       stage,
       defaultJobId:
-        pipelineState.ingest
+        confirmJobId.trim() ||
+        (pipelineState.ingest
           ? `${pipelineState.ingest.product_code}-${pipelineState.ingest.bom_version}`
-          : confirmJobId,
+          : ""),
       signerReady: Boolean(pipelineState.signer.pe.trim() && pipelineState.signer.qe.trim()),
       reviewOperations,
     });
