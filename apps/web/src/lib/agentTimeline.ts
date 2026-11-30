@@ -62,7 +62,7 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
 
   if (!hasIngest && !jobLoaded) items.push({ id: "import_card", role: "agent", kind: "import_card" });
   if (hasIngest) items.push({ id: "parse", role: "agent", kind: "parse" });
-  if (ctx.suggestions !== null || ctx.suggesting) {
+  if (ctx.suggestions !== null || ctx.suggesting || ctx.suggestError) {
     items.push({ id: "assign_card", role: "agent", kind: "assign_card" });
   }
   if (ctx.job) {

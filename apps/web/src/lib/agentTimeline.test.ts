@@ -116,6 +116,11 @@ describe("buildTimeline", () => {
       context({ ingestId: "ingest-1", ingest: ingest(), suggestions: [] }),
     );
     expect(assigned.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
+
+    const failedSuggestion = buildTimeline(
+      context({ ingestId: "ingest-1", ingest: ingest(), suggestError: "Agent unavailable" }),
+    );
+    expect(failedSuggestion.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
   });
 
   it("shows each generation item before completed review cards and waits for review before release", () => {
