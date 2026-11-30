@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import type { AgentProposal, IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
-import type { AgentRunPart } from "../lib/agentRun";
+import type { AgentRunPart, AgentRunTurn } from "../lib/agentRun";
 import { agentWelcomeText } from "../lib/agentWelcome";
 import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
@@ -307,6 +307,20 @@ function highlightRenderStateForJob(job: JobDetail | null) {
     }
   }
   return renderState;
+}
+
+function agentTurnWithHighlightRenderState(
+  turn: AgentRunTurn,
+  renderState: ReturnType<typeof highlightRenderStateForJob>,
+): AgentRunTurn {
+  return {
+    ...turn,
+    parts: turn.parts.map((part) => {
+      if (part.kind !== "approval" || part.action !== "highlight_parts" || part.state !== "accepted") return part;
+      const status = renderState.get(part.id);
+      return { ...part, render_status: status?.renderStatus, error: status?.error };
+    }),
+  };
 }
 
 export function AssignmentTask({
@@ -1104,7 +1118,7 @@ export function AgentChatView() {
     } else if (item.kind === "agent_run" && item.agentTurn) {
       body = (
         <AgentRunParts
-          turn={item.agentTurn}
+          turn={agentTurnWithHighlightRenderState(item.agentTurn, highlightRenderState)}
           onSelectOperation={selectOperation}
           onAcceptProposal={(proposalId) => {
             if (!job) return;
