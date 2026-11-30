@@ -68,7 +68,7 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
   if (ctx.job) {
     items.push(...generationItems(ctx.job), ...reviewItems(ctx.job));
     const activeStage = currentStage(deriveStages(ctx));
-    if (activeStage === "human_review" || activeStage === "release") {
+    if (activeStage === "release") {
       items.push({ id: "release_card", role: "agent", kind: "release_card" });
     }
   }

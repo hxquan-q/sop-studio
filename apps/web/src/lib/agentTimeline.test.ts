@@ -147,8 +147,17 @@ describe("buildTimeline", () => {
       "generate:OP20",
       "review:OP10",
       "review:OP20",
-      "release_card",
     ]);
+
+    const readyForRelease = buildTimeline(
+      context({
+        job: job([
+          { ...operation("OP10", "done"), signoff: { process_engineer: "PE", quality_engineer: "QE", signed_at: "now" } },
+          { ...operation("OP20", "done"), signoff: { process_engineer: "PE", quality_engineer: "QE", signed_at: "now" } },
+        ]),
+      }),
+    );
+    expect(readyForRelease.map((item) => item.id)).toContain("release_card");
   });
 
   it("interleaves transcript entries after their stage anchor in insertion order", () => {
