@@ -145,6 +145,13 @@ interface JobMeta {
   body_fingerprints?: Record<string, unknown>;
 }
 
+interface QtyDiscrepancyDto {
+  part_code: string;
+  bom_qty: number;
+  allocated_qty: number;
+  op_codes: string[];
+}
+
 interface OperationSeed {
   slice: OperationSliceDto;
   op_name?: string;
@@ -217,7 +224,7 @@ function synthesizeDefaultCandidate(
   view?: OperationView,
 ): CandidateStepOutput {
   const partClauses = slice.active_parts.map(
-    (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.bom_qty)} ${p.unit}`,
+    (p) => `${p.bom_name} (${p.part_code}) × ${formatBomQty(p.station_qty ?? p.bom_qty)} ${p.unit}`,
   );
   const constraintClauses = slice.authorized_constraints.map((c) => {
     const bits = [c.driver_bit, c.torque_spec].filter(Boolean).join(" ");
@@ -248,6 +255,9 @@ export function computeReleaseBlockers(job: StoredJobState): string[] {
   for (const [opCode, st] of job.operations.entries()) {
     if (st.generation?.state === "queued" || st.generation?.state === "running") {
       blockers.push(`${opCode}: agent generation in progress`);
+    }
+    if (st.generation?.state === "failed") {
+      blockers.push(`${opCode}: agent generation failed`);
     }
     if (st.slice.ambiguity_flag) {
       blockers.push(`${opCode}: unresolved ambiguity_flag`);
@@ -321,6 +331,7 @@ export async function buildOrchestratorServer(
   const jobs = new Map<string, StoredJobState>();
   const exportingJobs = new Set<string>();
   const ingests = new Map<string, IngestRecord>();
+  const ingestControllers = new Map<string, AbortController>();
   const guardrail = new SOPStepPostGuardrail();
   // 没有 dataDir 时（纯 JSON 作业）生成缓存放进临时目录。
   const dataRoot = options.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-"));
@@ -374,6 +385,13 @@ export async function buildOrchestratorServer(
   const persist = (job: StoredJobState) => {
     job.updated_at = new Date().toISOString();
     if (!closed) store?.save(job.job_id, serializeJob(job));
+  };
+  const persistInBackground = (job: StoredJobState, context: string) => {
+    try {
+      persist(job);
+    } catch (err) {
+      console.error(`Failed to persist ${context} for job ${job.job_id}:`, err);
+    }
   };
 
   const appendAudit = (
@@ -441,9 +459,18 @@ export async function buildOrchestratorServer(
 
   // 只替换仍是模板的作业内容：排队或生成期间工程师改过的工序以工程师为准。
   const engineerOwned = (st: StoredOperationState) => st.author !== "template" || st.signoff !== undefined;
+  const generationInputSnapshot = (st: StoredOperationState) =>
+    JSON.stringify({
+      author: st.author,
+      signoff: st.signoff,
+      instructions_text: st.candidate.instructions_text,
+      callouts: st.candidate.callouts,
+    });
   const SKIP = Symbol("skip");
-  const generateOperation = async (job: StoredJobState, opCode: string) => {
+  const generateOperation = async (job: StoredJobState, opCode: string, retrySnapshot?: string) => {
     const st = job.operations.get(opCode)!;
+    const engineerEditedSinceRetry = () =>
+      engineerOwned(st) && (retrySnapshot === undefined || generationInputSnapshot(st) !== retrySnapshot);
     let draft = stepContext(st);
     const cacheKey = createHash("sha256")
       .update(
@@ -462,11 +489,11 @@ export async function buildOrchestratorServer(
         st.slice,
         async (attempt, feedback) => {
           if (attempt === 1) {
-            if (closed || engineerOwned(st)) {
+            if (closed || engineerEditedSinceRetry()) {
               throw SKIP;
             }
             st.generation = { state: "running" };
-            persist(job);
+            persistInBackground(job, `generation state for ${opCode}`);
           }
           let live = "";
           const stream = agent.authorStream;
@@ -486,7 +513,7 @@ export async function buildOrchestratorServer(
       );
       // 缓存命中时 scorecard 是旧的，续页 G2 依赖的前页可能已变，按当前内容重新判。
       const { G1, G2 } = guardrail.evaluate(st.slice, result.output, processSpecSources(job.operations, opCode)).gates;
-      if (engineerOwned(st)) {
+      if (engineerEditedSinceRetry()) {
         st.generation = { state: "skipped", attempts: result.attempts };
       } else if (!G1.passed || !G2.passed) {
         st.generation = {
@@ -497,6 +524,10 @@ export async function buildOrchestratorServer(
       } else {
         st.candidate.instructions_text = result.output.instructions_text;
         st.author = "agent";
+        st.signoff = undefined;
+        st.slice.quality_flags = st.slice.quality_flags.filter(
+          (flag) => flag !== "MANUAL_EDIT_GUARDRAIL_FAIL",
+        );
         rescore(job);
         st.generation = { state: "done", attempts: result.attempts };
       }
@@ -509,13 +540,24 @@ export async function buildOrchestratorServer(
         st.generation = { state: "failed", error: err instanceof Error ? err.message : String(err) };
       }
     }
-    persist(job);
+    persistInBackground(job, `generation result for ${opCode}`);
   };
 
   const queueGeneration = (job: StoredJobState): string[] => {
-    const codes = [...job.operations]
-      .filter(([, st]) => !engineerOwned(st) && st.generation?.state !== "queued" && st.generation?.state !== "running")
-      .map(([code]) => code);
+    const eligible = [...job.operations].filter(
+      ([, st]) =>
+        (!engineerOwned(st) || st.generation?.state === "failed") &&
+        st.generation?.state !== "queued" &&
+        st.generation?.state !== "running" &&
+        st.generation?.state !== "done",
+    );
+    const codes = eligible.map(([code]) => code);
+    const retrySnapshots = new Map<string, string | undefined>(
+      eligible.map(
+        ([code, st]) =>
+          [code, st.generation?.state === "failed" ? generationInputSnapshot(st) : undefined] as const,
+      ),
+    );
     for (const code of codes) {
       job.operations.get(code)!.generation = { state: "queued" };
     }
@@ -523,7 +565,9 @@ export async function buildOrchestratorServer(
       persist(job);
     }
     for (const code of codes) {
-      void generateOperation(job, code);
+      void generateOperation(job, code, retrySnapshots.get(code)).catch((err) => {
+        console.error(`Background generation failed for ${job.job_id}/${code}:`, err);
+      });
     }
     return codes;
   };
@@ -1000,12 +1044,17 @@ export async function buildOrchestratorServer(
         ingest_id: ingestId,
         product_code: fields.product_code!,
         bom_version: fields.bom_version!,
+        cancelled: false,
         dir,
         files: { stp: files.stp!, routing: files.routing!, bom: files.bom! },
         stages: { bom: { state: "running" }, routing: { state: "running" }, model: { state: "running" } },
       };
       ingests.set(ingestId, record);
-      void runIngestPipeline(ingestCfg, record, () => resolveTaskModels("routing"));
+      const controller = new AbortController();
+      ingestControllers.set(ingestId, controller);
+      void runIngestPipeline(ingestCfg, record, () => resolveTaskModels("routing"), controller.signal).finally(() => {
+        if (ingestControllers.get(ingestId) === controller) ingestControllers.delete(ingestId);
+      });
       return { ingest_id: ingestId };
     });
 
@@ -1022,7 +1071,24 @@ export async function buildOrchestratorServer(
         bom_rows: record.bom_rows ?? [],
         routing_steps: record.routing_steps ?? [],
         has_backdrop: Boolean(record.backdrop_png),
+        cancelled: record.cancelled,
       };
+    });
+
+    app.delete<{ Params: { ingestId: string } }>("/api/v1/ingest/:ingestId", async (req, reply) => {
+      const record = ingests.get(req.params.ingestId);
+      if (!record) {
+        return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+      }
+      record.cancelled = true;
+      for (const stageName of ["bom", "routing", "model"] as const) {
+        if (record.stages[stageName].state === "running") {
+          record.stages[stageName] = { state: "error", error: "CANCELLED" };
+        }
+      }
+      const controller = ingestControllers.get(req.params.ingestId);
+      if (controller && !controller.signal.aborted) controller.abort();
+      return { ingest_id: record.ingest_id, state: "cancelled" };
     });
 
     app.post<{ Params: { ingestId: string }; Body: { routing_steps?: unknown } }>(
@@ -1031,6 +1097,9 @@ export async function buildOrchestratorServer(
         const record = ingests.get(req.params.ingestId);
         if (!record) {
           return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+        }
+        if (record.cancelled) {
+          return reply.code(409).send({ error: "INGEST_CANCELLED" });
         }
         const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
         if (!parsed.success) {
@@ -1063,6 +1132,9 @@ export async function buildOrchestratorServer(
         const record = ingests.get(req.params.ingestId);
         if (!record) {
           return reply.code(404).send({ error: "INGEST_NOT_FOUND" });
+        }
+        if (record.cancelled) {
+          return reply.code(409).send({ error: "INGEST_CANCELLED" });
         }
         const jobId = (req.body.job_id ?? "").trim();
         const parsed = z.array(RoutingStepSchema).min(1).safeParse(req.body.routing_steps);
@@ -1151,7 +1223,7 @@ export async function buildOrchestratorServer(
           for (const [opCode, render] of job.views) {
             void render.then((png) => {
               job.view_pngs[opCode] = png;
-              persist(job);
+              persistInBackground(job, `rendered view ${opCode}`);
             }, () => {});
           }
         }
@@ -1297,7 +1369,7 @@ export async function buildOrchestratorServer(
         for (const [opCode, render] of renderedViews) {
           void render.then((png) => {
             revised.view_pngs[opCode] = png;
-            persist(revised);
+            persistInBackground(revised, `rendered view ${opCode}`);
           }, () => {});
         }
       } else {
@@ -1338,6 +1410,8 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
+    const qtyDiscrepancies =
+      (job.product_graph as { qty_discrepancies?: QtyDiscrepancyDto[] } | undefined)?.qty_discrepancies ?? [];
     return {
       job_id: job.job_id,
       product_code: job.product_code,
@@ -1346,6 +1420,7 @@ export async function buildOrchestratorServer(
       updated_at: job.updated_at,
       has_backdrop: Boolean(job.backdrop_png || job.views?.size),
       blockers: computeReleaseBlockers(job),
+      qty_discrepancies: qtyDiscrepancies,
       operations: Array.from(job.operations.values()),
       audit: job.audit,
     };
@@ -1475,6 +1550,9 @@ export async function buildOrchestratorServer(
     if (typeof req.body.instructions_text === "string") {
       opState.candidate.instructions_text = req.body.instructions_text;
       opState.author = "engineer";
+      if (opState.generation?.state === "failed" && req.body.instructions_text.trim()) {
+        opState.generation = { state: "skipped" };
+      }
       opState.signoff = undefined;
       changed.push("instructions");
     }

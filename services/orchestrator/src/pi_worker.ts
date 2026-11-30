@@ -117,7 +117,11 @@ export async function createIsolatedPiWorkerConfig(
     is_critical_star: slice.is_critical_star,
     channel: slice.channel,
     jig_codes: slice.jig_codes,
-    active_parts: slice.active_parts,
+    active_parts: slice.active_parts.map((part) => ({
+      ...part,
+      occurrence_count: part.occurrences.length,
+      occurrences: part.occurrences.slice(0, 5),
+    })),
     authorized_constraints: slice.authorized_constraints,
     allowed_warnings: slice.allowed_warnings,
   });
@@ -196,6 +200,7 @@ export class MasterScheduler {
     this.scratchRoot = opts.scratchRoot;
     fs.mkdirSync(path.dirname(opts.cacheDbPath), { recursive: true });
     this.db = new DatabaseSync(opts.cacheDbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS step_cache (
         slice_sha256 TEXT PRIMARY KEY,

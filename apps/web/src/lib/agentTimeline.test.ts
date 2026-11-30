@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { IngestDetail, JobDetail, StoredOperationState } from "./api";
 import type { PipelineContext } from "./agentPipeline";
-import { buildTimeline, type TimelineContext } from "./agentTimeline";
+import { buildTimeline, canReleaseAtStage, type TimelineContext } from "./agentTimeline";
 
 function ingest(state: "running" | "done" = "done"): IngestDetail {
   return {
@@ -116,9 +116,14 @@ describe("buildTimeline", () => {
       context({ ingestId: "ingest-1", ingest: ingest(), suggestions: [] }),
     );
     expect(assigned.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
+
+    const failedSuggestion = buildTimeline(
+      context({ ingestId: "ingest-1", ingest: ingest(), suggestError: "Agent unavailable" }),
+    );
+    expect(failedSuggestion.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
   });
 
-  it("shows each generation item before completed review cards and waits for review before release", () => {
+  it("shows each generation item before completed review cards and keeps release blockers visible during review", () => {
     const partiallyGenerated = buildTimeline(
       context({
         job: job([operation("OP10", "running"), operation("OP20", "done")], ["阻塞"]),
@@ -144,6 +149,21 @@ describe("buildTimeline", () => {
       "review:OP20",
       "release_card",
     ]);
+
+    const readyForRelease = buildTimeline(
+      context({
+        job: job([
+          { ...operation("OP10", "done"), signoff: { process_engineer: "PE", quality_engineer: "QE", signed_at: "now" } },
+          { ...operation("OP20", "done"), signoff: { process_engineer: "PE", quality_engineer: "QE", signed_at: "now" } },
+        ]),
+      }),
+    );
+    expect(readyForRelease.map((item) => item.id)).toContain("release_card");
+  });
+
+  it("enables the release action only when the active stage is release", () => {
+    expect(canReleaseAtStage("human_review")).toBe(false);
+    expect(canReleaseAtStage("release")).toBe(true);
   });
 
   it("interleaves transcript entries after their stage anchor in insertion order", () => {

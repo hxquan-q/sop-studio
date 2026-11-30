@@ -13,8 +13,9 @@ import { Bot, Check, ChevronLeft, ChevronRight, Paperclip, Send, X } from "lucid
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { IngestUpload } from "../lib/api";
 import { parseCommand } from "../lib/agentCommands";
+import { classifySlot } from "../lib/agentFileSlots";
 import { currentStage, deriveStages, STAGE_LABEL, STAGE_ORDER, STAGE_OWNER, type StageId, type StageStatus } from "../lib/agentPipeline";
-import { buildTimeline, type TimelineItem } from "../lib/agentTimeline";
+import { buildTimeline, canReleaseAtStage, type TimelineItem } from "../lib/agentTimeline";
 import { FILE_SLOTS, type FileKey } from "../components/ingestForm";
 import {
   type AgentFileAttachment,
@@ -46,14 +47,6 @@ const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
 };
 
 let attachmentSequence = 0;
-
-function classifySlot(file: File, existing: AgentFileAttachment[]): FileKey {
-  const lowerName = file.name.toLocaleLowerCase();
-  if (/\.(?:stp|step)$/i.test(lowerName)) return "stp";
-  if (/(?:bom|物料|明细)/i.test(file.name)) return "bom";
-  if (/(?:工艺|路线|routing|process)/i.test(file.name)) return "routing";
-  return FILE_SLOTS.find((slot) => !existing.some((attachment) => attachment.slot === slot.key))?.key ?? "stp";
-}
 
 function baseName(file: File): string {
   return file.name.replace(/\.[^.]+$/, "");
@@ -203,8 +196,10 @@ function AgentCardContent({
   jobId,
   onJobIdChange,
   isConfirmStage,
+  isHumanReview,
   onConfirm,
   job,
+  canRelease,
 }: {
   item: TimelineItem;
   isFirstReview: boolean;
@@ -222,8 +217,10 @@ function AgentCardContent({
   jobId: string;
   onJobIdChange: (value: string) => void;
   isConfirmStage: boolean;
+  isHumanReview: boolean;
   onConfirm: (jobId: string) => void;
   job: ReturnType<typeof useWorkbenchStore.getState>["job"];
+  canRelease: boolean;
 }) {
   if (item.kind === "import_card") {
     return (
@@ -265,7 +262,9 @@ function AgentCardContent({
       </>
     );
   }
-  if (item.kind === "release_card") return <ReleaseCard job={job} />;
+  if (item.kind === "release_card") {
+    return <ReleaseCard job={job} canRelease={canRelease} isHumanReview={isHumanReview} />;
+  }
   return null;
 }
 
@@ -282,6 +281,7 @@ export function AgentChatView() {
   const lastRelease = useWorkbenchStore((state) => state.lastRelease);
   const api = useWorkbenchStore((state) => state.api);
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const previousJobId = useRef(jobId);
   const [attachments, setAttachments] = useState<AgentFileAttachment[]>([]);
   const [productCode, setProductCode] = useState("");
   const [bomVersion, setBomVersion] = useState("");
@@ -371,6 +371,11 @@ export function AgentChatView() {
   }, [refreshJobs]);
 
   useEffect(() => {
+    if (jobId && jobId !== previousJobId.current) void refreshJobs();
+    previousJobId.current = jobId;
+  }, [jobId, refreshJobs]);
+
+  useEffect(() => {
     if (pipeline.ingest) {
       setConfirmJobId(`${pipeline.ingest.product_code}-${pipeline.ingest.bom_version}`);
     } else if (!pipeline.ingestId) {
@@ -388,7 +393,7 @@ export function AgentChatView() {
     setAttachments((previous) => {
       let next = [...previous];
       for (const file of files) {
-        const slot = classifySlot(file, next);
+        const slot = classifySlot(file.name, next.map((attachment) => attachment.slot));
         next = next.filter((attachment) => attachment.slot !== slot);
         next.push({ id: `file-${Date.now()}-${++attachmentSequence}`, file, slot });
       }
@@ -477,10 +482,7 @@ export function AgentChatView() {
       });
     const command = parseCommand(value, {
       stage,
-      defaultJobId:
-        pipelineState.ingest
-          ? `${pipelineState.ingest.product_code}-${pipelineState.ingest.bom_version}`
-          : confirmJobId,
+      defaultJobId: confirmJobId.trim(),
       signerReady: Boolean(pipelineState.signer.pe.trim() && pipelineState.signer.qe.trim()),
       reviewOperations,
     });
@@ -497,7 +499,7 @@ export function AgentChatView() {
     }
 
     pipelineState.say(value);
-    if (!pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
+    if (!workbench.job && !pipelineState.ingestId && !pipelineState.ingest && currentUpload()) {
       await startImport();
       return;
     }
@@ -620,6 +622,8 @@ export function AgentChatView() {
           isConfirmStage={activeStage === "human_confirm"}
           onConfirm={(newJobId) => void confirm(newJobId)}
           job={job}
+          canRelease={canReleaseAtStage(activeStage)}
+          isHumanReview={activeStage === "human_review"}
         />
       );
     }
@@ -632,7 +636,6 @@ export function AgentChatView() {
         className="agent-chat-item"
         key={item.id}
         messageId={item.id}
-        scrollAnchor={index === items.length - 1}
       >
         <BlurFade className="agent-chat-fade" duration={0.35}>
         <Message
@@ -716,6 +719,10 @@ export function AgentChatView() {
               key={entry.job_id}
               aria-current={entry.job_id === jobId ? "page" : undefined}
               onClick={() => {
+                setAttachments([]);
+                setProductCode("");
+                setBomVersion("");
+                if (entry.job_id === jobId) return;
                 useAgentPipelineStore.getState().reset();
                 void loadJob(entry.job_id);
               }}

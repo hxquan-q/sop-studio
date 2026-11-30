@@ -58,7 +58,7 @@ export function buildProductFlow(
     slice.active_parts.forEach((part) => {
       const existing = parts.get(part.part_code);
       if (existing) {
-        existing.bom_qty = Math.max(existing.bom_qty, part.bom_qty);
+        existing.bom_qty += part.bom_qty;
         existing.occurrence_count = Math.max(existing.occurrence_count, part.occurrences.length);
         if (!existing.op_codes.includes(slice.op_code)) existing.op_codes.push(slice.op_code);
         return;

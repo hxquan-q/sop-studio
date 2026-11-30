@@ -16,6 +16,7 @@ export interface PartNode {
   step_product_name: string | null;
   material_tier: MaterialTier;
   bom_qty: number;
+  station_qty?: number | null;
   unit: string;
   occurrences: string[];
   synthesized_anchors_mm: number[][];
@@ -219,6 +220,13 @@ export interface AuditEvent {
   metadata?: Record<string, unknown>;
 }
 
+export interface QtyDiscrepancy {
+  part_code: string;
+  bom_qty: number;
+  allocated_qty: number;
+  op_codes: string[];
+}
+
 export interface JobDetail {
   job_id: string;
   product_code: string;
@@ -227,6 +235,7 @@ export interface JobDetail {
   updated_at: string;
   has_backdrop: boolean;
   blockers: string[];
+  qty_discrepancies?: QtyDiscrepancy[];
   operations: StoredOperationState[];
   audit: AuditEvent[];
 }
@@ -300,6 +309,7 @@ export interface IngestDetail {
   ingest_id: string;
   product_code: string;
   bom_version: string;
+  cancelled?: boolean;
   stages: Record<IngestStageName, IngestStage>;
   bom_rows: BomRow[];
   routing_steps: RoutingStep[];
@@ -343,6 +353,7 @@ export interface ApiClient {
   readonly endpoint: RuntimeEndpoint;
   startIngest(upload: IngestUpload): Promise<{ ingest_id: string }>;
   getIngest(ingestId: string): Promise<IngestDetail>;
+  cancelIngest(ingestId: string): Promise<{ ingest_id: string; state: "cancelled" }>;
   /// Pi suggests one operation per BOM material the given routing does not reference.
   suggestMaterialOps(ingestId: string, routingSteps: RoutingStep[]): Promise<{ assignments: MaterialAssignment[] }>;
   confirmIngest(
@@ -434,7 +445,7 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
     const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
       ...init,
       headers: {
-        "content-type": "application/json",
+        ...(init.body == null ? {} : { "content-type": "application/json" }),
         ...endpoint.headers,
         ...(init.headers ?? {}),
       },
@@ -479,6 +490,8 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       return parse(res);
     },
     getIngest: (ingestId) => call(`/ingest/${encodeURIComponent(ingestId)}`),
+    cancelIngest: (ingestId) =>
+      call(`/ingest/${encodeURIComponent(ingestId)}`, { method: "DELETE" }),
     suggestMaterialOps: (ingestId, routingSteps) =>
       call(`/ingest/${encodeURIComponent(ingestId)}/assign-materials`, {
         method: "POST",

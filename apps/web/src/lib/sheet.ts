@@ -44,7 +44,7 @@ export function buildStepSheet(slice: OperationSlice, instructions: string): Sop
   ];
 
   const parts = slice.active_parts.map(
-    (p) => `${p.bom_name} (${p.part_code}) × ${p.bom_qty} ${p.unit}`,
+    (p) => `${p.bom_name} (${p.part_code}) × ${p.station_qty ?? p.bom_qty} ${p.unit}`,
   );
   const constraints = slice.authorized_constraints.map((c) => {
     const bits = [c.driver_bit, c.torque_spec].filter(Boolean).join(" ");

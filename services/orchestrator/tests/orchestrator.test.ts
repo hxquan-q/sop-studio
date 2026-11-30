@@ -17,7 +17,13 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
-import { splitRoutingText } from "../src/routing_parser";
+import {
+  mergeRoutingSteps,
+  mergeRoutingStepsBySheet,
+  parseChunkRows,
+  parseRoutingText,
+  splitRoutingText,
+} from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
@@ -84,6 +90,54 @@ describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () 
     expect(mcpArgs).toContain("--compact");
     expect(mcpArgs).toContain("--param-check");
     expect(mcpArgs).toContain("strict");
+  });
+
+  it("compacts occurrence lists in the initial prompt without mutating the full slice", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-pi-compact-test-"));
+    const slice = {
+      ...SAMPLE_SLICE,
+      active_parts: Array.from({ length: 5 }, (_, partIndex) => ({
+        ...SAMPLE_SLICE.active_parts[0]!,
+        part_code: `PART-${partIndex}`,
+        occurrences: Array.from(
+          { length: 300 },
+          (_, occurrenceIndex) => `SGR-${partIndex}-${occurrenceIndex}-${"O".repeat(40)}`,
+        ),
+      })),
+    };
+
+    const cfg = await createIsolatedPiWorkerConfig(slice, tmpDir);
+    const payload = JSON.parse(cfg.initialPrompt.split("\n").at(-1)!) as {
+      active_parts: Array<{ occurrence_count: number; occurrences: string[] }>;
+    };
+
+    expect(cfg.estimatedPromptTokens).toBeLessThan(6000);
+    expect(payload.active_parts).toHaveLength(5);
+    expect(payload.active_parts[0]?.occurrence_count).toBe(300);
+    expect(payload.active_parts[0]?.occurrences).toEqual(slice.active_parts[0]?.occurrences.slice(0, 5));
+    expect(slice.active_parts[0]?.occurrences).toHaveLength(300);
+  });
+
+  it("checks the station-stated quantity in G1", () => {
+    const slice = {
+      ...SAMPLE_SLICE,
+      active_parts: [
+        {
+          ...SAMPLE_SLICE.active_parts[0]!,
+          bom_qty: 9.5,
+          station_qty: 2,
+        },
+      ],
+    };
+    const report = new SOPStepPostGuardrail().evaluate(slice, {
+      instructions_text: "盘头螺钉M2.5x6 (GG110301001234) × 2 PCS",
+      callouts: [],
+      active_bboxes_px: [],
+      has_section_cut: false,
+      vlm_clarity_passed: true,
+    });
+
+    expect(report.gates.G1.passed).toBe(true);
   });
 
   it("rejects vague words ('拧紧即可', '适量') and enforces exact RF torque & soldering specs in G1-G4", () => {
@@ -467,6 +521,165 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     await restarted.close();
   });
 
+  it("requeues failed operations through generate but does not queue completed operations", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-retry-generate-"));
+    let shouldFail = true;
+    const agent: StepAgent = {
+      author: async () => {
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-retry-generate");
+
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 1 });
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-generate")).op.generation.state).toBe("failed"));
+
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-retry-generate/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 1 });
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-generate")).op.generation.state).toBe("done"));
+    expect(
+      (await app.inject({ method: "POST", url: "/api/v1/jobs/job-retry-generate/generate", headers })).json(),
+    ).toEqual({ queued: 0 });
+    await app.close();
+  });
+
+  it("requeues failed operations through generate/stream but does not queue completed operations", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-retry-stream-"));
+    let shouldFail = true;
+    const agent: StepAgent = {
+      author: async () => {
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-retry-stream");
+    const url = "/api/v1/jobs/job-retry-stream/generate/stream";
+
+    const first = await app.inject({ method: "POST", url, headers });
+    expect(first.statusCode).toBe(200);
+    await vi.waitFor(async () => expect((await getOp(app, "job-retry-stream")).op.generation.state).toBe("failed"));
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-retry-stream/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json().blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    const retried = await app.inject({ method: "POST", url, headers });
+    expect(retried.statusCode).toBe(200);
+    expect(retried.payload).toContain('"queued":["A06★"]');
+    expect((await getOp(app, "job-retry-stream")).op.generation.state).toBe("done");
+    const completed = await app.inject({ method: "POST", url, headers });
+    expect(completed.payload).toContain('"queued":[]');
+    await app.close();
+  });
+
+  it("clears a failed generation blocker when an engineer saves and signs instructions", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-edit-"));
+    const agent: StepAgent = {
+      author: async () => {
+        throw new Error("synthetic generation failure");
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-failed-edit");
+
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-failed-edit/generate", headers })).json())
+      .toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-edit")).op.generation.state).toBe("failed"),
+    );
+    expect((await getOp(app, "job-failed-edit")).job.blockers).toContain("A06★: agent generation failed");
+
+    const edited = await app.inject({
+      method: "PATCH",
+      url: opUrl("job-failed-edit"),
+      headers,
+      payload: { instructions_text: GOOD_A06_TEXT },
+    });
+    expect(edited.statusCode).toBe(200);
+
+    const signed = await app.inject({
+      method: "POST",
+      url: `${opUrl("job-failed-edit")}/signoff`,
+      headers,
+      payload: { process_engineer: "张工", quality_engineer: "李工" },
+    });
+    expect(signed.statusCode).toBe(200);
+    expect((await getOp(app, "job-failed-edit")).job.blockers).not.toContain("A06★: agent generation failed");
+    await app.close();
+  });
+
+  it("keeps a failed blocker on blank save and lets that engineer-owned operation retry", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-blank-"));
+    let shouldFail = true;
+    const agent: StepAgent = {
+      author: async () => {
+        if (shouldFail) throw new Error("synthetic generation failure");
+        return GOOD_A06_TEXT;
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-failed-blank");
+
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-failed-blank/generate", headers })).json())
+      .toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-blank")).op.generation.state).toBe("failed"),
+    );
+
+    const edited = await app.inject({
+      method: "PATCH",
+      url: opUrl("job-failed-blank"),
+      headers,
+      payload: { instructions_text: " \t\n " },
+    });
+    expect(edited.statusCode).toBe(200);
+
+    const result = await getOp(app, "job-failed-blank");
+    expect(result.op.generation.state).toBe("failed");
+    expect(result.op.slice.quality_flags).toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
+    expect(result.job.blockers).toContain("A06★: agent generation failed");
+
+    shouldFail = false;
+    const retry = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-failed-blank/generate",
+      headers,
+    });
+    expect(retry.json()).toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-blank")).op.generation.state).toBe("done"),
+    );
+    const regenerated = await getOp(app, "job-failed-blank");
+    expect(regenerated.op.author).toBe("agent");
+    expect(regenerated.op.slice.quality_flags).not.toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
+    expect(regenerated.job.blockers.join(" ")).not.toContain("MANUAL_EDIT_GUARDRAIL_FAIL");
+    expect(regenerated.job.blockers).not.toContain("A06★: agent generation failed");
+    await app.close();
+  });
+
   it("lets an engineer edit made during generation win and marks interrupted generation as failed", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
     let release!: () => void;
@@ -572,6 +785,106 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
     await app.close();
   });
+
+  it("cancels an active ingest and returns 404 for unknown ingest IDs", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-ingest-cancel-"));
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: [process.execPath, "-e", "setTimeout(() => {}, 60000)"],
+        templatePath: path.join(dataDir, "unused-template.xlsx"),
+        solidcraftBin: process.execPath,
+        workDir: path.join(dataDir, "ingest-work"),
+      },
+    });
+    const unknown = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/ingest/unknown",
+      headers,
+    });
+    expect(unknown.statusCode).toBe(404);
+
+    const boundary = "sop-ingest-cancel-boundary";
+    const payload = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="product_code"',
+      "",
+      "ZX-1149",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="bom_version"',
+      "",
+      "V1.01",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="stp"; filename="model.step"',
+      "Content-Type: application/octet-stream",
+      "",
+      "synthetic step",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="routing"; filename="routing.csv"',
+      "Content-Type: text/csv",
+      "",
+      "synthetic routing",
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="bom"; filename="bom.xls"',
+      "Content-Type: application/octet-stream",
+      "",
+      "synthetic bom",
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+    const started = await app.inject({
+      method: "POST",
+      url: "/api/v1/ingest",
+      headers: { ...headers, "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload,
+    });
+    expect(started.statusCode).toBe(200);
+    const ingestId = started.json().ingest_id as string;
+    const jsonDelete = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/ingest/${ingestId}`,
+      headers: { ...headers, "content-type": "application/json" },
+    });
+    expect(jsonDelete.statusCode).toBe(400);
+    expect(jsonDelete.json().code).toBe("FST_ERR_CTP_EMPTY_JSON_BODY");
+
+    const abortSpy = vi.spyOn(AbortController.prototype, "abort");
+
+    const cancelled = await app.inject({ method: "DELETE", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(cancelled.statusCode).toBe(200);
+    expect(cancelled.json()).toEqual({ ingest_id: ingestId, state: "cancelled" });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+
+    const detail = await app.inject({ method: "GET", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(detail.json().cancelled).toBe(true);
+    const stages = detail.json().stages as Record<string, { state: string }>;
+    expect(Object.values(stages).some((stage) => stage.state === "running")).toBe(false);
+    const repeated = await app.inject({ method: "DELETE", url: `/api/v1/ingest/${ingestId}`, headers });
+    expect(repeated.json()).toEqual({ ingest_id: ingestId, state: "cancelled" });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+
+    const assignCancelled = await app.inject({
+      method: "POST",
+      url: `/api/v1/ingest/${ingestId}/assign-materials`,
+      headers,
+      payload: { routing_steps: [] },
+    });
+    expect(assignCancelled.statusCode).toBe(409);
+    expect(assignCancelled.json()).toEqual({ error: "INGEST_CANCELLED" });
+
+    const confirmCancelled = await app.inject({
+      method: "POST",
+      url: `/api/v1/ingest/${ingestId}/confirm`,
+      headers,
+      payload: { job_id: "cancelled-job", routing_steps: [] },
+    });
+    expect(confirmCancelled.statusCode).toBe(409);
+    expect(confirmCancelled.json()).toEqual({ error: "INGEST_CANCELLED" });
+
+    abortSpy.mockRestore();
+    await app.close();
+  });
 });
 
 
@@ -579,4 +892,165 @@ describe("routing text preprocessing", () => {
   it("does not create an LLM chunk for an empty sheet marker", () => {
     expect(splitRoutingText("# sheet: routing-empty\n")).toEqual([]);
   });
+
+  it("keeps an escaped quoted multiline cell on one physical row across a chunk boundary", () => {
+    const dataRows = Array.from({ length: 13 }, (_, index) => {
+      const opCode = `A${String(index + 1).padStart(2, "0")}`;
+      const content = index === 11 ? '"定位支架\\n复核螺钉"' : "常规作业";
+      return `${opCode}\t装配\t${content}`;
+    });
+    const chunks = splitRoutingText(
+      `# sheet: synthetic\nrouting title\n工序号\t工序名称\t作业内容\n${dataRows.join("\n")}`,
+    );
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]?.rows.at(-1)).toBe('A12\t装配\t"定位支架\\n复核螺钉"');
+    expect(chunks[1]?.rows).toEqual(["A13\t装配\t常规作业"]);
+  });
+
+  it("merges empty-code continuation rows within and across chunks before validation", () => {
+    const step = (op_code: string, overrides: Record<string, unknown> = {}) => ({
+      op_code,
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps: ["安装支架"],
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+      ...overrides,
+    });
+    const merged = mergeRoutingSteps([
+      [
+        step("A01"),
+        step("", {
+          steps: ["复核安装"],
+          materials: [{ code: "P1", name: "螺钉", qty: 2 }],
+          tools: [{ name: "电批", qty: 1 }],
+        }),
+      ],
+      [step("", { steps: ["确认扭矩"] })],
+    ]);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.steps).toEqual(["安装支架", "复核安装", "确认扭矩"]);
+    expect(merged[0]?.materials).toEqual([{ code: "P1", name: "螺钉", qty: 2 }]);
+    expect(merged[0]?.tools).toEqual([{ name: "电批", qty: 1 }]);
+    expect(
+      mergeRoutingSteps([[step("A02"), { steps: ["复核扭矩"] }]])[0]?.steps,
+    ).toEqual(["安装支架", "复核扭矩"]);
+  });
+
+  it("merges duplicate operation codes across chunks", () => {
+    const step = (steps: string[]) => ({
+      op_code: "A01",
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    });
+
+    expect(mergeRoutingSteps([[step(["安装支架"])], [step(["复核安装"])]]))
+      .toMatchObject([{ op_code: "A01", steps: ["安装支架", "复核安装"] }]);
+  });
+
+  it("does not merge a leading continuation row across sheet boundaries", () => {
+    const step = (op_code: string, steps: string[]) => ({
+      op_code,
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    });
+    const sheets = splitRoutingText(
+      "# sheet: first\nrouting title\n工序号\t工序名称\t作业内容\nA01\t装配\t安装支架\n" +
+        "# sheet: second\nrouting title\n工序号\t工序名称\t作业内容\nB01\t装配\t复核安装",
+    );
+    const merged = mergeRoutingStepsBySheet([
+      { sheetIndex: sheets[0]!.sheetIndex, rows: [step("A01", ["安装支架"])] },
+      {
+        sheetIndex: sheets[1]!.sheetIndex,
+        rows: [step("", ["不应并入上一工作表"]), step("B01", ["复核安装"])],
+      },
+    ]);
+
+    expect(sheets.map((chunk) => chunk.sheetIndex)).toEqual([0, 1]);
+    expect(merged.map((entry) => entry.op_code)).toEqual(["A01", "B01"]);
+    expect(merged[0]?.steps).toEqual(["安装支架"]);
+  });
+
+  it("validates leading continuation rows before accepting the chunk", () => {
+    const invalidLeadingContinuation = {
+      op_code: "",
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps: 42,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    };
+
+    expect(() => parseChunkRows(JSON.stringify([invalidLeadingContinuation]))).toThrow();
+  });
+
+  it("validates a sparse leading continuation row containing only steps", () => {
+    expect(parseChunkRows(JSON.stringify([{ steps: "复核焊点" }]))).toEqual([{ steps: "复核焊点" }]);
+  });
+
+  it("rejects a numbered operation that omits notes", () => {
+    expect(() =>
+      parseChunkRows(
+        JSON.stringify([
+          {
+            op_code: "A01",
+            op_name: "装配",
+            is_key: false,
+            std: "",
+            steps: ["安装支架"],
+            materials: [],
+            tools: [],
+            mutual_checks: [],
+            self_checks: [],
+            params: [],
+          },
+        ]),
+      ),
+    ).toThrow();
+  });
+
+  it("does not dispatch another routing chunk after cancellation", async () => {
+    const rows = Array.from({ length: 13 }, (_, index) => `A${String(index + 1).padStart(2, "0")}\t装配\t常规作业`);
+    const text = `# sheet: synthetic\nrouting title\n工序号\t工序名称\t作业内容\n${rows.join("\n")}`;
+    expect(splitRoutingText(text)).toHaveLength(2);
+    const controller = new AbortController();
+    const resolveCandidates = vi.fn(async () => {
+      controller.abort();
+      return [];
+    });
+
+    await expect(
+      parseRoutingText(text, path.join(os.tmpdir(), "sop-routing-aborted-test"), resolveCandidates, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(resolveCandidates).toHaveBeenCalledTimes(1);
+  });
+
 });

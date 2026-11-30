@@ -6,6 +6,7 @@ from .models import (
     OperationSlice,
     PartNode,
     ProductGraph,
+    QtyDiscrepancy,
     RenderChannel,
     compute_slice_sha256,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "PartNode",
     "ProductGraph",
     "ProductGraphStore",
+    "QtyDiscrepancy",
     "RenderChannel",
     "build_operation_slices_kahn",
     "classify_render_channel",

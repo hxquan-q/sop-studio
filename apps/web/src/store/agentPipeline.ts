@@ -202,8 +202,12 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       error: null,
     });
     try {
-      const { ingest_id: ingestId } = await getWorkbenchApi().startIngest(upload);
-      if (token !== runToken) return;
+      const api = getWorkbenchApi();
+      const { ingest_id: ingestId } = await api.startIngest(upload);
+      if (token !== runToken) {
+        void api.cancelIngest(ingestId).catch(() => {});
+        return;
+      }
       set({ ingestId, uploading: false });
       scheduleIngestPoll(token, ingestId);
     } catch (error) {
@@ -325,6 +329,15 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   release: async () => useWorkbenchStore.getState().release(),
 
   reset: () => {
+    const { ingestId, ingest } = get();
+    const api = useWorkbenchStore.getState().api;
+    if (
+      ingestId !== null &&
+      (!ingest || Object.values(ingest.stages).some((stage) => stage.state === "running")) &&
+      api
+    ) {
+      void api.cancelIngest(ingestId).catch(() => {});
+    }
     runToken += 1;
     clearPollTimer();
     clearWorkbenchJob();

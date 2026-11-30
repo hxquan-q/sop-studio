@@ -38,6 +38,7 @@ export interface IngestRecord {
   ingest_id: string;
   product_code: string;
   bom_version: string;
+  cancelled: boolean;
   dir: string;
   files: { stp: string; routing: string; bom: string };
   stages: Record<IngestStageName, IngestStage>;
@@ -59,11 +60,12 @@ function failureText(err: unknown): string {
   return (stderr || (err as Error).message).slice(-800);
 }
 
-async function runSopCli(cfg: IngestConfig, args: string[]): Promise<void> {
+async function runSopCli(cfg: IngestConfig, args: string[], signal?: AbortSignal): Promise<void> {
   const [command, ...prefix] = cfg.sopCli;
   await execFileAsync(command, [...prefix, ...args], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
+    ...(signal ? { signal } : {}),
   });
 }
 
@@ -74,9 +76,9 @@ function readJson<T>(file: string): T {
 async function runStage(record: IngestRecord, name: IngestStageName, work: () => Promise<void>): Promise<void> {
   try {
     await work();
-    record.stages[name] = { state: "done" };
+    record.stages[name] = record.cancelled ? { state: "error", error: "CANCELLED" } : { state: "done" };
   } catch (err) {
-    record.stages[name] = { state: "error", error: failureText(err) };
+    record.stages[name] = { state: "error", error: record.cancelled ? "CANCELLED" : failureText(err) };
   }
 }
 
@@ -85,27 +87,29 @@ export async function runIngestPipeline(
   cfg: IngestConfig,
   record: IngestRecord,
   resolveRoutingModels?: ResolveModelCandidates,
+  signal?: AbortSignal,
 ): Promise<void> {
   const { dir, files } = record;
   await Promise.all([
     runStage(record, "bom", async () => {
       const out = path.join(dir, "bom.json");
-      await runSopCli(cfg, ["bom", "--xls", files.bom, "--out", out]);
+      await runSopCli(cfg, ["bom", "--xls", files.bom, "--out", out], signal);
       record.bom_rows = readJson<BomRow[]>(out);
     }),
     runStage(record, "routing", async () => {
       const out = path.join(dir, "routing.txt");
-      await runSopCli(cfg, ["routing-text", "--file", files.routing, "--out", out]);
+      await runSopCli(cfg, ["routing-text", "--file", files.routing, "--out", out], signal);
       record.routing_steps = await parseRoutingText(
         fs.readFileSync(out, "utf8"),
         path.join(dir, "pi"),
         resolveRoutingModels,
+        signal,
       );
     }),
     runStage(record, "model", async () => {
       const evalPath = path.join(dir, "eval.json");
       const pngPath = path.join(dir, "backdrop.png");
-      const opts = { windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+      const opts = { windowsHide: true, maxBuffer: 16 * 1024 * 1024, signal };
       await execFileAsync(cfg.solidcraftBin, ["eval", files.stp, "--json-out", evalPath], opts);
       record.eval_path = evalPath;
       const [width, height] = BACKDROP_SIZE_PX;

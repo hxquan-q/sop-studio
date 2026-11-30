@@ -84,8 +84,12 @@ export function AppShell() {
   const refreshJob = useWorkbenchStore((s) => s.refreshJob);
   const location = useLocation();
   const [navigationPreference, setNavigationPreference] = useState<boolean | null>(() => {
-    const saved = localStorage.getItem("sop-nav-collapsed");
-    return saved === null ? null : saved === "true";
+    try {
+      const saved = localStorage.getItem("sop-nav-collapsed");
+      return saved === null ? null : saved === "true";
+    } catch {
+      return null;
+    }
   });
   const navigationCollapsed = navigationPreference ?? location.pathname === "/agent";
   const generating = job?.operations.some(isGenerating) ?? false;
@@ -95,7 +99,11 @@ export function AppShell() {
   }, [boot]);
 
   useEffect(() => {
-    if (navigationPreference !== null) localStorage.setItem("sop-nav-collapsed", String(navigationPreference));
+    if (navigationPreference === null) return;
+    try {
+      localStorage.setItem("sop-nav-collapsed", String(navigationPreference));
+    } catch {
+    }
   }, [navigationPreference]);
 
   useEffect(() => {

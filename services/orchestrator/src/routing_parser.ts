@@ -68,9 +68,20 @@ export const RoutingStepSchema = z.object({
 
 export type RoutingStep = z.output<typeof RoutingStepSchema>;
 
+function abortError(): Error {
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError();
+}
+
 interface RoutingChunk {
   header: string[];
   rows: string[];
+  sheetIndex: number;
 }
 
 /// `routing-text` emits `# sheet: <name>` before each sheet; the first lines of a sheet are its
@@ -85,14 +96,14 @@ export function splitRoutingText(text: string): RoutingChunk[] {
     }
   }
   const chunks: RoutingChunk[] = [];
-  for (const sheet of sheets) {
+  for (const [sheetIndex, sheet] of sheets.entries()) {
     const [marker, ...body] = sheet;
     if (body.length === 0) continue;
     const header = [marker!, ...body.slice(0, HEADER_LINES)];
     const data = body.slice(HEADER_LINES);
-    chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)] });
+    chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)], sheetIndex });
     for (let i = CHUNK_ROWS; i < data.length; i += CHUNK_ROWS) {
-      chunks.push({ header, rows: data.slice(i, i + CHUNK_ROWS) });
+      chunks.push({ header, rows: data.slice(i, i + CHUNK_ROWS), sheetIndex });
     }
   }
   return chunks;
@@ -112,6 +123,103 @@ export function extractJsonArray(reply: string): unknown {
     throw new Error(`Pi reply contains no JSON array: ${reply.slice(0, 200)}`);
   }
   return JSON.parse(reply.slice(start, end + 1));
+}
+
+type RawRoutingStep = Record<string, unknown>;
+
+function isRawRoutingStep(value: unknown): value is RawRoutingStep {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function rawOpCode(step: RawRoutingStep): string {
+  return String(step.op_code ?? "").trim();
+}
+
+function lineValues(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (value === undefined || value === null || value === "") return [];
+  return String(value).split(/\r?\n/);
+}
+
+function mergeContinuation(previous: RawRoutingStep, continuation: RawRoutingStep) {
+  for (const field of ["steps", "mutual_checks", "self_checks", "notes", "params"] as const) {
+    if (continuation[field] !== undefined && continuation[field] !== null) {
+      previous[field] = [...lineValues(previous[field]), ...lineValues(continuation[field])];
+    }
+  }
+  for (const field of ["materials", "tools"] as const) {
+    if (continuation[field] !== undefined && continuation[field] !== null) {
+      const existing = previous[field];
+      previous[field] = [
+        ...(Array.isArray(existing) ? existing : existing === undefined || existing === null ? [] : [existing]),
+        ...(Array.isArray(continuation[field]) ? continuation[field] : [continuation[field]]),
+      ];
+    }
+  }
+  for (const field of ["op_name", "std"] as const) {
+    const value = continuation[field];
+    if ((previous[field] === undefined || previous[field] === "") && value !== undefined) {
+      previous[field] = value;
+    }
+  }
+  if (continuation.is_key === true || continuation.is_key === "是") previous.is_key = continuation.is_key;
+}
+
+function mergeEmptyOpCodeRows(parts: unknown[][], keepLeading = false): unknown[] {
+  const rows: unknown[] = [];
+  for (const part of parts) {
+    for (const value of part) {
+      if (!isRawRoutingStep(value)) {
+        rows.push(value);
+        continue;
+      }
+      const step = { ...value };
+      const opCode = rawOpCode(step);
+      if (!opCode) {
+        const previous = rows.at(-1);
+        if (isRawRoutingStep(previous) && rawOpCode(previous)) {
+          mergeContinuation(previous, step);
+        } else if (keepLeading) {
+          if (isRawRoutingStep(previous) && !rawOpCode(previous)) {
+            mergeContinuation(previous, step);
+          } else {
+            rows.push(step);
+          }
+        }
+        continue;
+      }
+      step.op_code = opCode;
+      rows.push(step);
+    }
+  }
+  return rows;
+}
+
+export function parseChunkRows(reply: string): unknown[] {
+  const value = extractJsonArray(reply);
+  if (!Array.isArray(value)) throw new Error("Routing response must be a JSON array");
+  const rows = mergeEmptyOpCodeRows([value], true);
+  rows.forEach((row, index) => {
+    if (index === 0 && isRawRoutingStep(row) && !rawOpCode(row)) {
+      RoutingStepSchema.parse({
+        op_name: "",
+        is_key: false,
+        std: "",
+        steps: [],
+        materials: [],
+        tools: [],
+        mutual_checks: [],
+        self_checks: [],
+        notes: [],
+        params: [],
+        ...row,
+        op_code: "_continuation",
+      });
+      return;
+    }
+    RoutingStepSchema.parse(row);
+  });
+  return rows;
 }
 
 /// One tool-less, in-memory Pi session per call; returns the last assistant text.
@@ -152,9 +260,13 @@ export async function promptOnce(
   const abort = () => void session.abort();
   opts.signal?.addEventListener("abort", abort);
   try {
-    if (opts.signal?.aborted) throw new Error("PROMPT_ABORTED");
+    throwIfAborted(opts.signal);
     await session.prompt(prompt);
+    throwIfAborted(opts.signal);
     return session.getLastAssistantText() ?? "";
+  } catch (err) {
+    if (opts.signal?.aborted) throw abortError();
+    throw err;
   } finally {
     opts.signal?.removeEventListener("abort", abort);
     unsubscribe?.();
@@ -176,6 +288,7 @@ export async function promptWithCandidates<T = string>(
   parse?: (reply: string) => T,
 ): Promise<T> {
   const candidates = (await resolveCandidates?.()) ?? [];
+  throwIfAborted(opts.signal);
   const finalize = (reply: string): T => (parse ? parse(reply) : (reply as unknown as T));
   if (candidates.length === 0) {
     return finalize(await promptOnce(systemPrompt, prompt, scratchDir, opts));
@@ -210,14 +323,15 @@ async function parseChunk(
   chunk: RoutingChunk,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
-): Promise<RoutingStep[]> {
-  return promptWithCandidates(
+  signal?: AbortSignal,
+): Promise<unknown[]> {
+  return promptWithCandidates<unknown[]>(
     SYSTEM_PROMPT,
     chunkPrompt(chunk),
     scratchDir,
     resolveCandidates,
-    {},
-    (reply) => z.array(RoutingStepSchema).parse(extractJsonArray(reply)),
+    { signal },
+    parseChunkRows,
   );
 }
 
@@ -237,24 +351,45 @@ function mergeByOpCode(parts: RoutingStep[][]): RoutingStep[] {
   return [...merged.values()];
 }
 
+export function mergeRoutingSteps(parts: unknown[][]): RoutingStep[] {
+  const normalized = mergeEmptyOpCodeRows(parts);
+  return mergeByOpCode([normalized.map((step) => RoutingStepSchema.parse(step))]);
+}
+
+export function mergeRoutingStepsBySheet(parts: Array<{ sheetIndex: number; rows: unknown[] }>): RoutingStep[] {
+  const grouped = new Map<number, unknown[][]>();
+  for (const part of parts) {
+    const group = grouped.get(part.sheetIndex) ?? [];
+    group.push(part.rows);
+    grouped.set(part.sheetIndex, group);
+  }
+  return mergeByOpCode([...grouped.values()].map(mergeRoutingSteps));
+}
+
 export async function parseRoutingText(
   text: string,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
+  signal?: AbortSignal,
 ): Promise<RoutingStep[]> {
+  throwIfAborted(signal);
   fs.mkdirSync(scratchDir, { recursive: true });
   const chunks = splitRoutingText(text);
   if (chunks.length === 0) {
     throw new Error("Routing file contains no data rows");
   }
-  const results: RoutingStep[][] = new Array(chunks.length);
+  const results: unknown[][] = new Array(chunks.length);
   let next = 0;
   const worker = async () => {
     while (next < chunks.length) {
+      throwIfAborted(signal);
       const idx = next++;
-      results[idx] = await parseChunk(chunks[idx]!, scratchDir, resolveCandidates);
+      results[idx] = await parseChunk(chunks[idx]!, scratchDir, resolveCandidates, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));
-  return mergeByOpCode(results);
+  throwIfAborted(signal);
+  return mergeRoutingStepsBySheet(
+    chunks.map((chunk, index) => ({ sheetIndex: chunk.sheetIndex, rows: results[index]! })),
+  );
 }

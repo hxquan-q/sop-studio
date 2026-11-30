@@ -3587,10 +3587,18 @@ button.agent-chat-job-item { cursor: pointer; }
 .agent-chat-file-name,.agent-chat-attachment-name { min-width: 0; overflow-wrap: anywhere; }
 .agent-chat-card-error { margin: 10px 0 0; color: var(--sop-danger); font-size: 12px; overflow-wrap: anywhere; }
 .agent-chat-bulk-actions { justify-content: flex-start; margin: 0 0 10px; }
-.agent-chat-table-scroll { min-width: 0; overflow-x: auto; }
-.agent-chat-table { width: 100%; }
-.agent-chat-table th,.agent-chat-table td { vertical-align: top; overflow-wrap: anywhere; }
-.agent-chat-decision { min-width: 190px; }
+.agent-chat-table-scroll { min-width: 0; width: 100%; overflow-x: hidden; }
+.agent-chat-table { width: 100%; max-width: 100%; table-layout: fixed; }
+.agent-chat-table th,.agent-chat-table td { min-width: 0; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+.agent-chat-table th:nth-child(1),.agent-chat-table td:nth-child(1) { width: 18%; }
+.agent-chat-table th:nth-child(2),.agent-chat-table td:nth-child(2) { width: 22%; }
+.agent-chat-table th:nth-child(3),.agent-chat-table td:nth-child(3) { width: 8%; }
+.agent-chat-table th:nth-child(4),.agent-chat-table td:nth-child(4) { width: 12%; }
+.agent-chat-table th:nth-child(5),.agent-chat-table td:nth-child(5) { width: 18%; }
+.agent-chat-table th:nth-child(6),.agent-chat-table td:nth-child(6) { width: 22%; }
+.agent-chat-decision { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 4px; }
+.agent-chat-decision > [data-slot="select-trigger"] { width: 100%; min-width: 0; }
+.agent-chat-decision > button { min-width: 0; flex: 1 1 auto; padding-inline: 6px; }
 
 .agent-chat-confirm {
   display: flex;

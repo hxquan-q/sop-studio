@@ -18,6 +18,8 @@ export type AgentCommand =
   | { type: "revise"; opCode: string; text: string }
   | { type: "reply"; text: string };
 
+const OP_CODE = "([A-Za-z]{1,4}\\d+[A-Za-z0-9.-]*)";
+
 function waitingFor(stage: StageId): string {
   switch (stage) {
     case "import":
@@ -49,6 +51,10 @@ function reply(text: string): AgentCommand {
   return { type: "reply", text };
 }
 
+function resolveOperation(opCode: string, ctx: AgentCommandContext): string | null {
+  return ctx.reviewOperations.find((operation) => operation.opCode.toLowerCase() === opCode.toLowerCase())?.opCode ?? null;
+}
+
 export function parseCommand(text: string, ctx: AgentCommandContext): AgentCommand {
   const input = text.trim();
 
@@ -67,19 +73,20 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
     return jobId ? { type: "confirm", jobId } : reply("请填写作业号后再确认。");
   }
 
-  const signMatch = /^(?:\/?签署|\/?sign)\s+(OP[\w.-]+)$/i.exec(input);
+  const signMatch = new RegExp(`^(?:\\/?签署|\\/?sign)\\s+${OP_CODE}$`, "i").exec(input);
   if (signMatch) {
     if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    const opCode = resolveOperation(signMatch[1]!, ctx);
+    if (!opCode) return reply(`未找到工序 ${signMatch[1]}`);
     if (!ctx.signerReady) return reply("请先填写 PE 和 QE 签署人");
-    const opCode = signMatch[1];
-    return opCode ? { type: "sign", opCode: opCode.toUpperCase() } : reply(waitingFor(ctx.stage));
+    return { type: "sign", opCode };
   }
 
-  const adoptMatch = /^(?:\/?采纳|\/?adopt)\s+(OP[\w.-]+)$/i.exec(input);
+  const adoptMatch = new RegExp(`^(?:\\/?采纳|\\/?adopt)\\s+${OP_CODE}$`, "i").exec(input);
   if (adoptMatch) {
     if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
-    const opCode = adoptMatch[1];
-    return opCode ? { type: "adopt", opCode: opCode.toUpperCase() } : reply(waitingFor(ctx.stage));
+    const opCode = resolveOperation(adoptMatch[1]!, ctx);
+    return opCode ? { type: "adopt", opCode } : reply(`未找到工序 ${adoptMatch[1]}`);
   }
 
   if (/^(?:\/?放行|\/?release)$/i.test(input)) {
@@ -87,16 +94,17 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
   }
 
   const explicitRevision = input.startsWith("@")
-    ? /^@(OP[\w.-]+)\s+(.+)$/i.exec(input)
-    : /^(?:\/?修订|\/?revise)\s+(OP[\w.-]+)\s+(.+)$/i.exec(input);
+    ? new RegExp(`^@${OP_CODE}\\s+(.+)$`, "i").exec(input)
+    : new RegExp(`^(?:\\/?修订|\\/?revise)\\s+${OP_CODE}\\s+(.+)$`, "i").exec(input);
   if (explicitRevision) {
     if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
-    const opCode = explicitRevision[1];
+    const opCode = resolveOperation(explicitRevision[1]!, ctx);
     const revision = explicitRevision[2];
-    if (!opCode || !revision) return reply(waitingFor(ctx.stage));
+    if (!opCode) return reply(`未找到工序 ${explicitRevision[1]}`);
+    if (!revision) return reply(waitingFor(ctx.stage));
     return {
       type: "revise",
-      opCode: opCode.toUpperCase(),
+      opCode,
       text: revision.trim(),
     };
   }

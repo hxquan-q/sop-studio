@@ -74,7 +74,7 @@ describe("workbench job session persistence", () => {
     expect(useWorkbenchStore.getState().job?.job_id).toBe(jobPayload.job_id);
     expect(fetchMock).toHaveBeenCalledWith(
       `/api/v1/jobs/${encodeURIComponent(jobPayload.job_id)}`,
-      expect.objectContaining({ headers: expect.objectContaining({ "content-type": "application/json" }) }),
+      expect.objectContaining({ headers: {} }),
     );
   });
 

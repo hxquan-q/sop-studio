@@ -29,6 +29,10 @@ describe("parseCommand", () => {
   it("parses confirm with an optional job id and uses the default id", () => {
     expect(parseCommand("确认", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V1.01" });
     expect(parseCommand("/confirm ZX-1149-V2", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V2" });
+    expect(parseCommand("确认", context("human_confirm", { defaultJobId: " " }))).toEqual({
+      type: "reply",
+      text: "请填写作业号后再确认。",
+    });
   });
 
   it("parses signing and reports missing signer identity", () => {
@@ -42,6 +46,29 @@ describe("parseCommand", () => {
     expect(parseCommand("采纳 OP10", context("human_review"))).toEqual({ type: "adopt", opCode: "OP10" });
     expect(parseCommand("release", context("release"))).toEqual({ type: "release" });
     expect(parseCommand("放行", context("release"))).toEqual({ type: "release" });
+  });
+
+  it("resolves real routing operation codes case-insensitively", () => {
+    const routingOperations = context("human_review", {
+      reviewOperations: [
+        { opCode: "P02", signed: false },
+        { opCode: "T04-1", signed: false },
+        { opCode: "PA04", signed: false },
+        { opCode: "OP10A", signed: false },
+      ],
+    });
+    expect(parseCommand("签署 P02", routingOperations)).toEqual({ type: "sign", opCode: "P02" });
+    expect(parseCommand("签署 OP10A", routingOperations)).toEqual({ type: "sign", opCode: "OP10A" });
+    expect(parseCommand("@T04-1 加一步复核", routingOperations)).toEqual({
+      type: "revise",
+      opCode: "T04-1",
+      text: "加一步复核",
+    });
+    expect(parseCommand("采纳 pa04", routingOperations)).toEqual({ type: "adopt", opCode: "PA04" });
+    expect(parseCommand("签署 P99", routingOperations)).toEqual({
+      type: "reply",
+      text: "未找到工序 P99",
+    });
   });
 
   it("parses new conversation commands from any stage", () => {
