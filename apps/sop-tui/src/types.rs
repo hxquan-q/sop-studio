@@ -92,6 +92,7 @@ pub struct JobDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationState {
+    #[serde(default)]
     pub op_name: String,
     pub slice: OperationSlice,
     pub candidate: CandidateOutput,

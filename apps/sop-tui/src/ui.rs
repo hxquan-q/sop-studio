@@ -130,9 +130,6 @@ fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
     let mut feed_lines: Vec<Line> = app
         .logs
         .iter()
-        .rev()
-        .take(18)
-        .rev()
         .map(|l| Line::from(l.as_str()))
         .collect();
     if !app.stream_buffer.is_empty() {
@@ -141,8 +138,19 @@ fn draw_workbench(frame: &mut Frame, app: &AppState, area: Rect) {
             Style::default().fg(Color::Yellow),
         )));
     }
+    let inner_height = right[1].height.saturating_sub(2) as usize;
+    let inner_width = right[1].width.saturating_sub(2).max(1) as usize;
+    let total_visual_lines: usize = feed_lines
+        .iter()
+        .map(|line| {
+            let w = line.width().max(1);
+            w.div_ceil(inner_width)
+        })
+        .sum();
+    let scroll_y = total_visual_lines.saturating_sub(inner_height).min(u16::MAX as usize) as u16;
     let feed = Paragraph::new(feed_lines)
         .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0))
         .block(Block::default().borders(Borders::ALL).title(" Agent 对话与事件流 "));
     frame.render_widget(feed, right[1]);
 }
