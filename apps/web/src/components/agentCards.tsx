@@ -1,4 +1,4 @@
-import { Badge, Button, EmptyState, Input, Select, Spinner, Table, TextArea } from "@raystack/apsara";
+import { Badge, Button, EmptyState, IconButton, Input, Select, Spinner, Table, TextArea } from "@raystack/apsara";
 import { Bot, Check, CircleCheck, Download, FileCheck2, RefreshCw, Send, X } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -49,6 +49,8 @@ export function ImportCard({
   onBomVersionChange,
   onStart,
   onFiles,
+  onSlotChange,
+  onRemove,
 }: {
   attachments: AgentFileAttachment[];
   productCode: string;
@@ -59,6 +61,8 @@ export function ImportCard({
   onBomVersionChange: (value: string) => void;
   onStart: () => void;
   onFiles: (files: File[]) => void;
+  onSlotChange: (id: string, slot: FileKey) => void;
+  onRemove: (id: string) => void;
 }) {
   const filesBySlot = new Map(attachments.map((attachment) => [attachment.slot, attachment.file]));
   const canStart =
@@ -71,7 +75,12 @@ export function ImportCard({
       <div className="agent-chat-card-head">
         <h2>准备导入</h2>
       </div>
-      <FileUpload files={attachments.map((attachment) => attachment.file)} onChange={onFiles}>
+      <FileUpload
+        className="agent-chat-import-upload-zone"
+        compact
+        files={attachments.map((attachment) => attachment.file)}
+        onChange={onFiles}
+      >
         <span>拖放 STP、工艺路线与 BOM 文件，或点击选择</span>
       </FileUpload>
       <div className="agent-chat-import-fields">
@@ -93,14 +102,34 @@ export function ImportCard({
         </Field>
       </div>
       <div className="agent-chat-import-slots">
-        {FILE_SLOTS.map((slot) => (
-          <div className="agent-chat-import-slot" key={slot.key}>
-            <span>{slot.label}</span>
-            <span className={filesBySlot.has(slot.key) ? "agent-chat-file-name" : "text-muted"}>
-              {filesBySlot.get(slot.key)?.name ?? "待添加"}
-            </span>
-          </div>
-        ))}
+        {FILE_SLOTS.map((slot) => {
+          const attachment = attachments.find((file) => file.slot === slot.key);
+          return (
+            <div className="agent-chat-import-slot" key={slot.key}>
+              <span className="agent-chat-import-slot-label">{slot.label}</span>
+              {attachment ? (
+                <>
+                  <span className="agent-chat-file-name">{attachment.file.name}</span>
+                  <Select value={attachment.slot} onValueChange={(value) => onSlotChange(attachment.id, value as FileKey)}>
+                    <Select.Trigger size="small" aria-label={`${attachment.file.name} 所在槽位`}>
+                      <Select.Value />
+                    </Select.Trigger>
+                    <Select.Content>
+                      {FILE_SLOTS.map((option) => (
+                        <Select.Item key={option.key} value={option.key}>{option.label}</Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select>
+                  <IconButton size={2} aria-label={`移除 ${attachment.file.name}`} onClick={() => onRemove(attachment.id)}>
+                    <X size={14} aria-hidden="true" />
+                  </IconButton>
+                </>
+              ) : (
+                <span className="text-muted">待添加</span>
+              )}
+            </div>
+          );
+        })}
       </div>
       {error ? <p className="agent-chat-card-error" role="status">{error}</p> : null}
       <div className="agent-chat-card-actions">

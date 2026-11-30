@@ -198,6 +198,8 @@ function AgentCardContent({
   onBomVersionChange,
   onStart,
   onFiles,
+  onSlotChange,
+  onRemove,
   jobId,
   onJobIdChange,
   isConfirmStage,
@@ -215,6 +217,8 @@ function AgentCardContent({
   onBomVersionChange: (value: string) => void;
   onStart: () => void;
   onFiles: (files: File[]) => void;
+  onSlotChange: (id: string, slot: FileKey) => void;
+  onRemove: (id: string) => void;
   jobId: string;
   onJobIdChange: (value: string) => void;
   isConfirmStage: boolean;
@@ -233,6 +237,8 @@ function AgentCardContent({
         onBomVersionChange={onBomVersionChange}
         onStart={onStart}
         onFiles={onFiles}
+        onSlotChange={onSlotChange}
+        onRemove={onRemove}
       />
     );
   }
@@ -607,6 +613,8 @@ export function AgentChatView() {
             void startImport();
           }}
           onFiles={addFiles}
+          onSlotChange={setAttachmentSlot}
+          onRemove={(id) => setAttachments((previous) => previous.filter((attachment) => attachment.id !== id))}
           jobId={confirmJobId}
           onJobIdChange={setConfirmJobId}
           isConfirmStage={activeStage === "human_confirm"}
@@ -742,32 +750,6 @@ export function AgentChatView() {
                 void submitCommand(message.text).finally(() => setSending(false));
               }}
             >
-              <PromptInput.Header>
-                {attachments.map((attachment) => (
-                  <Chat.Attachment
-                    className="agent-chat-attachment"
-                    key={attachment.id}
-                    description={FILE_SLOTS.find((slot) => slot.key === attachment.slot)?.label}
-                    onRemove={() => setAttachments((previous) => previous.filter((file) => file.id !== attachment.id))}
-                    removeLabel={`移除 ${attachment.file.name}`}
-                  >
-                    <span className="agent-chat-attachment-name">{attachment.file.name}</span>
-                    <Select
-                      value={attachment.slot}
-                      onValueChange={(value) => setAttachmentSlot(attachment.id, value as FileKey)}
-                    >
-                      <Select.Trigger size="small" aria-label={`${attachment.file.name} 文件类型`}>
-                        <Select.Value />
-                      </Select.Trigger>
-                      <Select.Content>
-                        {FILE_SLOTS.map((slot) => (
-                          <Select.Item key={slot.key} value={slot.key}>{slot.label}</Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select>
-                  </Chat.Attachment>
-                ))}
-              </PromptInput.Header>
               <PromptInput.Textarea
                 className="agent-chat-textarea"
                 placeholder="输入指令或消息…"
@@ -777,10 +759,16 @@ export function AgentChatView() {
                 <IconButton
                   type="button"
                   size={3}
+                  className="agent-chat-attach-button"
                   aria-label="添加文件"
                   onClick={() => fileInput.current?.click()}
                 >
                   <Paperclip size={17} />
+                  {attachments.length > 0 ? (
+                    <span className="agent-chat-attachment-count" aria-label={`${attachments.length} 个附件`}>
+                      {attachments.length}
+                    </span>
+                  ) : null}
                 </IconButton>
                 <input
                   ref={fileInput}

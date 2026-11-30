@@ -43,11 +43,12 @@ export const ShimmerButton = React.forwardRef<
             "--radius": borderRadius,
             "--speed": shimmerDuration,
             "--cut": shimmerSize,
-            "--bg": background,
+            "--bg": disabled ? "var(--sop-line)" : background,
+            color: disabled ? "var(--sop-muted)" : undefined,
           } as CSSProperties
         }
         className={cn(
-          "group relative z-0 flex min-h-8 cursor-pointer items-center justify-center gap-2 overflow-hidden [border-radius:var(--radius)] border border-border px-3 py-2 whitespace-nowrap text-sm text-surface [background:var(--bg)] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:translate-y-0",
+          "group relative z-0 flex min-h-8 cursor-pointer items-center justify-center gap-2 overflow-hidden [border-radius:var(--radius)] border border-border px-3 py-2 whitespace-nowrap text-sm text-surface [background:var(--bg)] disabled:cursor-not-allowed disabled:opacity-100 disabled:active:translate-y-0",
           "transform-gpu transition-transform duration-300 ease-in-out active:translate-y-px",
           className
         )}

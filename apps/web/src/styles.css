@@ -3854,3 +3854,66 @@ button.agent-chat-job-item { cursor: pointer; }
   .agent-chat-page { grid-template-columns: minmax(0, 1fr); }
   .agent-chat-sessions,.agent-chat-workspace { display: none; }
 }
+
+.shell:has(.agent-chat-page) {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.main:has(.agent-chat-page) {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.content:has(.agent-chat-page) {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agent-chat-page,
+.agent-chat-main,
+.agent-chat-thread,
+.agent-chat-messages,
+.agent-chat-sessions,
+.agent-chat-workspace {
+  min-height: 0;
+}
+
+.agent-chat-import-slot {
+  grid-template-columns: 76px minmax(0, 1fr) minmax(88px, auto) 30px;
+  min-height: 34px;
+  align-items: center;
+}
+
+.agent-chat-import-slot-label { white-space: nowrap; }
+.agent-chat-stage { min-height: 40px; align-items: center; gap: 0; padding: 0; }
+.agent-chat-stage-rail { align-self: stretch; align-items: flex-start; }
+.agent-chat-stage[data-current] .agent-chat-stage-dot { box-shadow: 0 0 0 3px var(--sop-accent-soft); }
+.agent-chat-stage-connector { bottom: -10px; }
+.agent-chat-stage-details { align-items: center; padding-top: 0; }
+.agent-chat-composer { flex: none; }
+.agent-chat-attachment-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--sop-accent);
+  color: var(--sop-surface);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+.agent-chat-attach-button { position: relative; }
+.agent-chat-import-upload-zone { margin: 0 0 10px; }
+.agent-chat-file-upload-compact { min-height: 96px; padding: 12px; }
+.agent-chat-upload-content { flex-direction: row; align-items: center; gap: 10px; }
+.agent-chat-import-upload-zone .agent-chat-upload-label { display: inline-flex; align-items: center; gap: 10px; margin: 0; }
+.agent-chat-import-upload-zone .agent-chat-upload-hint,
+.agent-chat-import-upload-zone .agent-chat-upload-file-list { display: none; }

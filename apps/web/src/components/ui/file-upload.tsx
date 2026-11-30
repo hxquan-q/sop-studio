@@ -27,10 +27,12 @@ const secondaryVariant = {
   },
 };
 
-export const FileUpload = ({ onChange, children, files: controlledFiles }: {
+export const FileUpload = ({ onChange, children, files: controlledFiles, compact = false, className }: {
   onChange?: (files: File[]) => void;
   children?: ReactNode;
   files?: File[];
+  compact?: boolean;
+  className?: string;
 }) => {
   const [localFiles, setLocalFiles] = useState<File[]>([]);
   const files = controlledFiles ?? localFiles;
@@ -50,28 +52,29 @@ export const FileUpload = ({ onChange, children, files: controlledFiles }: {
   return (
     <div
       data-agent-file-upload
-      className="w-full"
+      className={cn("w-full", className)}
       {...getRootProps({ role: "button", tabIndex: 0, "aria-label": "上传文件" })}
     >
       <motion.div
         onClick={open}
         whileHover={reduce ? undefined : "animate"}
         transition={{ duration: reduce ? 0 : 0.2 }}
-        className="group/file relative block w-full cursor-pointer overflow-hidden rounded-lg p-4"
+        className={cn("group/file relative block w-full cursor-pointer overflow-hidden rounded-lg p-4", compact && "agent-chat-file-upload-compact")}
       >
         <input {...getInputProps({ id: "file-upload-handle", "aria-label": "选择上传文件" })} />
         <div className="absolute inset-0 [mask-image:radial-gradient(ellipse_at_center,white,transparent)]">
           <GridPattern />
         </div>
-        <div className="flex flex-col items-center justify-center">
-          <p className="relative z-20 font-sans text-sm font-bold text-text">
+        <div className={cn("flex flex-col items-center justify-center", compact && "agent-chat-upload-content")}>
+          <p className={cn("relative z-20 font-sans text-sm font-bold text-text", compact && "agent-chat-upload-label")}>
+            {compact ? <Upload className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" /> : null}
             {children ?? "上传文件"}
           </p>
-          <p className="relative z-20 mt-2 font-sans text-xs font-normal text-text/70">
+          <p className={cn("relative z-20 mt-2 font-sans text-xs font-normal text-text/70", compact && "agent-chat-upload-hint")}>
             {isDragActive ? "松开以添加文件" : "拖放或点击选择文件"}
           </p>
-          <div className="relative mx-auto mt-10 w-full max-w-xl">
-            {files.length > 0 &&
+          <div className={cn("relative mx-auto mt-10 w-full max-w-xl", compact && "agent-chat-upload-file-list")}>
+            {!compact && files.length > 0 &&
               files.map((file, idx) => (
                 <motion.div
                   key={"file" + idx}
@@ -126,7 +129,7 @@ export const FileUpload = ({ onChange, children, files: controlledFiles }: {
                   </div>
                 </motion.div>
               ))}
-            {!files.length && (
+            {!compact && !files.length && (
               <motion.div
                 layoutId="file-upload"
                 layout={!reduce}
@@ -156,7 +159,7 @@ export const FileUpload = ({ onChange, children, files: controlledFiles }: {
               </motion.div>
             )}
 
-            {!files.length && (
+            {!compact && !files.length && (
               <motion.div
                 variants={secondaryVariant}
                 className="absolute inset-0 z-30 mx-auto mt-4 flex h-32 w-full max-w-[8rem] items-center justify-center rounded-md border border-dashed border-accent/50 bg-transparent opacity-0"
