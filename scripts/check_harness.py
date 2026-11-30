@@ -102,7 +102,7 @@ if not fl.exists():
 else:
     data = json.loads(fl.read_text(encoding="utf-8"))
     ids = [m["id"] for m in data.get("milestones", [])]
-    if ids != ["M0", "M1", "M2", "M3", "M4", "M5", "M6"]:
+    if ids != ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"]:
         errors.append(f"Unexpected milestone IDs: {ids}")
     for m in data["milestones"]:
         if not (ROOT / m["spec"]).exists():
@@ -118,5 +118,5 @@ if errors:
 
 print(
     f"ALL HARNESS CHECKS PASSED: AGENTS.md={len(agents_md.read_text(encoding='utf-8'))} chars, "
-    f"{len(skill_files)} skills verified, 7 milestones wired."
+    f"{len(skill_files)} skills verified, {len(ids)} milestones wired."
 )

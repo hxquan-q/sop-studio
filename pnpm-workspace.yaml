@@ -2,3 +2,7 @@ packages:
   - "apps/web"
   - "apps/desktop-tauri"
   - "services/orchestrator"
+allowBuilds:
+  '@google/genai': true
+  esbuild: true
+  protobufjs: true

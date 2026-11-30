@@ -1,6 +1,6 @@
 import { Table } from "@raystack/apsara";
 import { Box, Camera, Check, ChevronRight, ImageOff, LayoutGrid, List, Minus, PenLine, type LucideIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Segmented } from "../components/Segmented";
 import { CHANNEL_LABEL, NoJob, opCodeLabel, opName, StarMark } from "../components/opStatus";
@@ -32,6 +32,39 @@ function YesNo({ value, label }: { value: boolean; label: string }) {
     <Check className="text-success" size={15} strokeWidth={2.2} aria-label={`${label}：是`} />
   ) : (
     <Minus className="text-muted" size={15} aria-label={`${label}：否`} />
+  );
+}
+
+function OperationPreview({ op }: { op: StoredOperationState }) {
+  const api = useWorkbenchStore((s) => s.api);
+  const jobId = useWorkbenchStore((s) => s.jobId);
+  const [src, setSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setSrc(null);
+    if (!api || !jobId) return;
+    void api
+      .fetchBlob(`/jobs/${encodeURIComponent(jobId)}/operations/${encodeURIComponent(op.slice.op_code)}/view`)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [api, jobId, op.slice.op_code]);
+
+  if (src) return <img className="asset-preview-img" src={src} alt={`${op.slice.op_code} 三维视图`} />;
+  return (
+    <span className="asset-preview-empty">
+      <ImageOff size={30} strokeWidth={1.3} aria-hidden />
+      <span>暂无预览</span>
+    </span>
   );
 }
 
@@ -76,7 +109,6 @@ export function AssetsView() {
     <div className="page">
       <header className="page-head page-head-inline">
         <h1 className="page-title">素材</h1>
-        <p className="page-subtitle">每道工步的出图通道与排版产物</p>
       </header>
       <div className="assets-toolbar">
         <Segmented<RenderChannel | "all">
@@ -105,8 +137,7 @@ export function AssetsView() {
             <li key={op.slice.op_code}>
               <button type="button" className="card asset-card" onClick={() => open(op)}>
                 <span className="asset-preview">
-                  <ImageOff size={30} strokeWidth={1.3} aria-hidden />
-                  <span>暂无预览</span>
+                  <OperationPreview op={op} />
                 </span>
                 <span className="asset-body">
                   <span className="asset-title">

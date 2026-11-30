@@ -1,4 +1,4 @@
-import { Callout, Spinner } from "@raystack/apsara";
+import { Spinner } from "@raystack/apsara";
 import { CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
 import { useEffect } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
@@ -105,7 +105,6 @@ export function AppShell() {
               key={key}
               to={to}
               className="nav-item"
-              title={label}
               aria-label={label}
               aria-current={section === key ? "page" : undefined}
               data-active={section === key || undefined}
@@ -125,14 +124,17 @@ export function AppShell() {
           </span>
         </header>
         {error ? (
-          <Callout
-            className="error-banner"
-            type="alert"
-            dismissible
-            onDismiss={() => useWorkbenchStore.setState({ error: null })}
-          >
-            {translateError(error)}
-          </Callout>
+          <div className="status-panel status-danger error-banner" role="alert">
+            <span>{translateError(error)}</span>
+            <button
+              type="button"
+              className="error-dismiss"
+              aria-label="关闭错误提示"
+              onClick={() => useWorkbenchStore.setState({ error: null })}
+            >
+              ×
+            </button>
+          </div>
         ) : null}
         <main className="content">
           <Routes>
