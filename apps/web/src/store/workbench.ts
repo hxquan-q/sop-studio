@@ -18,6 +18,7 @@ import {
   type RoutingUpdateInput,
   type StoredOperationState,
 } from "../lib/api";
+import { clearCurrentJobId, readCurrentJobId, writeCurrentJobId } from "../lib/jobSession";
 import { resolveRuntimeEndpoint, type RuntimeEndpoint } from "../lib/transport";
 
 export type ReleaseOutcome =
@@ -104,6 +105,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const endpoint = await resolveRuntimeEndpoint();
       set({ endpoint, api: createApiClient(endpoint), loading: false });
       void get().refreshJobs();
+      const storedJobId = readCurrentJobId();
+      if (storedJobId) void get().loadJob(storedJobId);
     } catch (e) {
       set({ loading: false, error: errorMessage(e) });
     }
@@ -141,9 +144,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const job = await api.getJob(jobId);
       if (seq !== loadSeq) return; // a newer load superseded this response
+      writeCurrentJobId(jobId);
       set({ job, jobId, loading: false });
     } catch (e) {
       if (seq !== loadSeq) return;
+      if (e instanceof ApiError && e.status === 404 && readCurrentJobId() === jobId) {
+        clearCurrentJobId();
+      }
       set({ loading: false, error: errorMessage(e) });
     }
   },
