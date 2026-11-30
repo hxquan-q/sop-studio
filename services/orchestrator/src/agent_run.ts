@@ -471,7 +471,7 @@ export function createAgentTools(
 }
 
 const AGENT_SYSTEM_PROMPT =
-  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
+  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。通常用不超过 6 行的短句或要点回答，除非用户要求详细说明；简短回答不要加标题。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。调用 propose_* 后仅用不超过两句话提示用户查看提案卡，不要重述提案内容。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
 
 export function buildAgentPrompt(
   job: StoredJobState,
@@ -558,7 +558,9 @@ export async function runAgentTurn(options: {
         resourceLoader: loader,
         sessionManager: SessionManager.inMemory(options.scratchDir),
         ...(candidate ? { model: candidate.model, modelRuntime: candidate.runtime } : {}),
-        ...(candidate?.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
+        ...((candidate?.thinkingLevel ?? (candidate?.model.reasoning ? "low" : undefined))
+          ? { thinkingLevel: candidate!.thinkingLevel ?? "low" }
+          : {}),
       }));
       enforceAgentToolAllowlist(session);
       const abortSession = () => {

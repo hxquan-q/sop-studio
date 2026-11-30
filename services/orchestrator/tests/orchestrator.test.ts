@@ -26,6 +26,8 @@ import {
 } from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
+import { JobStore } from "../src/job_store";
+import type { AgentProposal } from "../src/agent_run";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -481,6 +483,65 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(overBudget.statusCode).toBe(422);
     expect(overBudget.json().code).toBe("CONTEXT_BUDGET_EXCEEDED");
     await app.close();
+  });
+
+  it("rejects repeat or cross-action transitions of Agent proposals", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-proposal-state-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-proposal-state")).statusCode).toBe(200);
+    await seed.close();
+
+    const proposal = (id: string, state: AgentProposal["state"]): AgentProposal => ({
+      id,
+      action: "revise_instructions",
+      op_code: SAMPLE_SLICE.op_code,
+      payload: {
+        old_instructions_text: SAMPLE_SLICE.sheet_name,
+        instructions_text: "修订后的作业指导。",
+        reason: "明确作业内容",
+      },
+      summary: "明确作业内容",
+      state,
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    store.save("job-agent-proposal-state", {
+      ...stored,
+      agent_proposals: {
+        "proposal-rejected": proposal("proposal-rejected", "pending"),
+        "proposal-accepted": proposal("proposal-accepted", "pending"),
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    const proposalUrl = (id: string, action: "accept" | "reject") =>
+      `/api/v1/jobs/job-agent-proposal-state/agent/proposals/${id}/${action}`;
+    const original = (await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text;
+
+    const rejected = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "reject"), headers });
+    expect(rejected.statusCode).toBe(200);
+    const rejectAgain = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "reject"), headers });
+    expect(rejectAgain.statusCode).toBe(409);
+    expect(rejectAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    const acceptRejected = await app.inject({ method: "POST", url: proposalUrl("proposal-rejected", "accept"), headers });
+    expect(acceptRejected.statusCode).toBe(409);
+    expect(acceptRejected.json().code).toBe("PROPOSAL_NOT_PENDING");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe(original);
+
+    const accepted = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "accept"), headers });
+    expect(accepted.statusCode).toBe(200);
+    const acceptAgain = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "accept"), headers });
+    expect(acceptAgain.statusCode).toBe(409);
+    expect(acceptAgain.json().code).toBe("PROPOSAL_NOT_PENDING");
+    const rejectAccepted = await app.inject({ method: "POST", url: proposalUrl("proposal-accepted", "reject"), headers });
+    expect(rejectAccepted.statusCode).toBe(409);
+    expect(rejectAccepted.json().code).toBe("PROPOSAL_NOT_PENDING");
+    expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe("修订后的作业指导。");
+
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
   it("keeps the agent prompt inside the single-step budget and trims chat history to fit", () => {

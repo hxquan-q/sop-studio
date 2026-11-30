@@ -2591,6 +2591,18 @@ code,
   align-items: center;
 }
 
+.model-chip-reasoning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--sop-muted);
+  font-size: 11px;
+}
+
+.model-chip-reasoning input {
+  accent-color: var(--sop-accent);
+}
+
 .channel-toggle {
   display: inline-flex;
   align-items: center;
@@ -3904,6 +3916,26 @@ button.agent-job-item { cursor: pointer; }
 .agent-thread-message { width: min(760px, 100%); max-width: 760px; margin-inline: auto; }
 .agent-thread-message[data-role="user"] { margin-right: 0; margin-left: auto; }
 .agent-run-parts { display: grid; min-width: 0; gap: 10px; }
+.agent-run-message-response h1,
+.agent-run-message-response h2,
+.agent-run-message-response h3,
+.agent-run-message-response h4,
+.agent-run-message-response h5,
+.agent-run-message-response h6 { margin: 12px 0 4px; font-weight: 600; }
+.agent-run-message-response h1 { font-size: 16px; }
+.agent-run-message-response h2 { font-size: 15px; }
+.agent-run-message-response h3,
+.agent-run-message-response h4,
+.agent-run-message-response h5,
+.agent-run-message-response h6 { font-size: 14px; }
+.agent-run-message-response p,
+.agent-run-message-response li { font-size: 14px; line-height: 1.65; }
+.agent-run-message-response ul,
+.agent-run-message-response ol { padding-left: 1.25em; }
+.agent-run-message-response table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.agent-run-message-response th,
+.agent-run-message-response td { padding: 4px 6px; border: 1px solid var(--sop-line); text-align: left; }
+.agent-run-message-response :not(pre) > code { padding: 1px 4px; border-radius: 3px; background: var(--sop-bg); font-family: var(--sop-font-mono); font-size: .92em; }
 .agent-run-reasoning { min-width: 0; color: var(--sop-muted); }
 .agent-run-reasoning-trigger { display: flex; width: 100%; align-items: center; gap: 8px; padding: 4px 0; color: inherit; text-align: left; }
 .agent-run-reasoning-content { padding: 8px 12px; border-left: 2px solid var(--sop-line); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }

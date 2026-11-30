@@ -29,7 +29,7 @@ export function AgentRunParts({
           return <Reasoning key={`reasoning-${index}`} text={part.text} ms={part.ms} streaming={part.streaming} />;
         }
         if (part.kind === "text") {
-          return <MessageResponse key={`text-${index}`}>{part.text}</MessageResponse>;
+          return <MessageResponse key={`text-${index}`} className="agent-run-message-response">{part.text}</MessageResponse>;
         }
         if (part.kind === "tool_group") {
           return <AgentToolActivity key={part.id} group={part} onSelect={onSelectOperation} />;

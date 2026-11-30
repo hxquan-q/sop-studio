@@ -1986,11 +1986,6 @@ export async function buildOrchestratorServer(
     }
   });
 
-  const findAgentProposal = (job: StoredJobState, proposalId: string) => {
-    const proposal = job.agent_proposals?.[proposalId];
-    if (!proposal || proposal.state !== "pending") return undefined;
-    return proposal;
-  };
   const updateStoredApprovalPart = (job: StoredJobState, proposal: AgentProposal) => {
     for (const turn of job.agent_chat ?? []) {
       for (const part of turn.parts) {
@@ -2004,8 +1999,11 @@ export async function buildOrchestratorServer(
     async (req, reply) => {
       const job = jobs.get(req.params.jobId);
       if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
-      const proposal = findAgentProposal(job, req.params.id);
+      const proposal = job.agent_proposals?.[req.params.id];
       if (!proposal) return reply.code(404).send({ error: "PROPOSAL_NOT_FOUND", code: "PROPOSAL_NOT_FOUND" });
+      if (proposal.state !== "pending") {
+        return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+      }
       const op = job.operations.get(proposal.op_code);
       if (!op) return reply.code(404).send({ error: "OP_NOT_FOUND", code: "OP_NOT_FOUND" });
       if (exportingJobs.has(job.job_id)) {
@@ -2050,8 +2048,11 @@ export async function buildOrchestratorServer(
     async (req, reply) => {
       const job = jobs.get(req.params.jobId);
       if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
-      const proposal = findAgentProposal(job, req.params.id);
+      const proposal = job.agent_proposals?.[req.params.id];
       if (!proposal) return reply.code(404).send({ error: "PROPOSAL_NOT_FOUND", code: "PROPOSAL_NOT_FOUND" });
+      if (proposal.state !== "pending") {
+        return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+      }
       proposal.state = "rejected";
       updateStoredApprovalPart(job, proposal);
       persist(job);
