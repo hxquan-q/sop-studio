@@ -45,6 +45,19 @@ const MARGIN = 24;
 const MIN_CONTEXT = 0.35;
 /// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
 const RENDER_CONCURRENCY = 3;
+let activeRenders = 0;
+const waitingRenders: Array<() => void> = [];
+
+const acquireRenderSlot = () =>
+  activeRenders < RENDER_CONCURRENCY
+    ? (activeRenders++, Promise.resolve())
+    : new Promise<void>((resolve) => waitingRenders.push(resolve));
+
+const releaseRenderSlot = () => {
+  const next = waitingRenders.shift();
+  if (next) next();
+  else activeRenders--;
+};
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
@@ -221,24 +234,15 @@ export function renderOperationViews(
   outDir: string,
 ): Map<string, Promise<string>> {
   fs.mkdirSync(outDir, { recursive: true });
-  let active = 0;
-  const waiting: Array<() => void> = [];
-  const acquire = () =>
-    active < RENDER_CONCURRENCY ? (active++, Promise.resolve()) : new Promise<void>((resolve) => waiting.push(resolve));
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  };
   const renders = new Map<string, Promise<string>>();
   for (const [opCode, view] of views) {
     if (!view.highlight.length) continue;
     const fileCode = [...opCode].map((character) => character.codePointAt(0)!.toString(16)).join("_");
     const outPng = path.join(outDir, `${fileCode}.png`);
-    const render = acquire()
+    const render = acquireRenderSlot()
       .then(() => renderOperationView(solidcraftBin, stpPath, bodyNames, view, size, outPng))
       .then(() => outPng)
-      .finally(release);
+      .finally(releaseRenderSlot);
     renders.set(opCode, render);
   }
   return renders;
