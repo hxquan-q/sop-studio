@@ -23,6 +23,7 @@ import {
   mapPiEvent,
   resolveJobEvalPath,
   searchBom,
+  toolOutput,
 } from "../src/agent_run";
 import type { StoredJobState, StoredOperationState } from "../src/server";
 
@@ -363,4 +364,17 @@ describe("Agent tool result filtering and bounds", () => {
     });
   });
 
+  it("serializes complete bounded tool data under the model content limit", () => {
+    const output = toolOutput("工序列表", Array.from({ length: 60 }, (_, index) => ({
+      op_code: `A${index}`,
+      name: "工序名称".repeat(200),
+    })));
+    const text = output.content[0]!.text;
+    const serialized = text.slice(text.indexOf("\n") + 1);
+    const parsed = JSON.parse(serialized);
+
+    expect(text.length).toBeLessThanOrEqual(4000);
+    expect(parsed).toEqual(output.details.data);
+    expect(parsed).toMatchObject({ truncated: true });
+  });
 });
