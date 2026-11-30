@@ -363,14 +363,14 @@ function restoreJob(persisted: PersistedJob): StoredJobState {
   };
 }
 
-function createViewRenderPlan(
+export function createViewRenderPlan(
   stpPath: string,
   bodyNames: string[],
   size: [number, number],
   outDir: string,
   views: ReadonlyMap<string, OperationView>,
 ): ViewRenderPlan | undefined {
-  const highlightedViews = [...views].filter(([, view]) => view.highlight.length > 0);
+  const highlightedViews = [...views].filter(([, view]) => view.highlight.length > 0 || view.callouts.length > 0);
   if (!highlightedViews.length) return undefined;
   return {
     stp_path: stpPath,
