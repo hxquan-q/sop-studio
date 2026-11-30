@@ -147,7 +147,7 @@ describe("planOperationView", () => {
       "positive-y": [],
       "negative-y": [],
     };
-    const scores = scoreProcessViewPickHits(fakePick);
+    const scores = scoreProcessViewPickHits(fakePick, new Set(["Housing", "Cover"]));
 
     expect(scores).toEqual({
       positiveZ: 4,
@@ -158,6 +158,39 @@ describe("planOperationView", () => {
       negativeY: 0,
     });
     expect(chooseProcessViewDirection(scores)).toBe("positive-z");
+  });
+
+  it("does not score an envelope hit inside a body target's expanded bbox", () => {
+    const hits = {
+      "positive-z": [{
+        target: {
+          kind: "body" as const,
+          point: [0, 0, 0] as [number, number, number],
+          body: "Screw",
+          bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] },
+        },
+        hit: { body: "Cover", point: [0, 0, 0] as [number, number, number] },
+        origin: [0, 0, 10] as [number, number, number],
+        dir: [0, 0, -1] as [number, number, number],
+      }, {
+        target: {
+          kind: "body" as const,
+          point: [0, 0, 0] as [number, number, number],
+          body: "Cover",
+          bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] },
+        },
+        hit: { body: "Cover", point: [0, 0, 0] as [number, number, number] },
+        origin: [0, 0, 10] as [number, number, number],
+        dir: [0, 0, -1] as [number, number, number],
+      }],
+      "negative-z": [],
+      "positive-x": [],
+      "negative-x": [],
+      "positive-y": [],
+      "negative-y": [],
+    };
+
+    expect(scoreProcessViewPickHits(hits, new Set(["Cover"])).positiveZ).toBe(1);
   });
 
   it("uses all highlighted body centres and one exact anchor per projected cluster", () => {

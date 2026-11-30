@@ -273,7 +273,9 @@ const PROCESS_VIEW_AXES = [
 
 export function scoreProcessViewPickHits(
   hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
+  envelopeBodies: ReadonlySet<string>,
 ): ProcessViewDirectionScores {
+  const envelopeBodyNames = new Set([...envelopeBodies].map(normalizedBodyName));
   const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
     hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
       if (!hit) return false;
@@ -293,10 +295,12 @@ export function scoreProcessViewPickHits(
         ) / directionLength;
         return Math.abs(hit.depth - anchorDepth) <= 3;
       }
-      if (typeof hit.body === "string" && (
-        normalizedBodyName(hit.body) === normalizedBodyName(target.body ?? "") ||
-        (target.proxy_body !== undefined && normalizedBodyName(hit.body) === normalizedBodyName(target.proxy_body))
+      const hitBodyName = typeof hit.body === "string" ? normalizedBodyName(hit.body) : undefined;
+      if (hitBodyName && (
+        hitBodyName === normalizedBodyName(target.body ?? "") ||
+        (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
       )) return true;
+      if (hitBodyName && envelopeBodyNames.has(hitBodyName)) return false;
       return Boolean(target.bbox && hit.point &&
         hit.point.every((value, axis) => value >= target.bbox!.min[axis]! - 3 && value <= target.bbox!.max[axis]! + 3));
     }).length;
@@ -391,7 +395,7 @@ export async function measureProcessViewDirection(
   bodies: EvalBody[],
   view: OperationView,
   highlightParts: HighlightPart[],
-  _envelopeBodies: ReadonlySet<string>,
+  envelopeBodies: ReadonlySet<string>,
   size: [number, number],
 ): Promise<ProcessViewDirectionMeasurement> {
   const uniqueTargets = processViewProbeTargets(view, size, bodies, highlightParts);
@@ -489,7 +493,7 @@ export async function measureProcessViewDirection(
         });
       });
     });
-    return { scores: scoreProcessViewPickHits(hitsByDirection), firstHits };
+    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits };
   } finally {
     fs.rmSync(probePath, { force: true });
   }
