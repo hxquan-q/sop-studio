@@ -147,6 +147,35 @@ describe("planOperationView", () => {
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
+  it("builds a projection-only process view without laying out callouts", () => {
+    const bodies = [
+      { name: "Housing", bbox: { min: [0, 0, 0] as [number, number, number], max: [100, 100, 100] as [number, number, number] } },
+      { name: "Screw_1", bbox: { min: [10, 10, 10] as [number, number, number], max: [15, 15, 15] as [number, number, number] } },
+    ];
+    const parts = [{
+      part_code: "SCREW",
+      bom_name: "è°ƒè°èžºæ†",
+      occurrences: ["Screw_1"],
+      anchors_mm: [[12, 12, 12] as [number, number, number]],
+    }];
+    const view = planOperationView(
+      bodies,
+      { active_parts: [], historical_occurrences: ["Housing", "Screw_1"] },
+      [800, 600],
+      parts,
+      "positive-z",
+      false,
+    );
+
+    expect(view.callouts).toEqual([]);
+    expect(view.highlight).toEqual(["Screw_1"]);
+    expect(processViewProbeTargets(view, [800, 600], bodies, parts)).toContainEqual({
+      kind: "body",
+      point: [12.5, 12.5, 12.5],
+      body: "Screw_1",
+    });
+  });
+
   it("renders process-only context as light grey x-ray", () => {
     const commands = operationViewCommands({
       camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 1 },

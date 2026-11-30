@@ -547,6 +547,7 @@ export function planOperationView(
   [width, height]: [number, number],
   highlightParts?: HighlightPart[],
   processDirection?: ProcessViewDirection,
+  includeCallouts = true,
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
   const plannedParts = slice.active_parts.length > 0
@@ -663,9 +664,11 @@ export function planOperationView(
   const boxHeight = Math.min(BOX_H, (availableHeight - gap * Math.max(anchors.length - 1, 0)) / Math.max(anchors.length, 1));
   const pitch = boxHeight + gap;
   const top = Math.max(MARGIN, (height - (boxHeight * anchors.length + gap * Math.max(anchors.length - 1, 0))) / 2);
-  const callouts: CalloutPlacementDto[] = processOnly && anchors.length > 0
-    ? solveFourQuadrantCallouts([width, height], anchors)
-    : anchors.map(({ label, anchor }, index) => ({
+  const callouts: CalloutPlacementDto[] = !includeCallouts
+    ? []
+    : processOnly && anchors.length > 0
+      ? solveFourQuadrantCallouts([width, height], anchors)
+      : anchors.map(({ label, anchor }, index) => ({
         id: `callout_${index + 1}`,
         label,
         anchor_px: anchor,

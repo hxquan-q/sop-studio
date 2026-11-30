@@ -2268,7 +2268,7 @@ export async function buildOrchestratorServer(
         if (!selection.ok) {
           return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
         }
-        const provisionalView = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, "positive-z");
+        const provisionalView = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, "positive-z", false);
         if (!provisionalView.callouts.length || (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length)) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
