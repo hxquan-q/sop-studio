@@ -2997,7 +2997,7 @@ code,
 
 .agent-stage-item {
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 9px;
   min-width: 0;
@@ -3010,11 +3010,11 @@ code,
 }
 
 .agent-stage-label {
-  overflow: hidden;
+  min-width: 0;
   color: var(--sop-ink-2);
   font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .agent-stage-item[data-current] .agent-stage-label {
