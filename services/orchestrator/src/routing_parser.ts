@@ -114,6 +114,87 @@ export function extractJsonArray(reply: string): unknown {
   return JSON.parse(reply.slice(start, end + 1));
 }
 
+type RawRoutingStep = Record<string, unknown>;
+
+function isRawRoutingStep(value: unknown): value is RawRoutingStep {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function rawOpCode(step: RawRoutingStep): string {
+  return String(step.op_code ?? "").trim();
+}
+
+function lineValues(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (value === undefined || value === null || value === "") return [];
+  return String(value).split(/\r?\n/);
+}
+
+function mergeContinuation(previous: RawRoutingStep, continuation: RawRoutingStep) {
+  for (const field of ["steps", "mutual_checks", "self_checks", "notes", "params"] as const) {
+    if (continuation[field] !== undefined && continuation[field] !== null) {
+      previous[field] = [...lineValues(previous[field]), ...lineValues(continuation[field])];
+    }
+  }
+  for (const field of ["materials", "tools"] as const) {
+    if (continuation[field] !== undefined && continuation[field] !== null) {
+      const existing = previous[field];
+      previous[field] = [
+        ...(Array.isArray(existing) ? existing : existing === undefined || existing === null ? [] : [existing]),
+        ...(Array.isArray(continuation[field]) ? continuation[field] : [continuation[field]]),
+      ];
+    }
+  }
+  for (const field of ["op_name", "std"] as const) {
+    const value = continuation[field];
+    if ((previous[field] === undefined || previous[field] === "") && value !== undefined) {
+      previous[field] = value;
+    }
+  }
+  if (continuation.is_key === true || continuation.is_key === "是") previous.is_key = continuation.is_key;
+}
+
+function mergeEmptyOpCodeRows(parts: unknown[][], keepLeading = false): unknown[] {
+  const rows: unknown[] = [];
+  for (const part of parts) {
+    for (const value of part) {
+      if (!isRawRoutingStep(value)) {
+        rows.push(value);
+        continue;
+      }
+      const step = { ...value };
+      const opCode = rawOpCode(step);
+      if (!opCode) {
+        const previous = rows.at(-1);
+        if (isRawRoutingStep(previous) && rawOpCode(previous)) {
+          mergeContinuation(previous, step);
+        } else if (keepLeading) {
+          if (isRawRoutingStep(previous) && !rawOpCode(previous)) {
+            mergeContinuation(previous, step);
+          } else {
+            rows.push(step);
+          }
+        }
+        continue;
+      }
+      step.op_code = opCode;
+      rows.push(step);
+    }
+  }
+  return rows;
+}
+
+function parseChunkRows(reply: string): unknown[] {
+  const value = extractJsonArray(reply);
+  if (!Array.isArray(value)) throw new Error("Routing response must be a JSON array");
+  const rows = mergeEmptyOpCodeRows([value], true);
+  rows.forEach((row, index) => {
+    if (index === 0 && isRawRoutingStep(row) && !rawOpCode(row)) return;
+    RoutingStepSchema.parse(row);
+  });
+  return rows;
+}
+
 /// One tool-less, in-memory Pi session per call; returns the last assistant text.
 export async function promptOnce(
   systemPrompt: string,
@@ -210,14 +291,14 @@ async function parseChunk(
   chunk: RoutingChunk,
   scratchDir: string,
   resolveCandidates?: ResolveModelCandidates,
-): Promise<RoutingStep[]> {
-  return promptWithCandidates(
+): Promise<unknown[]> {
+  return promptWithCandidates<unknown[]>(
     SYSTEM_PROMPT,
     chunkPrompt(chunk),
     scratchDir,
     resolveCandidates,
     {},
-    (reply) => z.array(RoutingStepSchema).parse(extractJsonArray(reply)),
+    parseChunkRows,
   );
 }
 
@@ -237,6 +318,11 @@ function mergeByOpCode(parts: RoutingStep[][]): RoutingStep[] {
   return [...merged.values()];
 }
 
+export function mergeRoutingSteps(parts: unknown[][]): RoutingStep[] {
+  const normalized = mergeEmptyOpCodeRows(parts);
+  return mergeByOpCode([normalized.map((step) => RoutingStepSchema.parse(step))]);
+}
+
 export async function parseRoutingText(
   text: string,
   scratchDir: string,
@@ -247,7 +333,7 @@ export async function parseRoutingText(
   if (chunks.length === 0) {
     throw new Error("Routing file contains no data rows");
   }
-  const results: RoutingStep[][] = new Array(chunks.length);
+  const results: unknown[][] = new Array(chunks.length);
   let next = 0;
   const worker = async () => {
     while (next < chunks.length) {
@@ -256,5 +342,5 @@ export async function parseRoutingText(
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, chunks.length) }, worker));
-  return mergeByOpCode(results);
+  return mergeRoutingSteps(results);
 }

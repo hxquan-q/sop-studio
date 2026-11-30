@@ -1,6 +1,8 @@
 """Read-only flattening of routing files (xlsx/xls/csv/txt) into text the parsing agent reads."""
 from __future__ import annotations
 
+import csv
+import io
 from pathlib import Path
 
 import openpyxl
@@ -26,6 +28,15 @@ def _rows_to_text(sheet_name: str, rows: list[list[object]]) -> str:
     return "\n".join(lines)
 
 
+def _decode_text(path: Path, raw: bytes) -> str:
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"{path.name}: text is neither UTF-8 nor GB18030")
+
+
 def routing_file_to_text(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
@@ -40,12 +51,11 @@ def routing_file_to_text(path: Path) -> str:
         return "\n\n".join(
             _rows_to_text(sh.name, [sh.row_values(r) for r in range(sh.nrows)]) for sh in book.sheets()
         )
-    if suffix in (".csv", ".tsv", ".txt", ".md"):
-        raw = path.read_bytes()
-        for encoding in ("utf-8-sig", "gb18030"):
-            try:
-                return f"# sheet: {path.stem}\n" + raw.decode(encoding)
-            except UnicodeDecodeError:
-                continue
-        raise ValueError(f"{path.name}: text is neither UTF-8 nor GB18030")
+    if suffix in (".csv", ".tsv"):
+        decoded = _decode_text(path, path.read_bytes())
+        delimiter = "\t" if suffix == ".tsv" else ","
+        rows = [list(row) for row in csv.reader(io.StringIO(decoded, newline=""), delimiter=delimiter)]
+        return _rows_to_text(path.stem, rows)
+    if suffix in (".txt", ".md"):
+        return f"# sheet: {path.stem}\n" + _decode_text(path, path.read_bytes())
     raise ValueError(f"Unsupported routing file type '{suffix}' (use .xlsx/.xls/.csv/.txt)")

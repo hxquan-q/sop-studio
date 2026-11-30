@@ -17,7 +17,7 @@ import {
   createIsolatedPiWorkerConfig,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
-import { splitRoutingText } from "../src/routing_parser";
+import { mergeRoutingSteps, splitRoutingText } from "../src/routing_parser";
 import { buildOrchestratorServer, processSpecSources, type OperationRouting } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 
@@ -578,5 +578,72 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
 describe("routing text preprocessing", () => {
   it("does not create an LLM chunk for an empty sheet marker", () => {
     expect(splitRoutingText("# sheet: routing-empty\n")).toEqual([]);
+  });
+
+  it("keeps an escaped quoted multiline cell on one physical row across a chunk boundary", () => {
+    const dataRows = Array.from({ length: 13 }, (_, index) => {
+      const opCode = `A${String(index + 1).padStart(2, "0")}`;
+      const content = index === 11 ? '"定位支架\\n复核螺钉"' : "常规作业";
+      return `${opCode}\t装配\t${content}`;
+    });
+    const chunks = splitRoutingText(
+      `# sheet: synthetic\nrouting title\n工序号\t工序名称\t作业内容\n${dataRows.join("\n")}`,
+    );
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]?.rows.at(-1)).toBe('A12\t装配\t"定位支架\\n复核螺钉"');
+    expect(chunks[1]?.rows).toEqual(["A13\t装配\t常规作业"]);
+  });
+
+  it("merges empty-code continuation rows within and across chunks before validation", () => {
+    const step = (op_code: string, overrides: Record<string, unknown> = {}) => ({
+      op_code,
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps: ["安装支架"],
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+      ...overrides,
+    });
+    const merged = mergeRoutingSteps([
+      [
+        step("A01"),
+        step("", {
+          steps: ["复核安装"],
+          materials: [{ code: "P1", name: "螺钉", qty: 2 }],
+          tools: [{ name: "电批", qty: 1 }],
+        }),
+      ],
+      [step("", { steps: ["确认扭矩"] })],
+    ]);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.steps).toEqual(["安装支架", "复核安装", "确认扭矩"]);
+    expect(merged[0]?.materials).toEqual([{ code: "P1", name: "螺钉", qty: 2 }]);
+    expect(merged[0]?.tools).toEqual([{ name: "电批", qty: 1 }]);
+  });
+
+  it("merges duplicate operation codes across chunks", () => {
+    const step = (steps: string[]) => ({
+      op_code: "A01",
+      op_name: "装配",
+      is_key: false,
+      std: "",
+      steps,
+      materials: [],
+      tools: [],
+      mutual_checks: [],
+      self_checks: [],
+      notes: [],
+      params: [],
+    });
+
+    expect(mergeRoutingSteps([[step(["安装支架"])], [step(["复核安装"])]]))
+      .toMatchObject([{ op_code: "A01", steps: ["安装支架", "复核安装"] }]);
   });
 });
