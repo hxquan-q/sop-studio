@@ -3612,13 +3612,18 @@ button.agent-chat-job-item { cursor: pointer; }
 }
 
 .agent-chat-confirm > .field { width: min(320px, 100%); }
-.agent-chat-signers { display: grid; max-width: 560px; gap: 10px; margin-bottom: 10px; }
+.agent-chat-signers { display: grid; width: 100%; gap: 10px; margin-bottom: 10px; }
+.agent-chat-signers-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.agent-chat-signers-header .agent-chat-review-progress { margin: 0; font-size: 12px; }
+.agent-chat-signer-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.agent-chat-review-progress-track { height: 6px; overflow: hidden; border-radius: 999px; background: var(--sop-subtle); }
+.agent-chat-review-progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--sop-accent); transition: width 180ms ease-out; }
 
 .agent-chat-signer-row {
   display: grid;
-  grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
   font-size: 12px;
 }
 
@@ -3686,7 +3691,7 @@ button.agent-chat-job-item { cursor: pointer; }
 }
 
 @media (max-width: 480px) {
-.agent-chat-import-fields,.agent-chat-signer-row { grid-template-columns: minmax(0, 1fr); }
+  .agent-chat-import-fields,.agent-chat-signer-fields { grid-template-columns: minmax(0, 1fr); }
 }
 
 @theme inline {
@@ -3717,11 +3722,17 @@ button.agent-chat-job-item { cursor: pointer; }
 [data-ai-workspace] *::before,
 [data-ai-workspace] *::after {
   box-sizing: border-box;
+}
+
+[data-ai-workspace],
+[data-ai-workspace] *:not([class*="input-module_"]),
+[data-ai-workspace] *:not([class*="input-module_"])::before,
+[data-ai-workspace] *:not([class*="input-module_"])::after {
   border: 0 solid var(--color-border);
 }
 
 [data-ai-workspace] button,
-[data-ai-workspace] input,
+[data-ai-workspace] input:not([class*="input-module_"]),
 [data-ai-workspace] textarea,
 [data-ai-workspace] select {
   font: inherit;

@@ -15,6 +15,7 @@ import { parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
 import { deriveStageSuggestions, type StageSuggestion } from "../lib/agentSuggestions";
 import { classifySlot } from "../lib/agentFileSlots";
+import { hasInstructionStepMarkers, splitInstructionSteps } from "../lib/instructionSteps";
 import {
   currentStage,
   deriveStages,
@@ -25,7 +26,7 @@ import {
   type StageStatus,
 } from "../lib/agentPipeline";
 import { buildTimeline, canReleaseAtStage, type TimelineItem } from "../lib/agentTimeline";
-import { FILE_SLOTS, type FileKey } from "../components/ingestForm";
+import type { FileKey } from "../components/ingestForm";
 import {
   type AgentFileAttachment,
   AssignCard,
@@ -190,26 +191,18 @@ function ScrollToLatest({ jobId }: { jobId: string | null }) {
   return null;
 }
 
-function instructionSteps(text: string): string[] | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  if (/^1[、.．]\s*/u.test(trimmed)) {
-    return trimmed
-      .split(/(?=\d+[、.．]\s*)/u)
-      .map((step) => step.replace(/^\d+[、.．]\s*/u, "").trim())
-      .filter(Boolean);
-  }
-  const lines = trimmed.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
-  return lines.length > 1 ? lines : null;
-}
-
 function InstructionText({ text }: { text: string }) {
-  const steps = instructionSteps(text);
-  return steps ? (
-    <ol className="agent-instructions-list">
-      {steps.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
-    </ol>
-  ) : <MessageResponse>{text || "暂无作业指导内容。"}</MessageResponse>;
+  const steps = splitInstructionSteps(text);
+  const lines = text.trim().split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  if (hasInstructionStepMarkers(text) || lines.length > 1) {
+    const items = hasInstructionStepMarkers(text) ? steps : lines;
+    return (
+      <ol className="agent-instructions-list">
+        {items.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}
+      </ol>
+    );
+  }
+  return <MessageResponse>{text || "暂无作业指导内容。"}</MessageResponse>;
 }
 
 function ParseTool({
@@ -504,7 +497,7 @@ export function AgentChatView() {
   const [dragging, setDragging] = useState(false);
   const [sending, setSending] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(true);
-  const [artifactOpen, setArtifactOpen] = useState(true);
+  const [artifactOpen, setArtifactOpen] = useState(false);
   const [artifactTab, setArtifactTab] = useState("station");
   const [selectedOpCode, setSelectedOpCode] = useState<string | null>(null);
   const [stationView, setStationView] = useState<{
@@ -516,6 +509,11 @@ export function AgentChatView() {
   } | null>(null);
 
   const job = workbench.job;
+  const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
+  useEffect(() => {
+    setArtifactOpen(Boolean(job || activeIngest));
+  }, [job?.job_id, activeIngest]);
+
   const stages = deriveStages({
     ingestId: pipeline.ingestId,
     ingest: pipeline.ingest,
@@ -1027,7 +1025,6 @@ export function AgentChatView() {
   }
 
   const materialData = materialRows(job);
-  const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
   const currentView = stationView?.jobId === job?.job_id && stationView?.opCode === selectedOperation?.slice.op_code
     ? stationView
     : null;
@@ -1238,19 +1235,7 @@ export function AgentChatView() {
           </ArtifactHeader>
           {artifactOpen ? (
             <ArtifactContent className="agent-artifact-content">
-              {!job && !activeIngest ? (
-                <div className="agent-artifact-import">
-                  <h2>导入文件</h2>
-                  <label>产品编码<input value={productCode} onChange={(event) => setProductCode(event.target.value)} /></label>
-                  <label>BOM 版本<input value={bomVersion} onChange={(event) => setBomVersion(event.target.value)} /></label>
-                  <div className="agent-artifact-files">
-                    {FILE_SLOTS.map((slot) => {
-                      const attachment = attachments.find((file) => file.slot === slot.key);
-                      return <div key={slot.key}><span>{slot.label}</span><strong>{attachment?.file.name ?? "待添加"}</strong></div>;
-                    })}
-                  </div>
-                </div>
-              ) : (
+              {job || activeIngest ? (
                 <Tabs value={artifactTab} onValueChange={setArtifactTab} className="agent-artifact-tabs">
                   <TabsList className="agent-artifact-tab-list">
                     <TabsTrigger value="station">工位</TabsTrigger>
@@ -1355,7 +1340,7 @@ export function AgentChatView() {
                     <ReleaseCard job={job} canRelease={canReleaseAtStage(activeStage)} isHumanReview={activeStage === "human_review"} />
                   </TabsContent>
                 </Tabs>
-              )}
+              ) : null}
             </ArtifactContent>
           ) : null}
         </Artifact>

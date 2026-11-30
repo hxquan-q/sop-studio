@@ -323,28 +323,56 @@ export function AssignCard({
   );
 }
 
-export function ReviewSigners() {
+export function ReviewSigners({
+  signedCount,
+  operationCount,
+  signedCriticalCount,
+  criticalCount,
+}: {
+  signedCount: number;
+  operationCount: number;
+  signedCriticalCount: number;
+  criticalCount: number;
+}) {
   const signer = useAgentPipelineStore((state) => state.signer);
   const setSigner = useAgentPipelineStore((state) => state.setSigner);
+  const progress = operationCount === 0 ? 0 : (signedCount / operationCount) * 100;
   return (
     <section className="agent-chat-card agent-chat-signers">
-      <h2>签署身份</h2>
-      <label className="agent-chat-signer-row">
-        <span>PE 工艺工程师</span>
-        <Input
-          size="small"
-          value={signer.pe}
-          onChange={(event) => setSigner(event.target.value, signer.qe)}
-        />
-      </label>
-      <label className="agent-chat-signer-row">
-        <span>QE 质量工程师</span>
-        <Input
-          size="small"
-          value={signer.qe}
-          onChange={(event) => setSigner(signer.pe, event.target.value)}
-        />
-      </label>
+      <div className="agent-chat-signers-header">
+        <h2>签署身份</h2>
+        <p className="agent-chat-review-progress">
+          已签署 {signedCount}/{operationCount}（★ {signedCriticalCount}/{criticalCount}）
+        </p>
+      </div>
+      <div
+        className="agent-chat-review-progress-track"
+        role="progressbar"
+        aria-label="签署进度"
+        aria-valuemin={0}
+        aria-valuemax={operationCount || 1}
+        aria-valuenow={signedCount}
+      >
+        <span style={{ width: `${progress}%` }} />
+      </div>
+      <div className="agent-chat-signer-fields">
+        <label className="agent-chat-signer-row">
+          <span>PE 工艺工程师</span>
+          <Input
+            size="small"
+            value={signer.pe}
+            onChange={(event) => setSigner(event.target.value, signer.qe)}
+          />
+        </label>
+        <label className="agent-chat-signer-row">
+          <span>QE 质量工程师</span>
+          <Input
+            size="small"
+            value={signer.qe}
+            onChange={(event) => setSigner(signer.pe, event.target.value)}
+          />
+        </label>
+      </div>
     </section>
   );
 }
@@ -371,10 +399,12 @@ export function ReviewBoard({
 
   return (
     <section className="agent-chat-card agent-chat-review-board">
-      <ReviewSigners />
-      <p className="agent-chat-review-progress">
-        已签署 {signedCount}/{operations.length}（★ {signedCriticalCount}/{critical.length}）
-      </p>
+      <ReviewSigners
+        signedCount={signedCount}
+        operationCount={operations.length}
+        signedCriticalCount={signedCriticalCount}
+        criticalCount={critical.length}
+      />
       {needsAction.length === 0 ? (
         <p className="agent-chat-card-note">所有工序均已签署。</p>
       ) : (

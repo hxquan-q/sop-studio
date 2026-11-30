@@ -81,6 +81,9 @@ describe("ReviewBoard", () => {
     render(<ReviewBoard operations={operations} onSign={() => {}} onView={() => {}} />);
 
     expect(screen.getByText("已签署 1/2（★ 0/1）")).toBeTruthy();
+    expect(screen.getByRole("progressbar", { name: "签署进度" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "PE 工艺工程师" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "QE 质量工程师" })).toBeTruthy();
     expect(screen.getByText("生成失败")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "签署" })).toBeNull();
     expect(screen.getByRole("button", { name: "查看" })).toBeTruthy();
