@@ -116,6 +116,7 @@ function jobDetail(generationState: "queued" | "running" | "done" | "failed" | "
 function createHarness() {
   const requests: Array<{ url: string; init?: RequestInit }> = [];
   let pollCount = 0;
+  let jobFetchCount = 0;
   let currentJob = jobDetail();
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
@@ -136,7 +137,6 @@ function createHarness() {
       return jsonResponse({ job_id: "ZX-1149-V1.01", operation_count: 1 });
     }
     if (url === "/api/v1/jobs/ZX-1149-V1.01/generate/stream" && method === "POST") {
-      currentJob = jobDetail("done");
       return new Response(
         [
           'event: queued\ndata: {"operations":[{"op_code":"OP10","state":"queued"}]}\n\n',
@@ -163,7 +163,11 @@ function createHarness() {
         409,
       );
     }
-    if (url === "/api/v1/jobs/ZX-1149-V1.01" && method === "GET") return jsonResponse(currentJob);
+    if (url === "/api/v1/jobs/ZX-1149-V1.01" && method === "GET") {
+      jobFetchCount += 1;
+      if (jobFetchCount >= 4) currentJob = jobDetail("done");
+      return jsonResponse(currentJob);
+    }
     if (url === "/api/v1/jobs" && method === "GET") return jsonResponse({ jobs: [] });
     return jsonResponse({ error: "unexpected request" }, 404);
   });
@@ -246,6 +250,7 @@ describe("agent pipeline store", () => {
   });
 
   it("merges accepted suggestions into confirm and starts generation streaming", async () => {
+    vi.useFakeTimers();
     const { requests } = createHarness();
     useAgentPipelineStore.setState({
       ingestId: "ingest-1",
@@ -273,6 +278,10 @@ describe("agent pipeline store", () => {
       qty: 2,
     });
     expect(requests.some((request) => request.url.endsWith("/jobs/ZX-1149-V1.01/generate/stream"))).toBe(true);
+    expect(requests.filter((request) => request.url.endsWith("/jobs/ZX-1149-V1.01")).length).toBeGreaterThanOrEqual(3);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(requests.filter((request) => request.url.endsWith("/jobs/ZX-1149-V1.01")).length).toBeGreaterThanOrEqual(4);
+    expect(useWorkbenchStore.getState().job?.operations[0]?.generation?.state).toBe("done");
     expect(useWorkbenchStore.getState().generationStreaming).toBe(false);
   });
 
