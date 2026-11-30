@@ -145,6 +145,13 @@ interface JobMeta {
   body_fingerprints?: Record<string, unknown>;
 }
 
+interface QtyDiscrepancyDto {
+  part_code: string;
+  bom_qty: number;
+  allocated_qty: number;
+  op_codes: string[];
+}
+
 interface OperationSeed {
   slice: OperationSliceDto;
   op_name?: string;
@@ -1376,6 +1383,8 @@ export async function buildOrchestratorServer(
     if (!job) {
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
+    const qtyDiscrepancies =
+      (job.product_graph as { qty_discrepancies?: QtyDiscrepancyDto[] } | undefined)?.qty_discrepancies ?? [];
     return {
       job_id: job.job_id,
       product_code: job.product_code,
@@ -1384,6 +1393,7 @@ export async function buildOrchestratorServer(
       updated_at: job.updated_at,
       has_backdrop: Boolean(job.backdrop_png || job.views?.size),
       blockers: computeReleaseBlockers(job),
+      qty_discrepancies: qtyDiscrepancies,
       operations: Array.from(job.operations.values()),
       audit: job.audit,
     };

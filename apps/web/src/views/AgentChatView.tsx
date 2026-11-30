@@ -196,6 +196,7 @@ function AgentCardContent({
   jobId,
   onJobIdChange,
   isConfirmStage,
+  isHumanReview,
   onConfirm,
   job,
   canRelease,
@@ -216,6 +217,7 @@ function AgentCardContent({
   jobId: string;
   onJobIdChange: (value: string) => void;
   isConfirmStage: boolean;
+  isHumanReview: boolean;
   onConfirm: (jobId: string) => void;
   job: ReturnType<typeof useWorkbenchStore.getState>["job"];
   canRelease: boolean;
@@ -260,7 +262,9 @@ function AgentCardContent({
       </>
     );
   }
-  if (item.kind === "release_card") return <ReleaseCard job={job} canRelease={canRelease} />;
+  if (item.kind === "release_card") {
+    return <ReleaseCard job={job} canRelease={canRelease} isHumanReview={isHumanReview} />;
+  }
   return null;
 }
 
@@ -619,6 +623,7 @@ export function AgentChatView() {
           onConfirm={(newJobId) => void confirm(newJobId)}
           job={job}
           canRelease={canReleaseAtStage(activeStage)}
+          isHumanReview={activeStage === "human_review"}
         />
       );
     }

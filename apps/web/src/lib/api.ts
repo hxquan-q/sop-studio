@@ -219,6 +219,13 @@ export interface AuditEvent {
   metadata?: Record<string, unknown>;
 }
 
+export interface QtyDiscrepancy {
+  part_code: string;
+  bom_qty: number;
+  allocated_qty: number;
+  op_codes: string[];
+}
+
 export interface JobDetail {
   job_id: string;
   product_code: string;
@@ -227,6 +234,7 @@ export interface JobDetail {
   updated_at: string;
   has_backdrop: boolean;
   blockers: string[];
+  qty_discrepancies?: QtyDiscrepancy[];
   operations: StoredOperationState[];
   audit: AuditEvent[];
 }

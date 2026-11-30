@@ -521,12 +521,25 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
   );
 }
 
-export function ReleaseCard({ job, canRelease }: { job: JobDetail | null; canRelease: boolean }) {
+export function ReleaseCard({
+  job,
+  canRelease,
+  isHumanReview,
+}: {
+  job: JobDetail | null;
+  canRelease: boolean;
+  isHumanReview: boolean;
+}) {
   const api = useWorkbenchStore((state) => state.api);
   const outcome = useWorkbenchStore((state) => state.lastRelease);
   const release = useAgentPipelineStore((state) => state.release);
   const [busy, setBusy] = useState(false);
   const [downloadError, setDownloadError] = useState("");
+  const qtyDiscrepancies = job?.qty_discrepancies ?? [];
+  const unsignedCount =
+    job?.operations.filter(
+      (operation) => !operation.signoff?.process_engineer || !operation.signoff.quality_engineer,
+    ).length ?? 0;
   const releasedOutcome =
     outcome?.status === "released" &&
     (!outcome.package.job_id || outcome.package.job_id === job?.job_id)
@@ -580,6 +593,21 @@ export function ReleaseCard({ job, canRelease }: { job: JobDetail | null; canRel
           </div>
           <ul>{blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}</ul>
         </div>
+      ) : null}
+      {qtyDiscrepancies.length > 0 ? (
+        <details className="agent-chat-qty-discrepancies">
+          <summary>工艺用量与 BOM 不一致（{qtyDiscrepancies.length} 项）</summary>
+          <ul>
+            {qtyDiscrepancies.map((item) => (
+              <li key={item.part_code}>
+                {item.part_code} · BOM {item.bom_qty} · 工艺用量 {item.allocated_qty} · 工序 {item.op_codes.join("、")}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {isHumanReview && job && job.blockers.length === 0 && unsignedCount > 0 ? (
+        <p className="agent-chat-card-note">还有 {unsignedCount} 道工序未签署</p>
       ) : null}
       {downloadError ? <p className="agent-chat-card-error" role="status">{downloadError}</p> : null}
       <div className="agent-chat-card-actions">

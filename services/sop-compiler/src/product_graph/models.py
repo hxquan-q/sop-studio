@@ -33,6 +33,13 @@ class ConstraintEdge(BaseModel):
     driver_bit: str | None = None
 
 
+class QtyDiscrepancy(BaseModel):
+    part_code: str
+    bom_qty: float
+    allocated_qty: float
+    op_codes: list[str] = Field(default_factory=list)
+
+
 class OperationSlice(BaseModel):
     op_code: str
     sheet_name: str
@@ -88,4 +95,5 @@ class ProductGraph(BaseModel):
     parts: list[PartNode] = Field(default_factory=list)
     constraints: list[ConstraintEdge] = Field(default_factory=list)
     operations: list[OperationSlice] = Field(default_factory=list)
+    qty_discrepancies: list[QtyDiscrepancy] = Field(default_factory=list)
     conservation_delta: float = 0.0

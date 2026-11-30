@@ -264,8 +264,10 @@ def reconcile_bom_step_routing(
     step_bodies: list[dict[str, Any]],
     routing_steps: list[dict[str, Any]],
     ecn_code: str | None = None,
+    qty_discrepancy_codes: set[str] | None = None,
 ) -> ProductGraph:
     housing_center = _housing_centroid(step_bodies)
+    qty_discrepancy_codes = qty_discrepancy_codes or set()
 
     parts_by_code: dict[str, PartNode] = {}
     for row in bom_items:
@@ -323,7 +325,7 @@ def reconcile_bom_step_routing(
                 step_active_parts[step_idx].append(
                     base_node.model_copy(update={"bom_qty": q_val})
                 )
-            if abs(total_alloc - base_node.bom_qty) > 1e-5:
+            if pcode not in qty_discrepancy_codes and abs(total_alloc - base_node.bom_qty) > 1e-5:
                 raise BomConservationError(
                     f"BOM multiset conservation violated for {pcode}: allocated {total_alloc} != BOM {base_node.bom_qty}"
                 )
@@ -364,7 +366,7 @@ def reconcile_bom_step_routing(
     for pcode, pnode in parts_by_code.items():
         delta = abs(emitted_totals.get(pcode, 0.0) - pnode.bom_qty)
         max_delta = max(max_delta, delta)
-        if delta > 1e-5:
+        if pcode not in qty_discrepancy_codes and delta > 1e-5:
             raise BomConservationError(
                 f"Emitted OperationSlice multiset drift on {pcode}: {emitted_totals.get(pcode, 0.0)} != {pnode.bom_qty}"
             )
