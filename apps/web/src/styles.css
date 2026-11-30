@@ -981,7 +981,7 @@ code,
   border-radius: 10px;
 }
 
-.routing-table table {
+.routing-table.table-card table {
   min-width: 1000px;
   table-layout: fixed;
 }
