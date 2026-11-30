@@ -93,6 +93,27 @@ def test_four_quadrant_monotonic_rail_solver_guarantees_zero_crossings():
         assert c.adj2 == exp_adj2
 
 
+def test_four_quadrant_solver_keeps_seven_top_rail_boxes_separate():
+    anchors = [
+        AnchorSpec(
+            anchor_id=f"T{idx + 1}",
+            label=f"Part {idx + 1}",
+            tip_px=(float(200 + idx * 60), 50.0),
+            ring_bbox_px=(float(186 + idx * 60), 36.0, float(214 + idx * 60), 64.0),
+        )
+        for idx in range(7)
+    ]
+
+    placed = solve_four_quadrant_callouts(canvas_size_px=(800, 600), anchors=anchors)
+
+    assert len(placed) == 7
+    for i, callout in enumerate(placed):
+        for other in placed[i + 1 :]:
+            x1, y1, x2, y2 = callout.box_rect_px
+            ox1, oy1, ox2, oy2 = other.box_rect_px
+            assert not (x1 < ox2 and x2 > ox1 and y1 < oy2 and y2 > oy1)
+
+
 def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp_path: Path):
     import xlsxwriter
 

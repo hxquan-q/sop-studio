@@ -485,7 +485,7 @@ export function solveFourQuadrantCallouts(
     const items = buckets[side].sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
     if (items.length === 0) continue;
     const availW = Math.max(xHi - xLo, 40);
-    const boxWidth = Math.min(boxW, Math.max(78, (availW - (items.length - 1) * gap) / items.length));
+    const boxWidth = Math.min(boxW, Math.max(1, (availW - (items.length - 1) * gap) / items.length));
     const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
     const y1 = side === "top" ? 8 : height - 8 - boxH;
     items.forEach((item, index) => placed.push({

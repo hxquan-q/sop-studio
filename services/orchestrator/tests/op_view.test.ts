@@ -47,6 +47,22 @@ describe("planOperationView", () => {
     ]);
   });
 
+  it("keeps seven callout boxes on one rail from overlapping", () => {
+    const callouts = solveFourQuadrantCallouts([800, 600], Array.from({ length: 7 }, (_, index) => ({
+      label: `Part ${index + 1}`,
+      anchor: [200 + index * 60, 50] as [number, number],
+    })));
+
+    expect(callouts).toHaveLength(7);
+    for (let i = 0; i < callouts.length; i += 1) {
+      for (let j = i + 1; j < callouts.length; j += 1) {
+        const a = callouts[i]!.box_rect_px;
+        const b = callouts[j]!.box_rect_px;
+        expect(a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]).toBe(false);
+      }
+    }
+  });
+
   it("chooses the side with more visible highlight probes and keeps the connector edge at the bottom", () => {
     const empty = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
     const direction = chooseProcessViewDirection({ ...empty, negativeZ: 1 });
