@@ -18,17 +18,34 @@ pub fn resolve_solidcraft_cli(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let candidates = [
-        "apps/desktop-tauri/src-tauri/binaries/solidcraft-cli-x86_64-pc-windows-msvc.exe",
-        "apps/desktop-tauri/src-tauri/binaries/solidcraft-cli-x86_64-unknown-linux-gnu",
-        "apps/desktop-tauri/src-tauri/binaries/solidcraft-cli-aarch64-apple-darwin",
+    let bin_names = [
+        "solidcraft-cli-x86_64-pc-windows-msvc.exe",
+        "solidcraft-cli-x86_64-unknown-linux-gnu",
+        "solidcraft-cli-aarch64-apple-darwin",
         "solidcraft-cli.exe",
         "solidcraft-cli",
     ];
-    for c in candidates {
-        let pb = PathBuf::from(c);
-        if pb.is_file() {
-            return Some(pb);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in bin_names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || dir == Path::new(".") {
+                continue;
+            }
+            for name in ["solidcraft-cli.exe", "solidcraft-cli"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
