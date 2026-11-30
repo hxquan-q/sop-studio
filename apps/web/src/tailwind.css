@@ -7,6 +7,8 @@
   --color-warning: var(--sop-warning);
   --color-danger: var(--sop-danger);
   --color-surface: var(--sop-surface);
+  --color-popover: var(--sop-surface);
+  --color-popover-foreground: var(--sop-ink);
   --color-border: var(--sop-line);
   --color-text: var(--sop-ink);
   --radius-panel: var(--sop-radius);
