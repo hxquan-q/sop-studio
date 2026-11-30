@@ -98,27 +98,6 @@ def test_four_quadrant_monotonic_rail_solver_guarantees_zero_crossings():
         assert c.adj2 == exp_adj2
 
 
-def test_leaders_sharing_a_target_anchor_are_not_crossings():
-    anchors = [
-        AnchorSpec(
-            anchor_id="M4x8",
-            label="M4x8",
-            tip_px=(700.0, 450.0),
-            ring_bbox_px=(686.0, 436.0, 714.0, 464.0),
-        ),
-        AnchorSpec(
-            anchor_id="M4x10",
-            label="M4x10",
-            tip_px=(700.0, 450.0),
-            ring_bbox_px=(686.0, 436.0, 714.0, 464.0),
-        ),
-    ]
-
-    placed = solve_four_quadrant_callouts((1200, 900), anchors)
-
-    assert count_leader_crossings(placed) == 0
-
-
 def test_four_quadrant_solver_keeps_seven_top_rail_boxes_separate():
     anchors = [
         AnchorSpec(

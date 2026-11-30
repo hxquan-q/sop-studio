@@ -150,12 +150,6 @@ export function countLeaderCrossings(callouts: CalloutPlacement[]): number {
     for (let j = i + 1; j < leaders.length; j += 1) {
       const li = leaders[i]!;
       const lj = leaders[j]!;
-      if (
-        Math.abs(li.a[0] - lj.a[0]) <= 1e-6 &&
-        Math.abs(li.a[1] - lj.a[1]) <= 1e-6
-      ) {
-        continue;
-      }
       if (segmentsIntersect(li.a, li.b, lj.a, lj.b)) crossings += 1;
     }
   }

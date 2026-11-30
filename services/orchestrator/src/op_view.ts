@@ -580,9 +580,8 @@ export function solveFourQuadrantCallouts(
   ];
   const intersects = (a: SolverCallout, b: SolverCallout): boolean => {
     const p = a.anchor;
-    const q = b.anchor;
-    if (Math.abs(p[0] - q[0]) <= 1e-6 && Math.abs(p[1] - q[1]) <= 1e-6) return false;
     const p2 = attachment(a);
+    const q = b.anchor;
     const q2 = attachment(b);
     const cross = (u: [number, number], v: [number, number], w: [number, number]) =>
       (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);

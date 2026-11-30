@@ -75,23 +75,4 @@ describe("callout geometry parity with the Python compiler (M5)", () => {
     expect(countLeaderCrossings([base, through])).toBe(1);
     expect(countLeaderCrossings([{ ...through, visible: false }, base])).toBe(0);
   });
-
-  it("does not count leaders sharing a target anchor as crossing", () => {
-    const first: CalloutPlacement = {
-      id: "a",
-      label: "a",
-      anchor_px: [300, 100],
-      box_rect_px: [10, 90, 60, 110],
-      visible: true,
-    };
-    const second: CalloutPlacement = {
-      id: "b",
-      label: "b",
-      anchor_px: [300, 100],
-      box_rect_px: [10, 130, 60, 150],
-      visible: true,
-    };
-
-    expect(countLeaderCrossings([first, second])).toBe(0);
-  });
 });
