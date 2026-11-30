@@ -809,6 +809,11 @@ export function AgentView() {
     <div className="page agent-page">
       <header className="page-head">
         <h1 className="page-title">Agent 驾驶舱</h1>
+        {pipeline.ingestId || job ? (
+          <Button variant="outline" onClick={() => pipeline.reset()}>
+            新建导入
+          </Button>
+        ) : null}
       </header>
       <div className="agent-layout">
         <aside className="card agent-rail">
