@@ -256,7 +256,35 @@ describe("agent pipeline stage derivation", () => {
     expect(deriveStages(context({ job: job(), lastRelease: { status: "blocked" } })).release.state).toBe(
       "awaiting_human",
     );
-    expect(deriveStages(context({ job: job(), lastRelease: { status: "released" } })).release.state).toBe("done");
+    expect(
+      deriveStages(
+        context({
+          job: job(),
+          lastRelease: { status: "released", package: { job_id: "ZX-1149-V1.01" } },
+        }),
+      ).release.state,
+    ).toBe("done");
+  });
+
+  it("shows the released workbook for its job even if cached blockers remain", () => {
+    const blockedJob = job({ blockers: ["stale cached blocker"] });
+    const released = deriveStages(
+      context({
+        job: blockedJob,
+        lastRelease: { status: "released", package: { job_id: blockedJob.job_id } },
+      }),
+    );
+    expect(released.human_review.state).toBe("done");
+    expect(released.release.state).toBe("done");
+
+    const otherJobRelease = deriveStages(
+      context({
+        job: blockedJob,
+        lastRelease: { status: "released", package: { job_id: "OTHER-JOB" } },
+      }),
+    );
+    expect(otherJobRelease.human_review.state).toBe("awaiting_human");
+    expect(otherJobRelease.release.state).toBe("pending");
   });
 
   it("requires every operation to have both engineer signoffs before review completes", () => {

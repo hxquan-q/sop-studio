@@ -64,7 +64,7 @@ export interface PipelineContext {
   confirming: boolean;
   job: JobDetail | null;
   generationStreaming: boolean;
-  lastRelease: { status: "released" | "blocked" } | null;
+  lastRelease: { status: "released"; package: { job_id: string } } | { status: "blocked" } | null;
 }
 
 export function buildSuggestions(
@@ -166,12 +166,15 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
             ? { state: "done" }
             : { state: "pending" };
   const reviewComplete =
-    jobLoaded &&
-    (ctx.job?.blockers.length ?? 0) === 0 &&
-    (ctx.job?.operations.every(
-      (operation) => Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer),
-    ) ??
-      false);
+    (jobLoaded &&
+      ctx.lastRelease?.status === "released" &&
+      ctx.lastRelease.package.job_id === ctx.job?.job_id) ||
+    (jobLoaded &&
+      (ctx.job?.blockers.length ?? 0) === 0 &&
+      (ctx.job?.operations.every(
+        (operation) => Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer),
+      ) ??
+        false));
 
   const stages: Record<StageId, StageStatus> = {
     import: ctx.uploading
@@ -207,7 +210,7 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
         : { state: "awaiting_human" },
     release: !reviewComplete
       ? { state: "pending" }
-      : ctx.lastRelease?.status === "released"
+      : ctx.lastRelease?.status === "released" && ctx.lastRelease.package.job_id === ctx.job?.job_id
         ? { state: "done" }
         : { state: "awaiting_human" },
   };
