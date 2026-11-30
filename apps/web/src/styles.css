@@ -4243,6 +4243,32 @@ button.agent-job-item { cursor: pointer; }
 .agent-chat-stage { min-height: 40px; flex-direction: row; align-items: center; gap: 10px; padding: 0; }
 .agent-chat-stage-rail { align-self: stretch; align-items: flex-start; }
 .agent-chat-stage[data-current] .agent-chat-stage-dot { box-shadow: 0 0 0 3px var(--sop-accent-soft); }
+
+.shell:has([data-ai-workspace]),
+.main:has([data-ai-workspace]) {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.main:has([data-ai-workspace]) > .topbar {
+  flex: 0 0 var(--sop-topbar-h);
+}
+
+.content:has([data-ai-workspace]) {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agent-workspace {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.agent-session-list {
+  overflow-y: auto;
+}
 .agent-chat-stage-connector { bottom: -10px; }
 .agent-chat-stage-details { align-items: center; justify-content: flex-start; gap: 10px; padding-top: 0; }
 .agent-chat-composer { flex: none; }
