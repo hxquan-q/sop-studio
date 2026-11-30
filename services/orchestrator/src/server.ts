@@ -757,7 +757,7 @@ export async function buildOrchestratorServer(
       ...(parsed.data.headers && Object.keys(parsed.data.headers).length > 0 ? { headers: parsed.data.headers } : {}),
     };
     channels[idx] = updated;
-    const validModelIds = updated.enabled ? new Set(updated.models.map((m) => m.id)) : new Set<string>();
+    const validModelIds = new Set(updated.models.map((m) => m.id));
     const isStillValid = (provider?: string, model?: string) =>
       provider !== updated.id || (Boolean(model) && validModelIds.has(model!));
     const prunedTaskRoutes: Partial<Record<AgentTaskKind, ModelRef>> = {};
@@ -855,7 +855,14 @@ export async function buildOrchestratorServer(
       });
     }
     const runtime = await getModelRuntime();
-    const checkRef = (ref: ModelRef | null | undefined) => !ref || Boolean(runtime.getModel(ref.provider, ref.model));
+    const prev = readAppSettings(dataRoot);
+    const channelModels = new Map(
+      (prev.channels ?? []).map((c) => [c.id, new Set(c.models.map((m) => m.id))]),
+    );
+    const checkRef = (ref: ModelRef | null | undefined) =>
+      !ref ||
+      Boolean(runtime.getModel(ref.provider, ref.model)) ||
+      Boolean(channelModels.get(ref.provider)?.has(ref.model));
     const { default: def, fallback, taskRoutes } = parsed.data;
     if (
       !checkRef(def) ||
@@ -867,7 +874,6 @@ export async function buildOrchestratorServer(
     ) {
       return reply.code(404).send({ error: "MODEL_NOT_FOUND", code: "MODEL_NOT_FOUND" });
     }
-    const prev = readAppSettings(dataRoot);
     const nextTaskRoutes: Partial<Record<AgentTaskKind, ModelRef>> = { ...(prev.taskRoutes ?? {}) };
     if (taskRoutes) {
       for (const key of ["routing", "material_assign", "step_author", "step_chat"] as const) {

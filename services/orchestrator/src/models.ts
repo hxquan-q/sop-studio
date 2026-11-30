@@ -226,12 +226,15 @@ export function syncChannelsToRuntime(runtime: ModelRuntime, channels: readonly 
     if (effectiveKey) {
       // Use runtime literal key binding so Pi never executes `!command` credential resolvers.
       runtime.setRuntimeApiKey(ch.id, effectiveKey);
+    } else {
+      runtime.removeRuntimeApiKey(ch.id);
     }
     active.add(ch.id);
   }
 
   for (const oldId of prev) {
     if (!active.has(oldId)) {
+      runtime.removeRuntimeApiKey(oldId);
       runtime.unregisterProvider(oldId);
     }
   }
