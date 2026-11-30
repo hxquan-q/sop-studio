@@ -354,9 +354,11 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
   const revise = useAgentPipelineStore((state) => state.revise);
   const adopt = useAgentPipelineStore((state) => state.adopt);
   const chatStream = useWorkbenchStore((state) => state.chatStream);
+  const generate = useWorkbenchStore((state) => state.generate);
   const [clearReason, setClearReason] = useState("");
   const [feedback, setFeedback] = useState("");
-  const [busyAction, setBusyAction] = useState<"approve" | "revise" | "adopt" | null>(null);
+  const [busyAction, setBusyAction] = useState<"approve" | "revise" | "adopt" | "generate" | null>(null);
+  const generationFailed = operation.generation?.state === "failed";
   const latestProposalMessage = operation.chat
     .filter((message) => message.role === "assistant" && message.proposal !== undefined)
     .at(-1);
@@ -367,6 +369,16 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
   const hasProposal = latestProposal !== undefined && latestProposal !== operation.candidate.instructions_text;
   const streamText = chatStream?.opCode === operation.slice.op_code ? chatStream.text : latestAssistantText;
   const signerReady = Boolean(signer.pe.trim() && signer.qe.trim());
+
+  async function regenerate() {
+    setBusyAction("generate");
+    try {
+      await generate();
+    } catch {
+    } finally {
+      setBusyAction(null);
+    }
+  }
 
   async function run(action: "approve" | "revise" | "adopt") {
     setBusyAction(action);
@@ -398,10 +410,12 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
         <Badge size="small" variant={generationVariant(operation)}>{generationLabel(operation)}</Badge>
       </div>
       <div className="agent-chat-review-meta">
-        <div className="agent-chat-review-section">
-          <span className="agent-chat-section-label">门禁</span>
-          <GatePills scorecard={operation.scorecard} />
-        </div>
+        {!generationFailed ? (
+          <div className="agent-chat-review-section">
+            <span className="agent-chat-section-label">门禁</span>
+            <GatePills scorecard={operation.scorecard} />
+          </div>
+        ) : null}
         <div className="agent-chat-review-section">
           <span className="agent-chat-section-label">质量标记</span>
           <div className="agent-chat-flags">
@@ -417,7 +431,24 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
           <span>QE 质量工程师：{operation.signoff?.quality_engineer ?? "—"}</span>
         </div>
       </div>
-      {hasProposal ? (
+      {generationFailed ? (
+        <div className="agent-chat-review-actions" role="alert">
+          <p className="agent-chat-card-error">
+            生成失败：{operation.generation?.error ?? "未知错误"}
+          </p>
+          <Button
+            size="small"
+            variant="outline"
+            color="neutral"
+            leadingIcon={<RefreshCw size={14} />}
+            loading={busyAction === "generate"}
+            onClick={() => void regenerate()}
+          >
+            重新生成
+          </Button>
+        </div>
+      ) : null}
+      {hasProposal && !generationFailed ? (
         <div className="agent-chat-proposal">
           <TextArea
             size="small"
@@ -441,7 +472,7 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
       ) : null}
       {streamText ? <div className="agent-chat-stream" role="status">{streamText}</div> : null}
       <div className="agent-chat-review-actions">
-        {operation.slice.quality_flags.length > 0 ? (
+        {!generationFailed && operation.slice.quality_flags.length > 0 ? (
           <Field label="清除原因">
             <Input
               size="small"
@@ -450,17 +481,19 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
             />
           </Field>
         ) : null}
-        <Button
-          size="small"
-          variant="outline"
-          color="neutral"
-          leadingIcon={<Check size={14} />}
-          loading={busyAction === "approve"}
-          disabled={!signerReady}
-          onClick={() => void run("approve")}
-        >
-          {operation.signoff ? "重新签署" : "签署"}
-        </Button>
+        {!generationFailed ? (
+          <Button
+            size="small"
+            variant="outline"
+            color="neutral"
+            leadingIcon={<Check size={14} />}
+            loading={busyAction === "approve"}
+            disabled={!signerReady}
+            onClick={() => void run("approve")}
+          >
+            {operation.signoff ? "重新签署" : "签署"}
+          </Button>
+        ) : null}
         <div className="agent-chat-revise">
           <TextArea
             size="small"
