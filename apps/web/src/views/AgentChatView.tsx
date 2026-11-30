@@ -275,6 +275,7 @@ export function AgentChatView() {
   const lastRelease = useWorkbenchStore((state) => state.lastRelease);
   const api = useWorkbenchStore((state) => state.api);
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const previousJobId = useRef(jobId);
   const [attachments, setAttachments] = useState<AgentFileAttachment[]>([]);
   const [productCode, setProductCode] = useState("");
   const [bomVersion, setBomVersion] = useState("");
@@ -362,6 +363,11 @@ export function AgentChatView() {
   useEffect(() => {
     void refreshJobs();
   }, [refreshJobs]);
+
+  useEffect(() => {
+    if (jobId && jobId !== previousJobId.current) void refreshJobs();
+    previousJobId.current = jobId;
+  }, [jobId, refreshJobs]);
 
   useEffect(() => {
     if (pipeline.ingest) {
