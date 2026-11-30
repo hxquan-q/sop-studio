@@ -44,6 +44,27 @@ describe("parseCommand", () => {
     expect(parseCommand("放行", context("release"))).toEqual({ type: "release" });
   });
 
+  it("resolves real routing operation codes case-insensitively", () => {
+    const routingOperations = context("human_review", {
+      reviewOperations: [
+        { opCode: "P02", signed: false },
+        { opCode: "T04-1", signed: false },
+        { opCode: "PA04", signed: false },
+      ],
+    });
+    expect(parseCommand("签署 P02", routingOperations)).toEqual({ type: "sign", opCode: "P02" });
+    expect(parseCommand("@T04-1 加一步复核", routingOperations)).toEqual({
+      type: "revise",
+      opCode: "T04-1",
+      text: "加一步复核",
+    });
+    expect(parseCommand("采纳 pa04", routingOperations)).toEqual({ type: "adopt", opCode: "PA04" });
+    expect(parseCommand("签署 P99", routingOperations)).toEqual({
+      type: "reply",
+      text: "未找到工序 P99",
+    });
+  });
+
   it("parses new conversation commands from any stage", () => {
     expect(parseCommand("新建", context("human_review"))).toEqual({ type: "new" });
     expect(parseCommand("new", context("release"))).toEqual({ type: "new" });
