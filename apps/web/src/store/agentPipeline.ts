@@ -248,6 +248,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       .filter((message) => message.role === "assistant" && message.proposal !== undefined)
       .at(-1)?.proposal;
     if (proposal === undefined) throw new Error("没有可采纳的修改稿");
+    if (proposal === operation?.candidate.instructions_text) return;
     await useWorkbenchStore.getState().updateInstructions(opCode, proposal);
   },
 

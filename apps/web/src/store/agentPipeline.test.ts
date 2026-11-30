@@ -323,6 +323,17 @@ describe("agent pipeline store", () => {
     expect(JSON.parse(String(patchRequest?.init?.body))).toEqual({ instructions_text: "第二稿正文" });
   });
 
+  it("does not patch instructions when the latest proposal is already current", async () => {
+    const { requests } = createHarness();
+    const job = jobDetail();
+    job.operations[0]!.candidate.instructions_text = "第二稿正文";
+    useWorkbenchStore.setState({ jobId: job.job_id, job });
+
+    await useAgentPipelineStore.getState().adopt("OP10");
+
+    expect(requests.some((request) => request.init?.method === "PATCH")).toBe(false);
+  });
+
   it("returns a blocked release outcome from the server's 409 response", async () => {
     createHarness();
     useWorkbenchStore.setState({ jobId: "ZX-1149-V1.01", job: jobDetail() });

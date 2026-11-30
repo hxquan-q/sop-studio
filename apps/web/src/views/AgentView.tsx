@@ -422,9 +422,10 @@ function ReviewOperationActions({ operation, signerReady }: { operation: StoredO
   const [clearReason, setClearReason] = useState("");
   const [feedback, setFeedback] = useState("");
   const [busyAction, setBusyAction] = useState<"approve" | "revise" | "adopt" | null>(null);
-  const hasProposal = operation.chat.some(
-    (message) => message.role === "assistant" && message.proposal !== undefined,
-  );
+  const latestProposal = operation.chat
+    .filter((message) => message.role === "assistant" && message.proposal !== undefined)
+    .at(-1)?.proposal;
+  const hasProposal = latestProposal !== undefined && latestProposal !== operation.candidate.instructions_text;
 
   async function run(action: "approve" | "revise" | "adopt") {
     setBusyAction(action);
