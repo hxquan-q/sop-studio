@@ -334,7 +334,7 @@ export function mergeRoutingStepsBySheet(parts: Array<{ sheetIndex: number; rows
     group.push(part.rows);
     grouped.set(part.sheetIndex, group);
   }
-  return [...grouped.values()].flatMap(mergeRoutingSteps);
+  return mergeByOpCode([...grouped.values()].map(mergeRoutingSteps));
 }
 
 export async function parseRoutingText(
