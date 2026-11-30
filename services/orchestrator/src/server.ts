@@ -33,6 +33,7 @@ import {
   measureProcessViewDirection,
   planOperationView,
   renderOperationViews,
+  resolveSupportingBodyProxies,
   type EvalBody,
   type HighlightPart,
   type OperationView,
@@ -2114,11 +2115,21 @@ export async function buildOrchestratorServer(
         }
         const selection = resolveHighlightParts(job, opCode, parsed.data.part_codes, bodies);
         if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
+        const proxyBodies = resolveSupportingBodyProxies(
+          bodies,
+          operation.slice.historical_occurrences,
+          selection.parts,
+          envelopeOccurrenceNames(job, opCode, bodies),
+        );
         const proposal: AgentProposal = {
           id: randomUUID(),
           action: "highlight_parts",
           op_code: opCode,
-          payload: { parts: selection.parts, reason: parsed.data.reason },
+          payload: {
+            parts: selection.parts,
+            reason: parsed.data.reason,
+            proxy_count: new Set(proxyBodies.map(({ body }) => body)).size,
+          },
           summary: `${opCode}：建议高亮 ${selection.parts.length} 个零件`,
           state: "pending",
           at: new Date().toISOString(),
@@ -2323,7 +2334,16 @@ export async function buildOrchestratorServer(
         if (!selection.ok) {
           return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
         }
-        const provisionalView = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, "positive-z", false);
+        const envelopeBodies = envelopeOccurrenceNames(job, proposal.op_code, bodies);
+        const provisionalView = planOperationView(
+          bodies,
+          op.slice,
+          job.view_plan.size,
+          selection.parts,
+          "positive-z",
+          false,
+          envelopeBodies,
+        );
         if (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
@@ -2346,7 +2366,7 @@ export async function buildOrchestratorServer(
               bodies,
               provisionalView,
               selection.parts,
-              envelopeOccurrenceNames(job, proposal.op_code, bodies),
+              envelopeBodies,
               job.view_plan.size,
             );
           } catch (error) {
@@ -2372,7 +2392,15 @@ export async function buildOrchestratorServer(
             JSON.stringify(Object.fromEntries(Object.entries(measurement.firstHits).map(([key, hits]) => [key, hits.slice(0, 5)]))),
           );
         }
-        const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, direction);
+        const view = planOperationView(
+          bodies,
+          op.slice,
+          job.view_plan.size,
+          selection.parts,
+          direction,
+          true,
+          envelopeBodies,
+        );
         if (!view.callouts.length) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
@@ -2383,7 +2411,11 @@ export async function buildOrchestratorServer(
           `+Y ${directionScores.positiveY}, -Y ${directionScores.negativeY})`,
         );
         op.highlight_parts = selection.parts;
-        proposal.payload = { ...proposal.payload, parts: selection.parts };
+        proposal.payload = {
+          ...proposal.payload,
+          parts: selection.parts,
+          proxy_count: view.proxy_bodies?.length ?? 0,
+        };
         op.candidate.callouts = view.callouts;
         op.candidate.active_bboxes_px = view.active_bboxes_px;
         op.signoff = undefined;

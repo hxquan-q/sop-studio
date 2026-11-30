@@ -40,6 +40,9 @@ export function Confirmation({
       {part.error ? <p className="agent-run-confirmation-error" role="status">{part.error}</p> : null}
       {part.action === "highlight_parts" ? (
         <>
+          {typeof part.payload.proxy_count === "number" && part.payload.proxy_count > 0 ? (
+            <p className="agent-run-confirmation-reason">以 {part.payload.proxy_count} 个支撑实体显示</p>
+          ) : null}
           <ul className="agent-run-highlight-parts">
             {highlightParts.map((highlight, index) => {
               const partCode = typeof highlight.part_code === "string" ? highlight.part_code : "未知编码";

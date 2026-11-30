@@ -13,8 +13,8 @@ import {
 import { Type } from "typebox";
 import { estimatePromptTokenCount } from "./pi_worker";
 import type { StepModelSource } from "./models";
-import type { EvalBody } from "./op_view";
-import { listHighlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import { resolveSupportingBodyProxies, type EvalBody } from "./op_view";
+import { envelopeOccurrenceNames, listHighlightCandidates, resolveHighlightParts } from "./highlight_parts";
 import type { StoredJobState, StoredOperationState } from "./server";
 
 export const AGENT_TOOL_NAMES = [
@@ -570,13 +570,24 @@ export function createAgentTools(
         reason: Type.String(),
       }),
       async execute(_id, params) {
-        const selection = resolveHighlightParts(job, params.op_code, params.part_codes, await options.loadBodies());
+        const bodies = await options.loadBodies();
+        const selection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
         if (!selection.ok) return toolOutput(selection.message, { ok: false, code: selection.code });
+        const proxyBodies = resolveSupportingBodyProxies(
+          bodies,
+          job.operations.get(params.op_code)?.slice.historical_occurrences ?? [],
+          selection.parts,
+          envelopeOccurrenceNames(job, params.op_code, bodies),
+        );
         const proposal: AgentProposal = {
           id: randomUUID(),
           action: "highlight_parts",
           op_code: params.op_code,
-          payload: { parts: selection.parts, reason: params.reason.slice(0, 500) },
+          payload: {
+            parts: selection.parts,
+            reason: params.reason.slice(0, 500),
+            proxy_count: new Set(proxyBodies.map(({ body }) => body)).size,
+          },
           summary: `${params.op_code}：建议高亮 ${selection.parts.length} 个零件`,
           state: "pending",
           at: new Date().toISOString(),

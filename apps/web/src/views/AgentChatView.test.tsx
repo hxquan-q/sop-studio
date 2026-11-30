@@ -26,7 +26,7 @@ function jobWithEndpointHighlightStatus(status: "rendering" | "failed", error?: 
       id: "proposal-render-status",
       action: "highlight_parts",
       op_code: "A06",
-      payload: { parts: [highlightPart], reason: "Tap points" },
+      payload: { parts: [highlightPart], reason: "Tap points", proxy_count: 2 },
       summary: "A06 highlight suggestion",
       state: "accepted",
       at: "2025-01-01T00:00:00.000Z",
@@ -65,6 +65,7 @@ describe("AssignmentTask", () => {
     );
 
     expect(screen.getByText("渲染中")).toBeTruthy();
+    expect(screen.getByText("以 2 个支撑实体显示")).toBeTruthy();
   });
 
   it("shows job render failures and their errors on endpoint-created proposals", () => {

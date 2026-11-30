@@ -6,11 +6,45 @@ import {
   operationViewCommands,
   planOperationView,
   processViewProbeTargets,
+  resolveSupportingBodyProxies,
   scoreProcessViewPickHits,
   solveFourQuadrantCallouts,
 } from "../src/op_view";
 
 describe("planOperationView", () => {
+  it("maps anchor-only parts to the smallest containing or nearest installed non-envelope body", () => {
+    const bodies = [
+      { name: "Housing", bbox: { min: [-100, -100, -100] as [number, number, number], max: [100, 100, 100] as [number, number, number] } },
+      { name: "supportLarge", bbox: { min: [-2, -2, -2] as [number, number, number], max: [2, 2, 2] as [number, number, number] } },
+      { name: "supportSmall", bbox: { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] } },
+      { name: "supportNear", bbox: { min: [35, -1, -1] as [number, number, number], max: [37, 1, 1] as [number, number, number] } },
+      { name: "notInstalled", bbox: { min: [29, -1, -1] as [number, number, number], max: [31, 1, 1] as [number, number, number] } },
+    ];
+    const proxies = resolveSupportingBodyProxies(
+      bodies,
+      ["Housing", "supportLarge", "supportSmall", "supportNear"],
+      [{ part_code: "SCREW", bom_name: "Screw", occurrences: [], anchors_mm: [[0, 0, 0], [30, 0, 0]] }],
+      new Set(["Housing"]),
+    );
+
+    expect(proxies).toEqual([
+      { anchor_mm: [0, 0, 0], body: "supportSmall" },
+      { anchor_mm: [30, 0, 0], body: "supportNear" },
+    ]);
+    const part = { part_code: "SCREW", bom_name: "Screw", occurrences: [], anchors_mm: [[0, 0, 0], [30, 0, 0]] as [number, number, number][] };
+    const view = planOperationView(
+      bodies,
+      { active_parts: [], historical_occurrences: ["Housing", "supportLarge", "supportSmall", "supportNear"] },
+      [800, 600],
+      [part],
+      "positive-z",
+      true,
+      new Set(["Housing"]),
+    );
+    expect(view.proxy_bodies).toEqual(["supportSmall", "supportNear"]);
+    expect(view.highlight).toEqual(["supportSmall", "supportNear"]);
+  });
+
   it("lays out twenty scattered anchors with no crossings or box overlaps", () => {
     const coords: Array<[number, number]> = [
       [310, 220], [295, 640], [330, 410], [280, 260], [340, 580],

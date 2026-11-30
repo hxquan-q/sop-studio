@@ -34,6 +34,8 @@ export interface OperationView {
   camera: OrbitCamera;
   process_only?: boolean;
   highlight: string[];
+  proxy_bodies?: string[];
+  anchor_proxies?: Array<{ anchor_mm: Vec3; body: string }>;
   /// 前序工序已装上的实体作背景；其余尚未装配的实体隐藏。
   context: string[];
   callouts: CalloutPlacementDto[];
@@ -216,6 +218,42 @@ export function layoutActivePartCallouts(
 
 function normalizedBodyName(name: string): string {
   return name.replace(/\s+\(stp:.*$/, "");
+}
+
+export function resolveSupportingBodyProxies(
+  bodies: EvalBody[],
+  installedOccurrences: string[],
+  highlightParts: HighlightPart[],
+  envelopeOccurrences: ReadonlySet<string>,
+): Array<{ anchor_mm: Vec3; body: string }> {
+  const installed = new Set(installedOccurrences.map(normalizedBodyName));
+  const envelopes = new Set([...envelopeOccurrences].map(normalizedBodyName));
+  const candidates = bodies.flatMap((body) => body.bbox &&
+    installed.has(normalizedBodyName(body.name)) &&
+    !envelopes.has(normalizedBodyName(body.name))
+    ? [{
+        name: body.name,
+        bbox: body.bbox,
+        volume: body.bbox.max.reduce((volume, max, axis) => volume * Math.max(0, max - body.bbox!.min[axis]!), 1),
+      }]
+    : []);
+  const distanceToBox = (point: Vec3, box: { min: Vec3; max: Vec3 }) =>
+    Math.hypot(...point.map((value, axis) => Math.max(box.min[axis]! - value, 0, value - box.max[axis]!)));
+  const proxies: Array<{ anchor_mm: Vec3; body: string }> = [];
+  for (const part of highlightParts) {
+    if (part.occurrences.some((name) => candidates.some((body) => normalizedBodyName(body.name) === normalizedBodyName(name)))) continue;
+    for (const anchor of part.anchors_mm ?? []) {
+      const containing = candidates
+        .filter(({ bbox }) => anchor.every((value, axis) => value >= bbox.min[axis]! - 2 && value <= bbox.max[axis]! + 2))
+        .sort((a, b) => a.volume - b.volume)[0];
+      const nearest = containing ?? candidates
+        .map((body) => ({ body, distance: distanceToBox(anchor, body.bbox) }))
+        .filter(({ distance }) => distance <= 10)
+        .sort((a, b) => a.distance - b.distance || a.body.volume - b.body.volume)[0]?.body;
+      if (nearest) proxies.push({ anchor_mm: anchor, body: nearest.name });
+    }
+  }
+  return proxies;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -589,6 +627,7 @@ export function planOperationView(
   highlightParts?: HighlightPart[],
   processDirection?: ProcessViewDirection,
   includeCallouts = true,
+  envelopeOccurrences: ReadonlySet<string> = new Set(),
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
   const plannedParts = slice.active_parts.length > 0
@@ -618,7 +657,11 @@ export function planOperationView(
   const viewPitch = processAngles?.pitch ?? (processOnly ? Math.PI / 2 : ISO_PITCH);
   const { forward, right, up } = basis(yaw, viewPitch);
   const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
-  const highlight = [...new Set(partBodies.flat())];
+  const anchor_proxies = processOnly
+    ? resolveSupportingBodyProxies(bodies, slice.historical_occurrences, highlightParts ?? [], envelopeOccurrences)
+    : [];
+  const proxy_bodies = [...new Set(anchor_proxies.map(({ body }) => body))];
+  const highlight = [...new Set([...partBodies.flat(), ...proxy_bodies])];
   const lit = new Set(highlight);
   const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
   const bodyTargets = highlight.map((name) => center(boxes.get(name)!));
@@ -726,7 +769,7 @@ export function planOperationView(
     const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
     active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
   }
-  return { camera, process_only: processOnly, highlight, context, callouts, active_bboxes_px };
+  return { camera, process_only: processOnly, highlight, proxy_bodies, anchor_proxies, context, callouts, active_bboxes_px };
 }
 
 export function operationViewCommands(view: OperationView, bodyNames: string[]): Array<Record<string, unknown>> {
