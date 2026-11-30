@@ -1,0 +1,38 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@theme inline {
+  --color-accent: var(--sop-accent);
+  --color-success: var(--sop-success);
+  --color-warning: var(--sop-warning);
+  --color-danger: var(--sop-danger);
+  --color-surface: var(--sop-surface);
+  --color-border: var(--sop-line);
+  --color-text: var(--sop-ink);
+  --radius-panel: var(--sop-radius);
+  --font-sans: var(--sop-font);
+}
+
+@keyframes ui-shimmer {
+  100% { transform: translateX(100%); }
+}
+
+@keyframes ui-shine {
+  to { background-position: 200% center; }
+}
+
+@keyframes ui-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-safe\:animate-shimmer,
+  .motion-safe\:animate-shine,
+  .motion-safe\:animate-spin {
+    animation: none !important;
+  }
+}
+
+.animate-shimmer { animation: ui-shimmer 0.35s ease-out infinite; }
+.animate-shine { animation: ui-shine 0.35s linear infinite; }
+.animate-spin { animation: ui-spin 0.35s linear infinite; }
