@@ -1,17 +1,18 @@
 import { Spinner } from "@raystack/apsara";
 import { CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
 import { useWorkbenchStore } from "./store/workbench";
-import { AssetsView } from "./views/AssetsView";
 import { ChatView } from "./views/ChatView";
-import { GraphView } from "./views/GraphView";
 import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
 import { SettingsView } from "./views/SettingsView";
-import { StudioView } from "./views/StudioView";
+
+const AssetsView = lazy(() => import("./views/AssetsView").then((m) => ({ default: m.AssetsView })));
+const GraphView = lazy(() => import("./views/GraphView").then((m) => ({ default: m.GraphView })));
+const StudioView = lazy(() => import("./views/StudioView").then((m) => ({ default: m.StudioView })));
 
 const GENERATION_POLL_MS = 3000;
 
@@ -137,6 +138,7 @@ export function AppShell() {
           </div>
         ) : null}
         <main className="content">
+          <Suspense fallback={<div className="route-loading"><Spinner size={3} /></div>}>
           <Routes>
             <Route path="/ingest" element={<IngestView />} />
             <Route path="/graph" element={<GraphView />} />
@@ -149,6 +151,7 @@ export function AppShell() {
             <Route path="/settings" element={<SettingsView />} />
             <Route path="*" element={<IngestView />} />
           </Routes>
+          </Suspense>
         </main>
       </div>
     </div>

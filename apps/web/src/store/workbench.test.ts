@@ -78,6 +78,17 @@ describe("workbench job session persistence", () => {
     );
   });
 
+  it("migrates the previous cross-tab storage key once", async () => {
+    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
+    mockFetch();
+
+    await useWorkbenchStore.getState().boot();
+
+    await vi.waitFor(() => expect(useWorkbenchStore.getState().jobId).toBe(jobPayload.job_id));
+    expect(sessionStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBe(jobPayload.job_id);
+    expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
+  });
+
   it("persists a successfully opened job in tab-scoped storage", async () => {
     mockFetch();
     await useWorkbenchStore.getState().boot();

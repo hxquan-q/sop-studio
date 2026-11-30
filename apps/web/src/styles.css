@@ -705,6 +705,12 @@ code,
   text-align: center;
 }
 
+.route-loading {
+  display: grid;
+  min-height: 420px;
+  place-items: center;
+}
+
 /* Ingest */
 
 .ingest-grid {

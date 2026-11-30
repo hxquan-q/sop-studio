@@ -7,7 +7,16 @@ function storageOrNull(): Storage | null {
 export function readCurrentJobId(): string | null {
   try {
     const value = storageOrNull()?.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
-    return value ? value : null;
+    if (value) return value;
+    if (typeof localStorage === "undefined") return null;
+    const legacy = localStorage.getItem(CURRENT_JOB_STORAGE_KEY)?.trim();
+    if (!legacy) return null;
+    try {
+      storageOrNull()?.setItem(CURRENT_JOB_STORAGE_KEY, legacy);
+      localStorage.removeItem(CURRENT_JOB_STORAGE_KEY);
+    } catch {
+    }
+    return legacy;
   } catch {
     return null;
   }
