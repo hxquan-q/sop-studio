@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { countSegmentCrossings, type PartNodeDto } from "../src/guardrails";
-import { planOperationView } from "../src/op_view";
+import { operationViewCommands, planOperationView } from "../src/op_view";
 
 describe("planOperationView", () => {
   it("uses the station quantity in active-part callout labels", () => {
@@ -38,9 +38,23 @@ describe("planOperationView", () => {
 
     expect(view.highlight).toEqual(["Screw_1"]);
     expect(view.context).toEqual(["Housing"]);
+    expect(view.process_only).toBe(true);
+    expect(view.camera.pitch).toBeCloseTo(Math.PI / 2);
     expect(view.callouts).toHaveLength(1);
     expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
     expect(countSegmentCrossings(view.callouts)).toBe(0);
+    expect(operationViewCommands(view, ["Screw_1", "Housing", "Future"])).toContainEqual({
+      command: "appearance.assign",
+      params: { bodies: ["Housing"], color: "#c9ced6", opacity: 1 },
+    });
+    expect(operationViewCommands(view, ["Screw_1", "Housing", "Future"])).toContainEqual({
+      command: "appearance.assign",
+      params: { bodies: ["Screw_1"], color: "#e8542c", opacity: 1 },
+    });
+    expect(operationViewCommands(view, ["Screw_1", "Housing", "Future"])).toContainEqual({
+      command: "browser.visibility",
+      params: { items: ["Future"], visible: false },
+    });
   });
 
   it("clusters synthesized anchors and emits callouts without coloring a body", () => {
@@ -56,6 +70,8 @@ describe("planOperationView", () => {
       }],
     );
 
+    expect(view.process_only).toBe(true);
+    expect(view.camera.pitch).toBeCloseTo(Math.PI / 2);
     expect(view.highlight).toEqual([]);
     expect(view.callouts).toHaveLength(1);
     expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
@@ -101,6 +117,8 @@ describe("planOperationView", () => {
       [800, 600],
     );
 
+    expect(view.process_only).toBe(false);
+    expect(view.camera.pitch).toBeLessThan(Math.PI / 2);
     expect(view.callouts[0]?.label).toBe("调谐螺杆S…×2");
     expect(Array.from(view.callouts[0]!.label)).toHaveLength(8);
   });

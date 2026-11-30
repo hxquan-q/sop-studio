@@ -32,8 +32,9 @@ export interface OrbitCamera {
 
 export interface OperationView {
   camera: OrbitCamera;
+  process_only?: boolean;
   highlight: string[];
-  /// 前序工序已装上的实体，淡灰半透明衬托；其余尚未装配的实体隐藏。
+  /// 前序工序已装上的实体作背景；其余尚未装配的实体隐藏。
   context: string[];
   callouts: CalloutPlacementDto[];
   active_bboxes_px: Rect[];
@@ -114,8 +115,7 @@ function calloutLabel(bomName: string, suffix = ""): string {
   return `${maxNameLength === 1 ? "" : name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
 }
 
-/// 等轴测视角对准本工序零件，标注圈落在零件包围盒中心的投影上，标注框排在左栏、引线互不交叉。
-/// 没有对应实体（测试、包装、虚拟耗材）时 highlight 为空，调用方沿用整机图，不标注。
+/// 按工序类型选择相机；工位高亮可由实体或合成锚点驱动。
 export function planOperationView(
   bodies: EvalBody[],
   slice: Pick<OperationSliceDto, "active_parts" | "historical_occurrences">,
@@ -142,7 +142,9 @@ export function planOperationView(
   for (const body of bodies) {
     if (body.bbox) boxes.set(body.name, body.bbox);
   }
-  const { forward, right, up } = basis(ISO_YAW, ISO_PITCH);
+  const yaw = processOnly ? 0 : ISO_YAW;
+  const viewPitch = processOnly ? Math.PI / 2 : ISO_PITCH;
+  const { forward, right, up } = basis(yaw, viewPitch);
   const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
   const highlight = [...new Set(partBodies.flat())];
   const lit = new Set(highlight);
@@ -174,7 +176,7 @@ export function planOperationView(
     width / 2 + (dot(p, right) - targetR) * scale,
     height / 2 - (dot(p, up) - targetU) * scale,
   ];
-  const camera: OrbitCamera = { target, yaw: ISO_YAW, pitch: ISO_PITCH, distance: height / (0.8 * scale) };
+  const camera: OrbitCamera = { target, yaw, pitch: viewPitch, distance: height / (0.8 * scale) };
 
   const anchors: Array<{ partIndex: number; label: string; anchor: [number, number]; count: number }> = [];
   if (processOnly) {
@@ -250,10 +252,30 @@ export function planOperationView(
     const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
     active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
   }
-  return { camera, highlight, context, callouts, active_bboxes_px };
+  return { camera, process_only: processOnly, highlight, context, callouts, active_bboxes_px };
 }
 
-/// 本工序零件实色高亮，前序已装零件淡灰半透明，未装零件隐藏。
+export function operationViewCommands(view: OperationView, bodyNames: string[]): Array<Record<string, unknown>> {
+  const shown = new Set([...view.highlight, ...view.context]);
+  const hidden = bodyNames.filter((name) => !shown.has(name));
+  return [
+    ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
+    ...(view.context.length
+      ? [{
+          command: "appearance.assign",
+          params: {
+            bodies: view.context,
+            color: view.process_only ? "#c9ced6" : "#b8c0ca",
+            opacity: view.process_only ? 1 : 0.3,
+          },
+        }]
+      : []),
+    ...(view.highlight.length
+      ? [{ command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } }]
+      : []),
+  ];
+}
+
 export async function renderOperationView(
   solidcraftBin: string,
   stpPath: string,
@@ -262,23 +284,10 @@ export async function renderOperationView(
   [width, height]: [number, number],
   outPng: string,
 ): Promise<void> {
-  const shown = new Set([...view.highlight, ...view.context]);
-  const hidden = bodyNames.filter((name) => !shown.has(name));
   const scriptPath = `${outPng}.script.json`;
   fs.writeFileSync(
     scriptPath,
-    JSON.stringify({
-      commands: [
-        // solidcraft 对空 items 直接报错。
-        ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
-        ...(view.context.length
-          ? [{ command: "appearance.assign", params: { bodies: view.context, color: "#b8c0ca", opacity: 0.3 } }]
-          : []),
-        ...(view.highlight.length
-          ? [{ command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } }]
-          : []),
-      ],
-    }),
+    JSON.stringify({ commands: operationViewCommands(view, bodyNames) }),
   );
   await execFileAsync(
     solidcraftBin,
@@ -302,7 +311,7 @@ export async function renderOperationView(
   );
 }
 
-/// 只渲染有高亮实体的工序，最多同时跑 RENDER_CONCURRENCY 个；返回工序号 → 出图路径。
+/// 只渲染有高亮实体或锚点标注的工序，最多同时跑 RENDER_CONCURRENCY 个。
 export function renderOperationViews(
   solidcraftBin: string,
   stpPath: string,
