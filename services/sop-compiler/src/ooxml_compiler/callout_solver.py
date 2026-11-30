@@ -75,6 +75,8 @@ def segments_intersect(
     q1: tuple[float, float],
     q2: tuple[float, float],
 ) -> bool:
+    if abs(p1[0] - q1[0]) <= 1e-6 and abs(p1[1] - q1[1]) <= 1e-6:
+        return False
     d1 = _ccw(p1, p2, q1)
     d2 = _ccw(p1, p2, q2)
     d3 = _ccw(q1, q2, p1)

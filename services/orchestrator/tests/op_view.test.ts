@@ -104,6 +104,16 @@ describe("planOperationView", () => {
     }
   });
 
+  it("does not count leaders sharing an anchor as crossing", () => {
+    const callouts = solveFourQuadrantCallouts([1200, 900], [
+      { label: "M4x8", anchor: [700, 450] },
+      { label: "M4x10", anchor: [700, 450] },
+    ]);
+
+    expect(callouts).toHaveLength(2);
+    expect(countSegmentCrossings(callouts)).toBe(0);
+  });
+
   it("matches the Python solver's fixed four-quadrant parity slots", () => {
     const callouts = solveFourQuadrantCallouts([1200, 900], [
       { label: "Solder", anchor: [360, 280] },
