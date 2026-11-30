@@ -868,6 +868,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     ]);
     expect(after.scorecard.gates.G4.passed).toBe(true);
     expect(countSegmentCrossings(after.candidate.callouts)).toBe(0);
+    expect(after.candidate.active_bboxes_px).toEqual([]);
     const job = (await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept", headers })).json();
     expect(job.audit.some((event: { action: string }) => event.action === "highlight_parts_accepted")).toBe(true);
 

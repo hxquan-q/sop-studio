@@ -1,8 +1,45 @@
 import { describe, expect, it } from "vitest";
 import { countSegmentCrossings, type PartNodeDto } from "../src/guardrails";
-import { operationViewCommands, planOperationView } from "../src/op_view";
+import { operationViewCommands, planOperationView, solveFourQuadrantCallouts } from "../src/op_view";
 
 describe("planOperationView", () => {
+  it("lays out twenty scattered anchors with no crossings or box overlaps", () => {
+    const coords: Array<[number, number]> = [
+      [310, 220], [295, 640], [330, 410], [280, 260], [340, 580],
+      [880, 250], [910, 620], [860, 390], [895, 310], [870, 520],
+      [520, 195], [680, 205], [440, 210], [610, 190],
+      [460, 690], [640, 705], [550, 680], [720, 695], [360, 440], [820, 450],
+    ];
+    const callouts = solveFourQuadrantCallouts([1200, 900], coords.map((anchor, index) => ({
+      label: `part-${index + 1}`,
+      anchor,
+    })));
+
+    expect(callouts).toHaveLength(20);
+    expect(countSegmentCrossings(callouts)).toBe(0);
+    for (let i = 0; i < callouts.length; i += 1) {
+      for (let j = i + 1; j < callouts.length; j += 1) {
+        const a = callouts[i]!.box_rect_px;
+        const b = callouts[j]!.box_rect_px;
+        expect(a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]).toBe(false);
+      }
+    }
+  });
+
+  it("matches the Python solver's fixed four-quadrant parity slots", () => {
+    const callouts = solveFourQuadrantCallouts([1200, 900], [
+      { label: "Solder", anchor: [360, 280] },
+      { label: "Nut", anchor: [380, 520] },
+      { label: "Screw", anchor: [840, 340] },
+    ]);
+
+    expect(callouts.map(({ id, box_rect_px }) => [id, box_rect_px])).toEqual([
+      ["callout_1", [8, 263, 160.00000000000003, 297]],
+      ["callout_2", [8, 503, 160.00000000000003, 537]],
+      ["callout_3", [1040, 323, 1192, 357]],
+    ]);
+  });
+
   it("uses the station quantity in active-part callout labels", () => {
     const part: PartNodeDto = {
       part_code: "P1",
@@ -22,6 +59,7 @@ describe("planOperationView", () => {
     );
 
     expect(view.callouts[0]?.label).toBe("螺钉×2");
+    expect(view.active_bboxes_px).toHaveLength(1);
   });
 
   it("highlights installed parts at process-only stations without a quantity label", () => {
@@ -38,6 +76,7 @@ describe("planOperationView", () => {
 
     expect(view.highlight).toEqual(["Screw_1"]);
     expect(view.context).toEqual(["Housing"]);
+    expect(view.active_bboxes_px).toEqual([]);
     expect(view.process_only).toBe(true);
     expect(view.camera.pitch).toBeCloseTo(Math.PI / 2);
     expect(view.callouts).toHaveLength(1);
@@ -75,6 +114,21 @@ describe("planOperationView", () => {
     expect(view.highlight).toEqual([]);
     expect(view.callouts).toHaveLength(1);
     expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
+    expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("merges coincident anchors across selected parts before assigning callout rails", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [
+        { part_code: "SCREW-A", bom_name: "调谐螺杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        { part_code: "SCREW-B", bom_name: "调谐光杆", occurrences: [], anchors_mm: [[0, 0, 0]] },
+      ],
+    );
+
+    expect(view.callouts).toHaveLength(1);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 

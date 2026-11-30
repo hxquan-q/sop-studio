@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
+import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
 
 const execFileAsync = promisify(execFile);
 
@@ -45,12 +45,13 @@ const ISO_YAW = -Math.PI / 4;
 const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
 const MAX_PROCESS_CALLOUTS = 20;
-const CALLOUT_CLUSTER_RADIUS_PX = 24;
+const CALLOUT_CLUSTER_RADIUS_PX = 28;
 const BOX_W = 152;
 const BOX_H = 36;
 const BOX_LEFT = 24;
 const MODEL_LEFT = 200;
 const MARGIN = 24;
+const CALLOUT_GUTTER_RATIO = 0.14;
 const MAX_CALLOUT_LABEL_CODEPOINTS = 8;
 /// 放大到零件时至少保留整机适配视野的这一比例，看得出零件装在哪里。
 const MIN_CONTEXT = 0.35;
@@ -113,6 +114,126 @@ function calloutLabel(bomName: string, suffix = ""): string {
   if (name.length <= maxNameLength) return `${name.join("")}${suffix}`;
   if (maxNameLength === 0) return suffix;
   return `${maxNameLength === 1 ? "" : name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
+}
+
+type RailSide = "left" | "right" | "top" | "bottom";
+export type CalloutAnchor = { label: string; anchor: [number, number] };
+type SolverCallout = CalloutAnchor & { index: number; rail: RailSide; box_rect_px: Rect };
+
+function projectSlots(targets: number[], lo: number, hi: number, minPitch: number): number[] {
+  const n = targets.length;
+  if (n === 0) return [];
+  if (n === 1) return [Math.min(Math.max(targets[0]!, lo), hi)];
+  const avail = Math.max(hi - lo, 1);
+  const pitch = Math.min(minPitch, avail / Math.max(n - 1, 1));
+  const slots = targets.map((target, i) =>
+    Math.min(Math.max(target, lo + i * pitch), hi - (n - 1 - i) * pitch));
+  for (let i = 1; i < n; i += 1) {
+    if (slots[i]! < slots[i - 1]! + pitch) slots[i] = slots[i - 1]! + pitch;
+  }
+  if (slots[n - 1]! > hi) {
+    slots[n - 1] = hi;
+    for (let i = n - 2; i >= 0; i -= 1) {
+      if (slots[i]! > slots[i + 1]! - pitch) slots[i] = slots[i + 1]! - pitch;
+    }
+  }
+  return slots;
+}
+
+function nearestRail([x, y]: [number, number], width: number, height: number): RailSide {
+  const nx = x / Math.max(width, 1);
+  const ny = y / Math.max(height, 1);
+  if (nx < ny && nx < 1 - ny) return "left";
+  if (nx >= ny && nx >= 1 - ny) return "right";
+  if (ny <= nx && ny < 1 - nx) return "top";
+  return "bottom";
+}
+
+export function solveFourQuadrantCallouts(
+  size: [number, number],
+  anchors: CalloutAnchor[],
+): CalloutPlacementDto[] {
+  const [width, height] = size;
+  const gutterW = Math.max(120, width * CALLOUT_GUTTER_RATIO);
+  const gutterH = Math.max(72, height * CALLOUT_GUTTER_RATIO);
+  const boxW = Math.min(Math.max(110, gutterW - 16), gutterW - 8);
+  const boxH = 34;
+  const gap = 12;
+  const buckets: Record<RailSide, Array<CalloutAnchor & { index: number }>> = {
+    left: [], right: [], top: [], bottom: [],
+  };
+  anchors.forEach((anchor, index) => buckets[nearestRail(anchor.anchor, width, height)].push({ ...anchor, index }));
+  const placed: SolverCallout[] = [];
+  const yLo = gutterH + boxH * 0.5 + 4;
+  const yHi = height - gutterH - boxH * 0.5 - 4;
+  for (const side of ["left", "right"] as const) {
+    const items = buckets[side].sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+    const ys = projectSlots(items.map((item) => item.anchor[1]), yLo, yHi, boxH + gap);
+    const x1 = side === "left" ? 8 : width - 8 - boxW;
+    items.forEach((item, index) => placed.push({
+      ...item, rail: side,
+      box_rect_px: [x1, ys[index]! - boxH * 0.5, x1 + boxW, ys[index]! + boxH * 0.5],
+    }));
+  }
+  const xLo = gutterW + boxW * 0.5 + 6;
+  const xHi = width - gutterW - boxW * 0.5 - 6;
+  for (const side of ["top", "bottom"] as const) {
+    const items = buckets[side].sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
+    if (items.length === 0) continue;
+    const availW = Math.max(xHi - xLo, 40);
+    const boxWidth = Math.min(boxW, Math.max(78, (availW - (items.length - 1) * gap) / items.length));
+    const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
+    const y1 = side === "top" ? 8 : height - 8 - boxH;
+    items.forEach((item, index) => placed.push({
+      ...item, rail: side,
+      box_rect_px: [xs[index]! - boxWidth * 0.5, y1, xs[index]! + boxWidth * 0.5, y1 + boxH],
+    }));
+  }
+  const attachment = (callout: SolverCallout): [number, number] => [
+    Math.min(Math.max(callout.anchor[0], callout.box_rect_px[0]), callout.box_rect_px[2]),
+    Math.min(Math.max(callout.anchor[1], callout.box_rect_px[1]), callout.box_rect_px[3]),
+  ];
+  const intersects = (a: SolverCallout, b: SolverCallout): boolean => {
+    const p = a.anchor;
+    const p2 = attachment(a);
+    const q = b.anchor;
+    const q2 = attachment(b);
+    const cross = (u: [number, number], v: [number, number], w: [number, number]) =>
+      (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
+    const on = (u: [number, number], v: [number, number], w: [number, number]) =>
+      Math.min(u[0], v[0]) - 1e-6 <= w[0] && w[0] <= Math.max(u[0], v[0]) + 1e-6 &&
+      Math.min(u[1], v[1]) - 1e-6 <= w[1] && w[1] <= Math.max(u[1], v[1]) + 1e-6;
+    const [d1, d2, d3, d4] = [cross(p, p2, q), cross(p, p2, q2), cross(q, q2, p), cross(q, q2, p2)];
+    if (((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) &&
+        ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6))) return true;
+    return (Math.abs(d1) <= 1e-6 && on(p, p2, q)) ||
+      (Math.abs(d2) <= 1e-6 && on(p, p2, q2)) ||
+      (Math.abs(d3) <= 1e-6 && on(q, q2, p)) ||
+      (Math.abs(d4) <= 1e-6 && on(q, q2, p2));
+  };
+  for (let pass = 0; pass < placed.length * 2; pass += 1) {
+    let swapped = false;
+    for (let i = 0; i < placed.length; i += 1) {
+      for (let j = i + 1; j < placed.length; j += 1) {
+        if (intersects(placed[i]!, placed[j]!)) {
+          [placed[i]!.box_rect_px, placed[j]!.box_rect_px] =
+            [placed[j]!.box_rect_px, placed[i]!.box_rect_px];
+          [placed[i]!.rail, placed[j]!.rail] = [placed[j]!.rail, placed[i]!.rail];
+          swapped = true;
+        }
+      }
+    }
+    if (!swapped) break;
+  }
+  placed.sort((a, b) => a.index - b.index);
+  const result = placed.map(({ label, anchor, box_rect_px }, index) => ({
+    id: `callout_${index + 1}`, label, anchor_px: anchor, box_rect_px, visible: true,
+  }));
+  const crossings = countSegmentCrossings(result);
+  if (crossings > 0) {
+    throw new Error(`Four-quadrant callout solver left ${crossings} leader-line crossing(s)`);
+  }
+  return result;
 }
 
 /// 按工序类型选择相机；工位高亮可由实体或合成锚点驱动。
@@ -188,7 +309,6 @@ export function planOperationView(
       for (const point of points) {
         const projected = project(point);
         const cluster = anchors.find((item) =>
-          item.partIndex === partIndex &&
           Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < CALLOUT_CLUSTER_RADIUS_PX,
         );
         if (cluster) {
@@ -220,34 +340,22 @@ export function planOperationView(
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
   const availableHeight = Math.max(BOX_H, height - MARGIN * 2);
-  let boxHeight: number;
-  let pitch: number;
-  let top: number;
-  if (processOnly && anchors.length > 0) {
-    const anchorYs = anchors.map((item) => item.anchor[1]);
-    const desiredPitch = anchors.length > 1
-      ? (Math.max(...anchorYs) - Math.min(...anchorYs)) / (anchors.length - 1)
-      : BOX_H;
-    boxHeight = anchors.length > 1 ? Math.min(BOX_H, Math.max(12, desiredPitch - 1)) : BOX_H;
-    pitch = anchors.length > 1 ? Math.max(boxHeight + 1, desiredPitch) : 0;
-    const railHeight = boxHeight + pitch * Math.max(anchors.length - 1, 0);
-    top = Math.max(MARGIN, Math.min(Math.min(...anchorYs) - boxHeight / 2, height - MARGIN - railHeight));
-  } else {
-    const gap = anchors.length > 1 ? Math.min(6, availableHeight / (anchors.length * 3)) : 0;
-    boxHeight = Math.min(BOX_H, (availableHeight - gap * Math.max(anchors.length - 1, 0)) / Math.max(anchors.length, 1));
-    pitch = boxHeight + gap;
-    top = Math.max(MARGIN, (height - (boxHeight * anchors.length + gap * Math.max(anchors.length - 1, 0))) / 2);
-  }
-  const callouts: CalloutPlacementDto[] = anchors.map(({ label, anchor }, index) => ({
-    id: `callout_${index + 1}`,
-    label,
-    anchor_px: anchor,
-    box_rect_px: [BOX_LEFT, Math.round(top + index * pitch), BOX_LEFT + BOX_W, Math.round(top + index * pitch + boxHeight)],
-    visible: true,
-  }));
+  const gap = anchors.length > 1 ? Math.min(6, availableHeight / (anchors.length * 3)) : 0;
+  const boxHeight = Math.min(BOX_H, (availableHeight - gap * Math.max(anchors.length - 1, 0)) / Math.max(anchors.length, 1));
+  const pitch = boxHeight + gap;
+  const top = Math.max(MARGIN, (height - (boxHeight * anchors.length + gap * Math.max(anchors.length - 1, 0))) / 2);
+  const callouts: CalloutPlacementDto[] = processOnly && anchors.length > 0
+    ? solveFourQuadrantCallouts([width, height], anchors)
+    : anchors.map(({ label, anchor }, index) => ({
+        id: `callout_${index + 1}`,
+        label,
+        anchor_px: anchor,
+        box_rect_px: [BOX_LEFT, Math.round(top + index * pitch), BOX_LEFT + BOX_W, Math.round(top + index * pitch + boxHeight)],
+        visible: true,
+      }));
 
   const active_bboxes_px: Rect[] = [];
-  if (highlight.length) {
+  if (highlight.length && !processOnly) {
     const [x0, y0] = project(add(add([0, 0, 0], right, focus.rMin), up, focus.uMax));
     const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
     active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
