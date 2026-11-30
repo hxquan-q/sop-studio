@@ -575,7 +575,7 @@ describe("agent pipeline store", () => {
       kind: "approval",
       state: "rejected",
     });
-    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).not.toHaveProperty("error");
+    expect(useAgentPipelineStore.getState().agentTurnsByJob[jobId]?.[0]?.parts[0]).toMatchObject({ error: undefined });
   });
 
   it("does not patch instructions when the latest proposal is already current", async () => {

@@ -680,8 +680,8 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
     await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);
     const store = new JobStore(dataDir);
-    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
-    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const [seededJob] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = seededJob!.operations as Array<Record<string, unknown>>;
     const a06 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "A06")!;
     a06.routing = {
       std: "",
@@ -691,7 +691,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       notes: [],
       params: ["参数符合工艺要求"],
     };
-    store.save("job-highlight-suggestions", { ...stored, operations });
+    store.save("job-highlight-suggestions", { ...seededJob, operations });
     store.close();
     const calls: Array<{ opCode: string; system: string; prompt: string }> = [];
     let a06Calls = 0;

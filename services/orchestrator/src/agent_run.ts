@@ -571,6 +571,7 @@ export function createAgentTools(
       }),
       async execute(_id, params) {
         const bodies = await options.loadBodies();
+        if (!bodies) return toolOutput("SolidCraft eval 不可用", { ok: false, code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
         const selection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
         if (!selection.ok) return toolOutput(selection.message, { ok: false, code: selection.code });
         const proxyBodies = resolveSupportingBodyProxies(

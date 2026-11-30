@@ -637,7 +637,7 @@ export function planOperationView(
   highlightParts?: HighlightPart[],
   processDirection?: ProcessViewDirection,
   includeCallouts = true,
-  envelopeOccurrences: ReadonlySet<string> = new Set(),
+  envelopeOccurrences?: ReadonlySet<string>,
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
   const plannedParts = slice.active_parts.length > 0
@@ -667,7 +667,7 @@ export function planOperationView(
   const viewPitch = processAngles?.pitch ?? (processOnly ? Math.PI / 2 : ISO_PITCH);
   const { forward, right, up } = basis(yaw, viewPitch);
   const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
-  const anchor_proxies = processOnly
+  const anchor_proxies = processOnly && envelopeOccurrences
     ? resolveSupportingBodyProxies(bodies, slice.historical_occurrences, highlightParts ?? [], envelopeOccurrences)
     : [];
   const proxy_bodies = [...new Set(anchor_proxies.map(({ body }) => body))];
@@ -713,7 +713,7 @@ export function planOperationView(
     partIndex: number;
     label: string;
     anchor: [number, number];
-    member_anchors_px: [number, number][];
+    member_anchors_px?: [number, number][];
     count: number;
     radius: number;
   }> = [];
@@ -737,7 +737,7 @@ export function planOperationView(
             (cluster.anchor[0] * cluster.count + projected[0]) / count,
             (cluster.anchor[1] * cluster.count + projected[1]) / count,
           ];
-          cluster.member_anchors_px.push(projected);
+          (cluster.member_anchors_px ??= []).push(projected);
           cluster.count = count;
           cluster.radius = Math.min(cluster.radius, radius);
         } else {
@@ -754,8 +754,8 @@ export function planOperationView(
       );
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
       if (item.count > 1) {
-        item.member_anchors_px = item.member_anchors_px.map(([x, y]) => [Math.round(x), Math.round(y)]);
-      }
+        item.member_anchors_px = (item.member_anchors_px ?? []).map(([x, y]) => [Math.round(x), Math.round(y)]);
+      } else delete item.member_anchors_px;
     });
   } else {
     plannedParts.forEach((part, idx) => {

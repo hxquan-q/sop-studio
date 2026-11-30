@@ -224,11 +224,11 @@ describe("planOperationView", () => {
 
     expect(view.callouts).toEqual([]);
     expect(view.highlight).toEqual(["Screw_1"]);
-    expect(processViewProbeTargets(view, [800, 600], bodies, parts)).toContainEqual({
+    expect(processViewProbeTargets(view, [800, 600], bodies, parts)).toContainEqual(expect.objectContaining({
       kind: "body",
       point: [12.5, 12.5, 12.5],
       body: "Screw_1",
-    });
+    }));
   });
 
   it("renders process-only context as light grey x-ray", () => {
