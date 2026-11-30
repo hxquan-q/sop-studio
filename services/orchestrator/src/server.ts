@@ -312,7 +312,7 @@ export async function buildOrchestratorServer(
     if (req.method === "OPTIONS") {
       return reply
         .code(204)
-        .header("access-control-allow-methods", "GET, POST, PATCH, PUT")
+        .header("access-control-allow-methods", "GET, POST, PATCH, PUT, DELETE")
         .header("access-control-allow-headers", "authorization, content-type")
         .send();
     }
@@ -757,7 +757,26 @@ export async function buildOrchestratorServer(
       ...(parsed.data.headers && Object.keys(parsed.data.headers).length > 0 ? { headers: parsed.data.headers } : {}),
     };
     channels[idx] = updated;
-    const nextSettings = writeAppSettings(dataRoot, { ...settings, channels });
+    const validModelIds = updated.enabled ? new Set(updated.models.map((m) => m.id)) : new Set<string>();
+    const isStillValid = (provider?: string, model?: string) =>
+      provider !== updated.id || (Boolean(model) && validModelIds.has(model!));
+    const prunedTaskRoutes: Partial<Record<AgentTaskKind, ModelRef>> = {};
+    for (const [k, ref] of Object.entries(settings.taskRoutes ?? {})) {
+      if (ref && isStillValid(ref.provider, ref.model)) {
+        prunedTaskRoutes[k as AgentTaskKind] = ref;
+      }
+    }
+    const nextSettings = writeAppSettings(dataRoot, {
+      ...settings,
+      channels,
+      ...(!isStillValid(settings.defaultProvider, settings.defaultModel)
+        ? { defaultProvider: undefined, defaultModel: undefined, defaultThinkingLevel: undefined }
+        : {}),
+      ...(!isStillValid(settings.fallbackProvider, settings.fallbackModel)
+        ? { fallbackProvider: undefined, fallbackModel: undefined }
+        : {}),
+      taskRoutes: Object.keys(prunedTaskRoutes).length > 0 ? prunedTaskRoutes : undefined,
+    });
     const runtime = await getModelRuntime();
     return { channel: toChannelDto(updated), models: listModels(runtime, nextSettings) };
   });

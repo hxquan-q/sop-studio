@@ -85,8 +85,8 @@ export const CHANNEL_PRESETS: ChannelPresetDto[] = [
     baseUrl: "https://api.anthropic.com",
     requiresApiKey: true,
     defaultModels: [
-      { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", contextWindow: 200000, maxTokens: 16384 },
-      { id: "claude-opus-4-1", name: "Claude Opus 4.1", contextWindow: 200000, maxTokens: 16384 },
+      { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", contextWindow: 200000, maxTokens: 16384, reasoning: true },
+      { id: "claude-opus-4-1", name: "Claude Opus 4.1", contextWindow: 200000, maxTokens: 16384, reasoning: true },
     ],
   },
   {
@@ -178,6 +178,25 @@ export function toChannelDto(channel: AgentChannel): AgentChannelDto {
   };
 }
 
+function normalizeRuntimeBaseUrl(protocol: ChannelProtocol, baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (protocol === "anthropic-messages") {
+    return trimmed.replace(/\/v1$/i, "");
+  }
+  return trimmed;
+}
+
+function sanitizeHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    // Reject Pi `!command` shell-execution header syntax from untrusted channel settings.
+    if (v.trimStart().startsWith("!")) continue;
+    out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /// 将应用级渠道同步到 Pi ModelRuntime，使自定义渠道与本机 Pi 提供方走同一运行时与流式协议。
 export function syncChannelsToRuntime(runtime: ModelRuntime, channels: readonly AgentChannel[] = []): void {
   const prev = syncedChannelIds.get(runtime) ?? new Set<string>();
@@ -186,12 +205,13 @@ export function syncChannelsToRuntime(runtime: ModelRuntime, channels: readonly 
   for (const ch of channels) {
     if (!ch.enabled || ch.models.length === 0) continue;
     const effectiveKey = ch.apiKey?.trim() || (isLocalBaseUrl(ch.baseUrl) ? "local" : undefined);
+    const safeHeaders = sanitizeHeaders(ch.headers);
     runtime.registerProvider(ch.id, {
       name: ch.name,
       api: ch.protocol,
-      baseUrl: ch.baseUrl,
-      ...(effectiveKey ? { apiKey: effectiveKey } : {}),
-      ...(ch.headers ? { headers: ch.headers } : {}),
+      baseUrl: normalizeRuntimeBaseUrl(ch.protocol, ch.baseUrl),
+      ...(effectiveKey ? { apiKey: "configured" } : {}),
+      ...(safeHeaders ? { headers: safeHeaders } : {}),
       models: ch.models.map((m) => ({
         id: m.id,
         name: m.name?.trim() || m.id,
@@ -203,6 +223,10 @@ export function syncChannelsToRuntime(runtime: ModelRuntime, channels: readonly 
         maxTokens: m.maxTokens ?? 8192,
       })),
     });
+    if (effectiveKey) {
+      // Use runtime literal key binding so Pi never executes `!command` credential resolvers.
+      runtime.setRuntimeApiKey(ch.id, effectiveKey);
+    }
     active.add(ch.id);
   }
 
@@ -278,15 +302,22 @@ export function resolveModelCandidates(
   settings: AppSettings,
   task?: AgentTaskKind,
 ): StepModelSource[] {
-  const refs: Array<ModelRef | undefined> = [
-    task ? settings.taskRoutes?.[task] : undefined,
+  const taskRef = task ? settings.taskRoutes?.[task] : undefined;
+  const defaultRef =
     settings.defaultProvider && settings.defaultModel
       ? {
           provider: settings.defaultProvider,
           model: settings.defaultModel,
           ...(settings.defaultThinkingLevel ? { thinkingLevel: settings.defaultThinkingLevel } : {}),
         }
-      : undefined,
+      : undefined;
+  // When following local Pi default with no task override, keep candidates empty so Pi's own default is used.
+  if (!taskRef && !defaultRef) {
+    return [];
+  }
+  const refs: Array<ModelRef | undefined> = [
+    taskRef,
+    defaultRef,
     settings.fallbackProvider && settings.fallbackModel
       ? { provider: settings.fallbackProvider, model: settings.fallbackModel }
       : undefined,

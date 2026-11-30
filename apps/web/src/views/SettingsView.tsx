@@ -172,6 +172,25 @@ export function SettingsView() {
       .filter((g) => g.shown.length > 0);
   }, [providers, catalogQuery]);
 
+  const savedChannel = useMemo(
+    () => (draft.id ? channels.find((c) => c.id === draft.id) : undefined),
+    [channels, draft.id],
+  );
+  const isDraftDirty = useMemo(() => {
+    if (!savedChannel) return true;
+    if (
+      draft.name.trim() !== savedChannel.name ||
+      draft.protocol !== savedChannel.protocol ||
+      draft.baseUrl.trim() !== savedChannel.baseUrl ||
+      draft.enabled !== savedChannel.enabled ||
+      draft.apiKey.trim().length > 0
+    ) {
+      return true;
+    }
+    if (draft.models.length !== savedChannel.models.length) return true;
+    return draft.models.some((m, i) => m.id !== savedChannel.models[i]?.id);
+  }, [draft, savedChannel]);
+
   const catalogTotal = catalog.reduce((n, g) => n + g.shown.length, 0);
 
   function selectChannel(ch: AgentChannelDto) {
@@ -249,6 +268,12 @@ export function SettingsView() {
       const saved = draft.id ? await updateChannel(draft.id, payload) : await createChannel(payload);
       setSelectedChannelId(saved.id);
       setDraft(draftFromChannel(saved));
+      const latest = useWorkbenchStore.getState().models;
+      if (latest) {
+        setDefaultRef(latest.default ?? null);
+        setFallbackRef(latest.fallback ?? null);
+        setTaskRoutes(latest.taskRoutes ?? {});
+      }
       toastManager.add({ title: `渠道「${saved.name}」已保存`, type: "success" });
     } catch (e) {
       setChannelError(e instanceof Error ? e.message : String(e));
@@ -564,6 +589,7 @@ export function SettingsView() {
                   size="normal"
                   leadingIcon={<Zap size={15} />}
                   loading={testing}
+                  disabled={isDraftDirty || !draft.enabled}
                   onClick={() => void handleTest(draft.id!, draft.models[0]!.id)}
                 >
                   测试连通性
@@ -840,7 +866,15 @@ export function SettingsView() {
                         type="button"
                         className={`provider-model ${isDefault ? "is-selected" : ""}`}
                         onClick={() => {
-                          setDefaultRef({ provider: p.id, model: m.id });
+                          setDefaultRef((prev) =>
+                            prev?.provider === p.id && prev?.model === m.id
+                              ? prev
+                              : {
+                                  provider: p.id,
+                                  model: m.id,
+                                  ...(prev?.thinkingLevel ? { thinkingLevel: prev.thinkingLevel } : {}),
+                                },
+                          );
                           setTestResult(null);
                         }}
                       >
