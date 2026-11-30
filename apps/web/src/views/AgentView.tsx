@@ -1,4 +1,4 @@
-import { Badge, Button, Chip, EmptyState, Input, List, Spinner, Table, TextArea } from "@raystack/apsara";
+import { Badge, Button, Chip, EmptyState, Input, List, Select, Spinner, Table, TextArea } from "@raystack/apsara";
 import { Bot, Check, Circle, CircleCheck, Download, FileCheck2, RefreshCw, Send, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
@@ -179,10 +179,31 @@ function ParsePanel() {
   );
 }
 
-function AssignmentDecisionButtons({ code, decision }: { code: string; decision: "pending" | "accepted" | "rejected" }) {
+function AssignmentDecisionButtons({
+  code,
+  decision,
+  opCode,
+  operationCodes,
+}: {
+  code: string;
+  decision: "pending" | "accepted" | "rejected";
+  opCode: string;
+  operationCodes: string[];
+}) {
   const decide = useAgentPipelineStore((state) => state.decide);
+  const reassign = useAgentPipelineStore((state) => state.reassign);
   return (
     <div className="agent-decision-buttons">
+      <Select value={opCode} onValueChange={(value) => reassign(code, value)}>
+        <Select.Trigger size="small" aria-label={`${code} 指派工序`}>
+          <Select.Value />
+        </Select.Trigger>
+        <Select.Content>
+          {operationCodes.map((operationCode) => (
+            <Select.Item key={operationCode} value={operationCode}>{operationCode}</Select.Item>
+          ))}
+        </Select.Content>
+      </Select>
       <Button
         size="small"
         variant={decision === "accepted" ? "solid" : "outline"}
@@ -299,7 +320,12 @@ function AssignmentPanel({ active }: { active: StageId }) {
                     <Table.Cell><span className="mono">{suggestion.op_code}</span></Table.Cell>
                     <Table.Cell>{suggestion.reason}</Table.Cell>
                     <Table.Cell>
-                      <AssignmentDecisionButtons code={suggestion.code} decision={suggestion.decision} />
+                      <AssignmentDecisionButtons
+                        code={suggestion.code}
+                        decision={suggestion.decision}
+                        opCode={suggestion.op_code}
+                        operationCodes={ingest?.routing_steps.map((step) => step.op_code) ?? []}
+                      />
                     </Table.Cell>
                   </Table.Row>
                 ))}

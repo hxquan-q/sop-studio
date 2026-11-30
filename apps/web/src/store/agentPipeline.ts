@@ -26,6 +26,7 @@ export interface AgentPipelineState {
   suggest: () => Promise<void>;
   decide: (code: string, decision: AssignmentDecision) => void;
   decideAll: (decision: AssignmentDecision) => void;
+  reassign: (code: string, opCode: string) => void;
   confirm: (jobId: string) => Promise<void>;
   setSigner: (pe: string, qe: string) => void;
   approve: (opCode: string, clearReason?: string) => Promise<void>;
@@ -177,6 +178,14 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   decideAll: (decision) =>
     set((state) => ({
       suggestions: state.suggestions?.map((suggestion) => ({ ...suggestion, decision })) ?? null,
+    })),
+
+  reassign: (code, opCode) =>
+    set((state) => ({
+      suggestions:
+        state.suggestions?.map((suggestion) =>
+          suggestion.code === code ? { ...suggestion, op_code: opCode, decision: "accepted" } : suggestion,
+        ) ?? null,
     })),
 
   confirm: async (jobId) => {

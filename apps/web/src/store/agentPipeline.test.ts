@@ -276,6 +276,17 @@ describe("agent pipeline store", () => {
     expect(useWorkbenchStore.getState().generationStreaming).toBe(false);
   });
 
+  it("reassigns a suggestion and accepts it", () => {
+    useAgentPipelineStore.setState({
+      suggestions: [{ code: "SCREW", name: "固定螺钉", qty: 2, op_code: "OP10", reason: "匹配", decision: "rejected" }],
+    });
+    useAgentPipelineStore.getState().reassign("SCREW", "OP20");
+    expect(useAgentPipelineStore.getState().suggestions?.[0]).toMatchObject({
+      op_code: "OP20",
+      decision: "accepted",
+    });
+  });
+
   it("persists signer identity and uses it for approve", async () => {
     const { requests } = createHarness();
     useWorkbenchStore.setState({ jobId: "ZX-1149-V1.01", job: jobDetail() });
