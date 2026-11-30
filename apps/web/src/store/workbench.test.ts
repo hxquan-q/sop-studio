@@ -78,6 +78,32 @@ describe("workbench job session persistence", () => {
     );
   });
 
+  it("migrates the previous cross-tab storage key once", async () => {
+    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, jobPayload.job_id);
+    mockFetch();
+
+    await useWorkbenchStore.getState().boot();
+
+    await vi.waitFor(() => expect(useWorkbenchStore.getState().jobId).toBe(jobPayload.job_id));
+    expect(sessionStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBe(jobPayload.job_id);
+    expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
+  });
+
+  it("drops the obsolete cross-tab key even when this tab already has a job", () => {
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, "CURRENT-JOB");
+    localStorage.setItem(CURRENT_JOB_STORAGE_KEY, "OBSOLETE-JOB");
+
+    expect(readCurrentJobId()).toBe("CURRENT-JOB");
+    expect(localStorage.getItem(CURRENT_JOB_STORAGE_KEY)).toBeNull();
+  });
+
+  it("keeps the tab selection when legacy storage access fails", () => {
+    sessionStorage.setItem(CURRENT_JOB_STORAGE_KEY, "CURRENT-JOB");
+    vi.stubGlobal("localStorage", undefined);
+
+    expect(readCurrentJobId()).toBe("CURRENT-JOB");
+  });
+
   it("persists a successfully opened job in tab-scoped storage", async () => {
     mockFetch();
     await useWorkbenchStore.getState().boot();

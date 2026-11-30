@@ -705,6 +705,23 @@ code,
   text-align: center;
 }
 
+.route-loading {
+  display: grid;
+  min-height: 420px;
+  place-items: center;
+}
+
+.route-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 420px;
+  border-radius: 0;
+  border-right: 0;
+  border-left-width: 0;
+}
+
 /* Ingest */
 
 .ingest-grid {

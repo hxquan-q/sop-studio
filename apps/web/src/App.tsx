@@ -1,19 +1,39 @@
 import { Spinner } from "@raystack/apsara";
 import { CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
-import { useEffect } from "react";
+import { Component, Suspense, lazy, useEffect, type ReactNode } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
 import { useWorkbenchStore } from "./store/workbench";
-import { AssetsView } from "./views/AssetsView";
 import { ChatView } from "./views/ChatView";
-import { GraphView } from "./views/GraphView";
 import { IngestView } from "./views/IngestView";
 import { ReviewView } from "./views/ReviewView";
 import { SettingsView } from "./views/SettingsView";
-import { StudioView } from "./views/StudioView";
+
+const AssetsView = lazy(() => import("./views/AssetsView").then((m) => ({ default: m.AssetsView })));
+const GraphView = lazy(() => import("./views/GraphView").then((m) => ({ default: m.GraphView })));
+const StudioView = lazy(() => import("./views/StudioView").then((m) => ({ default: m.StudioView })));
 
 const GENERATION_POLL_MS = 3000;
+
+class RouteErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="status-panel status-danger route-error" role="alert">
+        <span>页面资源加载失败</span>
+        <button type="button" className="error-dismiss" onClick={() => window.location.reload()}>重新加载</button>
+      </div>
+    );
+  }
+}
+
 
 function JobSummary() {
   const job = useWorkbenchStore((s) => s.job);
@@ -137,6 +157,8 @@ export function AppShell() {
           </div>
         ) : null}
         <main className="content">
+          <RouteErrorBoundary>
+          <Suspense fallback={<div className="route-loading"><Spinner size={3} /></div>}>
           <Routes>
             <Route path="/ingest" element={<IngestView />} />
             <Route path="/graph" element={<GraphView />} />
@@ -149,6 +171,8 @@ export function AppShell() {
             <Route path="/settings" element={<SettingsView />} />
             <Route path="*" element={<IngestView />} />
           </Routes>
+          </Suspense>
+          </RouteErrorBoundary>
         </main>
       </div>
     </div>
