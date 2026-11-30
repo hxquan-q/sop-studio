@@ -2269,7 +2269,7 @@ export async function buildOrchestratorServer(
           return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
         }
         const provisionalView = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, "positive-z", false);
-        if (!provisionalView.callouts.length || (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length)) {
+        if (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
         }
         const emptyScores = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
@@ -2318,6 +2318,9 @@ export async function buildOrchestratorServer(
           );
         }
         const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts, direction);
+        if (!view.callouts.length) {
+          return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
+        }
         console.info(
           `Process-only view direction for ${proposal.op_code}: ${direction} ` +
           `(+Z ${directionScores.positiveZ}, -Z ${directionScores.negativeZ}, ` +
