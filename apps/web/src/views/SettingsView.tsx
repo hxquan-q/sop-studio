@@ -268,12 +268,20 @@ export function SettingsView() {
       const saved = draft.id ? await updateChannel(draft.id, payload) : await createChannel(payload);
       setSelectedChannelId(saved.id);
       setDraft(draftFromChannel(saved));
-      const latest = useWorkbenchStore.getState().models;
-      if (latest) {
-        setDefaultRef(latest.default ?? null);
-        setFallbackRef(latest.fallback ?? null);
-        setTaskRoutes(latest.taskRoutes ?? {});
-      }
+      const keptModels = new Set(saved.models.map((m) => m.id));
+      const keepRef = (ref: ModelSelection | null) =>
+        ref && (ref.provider !== saved.id || keptModels.has(ref.model)) ? ref : null;
+      setDefaultRef((prev) => keepRef(prev));
+      setFallbackRef((prev) => keepRef(prev));
+      setTaskRoutes((prev) => {
+        const next: Partial<Record<AgentTaskKind, ModelSelection>> = {};
+        for (const [k, ref] of Object.entries(prev)) {
+          if (ref && (ref.provider !== saved.id || keptModels.has(ref.model))) {
+            next[k as AgentTaskKind] = ref;
+          }
+        }
+        return next;
+      });
       toastManager.add({ title: `渠道「${saved.name}」已保存`, type: "success" });
     } catch (e) {
       setChannelError(e instanceof Error ? e.message : String(e));
