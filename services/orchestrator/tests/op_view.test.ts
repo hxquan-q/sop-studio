@@ -8,6 +8,7 @@ import {
   processViewProbeTargets,
   resolveSupportingBodyProxies,
   scoreProcessViewPickHits,
+  selectProcessCalloutClusters,
   solveFourQuadrantCallouts,
   type ProcessViewPickSample,
 } from "../src/op_view";
@@ -521,6 +522,21 @@ describe("planOperationView", () => {
     expect(view.callouts[0]?.member_anchors_px).toHaveLength(25);
     expect(view.callouts[0]?.label).toContain("×25");
     expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("preserves each part's largest cluster before filling the 20-callout cap", () => {
+    const clusters = [
+      ...Array.from({ length: 21 }, (_, index) => ({
+        id: `A${index}`,
+        count: 1,
+        partCounts: new Map([[0, 1]]),
+      })),
+      { id: "B-small", count: 1, partCounts: new Map([[1, 1]]) },
+    ];
+    const selected = selectProcessCalloutClusters(clusters, 2, 20);
+
+    expect(selected).toHaveLength(20);
+    expect(selected.some(({ id }) => id === "B-small")).toBe(true);
   });
 
   it("numbers up to 20 occurrence clusters with no crossings", () => {

@@ -93,6 +93,36 @@ const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
 const MAX_PROCESS_CALLOUTS = 20;
 const MAX_DIRECTION_PROBE_TARGETS = 12;
+
+export interface ProcessCalloutCluster {
+  count: number;
+  partCounts: ReadonlyMap<number, number>;
+}
+
+export function selectProcessCalloutClusters<T extends ProcessCalloutCluster>(
+  clusters: T[],
+  partCount: number,
+  limit: number,
+): T[] {
+  const selected: T[] = [];
+  for (let partIndex = 0; partIndex < partCount && selected.length < limit; partIndex += 1) {
+    if (selected.some((cluster) => cluster.partCounts.has(partIndex))) continue;
+    const candidate = clusters
+      .filter((cluster) => cluster.partCounts.has(partIndex) && !selected.includes(cluster))
+      .sort((a, b) =>
+        (b.partCounts.get(partIndex) ?? 0) - (a.partCounts.get(partIndex) ?? 0) ||
+        clusters.indexOf(a) - clusters.indexOf(b),
+      )[0];
+    if (candidate) selected.push(candidate);
+  }
+  for (const cluster of [...clusters].sort((a, b) =>
+    b.count - a.count || clusters.indexOf(a) - clusters.indexOf(b),
+  )) {
+    if (selected.length >= limit) break;
+    if (!selected.includes(cluster)) selected.push(cluster);
+  }
+  return selected;
+}
 const CALLOUT_CLUSTER_RADIUS_PX = 24;
 const ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX = 16;
 const BOX_W = 152;
@@ -712,7 +742,7 @@ export function planOperationView(
     member_anchors_px?: [number, number][];
     count: number;
     radius: number;
-    partCounts?: Map<number, number>;
+    partCounts: Map<number, number>;
   }> = [];
   if (processOnly) {
     plannedParts.forEach((part, partIndex) => {
@@ -737,7 +767,7 @@ export function planOperationView(
           (cluster.member_anchors_px ??= []).push(projected);
           cluster.count = count;
           cluster.radius = Math.min(cluster.radius, radius);
-          cluster.partCounts!.set(partIndex, (cluster.partCounts!.get(partIndex) ?? 0) + 1);
+          cluster.partCounts.set(partIndex, (cluster.partCounts.get(partIndex) ?? 0) + 1);
         } else {
           anchors.push({
             label: part.label,
@@ -751,7 +781,12 @@ export function planOperationView(
       }
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
-    anchors.splice(MAX_PROCESS_CALLOUTS);
+    anchors.splice(
+      0,
+      anchors.length,
+      ...selectProcessCalloutClusters(anchors, plannedParts.length, MAX_PROCESS_CALLOUTS),
+    );
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
     anchors.forEach((item, index) => {
       const partCounts = [...(item.partCounts ?? [])].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
       const firstName = plannedParts[partCounts[0]![0]]!.bom_name;
@@ -770,7 +805,13 @@ export function planOperationView(
       if (!first || anchors.length >= MAX_CALLOUTS) return;
       const [x, y] = project(center(boxes.get(first)!));
       if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-      anchors.push({ label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1, radius: CALLOUT_CLUSTER_RADIUS_PX });
+      anchors.push({
+        label: part.label,
+        anchor: [Math.round(x), Math.round(y)],
+        count: 1,
+        radius: CALLOUT_CLUSTER_RADIUS_PX,
+        partCounts: new Map([[idx, 1]]),
+      });
     });
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
