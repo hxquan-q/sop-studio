@@ -58,7 +58,7 @@ function resolveOperation(opCode: string, ctx: AgentCommandContext): string | nu
 export function parseCommand(text: string, ctx: AgentCommandContext): AgentCommand {
   const input = text.trim();
 
-  if (/^(?:\/?新建|\/?new)$/i.test(input)) return { type: "new" };
+  if (/^(?:\/?新建(?:会话)?|\/?new)$/i.test(input)) return { type: "new" };
   if (/^(?:\/?全部采纳|\/?accept\s+all)$/i.test(input)) {
     return isAssignmentStage(ctx.stage) ? { type: "accept_all" } : reply(waitingFor(ctx.stage));
   }

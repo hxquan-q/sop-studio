@@ -123,7 +123,7 @@ describe("buildTimeline", () => {
     expect(failedSuggestion.map((item) => item.kind)).toEqual(["welcome", "parse", "assign_card"]);
   });
 
-  it("shows each generation item before completed review cards and keeps release blockers visible during review", () => {
+  it("shows one generation batch and one review board and keeps release visible during review", () => {
     const partiallyGenerated = buildTimeline(
       context({
         job: job([operation("OP10", "running"), operation("OP20", "done")], ["阻塞"]),
@@ -131,9 +131,8 @@ describe("buildTimeline", () => {
     );
     expect(partiallyGenerated.map((item) => item.id)).toEqual([
       "welcome",
-      "generate:OP10",
-      "generate:OP20",
-      "review:OP20",
+      "generate_batch",
+      "review_board",
     ]);
 
     const readyForReview = buildTimeline(
@@ -143,10 +142,8 @@ describe("buildTimeline", () => {
     );
     expect(readyForReview.map((item) => item.id)).toEqual([
       "welcome",
-      "generate:OP10",
-      "generate:OP20",
-      "review:OP10",
-      "review:OP20",
+      "generate_batch",
+      "review_board",
       "release_card",
     ]);
 
@@ -185,6 +182,41 @@ describe("buildTimeline", () => {
       "t2",
     ]);
     expect(items.slice(assignmentIndex + 1).map((item) => item.role)).toEqual(["user", "agent"]);
+  });
+
+  it("folds consecutive successful sign transcript entries into a summary item", () => {
+    const items = buildTimeline(
+      context({
+        job: job([operation("OP10", "done"), operation("OP20", "done")]),
+        transcript: [
+          { id: "sign-user-1", role: "user", text: "签署 OP10", afterItemId: "review_board", at: "2026-01-01T00:00:00.000Z", tag: "sign" },
+          { id: "sign-agent-1", role: "agent", text: "已签署 OP10。", afterItemId: "review_board", at: "2026-01-01T00:00:01.000Z", tag: "sign" },
+          { id: "sign-user-2", role: "user", text: "签署 OP20", afterItemId: "review_board", at: "2026-01-01T00:00:02.000Z", tag: "sign" },
+          { id: "sign-agent-2", role: "agent", text: "已签署 OP20。", afterItemId: "review_board", at: "2026-01-01T00:00:03.000Z", tag: "sign" },
+        ],
+      }),
+    );
+    const summary = items.find((item) => item.kind === "sign_summary");
+    expect(summary).toMatchObject({
+      id: "sign_summary:sign-user-1",
+      role: "agent",
+      signOps: ["OP10", "OP20"],
+    });
+    expect(items.some((item) => item.id === "sign-user-1" || item.id === "sign-agent-2")).toBe(false);
+  });
+
+  it("keeps a failed sign attempt as ordinary transcript text", () => {
+    const items = buildTimeline(
+      context({
+        job: job([operation("OP10", "done")]),
+        transcript: [
+          { id: "sign-user", role: "user", text: "签署 OP10", afterItemId: "review_board", at: "2026-01-01T00:00:00.000Z", tag: "sign" },
+          { id: "sign-error", role: "agent", text: "请先填写 PE 和 QE 签署人", afterItemId: "review_board", at: "2026-01-01T00:00:01.000Z" },
+        ],
+      }),
+    );
+    expect(items.find((item) => item.id === "sign-user")?.kind).toBe("text");
+    expect(items.some((item) => item.kind === "sign_summary")).toBe(false);
   });
 
   it("keeps transcript visible when its original import card has advanced", () => {

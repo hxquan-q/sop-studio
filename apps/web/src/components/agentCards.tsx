@@ -1,5 +1,5 @@
 import { Badge, Button, EmptyState, IconButton, Input, Select, Spinner, Table, TextArea } from "@raystack/apsara";
-import { Bot, Check, CircleCheck, Download, FileCheck2, RefreshCw, Send, X } from "lucide-react";
+import { Bot, Check, CircleCheck, Download, Eye, FileCheck2, RefreshCw, Send, X } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { GatePills, generationNote } from "./chat";
@@ -12,6 +12,7 @@ import { useWorkbenchStore } from "../store/workbench";
 import { FileUpload } from "./ui/file-upload";
 import { NumberTicker } from "./ui/number-ticker";
 import { ShimmerButton } from "./ui/shimmer-button";
+import { Button as ShadcnButton } from "./ui/shadcn/button";
 
 export interface AgentFileAttachment {
   id: string;
@@ -348,7 +349,84 @@ export function ReviewSigners() {
   );
 }
 
-export function ReviewCard({ operation }: { operation: StoredOperationState }) {
+export function ReviewBoard({
+  operations,
+  onSign,
+  onView,
+}: {
+  operations: StoredOperationState[];
+  onSign: (opCode: string) => void;
+  onView: (opCode: string) => void;
+}) {
+  const signer = useAgentPipelineStore((state) => state.signer);
+  const signed = (operation: StoredOperationState) =>
+    Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer);
+  const signedCount = operations.filter(signed).length;
+  const critical = operations.filter((operation) => operation.slice.is_critical_star);
+  const signedCriticalCount = critical.filter(signed).length;
+  const needsAction = operations
+    .filter((operation) => !signed(operation))
+    .sort((left, right) => Number(right.slice.is_critical_star) - Number(left.slice.is_critical_star));
+  const signerReady = Boolean(signer.pe.trim() && signer.qe.trim());
+
+  return (
+    <section className="agent-chat-card agent-chat-review-board">
+      <ReviewSigners />
+      <p className="agent-chat-review-progress">
+        已签署 {signedCount}/{operations.length}（★ {signedCriticalCount}/{critical.length}）
+      </p>
+      {needsAction.length === 0 ? (
+        <p className="agent-chat-card-note">所有工序均已签署。</p>
+      ) : (
+        <ul className="agent-chat-review-board-list">
+          {needsAction.map((operation) => {
+            const failed = operation.generation?.state === "failed";
+            return (
+              <li key={operation.slice.op_code}>
+                <div className="agent-chat-review-board-op">
+                  <span className="mono">{operation.slice.op_code}</span>
+                  {operation.slice.is_critical_star ? <StarMark /> : null}
+                  <span>{operation.op_name ?? opName(operation.slice)}</span>
+                  {failed ? <span className="text-muted">生成失败</span> : null}
+                </div>
+                <div className="agent-chat-review-board-actions">
+                  {!failed ? (
+                    <ShadcnButton
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={!signerReady}
+                      onClick={() => onSign(operation.slice.op_code)}
+                    >
+                      签署
+                    </ShadcnButton>
+                  ) : null}
+                  <ShadcnButton
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onView(operation.slice.op_code)}
+                  >
+                    <Eye size={14} aria-hidden="true" />
+                    查看
+                  </ShadcnButton>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export function ReviewCard({
+  operation,
+  onSign,
+}: {
+  operation: StoredOperationState;
+  onSign?: (clearReason?: string) => void | Promise<void>;
+}) {
   const signer = useAgentPipelineStore((state) => state.signer);
   const approve = useAgentPipelineStore((state) => state.approve);
   const revise = useAgentPipelineStore((state) => state.revise);
@@ -384,7 +462,8 @@ export function ReviewCard({ operation }: { operation: StoredOperationState }) {
     setBusyAction(action);
     try {
       if (action === "approve") {
-        await approve(operation.slice.op_code, clearReason);
+        if (onSign) await onSign();
+        else await approve(operation.slice.op_code, clearReason);
       } else if (action === "revise") {
         const text = feedback.trim();
         if (!text) return;

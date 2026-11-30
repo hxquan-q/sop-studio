@@ -7,6 +7,7 @@ export interface TranscriptEntry {
   text: string;
   afterItemId: string;
   at: string;
+  tag?: "sign";
 }
 
 export type TimelineKind =
@@ -14,9 +15,10 @@ export type TimelineKind =
   | "import_card"
   | "parse"
   | "assign_card"
-  | "generate_op"
-  | "review_card"
+  | "generate_batch"
+  | "review_board"
   | "release_card"
+  | "sign_summary"
   | "text";
 
 export interface TimelineItem {
@@ -24,6 +26,7 @@ export interface TimelineItem {
   role: "agent" | "user";
   kind: TimelineKind;
   at?: string;
+  signOps?: string[];
 }
 
 export interface TimelineContext extends PipelineContext {
@@ -33,30 +36,72 @@ export interface TimelineContext extends PipelineContext {
   chatStream: { opCode: string; text: string } | null;
 }
 
-function isGenerating(state: string | undefined) {
-  return state === "queued" || state === "running";
-}
-
 export function canReleaseAtStage(stage: StageId): boolean {
   return stage === "release";
 }
 
 function generationItems(job: JobDetail) {
-  return job.operations.map((operation) => ({
-    id: `generate:${operation.slice.op_code}`,
-    role: "agent" as const,
-    kind: "generate_op" as const,
-  }));
+  return job.operations.length > 0
+    ? [{ id: "generate_batch", role: "agent" as const, kind: "generate_batch" as const }]
+    : [];
 }
 
 function reviewItems(job: JobDetail) {
-  return job.operations
-    .filter((operation) => !isGenerating(operation.generation?.state))
-    .map((operation) => ({
-      id: `review:${operation.slice.op_code}`,
-      role: "agent" as const,
-      kind: "review_card" as const,
-    }));
+  return job.operations.length > 0
+    ? [{ id: "review_board", role: "agent" as const, kind: "review_board" as const }]
+    : [];
+}
+
+function transcriptTimelineItems(entries: TranscriptEntry[]): Array<{
+  item: TimelineItem;
+  afterItemId: string;
+}> {
+  const result: Array<{ item: TimelineItem; afterItemId: string }> = [];
+
+  for (let index = 0; index < entries.length;) {
+    const entry = entries[index]!;
+    if (entry.tag !== "sign") {
+      result.push({
+        item: { id: entry.id, role: entry.role, kind: "text", at: entry.at },
+        afterItemId: entry.afterItemId,
+      });
+      index += 1;
+      continue;
+    }
+
+    const group: TranscriptEntry[] = [];
+    while (index < entries.length && entries[index]?.tag === "sign") {
+      group.push(entries[index]!);
+      index += 1;
+    }
+
+    const completedOps = [...new Set(group.flatMap((item) => {
+      if (item.role !== "agent") return [];
+      const match = /已签署\s+([^\s，。；]+)/u.exec(item.text);
+      return match ? [match[1]!] : [];
+    }))];
+
+    if (completedOps.length > 0) {
+      result.push({
+        item: {
+          id: `sign_summary:${group[0]!.id}`,
+          role: "agent",
+          kind: "sign_summary",
+          at: group.at(-1)?.at,
+          signOps: completedOps,
+        },
+        afterItemId: group[0]!.afterItemId,
+      });
+      continue;
+    }
+
+    result.push(...group.map((item) => ({
+      item: { id: item.id, role: item.role, kind: "text" as const, at: item.at },
+      afterItemId: item.afterItemId,
+    })));
+  }
+
+  return result;
 }
 
 export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
@@ -78,21 +123,16 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
   }
 
   const availableIds = new Set(items.map((item) => item.id));
-  const entriesByAnchor = new Map<string, TranscriptEntry[]>();
-  for (const entry of ctx.transcript) {
+  const entriesByAnchor = new Map<string, TimelineItem[]>();
+  for (const entry of transcriptTimelineItems(ctx.transcript)) {
     const anchor = availableIds.has(entry.afterItemId) ? entry.afterItemId : "welcome";
-    const entries = entriesByAnchor.get(anchor) ?? [];
-    entries.push(entry);
-    entriesByAnchor.set(anchor, entries);
+    const anchored = entriesByAnchor.get(anchor) ?? [];
+    anchored.push(entry.item);
+    entriesByAnchor.set(anchor, anchored);
   }
 
   return items.flatMap((item) => [
     item,
-    ...(entriesByAnchor.get(item.id) ?? []).map((entry) => ({
-      id: entry.id,
-      role: entry.role,
-      kind: "text" as const,
-      at: entry.at,
-    })),
+    ...(entriesByAnchor.get(item.id) ?? []),
   ]);
 }
