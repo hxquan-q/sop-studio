@@ -457,7 +457,10 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       },
     }));
     const workbench = useWorkbenchStore.getState();
-    if (workbench.jobId === jobId) await workbench.refreshJob();
+    if (workbench.jobId === jobId) {
+      await workbench.refreshJob();
+      useWorkbenchStore.setState({ lastRelease: null });
+    }
   },
 
   rejectAgentProposal: async (jobId, proposalId) => {
