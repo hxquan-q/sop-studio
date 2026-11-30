@@ -85,6 +85,9 @@ describe("parseCommand", () => {
     expect(isExplicitCommand("签署 P99")).toBe(true);
     expect(parseCommand("签署 P99", context("human_review"))).toEqual({ type: "reply", text: "未找到工序 P99" });
     expect(isExplicitCommand("A10-1 需要签署吗？")).toBe(false);
+    expect(isExplicitCommand("放行有哪些阻塞？")).toBe(false);
+    expect(isExplicitCommand("release blockers")).toBe(false);
+    expect(isExplicitCommand("放行")).toBe(true);
   });
 
   it("answers with the current wait state for unrecognized or out-of-stage commands", () => {

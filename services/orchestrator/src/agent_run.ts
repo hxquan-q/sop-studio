@@ -126,7 +126,7 @@ function serializeBounded(value: unknown, maxLength = 4000): unknown {
   }
 }
 
-export function boundToolData(value: unknown): unknown {
+export function boundToolData(value: unknown, maxLength = 3900): unknown {
   for (const [arrayLimit, stringLimit] of [[60, 600], [30, 300], [15, 150], [5, 80]] as const) {
     let truncated = false;
     const visit = (item: unknown, key = ""): unknown => {
@@ -153,7 +153,7 @@ export function boundToolData(value: unknown): unknown {
       : bounded && typeof bounded === "object"
         ? { ...(bounded as Record<string, unknown>), ...(truncated ? { truncated: true } : {}) }
         : { value: bounded, ...(truncated ? { truncated: true } : {}) };
-    if (JSON.stringify(result).length <= 3900) return result;
+    if (JSON.stringify(result).length <= maxLength) return result;
     truncated = true;
   }
   return { truncated: true };
@@ -356,7 +356,9 @@ export function inspectBodies(
   const matched = bodies.filter((body) => body.bbox && (!names || names.has(body.name)) && (!codes || codes.has(body.name)));
   const reportInstalled = operation?.slice.active_parts.length === 0;
   const historicalNames = reportInstalled ? new Set(operation.slice.historical_occurrences) : undefined;
-  const installed = historicalNames ? bodies.filter((body) => body.bbox && historicalNames.has(body.name)) : [];
+  const installed = historicalNames
+    ? bodies.filter((body) => body.bbox && historicalNames.has(body.name) && (!codes || codes.has(body.name)))
+    : [];
   const mins = [Infinity, Infinity, Infinity];
   const maxs = [-Infinity, -Infinity, -Infinity];
   for (const body of matched) {
@@ -392,16 +394,13 @@ export function inspectBodies(
 
 type ToolOutput = { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> };
 
-function toolOutput(summary: string, data: unknown): ToolOutput {
-  let serialized = "";
-  try {
-    serialized = JSON.stringify(data);
-  } catch {
-    serialized = String(data);
-  }
+export function toolOutput(summary: string, data: unknown): ToolOutput {
+  const boundedSummary = summary.slice(0, 180);
+  const boundedData = boundToolData(data, 3999 - boundedSummary.length);
+  const serialized = JSON.stringify(boundedData);
   return {
-    content: [{ type: "text", text: `${summary}\n${serialized.slice(0, 4000)}` }],
-    details: { summary, data: boundToolData(data) },
+    content: [{ type: "text", text: `${boundedSummary}\n${serialized}` }],
+    details: { summary: boundedSummary, data: boundedData },
   };
 }
 

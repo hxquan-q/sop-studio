@@ -23,6 +23,7 @@ import {
   mapPiEvent,
   resolveJobEvalPath,
   searchBom,
+  toolOutput,
 } from "../src/agent_run";
 import type { StoredJobState, StoredOperationState } from "../src/server";
 
@@ -325,5 +326,55 @@ describe("mapPiEvent", () => {
     const data = mapped[0]!.data as { data: unknown };
     expect(data.data).toMatchObject({ truncated: true, preview: expect.any(String) });
     expect(JSON.stringify(data.data).length).toBeLessThanOrEqual(4000);
+  });
+});
+
+describe("Agent tool result filtering and bounds", () => {
+  it("filters installed historical bodies by the requested part code", () => {
+    const job = fixtureJob();
+    const operation = job.operations.get("A06")!;
+    const activePart = operation.slice.active_parts[0]!;
+    operation.slice.active_parts = [];
+    operation.slice.historical_occurrences = ["螺杆实体", "盖板实体"];
+    job.operations.set("T01", {
+      ...operation,
+      slice: {
+        ...operation.slice,
+        op_code: "T01",
+        active_parts: [{ ...activePart, part_code: "SCREW-1", occurrences: ["螺杆实体"] }],
+      },
+    });
+    job.operations.set("T02", {
+      ...operation,
+      slice: {
+        ...operation.slice,
+        op_code: "T02",
+        active_parts: [{ ...activePart, part_code: "COVER-1", occurrences: ["盖板实体"] }],
+      },
+    });
+    const bodies = [
+      { name: "螺杆实体", bbox: { min: [0, 0, 0], max: [1, 1, 1] } },
+      { name: "盖板实体", bbox: { min: [0, 0, 0], max: [10, 10, 1] } },
+    ] as unknown as NonNullable<Parameters<typeof inspectBodies>[1]>;
+
+    expect(inspectBodies(job, bodies, { op_code: "A06", part_code: "SCREW-1" })).toMatchObject({
+      count: 0,
+      installed_count: 1,
+      installed_bodies: [{ name: "螺杆实体" }],
+    });
+  });
+
+  it("serializes complete bounded tool data under the model content limit", () => {
+    const output = toolOutput("工序列表", Array.from({ length: 60 }, (_, index) => ({
+      op_code: `A${index}`,
+      name: "工序名称".repeat(200),
+    })));
+    const text = output.content[0]!.text;
+    const serialized = text.slice(text.indexOf("\n") + 1);
+    const parsed = JSON.parse(serialized);
+
+    expect(text.length).toBeLessThanOrEqual(4000);
+    expect(parsed).toEqual(output.details.data);
+    expect(parsed).toMatchObject({ truncated: true });
   });
 });

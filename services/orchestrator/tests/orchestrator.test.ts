@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -24,7 +25,7 @@ import {
   parseRoutingText,
   splitRoutingText,
 } from "../src/routing_parser";
-import { buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
+import { buildGenerationCacheKey, buildOrchestratorServer, processSpecSources, type OperationRouting, type ServerBuildOptions } from "../src/server";
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 import { JobStore } from "../src/job_store";
 import { createAgentTools, type AgentProposal } from "../src/agent_run";
@@ -63,6 +64,30 @@ const SAMPLE_SLICE: OperationSliceDto = {
   quality_flags: [],
   slice_sha256: "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f",
 };
+
+describe("generation cache key", () => {
+  it("keeps the legacy input shape when no retry snapshot exists", () => {
+    const input = {
+      sliceSha256: "slice-hash",
+      opName: "A06",
+      routing: { std: "STD-1", tools: [], mutual_checks: [], self_checks: [], notes: [], params: [] } as OperationRouting,
+      instructionsText: "装配螺杆。",
+      processSources: ["7±0.5 kgf.cm"],
+    };
+    const legacyKey = createHash("sha256")
+      .update(JSON.stringify([
+        input.sliceSha256,
+        input.opName,
+        input.routing,
+        input.instructionsText,
+        input.processSources,
+      ]))
+      .digest("hex");
+
+    expect(buildGenerationCacheKey(input)).toBe(legacyKey);
+    expect(buildGenerationCacheKey({ ...input, snapshot: "retry-snapshot" })).not.toBe(legacyKey);
+  });
+});
 
 describe("M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail", () => {
   it("verifies @earendil-works/pi-coding-agent >= 1.0.0, disables bash, and enforces < 6000 token budget", async () => {
@@ -608,6 +633,161 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     const { op } = await getOp(app, "job-agent-regenerate");
     expect(op.candidate.instructions_text).toBe(GOOD_A06_TEXT);
     expect(op.signoff).toBeUndefined();
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("blocks export while an accepted regeneration waits for a scheduler slot", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-queued-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-queued-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    operation.signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    store.save("job-agent-queued-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "queued-regenerate-proposal": {
+          id: "queued-regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const scheduler = new MasterScheduler({
+      cacheDbPath: path.join(dataDir, "busy-cache.sqlite"),
+      scratchRoot: path.join(dataDir, "busy-steps"),
+      maxConcurrency: 1,
+    });
+    let releaseBusy!: () => void;
+    const busyGate = new Promise<void>((resolve) => { releaseBusy = resolve; });
+    let markBusy!: () => void;
+    const busyStarted = new Promise<void>((resolve) => { markBusy = resolve; });
+    const busyRun = scheduler.runSlice(
+      SAMPLE_SLICE,
+      async () => {
+        markBusy();
+        await busyGate;
+        throw new Error("release busy scheduler slot");
+      },
+      { cacheKey: "busy" },
+    ).catch(() => undefined);
+    await busyStarted;
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      scheduler,
+      agent: {
+        author: async () => GOOD_A06_TEXT,
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accept = app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-queued-regenerate/agent/proposals/queued-regenerate-proposal/accept",
+      headers,
+    });
+    try {
+      const job = await app.inject({
+        method: "GET",
+        url: "/api/v1/jobs/job-agent-queued-regenerate",
+        headers,
+      });
+      expect(job.json().operations[0].generation.state).toBe("queued");
+      const exported = await app.inject({
+        method: "POST",
+        url: "/api/v1/jobs/job-agent-queued-regenerate/export",
+        headers,
+      });
+      expect(exported.statusCode).toBe(409);
+      expect(exported.json().blockers).toContain(`${SAMPLE_SLICE.op_code}: agent generation in progress`);
+    } finally {
+      releaseBusy();
+      await busyRun;
+      await accept;
+      await app.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the existing instructions and sign-off when regeneration fails", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-regenerate-"));
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    expect((await createJob(seed, "job-agent-failed-regenerate")).statusCode).toBe(200);
+    await seed.close();
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const operation = operations[0]!;
+    operation.author = "agent";
+    operation.generation = { state: "done", attempts: 1 };
+    const signoff = {
+      process_engineer: "张工",
+      quality_engineer: "李工",
+      signed_at: "2026-01-01T00:00:00.000Z",
+    };
+    operation.signoff = signoff;
+    const originalCandidate = operation.candidate as Record<string, unknown>;
+    operation.candidate = { ...originalCandidate, instructions_text: "旧版作业指导。" };
+    store.save("job-agent-failed-regenerate", {
+      ...stored,
+      agent_proposals: {
+        "failed-regenerate-proposal": {
+          id: "failed-regenerate-proposal",
+          action: "regenerate",
+          op_code: SAMPLE_SLICE.op_code,
+          payload: { reason: "重新生成" },
+          summary: "重新生成",
+          state: "pending",
+          at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+    store.close();
+
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      agent: {
+        author: async () => { throw new Error("generator unavailable"); },
+        chat: async () => ({ reply: "已完成", instructions_text: GOOD_A06_TEXT }),
+      },
+    });
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-failed-regenerate/agent/proposals/failed-regenerate-proposal/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const { op } = await getOp(app, "job-agent-failed-regenerate");
+    expect(op.candidate.instructions_text).toBe("旧版作业指导。");
+    expect(op.signoff).toEqual(signoff);
+    expect(op.generation.state).toBe("failed");
+    const exported = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-agent-failed-regenerate/export",
+      headers,
+    });
+    expect(exported.statusCode).toBe(409);
+    expect(exported.json().blockers).toContain(`${SAMPLE_SLICE.op_code}: agent generation failed`);
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

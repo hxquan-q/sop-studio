@@ -34,6 +34,11 @@ function objectValue(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : null;
 }
 
+function unwrapItems(value: unknown): unknown {
+  const record = objectValue(value);
+  return record && "items" in record ? record.items : value;
+}
+
 function argumentSummary(part: ToolPart): string {
   const args = objectValue(part.args);
   if (!args) return "";
@@ -50,8 +55,9 @@ function sizeText(value: unknown): string {
 }
 
 function BodyTable({ data }: { data: unknown }) {
-  const result = objectValue(data);
-  const bodies = Array.isArray(result?.bodies) ? result.bodies : [];
+  const unwrapped = unwrapItems(data);
+  const result = objectValue(unwrapped);
+  const bodies = Array.isArray(result?.bodies) ? result.bodies : Array.isArray(unwrapped) ? unwrapped : [];
   if (bodies.length === 0) return null;
   return (
     <table className="agent-run-body-table">
@@ -73,7 +79,7 @@ function BodyTable({ data }: { data: unknown }) {
 
 function OperationButtons({ part, onSelect }: { part: ToolPart; onSelect: (opCode: string) => void }) {
   if (part.name !== "get_operation" && part.name !== "list_operations") return null;
-  const data = part.data;
+  const data = unwrapItems(part.data);
   const rows = Array.isArray(data) ? data : [data];
   return (
     <div className="agent-run-operation-links">
