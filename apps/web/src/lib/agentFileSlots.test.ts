@@ -10,6 +10,7 @@ describe("classifySlot", () => {
   it("classifies routing and BOM files by name", () => {
     expect(classifySlot("工艺路线.csv", [])).toBe("routing");
     expect(classifySlot("物料清单.xls", [])).toBe("bom");
+    expect(classifySlot("生产明细.xls", [])).toBe("bom");
   });
 
   it("uses routing and BOM for unrecognized files even when they arrive before STEP", () => {
