@@ -118,26 +118,35 @@ export interface ConfirmedRoutingStep {
   materials: Array<{ code: string; qty: number | null }>;
 }
 
+export interface CompiledOperations {
+  operations: unknown[];
+  graph: unknown;
+  body_fingerprints: Record<string, unknown>;
+}
+
 /// Reconciles BOM + confirmed routing into OperationSlices; BOM conservation failures surface as BomConservationError.
 export async function compileOperations(
   cfg: IngestConfig,
   record: IngestRecord,
   routingSteps: ConfirmedRoutingStep[],
-): Promise<unknown[]> {
+  ecnCode?: string,
+): Promise<CompiledOperations> {
   const input = path.join(record.dir, "compile_req.json");
   const out = path.join(record.dir, "operations.json");
+  const graphOut = path.join(record.dir, "product_graph.json");
   fs.writeFileSync(
     input,
     JSON.stringify({
       product_code: record.product_code,
       bom_version: record.bom_version,
+      ecn_code: ecnCode,
       bom_rows: record.bom_rows,
       step_eval_path: record.eval_path,
       routing_steps: routingSteps,
     }),
   );
   try {
-    await runSopCli(cfg, ["compile", "--input", input, "--out", out]);
+    await runSopCli(cfg, ["compile", "--input", input, "--out", out, "--graph-out", graphOut]);
   } catch (err) {
     if ((err as { code?: number }).code === 3) {
       const lastLine = (err as { stderr?: string }).stderr?.trim().split("\n").at(-1) ?? "";
@@ -145,7 +154,17 @@ export async function compileOperations(
     }
     throw err;
   }
-  return readJson<unknown[]>(out);
+  const graphPayload = readJson<{ graph: unknown; body_fingerprints: Record<string, unknown> }>(graphOut);
+  return { operations: readJson<unknown[]>(out), ...graphPayload };
+}
+
+export async function computeEcnDiff(cfg: IngestConfig, workDir: string, request: unknown): Promise<unknown> {
+  fs.mkdirSync(workDir, { recursive: true });
+  const input = path.join(workDir, "ecn_diff_req.json");
+  const out = path.join(workDir, "ecn_diff_report.json");
+  fs.writeFileSync(input, JSON.stringify(request));
+  await runSopCli(cfg, ["ecn-diff", "--input", input, "--out", out]);
+  return readJson<unknown>(out);
 }
 
 export async function exportWorkbook(cfg: IngestConfig, request: unknown, outPath: string): Promise<void> {

@@ -73,7 +73,6 @@ export function ChatBubble({
       await updateInstructions(opCode, text);
       toastManager.add({ title: "修改稿已写入工步并重新校验", type: "success" });
     } catch {
-      // the store surfaced the failure on its error channel
     } finally {
       setApplying(false);
     }

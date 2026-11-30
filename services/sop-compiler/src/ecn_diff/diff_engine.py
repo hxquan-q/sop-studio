@@ -104,9 +104,10 @@ def compute_ecn_incremental_diff(
         touches_changed_body = any(
             occ in changed_bodies for p in rev_op.active_parts for occ in p.occurrences
         )
+        touches_changed_context = any(occ in changed_bodies for occ in rev_op.historical_occurrences)
         base_op = base_ops_by_code.get(rev_op.op_code)
 
-        if base_op is None or touches_changed_part or touches_changed_body:
+        if base_op is None or touches_changed_part or touches_changed_body or touches_changed_context:
             stale_ops.append(rev_op.op_code)
         else:
             unaffected_total += 1

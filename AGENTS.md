@@ -15,6 +15,9 @@ This file is a router: read the hard rules first, then load ONLY the spec and sk
 8. **Never Save Templates with `openpyxl`**: `openpyxl` strips all DrawingML shapes. Fill cells via `xltpl` and inject editable `<xdr:grpSp>` (`ellipse` + `wedgeRoundRectCallout`) into `xl/drawings/drawingN.xml` via `zipfile + lxml` with `0` leader-line crossings.
 9. **Same-Source Web + Tauri v2**: `apps/web` owns 100% of UI code via `RuntimeTransport`. In Tauri v2 (`apps/desktop-tauri`), JS uses `Command.sidecar("binaries/...")` while Rust uses bare filename `app.shell().sidecar("...")`.
 10. **Mandatory Human Release Gate**: Block final XLSX release (`HTTP 409`) whenever `quality_flags` is non-empty, `ambiguity_flag` is true, or any `★` critical station lacks engineer sign-off.
+11. **No Explanatory UI Scaffolding**: Do not add Alert/Modal/Tooltip-style explanatory components or browser `title` tooltips unless explicitly requested; functional errors/status use plain semantic elements.
+12. **Comment Discipline**: Code comments only explain complex algorithms or non-obvious correctness constraints; never narrate obvious code.
+13. **Field Metadata in Types**: Field notes belong in TypeScript interfaces or JSDoc, not statically rendered helper text in the UI.
 
 ## Task Routing Table (Read Before Coding)
 

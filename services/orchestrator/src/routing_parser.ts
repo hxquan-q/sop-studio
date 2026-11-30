@@ -84,6 +84,7 @@ export function splitRoutingText(text: string): RoutingChunk[] {
   const chunks: RoutingChunk[] = [];
   for (const sheet of sheets) {
     const [marker, ...body] = sheet;
+    if (body.length === 0) continue;
     const header = [marker!, ...body.slice(0, HEADER_LINES)];
     const data = body.slice(HEADER_LINES);
     chunks.push({ header: [], rows: [...header, ...data.slice(0, CHUNK_ROWS)] });
@@ -182,6 +183,9 @@ function mergeByOpCode(parts: RoutingStep[][]): RoutingStep[] {
 export async function parseRoutingText(text: string, scratchDir: string): Promise<RoutingStep[]> {
   fs.mkdirSync(scratchDir, { recursive: true });
   const chunks = splitRoutingText(text);
+  if (chunks.length === 0) {
+    throw new Error("Routing file contains no data rows");
+  }
   const results: RoutingStep[][] = new Array(chunks.length);
   let next = 0;
   const worker = async () => {

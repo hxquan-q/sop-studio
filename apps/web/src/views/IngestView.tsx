@@ -1,5 +1,5 @@
-import { Button, Callout, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
-import { Box, ChevronRight, FileSpreadsheet, Info, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
+import { Button, Checkbox, Input, Spinner, Table } from "@raystack/apsara";
+import { Box, ChevronRight, FileSpreadsheet, ListOrdered, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import type { BomRow, IngestDetail, IngestStageName, RoutingStep } from "../lib/api";
@@ -45,16 +45,23 @@ function studioPathFor(opCode: string | undefined): string {
 
 type FileKey = "stp" | "routing" | "bom";
 
-const FILE_SLOTS: Array<{ key: FileKey; label: string; hint: string; accept: string; icon: ReactNode }> = [
-  { key: "stp", label: "3D 模型", hint: ".stp / .step", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
+interface FileSlotSpec {
+  key: FileKey;
+  label: string;
+  /** Browser-enforced extensions for the hidden file input; intentionally not rendered as helper text. */
+  accept: string;
+  icon: ReactNode;
+}
+
+const FILE_SLOTS: FileSlotSpec[] = [
+  { key: "stp", label: "3D 模型", accept: ".stp,.step", icon: <Box size={22} strokeWidth={1.5} /> },
   {
     key: "routing",
     label: "工艺路线",
-    hint: ".xlsx / .xls / .csv / .txt",
     accept: ".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md",
     icon: <ListOrdered size={22} strokeWidth={1.5} />,
   },
-  { key: "bom", label: "生产 BOM", hint: ".xls", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
+  { key: "bom", label: "生产 BOM", accept: ".xls", icon: <FileSpreadsheet size={22} strokeWidth={1.5} /> },
 ];
 
 const STAGES: Array<{ key: IngestStageName; label: string; running: string }> = [
@@ -117,7 +124,7 @@ function FileSlot({
         </span>
         <span className="file-slot-text">
           <span className="file-slot-label">{slot.label}</span>
-          <span className="file-slot-name">{file ? file.name : `拖入或点击选择 ${slot.hint}`}</span>
+          <span className="file-slot-name">{file ? file.name : "拖入或点击选择"}</span>
         </span>
       </button>
       <input
@@ -235,8 +242,13 @@ function RoutingReview({
   onConfirmed: (jobId: string, firstOp: string | undefined) => void;
 }) {
   const confirmIngest = useWorkbenchStore((s) => s.confirmIngest);
+  const jobs = useWorkbenchStore((s) => s.jobs);
+  const refreshJobs = useWorkbenchStore((s) => s.refreshJobs);
   const api = useWorkbenchStore((s) => s.api);
   const [jobId, setJobId] = useState(`${detail.product_code}-${detail.bom_version}`);
+  const [ecnBaseline, setEcnBaseline] = useState("");
+  const [ecnCode, setEcnCode] = useState("");
+  const [confirmError, setConfirmError] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [suggesting, setSuggesting] = useState(false);
   const [suggestError, setSuggestError] = useState("");
@@ -313,10 +325,23 @@ function RoutingReview({
     const id = jobId.trim();
     const cleaned = steps.map((s) => ({ ...s, op_code: s.op_code.trim(), op_name: s.op_name.trim() }));
     setConfirming(true);
+    setConfirmError("");
     try {
-      await confirmIngest(ingestId, id, cleaned);
-    } catch {
-      // the store surfaced the failure on its error channel
+      if (ecnBaseline) {
+        if (!api) throw new Error("运行时连接未就绪");
+        await api.applyEcn(ecnBaseline, {
+          ingest_id: ingestId,
+          new_job_id: id,
+          ecn_code: ecnCode.trim() || undefined,
+          routing_steps: cleaned,
+        });
+        useWorkbenchStore.setState({ jobId: id, lastRelease: null });
+        await useWorkbenchStore.getState().loadJob(id);
+      } else {
+        await confirmIngest(ingestId, id, cleaned);
+      }
+    } catch (err) {
+      setConfirmError(translateError(err instanceof Error ? err.message : String(err)));
       return;
     } finally {
       setConfirming(false);
@@ -335,7 +360,7 @@ function RoutingReview({
 
       <div className="audit-notes">
         {audit.unreferenced.length > 0 ? (
-          <Callout type="alert">
+          <section className="status-panel status-danger" role="alert">
             <div>
               <strong>{audit.unreferenced.length} 项 BOM 物料未被工艺路线引用</strong>
               ，需指派到工序，否则 BOM 守恒校验不通过。
@@ -353,7 +378,7 @@ function RoutingReview({
                 </Button>
                 {suggestError ? <span className="audit-error">{suggestError}</span> : null}
               </div>
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.unreferenced.map((row) => (
                   <li key={row.part_code}>
                     <span className="mono">{row.part_code}</span>
@@ -378,13 +403,13 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {shownSuggested.length > 0 ? (
-          <Callout type="success">
+          <section className="status-panel status-success">
             <div>
               <strong>已按工序分配 {shownSuggested.length} 项物料</strong>，请逐项核对；不合适的在下表物料列移除后重新指派。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {shownSuggested.map((s) => (
                   <li key={s.code}>
                     <span className="mono">{s.code}</span>
@@ -395,13 +420,13 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {audit.rebalanced.length > 0 ? (
-          <Callout type="attention">
+          <section className="status-panel status-warning">
             <div>
               <strong>{audit.rebalanced.length} 项物料数量与 BOM 不一致</strong>，确认时按 BOM 数量在引用工序间均分。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.rebalanced.map((r) => (
                   <li key={r.code}>
                     <span className="mono">{r.code}</span>
@@ -413,13 +438,13 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
         {audit.unknown.length > 0 ? (
-          <Callout type="normal">
+          <section className="status-panel">
             <div>
               <strong>{audit.unknown.length} 个编码不在 BOM 中</strong>，编译时忽略，可在下表中移除。
-              <ul className="audit-list">
+              <ul className="routing-audit-list">
                 {audit.unknown.map((u) => (
                   <li key={u.code}>
                     <span className="mono">{u.code}</span>
@@ -428,7 +453,7 @@ function RoutingReview({
                 ))}
               </ul>
             </div>
-          </Callout>
+          </section>
         ) : null}
       </div>
 
@@ -439,7 +464,7 @@ function RoutingReview({
               <Table.Head className="col-op-code">工序号</Table.Head>
               <Table.Head className="col-op-name">工序名称</Table.Head>
               <Table.Head className="col-key">关键 ★</Table.Head>
-              <Table.Head>物料</Table.Head>
+              <Table.Head className="col-materials">物料</Table.Head>
               <Table.Head className="col-steps">作业步骤</Table.Head>
             </Table.Row>
           </Table.Header>
@@ -470,10 +495,10 @@ function RoutingReview({
                     onCheckedChange={(checked) => patchStep(idx, { is_key: checked })}
                   />
                 </Table.Cell>
-                <Table.Cell>
+                <Table.Cell className="col-materials">
                   <span className="material-chips">
                     {step.materials.map((m, mIdx) => (
-                      <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip" title={m.name}>
+                      <span key={`${m.code}-${mIdx}`} className="chip chip-mono material-chip">
                         {m.code}×{m.qty ?? "?"}
                         <button
                           type="button"
@@ -487,8 +512,16 @@ function RoutingReview({
                     ))}
                   </span>
                 </Table.Cell>
-                <Table.Cell className="col-steps" title={step.steps.join("\n")}>
-                  {step.steps.length} 步
+                <Table.Cell className="col-steps">
+                  {step.steps.length === 0 ? (
+                    "—"
+                  ) : (
+                    <ol className="routing-step-lines" tabIndex={0}>
+                      {step.steps.map((line, stepIdx) => (
+                        <li key={stepIdx}>{line}</li>
+                      ))}
+                    </ol>
+                  )}
                 </Table.Cell>
               </Table.Row>
             ))}
@@ -497,14 +530,29 @@ function RoutingReview({
       </div>
 
       <form className="card-foot card-foot-rule confirm-row" onSubmit={(e) => void confirm(e)}>
+        <Field label="ECN 基线作业">
+          <select className="native-select" value={ecnBaseline} onChange={(e) => setEcnBaseline(e.target.value)}>
+            <option value="">新建完整作业</option>
+            {jobs.map((j) => (
+              <option key={j.job_id} value={j.job_id}>
+                {j.job_id}（{j.operation_count} 工序）
+              </option>
+            ))}
+          </select>
+        </Field>
+        {ecnBaseline ? (
+          <Field label="ECN 编号">
+            <Input value={ecnCode} onChange={(e) => setEcnCode(e.target.value)} placeholder="例如 ECN-2026-001" />
+          </Field>
+        ) : null}
         <Field label="作业号" required>
           <Input value={jobId} onChange={(e) => setJobId(e.target.value)} placeholder="请输入作业号" />
         </Field>
         <span className="confirm-hint">
-          {blocker || (detail.stages.model.state === "error" ? "3D 模型失败，将不带底图生成" : "")}
+          {confirmError || blocker || (detail.stages.model.state === "error" ? "3D 模型失败，将不带底图生成" : "")}
         </span>
         <Button type="submit" disabled={!canConfirm} loading={confirming}>
-          生成 SOP 作业
+          {ecnBaseline ? "应用 ECN 重建" : "生成 SOP 作业"}
         </Button>
       </form>
     </section>
@@ -514,6 +562,8 @@ function RoutingReview({
 export function IngestView() {
   const navigate = useNavigate();
   const loadJob = useWorkbenchStore((s) => s.loadJob);
+  const jobs = useWorkbenchStore((s) => s.jobs);
+  const refreshJobs = useWorkbenchStore((s) => s.refreshJobs);
   const api = useWorkbenchStore((s) => s.api);
 
   const [productCode, setProductCode] = useState("");
@@ -530,6 +580,10 @@ export function IngestView() {
   const [recent, setRecent] = useState<RecentJob[]>(readRecent);
 
   const anyRunning = detail === null || STAGES.some((s) => detail.stages[s.key].state === "running");
+
+  useEffect(() => {
+    void refreshJobs();
+  }, [refreshJobs]);
 
   useEffect(() => {
     if (!api || !ingestId || !anyRunning) return;
@@ -614,7 +668,6 @@ export function IngestView() {
     <div className="page">
       <header className="page-head">
         <h1 className="page-title">导入作业</h1>
-        <p className="page-subtitle">上传 3D 模型、工艺路线和生产 BOM，核对解析结果后生成工位 SOP</p>
       </header>
 
       <div className="ingest-grid">
@@ -667,9 +720,9 @@ export function IngestView() {
           ) : null}
 
           {uploadError ? (
-            <Callout type="alert" className="upload-error">
+            <div className="status-panel status-danger upload-error" role="alert">
               {uploadError}
-            </Callout>
+            </div>
           ) : null}
 
           {ingestId ? null : (
@@ -705,6 +758,31 @@ export function IngestView() {
           </form>
 
           <div className="recent">
+            <h3 className="section-title">服务器作业</h3>
+            {jobs.length === 0 ? (
+              <p className="hint">服务器上还没有作业。</p>
+            ) : (
+              <ul className="recent-list">
+                {jobs.slice(0, 8).map((j) => (
+                  <li key={j.job_id}>
+                    <button type="button" className="recent-item" disabled={!api} onClick={() => void open(j.job_id)}>
+                      <span className="recent-text">
+                        <span className="recent-id">{j.job_id}</span>
+                        <span className="recent-op">
+                          {j.operation_count} 工序{j.blocker_count ? ` · ${j.blocker_count} 项待处理` : " · 可导出"}
+                          {j.ecn_code ? ` · ${j.ecn_code}` : ""}
+                        </span>
+                      </span>
+                      <span className="recent-date">{j.updated_at.slice(0, 10)}</span>
+                      <ChevronRight size={18} strokeWidth={1.6} aria-hidden />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="recent">
             <h3 className="section-title">最近打开</h3>
             {recent.length === 0 ? (
               <p className="hint">还没有打开过作业。</p>
@@ -725,10 +803,6 @@ export function IngestView() {
               </ul>
             )}
           </div>
-          <p className="hint hint-icon">
-            <Info size={16} strokeWidth={1.6} aria-hidden />
-            已确认的作业在服务重启后仍可打开；未确认的导入需重新上传
-          </p>
         </section>
 
         {ingestId && detail && steps ? (

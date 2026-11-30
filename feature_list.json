@@ -88,6 +88,43 @@
         "Tauri v2 bundles solidcraft-cli, sop-orchestrator and sop-cli in externalBin and terminates sidecar process groups on exit",
         "ECN geometry diff recomputes only affected OperationSlices while keeping signed sheets untouched"
       ]
+    },
+    {
+      "id": "M7",
+      "title": "Reproducible Verification Baseline, CI/CD & Synthetic Regression Fixtures",
+      "spec": "specs/01_monorepo_and_dual_mode.md",
+      "status": "passed",
+      "verify_cmd": "python3 scripts/check_harness.py && pnpm -r typecheck && pnpm -r test && uv run --project services/sop-compiler pytest && pnpm --filter @sop-studio/web build",
+      "acceptance": [
+        "Fresh clones bootstrap pinned SolidCraft v0.44.1 reproducibly without committing vendor sources",
+        "GitHub Actions runs harness, typecheck, JS/API tests, Python compiler tests, web build and Rust clean-room checks",
+        "OOXML and XLS BOM regressions use synthetic fixtures instead of proprietary production files"
+      ]
+    },
+    {
+      "id": "M8",
+      "title": "ECN Incremental Recompute Product Loop",
+      "spec": "specs/06_web_workbench_and_tauri_shell.md",
+      "skill": "skills/sop-ecndiff/SKILL.md",
+      "status": "passed",
+      "verify_cmd": "uv run --project services/sop-compiler pytest -k 'compile_payload or ecn' && pnpm --filter @sop-studio/orchestrator typecheck",
+      "acceptance": [
+        "sop-cli compile emits ProductGraph plus exact BodyFingerprint inputs for ECN comparison",
+        "orchestrator exposes ECN apply API that compares baseline/revised graphs and fingerprints",
+        "unchanged operation sheets and engineer sign-offs are preserved while only stale slices regenerate"
+      ]
+    },
+    {
+      "id": "M9",
+      "title": "Controlled Release, Audit Trail & Complete Chinese Workbench",
+      "spec": "specs/06_web_workbench_and_tauri_shell.md",
+      "status": "passed",
+      "verify_cmd": "pnpm --filter @sop-studio/orchestrator test && pnpm --filter @sop-studio/web typecheck",
+      "acceptance": [
+        "Clearing quality flags requires a documented reason and produces immutable audit events",
+        "Successful export writes a SHA-256 release manifest and records the release in the audit trail",
+        "The Chinese workbench lists server jobs, applies ECN updates, displays audit history and renders operation asset previews"
+      ]
     }
   ]
 }

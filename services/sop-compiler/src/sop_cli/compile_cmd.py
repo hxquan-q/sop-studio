@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ecn_diff.diff_engine import BodyFingerprint
+from product_graph.models import ProductGraph
 from product_graph.reconciler import reconcile_bom_step_routing
 
 
@@ -38,7 +40,7 @@ def _allocations(bom_rows: list[dict[str, Any]], routing_steps: list[dict[str, A
     return allocs
 
 
-def compile_request(request: dict[str, Any]) -> list[dict[str, Any]]:
+def compile_graph(request: dict[str, Any]) -> ProductGraph:
     bom_rows = request["bom_rows"]
     routing_steps = request["routing_steps"]
     eval_path = request.get("step_eval_path")
@@ -58,11 +60,50 @@ def compile_request(request: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    graph = reconcile_bom_step_routing(
+    return reconcile_bom_step_routing(
         product_code=request["product_code"],
         bom_version=request["bom_version"],
         bom_items=bom_rows,
         step_bodies=step_bodies,
         routing_steps=specs,
+        ecn_code=request.get("ecn_code"),
     )
-    return [op.model_dump(mode="json") for op in graph.operations]
+
+
+def body_fingerprints_from_eval(eval_path: str | None) -> dict[str, dict[str, Any]]:
+    """Extract the exact geometry comparison inputs the ECN diff engine needs."""
+    if not eval_path:
+        return {}
+    bodies = json.loads(Path(eval_path).read_text(encoding="utf-8")).get("bodies", [])
+    fingerprints: dict[str, dict[str, Any]] = {}
+    for body in bodies:
+        name = str(body.get("name") or "").strip()
+        bbox = body.get("bbox") or {}
+        bbox_min = bbox.get("min")
+        bbox_max = bbox.get("max")
+        if not name or not isinstance(bbox_min, list) or not isinstance(bbox_max, list):
+            continue
+        if len(bbox_min) != 3 or len(bbox_max) != 3:
+            continue
+        fp = BodyFingerprint(
+            body_name=name,
+            volume_mm3=body.get("volume_mm3"),
+            area_mm2=float(body.get("area_mm2") or 0.0),
+            bbox_min=[float(v) for v in bbox_min],
+            bbox_max=[float(v) for v in bbox_max],
+        )
+        fingerprints[name] = fp.model_dump(mode="json")
+    return fingerprints
+
+
+def compile_payload(request: dict[str, Any]) -> dict[str, Any]:
+    graph = compile_graph(request)
+    return {
+        "operations": [op.model_dump(mode="json") for op in graph.operations],
+        "graph": graph.model_dump(mode="json"),
+        "body_fingerprints": body_fingerprints_from_eval(request.get("step_eval_path")),
+    }
+
+
+def compile_request(request: dict[str, Any]) -> list[dict[str, Any]]:
+    return compile_payload(request)["operations"]

@@ -6,6 +6,7 @@ import {
   type CalloutPlacementDto,
   type ChatMessage,
   type JobDetail,
+  type JobSummary,
   type ModelTestResult,
   type ModelsResponse,
   type ReleasePackage,
@@ -23,6 +24,7 @@ export interface WorkbenchState {
   api: ApiClient | null;
   jobId: string | null;
   job: JobDetail | null;
+  jobs: JobSummary[];
   loading: boolean;
   error: string | null;
   lastRelease: ReleaseOutcome | null;
@@ -36,6 +38,7 @@ export interface WorkbenchState {
   chatStream: { opCode: string; text: string } | null;
   boot: () => Promise<void>;
   confirmIngest: (ingestId: string, jobId: string, routingSteps: RoutingStep[]) => Promise<string>;
+  refreshJobs: () => Promise<void>;
   loadJob: (jobId: string) => Promise<void>;
   /// 后台刷新：不切换 loading、不清除错误，供生成进度轮询和对话后同步使用。
   refreshJob: () => Promise<void>;
@@ -45,7 +48,7 @@ export interface WorkbenchState {
   sendChatStream: (opCode: string, message: string) => Promise<ChatMessage>;
   updateInstructions: (opCode: string, text: string) => Promise<void>;
   updateCallouts: (opCode: string, callouts: CalloutPlacementDto[]) => Promise<void>;
-  signoff: (opCode: string, pe: string, qe: string, clearFlags: boolean) => Promise<void>;
+  signoff: (opCode: string, pe: string, qe: string, clearFlags: boolean, clearFlagsReason?: string) => Promise<void>;
   release: () => Promise<ReleaseOutcome>;
   loadModels: (refresh?: boolean) => Promise<void>;
   saveDefaultModel: (provider: string, model: string) => Promise<void>;
@@ -69,6 +72,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   api: null,
   jobId: null,
   job: null,
+  jobs: [],
   loading: false,
   error: null,
   lastRelease: null,
@@ -84,6 +88,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const endpoint = await resolveRuntimeEndpoint();
       set({ endpoint, api: createApiClient(endpoint), loading: false });
+      void get().refreshJobs();
     } catch (e) {
       set({ loading: false, error: errorMessage(e) });
     }
@@ -101,6 +106,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ jobId, lastRelease: null });
     await get().loadJob(jobId);
     return jobId;
+  },
+
+  refreshJobs: async () => {
+    const api = get().api;
+    if (!api) return;
+    try {
+      const payload = await api.listJobs();
+      set({ jobs: payload.jobs });
+    } catch {
+    }
   },
 
   loadJob: async (jobId) => {
@@ -187,7 +202,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       answer = await api.chat(jobId, opCode, message);
     } catch (e) {
-      // 对话错误的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
       set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
       throw e;
     }
@@ -210,7 +224,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       await get().refreshJob();
       return answer;
     } catch (e) {
-      // 对话失败的 detail 是英文提示或智能体原始回复，界面只显示错误码对应的中文。
       set({ error: e instanceof ApiError ? e.code : errorMessage(e) });
       throw e;
     } finally {
@@ -266,6 +279,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadJob(jobId);
+    set({ lastRelease: null });
   },
 
   updateCallouts: async (opCode, callouts) => {
@@ -280,12 +294,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw e;
     }
     await get().loadJob(jobId);
-    // The server re-scores on every patch; take its verdict rather than recomputing it here.
-    // Set after loadJob, which clears the error on success.
-    set({ error: allPassed ? null : "guardrail scorecard rejected the edit" });
+    set({ error: allPassed ? null : "guardrail scorecard rejected the edit", lastRelease: null });
   },
 
-  signoff: async (opCode, pe, qe, clearFlags) => {
+  signoff: async (opCode, pe, qe, clearFlags, clearFlagsReason) => {
     const { api, jobId } = get();
     if (!api || !jobId) throw new Error("no job loaded");
     try {
@@ -293,12 +305,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         process_engineer: pe,
         quality_engineer: qe,
         clear_flags: clearFlags,
+        clear_flags_reason: clearFlagsReason,
       });
     } catch (e) {
       set({ error: errorMessage(e) });
       throw e;
     }
     await get().loadJob(jobId);
+    set({ lastRelease: null });
   },
 
   release: async () => {
@@ -308,6 +322,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const pkg = await api.exportJob(jobId);
       const outcome: ReleaseOutcome = { status: "released", package: pkg };
       set({ lastRelease: outcome, error: null });
+      await get().refreshJob();
       return outcome;
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
