@@ -33,8 +33,8 @@ export interface AgentPipelineState {
   reassign: (code: string, opCode: string) => void;
   confirm: (jobId: string) => Promise<void>;
   setSigner: (pe: string, qe: string) => void;
-  say: (text: string) => void;
-  reply: (text: string) => void;
+  say: (text: string, tag?: TranscriptEntry["tag"]) => void;
+  reply: (text: string, tag?: TranscriptEntry["tag"]) => void;
   approve: (opCode: string, clearReason?: string) => Promise<void>;
   revise: (opCode: string, text: string) => Promise<void>;
   adopt: (opCode: string) => Promise<void>;
@@ -145,32 +145,23 @@ function currentTimelineAnchor() {
     case "agent_assign":
     case "human_confirm":
       return "assign_card";
-    case "agent_generate": {
-      const operation = workbench.job?.operations.find(
-        (candidate) =>
-          candidate.generation?.state === "queued" || candidate.generation?.state === "running",
-      );
-      return operation ? `generate:${operation.slice.op_code}` : "generate";
-    }
-    case "human_review": {
-      const operation = [...(workbench.job?.operations ?? [])].reverse().find(
-        (candidate) =>
-          !candidate.signoff?.process_engineer || !candidate.signoff.quality_engineer,
-      );
-      return operation ? `review:${operation.slice.op_code}` : "review";
-    }
+    case "agent_generate":
+      return "generate_batch";
+    case "human_review":
+      return "review_board";
     case "release":
       return "release_card";
   }
 }
 
-function appendTranscript(role: TranscriptEntry["role"], text: string) {
+function appendTranscript(role: TranscriptEntry["role"], text: string, tag?: TranscriptEntry["tag"]) {
   const entry: TranscriptEntry = {
     id: `transcript-${Date.now()}-${++transcriptSequence}`,
     role,
     text,
     afterItemId: currentTimelineAnchor(),
     at: new Date().toISOString(),
+    ...(tag ? { tag } : {}),
   };
   useAgentPipelineStore.setState((state) => ({ transcript: [...state.transcript, entry] }));
 }
@@ -300,8 +291,8 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
     set({ signer });
   },
 
-  say: (text) => appendTranscript("user", text),
-  reply: (text) => appendTranscript("agent", text),
+  say: (text, tag) => appendTranscript("user", text, tag),
+  reply: (text, tag) => appendTranscript("agent", text, tag),
 
   approve: async (opCode, clearReason) => {
     const { signer } = get();

@@ -62,9 +62,11 @@ export const FileUpload = ({ onChange, children, files: controlledFiles, compact
         className={cn("group/file relative block w-full cursor-pointer overflow-hidden rounded-lg p-4", compact && "agent-chat-file-upload-compact")}
       >
         <input {...getInputProps({ id: "file-upload-handle", "aria-label": "选择上传文件" })} />
-        <div className="absolute inset-0 [mask-image:radial-gradient(ellipse_at_center,white,transparent)]">
-          <GridPattern />
-        </div>
+        {compact ? null : (
+          <div className="absolute inset-0 [mask-image:radial-gradient(ellipse_at_center,white,transparent)]">
+            <GridPattern />
+          </div>
+        )}
         <div className={cn("flex flex-col items-center justify-center", compact && "agent-chat-upload-content")}>
           <p className={cn("relative z-20 font-sans text-sm font-bold text-text", compact && "agent-chat-upload-label")}>
             {compact ? <Upload className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" /> : null}

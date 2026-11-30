@@ -3,7 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { JobDetail } from "../lib/api";
-import { ReleaseCard } from "./agentCards";
+import { ReleaseCard, ReviewBoard } from "./agentCards";
 
 afterEach(cleanup);
 
@@ -36,5 +36,56 @@ describe("ReleaseCard", () => {
     expect(screen.getByText("工艺用量与 BOM 不一致（1 项）")).toBeTruthy();
     expect(screen.getByText("110202050358 · BOM 19 · 工艺用量 21 · 工序 A10-1、A17")).toBeTruthy();
     expect(screen.getByText("还有 1 道工序未签署")).toBeTruthy();
+  });
+});
+
+describe("ReviewBoard", () => {
+  it("shows signing progress and keeps failed generations from exposing sign controls", () => {
+    const operation = (opCode: string, critical: boolean, generation: "done" | "failed") => ({
+      slice: {
+        op_code: opCode,
+        sheet_name: opCode,
+        is_critical_star: critical,
+        channel: "cad_3d",
+        jig_codes: [],
+        active_parts: [],
+        historical_occurrences: [],
+        authorized_constraints: [],
+        allowed_warnings: [],
+        ambiguity_flag: false,
+        quality_flags: [],
+        slice_sha256: "test",
+      },
+      candidate: { instructions_text: "", callouts: [], active_bboxes_px: [], has_section_cut: false, vlm_clarity_passed: true },
+      scorecard: {
+        allPassed: true,
+        gates: {
+          G1: { passed: true, reasons: [] },
+          G2: { passed: true, reasons: [] },
+          G3: { passed: true, reasons: [] },
+          G4: { passed: true, reasons: [] },
+        },
+      },
+      author: "agent",
+      generation: { state: generation },
+      chat: [],
+    });
+    const operations = [
+      operation("A10", true, "failed"),
+      {
+        ...operation("A20", false, "done"),
+        signoff: { process_engineer: "PE", quality_engineer: "QE", signed_at: "now" },
+      },
+    ] as unknown as JobDetail["operations"];
+
+    render(<ReviewBoard operations={operations} onSign={() => {}} onView={() => {}} />);
+
+    expect(screen.getByText("已签署 1/2（★ 0/1）")).toBeTruthy();
+    expect(screen.getByRole("progressbar", { name: "签署进度" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "PE 工艺工程师" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "QE 质量工程师" })).toBeTruthy();
+    expect(screen.getByText("生成失败")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "签署" })).toBeNull();
+    expect(screen.getByRole("button", { name: "查看" })).toBeTruthy();
   });
 });
