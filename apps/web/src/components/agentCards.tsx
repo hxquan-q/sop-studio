@@ -9,6 +9,9 @@ import type { JobDetail, StoredOperationState } from "../lib/api";
 import { translateBlocker } from "../lib/messages";
 import { useAgentPipelineStore } from "../store/agentPipeline";
 import { useWorkbenchStore } from "../store/workbench";
+import { FileUpload } from "./ui/file-upload";
+import { NumberTicker } from "./ui/number-ticker";
+import { ShimmerButton } from "./ui/shimmer-button";
 
 export interface AgentFileAttachment {
   id: string;
@@ -45,6 +48,7 @@ export function ImportCard({
   onProductCodeChange,
   onBomVersionChange,
   onStart,
+  onFiles,
 }: {
   attachments: AgentFileAttachment[];
   productCode: string;
@@ -54,6 +58,7 @@ export function ImportCard({
   onProductCodeChange: (value: string) => void;
   onBomVersionChange: (value: string) => void;
   onStart: () => void;
+  onFiles: (files: File[]) => void;
 }) {
   const filesBySlot = new Map(attachments.map((attachment) => [attachment.slot, attachment.file]));
   const canStart =
@@ -66,6 +71,9 @@ export function ImportCard({
       <div className="agent-chat-card-head">
         <h2>准备导入</h2>
       </div>
+      <FileUpload onChange={onFiles}>
+        <span>拖放 STP、工艺路线与 BOM 文件，或点击选择</span>
+      </FileUpload>
       <div className="agent-chat-import-fields">
         <Field label="产品编码" required>
           <Input
@@ -96,9 +104,9 @@ export function ImportCard({
       </div>
       {error ? <p className="agent-chat-card-error" role="status">{error}</p> : null}
       <div className="agent-chat-card-actions">
-        <Button loading={uploading} disabled={!canStart || uploading} onClick={onStart}>
-          开始
-        </Button>
+        <ShimmerButton type="button" disabled={!canStart || uploading} onClick={onStart}>
+          {uploading ? <Spinner size={1} aria-label="正在导入" /> : null}开始
+        </ShimmerButton>
       </div>
     </section>
   );
@@ -196,7 +204,7 @@ export function AssignCard({
               3D 模型 {modelState === "done" ? "完成" : modelState === "error" ? "失败" : "处理中"}
             </Badge>
           ) : null}
-          {suggestions ? <Badge size="small" variant="neutral">{suggestions.length} 项建议</Badge> : null}
+          {suggestions ? <Badge size="small" variant="neutral"><NumberTicker value={suggestions.length} /> 项建议</Badge> : null}
         </div>
       </div>
       {suggestError ? (
@@ -277,9 +285,9 @@ export function AssignCard({
         <Field label="作业号" required>
           <Input size="small" value={jobId} onChange={(event) => onJobIdChange(event.target.value)} />
         </Field>
-        <Button type="submit" loading={confirming} disabled={!canConfirm} trailingIcon={<FileCheck2 size={15} />}>
-          确认并生成
-        </Button>
+        <ShimmerButton type="submit" disabled={!canConfirm || confirming}>
+          {confirming ? <Spinner size={1} aria-label="确认中" /> : <FileCheck2 size={15} />}确认并生成
+        </ShimmerButton>
       </form>
     </section>
   );
@@ -504,7 +512,7 @@ export function ReleaseCard({ job }: { job: JobDetail | null }) {
         <div className="agent-chat-blockers">
           <div>
             <strong>{outcome?.status === "blocked" ? "放行未通过" : "放行阻塞项"}</strong>
-            <Badge size="small" variant="danger">{blockers.length}</Badge>
+            <Badge size="small" variant="danger"><NumberTicker value={blockers.length} /></Badge>
           </div>
           <ul>{blockers.map((blocker) => <li key={blocker}>{translateBlocker(blocker)}</li>)}</ul>
         </div>
@@ -523,14 +531,9 @@ export function ReleaseCard({ job }: { job: JobDetail | null }) {
             </Button>
           </>
         ) : (
-          <Button
-            loading={busy}
-            disabled={!job || busy}
-            trailingIcon={<FileCheck2 size={15} />}
-            onClick={() => void runRelease()}
-          >
-            放行导出
-          </Button>
+          <ShimmerButton disabled={!job || busy} onClick={() => void runRelease()}>
+            {busy ? <Spinner size={1} aria-label="放行中" /> : <FileCheck2 size={15} />}放行导出
+          </ShimmerButton>
         )}
       </div>
     </section>

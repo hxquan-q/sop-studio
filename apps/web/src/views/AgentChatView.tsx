@@ -9,7 +9,7 @@ import {
   Select,
   Spinner,
 } from "@raystack/apsara";
-import { Bot, Paperclip } from "lucide-react";
+import { Bot, ChevronLeft, ChevronRight, Paperclip } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { IngestUpload } from "../lib/api";
 import { parseCommand } from "../lib/agentCommands";
@@ -26,6 +26,15 @@ import {
 } from "../components/agentCards";
 import { useAgentPipelineStore } from "../store/agentPipeline";
 import { useWorkbenchStore } from "../store/workbench";
+import { AnimatedCircularProgressBar } from "../components/ui/animated-circular-progress-bar";
+import { AnimatedList } from "../components/ui/animated-list";
+import { AnimatedShinyText } from "../components/ui/animated-shiny-text";
+import { BlurFade } from "../components/ui/blur-fade";
+import { BorderBeam } from "../components/ui/border-beam";
+import { DotPattern } from "../components/ui/dot-pattern";
+import { NumberTicker } from "../components/ui/number-ticker";
+import { ShinyText } from "../components/ui/shiny-text";
+import { SpotlightCard } from "../components/ui/spotlight-card";
 
 const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
   pending: "待开始",
@@ -49,35 +58,61 @@ function baseName(file: File): string {
   return file.name.replace(/\.[^.]+$/, "");
 }
 
-function StageProgress({ active, statuses }: { active: StageId; statuses: Record<StageId, StageStatus> }) {
+function StageProgress({ active, statuses, job, ingest, attachments, open, onToggle }: {
+  active: StageId;
+  statuses: Record<StageId, StageStatus>;
+  job: ReturnType<typeof useWorkbenchStore.getState>["job"];
+  ingest: ReturnType<typeof useAgentPipelineStore.getState>["ingest"];
+  attachments: AgentFileAttachment[];
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const operations = job?.operations ?? [];
+  const generated = operations.filter((operation) => operation.generation?.state === "done").length;
+  const signed = operations.filter((operation) => operation.signoff?.process_engineer && operation.signoff.quality_engineer).length;
+  const running = STAGE_ORDER.some((stage) => statuses[stage].state === "running");
   return (
-    <div className="agent-chat-stage-progress" aria-label="SOP 流程">
-      {STAGE_ORDER.map((stage) => {
-        const isAgent = STAGE_OWNER[stage] === "agent";
-        const status = statuses[stage];
-        return (
-          <div
-            className="agent-chat-stage"
-            data-current={stage === active || undefined}
-            data-state={status.state}
-            aria-current={stage === active ? "step" : undefined}
-            key={stage}
-          >
-            <div className="agent-chat-stage-heading">
-              <span
-                className="agent-chat-stage-dot"
-                aria-label={STAGE_STATE_LABEL[status.state]}
-                role="img"
-              />
-              <span className="agent-chat-stage-label">{STAGE_LABEL[stage]}</span>
-            </div>
-            <Chip size="small" variant="filled" color={isAgent ? "accent" : "neutral"}>
-              {isAgent ? "Agent" : "人工"}
-            </Chip>
-          </div>
-        );
-      })}
-    </div>
+    <aside className={`agent-chat-workspace${open ? "" : " is-collapsed"}`} aria-label="工作区">
+      <div className="agent-chat-workspace-head">
+        <strong>{open ? "工作区" : "工作区"}</strong>
+        <IconButton size={2} aria-label={open ? "收起工作区" : "展开工作区"} onClick={onToggle}>
+          {open ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+        </IconButton>
+      </div>
+      {open ? <div className="agent-chat-workspace-body">
+        <div className="agent-chat-stage-progress" aria-label="SOP 流程">
+          {STAGE_ORDER.map((stage) => {
+            const isAgent = STAGE_OWNER[stage] === "agent";
+            const status = statuses[stage];
+            return (
+              <div className="agent-chat-stage" data-current={stage === active || undefined} data-state={status.state} aria-current={stage === active ? "step" : undefined} key={stage}>
+                <div className="agent-chat-stage-heading">
+                  <span className="agent-chat-stage-dot" aria-label={STAGE_STATE_LABEL[status.state]} role="img" />
+                  <span className="agent-chat-stage-label">{STAGE_LABEL[stage]}</span>
+                </div>
+                <Chip size="small" variant="filled" color={isAgent ? "accent" : "neutral"}>{isAgent ? "Agent" : "人工"}</Chip>
+              </div>
+            );
+          })}
+        </div>
+        <div className="agent-chat-metrics">
+          <div><span>BOM 行</span><NumberTicker value={ingest?.bom_rows.length ?? 0} /></div>
+          <div><span>路由工序</span><NumberTicker value={ingest?.routing_steps.length ?? operations.length} /></div>
+          <div><span>操作数</span><NumberTicker value={operations.length} /></div>
+          <div><span>签署</span><NumberTicker value={signed} /></div>
+          <div><span>阻塞</span><NumberTicker value={job?.blockers.length ?? 0} /></div>
+        </div>
+        {running ? <p className="agent-chat-working"><AnimatedShinyText>Agent 思考中…</AnimatedShinyText></p> : null}
+        <div className="agent-chat-rings">
+          <div><AnimatedCircularProgressBar value={generated} max={operations.length} label="生成进度" /><span>生成</span></div>
+          <div><AnimatedCircularProgressBar value={signed} max={operations.length} label="签署进度" /><span>签署</span></div>
+        </div>
+        <div className="agent-chat-workspace-files"><strong>文件与槽位</strong>{FILE_SLOTS.map((slot) => {
+          const attachment = attachments.find((file) => file.slot === slot.key);
+          return <div key={slot.key}><span>{slot.label}</span><span>{attachment?.file.name ?? (ingest ? "已摄取" : "待添加")}</span></div>;
+        })}</div>
+      </div> : null}
+    </aside>
   );
 }
 
@@ -148,6 +183,7 @@ function AgentCardContent({
   onProductCodeChange,
   onBomVersionChange,
   onStart,
+  onFiles,
   jobId,
   onJobIdChange,
   isConfirmStage,
@@ -164,6 +200,7 @@ function AgentCardContent({
   onProductCodeChange: (value: string) => void;
   onBomVersionChange: (value: string) => void;
   onStart: () => void;
+  onFiles: (files: File[]) => void;
   jobId: string;
   onJobIdChange: (value: string) => void;
   isConfirmStage: boolean;
@@ -181,6 +218,7 @@ function AgentCardContent({
         onProductCodeChange={onProductCodeChange}
         onBomVersionChange={onBomVersionChange}
         onStart={onStart}
+        onFiles={onFiles}
       />
     );
   }
@@ -201,7 +239,9 @@ function AgentCardContent({
     return (
       <>
         {isFirstReview ? <ReviewSigners /> : null}
-        <ReviewCard operation={operation} />
+        <SpotlightCard className="agent-chat-review-spotlight">
+          <ReviewCard operation={operation} />
+        </SpotlightCard>
       </>
     );
   }
@@ -228,6 +268,14 @@ export function AgentChatView() {
   const [confirmJobId, setConfirmJobId] = useState("");
   const [dragging, setDragging] = useState(false);
   const [sending, setSending] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(true);
+  const [workspaceOpen, setWorkspaceOpen] = useState(() => window.innerWidth >= 1440);
+
+  useEffect(() => {
+    const syncWorkspace = () => setWorkspaceOpen(window.innerWidth >= 1440);
+    window.addEventListener("resize", syncWorkspace);
+    return () => window.removeEventListener("resize", syncWorkspace);
+  }, []);
 
   const stages = deriveStages({
     ingestId: pipeline.ingestId,
@@ -516,6 +564,7 @@ export function AgentChatView() {
             useAgentPipelineStore.getState().say("开始导入");
             void startImport();
           }}
+          onFiles={addFiles}
           jobId={confirmJobId}
           onJobIdChange={setConfirmJobId}
           isConfirmStage={activeStage === "human_confirm"}
@@ -525,6 +574,17 @@ export function AgentChatView() {
       );
     }
 
+    const running = item.kind === "parse"
+      ? pipeline.uploading || pipeline.ingest?.stages.bom.state === "running" ||
+        pipeline.ingest?.stages.routing.state === "running" || pipeline.ingest?.stages.model.state === "running"
+      : item.kind === "generate_op" && ["queued", "running"].includes(
+        job?.operations.find((op) => op.slice.op_code === item.id.slice("generate:".length))?.generation?.state ?? "",
+      );
+    const waiting = item.kind === "import_card" ||
+      (item.kind === "assign_card" && activeStage === "human_confirm") ||
+      (item.kind === "review_card" && activeStage === "human_review" && item.id === firstReviewItem?.id) ||
+      (item.kind === "release_card" && activeStage === "release");
+
     return (
       <Chat.Item
         className="agent-chat-item"
@@ -532,6 +592,7 @@ export function AgentChatView() {
         messageId={item.id}
         scrollAnchor={index === items.length - 1}
       >
+        <BlurFade className="agent-chat-fade" duration={0.35}>
         <Message
           align={item.role === "user" ? "end" : "start"}
           className="agent-chat-message"
@@ -542,19 +603,24 @@ export function AgentChatView() {
           </Message.Avatar>
           <Message.Content>
             <Message.Header>
-              <span>{item.role === "user" ? "你" : "Agent"}</span>
+              <span>{item.role === "user" ? "你" : <ShinyText>Agent</ShinyText>}</span>
               {item.at ? <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString()}</time> : null}
             </Message.Header>
-            {body}
+            {running ? <div className="agent-chat-working"><AnimatedShinyText>Agent 思考中…</AnimatedShinyText></div> : null}
+            <div className={`agent-chat-card-layer${waiting || running ? " has-beam" : ""}`}>
+              {body}
+              {waiting || running ? <BorderBeam duration={0.35} /> : null}
+            </div>
           </Message.Content>
         </Message>
+        </BlurFade>
       </Chat.Item>
     );
   }
 
   return (
     <div
-      className={`agent-chat-page${dragging ? " is-dragging" : ""}`}
+      className={`agent-chat-page${dragging ? " is-dragging" : ""}${sessionsOpen ? "" : " sessions-collapsed"}${workspaceOpen ? "" : " workspace-collapsed"}`}
       onDragOver={(event: DragEvent<HTMLDivElement>) => {
         event.preventDefault();
         setDragging(true);
@@ -568,9 +634,12 @@ export function AgentChatView() {
         addFiles(Array.from(event.dataTransfer.files));
       }}
     >
-      <aside className="agent-chat-sessions" aria-label="作业会话">
+      <aside className={`agent-chat-sessions${sessionsOpen ? "" : " is-collapsed"}`} aria-label="作业会话">
         <div className="agent-chat-session-head">
           <strong>Agent 会话</strong>
+          <IconButton size={2} aria-label={sessionsOpen ? "收起会话" : "展开会话"} onClick={() => setSessionsOpen(!sessionsOpen)}>
+            {sessionsOpen ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}
+          </IconButton>
           <button
             className="agent-chat-new-session"
             type="button"
@@ -608,8 +677,8 @@ export function AgentChatView() {
               <span className="agent-chat-job-id">{entry.job_id}</span>
               <span className="agent-chat-job-meta">
                 <span>BOM {entry.bom_version}</span>
-                <Badge size="small" variant={entry.blocker_count > 0 ? "danger" : "success"}>
-                  {entry.blocker_count}
+              <Badge size="small" variant={entry.blocker_count > 0 ? "danger" : "success"}>
+                  <NumberTicker value={entry.blocker_count} />
                 </Badge>
               </span>
             </button>
@@ -617,7 +686,7 @@ export function AgentChatView() {
         </div>
       </aside>
       <main className="agent-chat-main">
-        <StageProgress active={activeStage} statuses={stages} />
+        <DotPattern />
         <Chat className="agent-chat-thread">
           <Chat.Separator>Agent 工作流</Chat.Separator>
           <Chat.Messages className="agent-chat-messages" aria-label="Agent 对话" autoScroll>
@@ -695,6 +764,15 @@ export function AgentChatView() {
           </Chat.Composer>
         </Chat>
       </main>
+      <StageProgress
+        active={activeStage}
+        statuses={stages}
+        job={job}
+        ingest={pipeline.ingest}
+        attachments={attachments}
+        open={workspaceOpen}
+        onToggle={() => setWorkspaceOpen(!workspaceOpen)}
+      />
     </div>
   );
 }

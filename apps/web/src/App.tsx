@@ -1,6 +1,6 @@
-import { Spinner } from "@raystack/apsara";
-import { Bot, CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
-import { Component, Suspense, lazy, useEffect, type ReactNode } from "react";
+import { IconButton, Spinner } from "@raystack/apsara";
+import { Bot, CircleCheck, Download, Image, Layers, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, Settings, type LucideIcon } from "lucide-react";
+import { Component, Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
@@ -83,11 +83,20 @@ export function AppShell() {
   const error = useWorkbenchStore((s) => s.error);
   const refreshJob = useWorkbenchStore((s) => s.refreshJob);
   const location = useLocation();
+  const [navigationPreference, setNavigationPreference] = useState<boolean | null>(() => {
+    const saved = localStorage.getItem("sop-nav-collapsed");
+    return saved === null ? null : saved === "true";
+  });
+  const navigationCollapsed = navigationPreference ?? location.pathname === "/agent";
   const generating = job?.operations.some(isGenerating) ?? false;
 
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  useEffect(() => {
+    if (navigationPreference !== null) localStorage.setItem("sop-nav-collapsed", String(navigationPreference));
+  }, [navigationPreference]);
 
   useEffect(() => {
     if (!generating) return;
@@ -115,7 +124,7 @@ export function AppShell() {
   ];
 
   return (
-    <div className="shell">
+    <div className={`shell${navigationCollapsed ? " nav-collapsed" : ""}`}>
       <aside className="sidebar">
         <div className="brand">
           <img className="brand-mark" src="/favicon.svg" width={28} height={28} alt="" />
@@ -139,6 +148,13 @@ export function AppShell() {
       </aside>
       <div className="main">
         <header className="topbar">
+          <IconButton
+            size={2}
+            aria-label={navigationCollapsed ? "展开导航" : "折叠导航"}
+            onClick={() => setNavigationPreference(!navigationCollapsed)}
+          >
+            {navigationCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </IconButton>
           <JobSummary />
           <span className="runtime">
             <span className={`runtime-dot${endpoint ? " is-ready" : ""}`} aria-hidden />
