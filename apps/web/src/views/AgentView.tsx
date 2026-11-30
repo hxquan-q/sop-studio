@@ -245,7 +245,13 @@ function AssignmentPanel({ active }: { active: StageId }) {
   }, [ingest?.ingest_id, ingest?.product_code, ingest?.bom_version]);
 
   const hasPending = suggestions?.some((suggestion) => suggestion.decision === "pending") ?? false;
-  const canConfirm = active === "human_confirm" && suggestions !== null && !hasPending && Boolean(jobId.trim());
+  const modelState = ingest?.stages.model.state;
+  const canConfirm =
+    active === "human_confirm" &&
+    suggestions !== null &&
+    !hasPending &&
+    Boolean(jobId.trim()) &&
+    modelState !== "running";
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -260,7 +266,18 @@ function AssignmentPanel({ active }: { active: StageId }) {
     <section className="card agent-card">
       <header className="card-head card-head-rule">
         <h2 className="card-title">{active === "agent_assign" ? "Agent 物料匹配" : "人工确认工艺"}</h2>
-        {suggestions ? <span className="text-muted">{suggestions.length} 项建议</span> : null}
+        <div className="agent-assignment-status">
+          {modelState ? (
+            <Badge
+              size="small"
+              variant={modelState === "done" ? "success" : modelState === "error" ? "danger" : "accent"}
+              icon={modelState === "running" ? <Spinner size={1} aria-label="进行中" /> : undefined}
+            >
+              3D 模型 {modelState === "done" ? "完成" : modelState === "error" ? "失败" : "处理中"}
+            </Badge>
+          ) : null}
+          {suggestions ? <span className="text-muted">{suggestions.length} 项建议</span> : null}
+        </div>
       </header>
       {suggestError ? (
         <div className="status-panel status-danger agent-message" role="status">

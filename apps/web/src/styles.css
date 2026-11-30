@@ -3150,6 +3150,12 @@ code,
   padding: 14px 20px 0;
 }
 
+.agent-assignment-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .agent-decision-buttons {
   display: flex;
   flex-wrap: wrap;
