@@ -42,18 +42,24 @@ pub fn parse_input(raw: &str) -> Option<SlashCommand> {
         "/job" if !rest.is_empty() => Some(SlashCommand::LoadJob(rest.to_string())),
         "/gen" | "/generate" => Some(SlashCommand::GenerateSop),
         "/sign" | "/signoff" => {
-            let mut args = rest.splitn(3, char::is_whitespace);
-            let pe = args.next()?.trim().to_string();
-            let qe = args.next()?.trim().to_string();
-            if pe.is_empty() || qe.is_empty() {
+            let (names_part, reason) = if let Some((before, after)) = rest.split_once("--clear") {
+                let r = after.trim();
+                if r.is_empty() {
+                    return Some(SlashCommand::Help);
+                }
+                (before.trim(), Some(r.to_string()))
+            } else {
+                (rest, None)
+            };
+            let tokens: Vec<&str> = names_part.split_whitespace().collect();
+            if tokens.len() != 2 {
                 return Some(SlashCommand::Help);
             }
-            let reason = args
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            Some(SlashCommand::Signoff { pe, qe, reason })
+            Some(SlashCommand::Signoff {
+                pe: tokens[0].to_string(),
+                qe: tokens[1].to_string(),
+                reason,
+            })
         }
         "/release" => Some(SlashCommand::Release),
         "/models" | "/channels" => Some(SlashCommand::RefreshModels),
@@ -103,13 +109,22 @@ mod tests {
         );
         assert_eq!(parse_input("/gen"), Some(SlashCommand::GenerateSop));
         assert_eq!(
-            parse_input("/sign 张工 李工 已复核公差"),
+            parse_input("/sign   张工   李工"),
+            Some(SlashCommand::Signoff {
+                pe: "张工".to_string(),
+                qe: "李工".to_string(),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parse_input("/sign 张工 李工 --clear 已复核公差"),
             Some(SlashCommand::Signoff {
                 pe: "张工".to_string(),
                 qe: "李工".to_string(),
                 reason: Some("已复核公差".to_string()),
             })
         );
+        assert_eq!(parse_input("/sign John Doe Jane"), Some(SlashCommand::Help));
         assert_eq!(
             parse_input("/test ch-deepseek deepseek-chat"),
             Some(SlashCommand::TestModel {
