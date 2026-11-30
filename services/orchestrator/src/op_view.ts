@@ -143,7 +143,7 @@ export function planOperationView(
   const build = (order: number[]): CalloutPlacementDto[] =>
     anchors.map(({ part, anchor }, i) => ({
       id: `callout_${i + 1}`,
-      label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.bom_qty)}`,
+      label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.station_qty ?? part.bom_qty)}`,
       anchor_px: anchor,
       box_rect_px: slots[order[i]!]!,
       visible: true,
