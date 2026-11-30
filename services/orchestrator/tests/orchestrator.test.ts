@@ -608,6 +608,37 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     await app.close();
   });
 
+  it("keeps a failed generation blocker when an engineer saves blank instructions", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-failed-blank-"));
+    const agent: StepAgent = {
+      author: async () => {
+        throw new Error("synthetic generation failure");
+      },
+      chat: async () => ({ reply: "" }),
+    };
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir, agent });
+    await createJob(app, "job-failed-blank");
+
+    expect((await app.inject({ method: "POST", url: "/api/v1/jobs/job-failed-blank/generate", headers })).json())
+      .toEqual({ queued: 1 });
+    await vi.waitFor(async () =>
+      expect((await getOp(app, "job-failed-blank")).op.generation.state).toBe("failed"),
+    );
+
+    const edited = await app.inject({
+      method: "PATCH",
+      url: opUrl("job-failed-blank"),
+      headers,
+      payload: { instructions_text: " \t\n " },
+    });
+    expect(edited.statusCode).toBe(200);
+
+    const result = await getOp(app, "job-failed-blank");
+    expect(result.op.generation.state).toBe("failed");
+    expect(result.job.blockers).toContain("A06★: agent generation failed");
+    await app.close();
+  });
+
   it("lets an engineer edit made during generation win and marks interrupted generation as failed", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-agent-"));
     let release!: () => void;

@@ -1513,7 +1513,9 @@ export async function buildOrchestratorServer(
     if (typeof req.body.instructions_text === "string") {
       opState.candidate.instructions_text = req.body.instructions_text;
       opState.author = "engineer";
-      if (opState.generation?.state === "failed") opState.generation = { state: "skipped" };
+      if (opState.generation?.state === "failed" && req.body.instructions_text.trim()) {
+        opState.generation = { state: "skipped" };
+      }
       opState.signoff = undefined;
       changed.push("instructions");
     }
