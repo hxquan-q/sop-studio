@@ -478,11 +478,7 @@ export function AgentChatView() {
       });
     const command = parseCommand(value, {
       stage,
-      defaultJobId:
-        confirmJobId.trim() ||
-        (pipelineState.ingest
-          ? `${pipelineState.ingest.product_code}-${pipelineState.ingest.bom_version}`
-          : ""),
+      defaultJobId: confirmJobId.trim(),
       signerReady: Boolean(pipelineState.signer.pe.trim() && pipelineState.signer.qe.trim()),
       reviewOperations,
     });

@@ -29,6 +29,10 @@ describe("parseCommand", () => {
   it("parses confirm with an optional job id and uses the default id", () => {
     expect(parseCommand("确认", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V1.01" });
     expect(parseCommand("/confirm ZX-1149-V2", context())).toEqual({ type: "confirm", jobId: "ZX-1149-V2" });
+    expect(parseCommand("确认", context("human_confirm", { defaultJobId: " " }))).toEqual({
+      type: "reply",
+      text: "请填写作业号后再确认。",
+    });
   });
 
   it("parses signing and reports missing signer identity", () => {
