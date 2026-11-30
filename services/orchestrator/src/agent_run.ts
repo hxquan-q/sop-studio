@@ -14,6 +14,7 @@ import { Type } from "typebox";
 import { estimatePromptTokenCount } from "./pi_worker";
 import type { StepModelSource } from "./models";
 import type { EvalBody } from "./op_view";
+import { resolveHighlightParts } from "./highlight_parts";
 import type { StoredJobState, StoredOperationState } from "./server";
 
 export const AGENT_TOOL_NAMES = [
@@ -24,10 +25,11 @@ export const AGENT_TOOL_NAMES = [
   "inspect_bodies",
   "propose_revision",
   "propose_regenerate",
+  "propose_highlight",
 ] as const;
 
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number];
-export type AgentProposalAction = "revise_instructions" | "regenerate";
+export type AgentProposalAction = "revise_instructions" | "regenerate" | "highlight_parts";
 
 export interface AgentProposal {
   id: string;
@@ -91,6 +93,7 @@ const TOOL_LABEL: Record<AgentToolName, string> = {
   inspect_bodies: "SolidCraft 实体查询",
   propose_revision: "提出作业指导修订",
   propose_regenerate: "提出重新生成",
+  propose_highlight: "提出工位实体高亮",
 };
 
 export interface PiEventMapState {
@@ -532,11 +535,41 @@ export function createAgentTools(
         };
       },
     }),
+    defineTool({
+      name: "propose_highlight",
+      label: TOOL_LABEL.propose_highlight,
+      description: "为没有当前物料的工序提交已安装实体高亮建议，不会改变工序物料或数量；必须只选择历史已安装的实体。",
+      parameters: Type.Object({
+        op_code: Type.String(),
+        part_codes: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
+        reason: Type.String(),
+      }),
+      async execute(_id, params) {
+        const selection = resolveHighlightParts(job, params.op_code, params.part_codes, await options.loadBodies());
+        if (!selection.ok) return toolOutput(selection.message, { ok: false, code: selection.code });
+        const proposal: AgentProposal = {
+          id: randomUUID(),
+          action: "highlight_parts",
+          op_code: params.op_code,
+          payload: { parts: selection.parts, reason: params.reason.slice(0, 500) },
+          summary: `${params.op_code}：建议高亮 ${selection.parts.map((part) => part.bom_name).join("、")}`.slice(0, 180),
+          state: "pending",
+          at: new Date().toISOString(),
+        };
+        job.agent_proposals ??= {};
+        job.agent_proposals[proposal.id] = proposal;
+        options.persist(job);
+        return {
+          content: [{ type: "text", text: proposal.summary }],
+          details: { summary: proposal.summary, data: proposal, approval: proposal },
+        };
+      },
+    }),
   ];
 }
 
 const AGENT_SYSTEM_PROMPT =
-  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。通常用不超过 6 行的短句或要点回答，除非用户要求详细说明；简短回答不要加标题。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。调用 propose_* 后仅用不超过两句话提示用户查看提案卡，不要重述提案内容。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
+  "你是面向制造业 SOP 作业指导书的助手，正在协助处理当前作业。必须先调用工具查询事实，不得猜测工序、物料、尺寸、数量或参数；只根据工具结果回答。通常用不超过 6 行的短句或要点回答，除非用户要求详细说明；简短回答不要加标题。用户明确要求修改、润色或写清楚某工序的作业内容时，查询该工序后应基于已知事实直接调用 propose_revision 提交完整候选文本，不要先询问是否提交建议；该工具只创建待审批提案，不会修改作业内容，是否采纳由人工决定。用户询问无物料工序应关注哪些已安装实体时，可用 propose_highlight 提交可视化建议；该工具只创建待审批提案，不影响工序物料。调用 propose_* 后仅用不超过两句话提示用户查看提案卡，不要重述提案内容。只有缺少关键事实导致无法安全改写时才先提问。用户明确要求重新生成时，查询该工序后调用 propose_regenerate 提交建议。你不能签署、不能放行，也不能声称已签署或已放行。";
 
 export function buildAgentPrompt(
   job: StoredJobState,

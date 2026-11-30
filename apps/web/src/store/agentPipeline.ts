@@ -23,6 +23,8 @@ export interface AgentPipelineState {
   suggestions: SuggestedAssignment[] | null;
   suggesting: boolean;
   suggestError: string | null;
+  highlightSuggestionsLoading: Record<string, boolean>;
+  highlightSuggestionsError: Record<string, string>;
   confirming: boolean;
   error: string | null;
   signer: { pe: string; qe: string };
@@ -32,6 +34,7 @@ export interface AgentPipelineState {
   activeAgentRunJobId: string | null;
   start: (upload: IngestUpload) => Promise<void>;
   suggest: () => Promise<void>;
+  suggestHighlights: (jobId: string, opCodes?: string[]) => Promise<void>;
   decide: (code: string, decision: AssignmentDecision) => void;
   decideAll: (decision: AssignmentDecision) => void;
   reassign: (code: string, opCode: string) => void;
@@ -218,6 +221,8 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
   suggestions: null,
   suggesting: false,
   suggestError: null,
+  highlightSuggestionsLoading: {},
+  highlightSuggestionsError: {},
   confirming: false,
   error: null,
   signer: readSigner(),
@@ -237,6 +242,8 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       suggestions: null,
       suggesting: false,
       suggestError: null,
+      highlightSuggestionsLoading: {},
+      highlightSuggestionsError: {},
       confirming: false,
       error: null,
     });
@@ -270,6 +277,39 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       });
     } catch (error) {
       if (token === runToken) set({ suggesting: false, suggestError: errorMessage(error) });
+      throw error;
+    }
+  },
+
+  suggestHighlights: async (jobId, opCodes) => {
+    set((state) => ({
+      highlightSuggestionsLoading: { ...state.highlightSuggestionsLoading, [jobId]: true },
+      highlightSuggestionsError: { ...state.highlightSuggestionsError, [jobId]: "" },
+    }));
+    try {
+      const result = await getWorkbenchApi().suggestHighlights(jobId, opCodes);
+      set((state) => {
+        const errors = { ...state.highlightSuggestionsError };
+        if (result.failures.length) {
+          errors[jobId] = result.failures.map((failure) => `${failure.op_code}：${failure.message}`).join("；");
+        } else {
+          delete errors[jobId];
+        }
+        return {
+          highlightSuggestionsLoading: { ...state.highlightSuggestionsLoading, [jobId]: false },
+          highlightSuggestionsError: errors,
+        };
+      });
+      const workbench = useWorkbenchStore.getState();
+      if (workbench.jobId === jobId) await workbench.refreshJob();
+    } catch (error) {
+      set((state) => ({
+        highlightSuggestionsLoading: { ...state.highlightSuggestionsLoading, [jobId]: false },
+        highlightSuggestionsError: {
+          ...state.highlightSuggestionsError,
+          [jobId]: errorMessage(error),
+        },
+      }));
       throw error;
     }
   },
@@ -323,6 +363,7 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       if (token !== runToken) return;
 
       set({ confirming: false });
+      void get().suggestHighlights(jobId).catch(() => {});
       await useWorkbenchStore.getState().generateStream();
     } catch (error) {
       if (token === runToken) set({ confirming: false, error: errorMessage(error) });
@@ -541,6 +582,8 @@ export const useAgentPipelineStore = create<AgentPipelineState>((set, get) => ({
       suggestions: null,
       suggesting: false,
       suggestError: null,
+      highlightSuggestionsLoading: {},
+      highlightSuggestionsError: {},
       confirming: false,
       error: null,
       transcript: [],

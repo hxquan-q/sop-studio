@@ -30,15 +30,20 @@ describe("API request headers", () => {
 describe("Agent run API", () => {
   it("streams typed events and posts proposal decisions", async () => {
     const calls: string[] = [];
+    const requestBodies: Array<string | null> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       calls.push(url);
+      requestBodies.push(typeof init?.body === "string" ? init.body : null);
       if (url.endsWith("/agent/stream")) {
         return new Response(
           'event: run_start\ndata: {"run_id":"r1","model":"test"}\n\n' +
             'event: run_end\ndata: {"ok":true,"ms":100}\n\n',
           { headers: { "content-type": "text/event-stream" } },
         );
+      }
+      if (url.endsWith("/highlight-suggestions")) {
+        return new Response(JSON.stringify({ proposals: [], failures: [] }));
       }
       return new Response(JSON.stringify({
         proposal: {
@@ -61,12 +66,15 @@ describe("Agent run API", () => {
     );
     await api.acceptProposal("ZX-1149", "p1");
     await api.rejectProposal("ZX-1149", "p1");
+    await api.suggestHighlights("ZX-1149", ["A06"]);
 
     expect(events).toEqual(["run_start", "run_end"]);
     expect(calls).toEqual([
       "/api/v1/jobs/ZX-1149/agent/stream",
       "/api/v1/jobs/ZX-1149/agent/proposals/p1/accept",
       "/api/v1/jobs/ZX-1149/agent/proposals/p1/reject",
+      "/api/v1/jobs/ZX-1149/highlight-suggestions",
     ]);
+    expect(requestBodies[3]).toBe(JSON.stringify({ op_codes: ["A06"] }));
   });
 });

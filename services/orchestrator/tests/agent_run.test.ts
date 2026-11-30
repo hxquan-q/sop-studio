@@ -26,6 +26,7 @@ import {
   toolOutput,
 } from "../src/agent_run";
 import type { StoredJobState, StoredOperationState } from "../src/server";
+import type { AgentProposal } from "../src/agent_run";
 
 const scratchDirs: string[] = [];
 
@@ -238,6 +239,49 @@ describe("Agent read-only job tools", () => {
     expect(persistCalls).toBe(2);
   });
 
+  it("creates highlight proposals only from installed eval-body candidates", async () => {
+    const job = fixtureJob();
+    const operation = job.operations.get("A06")!;
+    operation.slice.active_parts = [];
+    operation.slice.historical_occurrences = ["螺杆实体"];
+    job.product_graph = {
+      parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
+    };
+    let persistCalls = 0;
+    const tool = createAgentTools(job, {
+      loadBodies: async () => [{ name: "螺杆实体", bbox: { min: [0, 0, 0], max: [1, 1, 1] } }],
+      persist: () => { persistCalls += 1; },
+    }).find((candidate) => candidate.name === "propose_highlight") as unknown as {
+      execute: (id: string, params: { op_code: string; part_codes: string[]; reason: string }) => Promise<{
+        details: { approval: AgentProposal };
+      }>;
+    };
+
+    const invalid = await tool.execute("invalid", {
+      op_code: "A06",
+      part_codes: ["UNKNOWN"],
+      reason: "调试可视化",
+    });
+    expect(invalid).toMatchObject({ details: { data: { ok: false } } });
+
+    const result = await tool.execute("valid", {
+      op_code: "A06",
+      part_codes: ["SCREW-1"],
+      reason: "调试时需要确认螺杆位置",
+    });
+    expect(result.details.approval).toMatchObject({
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: {
+        reason: "调试时需要确认螺杆位置",
+        parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
+      },
+      state: "pending",
+    });
+    expect(operation.slice.active_parts).toEqual([]);
+    expect(persistCalls).toBe(1);
+  });
+
   it("exposes exactly the custom allowlist to the active Pi session", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agent-run-test-"));
     scratchDirs.push(cwd);
@@ -261,6 +305,7 @@ describe("Agent read-only job tools", () => {
       sessionManager: SessionManager.inMemory(cwd),
     });
     enforceAgentToolAllowlist(session);
+    expect(AGENT_TOOL_NAMES).toHaveLength(8);
     expect(session.getActiveToolNames().sort()).toEqual([...AGENT_TOOL_NAMES].sort());
   });
 });

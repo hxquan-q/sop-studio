@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto, type PartNodeDto } from "./guardrails";
+import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,6 +13,12 @@ type Rect = [number, number, number, number];
 export interface EvalBody {
   name: string;
   bbox?: { min: Vec3; max: Vec3 } | null;
+}
+
+export interface HighlightPart {
+  part_code: string;
+  bom_name: string;
+  occurrences: string[];
 }
 
 /// solidcraft 正交轨道相机：Z 朝上，可见半高 = 0.4 × distance。
@@ -109,14 +115,23 @@ export function planOperationView(
   bodies: EvalBody[],
   slice: Pick<OperationSliceDto, "active_parts" | "historical_occurrences">,
   [width, height]: [number, number],
+  highlightParts?: HighlightPart[],
 ): OperationView {
-  const activeParts = slice.active_parts;
+  const plannedParts = slice.active_parts.length > 0
+    ? slice.active_parts.map((part) => ({
+        occurrences: part.occurrences,
+        label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.station_qty ?? part.bom_qty)}`,
+      }))
+    : (highlightParts ?? []).map((part) => ({
+        occurrences: part.occurrences,
+        label: part.bom_name.slice(0, 10),
+      }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
   for (const body of bodies) {
     if (body.bbox) boxes.set(body.name, body.bbox);
   }
   const { forward, right, up } = basis(ISO_YAW, ISO_PITCH);
-  const partBodies = activeParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
+  const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
   const highlight = [...new Set(partBodies.flat())];
   const lit = new Set(highlight);
   const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
@@ -143,21 +158,22 @@ export function planOperationView(
   const camera: OrbitCamera = { target, yaw: ISO_YAW, pitch: ISO_PITCH, distance: height / (0.8 * scale) };
 
   // 多个物料可能对应同一实体；同一点引出两条引线会被 G4 判为交叉，只标第一项。
-  const anchors: Array<{ part: PartNodeDto; anchor: [number, number] }> = [];
-  activeParts.forEach((part, idx) => {
+  const anchors: Array<{ label: string; anchor: [number, number] }> = [];
+  const calloutLimit = slice.active_parts.length === 0 && highlightParts?.length ? 8 : MAX_CALLOUTS;
+  plannedParts.forEach((part, idx) => {
     const first = partBodies[idx]![0];
-    if (!first || anchors.length >= MAX_CALLOUTS) return;
+    if (!first || anchors.length >= calloutLimit) return;
     const [x, y] = project(center(boxes.get(first)!));
     if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-    anchors.push({ part, anchor: [Math.round(x), Math.round(y)] });
+    anchors.push({ label: part.label, anchor: [Math.round(x), Math.round(y)] });
   });
   anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
   const slots: Rect[] = anchors.map((_, i) => [BOX_LEFT, top + i * BOX_PITCH, BOX_LEFT + BOX_W, top + i * BOX_PITCH + BOX_H]);
   const build = (order: number[]): CalloutPlacementDto[] =>
-    anchors.map(({ part, anchor }, i) => ({
+    anchors.map(({ label, anchor }, i) => ({
       id: `callout_${i + 1}`,
-      label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.station_qty ?? part.bom_qty)}`,
+      label,
       anchor_px: anchor,
       box_rect_px: slots[order[i]!]!,
       visible: true,

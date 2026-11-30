@@ -477,6 +477,78 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     return { job: res.json(), op: res.json().operations[0] };
   };
   const opUrl = (jobId: string) => `/api/v1/jobs/${jobId}/operations/A06%E2%98%85`;
+  const highlightBomName = "外壳零件名称非常非常非常非常非常非常非常非常非常长";
+  const seedHighlightJob = async (jobId: string, dataDir: string, opCodes = ["A06"], proposals: AgentProposal[] = []) => {
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    const slices = opCodes.map((opCode) => ({
+      ...SAMPLE_SLICE,
+      op_code: opCode,
+      sheet_name: `${opCode} 调试`,
+      is_critical_star: false,
+      active_parts: [],
+      historical_occurrences: ["Housing_Base"],
+      authorized_constraints: [],
+      slice_sha256: `slice-${opCode}`,
+    }));
+    const created = await seed.inject({
+      method: "POST",
+      url: "/api/v1/jobs",
+      headers,
+      payload: { job_id: jobId, product_code: "ZX-1149KM", bom_version: "V1.01", operations: slices },
+    });
+    expect(created.statusCode).toBe(200);
+    await seed.close();
+
+    const ingestDir = path.join(dataDir, "ingest", "highlight-ingest");
+    fs.mkdirSync(ingestDir, { recursive: true });
+    const evalPath = path.join(ingestDir, "eval.json");
+    fs.writeFileSync(evalPath, JSON.stringify({
+      bodies: [{ name: "Housing_Base", bbox: { min: [0, 0, 0], max: [10, 10, 10] } }],
+    }));
+    const stpPath = path.join(ingestDir, "product.stp");
+    fs.writeFileSync(stpPath, "");
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    for (const operation of operations) {
+      operation.candidate = {
+        instructions_text: "1、检查外壳位置并记录调试结果。",
+        callouts: [],
+        active_bboxes_px: [],
+        has_section_cut: false,
+        vlm_clarity_passed: true,
+      };
+      operation.signoff = {
+        process_engineer: "张工",
+        quality_engineer: "李工",
+        signed_at: "2026-01-01T00:00:00.000Z",
+      };
+    }
+    store.save(jobId, {
+      ...stored,
+      operations,
+      eval_path: evalPath,
+      product_graph: {
+        parts: [{
+          part_code: "HOUSING",
+          bom_name: highlightBomName,
+          bom_qty: 1,
+          occurrences: ["Housing_Base"],
+        }],
+      },
+      view_plan: {
+        stp_path: stpPath,
+        body_names: ["Housing_Base"],
+        size: [720, 560],
+        out_dir: path.join(dataDir, "views", jobId),
+        views: {},
+      },
+      agent_proposals: Object.fromEntries(proposals.map((proposal) => [proposal.id, proposal])),
+    });
+    store.close();
+    return { evalPath, stpPath };
+  };
 
   it("validates Agent stream jobs, messages, and context budget before opening SSE", async () => {
     const app = await buildOrchestratorServer({ authToken: "agent-token" });
@@ -577,6 +649,124 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(rejectAccepted.json().code).toBe("PROPOSAL_NOT_PENDING");
     expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe("修订后的作业指导。");
 
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("creates bounded strict-JSON highlight suggestions and reports per-operation failures", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
+    await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);
+    const calls: Array<{ opCode: string; prompt: string }> = [];
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      highlightSuggestionRunner: async (_system, prompt, opCode) => {
+        calls.push({ opCode, prompt });
+        return opCode === "A06"
+          ? JSON.stringify({ part_codes: ["HOUSING"], reason: "便于确认外壳位置" })
+          : "not strict JSON";
+      },
+    });
+    const result = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06", "T01"] },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().proposals).toHaveLength(1);
+    expect(result.json().failures).toMatchObject([{ op_code: "T01", code: "HIGHLIGHT_SUGGESTION_FAILED" }]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.prompt).toContain("HOUSING");
+    expect(calls[0]?.prompt).toContain(highlightBomName.slice(0, 24));
+    expect(calls[0]?.prompt).not.toContain(highlightBomName);
+    const stored = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-suggestions", headers });
+    expect(stored.json().agent_proposals[0]).toMatchObject({
+      action: "highlight_parts",
+      op_code: "A06",
+      state: "pending",
+      payload: { parts: [{ part_code: "HOUSING", occurrences: ["Housing_Base"] }] },
+    });
+    const retry = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06"] },
+    });
+    expect(retry.json().proposals).toEqual([]);
+    expect(calls).toHaveLength(2);
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("accepts a process-only highlight without changing slice materials and keeps export blocked until its view renders", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-accept-"));
+    const proposal = (id: string, code: string): AgentProposal => ({
+      id,
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: {
+        parts: [{ part_code: code, bom_name: "ignored", occurrences: ["ignored"] }],
+        reason: "便于调试定位",
+      },
+      summary: "建议高亮",
+      state: "pending",
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    const { stpPath } = await seedHighlightJob("job-highlight-accept", dataDir, ["A06"], [
+      proposal("highlight-valid", "HOUSING"),
+      proposal("highlight-invalid", "UNKNOWN"),
+    ]);
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: ["node"],
+        templatePath: path.join(dataDir, "template.xlsx"),
+        solidcraftBin: path.join(dataDir, "missing-solidcraft"),
+        workDir: dataDir,
+      },
+    });
+    const before = (await getOp(app, "job-highlight-accept")).op;
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/agent/proposals/highlight-valid/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const after = (await getOp(app, "job-highlight-accept")).op;
+    expect(after.highlight_parts).toEqual([{
+      part_code: "HOUSING",
+      bom_name: highlightBomName,
+      occurrences: ["Housing_Base"],
+    }]);
+    expect(after.slice.active_parts).toEqual(before.slice.active_parts);
+    expect(after.slice.slice_sha256).toBe(before.slice.slice_sha256);
+    expect(after.signoff).toBeUndefined();
+    expect(after.candidate.callouts.map((callout: { label: string }) => callout.label)).toEqual([
+      highlightBomName.slice(0, 10),
+    ]);
+    expect(after.scorecard.gates.G4.passed).toBe(true);
+    expect(countSegmentCrossings(after.candidate.callouts)).toBe(0);
+    const job = (await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept", headers })).json();
+    expect(job.audit.some((event: { action: string }) => event.action === "highlight_parts_accepted")).toBe(true);
+
+    const invalid = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/agent/proposals/highlight-invalid/accept",
+      headers,
+    });
+    expect(invalid.statusCode).toBe(422);
+    expect(invalid.json().code).toBe("INVALID_HIGHLIGHT_PARTS");
+
+    expect(fs.existsSync(stpPath)).toBe(true);
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json()).toMatchObject({ error: "VIEW_RENDER_FAILED", op_codes: ["A06"] });
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

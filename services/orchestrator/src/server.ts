@@ -28,8 +28,9 @@ import {
 } from "./ingest";
 import { RoutingStepSchema, promptOnce, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
-import { planOperationView, renderOperationViews, type EvalBody, type OperationView } from "./op_view";
-import { ContextBudgetExceededError, MasterScheduler } from "./pi_worker";
+import { planOperationView, renderOperationViews, type EvalBody, type HighlightPart, type OperationView } from "./op_view";
+import { highlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount } from "./pi_worker";
 import {
   AgentReplyError,
   createPiStepAgent,
@@ -123,6 +124,7 @@ export interface StoredOperationState {
   op_name?: string;
   routing?: OperationRouting;
   routing_steps?: string[];
+  highlight_parts?: HighlightPart[];
 }
 
 export interface AuditEvent {
@@ -175,6 +177,7 @@ export interface ServerBuildOptions {
   /// 默认用内置 Pi；测试注入替身。
   agent?: StepAgent;
   agentRunner?: typeof runAgentTurn;
+  highlightSuggestionRunner?: (systemPrompt: string, prompt: string, opCode: string) => Promise<string>;
   scheduler?: MasterScheduler;
 }
 
@@ -1909,6 +1912,119 @@ export async function buildOrchestratorServer(
 
   app.post<{
     Params: { jobId: string };
+    Body: { op_codes?: unknown };
+  }>("/api/v1/jobs/:jobId/highlight-suggestions", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
+    const requested = req.body?.op_codes;
+    if (requested !== undefined && (!Array.isArray(requested) || requested.some((code) => typeof code !== "string"))) {
+      return reply.code(400).send({ error: "INVALID_OP_CODES", code: "INVALID_OP_CODES" });
+    }
+    const codes = requested === undefined
+      ? [...job.operations.values()].filter((op) => op.slice.active_parts.length === 0).map((op) => op.slice.op_code)
+      : [...new Set(requested as string[])];
+    const proposals: AgentProposal[] = [];
+    const failures: Array<{ op_code: string; code: string; message: string }> = [];
+    const systemPrompt =
+      "你是制造业 SOP 工艺助手。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 8 个候选编码。";
+    const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+
+    for (const opCode of codes) {
+      const operation = job.operations.get(opCode);
+      if (!operation) {
+        failures.push({ op_code: opCode, code: "OP_NOT_FOUND", message: `未找到工序 ${opCode}` });
+        continue;
+      }
+      if (operation.slice.active_parts.length > 0) {
+        failures.push({ op_code: opCode, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY", message: "该工序已有物料，不能设置无物料高亮" });
+        continue;
+      }
+      const existing = Object.values(job.agent_proposals ?? {}).some((proposal) =>
+        proposal.op_code === opCode &&
+        proposal.action === "highlight_parts" &&
+        (proposal.state === "pending" || proposal.state === "accepted"),
+      );
+      if (existing || operation.highlight_parts?.length) continue;
+      try {
+        if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
+        if (!candidates.length) {
+          throw Object.assign(new Error("本工序没有可用的已安装实体候选"), { code: "NO_INSTALLED_CANDIDATES" });
+        }
+        const prompt = [
+          `工序：${(operation.op_name ?? operation.slice.sheet_name).slice(0, 120)}`,
+          `工序号：${opCode}`,
+          `工艺标准：${(operation.routing?.std ?? "").slice(0, 200)}`,
+          `工艺步骤：${(operation.routing_steps ?? []).slice(0, 20).map((step) => step.slice(0, 200)).join("\n")}`,
+          `备注：${(operation.routing?.notes ?? []).slice(0, 12).map((note) => note.slice(0, 160)).join("\n")}`,
+          `可选的已安装零件：${JSON.stringify(candidates.map((part) => ({
+            part_code: part.part_code,
+            bom_name: part.bom_name.slice(0, 24),
+          })))}`,
+        ].join("\n");
+        if (estimatePromptTokenCount(systemPrompt + prompt) >= 6000) {
+          throw Object.assign(new Error("高亮建议提示超过 6000 token 上限"), { code: "CONTEXT_BUDGET_EXCEEDED" });
+        }
+        let answer: string | undefined;
+        if (options.highlightSuggestionRunner) {
+          answer = await options.highlightSuggestionRunner(systemPrompt, prompt, opCode);
+        } else {
+          const scratchDir = path.join(dataRoot, "agent-runs", job.job_id, "highlight-suggestions");
+          fs.mkdirSync(scratchDir, { recursive: true });
+          const models = await resolveTaskModels("step_chat");
+          const attempts = models.length ? models : [undefined];
+          let lastError: unknown;
+          for (const candidate of attempts) {
+            try {
+              answer = await promptOnce(systemPrompt, prompt, scratchDir, candidate ? {
+                model: candidate.model,
+                modelRuntime: candidate.runtime,
+                ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
+              } : {});
+              break;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (answer === undefined) throw lastError ?? new Error("没有可用的 step_chat 模型");
+        }
+        const parsed = z.object({
+          part_codes: z.array(z.string().trim().min(1)).min(1).max(8),
+          reason: z.string().trim().min(1).max(500),
+        }).strict().safeParse(JSON.parse(answer));
+        if (!parsed.success) throw Object.assign(new Error("模型输出不符合高亮建议 JSON 格式"), { code: "INVALID_SUGGESTION_JSON" });
+        const candidateCodes = new Set(candidates.map((part) => part.part_code));
+        if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
+          throw Object.assign(new Error("模型选择了候选列表之外的零件"), { code: "INVALID_HIGHLIGHT_PARTS" });
+        }
+        const selection = resolveHighlightParts(job, opCode, parsed.data.part_codes, bodies);
+        if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
+        const proposal: AgentProposal = {
+          id: randomUUID(),
+          action: "highlight_parts",
+          op_code: opCode,
+          payload: { parts: selection.parts, reason: parsed.data.reason },
+          summary: `${opCode}：建议高亮 ${selection.parts.map((part) => part.bom_name).join("、")}`.slice(0, 180),
+          state: "pending",
+          at: new Date().toISOString(),
+        };
+        job.agent_proposals ??= {};
+        job.agent_proposals[proposal.id] = proposal;
+        persist(job);
+        proposals.push(proposal);
+      } catch (error) {
+        failures.push({
+          op_code: opCode,
+          code: (error as { code?: string }).code ?? "HIGHLIGHT_SUGGESTION_FAILED",
+          message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        });
+      }
+    }
+    return { proposals, failures };
+  });
+
+  app.post<{
+    Params: { jobId: string };
     Body: { message?: unknown; op_code?: unknown; after_item_id?: unknown };
   }>("/api/v1/jobs/:jobId/agent/stream", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
@@ -2056,6 +2172,51 @@ export async function buildOrchestratorServer(
         updateStoredApprovalPart(job, proposal);
         persist(job);
         return { proposal, scorecard: op.scorecard, quality_flags: op.slice.quality_flags };
+      }
+      if (proposal.action === "highlight_parts") {
+        if (!job.view_plan) {
+          return reply.code(422).send({ error: "VIEW_PLAN_UNAVAILABLE", code: "VIEW_PLAN_UNAVAILABLE" });
+        }
+        const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+        const submittedParts = proposal.payload.parts;
+        const codes = Array.isArray(submittedParts)
+          ? submittedParts.map((part) =>
+              part && typeof part === "object" ? (part as { part_code?: unknown }).part_code : undefined,
+            )
+          : submittedParts;
+        const selection = resolveHighlightParts(job, proposal.op_code, codes, bodies);
+        if (!selection.ok) {
+          return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
+        }
+        if (!bodies) {
+          return reply.code(422).send({ error: "SOLIDCRAFT_EVAL_UNAVAILABLE", code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        }
+        const view = planOperationView(bodies, op.slice, job.view_plan.size, selection.parts);
+        if (!view.highlight.length || !view.callouts.length) {
+          return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
+        }
+        op.highlight_parts = selection.parts;
+        proposal.payload = { ...proposal.payload, parts: selection.parts };
+        op.candidate.callouts = view.callouts;
+        op.candidate.active_bboxes_px = view.active_bboxes_px;
+        op.signoff = undefined;
+        job.view_plan = {
+          ...job.view_plan,
+          views: { ...job.view_plan.views, [proposal.op_code]: view },
+        };
+        delete job.view_pngs[proposal.op_code];
+        job.views = new Map(job.views ?? []);
+        job.views.delete(proposal.op_code);
+        rescore(job);
+        proposal.state = "accepted";
+        updateStoredApprovalPart(job, proposal);
+        appendAudit(job, "highlight_parts_accepted", "engineer", "采纳无物料工位实体高亮", proposal.op_code, {
+          agent_proposal_id: proposal.id,
+          part_codes: selection.parts.map((part) => part.part_code),
+        });
+        persist(job);
+        const renders = startViewRenders(job, job.view_plan, [proposal.op_code]);
+        return { proposal, operation: op, scorecard: op.scorecard, render_pending: renders.has(proposal.op_code) };
       }
       if (op.generation?.state === "queued" || op.generation?.state === "running") {
         return reply.code(409).send({ error: "GENERATION_IN_PROGRESS", code: "GENERATION_IN_PROGRESS" });

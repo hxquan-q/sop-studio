@@ -10,7 +10,7 @@ export type { AgentSseEvent } from "./agentRun";
 
 export interface AgentProposal {
   id: string;
-  action: "revise_instructions" | "regenerate";
+  action: "revise_instructions" | "regenerate" | "highlight_parts";
   op_code: string;
   payload: Record<string, unknown>;
   summary: string;
@@ -109,6 +109,7 @@ export interface StoredOperationState {
   chat: ChatMessage[];
   op_name?: string;
   routing?: OperationRouting;
+  highlight_parts?: Array<{ part_code: string; bom_name: string; occurrences: string[] }>;
 }
 
 /// 作业内容当前的出处：导入模板、内置智能体生成、工程师手改（含采纳的对话修改稿）。
@@ -385,6 +386,10 @@ export interface ApiClient {
   ): Promise<{ job_id: string; operation_count: number }>;
   listJobs(): Promise<{ jobs: JobSummary[] }>;
   getJob(jobId: string): Promise<JobDetail>;
+  suggestHighlights(
+    jobId: string,
+    opCodes?: string[],
+  ): Promise<{ proposals: AgentProposal[]; failures: Array<{ op_code: string; code: string; message: string }> }>;
   applyEcn(
     jobId: string,
     body: { ingest_id: string; new_job_id: string; ecn_code?: string; routing_steps: RoutingStep[] },
@@ -532,6 +537,11 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       call(`/ingest/${encodeURIComponent(ingestId)}/confirm`, { method: "POST", body: JSON.stringify(body) }),
     listJobs: () => call("/jobs"),
     getJob: (jobId) => call(`/jobs/${encodeURIComponent(jobId)}`),
+    suggestHighlights: (jobId, opCodes) =>
+      call(`/jobs/${encodeURIComponent(jobId)}/highlight-suggestions`, {
+        method: "POST",
+        body: JSON.stringify(opCodes ? { op_codes: opCodes } : {}),
+      }),
     applyEcn: (jobId, body) =>
       call(`/jobs/${encodeURIComponent(jobId)}/ecn/apply`, { method: "POST", body: JSON.stringify(body) }),
     patchOperation: (jobId, opCode, patch) =>

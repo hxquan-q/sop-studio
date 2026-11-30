@@ -17,6 +17,9 @@ export function Confirmation({
   const oldText = part.payload.old_instructions_text;
   const newText = part.payload.instructions_text;
   const canShowDiff = typeof oldText === "string" || typeof newText === "string";
+  const highlightParts = part.action === "highlight_parts" && Array.isArray(part.payload.parts)
+    ? part.payload.parts.filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object")
+    : [];
 
   return (
     <section className="agent-run-confirmation" aria-label="Agent 建议审批">
@@ -27,7 +30,21 @@ export function Confirmation({
         </span>
       </div>
       {part.error ? <p className="agent-run-confirmation-error" role="status">{part.error}</p> : null}
-      {canShowDiff ? (
+      {part.action === "highlight_parts" ? (
+        <>
+          <ul className="agent-run-highlight-parts">
+            {highlightParts.map((highlight, index) => {
+              const partCode = typeof highlight.part_code === "string" ? highlight.part_code : "未知编码";
+              const name = typeof highlight.bom_name === "string" ? highlight.bom_name : "未命名零件";
+              const bodyCount = Array.isArray(highlight.occurrences) ? highlight.occurrences.length : 0;
+              return <li key={`${partCode}-${index}`}><span className="mono">{partCode}</span> · {name} · {bodyCount} 个实体</li>;
+            })}
+          </ul>
+          <p className="agent-run-confirmation-reason">
+            {typeof part.payload.reason === "string" ? part.payload.reason : part.summary}
+          </p>
+        </>
+      ) : canShowDiff ? (
         <div className="agent-run-confirmation-diff">
           <div>
             <span>原作业内容</span>
