@@ -1,6 +1,6 @@
 import { Spinner } from "@raystack/apsara";
 import { CircleCheck, Download, Image, Layers, MessageSquare, Network, Settings, type LucideIcon } from "lucide-react";
-import { Suspense, lazy, useEffect } from "react";
+import { Component, Suspense, lazy, useEffect, type ReactNode } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { isGenerating } from "./components/opStatus";
 import { translateError } from "./lib/messages";
@@ -15,6 +15,25 @@ const GraphView = lazy(() => import("./views/GraphView").then((m) => ({ default:
 const StudioView = lazy(() => import("./views/StudioView").then((m) => ({ default: m.StudioView })));
 
 const GENERATION_POLL_MS = 3000;
+
+class RouteErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="status-panel status-danger route-error" role="alert">
+        <span>页面资源加载失败</span>
+        <button type="button" className="error-dismiss" onClick={() => window.location.reload()}>重新加载</button>
+      </div>
+    );
+  }
+}
+
 
 function JobSummary() {
   const job = useWorkbenchStore((s) => s.job);
@@ -138,6 +157,7 @@ export function AppShell() {
           </div>
         ) : null}
         <main className="content">
+          <RouteErrorBoundary>
           <Suspense fallback={<div className="route-loading"><Spinner size={3} /></div>}>
           <Routes>
             <Route path="/ingest" element={<IngestView />} />
@@ -152,6 +172,7 @@ export function AppShell() {
             <Route path="*" element={<IngestView />} />
           </Routes>
           </Suspense>
+          </RouteErrorBoundary>
         </main>
       </div>
     </div>
