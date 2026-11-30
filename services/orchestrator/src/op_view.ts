@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
+import { formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
 
 const execFileAsync = promisify(execFile);
 
@@ -43,9 +43,10 @@ export interface OperationView {
 const ISO_YAW = -Math.PI / 4;
 const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
+const MAX_PROCESS_CALLOUTS = 20;
+const CALLOUT_CLUSTER_RADIUS_PX = 24;
 const BOX_W = 152;
 const BOX_H = 36;
-const BOX_PITCH = 70;
 const BOX_LEFT = 24;
 const MODEL_LEFT = 200;
 const MARGIN = 24;
@@ -104,13 +105,6 @@ function center(box: { min: Vec3; max: Vec3 }): Vec3 {
   return [(box.min[0] + box.max[0]) / 2, (box.min[1] + box.max[1]) / 2, (box.min[2] + box.max[2]) / 2];
 }
 
-function permutations(n: number): number[][] {
-  if (n <= 1) return [[...Array(n).keys()]];
-  return permutations(n - 1).flatMap((perm) =>
-    Array.from({ length: n }, (_, i) => [...perm.slice(0, i), n - 1, ...perm.slice(i)]),
-  );
-}
-
 function calloutLabel(bomName: string, suffix = ""): string {
   const name = Array.from(bomName.trim());
   const suffixLength = Array.from(suffix).length;
@@ -128,13 +122,20 @@ export function planOperationView(
   [width, height]: [number, number],
   highlightParts?: HighlightPart[],
 ): OperationView {
+  const processOnly = slice.active_parts.length === 0;
   const plannedParts = slice.active_parts.length > 0
     ? slice.active_parts.map((part) => ({
+        part_code: part.part_code,
+        bom_name: part.bom_name,
         occurrences: part.occurrences,
+        anchors_mm: [] as Vec3[],
         label: calloutLabel(part.bom_name, `×${formatBomQty(part.station_qty ?? part.bom_qty)}`),
       }))
     : (highlightParts ?? []).map((part) => ({
+        part_code: part.part_code,
+        bom_name: part.bom_name,
         occurrences: part.occurrences,
+        anchors_mm: part.anchors_mm ?? [],
         label: calloutLabel(part.bom_name),
       }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
@@ -146,11 +147,16 @@ export function planOperationView(
   const highlight = [...new Set(partBodies.flat())];
   const lit = new Set(highlight);
   const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
+  const bodyTargets = highlight.map((name) => center(boxes.get(name)!));
+  const anchorTargets = processOnly ? plannedParts.flatMap((part) => part.anchors_mm) : [];
+  const hasTargets = bodyTargets.length > 0 || anchorTargets.length > 0;
 
   const whole = screenExtent([...boxes.values()].flatMap(corners), right, up);
-  const focusPoints = highlight.length ? highlight.flatMap((name) => corners(boxes.get(name)!)) : [...boxes.values()].flatMap(corners);
+  const focusPoints = hasTargets
+    ? [...highlight.flatMap((name) => corners(boxes.get(name)!)), ...anchorTargets]
+    : [...boxes.values()].flatMap(corners);
   const focus = screenExtent(focusPoints, right, up);
-  const region: Rect = highlight.length
+  const region: Rect = hasTargets
     ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
     : [MARGIN, MARGIN, width - MARGIN, height - MARGIN];
   const regionW = region[2] - region[0];
@@ -158,7 +164,9 @@ export function planOperationView(
   const fit = (e: typeof whole) => Math.min(regionW / Math.max(e.rMax - e.rMin, 1e-6), regionH / Math.max(e.uMax - e.uMin, 1e-6));
   const scale = Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
 
-  const focusCenter3d = focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3);
+  const focusCenter3d = focusPoints.length
+    ? focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3)
+    : [0, 0, 0] as Vec3;
   const targetR = (focus.rMin + focus.rMax) / 2 - ((region[0] + region[2]) / 2 - width / 2) / scale;
   const targetU = (focus.uMin + focus.uMax) / 2 - (height / 2 - (region[1] + region[3]) / 2) / scale;
   const target = add(add(add([0, 0, 0], forward, dot(focusCenter3d, forward)), right, targetR), up, targetU);
@@ -168,33 +176,73 @@ export function planOperationView(
   ];
   const camera: OrbitCamera = { target, yaw: ISO_YAW, pitch: ISO_PITCH, distance: height / (0.8 * scale) };
 
-  // 多个物料可能对应同一实体；同一点引出两条引线会被 G4 判为交叉，只标第一项。
-  const anchors: Array<{ label: string; anchor: [number, number] }> = [];
-  const calloutLimit = slice.active_parts.length === 0 && highlightParts?.length ? 8 : MAX_CALLOUTS;
-  plannedParts.forEach((part, idx) => {
-    const first = partBodies[idx]![0];
-    if (!first || anchors.length >= calloutLimit) return;
-    const [x, y] = project(center(boxes.get(first)!));
-    if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-    anchors.push({ label: part.label, anchor: [Math.round(x), Math.round(y)] });
-  });
-  anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
-  const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
-  const slots: Rect[] = anchors.map((_, i) => [BOX_LEFT, top + i * BOX_PITCH, BOX_LEFT + BOX_W, top + i * BOX_PITCH + BOX_H]);
-  const build = (order: number[]): CalloutPlacementDto[] =>
-    anchors.map(({ label, anchor }, i) => ({
-      id: `callout_${i + 1}`,
-      label,
-      anchor_px: anchor,
-      box_rect_px: slots[order[i]!]!,
-      visible: true,
-    }));
-  let callouts = build(anchors.map((_, i) => i));
-  if (countSegmentCrossings(callouts) > 0) {
-    callouts = permutations(anchors.length)
-      .map(build)
-      .reduce((best, next) => (countSegmentCrossings(next) < countSegmentCrossings(best) ? next : best));
+  const anchors: Array<{ partIndex: number; label: string; anchor: [number, number]; count: number }> = [];
+  if (processOnly) {
+    plannedParts.forEach((part, partIndex) => {
+      const points = [
+        ...partBodies[partIndex]!.map((name) => center(boxes.get(name)!)),
+        ...part.anchors_mm,
+      ];
+      for (const point of points) {
+        const projected = project(point);
+        const cluster = anchors.find((item) =>
+          item.partIndex === partIndex &&
+          Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < CALLOUT_CLUSTER_RADIUS_PX,
+        );
+        if (cluster) {
+          const count = cluster.count + 1;
+          cluster.anchor = [
+            (cluster.anchor[0] * cluster.count + projected[0]) / count,
+            (cluster.anchor[1] * cluster.count + projected[1]) / count,
+          ];
+          cluster.count = count;
+        } else {
+          anchors.push({ partIndex, label: part.label, anchor: projected, count: 1 });
+        }
+      }
+    });
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0] || a.partIndex - b.partIndex);
+    anchors.splice(MAX_PROCESS_CALLOUTS);
+    anchors.forEach((item, index) => {
+      item.label = calloutLabel(`${index + 1} ${plannedParts[item.partIndex]!.bom_name}`);
+      item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
+    });
+  } else {
+    plannedParts.forEach((part, idx) => {
+      const first = partBodies[idx]![0];
+      if (!first || anchors.length >= MAX_CALLOUTS) return;
+      const [x, y] = project(center(boxes.get(first)!));
+      if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
+      anchors.push({ partIndex: idx, label: part.label, anchor: [Math.round(x), Math.round(y)], count: 1 });
+    });
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
+  const availableHeight = Math.max(BOX_H, height - MARGIN * 2);
+  let boxHeight: number;
+  let pitch: number;
+  let top: number;
+  if (processOnly && anchors.length > 0) {
+    const anchorYs = anchors.map((item) => item.anchor[1]);
+    const desiredPitch = anchors.length > 1
+      ? (Math.max(...anchorYs) - Math.min(...anchorYs)) / (anchors.length - 1)
+      : BOX_H;
+    boxHeight = anchors.length > 1 ? Math.min(BOX_H, Math.max(12, desiredPitch - 1)) : BOX_H;
+    pitch = anchors.length > 1 ? Math.max(boxHeight + 1, desiredPitch) : 0;
+    const railHeight = boxHeight + pitch * Math.max(anchors.length - 1, 0);
+    top = Math.max(MARGIN, Math.min(Math.min(...anchorYs) - boxHeight / 2, height - MARGIN - railHeight));
+  } else {
+    const gap = anchors.length > 1 ? Math.min(6, availableHeight / (anchors.length * 3)) : 0;
+    boxHeight = Math.min(BOX_H, (availableHeight - gap * Math.max(anchors.length - 1, 0)) / Math.max(anchors.length, 1));
+    pitch = boxHeight + gap;
+    top = Math.max(MARGIN, (height - (boxHeight * anchors.length + gap * Math.max(anchors.length - 1, 0))) / 2);
+  }
+  const callouts: CalloutPlacementDto[] = anchors.map(({ label, anchor }, index) => ({
+    id: `callout_${index + 1}`,
+    label,
+    anchor_px: anchor,
+    box_rect_px: [BOX_LEFT, Math.round(top + index * pitch), BOX_LEFT + BOX_W, Math.round(top + index * pitch + boxHeight)],
+    visible: true,
+  }));
 
   const active_bboxes_px: Rect[] = [];
   if (highlight.length) {
@@ -226,7 +274,9 @@ export async function renderOperationView(
         ...(view.context.length
           ? [{ command: "appearance.assign", params: { bodies: view.context, color: "#b8c0ca", opacity: 0.3 } }]
           : []),
-        { command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } },
+        ...(view.highlight.length
+          ? [{ command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } }]
+          : []),
       ],
     }),
   );
@@ -264,7 +314,7 @@ export function renderOperationViews(
   fs.mkdirSync(outDir, { recursive: true });
   const renders = new Map<string, Promise<string>>();
   for (const [opCode, view] of views) {
-    if (!view.highlight.length) continue;
+    if (!view.highlight.length && !view.callouts.length) continue;
     const fileCode = createHash("sha256").update(opCode).digest("hex").slice(0, 16);
     const outPng = path.join(outDir, `${fileCode}.png`);
     const render = acquireRenderSlot()

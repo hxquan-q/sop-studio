@@ -39,7 +39,47 @@ describe("planOperationView", () => {
     expect(view.highlight).toEqual(["Screw_1"]);
     expect(view.context).toEqual(["Housing"]);
     expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("调谐螺杆");
+    expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
+    expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("clusters synthesized anchors and emits callouts without coloring a body", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "SCREW",
+        bom_name: "调谐螺杆",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0], [1, 0, 0]],
+      }],
+    );
+
+    expect(view.highlight).toEqual([]);
+    expect(view.callouts).toHaveLength(1);
+    expect(view.callouts[0]?.label).toBe("1 调谐螺杆");
+    expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("numbers up to 20 occurrence clusters on one zero-crossing rail", () => {
+    const bodies = Array.from({ length: 20 }, (_, index) => ({
+      name: `tap-${index + 1}`,
+      bbox: {
+        min: [0, index * 100, 0] as [number, number, number],
+        max: [1, index * 100 + 1, 1] as [number, number, number],
+      },
+    }));
+    const view = planOperationView(
+      bodies,
+      { active_parts: [], historical_occurrences: bodies.map((body) => body.name) },
+      [800, 600],
+      [{ part_code: "TAPS", bom_name: "抽头片", occurrences: bodies.map((body) => body.name) }],
+    );
+
+    expect(view.callouts).toHaveLength(20);
+    expect(view.callouts[0]?.label).toMatch(/^1 /);
+    expect(view.callouts[19]?.label).toMatch(/^20 /);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
@@ -73,7 +113,7 @@ describe("planOperationView", () => {
       [{ part_code: "P1", bom_name: "外壳零件名称非常长", occurrences: ["Housing"] }],
     );
 
-    expect(view.callouts[0]?.label).toBe("外壳零件名称非…");
+    expect(view.callouts[0]?.label).toMatch(/^1 /);
     expect(Array.from(view.callouts[0]!.label)).toHaveLength(8);
   });
 });
