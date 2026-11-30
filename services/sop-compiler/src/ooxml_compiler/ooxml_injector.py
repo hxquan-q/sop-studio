@@ -11,7 +11,7 @@ from typing import Any
 import zipfile
 from lxml import etree
 
-from .callout_solver import PlacedCallout, segments_intersect
+from .callout_solver import PlacedCallout, compute_callout_adj, segments_intersect
 
 EMU_PER_PX = 9525  # 1 px @ 96 DPI = 9,525 EMU
 ELLIPSE_STROKE_EMU = 28575  # 2.25 pt = 28,575 EMU
@@ -216,6 +216,13 @@ def _build_grp_sp_anchor(
         by_emu = int(round(by1 * EMU_PER_PX))
         bw_emu = max(int(round((bx2 - bx1) * EMU_PER_PX)), EMU_PER_PX * 24)
         bh_emu = max(int(round((by2 - by1) * EMU_PER_PX)), EMU_PER_PX * 16)
+        final_box = (
+            bx_emu / EMU_PER_PX,
+            by_emu / EMU_PER_PX,
+            (bx_emu + bw_emu) / EMU_PER_PX,
+            (by_emu + bh_emu) / EMU_PER_PX,
+        )
+        adj1, adj2 = compute_callout_adj(c.tip_px, final_box)
 
         sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
         nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
@@ -235,8 +242,8 @@ def _build_grp_sp_anchor(
 
         prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="wedgeRoundRectCallout")
         av_lst = etree.SubElement(prst, f"{{{a}}}avLst")
-        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj1", fmla=f"val {c.adj1}")
-        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj2", fmla=f"val {c.adj2}")
+        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj1", fmla=f"val {adj1}")
+        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj2", fmla=f"val {adj2}")
 
         fill = etree.SubElement(sp_pr, f"{{{a}}}solidFill")
         etree.SubElement(fill, f"{{{a}}}srgbClr", val="FFFFFF")
