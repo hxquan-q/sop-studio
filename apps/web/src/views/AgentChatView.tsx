@@ -9,7 +9,7 @@ import {
   Select,
   Spinner,
 } from "@raystack/apsara";
-import { Bot, ChevronLeft, ChevronRight, Paperclip } from "lucide-react";
+import { Bot, Check, ChevronLeft, ChevronRight, Paperclip, Send, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import type { IngestUpload } from "../lib/api";
 import { parseCommand } from "../lib/agentCommands";
@@ -33,8 +33,9 @@ import { BlurFade } from "../components/ui/blur-fade";
 import { BorderBeam } from "../components/ui/border-beam";
 import { DotPattern } from "../components/ui/dot-pattern";
 import { NumberTicker } from "../components/ui/number-ticker";
-import { ShinyText } from "../components/ui/shiny-text";
-import { SpotlightCard } from "../components/ui/spotlight-card";
+import ShinyText from "../components/ui/shiny-text";
+import { ShimmerButton } from "../components/ui/shimmer-button";
+import SpotlightCard from "../components/ui/spotlight-card";
 
 const STAGE_STATE_LABEL: Record<StageStatus["state"], string> = {
   pending: "待开始",
@@ -74,42 +75,49 @@ function StageProgress({ active, statuses, job, ingest, attachments, open, onTog
   return (
     <aside className={`agent-chat-workspace${open ? "" : " is-collapsed"}`} aria-label="工作区">
       <div className="agent-chat-workspace-head">
-        <strong>{open ? "工作区" : "工作区"}</strong>
+        {open ? <strong>工作区</strong> : null}
         <IconButton size={2} aria-label={open ? "收起工作区" : "展开工作区"} onClick={onToggle}>
           {open ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
         </IconButton>
       </div>
       {open ? <div className="agent-chat-workspace-body">
         <div className="agent-chat-stage-progress" aria-label="SOP 流程">
-          {STAGE_ORDER.map((stage) => {
+          {STAGE_ORDER.map((stage, index) => {
             const isAgent = STAGE_OWNER[stage] === "agent";
             const status = statuses[stage];
             return (
               <div className="agent-chat-stage" data-current={stage === active || undefined} data-state={status.state} aria-current={stage === active ? "step" : undefined} key={stage}>
-                <div className="agent-chat-stage-heading">
-                  <span className="agent-chat-stage-dot" aria-label={STAGE_STATE_LABEL[status.state]} role="img" />
-                  <span className="agent-chat-stage-label">{STAGE_LABEL[stage]}</span>
+                <div className="agent-chat-stage-rail">
+                  <span className="agent-chat-stage-dot" aria-label={STAGE_STATE_LABEL[status.state]} role="img">
+                    {status.state === "done" ? <Check size={13} aria-hidden="true" /> :
+                      status.state === "failed" ? <X size={13} aria-hidden="true" /> :
+                        status.state === "running" ? <Spinner size={1} aria-label="进行中" /> : index + 1}
+                  </span>
+                  {index < STAGE_ORDER.length - 1 ? <span className="agent-chat-stage-connector" aria-hidden="true" /> : null}
                 </div>
-                <Chip size="small" variant="filled" color={isAgent ? "accent" : "neutral"}>{isAgent ? "Agent" : "人工"}</Chip>
+                <div className="agent-chat-stage-details">
+                  <span className="agent-chat-stage-label">{STAGE_LABEL[stage]}</span>
+                  <Chip size="small" variant="filled" color={isAgent ? "accent" : "neutral"}>{isAgent ? "Agent" : "人工"}</Chip>
+                </div>
               </div>
             );
           })}
         </div>
         <div className="agent-chat-metrics">
-          <div><span>BOM 行</span><NumberTicker value={ingest?.bom_rows.length ?? 0} /></div>
-          <div><span>路由工序</span><NumberTicker value={ingest?.routing_steps.length ?? operations.length} /></div>
-          <div><span>操作数</span><NumberTicker value={operations.length} /></div>
-          <div><span>签署</span><NumberTicker value={signed} /></div>
-          <div><span>阻塞</span><NumberTicker value={job?.blockers.length ?? 0} /></div>
+          <div><span>BOM 行</span><NumberTicker className="agent-chat-metric-value" value={ingest?.bom_rows.length ?? 0} /></div>
+          <div><span>路由工序</span><NumberTicker className="agent-chat-metric-value" value={ingest?.routing_steps.length ?? operations.length} /></div>
+          <div><span>操作数</span><NumberTicker className="agent-chat-metric-value" value={operations.length} /></div>
+          <div><span>签署</span><NumberTicker className="agent-chat-metric-value" value={signed} /></div>
+          <div><span>阻塞</span><NumberTicker className="agent-chat-metric-value" value={job?.blockers.length ?? 0} /></div>
         </div>
         {running ? <p className="agent-chat-working"><AnimatedShinyText>Agent 思考中…</AnimatedShinyText></p> : null}
         <div className="agent-chat-rings">
-          <div><AnimatedCircularProgressBar value={generated} max={operations.length} label="生成进度" /><span>生成</span></div>
-          <div><AnimatedCircularProgressBar value={signed} max={operations.length} label="签署进度" /><span>签署</span></div>
+          <div><AnimatedCircularProgressBar className="size-14 agent-chat-progress-ring" ariaLabel="生成进度" gaugePrimaryColor="var(--sop-accent)" gaugeSecondaryColor="var(--sop-line)" value={generated} max={operations.length} /><span>生成 {generated}/{operations.length}</span></div>
+          <div><AnimatedCircularProgressBar className="size-14 agent-chat-progress-ring" ariaLabel="签署进度" gaugePrimaryColor="var(--sop-accent)" gaugeSecondaryColor="var(--sop-line)" value={signed} max={operations.length} /><span>签署 {signed}/{operations.length}</span></div>
         </div>
         <div className="agent-chat-workspace-files"><strong>文件与槽位</strong>{FILE_SLOTS.map((slot) => {
           const attachment = attachments.find((file) => file.slot === slot.key);
-          return <div key={slot.key}><span>{slot.label}</span><span>{attachment?.file.name ?? (ingest ? "已摄取" : "待添加")}</span></div>;
+          return <div key={slot.key}><span>{slot.label}</span><span className="agent-chat-workspace-file-name">{attachment?.file.name ?? (ingest ? "已摄取" : "待添加")}</span></div>;
         })}</div>
       </div> : null}
     </aside>
@@ -136,6 +144,7 @@ function StageReasoning({ item, ingestId, ingest, uploading }: {
       <Reasoning streaming={active}>
         <Reasoning.Trigger>{active ? "正在解析" : title}</Reasoning.Trigger>
         <Reasoning.Content>
+          <AnimatedList className="agent-chat-step-list" delay={120}>
           <Reasoning.Step label="BOM 行">
             {ingest ? `${ingest.bom_rows.length} 行` : "等待解析"}
             {ingest?.stages.bom.state === "error" ? ` · ${ingest.stages.bom.error ?? "解析失败"}` : ""}
@@ -149,8 +158,9 @@ function StageReasoning({ item, ingestId, ingest, uploading }: {
               ? "完成"
               : ingest?.stages.model.state === "error"
                 ? ingest.stages.model.error ?? "解析失败"
-                : "处理中"}
+                : ingest?.stages.model.state === "running" ? "正在解析" : "等待解析"}
           </Reasoning.Step>
+          </AnimatedList>
         </Reasoning.Content>
       </Reasoning>
     </div>
@@ -163,13 +173,17 @@ function TranscriptMessage({ item, entry }: {
 }) {
   if (item.kind === "welcome") {
     return (
-      <Message.Bubble>
+      <Message.Bubble variant="ghost">
         我在等 STP、BOM 和工艺路线文件。附上文件后即可开始。
       </Message.Bubble>
     );
   }
   if (item.kind !== "text" || !entry) return null;
-  return <Message.Bubble>{entry.text}</Message.Bubble>;
+  return (
+    <Message.Bubble variant={item.role === "agent" ? "ghost" : "solid"} color={item.role === "user" ? "accent" : "neutral"}>
+      {entry.text}
+    </Message.Bubble>
+  );
 }
 
 function AgentCardContent({
@@ -322,6 +336,29 @@ export function AgentChatView() {
   ]);
   const transcriptById = useMemo(() => new Map(pipeline.transcript.map((entry) => [entry.id, entry])), [pipeline.transcript]);
   const firstReviewItem = items.find((item) => item.kind === "review_card");
+  const nextUnsignedReviewItem = items.find((item) => {
+    if (item.kind !== "review_card") return false;
+    const operation = job?.operations.find((entry) => item.id === `review:${entry.slice.op_code}`);
+    return !operation?.signoff?.process_engineer || !operation.signoff.quality_engineer;
+  });
+  const parseRunning = pipeline.uploading || (pipeline.ingestId !== null && pipeline.ingest === null) ||
+    pipeline.ingest?.stages.bom.state === "running" ||
+    pipeline.ingest?.stages.routing.state === "running" ||
+    pipeline.ingest?.stages.model.state === "running";
+  const activeGeneration = job?.operations.find((operation) => operation.generation?.state === "running") ??
+    job?.operations.find((operation) => operation.generation?.state === "queued");
+  const runningItemId = parseRunning
+    ? items.find((item) => item.kind === "parse")?.id
+    : activeGeneration ? `generate:${activeGeneration.slice.op_code}` : undefined;
+  const waitingItemId = !pipeline.ingestId && !pipeline.ingest
+    ? items.find((item) => item.kind === "import_card")?.id
+    : activeStage === "human_confirm"
+      ? items.find((item) => item.kind === "assign_card")?.id
+      : activeStage === "human_review"
+        ? nextUnsignedReviewItem?.id
+        : activeStage === "release"
+          ? items.find((item) => item.kind === "release_card")?.id
+          : undefined;
 
   useEffect(() => {
     void refreshJobs();
@@ -539,11 +576,16 @@ export function AgentChatView() {
           <Reasoning streaming={Boolean(generating)}>
             <Reasoning.Trigger>{generating ? "Agent 正在生成" : "作业内容"}</Reasoning.Trigger>
             <Reasoning.Content>
+              <AnimatedList className="agent-chat-generation-steps" delay={100}>
               <Reasoning.Step label={operation.op_name ?? opCode}>
+                {operation.generation?.state === "done" ? "生成完成" : `Agent ${operation.generation?.state ?? "正在准备"}`}
+              </Reasoning.Step>
+              <Reasoning.Step label="实时草稿">
                 <pre className="agent-chat-draft">
                   {generationDrafts[opCode] ?? operation.candidate.instructions_text}
                 </pre>
               </Reasoning.Step>
+              </AnimatedList>
             </Reasoning.Content>
           </Reasoning>
         </div>
@@ -574,16 +616,8 @@ export function AgentChatView() {
       );
     }
 
-    const running = item.kind === "parse"
-      ? pipeline.uploading || pipeline.ingest?.stages.bom.state === "running" ||
-        pipeline.ingest?.stages.routing.state === "running" || pipeline.ingest?.stages.model.state === "running"
-      : item.kind === "generate_op" && ["queued", "running"].includes(
-        job?.operations.find((op) => op.slice.op_code === item.id.slice("generate:".length))?.generation?.state ?? "",
-      );
-    const waiting = item.kind === "import_card" ||
-      (item.kind === "assign_card" && activeStage === "human_confirm") ||
-      (item.kind === "review_card" && activeStage === "human_review" && item.id === firstReviewItem?.id) ||
-      (item.kind === "release_card" && activeStage === "release");
+    const running = item.id === runningItemId;
+    const waiting = item.id === waitingItemId;
 
     return (
       <Chat.Item
@@ -609,7 +643,7 @@ export function AgentChatView() {
             {running ? <div className="agent-chat-working"><AnimatedShinyText>Agent 思考中…</AnimatedShinyText></div> : null}
             <div className={`agent-chat-card-layer${waiting || running ? " has-beam" : ""}`}>
               {body}
-              {waiting || running ? <BorderBeam duration={0.35} /> : null}
+              {waiting || running ? <BorderBeam duration={6} /> : null}
             </div>
           </Message.Content>
         </Message>
@@ -631,6 +665,7 @@ export function AgentChatView() {
       onDrop={(event: DragEvent<HTMLDivElement>) => {
         event.preventDefault();
         setDragging(false);
+        if ((event.target as Element).closest("[data-agent-file-upload]")) return;
         addFiles(Array.from(event.dataTransfer.files));
       }}
     >
@@ -662,6 +697,9 @@ export function AgentChatView() {
               {pipeline.ingest ? <span className="text-muted">BOM {pipeline.ingest.bom_version}</span> : null}
             </div>
           ) : null}
+          {jobs.length === 0 && !pipeline.ingestId && !pipeline.uploading ? (
+            <p className="agent-chat-empty-jobs">暂无作业</p>
+          ) : null}
           {jobs.map((entry) => (
             <button
               className="agent-chat-job-item"
@@ -674,10 +712,11 @@ export function AgentChatView() {
                 void loadJob(entry.job_id);
               }}
             >
+              <span className="agent-chat-job-status" data-blocked={entry.blocker_count > 0 || undefined} aria-hidden="true" />
               <span className="agent-chat-job-id">{entry.job_id}</span>
               <span className="agent-chat-job-meta">
                 <span>BOM {entry.bom_version}</span>
-              <Badge size="small" variant={entry.blocker_count > 0 ? "danger" : "success"}>
+                <Badge size="small" variant={entry.blocker_count > 0 ? "danger" : "success"}>
                   <NumberTicker value={entry.blocker_count} />
                 </Badge>
               </span>
@@ -688,7 +727,6 @@ export function AgentChatView() {
       <main className="agent-chat-main">
         <DotPattern />
         <Chat className="agent-chat-thread">
-          <Chat.Separator>Agent 工作流</Chat.Separator>
           <Chat.Messages className="agent-chat-messages" aria-label="Agent 对话" autoScroll>
             {items.map(renderItem)}
             <Chat.JumpButton className="agent-chat-jump">跳到最新</Chat.JumpButton>
@@ -756,9 +794,10 @@ export function AgentChatView() {
                     event.target.value = "";
                   }}
                 />
-                <PromptInput.Submit aria-label="发送" disabled={sending}>
+                <ShimmerButton type="submit" aria-label="发送" disabled={sending}>
+                  <Send size={14} aria-hidden="true" />
                   发送
-                </PromptInput.Submit>
+                </ShimmerButton>
               </PromptInput.Footer>
             </PromptInput>
           </Chat.Composer>

@@ -11,28 +11,19 @@
   --color-text: var(--sop-ink);
   --radius-panel: var(--sop-radius);
   --font-sans: var(--sop-font);
+  --animate-shimmer-slide: shimmer-slide var(--speed) ease-in-out infinite alternate;
+  --animate-spin-around: spin-around calc(var(--speed) * 2) infinite linear;
+  --animate-shiny-text: shiny-text 2s linear infinite;
 }
 
-@keyframes ui-shimmer {
-  100% { transform: translateX(100%); }
+@keyframes shimmer-slide {
+  to { transform: translate(calc(100cqw - 100%), 0); }
 }
 
-@keyframes ui-shine {
-  to { background-position: 200% center; }
-}
-
-@keyframes ui-spin {
+@keyframes spin-around {
   to { transform: rotate(360deg); }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .motion-safe\:animate-shimmer,
-  .motion-safe\:animate-shine,
-  .motion-safe\:animate-spin {
-    animation: none !important;
-  }
+@keyframes shiny-text {
+  to { background-position: 200% center; }
 }
-
-.animate-shimmer { animation: ui-shimmer 0.35s ease-out infinite; }
-.animate-shine { animation: ui-shine 0.35s linear infinite; }
-.animate-spin { animation: ui-spin 0.35s linear infinite; }

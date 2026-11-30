@@ -1,16 +1,88 @@
-// Source: https://magicui.design/r/number-ticker.json — MIT (Magic UI).
-import { useEffect, useRef } from "react";
-import { useMotionValue, useReducedMotion, useSpring } from "motion/react";
-import { cn } from "../../lib/utils";
+// Source: https://magicui.design/r/number-ticker.json | MIT (Magic UI).
+"use client"
 
-export function NumberTicker({ value, className }: { value: number; className?: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const reduce = useReducedMotion();
-  const motionValue = useMotionValue(value);
-  const spring = useSpring(motionValue, { damping: 30, stiffness: 140 });
-  useEffect(() => { if (!reduce) motionValue.set(value); }, [motionValue, reduce, value]);
-  useEffect(() => spring.on("change", (latest) => {
-    if (ref.current) ref.current.textContent = Math.round(latest).toLocaleString();
-  }), [spring]);
-  return <span ref={ref} className={cn("tabular-nums", className)} aria-label={String(value)}>{value}</span>;
+import { useEffect, useRef, type ComponentPropsWithoutRef } from "react"
+import { useInView, useMotionValue, useReducedMotion, useSpring } from "motion/react"
+
+import { cn } from "../../lib/utils"
+
+interface NumberTickerProps extends ComponentPropsWithoutRef<"span"> {
+  value: number
+  startValue?: number
+  direction?: "up" | "down"
+  delay?: number
+  decimalPlaces?: number
+}
+
+export function NumberTicker({
+  value,
+  startValue = 0,
+  direction = "up",
+  delay = 0,
+  className,
+  decimalPlaces = 0,
+  ...props
+}: NumberTickerProps) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const reduce = useReducedMotion()
+  const motionValue = useMotionValue(direction === "down" ? value : startValue)
+  const springValue = useSpring(motionValue, {
+    damping: 60,
+    stiffness: 100,
+  })
+  const isInView = useInView(ref, { once: true, margin: "0px" })
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    if (isInView && !reduce) {
+      timer = setTimeout(() => {
+        motionValue.set(direction === "down" ? startValue : value)
+      }, delay * 1000)
+    }
+
+    return () => {
+      if (timer !== null) {
+        clearTimeout(timer)
+      }
+    }
+  }, [motionValue, isInView, delay, value, direction, startValue, reduce])
+
+  useEffect(
+    () =>
+      springValue.on("change", (latest) => {
+        if (ref.current) {
+          ref.current.textContent = Intl.NumberFormat("en-US", {
+            minimumFractionDigits: decimalPlaces,
+            maximumFractionDigits: decimalPlaces,
+          }).format(Number(latest.toFixed(decimalPlaces)))
+        }
+      }),
+    [springValue, decimalPlaces]
+  )
+
+  if (reduce) {
+    const finalValue = direction === "down" ? startValue : value
+    return (
+      <span className={cn("inline-block tracking-wider text-text tabular-nums", className)} {...props}>
+        {Intl.NumberFormat("en-US", {
+          minimumFractionDigits: decimalPlaces,
+          maximumFractionDigits: decimalPlaces,
+        }).format(finalValue)}
+      </span>
+    )
+  }
+
+  return (
+    <span
+      ref={ref}
+      className={cn(
+        "inline-block tracking-wider text-text tabular-nums",
+        className
+      )}
+      {...props}
+    >
+      {startValue}
+    </span>
+  )
 }

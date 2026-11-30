@@ -1,34 +1,86 @@
-// Source: https://magicui.design/r/animated-list.json — MIT (Magic UI), adapted for short transitions.
-import { AnimatePresence, motion, useReducedMotion, type MotionProps } from "motion/react";
-import { Children, useEffect, useMemo, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
-import { cn } from "../../lib/utils";
+// Source: https://magicui.design/r/animated-list.json | MIT (Magic UI).
+"use client"
 
-export function AnimatedListItem({ children }: { children: ReactNode }) {
-  const reduce = useReducedMotion();
-  const animation: MotionProps = {
-    initial: reduce ? false : { opacity: 0, y: 5 },
-    animate: { opacity: 1, y: 0 },
-    exit: { opacity: 0, y: -5 },
-    transition: { duration: reduce ? 0 : 0.25, ease: "easeOut" },
-  };
-  return <motion.div {...animation} layout>{children}</motion.div>;
-}
+import React, {
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentPropsWithoutRef,
+} from "react"
+import { AnimatePresence, motion, useReducedMotion, type MotionProps } from "motion/react"
 
-export function AnimatedList({ children, className, delay = 250, ...props }: ComponentPropsWithoutRef<"div"> & { children: ReactNode; delay?: number }) {
-  const childrenArray = useMemo(() => Children.toArray(children), [children]);
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    if (count >= childrenArray.length) return;
-    const timer = window.setTimeout(() => setCount((value) => value + 1), delay);
-    return () => window.clearTimeout(timer);
-  }, [count, childrenArray.length, delay]);
+import { cn } from "../../lib/utils"
+
+export function AnimatedListItem({ children }: { children: React.ReactNode }) {
+  const reduce = useReducedMotion()
+  const animations: MotionProps = {
+    initial: reduce ? false : { scale: 0, opacity: 0 },
+    animate: { scale: 1, opacity: 1, originY: 0 },
+    exit: reduce ? undefined : { scale: 0, opacity: 0 },
+    transition: { type: "tween", duration: reduce ? 0 : 0.35, ease: "easeOut" },
+  }
+
   return (
-    <div className={cn("flex flex-col gap-2", className)} {...props}>
-      <AnimatePresence initial={false}>
-        {childrenArray.slice(0, count).map((child, index) => (
-          <AnimatedListItem key={index}>{child}</AnimatedListItem>
-        ))}
-      </AnimatePresence>
-    </div>
-  );
+    <motion.div {...animations} layout className="mx-auto w-full">
+      {children}
+    </motion.div>
+  )
 }
+
+export interface AnimatedListProps extends ComponentPropsWithoutRef<"div"> {
+  children: React.ReactNode
+  delay?: number
+}
+
+export const AnimatedList = React.memo(
+  ({ children, className, delay = 1000, ...props }: AnimatedListProps) => {
+    const reduce = useReducedMotion()
+    const [index, setIndex] = useState(0)
+    const childrenArray = useMemo(
+      () => React.Children.toArray(children),
+      [children]
+    )
+
+    useEffect(() => {
+      if (reduce) {
+        setIndex(childrenArray.length)
+        return
+      }
+      let timeout: ReturnType<typeof setTimeout> | null = null
+
+      if (index < childrenArray.length - 1) {
+        timeout = setTimeout(() => {
+          setIndex((prevIndex) => (prevIndex + 1) % childrenArray.length)
+        }, delay)
+      }
+
+      return () => {
+        if (timeout !== null) {
+          clearTimeout(timeout)
+        }
+      }
+    }, [index, delay, childrenArray.length, reduce])
+
+    const itemsToShow = useMemo(() => {
+      const result = childrenArray.slice(0, Math.min(index + 1, childrenArray.length)).reverse()
+      return result
+    }, [index, childrenArray])
+
+    return (
+      <div
+        className={cn(`flex flex-col items-center gap-4`, className)}
+        {...props}
+      >
+        <AnimatePresence>
+          {itemsToShow.map((item) => (
+            <AnimatedListItem key={(item as React.ReactElement).key}>
+              {item}
+            </AnimatedListItem>
+          ))}
+        </AnimatePresence>
+      </div>
+    )
+  }
+)
+
+AnimatedList.displayName = "AnimatedList"

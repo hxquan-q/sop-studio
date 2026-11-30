@@ -71,7 +71,7 @@ export function ImportCard({
       <div className="agent-chat-card-head">
         <h2>准备导入</h2>
       </div>
-      <FileUpload onChange={onFiles}>
+      <FileUpload files={attachments.map((attachment) => attachment.file)} onChange={onFiles}>
         <span>拖放 STP、工艺路线与 BOM 文件，或点击选择</span>
       </FileUpload>
       <div className="agent-chat-import-fields">
