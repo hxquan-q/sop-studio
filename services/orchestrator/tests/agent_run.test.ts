@@ -321,7 +321,7 @@ describe("Agent read-only job tools", () => {
       op_code: "A06",
       payload: {
         reason: "调试时需要确认螺杆位置",
-        parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
+        parts: [{ part_code: "POST-1", bom_name: "谐振柱", occurrences: ["柱实体"] }],
       },
       state: "pending",
     });
@@ -353,7 +353,7 @@ describe("Agent read-only job tools", () => {
     const result = await tool.execute("list", { op_code: "A06" });
 
     expect(result.details.data.candidates).toEqual([
-      { part_code: "SCREW-1", bom_name: "螺杆", kind: "body", count: 1, envelope: false },
+      { part_code: "SCREW-1", bom_name: "螺杆", kind: "body", count: 1, envelope: false, named_in_operation: false },
     ]);
   });
 
