@@ -669,13 +669,136 @@ describe("planOperationView", () => {
     expect(targets).toHaveLength(40);
     expect(targets.filter((target) => target.kind === "body")).toHaveLength(20);
     expect(targets.filter((target) => target.kind === "anchor")).toHaveLength(20);
-    expect(stage1Calls).toHaveLength(2);
+    const expectedStage1Calls = Math.ceil(targets.length * 6 / 120);
+    expect(stage1Calls).toHaveLength(expectedStage1Calls);
     expect(stage1Calls.reduce((total, call) => total + call.rays.length, 0)).toBe(targets.length * 6);
     expect(callLog.every((call) => call.rays.length <= 120)).toBe(true);
-    expect(callLog.length).toBeLessThanOrEqual(5);
+    expect(callLog.length).toBeLessThanOrEqual(expectedStage1Calls + 2 * 2);
     expect(measurement.scores.negativeZ).toBe(40);
     expect(measurement.scores.positiveX).toBe(1);
     expect(measurement.cutawayByDirection?.["positive-x"]).toEqual([]);
+  });
+
+  it("keeps the 40-target worst case within six 120-ray runner calls", async () => {
+    const targetNames = Array.from({ length: 20 }, (_, index) => `WorstTarget${index}`);
+    const targetBodies = targetNames.map((name, index) => ({
+      name,
+      bbox: {
+        min: [index * 10, 0, 0] as [number, number, number],
+        max: [index * 10 + 2, 2, 2] as [number, number, number],
+      },
+    }));
+    const coverNames = ["OuterZ", "InnerZ", "OuterX", "InnerX"];
+    const covers = coverNames.map((name) => ({
+      name,
+      bbox: {
+        min: [-1000, -1000, -1000] as [number, number, number],
+        max: [10_000, 1000, 1000] as [number, number, number],
+      },
+    }));
+    const bodies = [...targetBodies, ...covers];
+    const anchors = Array.from({ length: 20 }, (_, index) => [5000 + index * 200, 0, 0] as [number, number, number]);
+    const parts = [
+      ...targetNames.map((name, index) => ({
+        part_code: `WORSTBODY${index}`,
+        bom_name: `Body ${index}`,
+        occurrences: [name],
+      })),
+      { part_code: "WORSTANCHORS", bom_name: "Anchor", occurrences: [], anchors_mm: anchors },
+    ];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 5000 },
+      process_only: true,
+      highlight: targetNames,
+      context: coverNames,
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const size: [number, number] = [800, 600];
+    const targets = processViewProbeTargets(view, size, bodies, parts);
+    const stage2Probes = [
+      ...targets.map((target, targetId) => ({ target, targetId, samplePoint: target.point })),
+      ...targets.flatMap((target, targetId) =>
+        target.kind === "body"
+          ? (target.samples ?? []).slice(1).map((samplePoint) => ({ target, targetId, samplePoint }))
+          : [],
+      ),
+    ];
+    const callLog: Array<{ hidden: string[]; rays: Array<{ origin: number[]; dir: number[] }> }> = [];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const callIndex = callLog.length;
+      callLog.push({ hidden, rays });
+      const isPositiveZ = (ray: { dir: number[] }) => ray.dir[0] === 0 && ray.dir[1] === 0 && ray.dir[2] === -1;
+      const isPositiveX = (ray: { dir: number[] }) => ray.dir[0] === -1 && ray.dir[1] === 0 && ray.dir[2] === 0;
+      const isStage2 = hidden.some((name) => name === "OuterZ" || name === "OuterX");
+      const activeOuter = hidden.includes("OuterZ") ? "OuterZ" : hidden.includes("OuterX") ? "OuterX" : undefined;
+      const activeInner = activeOuter === "OuterZ" ? "InnerZ" : activeOuter === "OuterX" ? "InnerX" : undefined;
+      const innerIsHidden = activeInner !== undefined && hidden.includes(activeInner);
+      const hits = rays.map((ray, index) => {
+        if (isStage2) {
+          const probe = stage2Probes[index]!;
+          if (!innerIsHidden) {
+            return {
+              body: activeInner,
+              point: probe.samplePoint.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+            };
+          }
+          return probe.target.kind === "body"
+            ? { body: probe.target.body, point: probe.samplePoint }
+            : null;
+        }
+
+        const target = targets[callIndex * 20 + Math.floor(index / 6)]!;
+        if (isPositiveZ(ray)) {
+          return {
+            body: "OuterZ",
+            point: target.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+          };
+        }
+        if (isPositiveX(ray)) {
+          return {
+            body: "OuterX",
+            point: target.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+          };
+        }
+        return target.kind === "body" ? { body: target.body, point: target.point } : null;
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      bodies.map((body) => body.name),
+      bodies,
+      view,
+      parts,
+      new Set(),
+      size,
+      runner,
+    );
+    const stage1Calls = callLog.filter(({ hidden }) => !hidden.some((name) => name === "OuterZ" || name === "OuterX"));
+    const stage2Calls = callLog.filter(({ hidden }) => hidden.some((name) => name === "OuterZ" || name === "OuterX"));
+
+    expect(targets).toHaveLength(40);
+    expect(stage1Calls).toHaveLength(Math.ceil(targets.length * 6 / 120));
+    expect(stage1Calls.reduce((total, call) => total + call.rays.length, 0)).toBe(targets.length * 6);
+    expect(stage2Calls).toHaveLength(4);
+    expect(callLog).toHaveLength(6);
+    expect(callLog.length).toBeLessThanOrEqual(Math.ceil(targets.length * 6 / 120) + 2 * 2);
+    expect(callLog.every((call) => call.rays.length <= 120)).toBe(true);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("OuterZ"))).toHaveLength(2);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("OuterX"))).toHaveLength(2);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("InnerZ"))).toHaveLength(1);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("InnerX"))).toHaveLength(1);
+    expect(measurement.cutawayByDirection?.["positive-z"]).toEqual(["OuterZ", "InnerZ"]);
+    expect(measurement.cutawayByDirection?.["positive-x"]).toEqual(["OuterX", "InnerX"]);
   });
 
   it("scores exact target and proxy body hits even when they are in front of the target", () => {
