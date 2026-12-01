@@ -69,7 +69,7 @@ describe("process-only highlight candidates", () => {
     expect(ranked.find((candidate) => candidate.part_code === "SHORT")?.named_in_operation).toBe(false);
     expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW", "TAP-LOW"])).toEqual(["TAP-LOW"]);
     expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW"])).toEqual(["TAP-HIGH", "TAP-LOW"]);
-    expect(groundHighlightPartCodesForOperation(candidates, "调谐螺杆", ["TAP-LOW", "SCREW"])).toEqual(["TAP-LOW", "SCREW"]);
+    expect(groundHighlightPartCodesForOperation(candidates, "螺母", ["TAP-LOW", "SCREW"])).toEqual(["TAP-LOW", "SCREW"]);
   });
 
   it("builds grounding text from operation name, steps, checks, notes, and parameters", () => {

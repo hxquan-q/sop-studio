@@ -52,7 +52,7 @@ describe("cleanupSupersededStationRenderFiles", () => {
       const newPng = path.join(renderDir, "new.png");
       const outsidePng = path.join(root, "outside.png");
       for (const file of [previousPng, scriptJson, newPng, outsidePng]) fs.writeFileSync(file, "render");
-      const job = {
+      const job: { view_pngs: Record<string, string>; views: Map<string, Promise<string>> } = {
         view_pngs: { A06: newPng, T01: previousPng },
         views: new Map<string, Promise<string>>(),
       };

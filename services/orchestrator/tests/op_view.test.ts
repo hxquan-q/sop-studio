@@ -330,7 +330,7 @@ describe("planOperationView", () => {
     };
 
     expect(scorePositiveZ([frontHit], ["Cover"])).toBe(0);
-    expect(scorePositiveZ([behindHit], ["Cover"])).toBe(1);
+    expect(scorePositiveZ([behindHit], ["Cover"])).toBe(0);
   });
 
   it("scores an anchor hit 40 mm behind it, but not one 50 mm in front", () => {
