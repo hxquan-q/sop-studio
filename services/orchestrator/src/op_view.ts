@@ -369,11 +369,20 @@ const PROCESS_VIEW_AXES = [
 export function scoreProcessViewPickHits(
   hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
   _envelopeBodies: ReadonlySet<string>,
+  cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {},
 ): ProcessViewDirectionScores {
   const score = (direction: Exclude<ProcessViewDirection, "iso">) => {
     const visibleTargets = new Set<string>();
     hitsByDirection[direction].forEach(({ target, targetId, samplePoint, hit, origin, dir }) => {
-      if (!hit) return;
+      const targetKey = targetId === undefined
+        ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`
+        : `target:${targetId}`;
+      if (!hit) {
+        if (target.kind === "anchor" && (cutawayByDirection[direction]?.length ?? 0) > 0) {
+          visibleTargets.add(targetKey);
+        }
+        return;
+      }
       const directionLength = Math.hypot(...dir);
       if (directionLength === 0) return;
       const rayDepth = (point: Vec3) =>
@@ -390,11 +399,7 @@ export function scoreProcessViewPickHits(
 
       const behindTarget = hitDepth >= targetDepth - 3;
       if (targetBodyHit || (target.kind === "anchor" && behindTarget)) {
-        visibleTargets.add(
-          targetId === undefined
-            ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`
-            : `target:${targetId}`,
-        );
+        visibleTargets.add(targetKey);
       }
     });
     return visibleTargets.size;
@@ -700,7 +705,7 @@ export async function measureProcessViewDirection(
         });
       });
     }
-    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits, cutawayByDirection };
+    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies, cutawayByDirection), firstHits, cutawayByDirection };
   } finally {
     fs.rmSync(probePath, { force: true });
   }

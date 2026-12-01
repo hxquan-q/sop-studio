@@ -509,6 +509,64 @@ describe("planOperationView", () => {
     expect(callLog[1]?.hidden).toContain("CoverB");
   });
 
+  it("counts anchor misses after peeling covers and selects that direction over ISO", async () => {
+    const bodies = [{
+      name: "Cover",
+      bbox: { min: [-200, -200, -200] as [number, number, number], max: [200, 200, 200] as [number, number, number] },
+    }];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 400 },
+      process_only: true,
+      highlight: [],
+      context: ["Cover"],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const parts = [{
+      part_code: "ANCHORS",
+      bom_name: "Anchor",
+      occurrences: [],
+      anchors_mm: [[0, 0, 0] as [number, number, number], [100, 0, 0] as [number, number, number]],
+    }];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const hits = rays.map((ray, index) => {
+        const target = parts[0]!.anchors_mm![Math.floor(index / (hidden.length ? 1 : 6))]!;
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (hidden.includes("Cover") || !isNegativeZ) return null;
+        const rayLength = Math.hypot(...ray.dir);
+        const targetDepth = target.reduce(
+          (sum, coordinate, axis) => sum + (coordinate - ray.origin[axis]!) * ray.dir[axis]!,
+          0,
+        ) / rayLength;
+        return { body: "Cover", depth: targetDepth - 10 };
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      ["Cover"],
+      bodies,
+      view,
+      parts,
+      new Set(),
+      [800, 600],
+      runner,
+    );
+
+    expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["Cover"]);
+    expect(measurement.scores.negativeZ).toBe(2);
+    expect(measurement.scores.positiveZ).toBe(0);
+    expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
+  });
+
   it("scores exact target and proxy body hits even when they are in front of the target", () => {
     expect(scorePositiveZ([
       {
