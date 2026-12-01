@@ -730,7 +730,7 @@ export function solveFourQuadrantCallouts(
   };
   let currentCrossings = crossingCount();
   for (let iteration = 0; iteration < anchors.length * anchors.length && currentCrossings > 0; iteration += 1) {
-    let bestSwap: { a: SolverCallout; b: SolverCallout; crossings: number; cost: number } | undefined;
+    let bestSwap: { a: SolverCallout; b: SolverCallout; crossings: number; costDelta: number } | undefined;
     for (let i = 0; i < placed.length; i += 1) {
       for (let j = i + 1; j < placed.length; j += 1) {
         const a = placed[i]!;
@@ -738,16 +738,16 @@ export function solveFourQuadrantCallouts(
         if (!intersects(a, b)) continue;
         const currentCost = costMatrix[a.index]![a.slotIndex]! + costMatrix[b.index]![b.slotIndex]!;
         const swappedCost = costMatrix[a.index]![b.slotIndex]! + costMatrix[b.index]![a.slotIndex]!;
-        if (swappedCost > currentCost) continue;
+        const costDelta = swappedCost - currentCost;
         swapSlots(a, b);
         const crossings = crossingCount();
         swapSlots(a, b);
         if (
           crossings < currentCrossings &&
           (!bestSwap || crossings < bestSwap.crossings ||
-            (crossings === bestSwap.crossings && swappedCost < bestSwap.cost))
+            (crossings === bestSwap.crossings && costDelta < bestSwap.costDelta))
         ) {
-          bestSwap = { a, b, crossings, cost: swappedCost };
+          bestSwap = { a, b, crossings, costDelta };
         }
       }
     }

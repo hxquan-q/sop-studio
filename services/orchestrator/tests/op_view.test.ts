@@ -225,6 +225,26 @@ describe("planOperationView", () => {
     expect(countBoxOverlaps(callouts)).toBe(0);
   });
 
+  it("accepts a crossing-reducing swap even when its slot has an anchor penalty", () => {
+    const anchors: Array<[number, number]> = [
+      [136.06279314123094, 297.00033587403595],
+      [496.53187125362456, 277.20452919602394],
+      [430.39900971762836, 249.41435913555324],
+      [391.0151237268001, 257.0569562725723],
+      [431.81451966427267, 249.15930756367743],
+      [295.35391182638705, 391.4415104314685],
+    ];
+
+    expect(calloutSegmentAnchorPenalty(anchors[2]!, [602, 266.4], anchors)).toBe(1e6);
+
+    const callouts = solveFourQuadrantCallouts([720, 560], anchors.map((anchor, index) => ({
+      label: `Part ${index + 1}`,
+      anchor,
+    })));
+
+    expect(countSegmentCrossings(callouts)).toBe(0);
+  });
+
   it("keeps seeded random callout assignments crossing-free and non-overlapping", () => {
     let state = 0x5eed1234;
     const random = () => {
