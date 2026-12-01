@@ -751,6 +751,7 @@ describe("planOperationView", () => {
     const rayCounts: number[] = [];
     let parallelCalls = 0;
     let inFlight = 0;
+    let startOrder = 0;
     const runner = async (_bin: string, scriptPath: string) => {
       const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
         commands: Array<{ command: string; params: { rays?: Array<{ origin: number[]; dir: number[] }> } }>;
@@ -759,7 +760,10 @@ describe("planOperationView", () => {
       rayCounts.push(rays.length);
       inFlight += 1;
       parallelCalls = Math.max(parallelCalls, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      // Descending delays force chunks to finish in reverse start order, so a
+      // completion-order hit reassembly bug scrambles the scores this test asserts.
+      startOrder += 1;
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, 30 - startOrder * 4)));
       const hits = rays.map((ray) => {
         const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
         if (!isNegativeZ) return null;
@@ -781,6 +785,7 @@ describe("planOperationView", () => {
       new Set(),
       [800, 600],
       runner,
+      6,
     );
 
     expect(measurement.scores.negativeZ).toBe(12);
