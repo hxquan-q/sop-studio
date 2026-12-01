@@ -513,9 +513,10 @@ describe("planOperationView", () => {
     expect(measurement.scores.negativeZ).toBe(2);
     expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["OuterPlate", "InnerPlate"]);
     expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
-    expect(callLog).toHaveLength(3);
+    expect(callLog).toHaveLength(4);
     expect(callLog[1]?.hidden).toContain("OuterPlate");
     expect(callLog[2]?.hidden).toEqual(expect.arrayContaining(["OuterPlate", "InnerPlate"]));
+    expect(callLog[3]?.hidden).toEqual([]);
     expect(callLog.every(({ rayCount }) => rayCount <= 120)).toBe(true);
   });
 
@@ -574,6 +575,49 @@ describe("planOperationView", () => {
     expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["Cover"]);
     expect(measurement.scores.negativeZ).toBe(2);
     expect(measurement.scores.positiveZ).toBe(0);
+    expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
+  });
+
+  it("probes corners when the center ray passes through an opening", async () => {
+    const bodies = [{
+      name: "Ring",
+      bbox: { min: [-2, -2, -2] as [number, number, number], max: [2, 2, 2] as [number, number, number] },
+    }];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 100 },
+      process_only: true,
+      highlight: ["Ring"],
+      context: [],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const parts = [{ part_code: "RING", bom_name: "Ring part", occurrences: ["Ring"] }];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const hits = rays.map((ray) => {
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (!isNegativeZ) return null;
+        if (Math.abs(ray.origin[0]!) < 0.5 && Math.abs(ray.origin[1]!) < 0.5) return null;
+        return { body: "Ring", point: [ray.origin[0], ray.origin[1], 1] };
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      ["Ring"],
+      bodies,
+      view,
+      parts,
+      new Set(),
+      [800, 600],
+      runner,
+    );
+
+    expect(measurement.scores.negativeZ).toBe(1);
     expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
   });
 
@@ -664,13 +708,14 @@ describe("planOperationView", () => {
       size,
       runner,
     );
-    const stage1Calls = callLog.filter(({ hidden }) => !hidden.includes("Outer"));
+    const expectedStage1Calls = Math.ceil(targets.length * 6 / 120);
+    const stage1Calls = callLog.slice(0, expectedStage1Calls);
 
     expect(targets).toHaveLength(40);
     expect(targets.filter((target) => target.kind === "body")).toHaveLength(20);
     expect(targets.filter((target) => target.kind === "anchor")).toHaveLength(20);
-    const expectedStage1Calls = Math.ceil(targets.length * 6 / 120);
     expect(stage1Calls).toHaveLength(expectedStage1Calls);
+    expect(stage1Calls.every(({ hidden }) => hidden.length === 0)).toBe(true);
     expect(stage1Calls.reduce((total, call) => total + call.rays.length, 0)).toBe(targets.length * 6);
     expect(callLog.every((call) => call.rays.length <= 120)).toBe(true);
     expect(callLog.length).toBeLessThanOrEqual(expectedStage1Calls + 2 * 2);
