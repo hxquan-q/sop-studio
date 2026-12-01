@@ -689,8 +689,18 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       { ...SAMPLE_SLICE.active_parts[0]!, part_code: "TAP1", bom_name: "抽头片\\SGR-A", bom_qty: 1, occurrences: ["Tap_1"] },
       { ...SAMPLE_SLICE.active_parts[0]!, part_code: "TAP2", bom_name: "抽头片\\SGR-B", bom_qty: 1, occurrences: ["Tap_2"] },
     ];
-    (a05.slice as { active_parts: unknown[] }).active_parts.push(...tapParts);
-    (a06.slice as { historical_occurrences: string[] }).historical_occurrences.push("Tap_1", "Tap_2");
+    const extraParts = Array.from({ length: 196 }, (_, index) => ({
+      ...SAMPLE_SLICE.active_parts[0]!,
+      part_code: `EXTRA${index}`,
+      bom_name: `垫片${index}`,
+      bom_qty: 1,
+      occurrences: [`Extra_${index}`],
+    }));
+    const addedParts = [...tapParts, ...extraParts];
+    (a05.slice as { active_parts: unknown[] }).active_parts.push(...addedParts);
+    (a06.slice as { historical_occurrences: string[] }).historical_occurrences.push(
+      ...addedParts.flatMap(({ occurrences }) => occurrences),
+    );
     a06.op_name = "A06 抽头片调试";
     a06.routing_steps = ["调试抽头片"];
     a06.routing = { std: "", tools: [], mutual_checks: ["互检确认抽头片位置"], self_checks: [], notes: [], params: [] };
@@ -698,7 +708,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     t01.routing_steps = [];
     t01.routing = { std: "", tools: [], mutual_checks: [], self_checks: [], notes: [], params: [] };
     const graph = stored!.product_graph as { parts: Array<Record<string, unknown>> };
-    graph.parts.push(...tapParts.map(({ part_code, bom_name, bom_qty, occurrences }) => ({
+    graph.parts.push(...addedParts.map(({ part_code, bom_name, bom_qty, occurrences }) => ({
       part_code,
       bom_name,
       bom_qty,
@@ -708,6 +718,14 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     evalData.bodies.push(
       { name: "Tap_1", bbox: { min: [40, 40, 40], max: [41, 41, 41] } },
       { name: "Tap_2", bbox: { min: [50, 50, 50], max: [51, 51, 51] } },
+      ...extraParts.map((part, index) => {
+        const x = index % 90 + 2;
+        const y = Math.floor(index / 90) + 2;
+        return {
+          name: part.occurrences[0],
+          bbox: { min: [x, y, 60], max: [x + 0.5, y + 0.5, 60.5] },
+        };
+      }),
     );
     fs.writeFileSync(evalPath, JSON.stringify(evalData));
     store.save("job-highlight-grounding", { ...stored, operations, product_graph: graph });
@@ -740,6 +758,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(response.statusCode).toBe(200);
     expect(a06Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["TAP1"]);
     expect(t01Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["SCREW"]);
+    expect(promptedCandidates).toHaveLength(80);
     expect(promptedCandidates.slice(0, 2)).toEqual([
       expect.objectContaining({ part_code: "TAP1", named_in_operation: true }),
       expect.objectContaining({ part_code: "TAP2", named_in_operation: true }),

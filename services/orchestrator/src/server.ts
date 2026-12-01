@@ -2103,13 +2103,13 @@ export async function buildOrchestratorServer(
       }
       try {
         if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const candidatesByCode = new Map(highlightCandidates(job, opCode, bodies).slice(0, 80)
+        const candidatesByCode = new Map(highlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY)
           .map((part) => [part.part_code, part]));
         const operationText = operationHighlightText(operation);
         const candidateRows = rankHighlightCandidatesForOperation(
-          listHighlightCandidates(job, opCode, bodies).filter((part) => !part.envelope),
+          listHighlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY).filter((part) => !part.envelope),
           operationText,
-        );
+        ).slice(0, 80);
         const candidates = candidateRows
           .map(({ part_code }) => candidatesByCode.get(part_code))
           .filter((part): part is NonNullable<typeof part> => Boolean(part));

@@ -157,6 +157,7 @@ export function listHighlightCandidates(
   job: StoredJobState,
   opCode: string,
   bodies: EvalBody[] | null,
+  limit = 80,
 ): HighlightCandidateRow[] {
   if (!bodies) return [];
   return collectCandidates(job, opCode, bodies)
@@ -168,12 +169,18 @@ export function listHighlightCandidates(
       envelope: isEnvelopePart(part, bodies),
     }))
     .sort((a, b) => Number(a.envelope) - Number(b.envelope))
-    .slice(0, 80);
+    .slice(0, limit);
 }
 
-export function highlightCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
+export function highlightCandidates(
+  job: StoredJobState,
+  opCode: string,
+  bodies: EvalBody[] | null,
+  limit = 80,
+): HighlightPart[] {
   if (!bodies) return [];
-  const candidates = new Set(listHighlightCandidates(job, opCode, bodies).filter((part) => !part.envelope).map((part) => part.part_code));
+  const candidates = new Set(listHighlightCandidates(job, opCode, bodies, limit)
+    .filter((part) => !part.envelope).map((part) => part.part_code));
   return collectCandidates(job, opCode, bodies).filter((part) => candidates.has(part.part_code));
 }
 
@@ -197,7 +204,7 @@ export function resolveHighlightParts(
     return { ok: false, code: "DUPLICATE_HIGHLIGHT_PARTS", message: "高亮零件编码不能重复" };
   }
   const allCandidates = collectCandidates(job, opCode, bodies);
-  const listed = listHighlightCandidates(job, opCode, bodies);
+  const listed = listHighlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY);
   const envelopeCodes = new Set(listed.filter((part) => part.envelope).map((part) => part.part_code));
   const selectableCodes = new Set(listed.filter((part) => !part.envelope).map((part) => part.part_code));
   const candidates = new Map(allCandidates.filter((part) => selectableCodes.has(part.part_code)).map((part) => [part.part_code, part]));
