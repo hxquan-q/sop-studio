@@ -330,7 +330,7 @@ describe("planOperationView", () => {
     };
 
     expect(scorePositiveZ([frontHit], ["Cover"])).toBe(0);
-    expect(scorePositiveZ([behindHit], ["Cover"])).toBe(1);
+    expect(scorePositiveZ([behindHit], ["Cover"])).toBe(0);
   });
 
   it("scores an anchor hit 40 mm behind it, but not one 50 mm in front", () => {
@@ -347,7 +347,7 @@ describe("planOperationView", () => {
     ])).toBe(1);
   });
 
-  it("scores a body-target ray that misses the thin target and hits the floor behind", () => {
+  it("does not score a body-target ray that misses the target and hits background behind it", () => {
     const target: ProcessViewPickSample["target"] = {
       kind: "body",
       point: [0, 0, 0],
@@ -360,7 +360,7 @@ describe("planOperationView", () => {
       hit: { body: "Floor", depth: 140 },
       origin: [0, 0, 100],
       dir: [0, 0, -1],
-    }])).toBe(1);
+    }])).toBe(0);
   });
 
   it("does not score a null hit or a hit with no usable depth", () => {
@@ -380,7 +380,7 @@ describe("planOperationView", () => {
     ])).toBe(0);
   });
 
-  it("scores a body target once when a visible tetrahedral corner remains exposed", () => {
+  it("does not count a body corner ray that misses the target and hits background behind it", () => {
     const target: ProcessViewPickSample["target"] = {
       kind: "body",
       point: [0, 0, 0],
@@ -407,7 +407,7 @@ describe("planOperationView", () => {
         origin,
         dir,
       },
-    ])).toBe(1);
+    ])).toBe(0);
   });
 
   it("selects only occluders blocking at least two non-exempt targets", () => {
@@ -443,25 +443,33 @@ describe("planOperationView", () => {
     })).toEqual(["Cover"]);
   });
 
-  it("re-picks negative Z with the two covers hidden and selects that cutaway", async () => {
+  it("peels stacked covers in two rounds and reveals body targets", async () => {
     const bodies = [
       { name: "TargetA", bbox: { min: [-2, -2, -2] as [number, number, number], max: [2, 2, 2] as [number, number, number] } },
       { name: "TargetB", bbox: { min: [8, -2, -2] as [number, number, number], max: [12, 2, 2] as [number, number, number] } },
-      { name: "CoverA", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
-      { name: "CoverB", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
+      { name: "OuterPlate", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
+      { name: "InnerPlate", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
     ];
     const view = {
       camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 100 },
       process_only: true,
       highlight: ["TargetA", "TargetB"],
-      context: ["CoverA", "CoverB"],
+      context: ["OuterPlate", "InnerPlate"],
       callouts: [],
       active_bboxes_px: [],
     };
-    const parts = [{ part_code: "P", bom_name: "Screw", occurrences: ["TargetA", "TargetB"] }];
+    const parts = [
+      { part_code: "PA", bom_name: "Screw A", occurrences: ["TargetA"] },
+      { part_code: "PB", bom_name: "Screw B", occurrences: ["TargetB"] },
+    ];
     const targets = processViewProbeTargets(view, [800, 600], bodies, parts);
-    const samplePoints = targets.flatMap((target) => target.samples ?? [target.point]);
-    const callLog: Array<{ hidden: string[]; direction: [number, number, number] | undefined }> = [];
+    const stage2Samples = [
+      ...targets.map((target) => ({ target, point: target.point })),
+      ...targets.flatMap((target) =>
+        target.kind === "body" ? (target.samples ?? []).slice(1).map((point) => ({ target, point })) : [],
+      ),
+    ];
+    const callLog: Array<{ hidden: string[]; rayCount: number }> = [];
     const runner = async (_bin: string, scriptPath: string) => {
       const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
         commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
@@ -470,22 +478,23 @@ describe("planOperationView", () => {
         command.command === "browser.visibility" ? command.params.items ?? [] : [],
       );
       const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
-      callLog.push({ hidden, direction: rays[0]?.dir as [number, number, number] | undefined });
+      const stage1 = hidden.length === 0;
+      const callIndex = callLog.length;
+      callLog.push({ hidden, rayCount: rays.length });
       const hits = rays.map((ray, index) => {
         const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
-        if (hidden.includes("CoverA") && hidden.includes("CoverB")) {
-          if (!isNegativeZ) return null;
-          const point = samplePoints[index]!;
-          const target = targets[Math.floor(index / 5)]!;
-          return { body: target.body, point };
-        }
         if (!isNegativeZ) return null;
-        const sampleIndex = Math.floor(index / 6);
-        const target = targets[Math.floor(sampleIndex / 5)]!;
-        const point = samplePoints[sampleIndex]!;
-        const distance = Math.hypot(...ray.dir);
-        const targetDepth = point.reduce((sum, coordinate, axis) => sum + (coordinate - ray.origin[axis]!) * ray.dir[axis]!, 0) / distance;
-        return { body: sampleIndex % 2 ? "CoverB" : "CoverA", depth: targetDepth - 10 };
+        const probe = stage1
+          ? { target: targets[Math.floor(index / 6)]!, point: targets[Math.floor(index / 6)]!.point }
+          : stage2Samples[index]!;
+        if (hidden.includes("OuterPlate") && hidden.includes("InnerPlate")) {
+          return { body: probe.target.body, point: probe.point };
+        }
+        const body = hidden.includes("OuterPlate") ? "InnerPlate" : "OuterPlate";
+        return {
+          body,
+          point: probe.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+        };
       });
       return JSON.stringify([{ frame: "rays", hits }]);
     };
@@ -502,11 +511,294 @@ describe("planOperationView", () => {
     );
 
     expect(measurement.scores.negativeZ).toBe(2);
-    expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["CoverA", "CoverB"]);
+    expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["OuterPlate", "InnerPlate"]);
     expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
-    expect(callLog).toHaveLength(2);
-    expect(callLog[1]?.hidden).toContain("CoverA");
-    expect(callLog[1]?.hidden).toContain("CoverB");
+    expect(callLog).toHaveLength(3);
+    expect(callLog[1]?.hidden).toContain("OuterPlate");
+    expect(callLog[2]?.hidden).toEqual(expect.arrayContaining(["OuterPlate", "InnerPlate"]));
+    expect(callLog.every(({ rayCount }) => rayCount <= 120)).toBe(true);
+  });
+
+  it("counts anchor misses after peeling covers and selects that direction over ISO", async () => {
+    const bodies = [{
+      name: "Cover",
+      bbox: { min: [-200, -200, -200] as [number, number, number], max: [200, 200, 200] as [number, number, number] },
+    }];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 400 },
+      process_only: true,
+      highlight: [],
+      context: ["Cover"],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const parts = [{
+      part_code: "ANCHORS",
+      bom_name: "Anchor",
+      occurrences: [],
+      anchors_mm: [[0, 0, 0] as [number, number, number], [100, 0, 0] as [number, number, number]],
+    }];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const hits = rays.map((ray, index) => {
+        const target = parts[0]!.anchors_mm![Math.floor(index / (hidden.length ? 1 : 6))]!;
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (hidden.includes("Cover") || !isNegativeZ) return null;
+        const rayLength = Math.hypot(...ray.dir);
+        const targetDepth = target.reduce(
+          (sum, coordinate, axis) => sum + (coordinate - ray.origin[axis]!) * ray.dir[axis]!,
+          0,
+        ) / rayLength;
+        return { body: "Cover", depth: targetDepth - 10 };
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      ["Cover"],
+      bodies,
+      view,
+      parts,
+      new Set(),
+      [800, 600],
+      runner,
+    );
+
+    expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["Cover"]);
+    expect(measurement.scores.negativeZ).toBe(2);
+    expect(measurement.scores.positiveZ).toBe(0);
+    expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
+  });
+
+  it("bounds A06-scale probing and preserves stage-one scores for non-candidates", async () => {
+    const targetNames = Array.from({ length: 20 }, (_, index) => `Target${index}`);
+    const targetBodies = targetNames.map((name, index) => ({
+      name,
+      bbox: {
+        min: [index * 10, 0, 0] as [number, number, number],
+        max: [index * 10 + 2, 2, 2] as [number, number, number],
+      },
+    }));
+    const bodies = [
+      ...targetBodies,
+      {
+        name: "Outer",
+        bbox: { min: [-1000, -1000, -1000] as [number, number, number], max: [10_000, 1000, 1000] as [number, number, number] },
+      },
+    ];
+    const anchors = Array.from({ length: 20 }, (_, index) => [5000 + index * 200, 0, 0] as [number, number, number]);
+    const parts = [
+      ...targetNames.map((name, index) => ({
+        part_code: `BODY${index}`,
+        bom_name: `Body ${index}`,
+        occurrences: [name],
+      })),
+      { part_code: "ANCHORS", bom_name: "Anchor", occurrences: [], anchors_mm: anchors },
+    ];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 5000 },
+      process_only: true,
+      highlight: targetNames,
+      context: ["Outer"],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const size: [number, number] = [800, 600];
+    const targets = processViewProbeTargets(view, size, bodies, parts);
+    const stage2Samples = [
+      ...targets.map((target) => ({ target, point: target.point })),
+      ...targets.flatMap((target) =>
+        target.kind === "body" ? (target.samples ?? []).slice(1).map((point) => ({ target, point })) : [],
+      ),
+    ];
+    const callLog: Array<{ hidden: string[]; rays: Array<{ origin: number[]; dir: number[] }> }> = [];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const callIndex = callLog.length;
+      callLog.push({ hidden, rays });
+      const stage2 = hidden.includes("Outer");
+      const hits = rays.map((ray, index) => {
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (stage2) {
+          if (!isNegativeZ) return null;
+          const probe = stage2Samples[index]!;
+          return probe.target.kind === "body" ? { body: probe.target.body, point: probe.point } : null;
+        }
+        const targetIndex = callIndex * 20 + Math.floor(index / 6);
+        const target = targets[targetIndex]!;
+        if (isNegativeZ) {
+          return {
+            body: "Outer",
+            point: target.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+          };
+        }
+        const isPositiveX = ray.dir[0] === -1 && ray.dir[1] === 0 && ray.dir[2] === 0;
+        if (isPositiveX && targetIndex === 0 && target.kind === "body") {
+          return { body: target.body, point: target.point };
+        }
+        return null;
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      bodies.map((body) => body.name),
+      bodies,
+      view,
+      parts,
+      new Set(),
+      size,
+      runner,
+    );
+    const stage1Calls = callLog.filter(({ hidden }) => !hidden.includes("Outer"));
+
+    expect(targets).toHaveLength(40);
+    expect(targets.filter((target) => target.kind === "body")).toHaveLength(20);
+    expect(targets.filter((target) => target.kind === "anchor")).toHaveLength(20);
+    const expectedStage1Calls = Math.ceil(targets.length * 6 / 120);
+    expect(stage1Calls).toHaveLength(expectedStage1Calls);
+    expect(stage1Calls.reduce((total, call) => total + call.rays.length, 0)).toBe(targets.length * 6);
+    expect(callLog.every((call) => call.rays.length <= 120)).toBe(true);
+    expect(callLog.length).toBeLessThanOrEqual(expectedStage1Calls + 2 * 2);
+    expect(measurement.scores.negativeZ).toBe(40);
+    expect(measurement.scores.positiveX).toBe(1);
+    expect(measurement.cutawayByDirection?.["positive-x"]).toEqual([]);
+  });
+
+  it("keeps the 40-target worst case within six 120-ray runner calls", async () => {
+    const targetNames = Array.from({ length: 20 }, (_, index) => `WorstTarget${index}`);
+    const targetBodies = targetNames.map((name, index) => ({
+      name,
+      bbox: {
+        min: [index * 10, 0, 0] as [number, number, number],
+        max: [index * 10 + 2, 2, 2] as [number, number, number],
+      },
+    }));
+    const coverNames = ["OuterZ", "InnerZ", "OuterX", "InnerX"];
+    const covers = coverNames.map((name) => ({
+      name,
+      bbox: {
+        min: [-1000, -1000, -1000] as [number, number, number],
+        max: [10_000, 1000, 1000] as [number, number, number],
+      },
+    }));
+    const bodies = [...targetBodies, ...covers];
+    const anchors = Array.from({ length: 20 }, (_, index) => [5000 + index * 200, 0, 0] as [number, number, number]);
+    const parts = [
+      ...targetNames.map((name, index) => ({
+        part_code: `WORSTBODY${index}`,
+        bom_name: `Body ${index}`,
+        occurrences: [name],
+      })),
+      { part_code: "WORSTANCHORS", bom_name: "Anchor", occurrences: [], anchors_mm: anchors },
+    ];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 5000 },
+      process_only: true,
+      highlight: targetNames,
+      context: coverNames,
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const size: [number, number] = [800, 600];
+    const targets = processViewProbeTargets(view, size, bodies, parts);
+    const stage2Probes = [
+      ...targets.map((target, targetId) => ({ target, targetId, samplePoint: target.point })),
+      ...targets.flatMap((target, targetId) =>
+        target.kind === "body"
+          ? (target.samples ?? []).slice(1).map((samplePoint) => ({ target, targetId, samplePoint }))
+          : [],
+      ),
+    ];
+    const callLog: Array<{ hidden: string[]; rays: Array<{ origin: number[]; dir: number[] }> }> = [];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      const callIndex = callLog.length;
+      callLog.push({ hidden, rays });
+      const isPositiveZ = (ray: { dir: number[] }) => ray.dir[0] === 0 && ray.dir[1] === 0 && ray.dir[2] === -1;
+      const isPositiveX = (ray: { dir: number[] }) => ray.dir[0] === -1 && ray.dir[1] === 0 && ray.dir[2] === 0;
+      const isStage2 = hidden.some((name) => name === "OuterZ" || name === "OuterX");
+      const activeOuter = hidden.includes("OuterZ") ? "OuterZ" : hidden.includes("OuterX") ? "OuterX" : undefined;
+      const activeInner = activeOuter === "OuterZ" ? "InnerZ" : activeOuter === "OuterX" ? "InnerX" : undefined;
+      const innerIsHidden = activeInner !== undefined && hidden.includes(activeInner);
+      const hits = rays.map((ray, index) => {
+        if (isStage2) {
+          const probe = stage2Probes[index]!;
+          if (!innerIsHidden) {
+            return {
+              body: activeInner,
+              point: probe.samplePoint.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+            };
+          }
+          return probe.target.kind === "body"
+            ? { body: probe.target.body, point: probe.samplePoint }
+            : null;
+        }
+
+        const target = targets[callIndex * 20 + Math.floor(index / 6)]!;
+        if (isPositiveZ(ray)) {
+          return {
+            body: "OuterZ",
+            point: target.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+          };
+        }
+        if (isPositiveX(ray)) {
+          return {
+            body: "OuterX",
+            point: target.point.map((coordinate, axis) => coordinate - ray.dir[axis]! * 10),
+          };
+        }
+        return target.kind === "body" ? { body: target.body, point: target.point } : null;
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      bodies.map((body) => body.name),
+      bodies,
+      view,
+      parts,
+      new Set(),
+      size,
+      runner,
+    );
+    const stage1Calls = callLog.filter(({ hidden }) => !hidden.some((name) => name === "OuterZ" || name === "OuterX"));
+    const stage2Calls = callLog.filter(({ hidden }) => hidden.some((name) => name === "OuterZ" || name === "OuterX"));
+
+    expect(targets).toHaveLength(40);
+    expect(stage1Calls).toHaveLength(Math.ceil(targets.length * 6 / 120));
+    expect(stage1Calls.reduce((total, call) => total + call.rays.length, 0)).toBe(targets.length * 6);
+    expect(stage2Calls).toHaveLength(4);
+    expect(callLog).toHaveLength(6);
+    expect(callLog.length).toBeLessThanOrEqual(Math.ceil(targets.length * 6 / 120) + 2 * 2);
+    expect(callLog.every((call) => call.rays.length <= 120)).toBe(true);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("OuterZ"))).toHaveLength(2);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("OuterX"))).toHaveLength(2);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("InnerZ"))).toHaveLength(1);
+    expect(stage2Calls.filter(({ hidden }) => hidden.includes("InnerX"))).toHaveLength(1);
+    expect(measurement.cutawayByDirection?.["positive-z"]).toEqual(["OuterZ", "InnerZ"]);
+    expect(measurement.cutawayByDirection?.["positive-x"]).toEqual(["OuterX", "InnerX"]);
   });
 
   it("scores exact target and proxy body hits even when they are in front of the target", () => {
@@ -543,7 +835,7 @@ describe("planOperationView", () => {
     );
 
     const targets = processViewProbeTargets(view, size, bodies, parts);
-    expect(targets).toHaveLength(12);
+    expect(targets).toHaveLength(21);
     expect(targets[0]).toMatchObject({ kind: "body", point: [21, 21, 21] });
     expect(targets[0]?.samples).toEqual([
       [21, 21, 21],
@@ -869,7 +1161,7 @@ describe("planOperationView", () => {
     );
 
     expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("1 等2种×2");
+    expect(view.callouts[0]?.label).toBe("1 A等×2");
     expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
@@ -923,7 +1215,7 @@ describe("planOperationView", () => {
       "positive-z",
     );
 
-    expect(view.callouts[0]?.label).toBe("1 等2种×3");
+    expect(view.callouts[0]?.label).toBe("1 螺栓等×3");
   });
 
   it("keeps the quantity suffix for repeated single-part anchors", () => {
@@ -961,7 +1253,7 @@ describe("planOperationView", () => {
 
     expect(view.callouts).toHaveLength(1);
     expect(label.startsWith("1 ")).toBe(true);
-    expect(label.endsWith("等10种×10")).toBe(true);
+    expect(label.endsWith("等×10")).toBe(true);
   });
 
   it("merges the 25 T01-like shared-target leaders before the normal crossing check", () => {

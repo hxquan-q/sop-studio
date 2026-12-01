@@ -1,5 +1,5 @@
 import type { EvalBody, HighlightPart, Vec3 } from "./op_view";
-import type { StoredJobState } from "./server";
+import type { StoredJobState, StoredOperationState } from "./server";
 
 export type HighlightSelection =
   | { ok: true; parts: HighlightPart[] }
@@ -109,10 +109,55 @@ export interface HighlightCandidateRow {
   envelope: boolean;
 }
 
+export function operationHighlightText(operation: StoredOperationState): string {
+  const routing = operation.routing;
+  return [
+    operation.op_name ?? operation.slice.sheet_name,
+    ...(operation.routing_steps ?? []),
+    ...(routing?.mutual_checks ?? []),
+    ...(routing?.self_checks ?? []),
+    ...(routing?.notes ?? []),
+    ...(routing?.params ?? []),
+  ].join("\n");
+}
+
+export function rankHighlightCandidatesForOperation(
+  candidates: HighlightCandidateRow[],
+  operationText: string,
+): Array<HighlightCandidateRow & { named_in_operation: boolean }> {
+  return candidates
+    .map((candidate, index) => {
+      const baseName = candidate.bom_name.split("\\", 1)[0]!.trim();
+      return {
+        ...candidate,
+        named_in_operation: !candidate.envelope && Array.from(baseName).length >= 2 && operationText.includes(baseName),
+        index,
+      };
+    })
+    .sort((a, b) => Number(b.named_in_operation) - Number(a.named_in_operation) || a.index - b.index)
+    .map(({ index: _index, ...candidate }) => candidate);
+}
+
+export function groundHighlightPartCodesForOperation(
+  candidates: HighlightCandidateRow[],
+  operationText: string,
+  proposedCodes: string[],
+): string[] {
+  const named = rankHighlightCandidatesForOperation(candidates, operationText)
+    .filter((candidate) => !candidate.envelope && candidate.named_in_operation);
+  if (!named.length) return [...proposedCodes];
+  const namedCodes = new Set(named.map((candidate) => candidate.part_code));
+  const grounded = proposedCodes.filter((code) => namedCodes.has(code));
+  return grounded.length
+    ? grounded
+    : [...named].sort((a, b) => b.count - a.count).slice(0, 20).map(({ part_code }) => part_code);
+}
+
 export function listHighlightCandidates(
   job: StoredJobState,
   opCode: string,
   bodies: EvalBody[] | null,
+  limit = 80,
 ): HighlightCandidateRow[] {
   if (!bodies) return [];
   return collectCandidates(job, opCode, bodies)
@@ -124,12 +169,18 @@ export function listHighlightCandidates(
       envelope: isEnvelopePart(part, bodies),
     }))
     .sort((a, b) => Number(a.envelope) - Number(b.envelope))
-    .slice(0, 80);
+    .slice(0, limit);
 }
 
-export function highlightCandidates(job: StoredJobState, opCode: string, bodies: EvalBody[] | null): HighlightPart[] {
+export function highlightCandidates(
+  job: StoredJobState,
+  opCode: string,
+  bodies: EvalBody[] | null,
+  limit = 80,
+): HighlightPart[] {
   if (!bodies) return [];
-  const candidates = new Set(listHighlightCandidates(job, opCode, bodies).filter((part) => !part.envelope).map((part) => part.part_code));
+  const candidates = new Set(listHighlightCandidates(job, opCode, bodies, limit)
+    .filter((part) => !part.envelope).map((part) => part.part_code));
   return collectCandidates(job, opCode, bodies).filter((part) => candidates.has(part.part_code));
 }
 
@@ -153,7 +204,7 @@ export function resolveHighlightParts(
     return { ok: false, code: "DUPLICATE_HIGHLIGHT_PARTS", message: "高亮零件编码不能重复" };
   }
   const allCandidates = collectCandidates(job, opCode, bodies);
-  const listed = listHighlightCandidates(job, opCode, bodies);
+  const listed = listHighlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY);
   const envelopeCodes = new Set(listed.filter((part) => part.envelope).map((part) => part.part_code));
   const selectableCodes = new Set(listed.filter((part) => !part.envelope).map((part) => part.part_code));
   const candidates = new Map(allCandidates.filter((part) => selectableCodes.has(part.part_code)).map((part) => [part.part_code, part]));

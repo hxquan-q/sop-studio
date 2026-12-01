@@ -38,7 +38,15 @@ import {
   type HighlightPart,
   type OperationView,
 } from "./op_view";
-import { envelopeOccurrenceNames, highlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import {
+  envelopeOccurrenceNames,
+  groundHighlightPartCodesForOperation,
+  highlightCandidates,
+  listHighlightCandidates,
+  operationHighlightText,
+  rankHighlightCandidatesForOperation,
+  resolveHighlightParts,
+} from "./highlight_parts";
 import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount } from "./pi_worker";
 import {
   AgentReplyError,
@@ -402,6 +410,50 @@ export function createViewRenderPlan(
   };
 }
 
+export async function cleanupSupersededStationRenderFiles(
+  job: {
+    view_pngs: Record<string, string>;
+    views?: ReadonlyMap<string, Promise<string>>;
+  },
+  opCode: string,
+  previousPng: string,
+  newPng: string,
+  renderDir: string,
+): Promise<void> {
+  const directory = path.resolve(renderDir);
+  const previousPath = path.resolve(previousPng);
+  const insideDirectory = (file: string) => {
+    const relative = path.relative(directory, path.resolve(file));
+    return relative !== "" && relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative);
+  };
+  if (
+    previousPath === path.resolve(newPng) ||
+    path.extname(previousPath).toLowerCase() !== ".png" ||
+    !insideDirectory(previousPath)
+  ) return;
+
+  const otherRenders = [...(job.views?.entries() ?? [])].filter(([code]) => code !== opCode);
+  const renderedPaths = await Promise.all(otherRenders.map(([, render]) =>
+    render.then((png) => path.resolve(png), () => undefined),
+  ));
+  if (
+    Object.entries(job.view_pngs).some(([code, png]) => code !== opCode && path.resolve(png) === previousPath) ||
+    renderedPaths.some((png) => png === previousPath)
+  ) return;
+
+  for (const file of [previousPath, `${previousPath}.script.json`]) {
+    if (!insideDirectory(file)) continue;
+    try {
+      await fs.promises.unlink(file);
+    } catch (error) {
+      const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+      if (code !== "ENOENT") throw error;
+    }
+  }
+}
+
 function stepContext(st: StoredOperationState): StepContext {
   return { slice: st.slice, op_name: st.op_name, routing: st.routing, instructions_text: st.candidate.instructions_text };
 }
@@ -495,6 +547,7 @@ export async function buildOrchestratorServer(
     job: StoredJobState,
     plan: ViewRenderPlan,
     opCodes: string[],
+    previousPngs: ReadonlyMap<string, string> = new Map(),
   ): Map<string, Promise<string>> => {
     const selectedViews = new Map(
       opCodes.flatMap((opCode) => {
@@ -544,7 +597,13 @@ export async function buildOrchestratorServer(
       jobViews.set(opCode, render);
       void render.then(
         (png) => {
+          const previousPng = previousPngs.get(opCode) ?? job.view_pngs[opCode];
           job.view_pngs[opCode] = png;
+          if (previousPng && path.resolve(previousPng) !== path.resolve(png)) {
+            void cleanupSupersededStationRenderFiles(job, opCode, previousPng, png, plan.out_dir).catch((error) => {
+              console.error(`Failed to remove superseded station render ${job.job_id}/${opCode}:`, error);
+            });
+          }
           const errors = { ...(job.view_render_errors ?? {}) };
           delete errors[opCode];
           job.view_render_errors = errors;
@@ -2044,12 +2103,25 @@ export async function buildOrchestratorServer(
       }
       try {
         if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
+        const candidatesByCode = new Map(highlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY)
+          .map((part) => [part.part_code, part]));
+        const operationText = operationHighlightText(operation);
+        const candidateRows = rankHighlightCandidatesForOperation(
+          listHighlightCandidates(job, opCode, bodies, Number.POSITIVE_INFINITY).filter((part) => !part.envelope),
+          operationText,
+        ).slice(0, 80);
+        const candidates = candidateRows
+          .map(({ part_code }) => candidatesByCode.get(part_code))
+          .filter((part): part is NonNullable<typeof part> => Boolean(part));
         if (!candidates.length) {
           throw Object.assign(new Error("本工序没有可用的已安装实体候选"), { code: "NO_INSTALLED_CANDIDATES" });
         }
         const routing = operation.routing;
-        const candidateList = JSON.stringify(candidates.map((part) => [part.part_code, part.bom_name.slice(0, 24)]));
+        const candidateList = JSON.stringify(candidateRows.map(({ part_code, bom_name, named_in_operation }) => ({
+          part_code,
+          bom_name: bom_name.slice(0, 24),
+          named_in_operation,
+        })));
         let maxItems = 12;
         let maxChars = 160;
         const buildPrompt = () => {
@@ -2113,7 +2185,12 @@ export async function buildOrchestratorServer(
         if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
           throw Object.assign(new Error("模型选择了候选列表之外的零件"), { code: "INVALID_HIGHLIGHT_PARTS" });
         }
-        const selection = resolveHighlightParts(job, opCode, parsed.data.part_codes, bodies);
+        const groundedCodes = groundHighlightPartCodesForOperation(
+          candidateRows,
+          operationText,
+          parsed.data.part_codes,
+        );
+        const selection = resolveHighlightParts(job, opCode, groundedCodes, bodies);
         if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
         const proxyBodies = resolveSupportingBodyProxies(
           bodies,
@@ -2432,6 +2509,7 @@ export async function buildOrchestratorServer(
           ...job.view_plan,
           views: { ...job.view_plan.views, [proposal.op_code]: view },
         };
+        const previousPng = job.view_pngs[proposal.op_code];
         delete job.view_pngs[proposal.op_code];
         job.views = new Map(job.views ?? []);
         job.views.delete(proposal.op_code);
@@ -2446,7 +2524,8 @@ export async function buildOrchestratorServer(
           view_cutaway: cutaway,
         });
         persist(job);
-        const renders = startViewRenders(job, job.view_plan, [proposal.op_code]);
+        const previousPngs = previousPng ? new Map([[proposal.op_code, previousPng]]) : new Map<string, string>();
+        const renders = startViewRenders(job, job.view_plan, [proposal.op_code], previousPngs);
         return { proposal, operation: op, scorecard: op.scorecard, render_pending: renders.has(proposal.op_code) };
       }
       if (op.generation?.state === "queued" || op.generation?.state === "running") {

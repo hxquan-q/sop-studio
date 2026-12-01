@@ -98,7 +98,8 @@ const ISO_YAW = -Math.PI / 4;
 const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
 const MAX_PROCESS_CALLOUTS = 20;
-const MAX_DIRECTION_PROBE_TARGETS = 12;
+const MAX_DIRECTION_PROBE_TARGETS = 40;
+const MAX_VIEW_PICK_RAYS = 120;
 
 export interface ProcessCalloutCluster {
   count: number;
@@ -366,39 +367,65 @@ const PROCESS_VIEW_AXES = [
   { direction: "negative-y", axis: 1, sign: -1 },
 ] as const satisfies ReadonlyArray<{ direction: Exclude<ProcessViewDirection, "iso">; axis: 0 | 1 | 2; sign: 1 | -1 }>;
 
+function processViewTargetKey(target: ProcessViewProbeTarget, targetId?: number): string {
+  return targetId === undefined
+    ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`
+    : `target:${targetId}`;
+}
+
+function processViewSampleDepths(sample: ProcessViewPickSample): { targetDepth: number; hitDepth: number } | undefined {
+  const { hit, origin, dir, samplePoint, target } = sample;
+  if (!hit) return undefined;
+  const directionLength = Math.hypot(...dir);
+  if (directionLength === 0) return undefined;
+  const rayDepth = (point: Vec3) =>
+    dot(point.map((coordinate, index) => coordinate - origin[index]!) as Vec3, dir) / directionLength;
+  const targetDepth = rayDepth(samplePoint ?? target.point);
+  const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
+  if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return undefined;
+  return { targetDepth, hitDepth };
+}
+
+function isTargetBodyHit(target: ProcessViewProbeTarget, hit: ProcessViewPickHit | null): boolean {
+  const hitBodyName = typeof hit?.body === "string" ? normalizedBodyName(hit.body) : undefined;
+  return Boolean(hitBodyName && (
+    (target.body !== undefined && hitBodyName === normalizedBodyName(target.body)) ||
+    (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
+  ));
+}
+
+function isProcessViewSampleOccluded(sample: ProcessViewPickSample): boolean {
+  if (!sample.hit || isTargetBodyHit(sample.target, sample.hit)) return false;
+  const depths = processViewSampleDepths(sample);
+  return Boolean(depths && depths.hitDepth < depths.targetDepth - 3);
+}
+
+function visibleProcessViewTargets(samples: ProcessViewPickSample[], hasCutaway: boolean): Set<string> {
+  const visibleTargets = new Set<string>();
+  for (const sample of samples) {
+    const targetKey = processViewTargetKey(sample.target, sample.targetId);
+    if (!sample.hit) {
+      if (sample.target.kind === "anchor" && hasCutaway) visibleTargets.add(targetKey);
+      continue;
+    }
+    if (isTargetBodyHit(sample.target, sample.hit)) {
+      visibleTargets.add(targetKey);
+      continue;
+    }
+    if (sample.target.kind !== "anchor") continue;
+    const depths = processViewSampleDepths(sample);
+    if (depths && depths.hitDepth >= depths.targetDepth - 3) visibleTargets.add(targetKey);
+  }
+  return visibleTargets;
+}
+
 export function scoreProcessViewPickHits(
   hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
   _envelopeBodies: ReadonlySet<string>,
+  cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {},
 ): ProcessViewDirectionScores {
-  const score = (direction: Exclude<ProcessViewDirection, "iso">) => {
-    const visibleTargets = new Set<string>();
-    hitsByDirection[direction].forEach(({ target, targetId, samplePoint, hit, origin, dir }) => {
-      if (!hit) return;
-      const directionLength = Math.hypot(...dir);
-      if (directionLength === 0) return;
-      const rayDepth = (point: Vec3) =>
-        dot(point.map((coordinate, index) => coordinate - origin[index]!) as Vec3, dir) / directionLength;
-      const targetDepth = rayDepth(samplePoint ?? target.point);
-      const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
-      if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return;
-
-      const hitBodyName = typeof hit.body === "string" ? normalizedBodyName(hit.body) : undefined;
-      const targetBodyHit = hitBodyName && (
-        (target.body !== undefined && hitBodyName === normalizedBodyName(target.body)) ||
-        (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
-      );
-
-      const behindTarget = hitDepth >= targetDepth - 3;
-      if (targetBodyHit || behindTarget) {
-        visibleTargets.add(
-          targetId === undefined
-            ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`
-            : `target:${targetId}`,
-        );
-      }
-    });
-    return visibleTargets.size;
-  };
+  const score = (direction: ProcessViewDirectionKey) =>
+    visibleProcessViewTargets(hitsByDirection[direction], (cutawayByDirection[direction]?.length ?? 0) > 0).size;
   return {
     positiveZ: score("positive-z"),
     negativeZ: score("negative-z"),
@@ -515,7 +542,10 @@ export function collectProcessViewCutawayBodies(
   },
 ): string[] {
   const knownBodies = new Set([...bodyNames].map(normalizedBodyName));
-  const highlighted = new Set([...highlightBodies].map(normalizedBodyName));
+  const highlighted = new Set([
+    ...highlightBodies,
+    ...samples.flatMap(({ target }) => [target.body, target.proxy_body].filter((body): body is string => Boolean(body))),
+  ].map(normalizedBodyName));
   const envelopes = new Set([...envelopeBodies].map(normalizedBodyName));
   const blockedTargets = new Map<string, Set<string>>();
   for (const sample of samples) {
@@ -592,63 +622,70 @@ export async function measureProcessViewDirection(
   const visibilityCommands = operationViewCommands(view, bodyNames)
     .filter((command) => command.command === "browser.visibility");
   const probePath = `${stpPath}.${randomUUID()}.view-pick.json`;
-  const probeSamples = uniqueTargets.flatMap((target, targetId) =>
-    (target.samples ?? [target.point]).map((samplePoint) => ({
-      target: { ...target, point: samplePoint },
-      targetId,
-      samplePoint,
-    })),
-  );
+  const stage1Probes = uniqueTargets.map((target, targetId) => ({
+    target: { ...target, point: target.point },
+    targetId,
+    samplePoint: target.point,
+  }));
+  type ProbeRay = typeof stage1Probes[number];
   const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
   const runPick = async (
-    targets: typeof probeSamples,
+    targets: ProbeRay[],
     axes: typeof PROCESS_VIEW_AXES[number][],
     hiddenBodies: string[] = [],
   ): Promise<{ hits: unknown[]; rays: Array<{ origin: Vec3; dir: Vec3 }> }> => {
-    let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
-    let stdout: string | undefined;
-    for (const [attempt, [offsetX, offsetY]] of rayOffsets.entries()) {
-      rays = targets.flatMap(({ samplePoint }) => axes.map(({ axis, sign }) => {
-        const origin = [...samplePoint];
-        const dir: Vec3 = [0, 0, 0];
-        const crossAxes = [0, 1, 2].filter((index) => index !== axis);
-        origin[crossAxes[0]!] = origin[crossAxes[0]!]! + offsetX;
-        origin[crossAxes[1]!] = origin[crossAxes[1]!]! + offsetY;
-        origin[axis] = sign > 0 ? max[axis]! + margin : min[axis]! - margin;
-        dir[axis] = sign > 0 ? -1 : 1;
-        return { origin: origin as Vec3, dir };
-      }));
-      const commands = [
-        ...visibilityCommands,
-        ...(hiddenBodies.length
-          ? [{ command: "browser.visibility", params: { items: hiddenBodies, visible: false } }]
-          : []),
-        { command: "view.pick", params: { rays } },
-      ];
-      fs.writeFileSync(probePath, JSON.stringify({ commands }));
-      try {
-        stdout = await runPickScript(solidcraftBin, probePath, stpPath);
-        break;
-      } catch (error) {
-        const errorText = isObject(error) && typeof error.stderr === "string"
-          ? error.stderr
-          : error instanceof Error ? error.message : String(error);
-        if (!errorText.includes("no outward normal") || attempt === rayOffsets.length - 1) throw error;
+    const maxTargetsPerRun = Math.max(1, Math.floor(MAX_VIEW_PICK_RAYS / axes.length));
+    const allHits: unknown[] = [];
+    const allRays: Array<{ origin: Vec3; dir: Vec3 }> = [];
+    for (let start = 0; start < targets.length; start += maxTargetsPerRun) {
+      const targetBatch = targets.slice(start, start + maxTargetsPerRun);
+      let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
+      let stdout: string | undefined;
+      for (const [attempt, [offsetX, offsetY]] of rayOffsets.entries()) {
+        rays = targetBatch.flatMap(({ samplePoint }) => axes.map(({ axis, sign }) => {
+          const origin = [...samplePoint];
+          const dir: Vec3 = [0, 0, 0];
+          const crossAxes = [0, 1, 2].filter((index) => index !== axis);
+          origin[crossAxes[0]!] = origin[crossAxes[0]!]! + offsetX;
+          origin[crossAxes[1]!] = origin[crossAxes[1]!]! + offsetY;
+          origin[axis] = sign > 0 ? max[axis]! + margin : min[axis]! - margin;
+          dir[axis] = sign > 0 ? -1 : 1;
+          return { origin: origin as Vec3, dir };
+        }));
+        const commands = [
+          ...visibilityCommands,
+          ...(hiddenBodies.length
+            ? [{ command: "browser.visibility", params: { items: hiddenBodies, visible: false } }]
+            : []),
+          { command: "view.pick", params: { rays } },
+        ];
+        fs.writeFileSync(probePath, JSON.stringify({ commands }));
+        try {
+          stdout = await runPickScript(solidcraftBin, probePath, stpPath);
+          break;
+        } catch (error) {
+          const errorText = isObject(error) && typeof error.stderr === "string"
+            ? error.stderr
+            : error instanceof Error ? error.message : String(error);
+          if (!errorText.includes("no outward normal") || attempt === rayOffsets.length - 1) throw error;
+        }
       }
+      if (stdout === undefined) throw new Error("SolidCraft did not complete the view.pick direction probe");
+      const result: unknown = JSON.parse(stdout);
+      const entries = Array.isArray(result)
+        ? result
+        : isObject(result) && Array.isArray(result.results) ? result.results : [];
+      const pick = entries.find((entry) =>
+        isObject(entry) && entry.frame === "rays" && Array.isArray(entry.hits),
+      );
+      const hits = isObject(pick) && Array.isArray(pick.hits) ? pick.hits : undefined;
+      if (!hits || hits.length !== rays.length) {
+        throw new Error("SolidCraft returned an incomplete view.pick result");
+      }
+      allHits.push(...hits);
+      allRays.push(...rays);
     }
-    if (stdout === undefined) throw new Error("SolidCraft did not complete the view.pick direction probe");
-    const result: unknown = JSON.parse(stdout);
-    const entries = Array.isArray(result)
-      ? result
-      : isObject(result) && Array.isArray(result.results) ? result.results : [];
-    const pick = entries.find((entry) =>
-      isObject(entry) && entry.frame === "rays" && Array.isArray(entry.hits),
-    );
-    const hits = isObject(pick) && Array.isArray(pick.hits) ? pick.hits : undefined;
-    if (!hits || hits.length !== rays.length) {
-      throw new Error("SolidCraft returned an incomplete view.pick result");
-    }
-    return { hits, rays };
+    return { hits: allHits, rays: allRays };
   };
   const toPickHit = (rawHit: unknown): ProcessViewPickHit | null => isObject(rawHit)
     ? {
@@ -657,50 +694,161 @@ export async function measureProcessViewDirection(
         depth: typeof rawHit.depth === "number" ? rawHit.depth : null,
       }
     : null;
+  const toPickedSamples = (
+    probes: ProbeRay[],
+    axes: typeof PROCESS_VIEW_AXES[number][],
+    picked: { hits: unknown[]; rays: Array<{ origin: Vec3; dir: Vec3 }> },
+    directionIndex: number,
+  ): ProcessViewPickSample[] => probes.map((probe, sampleIndex) => {
+    const index = sampleIndex * axes.length + directionIndex;
+    return {
+      ...probe,
+      hit: toPickHit(picked.hits[index]),
+      origin: picked.rays[index]!.origin,
+      dir: picked.rays[index]!.dir,
+    };
+  });
+  const toFirstHits = (samples: ProcessViewPickSample[]) => samples.map((sample) => ({
+    kind: sample.target.kind,
+    target: sample.samplePoint ?? sample.target.point,
+    body: sample.hit?.body ?? "<no-hit>",
+    point: sample.hit?.point ?? null,
+    depth: sample.hit?.depth ?? null,
+  }));
   try {
-    const initial = await runPick(probeSamples, [...PROCESS_VIEW_AXES]);
-    const hitsByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
+    const stage1Pick = await runPick(stage1Probes, [...PROCESS_VIEW_AXES]);
+    const stage1SamplesByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
       "positive-z": [], "negative-z": [], "positive-x": [],
       "negative-x": [], "positive-y": [], "negative-y": [],
     };
+    const diagnosticSamplesByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    const finalVisibleByDirection: Record<ProcessViewDirectionKey, Set<string>> = {
+      "positive-z": new Set(), "negative-z": new Set(), "positive-x": new Set(),
+      "negative-x": new Set(), "positive-y": new Set(), "negative-y": new Set(),
+    };
+    for (const [directionIndex, { direction }] of PROCESS_VIEW_AXES.entries()) {
+      const samples = toPickedSamples(stage1Probes, [...PROCESS_VIEW_AXES], stage1Pick, directionIndex);
+      stage1SamplesByDirection[direction] = samples;
+      diagnosticSamplesByDirection[direction] = [...samples];
+      finalVisibleByDirection[direction] = visibleProcessViewTargets(samples, false);
+    }
+    const stage1Scores = scoreProcessViewPickHits(stage1SamplesByDirection, envelopeBodies);
+    const scoreByDirection: Record<ProcessViewDirectionKey, number> = {
+      "positive-z": stage1Scores.positiveZ,
+      "negative-z": stage1Scores.negativeZ,
+      "positive-x": stage1Scores.positiveX,
+      "negative-x": stage1Scores.negativeX,
+      "positive-y": stage1Scores.positiveY,
+      "negative-y": stage1Scores.negativeY,
+    };
+    const scoreFieldByDirection: Record<ProcessViewDirectionKey, keyof ProcessViewDirectionScores> = {
+      "positive-z": "positiveZ",
+      "negative-z": "negativeZ",
+      "positive-x": "positiveX",
+      "negative-x": "negativeX",
+      "positive-y": "positiveY",
+      "negative-y": "negativeY",
+    };
+    const protectedBodies = uniqueTargets.flatMap((target) =>
+      [target.body, target.proxy_body].filter((body): body is string => Boolean(body)),
+    );
+    const cutawayEligibility = {
+      bodyNames: new Set(bodyNames),
+      highlightBodies: new Set([...view.highlight, ...(view.proxy_bodies ?? []), ...protectedBodies]),
+      envelopeBodies,
+    };
+    const blockedTargetCount = (samples: ProcessViewPickSample[], candidateBodies: string[]) => {
+      const bodiesToCount = new Set(candidateBodies);
+      return new Set(samples
+        .filter((sample) =>
+          typeof sample.hit?.body === "string" &&
+          bodiesToCount.has(sample.hit.body) &&
+          isProcessViewSampleOccluded(sample),
+        )
+        .map((sample) => processViewTargetKey(sample.target, sample.targetId))).size;
+    };
+    const candidates = PROCESS_VIEW_AXES.map(({ direction }, order) => {
+      const samples = stage1SamplesByDirection[direction];
+      const peelable = collectProcessViewCutawayBodies(samples, cutawayEligibility).slice(0, 4);
+      const blockedTargets = blockedTargetCount(samples, peelable);
+      const centerOccludedTargets = new Set(samples
+        .filter((sample) => sample.target.kind === "body" && isProcessViewSampleOccluded(sample))
+        .map((sample) => processViewTargetKey(sample.target, sample.targetId)));
+      return { direction, order, peelable, blockedTargets, centerOccludedTargets };
+    })
+      .filter(({ peelable, centerOccludedTargets }) => peelable.length > 0 || centerOccludedTargets.size > 0)
+      .sort((a, b) =>
+        scoreByDirection[b.direction] - scoreByDirection[a.direction] ||
+        b.blockedTargets - a.blockedTargets ||
+        a.order - b.order,
+      )
+      .slice(0, 2);
+    const cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    for (const candidate of candidates) {
+      const { direction, order } = candidate;
+      const axis = PROCESS_VIEW_AXES[order]!;
+      const visibleAfterStage1 = finalVisibleByDirection[direction];
+      const stage2Probes: ProbeRay[] = uniqueTargets.flatMap((target, targetId) =>
+        visibleAfterStage1.has(`target:${targetId}`)
+          ? []
+          : [{ target: { ...target, point: target.point }, targetId, samplePoint: target.point }],
+      );
+      let remainingCornerRays = Math.max(0, MAX_VIEW_PICK_RAYS - stage2Probes.length);
+      for (const probe of [...stage2Probes]) {
+        if (probe.target.kind !== "body") continue;
+        for (const samplePoint of (probe.target.samples ?? []).slice(1)) {
+          if (remainingCornerRays === 0) break;
+          stage2Probes.push({
+            ...probe,
+            target: { ...probe.target, point: samplePoint },
+            samplePoint,
+          });
+          remainingCornerRays -= 1;
+        }
+        if (remainingCornerRays === 0) break;
+      }
+      let cutaway = [...candidate.peelable];
+      cutawayByDirection[direction] = cutaway;
+      const firstStage2Pick = await runPick(stage2Probes, [axis], cutaway);
+      const firstStage2Samples = toPickedSamples(stage2Probes, [axis], firstStage2Pick, 0);
+      diagnosticSamplesByDirection[direction].push(...firstStage2Samples);
+      let stage2Visible = visibleProcessViewTargets(firstStage2Samples, cutaway.length > 0);
+      for (const targetKey of stage2Visible) finalVisibleByDirection[direction].add(targetKey);
+      const unresolvedSamples = firstStage2Samples.filter((sample) =>
+        !stage2Visible.has(processViewTargetKey(sample.target, sample.targetId)),
+      );
+      const secondRoundBodies = collectProcessViewCutawayBodies(unresolvedSamples, cutawayEligibility)
+        .filter((body) => !cutaway.includes(body));
+      const secondRoundTargetCount = blockedTargetCount(unresolvedSamples, secondRoundBodies);
+      if (secondRoundTargetCount >= 2 && cutaway.length < 4) {
+        const additionalBodies = secondRoundBodies.slice(0, 4 - cutaway.length);
+        if (additionalBodies.length) {
+          cutaway = [...cutaway, ...additionalBodies];
+          cutawayByDirection[direction] = cutaway;
+          const secondStage2Pick = await runPick(stage2Probes, [axis], cutaway);
+          const secondStage2Samples = toPickedSamples(stage2Probes, [axis], secondStage2Pick, 0);
+          diagnosticSamplesByDirection[direction].push(...secondStage2Samples);
+          stage2Visible = visibleProcessViewTargets(secondStage2Samples, cutaway.length > 0);
+          for (const targetKey of stage2Visible) finalVisibleByDirection[direction].add(targetKey);
+        }
+      }
+    }
+    const scores = { ...stage1Scores };
     const firstHits: ProcessViewDirectionMeasurement["firstHits"] = {
       "positive-z": [], "negative-z": [], "positive-x": [],
       "negative-x": [], "positive-y": [], "negative-y": [],
     };
-    const cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {};
-    for (const [directionIndex, { direction }] of PROCESS_VIEW_AXES.entries()) {
-      const initialSamples = probeSamples.map((probe, sampleIndex): ProcessViewPickSample => ({
-        ...probe,
-        hit: toPickHit(initial.hits[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]),
-        origin: initial.rays[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]!.origin,
-        dir: initial.rays[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]!.dir,
-      }));
-      const cutaway = collectProcessViewCutawayBodies(initialSamples, {
-        bodyNames: new Set(bodyNames),
-        highlightBodies: new Set([...view.highlight, ...(view.proxy_bodies ?? [])]),
-        envelopeBodies,
-      }).slice(0, 4);
-      cutawayByDirection[direction] = cutaway;
-      const picked = cutaway.length
-        ? await runPick(probeSamples, [PROCESS_VIEW_AXES[directionIndex]!], cutaway)
-        : initial;
-      const rayIndex = cutaway.length ? 0 : directionIndex;
-      probeSamples.forEach((probe, sampleIndex) => {
-        const index = cutaway.length ? sampleIndex : sampleIndex * PROCESS_VIEW_AXES.length + rayIndex;
-        const hit = toPickHit(picked.hits[index]);
-        const ray = picked.rays[index]!;
-        const sample: ProcessViewPickSample = { ...probe, hit, origin: ray.origin, dir: ray.dir };
-        hitsByDirection[direction].push(sample);
-        firstHits[direction].push({
-          kind: probe.target.kind,
-          target: probe.samplePoint,
-          body: hit?.body ?? "<no-hit>",
-          point: hit?.point ?? null,
-          depth: hit?.depth ?? null,
-        });
-      });
+    for (const { direction } of PROCESS_VIEW_AXES) {
+      scores[scoreFieldByDirection[direction]] = finalVisibleByDirection[direction].size;
+      firstHits[direction] = toFirstHits(diagnosticSamplesByDirection[direction]);
     }
-    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits, cutawayByDirection };
+    return { scores, firstHits, cutawayByDirection };
   } finally {
     fs.rmSync(probePath, { force: true });
   }
@@ -1065,7 +1213,7 @@ export function planOperationView(
       const firstName = baseNames[0]!;
       const sameBaseName = baseNames.every((name) => name === firstName);
       const suffix = partCounts.length > 1 && !sameBaseName
-        ? `等${partCounts.length}种\u00d7${item.count}`
+        ? `等\u00d7${item.count}`
         : item.count > 1 ? `\u00d7${item.count}` : "";
       item.label = calloutLabel(firstName, suffix, `${index + 1} `);
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];

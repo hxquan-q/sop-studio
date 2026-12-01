@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { highlightCandidates, listHighlightCandidates, resolveHighlightParts } from "../src/highlight_parts";
+import {
+  groundHighlightPartCodesForOperation,
+  highlightCandidates,
+  listHighlightCandidates,
+  operationHighlightText,
+  rankHighlightCandidatesForOperation,
+  resolveHighlightParts,
+} from "../src/highlight_parts";
 import type { StoredJobState, StoredOperationState } from "../src/server";
 
 function operation(
@@ -43,6 +50,51 @@ function fixture() {
 }
 
 describe("process-only highlight candidates", () => {
+  it("grounds picks in named non-envelope candidates and falls back by occurrence count", () => {
+    const candidates = [
+      { part_code: "SCREW", bom_name: "调谐螺杆\\A", kind: "body" as const, count: 4, envelope: false },
+      { part_code: "TAP-LOW", bom_name: "抽头片\\B", kind: "body" as const, count: 2, envelope: false },
+      { part_code: "TAP-HIGH", bom_name: "抽头片\\C", kind: "body" as const, count: 5, envelope: false },
+      { part_code: "ENVELOPE", bom_name: "抽头片\\Housing", kind: "body" as const, count: 20, envelope: true },
+      { part_code: "SHORT", bom_name: "A\\Part", kind: "body" as const, count: 1, envelope: false },
+    ];
+    const operationText = "A06 互检确认抽头片位置";
+    const ranked = rankHighlightCandidatesForOperation(candidates, operationText);
+
+    expect(ranked.slice(0, 2).map(({ part_code, named_in_operation }) => [part_code, named_in_operation])).toEqual([
+      ["TAP-LOW", true],
+      ["TAP-HIGH", true],
+    ]);
+    expect(ranked.find((candidate) => candidate.part_code === "ENVELOPE")?.named_in_operation).toBe(false);
+    expect(ranked.find((candidate) => candidate.part_code === "SHORT")?.named_in_operation).toBe(false);
+    expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW", "TAP-LOW"])).toEqual(["TAP-LOW"]);
+    expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW"])).toEqual(["TAP-HIGH", "TAP-LOW"]);
+    expect(groundHighlightPartCodesForOperation(candidates, "螺母", ["TAP-LOW", "SCREW"])).toEqual(["TAP-LOW", "SCREW"]);
+  });
+
+  it("builds grounding text from operation name, steps, checks, notes, and parameters", () => {
+    const op = {
+      op_name: "A06 抽头片装配",
+      slice: { sheet_name: "A06" },
+      routing_steps: ["安装抽头片"],
+      routing: {
+        std: "",
+        tools: [],
+        mutual_checks: ["互检抽头片位置"],
+        self_checks: ["检查贴合"],
+        notes: ["避免刮伤"],
+        params: ["温度=180"],
+      },
+    } as unknown as StoredOperationState;
+
+    expect(operationHighlightText(op)).toContain("A06 抽头片装配");
+    expect(operationHighlightText(op)).toContain("安装抽头片");
+    expect(operationHighlightText(op)).toContain("互检抽头片位置");
+    expect(operationHighlightText(op)).toContain("检查贴合");
+    expect(operationHighlightText(op)).toContain("避免刮伤");
+    expect(operationHighlightText(op)).toContain("温度=180");
+  });
+
   it("keeps only prior installed part occurrences present in SolidCraft eval", () => {
     const { job, bodies } = fixture();
     expect(highlightCandidates(job, "T01", [
