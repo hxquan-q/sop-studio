@@ -874,6 +874,75 @@ describe("planOperationView", () => {
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
 
+  it("uses the trimmed BOM base name for process-only labels", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "TAP",
+        bom_name: "  抽头片\\SGR80409777-D_V100  ",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0]],
+      }],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片");
+  });
+
+  it("uses one base name for mixed clusters whose members share it", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [
+        { part_code: "TAP-A", bom_name: "抽头片\\PART-A", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        { part_code: "TAP-B", bom_name: "抽头片\\PART-B", occurrences: [], anchors_mm: [[0, 0, 0]] },
+      ],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片×2");
+  });
+
+  it("preserves the mixed suffix when different base names leave no room for a name", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [
+        { part_code: "TAP", bom_name: "抽头片\\PART-A", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        {
+          part_code: "BOLT",
+          bom_name: "螺栓\\PART-B",
+          occurrences: [],
+          anchors_mm: [[0, 0, 0], [1, 0, 0]],
+        },
+      ],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 等2种×3");
+  });
+
+  it("keeps the quantity suffix for repeated single-part anchors", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "TAP",
+        bom_name: "抽头片\\PART-A",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0], [1, 0, 0]],
+      }],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片×2");
+  });
+
   it("preserves the cluster number and mixed-count suffix when the name does not fit", () => {
     const parts = Array.from({ length: 10 }, (_, index) => ({
       part_code: `SCREW-${index}`,

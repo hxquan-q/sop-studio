@@ -716,6 +716,10 @@ function calloutLabel(bomName: string, suffix = "", prefix = ""): string {
   return `${prefix}${name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
 }
 
+function processOnlyCalloutBaseName(bomName: string): string {
+  return bomName.split("\\", 1)[0]!.trim();
+}
+
 export type CalloutAnchor = { label: string; anchor: [number, number] };
 type SolverCallout = CalloutAnchor & {
   member_anchors_px?: [number, number][];
@@ -940,7 +944,7 @@ export function planOperationView(
         bom_name: part.bom_name,
         occurrences: part.occurrences,
         anchors_mm: part.anchors_mm ?? [],
-        label: calloutLabel(part.bom_name),
+        label: calloutLabel(processOnlyCalloutBaseName(part.bom_name)),
       }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
   for (const body of bodies) {
@@ -1055,8 +1059,12 @@ export function planOperationView(
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
     anchors.forEach((item, index) => {
       const partCounts = [...(item.partCounts ?? [])].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-      const firstName = plannedParts[partCounts[0]![0]]!.bom_name;
-      const suffix = partCounts.length > 1
+      const baseNames = partCounts.map(([partIndex]) =>
+        processOnlyCalloutBaseName(plannedParts[partIndex]!.bom_name),
+      );
+      const firstName = baseNames[0]!;
+      const sameBaseName = baseNames.every((name) => name === firstName);
+      const suffix = partCounts.length > 1 && !sameBaseName
         ? `等${partCounts.length}种\u00d7${item.count}`
         : item.count > 1 ? `\u00d7${item.count}` : "";
       item.label = calloutLabel(firstName, suffix, `${index + 1} `);

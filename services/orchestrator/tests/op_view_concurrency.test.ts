@@ -107,7 +107,7 @@ describe("renderOperationViews concurrency", () => {
     );
 
     const png = await renders.get(opCode);
-    const expected = `${createHash("sha256").update(opCode).digest("hex").slice(0, 16)}.png`;
+    const expected = `${createHash("sha256").update(opCode).update(JSON.stringify(view)).digest("hex").slice(0, 16)}.png`;
     expect(path.basename(png!)).toBe(expected);
   });
 });
