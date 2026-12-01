@@ -8,6 +8,7 @@
 - Partition anchors into Top, Bottom, Left, and Right margin rails (`14%` outer gutter).
 - Sort Left/Right rail callout slots strictly by anchor `y_px` ascending (`y_1 <= y_2 <= ... <= y_k`); sort Top/Bottom rail slots strictly by anchor `x_px` ascending.
 - Enforce minimum vertical/horizontal slot pitch `h_box + 12 px` via single-pass quadratic slack projection. Two segments on the same monotonic rail cannot intersect (`crossings == 0`).
+- Process-only orchestrator callouts use fixed rail slots and a minimum-total-leader-length assignment (`munkres`) with a crossing-reducing safety pass to produce zero crossings. The compiler's monotonic slack-projection solver is unchanged.
 
 ## 3. `xltpl` + ZIP-Level `xl/drawings/drawingN.xml` Injection
 - **Step 1**: Render merged-cell text fields into template `XCP-RD-RF-25-01(V1.07).xlsx` using [`zhangyu836/xltpl`](https://github.com/zhangyu836/xltpl). **NEVER open and save the workbook with [`openpyxl`](https://openpyxl.readthedocs.io/)**.
