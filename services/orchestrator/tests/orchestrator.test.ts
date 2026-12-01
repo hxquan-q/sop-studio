@@ -893,6 +893,11 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(after.candidate.active_bboxes_px).toEqual([]);
     const job = (await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept", headers })).json();
     expect(job.audit.some((event: { action: string }) => event.action === "highlight_parts_accepted")).toBe(true);
+    expect(job.agent_proposals.find((item: { id: string }) => item.id === "highlight-valid")?.payload).toMatchObject({
+      view_direction: "iso",
+      view_direction_scores: { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 },
+      view_cutaway: [],
+    });
 
     const invalid = await app.inject({
       method: "POST",
