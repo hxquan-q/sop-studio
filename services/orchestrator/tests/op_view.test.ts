@@ -508,6 +508,7 @@ describe("planOperationView", () => {
       new Set(),
       [800, 600],
       runner,
+      1,
     );
 
     expect(measurement.scores.negativeZ).toBe(2);
@@ -707,6 +708,7 @@ describe("planOperationView", () => {
       new Set(),
       size,
       runner,
+      1,
     );
     const expectedStage1Calls = Math.ceil(targets.length * 6 / 120);
     const stage1Calls = callLog.slice(0, expectedStage1Calls);
@@ -722,6 +724,71 @@ describe("planOperationView", () => {
     expect(measurement.scores.negativeZ).toBe(40);
     expect(measurement.scores.positiveX).toBe(1);
     expect(measurement.cutawayByDirection?.["positive-x"]).toEqual([]);
+  });
+
+  it("fans picks out into bounded parallel chunks without scrambling hit order", async () => {
+    const targetNames = Array.from({ length: 12 }, (_, index) => `FanTarget${index}`);
+    const bodies = targetNames.map((name, index) => ({
+      name,
+      bbox: {
+        min: [index * 10, 0, 0] as [number, number, number],
+        max: [index * 10 + 2, 2, 2] as [number, number, number],
+      },
+    }));
+    const parts = targetNames.map((name, index) => ({
+      part_code: `FAN${index}`,
+      bom_name: `Fan ${index}`,
+      occurrences: [name],
+    }));
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 500 },
+      process_only: true,
+      highlight: targetNames,
+      context: [],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const rayCounts: number[] = [];
+    let parallelCalls = 0;
+    let inFlight = 0;
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      rayCounts.push(rays.length);
+      inFlight += 1;
+      parallelCalls = Math.max(parallelCalls, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const hits = rays.map((ray) => {
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (!isNegativeZ) return null;
+        const index = Math.round((ray.origin[0]! - 1) / 10);
+        const body = targetNames[index];
+        if (body === undefined || Math.abs(ray.origin[1]! - 1) > 0.001) return null;
+        return { body, point: [ray.origin[0], ray.origin[1], 1] };
+      });
+      inFlight -= 1;
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      targetNames,
+      bodies,
+      view,
+      parts,
+      new Set(),
+      [800, 600],
+      runner,
+    );
+
+    expect(measurement.scores.negativeZ).toBe(12);
+    const stage1Counts = rayCounts.slice(0, 6);
+    expect(stage1Counts).toHaveLength(6);
+    expect(Math.max(...stage1Counts)).toBeLessThanOrEqual(Math.ceil(12 * 6 / 6));
+    expect(stage1Counts.reduce((total, count) => total + count, 0)).toBe(12 * 6);
+    expect(parallelCalls).toBeGreaterThan(1);
   });
 
   it("keeps the 40-target worst case within six 120-ray runner calls", async () => {
@@ -827,6 +894,7 @@ describe("planOperationView", () => {
       new Set(),
       size,
       runner,
+      1,
     );
     const stage1Calls = callLog.filter(({ hidden }) => !hidden.some((name) => name === "OuterZ" || name === "OuterX"));
     const stage2Calls = callLog.filter(({ hidden }) => hidden.some((name) => name === "OuterZ" || name === "OuterX"));
