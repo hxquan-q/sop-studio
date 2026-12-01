@@ -581,13 +581,13 @@ export function collectProcessViewCutawayBodies(
     .map(([body]) => body);
 }
 
-type ViewPickScriptRunner = (solidcraftBin: string, probePath: string, stpPath: string) => Promise<string>;
+type ViewPickScriptRunner = (solidcraftBin: string, probePath: string, stpPath: string, signal?: AbortSignal) => Promise<string>;
 
-const runViewPickScript: ViewPickScriptRunner = async (solidcraftBin, probePath, stpPath) => {
+const runViewPickScript: ViewPickScriptRunner = async (solidcraftBin, probePath, stpPath, signal) => {
   const { stdout } = await execFileAsync(
     solidcraftBin,
     ["run", probePath, "--in", stpPath, "--results"],
-    { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
+    { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024, signal },
   );
   return stdout;
 };
@@ -650,6 +650,8 @@ export async function measureProcessViewDirection(
   }));
   type ProbeRay = typeof stage1Probes[number];
   const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
+  const abortController = new AbortController();
+  const abortSignal = abortController.signal;
   const runPick = async (
     targets: ProbeRay[],
     axes: typeof PROCESS_VIEW_AXES[number][],
@@ -666,7 +668,12 @@ export async function measureProcessViewDirection(
     for (let start = 0; start < pairs.length; start += chunkSize) {
       chunks.push(pairs.slice(start, start + chunkSize));
     }
-    const chunkResults = await mapWithConcurrency(chunks, fanout, async (chunk) => {
+    const errorTextOf = (error: unknown) => isObject(error) && typeof error.stderr === "string"
+      ? error.stderr
+      : error instanceof Error ? error.message : String(error);
+    const runChunk = async (
+      chunk: RayPair[],
+    ): Promise<{ hits: unknown[]; rays: Array<{ origin: Vec3; dir: Vec3 }> }> => {
       const chunkProbePath = `${stpPath}.${randomUUID()}.view-pick.json`;
       let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
       let stdout: string | undefined;
@@ -691,13 +698,20 @@ export async function measureProcessViewDirection(
           ];
           fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           try {
-            stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath);
+            stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, abortSignal);
             break;
           } catch (error) {
-            const errorText = isObject(error) && typeof error.stderr === "string"
-              ? error.stderr
-              : error instanceof Error ? error.message : String(error);
-            if (!errorText.includes("no outward normal") || attempt === rayOffsets.length - 1) throw error;
+            const errorText = errorTextOf(error);
+            if (!errorText.includes("no outward normal")) throw error;
+            if (attempt === rayOffsets.length - 1) {
+              // Rays in one chunk can need incompatible origin offsets; split so each
+              // half retries independently instead of failing the whole probe.
+              if (chunk.length === 1) throw error;
+              const mid = Math.ceil(chunk.length / 2);
+              const first = await runChunk(chunk.slice(0, mid));
+              const second = await runChunk(chunk.slice(mid));
+              return { hits: [...first.hits, ...second.hits], rays: [...first.rays, ...second.rays] };
+            }
           }
         }
         if (stdout === undefined) throw new Error("SolidCraft did not complete the view.pick direction probe");
@@ -715,6 +729,15 @@ export async function measureProcessViewDirection(
         return { hits, rays };
       } finally {
         fs.rmSync(chunkProbePath, { force: true });
+      }
+    };
+    const chunkResults = await mapWithConcurrency(chunks, fanout, async (chunk) => {
+      if (abortSignal.aborted) throw new Error("view.pick direction probe aborted");
+      try {
+        return await runChunk(chunk);
+      } catch (error) {
+        abortController.abort();
+        throw error;
       }
     });
     return {
