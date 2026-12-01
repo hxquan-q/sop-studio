@@ -104,6 +104,8 @@ const MAX_VIEW_PICK_RAYS = 120;
 // never interact, so fan chunks out across parallel solidcraft processes.
 const VIEW_PROBE_PARALLELISM = Math.max(1, Number(process.env.SOP_VIEW_PROBE_PARALLELISM ?? 6) || 6);
 // Bounds pathological split-retry recovery; normal probing takes seconds per chunk.
+// SOP_VIEW_PROBE_TIMEOUT_MS overrides the ten-minute default but is clamped to at
+// least one minute; unset or unparsable values fall back to the default.
 const VIEW_PROBE_DEADLINE_MS = Math.max(60_000, Number(process.env.SOP_VIEW_PROBE_TIMEOUT_MS ?? 600_000) || 600_000);
 
 export interface ProcessCalloutCluster {
@@ -705,6 +707,9 @@ export async function measureProcessViewDirection(
           fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           try {
             stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, abortSignal);
+            if (Date.now() > probeDeadline) {
+              throw new Error("SolidCraft view.pick direction probe exceeded its time budget");
+            }
             break;
           } catch (error) {
             const errorText = errorTextOf(error);
