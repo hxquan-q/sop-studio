@@ -490,6 +490,46 @@ describe("planOperationView", () => {
     expect(Math.abs(view.camera.target[0] - -70)).toBeLessThan(Math.abs(view.camera.target[0] - 200));
   });
 
+  it("frames process-only target anchors inside the callout gutters", () => {
+    const size: [number, number] = [720, 560];
+    const [width, height] = size;
+    const gutterW = Math.max(120, width * 0.14);
+    const gutterH = Math.max(72, height * 0.14);
+    const view = planOperationView(
+      [
+        {
+          name: "LeftTarget",
+          bbox: { min: [-1000, -10, 0] as [number, number, number], max: [-990, 10, 10] as [number, number, number] },
+        },
+        {
+          name: "RightTarget",
+          bbox: { min: [990, -10, 0] as [number, number, number], max: [1000, 10, 10] as [number, number, number] },
+        },
+      ],
+      { active_parts: [], historical_occurrences: ["LeftTarget", "RightTarget"] },
+      size,
+      [
+        { part_code: "LEFT", bom_name: "Left target", occurrences: ["LeftTarget"], anchors_mm: [[-995, 0, 5]] },
+        { part_code: "RIGHT", bom_name: "Right target", occurrences: ["RightTarget"], anchors_mm: [[995, 0, 5]] },
+      ],
+      "positive-z",
+    );
+    const points = view.callouts.flatMap(({ anchor_px, member_anchors_px }) => [
+      anchor_px,
+      ...(member_anchors_px ?? []),
+    ]);
+
+    expect(view.callouts).toHaveLength(2);
+    expect(view.callouts.every(({ member_anchors_px }) => member_anchors_px?.length === 2)).toBe(true);
+    expect(points.length).toBeGreaterThan(view.callouts.length);
+    for (const [x, y] of points) {
+      expect(x).toBeGreaterThanOrEqual(gutterW + 12);
+      expect(x).toBeLessThanOrEqual(width - gutterW - 12);
+      expect(y).toBeGreaterThanOrEqual(gutterH + 12);
+      expect(y).toBeLessThanOrEqual(height - gutterH - 12);
+    }
+  });
+
   it("uses the station quantity in active-part callout labels", () => {
     const part: PartNodeDto = {
       part_code: "P1",

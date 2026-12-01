@@ -792,6 +792,7 @@ export function planOperationView(
   envelopeOccurrences?: ReadonlySet<string>,
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
+  const { gutterW, gutterH } = calloutGutters(width, height);
   const plannedParts = slice.active_parts.length > 0
     ? slice.active_parts.map((part) => ({
         part_code: part.part_code,
@@ -839,9 +840,11 @@ export function planOperationView(
     ? [...highlight.flatMap((name) => corners(boxes.get(name)!)), ...anchorTargets]
     : allBodyPoints;
   const focus = screenExtent(focusPoints, right, up);
-  const region: Rect = hasTargets
-    ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
-    : [MARGIN, MARGIN, width - MARGIN, height - MARGIN];
+  const region: Rect = processOnly && hasTargets
+    ? [gutterW + 12, gutterH + 12, width - gutterW - 12, height - gutterH - 12]
+    : hasTargets
+      ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
+      : [MARGIN, MARGIN, width - MARGIN, height - MARGIN];
   const regionW = region[2] - region[0];
   const regionH = region[3] - region[1];
   const fit = (e: typeof whole) => Math.min(regionW / Math.max(e.rMax - e.rMin, 1e-6), regionH / Math.max(e.uMax - e.uMin, 1e-6));
