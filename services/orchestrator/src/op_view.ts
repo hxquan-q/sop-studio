@@ -106,7 +106,7 @@ const VIEW_PROBE_PARALLELISM = Math.max(1, Number(process.env.SOP_VIEW_PROBE_PAR
 // Bounds pathological split-retry recovery; normal probing takes seconds per chunk.
 // SOP_VIEW_PROBE_TIMEOUT_MS overrides the ten-minute default but is clamped to at
 // least one minute; unset or unparsable values fall back to the default.
-const VIEW_PROBE_DEADLINE_MS = Math.max(60_000, Number(process.env.SOP_VIEW_PROBE_TIMEOUT_MS ?? 600_000) || 600_000);
+const VIEW_PROBE_DEADLINE_MS = Math.min(2_147_483_647, Math.max(60_000, Math.floor(Number(process.env.SOP_VIEW_PROBE_TIMEOUT_MS ?? 600_000) || 600_000)));
 
 export interface ProcessCalloutCluster {
   count: number;
@@ -701,11 +701,11 @@ export async function measureProcessViewDirection(
               : []),
             { command: "view.pick", params: { rays } },
           ];
+          fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           const remainingMs = probeDeadline - Date.now();
           if (remainingMs <= 0) {
             throw new Error("SolidCraft view.pick direction probe exceeded its time budget");
           }
-          fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           try {
             const deadlineSignal = AbortSignal.any([abortSignal, AbortSignal.timeout(remainingMs)]);
             stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, deadlineSignal);
