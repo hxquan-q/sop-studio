@@ -392,9 +392,9 @@ export function SettingsView() {
       </header>
 
       {!models && modelsLoading ? (
-        <p className="hint">
+        <div className="hint">
           <Spinner size={1} /> 正在读取模型目录…
-        </p>
+        </div>
       ) : null}
 
       {loadError ? (

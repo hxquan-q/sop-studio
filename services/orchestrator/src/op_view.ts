@@ -37,6 +37,7 @@ export interface OperationView {
   highlight: string[];
   proxy_bodies?: string[];
   anchor_proxies?: Array<{ anchor_mm: Vec3; body: string }>;
+  cutaway?: string[];
   /// 前序工序已装上的实体作背景；其余尚未装配的实体隐藏。
   context: string[];
   callouts: CalloutPlacementDto[];
@@ -65,12 +66,15 @@ export type ProcessViewPickHit = { body?: string | null; point?: Vec3 | null; de
 export interface ProcessViewProbeTarget {
   kind: "body" | "anchor";
   point: Vec3;
+  samples?: Vec3[];
   body?: string;
   bbox?: { min: Vec3; max: Vec3 };
   proxy_body?: string;
 }
 export interface ProcessViewPickSample {
   target: ProcessViewProbeTarget;
+  targetId?: number;
+  samplePoint?: Vec3;
   hit: ProcessViewPickHit | null;
   origin: Vec3;
   dir: Vec3;
@@ -79,6 +83,7 @@ export type ProcessViewDirectionKey = Exclude<ProcessViewDirection, "iso">;
 
 export interface ProcessViewDirectionMeasurement {
   scores: ProcessViewDirectionScores;
+  cutawayByDirection?: Partial<Record<ProcessViewDirectionKey, string[]>>;
   firstHits: Record<ProcessViewDirectionKey, Array<{
     kind: "body" | "anchor";
     target: Vec3;
@@ -206,8 +211,11 @@ const releaseRenderSlot = () => {
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
 
-export function chooseProcessViewDirection(scores: ProcessViewDirectionScores): ProcessViewDirection {
-  const choices: Array<[ProcessViewDirection, number]> = [
+export function chooseProcessViewDirection(
+  scores: ProcessViewDirectionScores,
+  cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {},
+): ProcessViewDirection {
+  const choices: Array<[ProcessViewDirectionKey, number]> = [
     ["positive-z", scores.positiveZ],
     ["negative-z", scores.negativeZ],
     ["positive-x", scores.positiveX],
@@ -215,7 +223,13 @@ export function chooseProcessViewDirection(scores: ProcessViewDirectionScores): 
     ["positive-y", scores.positiveY],
     ["negative-y", scores.negativeY],
   ];
-  const best = choices.reduce((winner, choice) => choice[1] > winner[1] ? choice : winner);
+  const best = choices.reduce((winner, choice) => {
+    if (choice[1] > winner[1]) return choice;
+    if (choice[1] < winner[1]) return winner;
+    const winnerCount = cutawayByDirection[winner[0]]?.length ?? 0;
+    const choiceCount = cutawayByDirection[choice[0]]?.length ?? 0;
+    return choiceCount < winnerCount ? choice : winner;
+  });
   return best[1] > 0 ? best[0] : "iso";
 }
 
@@ -354,30 +368,37 @@ const PROCESS_VIEW_AXES = [
 
 export function scoreProcessViewPickHits(
   hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
-  envelopeBodies: ReadonlySet<string>,
+  _envelopeBodies: ReadonlySet<string>,
 ): ProcessViewDirectionScores {
-  const envelopeBodyNames = new Set([...envelopeBodies].map(normalizedBodyName));
-  const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
-    hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
-      if (!hit) return false;
+  const score = (direction: Exclude<ProcessViewDirection, "iso">) => {
+    const visibleTargets = new Set<string>();
+    hitsByDirection[direction].forEach(({ target, targetId, samplePoint, hit, origin, dir }) => {
+      if (!hit) return;
       const directionLength = Math.hypot(...dir);
-      if (directionLength === 0) return false;
+      if (directionLength === 0) return;
       const rayDepth = (point: Vec3) =>
         dot(point.map((coordinate, index) => coordinate - origin[index]!) as Vec3, dir) / directionLength;
-      const targetDepth = rayDepth(target.point);
+      const targetDepth = rayDepth(samplePoint ?? target.point);
       const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
-      if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return false;
+      if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return;
 
       const hitBodyName = typeof hit.body === "string" ? normalizedBodyName(hit.body) : undefined;
-      if (hitBodyName && (
+      const targetBodyHit = hitBodyName && (
         (target.body !== undefined && hitBodyName === normalizedBodyName(target.body)) ||
         (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
-      )) return true;
+      );
 
       const behindTarget = hitDepth >= targetDepth - 3;
-      if (hitBodyName && envelopeBodyNames.has(hitBodyName)) return behindTarget;
-      return behindTarget;
-    }).length;
+      if (targetBodyHit || behindTarget) {
+        visibleTargets.add(
+          targetId === undefined
+            ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`
+            : `target:${targetId}`,
+        );
+      }
+    });
+    return visibleTargets.size;
+  };
   return {
     positiveZ: score("positive-z"),
     negativeZ: score("negative-z"),
@@ -399,7 +420,26 @@ export function processViewProbeTargets(
     .filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } =>
       Boolean(body.bbox && highlighted.has(normalizedBodyName(body.name))),
     )
-    .map((body) => ({ kind: "body" as const, point: center(body.bbox), body: body.name, bbox: body.bbox }));
+    .map((body) => {
+      const point = center(body.bbox);
+      const tetrahedralCorners: Array<[number, number, number]> = [
+        [body.bbox.min[0], body.bbox.min[1], body.bbox.min[2]],
+        [body.bbox.max[0], body.bbox.max[1], body.bbox.min[2]],
+        [body.bbox.max[0], body.bbox.min[1], body.bbox.max[2]],
+        [body.bbox.min[0], body.bbox.max[1], body.bbox.max[2]],
+      ];
+      return {
+        kind: "body" as const,
+        point,
+        samples: [point, ...tetrahedralCorners.map((corner) => [
+          point[0] + (corner[0] - point[0]) * 0.5,
+          point[1] + (corner[1] - point[1]) * 0.5,
+          point[2] + (corner[2] - point[2]) * 0.5,
+        ] as Vec3)],
+        body: body.name,
+        bbox: body.bbox,
+      };
+    });
   const { right, up } = basis(view.camera.yaw, view.camera.pitch);
   const scale = size[1] / (0.8 * view.camera.distance);
   const targetR = dot(view.camera.target, right);
@@ -462,6 +502,63 @@ export function processViewProbeTargets(
   return [...new Map(sampledTargets.map((target) => [`${target.kind}:${target.body ?? ""}:${target.point.join(",")}`, target])).values()];
 }
 
+export function collectProcessViewCutawayBodies(
+  samples: ProcessViewPickSample[],
+  {
+    bodyNames,
+    highlightBodies,
+    envelopeBodies,
+  }: {
+    bodyNames: ReadonlySet<string>;
+    highlightBodies: ReadonlySet<string>;
+    envelopeBodies: ReadonlySet<string>;
+  },
+): string[] {
+  const knownBodies = new Set([...bodyNames].map(normalizedBodyName));
+  const highlighted = new Set([...highlightBodies].map(normalizedBodyName));
+  const envelopes = new Set([...envelopeBodies].map(normalizedBodyName));
+  const blockedTargets = new Map<string, Set<string>>();
+  for (const sample of samples) {
+    const hit = sample.hit;
+    const body = typeof hit?.body === "string" ? hit.body : undefined;
+    if (!hit || !body || !bodyNames.has(body)) continue;
+    const normalized = normalizedBodyName(body);
+    if (!knownBodies.has(normalized) || highlighted.has(normalized) || envelopes.has(normalized)) continue;
+    if (
+      (sample.target.body && normalized === normalizedBodyName(sample.target.body)) ||
+      (sample.target.proxy_body && normalized === normalizedBodyName(sample.target.proxy_body))
+    ) continue;
+    const length = Math.hypot(...sample.dir);
+    if (length === 0) continue;
+    const rayDepth = (point: Vec3) =>
+      dot(point.map((coordinate, axis) => coordinate - sample.origin[axis]!) as Vec3, sample.dir) / length;
+    const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
+    const targetDepth = rayDepth(sample.samplePoint ?? sample.target.point);
+    if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || hitDepth >= targetDepth - 3) continue;
+    const targetKey = sample.targetId === undefined
+      ? `${sample.target.kind}:${sample.target.body ?? ""}:${sample.target.proxy_body ?? ""}:${sample.target.point.join(",")}`
+      : `target:${sample.targetId}`;
+    const targets = blockedTargets.get(body) ?? new Set<string>();
+    targets.add(targetKey);
+    blockedTargets.set(body, targets);
+  }
+  return [...blockedTargets]
+    .filter(([, targets]) => targets.size >= 2)
+    .sort(([bodyA, targetsA], [bodyB, targetsB]) => targetsB.size - targetsA.size || bodyA.localeCompare(bodyB))
+    .map(([body]) => body);
+}
+
+type ViewPickScriptRunner = (solidcraftBin: string, probePath: string, stpPath: string) => Promise<string>;
+
+const runViewPickScript: ViewPickScriptRunner = async (solidcraftBin, probePath, stpPath) => {
+  const { stdout } = await execFileAsync(
+    solidcraftBin,
+    ["run", probePath, "--in", stpPath, "--results"],
+    { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+  return stdout;
+};
+
 export async function measureProcessViewDirection(
   solidcraftBin: string,
   stpPath: string,
@@ -471,6 +568,7 @@ export async function measureProcessViewDirection(
   highlightParts: HighlightPart[],
   envelopeBodies: ReadonlySet<string>,
   size: [number, number],
+  runPickScript: ViewPickScriptRunner = runViewPickScript,
 ): Promise<ProcessViewDirectionMeasurement> {
   const uniqueTargets = processViewProbeTargets(view, size, bodies, highlightParts);
   const boxedBodies = bodies.filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } => Boolean(body.bbox));
@@ -481,20 +579,37 @@ export async function measureProcessViewDirection(
   const emptyScores: ProcessViewDirectionScores = {
     positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0,
   };
-  if (!boxedBodies.length || !uniqueTargets.length) return { scores: emptyScores, firstHits: emptyHits };
+  const emptyCutaway: Partial<Record<ProcessViewDirectionKey, string[]>> = {
+    "positive-z": [], "negative-z": [], "positive-x": [],
+    "negative-x": [], "positive-y": [], "negative-y": [],
+  };
+  if (!boxedBodies.length || !uniqueTargets.length) {
+    return { scores: emptyScores, firstHits: emptyHits, cutawayByDirection: emptyCutaway };
+  }
   const min = [0, 1, 2].map((axis) => Math.min(...boxedBodies.map((body) => body.bbox.min[axis]!))) as Vec3;
   const max = [0, 1, 2].map((axis) => Math.max(...boxedBodies.map((body) => body.bbox.max[axis]!))) as Vec3;
   const margin = Math.max(1, ...max.map((value, axis) => value - min[axis]!)) + 1;
   const visibilityCommands = operationViewCommands(view, bodyNames)
     .filter((command) => command.command === "browser.visibility");
   const probePath = `${stpPath}.${randomUUID()}.view-pick.json`;
-  try {
-    const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
+  const probeSamples = uniqueTargets.flatMap((target, targetId) =>
+    (target.samples ?? [target.point]).map((samplePoint) => ({
+      target: { ...target, point: samplePoint },
+      targetId,
+      samplePoint,
+    })),
+  );
+  const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
+  const runPick = async (
+    targets: typeof probeSamples,
+    axes: typeof PROCESS_VIEW_AXES[number][],
+    hiddenBodies: string[] = [],
+  ): Promise<{ hits: unknown[]; rays: Array<{ origin: Vec3; dir: Vec3 }> }> => {
     let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
     let stdout: string | undefined;
     for (const [attempt, [offsetX, offsetY]] of rayOffsets.entries()) {
-      rays = uniqueTargets.flatMap(({ point }) => PROCESS_VIEW_AXES.map(({ axis, sign }) => {
-        const origin = [...point];
+      rays = targets.flatMap(({ samplePoint }) => axes.map(({ axis, sign }) => {
+        const origin = [...samplePoint];
         const dir: Vec3 = [0, 0, 0];
         const crossAxes = [0, 1, 2].filter((index) => index !== axis);
         origin[crossAxes[0]!] = origin[crossAxes[0]!]! + offsetX;
@@ -503,18 +618,16 @@ export async function measureProcessViewDirection(
         dir[axis] = sign > 0 ? -1 : 1;
         return { origin: origin as Vec3, dir };
       }));
-      fs.writeFileSync(probePath, JSON.stringify({
-        commands: [
-          ...visibilityCommands,
-          { command: "view.pick", params: { rays } },
-        ],
-      }));
+      const commands = [
+        ...visibilityCommands,
+        ...(hiddenBodies.length
+          ? [{ command: "browser.visibility", params: { items: hiddenBodies, visible: false } }]
+          : []),
+        { command: "view.pick", params: { rays } },
+      ];
+      fs.writeFileSync(probePath, JSON.stringify({ commands }));
       try {
-        ({ stdout } = await execFileAsync(
-          solidcraftBin,
-          ["run", probePath, "--in", stpPath, "--results"],
-          { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
-        ));
+        stdout = await runPickScript(solidcraftBin, probePath, stpPath);
         break;
       } catch (error) {
         const errorText = isObject(error) && typeof error.stderr === "string"
@@ -535,6 +648,17 @@ export async function measureProcessViewDirection(
     if (!hits || hits.length !== rays.length) {
       throw new Error("SolidCraft returned an incomplete view.pick result");
     }
+    return { hits, rays };
+  };
+  const toPickHit = (rawHit: unknown): ProcessViewPickHit | null => isObject(rawHit)
+    ? {
+        body: typeof rawHit.body === "string" ? rawHit.body : null,
+        point: Array.isArray(rawHit.point) && rawHit.point.length === 3 ? rawHit.point as Vec3 : null,
+        depth: typeof rawHit.depth === "number" ? rawHit.depth : null,
+      }
+    : null;
+  try {
+    const initial = await runPick(probeSamples, [...PROCESS_VIEW_AXES]);
     const hitsByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
       "positive-z": [], "negative-z": [], "positive-x": [],
       "negative-x": [], "positive-y": [], "negative-y": [],
@@ -543,31 +667,40 @@ export async function measureProcessViewDirection(
       "positive-z": [], "negative-z": [], "positive-x": [],
       "negative-x": [], "positive-y": [], "negative-y": [],
     };
-    uniqueTargets.forEach((target, targetIndex) => {
-      PROCESS_VIEW_AXES.forEach(({ direction }, directionIndex) => {
-        const rayIndex = targetIndex * PROCESS_VIEW_AXES.length + directionIndex;
-        const rawHit = hits[rayIndex];
-        const hit = isObject(rawHit)
-          ? {
-              body: typeof rawHit.body === "string" ? rawHit.body : null,
-              point: Array.isArray(rawHit.point) && rawHit.point.length === 3
-                ? rawHit.point as Vec3
-                : null,
-              depth: typeof rawHit.depth === "number" ? rawHit.depth : null,
-            }
-          : null;
-        const ray = rays[rayIndex]!;
-        hitsByDirection[direction].push({ target, hit, origin: ray.origin, dir: ray.dir });
+    const cutawayByDirection: Partial<Record<ProcessViewDirectionKey, string[]>> = {};
+    for (const [directionIndex, { direction }] of PROCESS_VIEW_AXES.entries()) {
+      const initialSamples = probeSamples.map((probe, sampleIndex): ProcessViewPickSample => ({
+        ...probe,
+        hit: toPickHit(initial.hits[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]),
+        origin: initial.rays[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]!.origin,
+        dir: initial.rays[sampleIndex * PROCESS_VIEW_AXES.length + directionIndex]!.dir,
+      }));
+      const cutaway = collectProcessViewCutawayBodies(initialSamples, {
+        bodyNames: new Set(bodyNames),
+        highlightBodies: new Set([...view.highlight, ...(view.proxy_bodies ?? [])]),
+        envelopeBodies,
+      }).slice(0, 4);
+      cutawayByDirection[direction] = cutaway;
+      const picked = cutaway.length
+        ? await runPick(probeSamples, [PROCESS_VIEW_AXES[directionIndex]!], cutaway)
+        : initial;
+      const rayIndex = cutaway.length ? 0 : directionIndex;
+      probeSamples.forEach((probe, sampleIndex) => {
+        const index = cutaway.length ? sampleIndex : sampleIndex * PROCESS_VIEW_AXES.length + rayIndex;
+        const hit = toPickHit(picked.hits[index]);
+        const ray = picked.rays[index]!;
+        const sample: ProcessViewPickSample = { ...probe, hit, origin: ray.origin, dir: ray.dir };
+        hitsByDirection[direction].push(sample);
         firstHits[direction].push({
-          kind: target.kind,
-          target: target.point,
+          kind: probe.target.kind,
+          target: probe.samplePoint,
           body: hit?.body ?? "<no-hit>",
           point: hit?.point ?? null,
           depth: hit?.depth ?? null,
         });
       });
-    });
-    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits };
+    }
+    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits, cutawayByDirection };
   } finally {
     fs.rmSync(probePath, { force: true });
   }
@@ -581,6 +714,10 @@ function calloutLabel(bomName: string, suffix = "", prefix = ""): string {
   if (maxNameLength < 2) return `${prefix}${suffix}`;
   if (name.length <= maxNameLength) return `${prefix}${name.join("")}${suffix}`;
   return `${prefix}${name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
+}
+
+function processOnlyCalloutBaseName(bomName: string): string {
+  return bomName.split("\\", 1)[0]!.trim();
 }
 
 export type CalloutAnchor = { label: string; anchor: [number, number] };
@@ -790,6 +927,7 @@ export function planOperationView(
   processDirection?: ProcessViewDirection,
   includeCallouts = true,
   envelopeOccurrences?: ReadonlySet<string>,
+  cutawayBodies: string[] = [],
 ): OperationView {
   const processOnly = slice.active_parts.length === 0;
   const { gutterW, gutterH } = calloutGutters(width, height);
@@ -806,7 +944,7 @@ export function planOperationView(
         bom_name: part.bom_name,
         occurrences: part.occurrences,
         anchors_mm: part.anchors_mm ?? [],
-        label: calloutLabel(part.bom_name),
+        label: calloutLabel(processOnlyCalloutBaseName(part.bom_name)),
       }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
   for (const body of bodies) {
@@ -826,7 +964,10 @@ export function planOperationView(
   const proxy_bodies = [...new Set(anchor_proxies.map(({ body }) => body))];
   const highlight = [...new Set([...partBodies.flat(), ...proxy_bodies])];
   const lit = new Set(highlight);
-  const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
+  const cutawaySet = new Set(cutawayBodies);
+  const context = [...new Set(slice.historical_occurrences.filter((name) =>
+    boxes.has(name) && !lit.has(name) && !cutawaySet.has(name),
+  ))];
   const bodyTargets = highlight.map((name) => center(boxes.get(name)!));
   const anchorTargets = processOnly ? plannedParts.flatMap((part) => part.anchors_mm) : [];
   const hasTargets = bodyTargets.length > 0 || anchorTargets.length > 0;
@@ -918,8 +1059,12 @@ export function planOperationView(
     anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
     anchors.forEach((item, index) => {
       const partCounts = [...(item.partCounts ?? [])].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-      const firstName = plannedParts[partCounts[0]![0]]!.bom_name;
-      const suffix = partCounts.length > 1
+      const baseNames = partCounts.map(([partIndex]) =>
+        processOnlyCalloutBaseName(plannedParts[partIndex]!.bom_name),
+      );
+      const firstName = baseNames[0]!;
+      const sameBaseName = baseNames.every((name) => name === firstName);
+      const suffix = partCounts.length > 1 && !sameBaseName
         ? `等${partCounts.length}种\u00d7${item.count}`
         : item.count > 1 ? `\u00d7${item.count}` : "";
       item.label = calloutLabel(firstName, suffix, `${index + 1} `);
@@ -956,19 +1101,32 @@ export function planOperationView(
     const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
     active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
   }
-  return { camera, process_only: processOnly, highlight, proxy_bodies, anchor_proxies, context, callouts, active_bboxes_px };
+  return {
+    camera,
+    process_only: processOnly,
+    highlight,
+    proxy_bodies,
+    anchor_proxies,
+    cutaway: [...cutawaySet],
+    context,
+    callouts,
+    active_bboxes_px,
+  };
 }
 
 export function operationViewCommands(view: OperationView, bodyNames: string[]): Array<Record<string, unknown>> {
+  const cutaway = [...new Set(view.cutaway ?? [])];
+  const cutawayNames = new Set(cutaway);
   const shown = new Set([...view.highlight, ...view.context]);
-  const hidden = bodyNames.filter((name) => !shown.has(name));
+  const hidden = [...new Set([...bodyNames.filter((name) => !shown.has(name)), ...cutaway])];
+  const context = view.context.filter((name) => !cutawayNames.has(name));
   return [
     ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
-    ...(view.context.length
+    ...(context.length
       ? [{
           command: "appearance.assign",
           params: {
-            bodies: view.context,
+            bodies: context,
             color: view.process_only ? "#c9ced6" : "#b8c0ca",
             opacity: view.process_only ? 0.35 : 0.3,
           },
@@ -1028,7 +1186,7 @@ export function renderOperationViews(
   const renders = new Map<string, Promise<string>>();
   for (const [opCode, view] of views) {
     if (!view.highlight.length && !view.callouts.length) continue;
-    const fileCode = createHash("sha256").update(opCode).digest("hex").slice(0, 16);
+    const fileCode = createHash("sha256").update(opCode).update(JSON.stringify(view)).digest("hex").slice(0, 16);
     const outPng = path.join(outDir, `${fileCode}.png`);
     const render = acquireRenderSlot()
       .then(() => renderOperationView(solidcraftBin, stpPath, bodyNames, view, size, outPng))

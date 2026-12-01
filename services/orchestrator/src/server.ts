@@ -2350,6 +2350,10 @@ export async function buildOrchestratorServer(
         const emptyScores = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
         let measurement: Awaited<ReturnType<typeof measureProcessViewDirection>> = {
           scores: emptyScores,
+          cutawayByDirection: {
+            "positive-z": [], "negative-z": [], "positive-x": [],
+            "negative-x": [], "positive-y": [], "negative-y": [],
+          },
           firstHits: {
             "positive-z": [], "negative-z": [], "positive-x": [],
             "negative-x": [], "positive-y": [], "negative-y": [],
@@ -2385,7 +2389,8 @@ export async function buildOrchestratorServer(
           return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
         }
         const directionScores = measurement.scores;
-        const direction = chooseProcessViewDirection(directionScores);
+        const direction = chooseProcessViewDirection(directionScores, measurement.cutawayByDirection);
+        const cutaway = direction === "iso" ? [] : measurement.cutawayByDirection?.[direction] ?? [];
         if (probed && directionScores.positiveZ === 0 && directionScores.negativeZ === 0) {
           console.warn(
             `Process-only view first-hit samples for ${proposal.op_code}: ` +
@@ -2400,6 +2405,7 @@ export async function buildOrchestratorServer(
           direction,
           true,
           envelopeBodies,
+          cutaway,
         );
         if (!view.callouts.length) {
           return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
@@ -2415,6 +2421,9 @@ export async function buildOrchestratorServer(
           ...proposal.payload,
           parts: selection.parts,
           proxy_count: view.proxy_bodies?.length ?? 0,
+          view_direction: direction,
+          view_direction_scores: directionScores,
+          view_cutaway: cutaway,
         };
         op.candidate.callouts = view.callouts;
         op.candidate.active_bboxes_px = view.active_bboxes_px;
@@ -2434,6 +2443,7 @@ export async function buildOrchestratorServer(
           part_codes: selection.parts.map((part) => part.part_code),
           view_direction: direction,
           view_direction_scores: directionScores,
+          view_cutaway: cutaway,
         });
         persist(job);
         const renders = startViewRenders(job, job.view_plan, [proposal.op_code]);

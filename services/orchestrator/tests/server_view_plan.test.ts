@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createViewRenderPlan } from "../src/server";
-import type { OperationView } from "../src/op_view";
+import { operationViewCommands, type OperationView } from "../src/op_view";
 
 describe("createViewRenderPlan", () => {
   it("keeps anchor-only process views with callouts", () => {
@@ -8,6 +8,7 @@ describe("createViewRenderPlan", () => {
       camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 10 },
       process_only: true,
       highlight: [],
+      cutaway: ["Cover"],
       context: ["Housing"],
       callouts: [{
         id: "callout_1",
@@ -28,5 +29,11 @@ describe("createViewRenderPlan", () => {
     );
 
     expect(plan?.views).toEqual({ T01: view });
+    const resumedPlan = JSON.parse(JSON.stringify(plan)) as typeof plan;
+    expect(resumedPlan?.views.T01?.cutaway).toEqual(["Cover"]);
+    expect(operationViewCommands(resumedPlan!.views.T01!, ["Housing", "Cover"])).toContainEqual({
+      command: "browser.visibility",
+      params: { items: ["Cover"], visible: false },
+    });
   });
 });

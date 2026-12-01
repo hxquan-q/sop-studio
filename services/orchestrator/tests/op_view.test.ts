@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { countSegmentCrossings, type CalloutPlacementDto, type PartNodeDto } from "../src/guardrails";
 import {
   calloutSegmentAnchorPenalty,
   chooseProcessViewDirection,
+  collectProcessViewCutawayBodies,
   layoutActivePartCallouts,
+  measureProcessViewDirection,
   operationViewCommands,
   planOperationView,
   processViewProbeTargets,
@@ -282,6 +285,10 @@ describe("planOperationView", () => {
     const direction = chooseProcessViewDirection({ ...empty, negativeZ: 1 });
     expect(direction).toBe("negative-z");
     expect(chooseProcessViewDirection({ ...empty, positiveZ: 1, negativeZ: 1 })).toBe("positive-z");
+    expect(chooseProcessViewDirection(
+      { ...empty, positiveZ: 1, negativeZ: 1 },
+      { "positive-z": ["Cover"], "negative-z": [] },
+    )).toBe("negative-z");
     expect(chooseProcessViewDirection(empty)).toBe("iso");
 
     const view = planOperationView(
@@ -373,6 +380,135 @@ describe("planOperationView", () => {
     ])).toBe(0);
   });
 
+  it("scores a body target once when a visible tetrahedral corner remains exposed", () => {
+    const target: ProcessViewPickSample["target"] = {
+      kind: "body",
+      point: [0, 0, 0],
+      samples: [[0, 0, 0], [1, 1, -1], [1, -1, 1], [-1, 1, 1], [-1, -1, -1]],
+      body: "Screw",
+    };
+    const origin: [number, number, number] = [0, 0, 100];
+    const dir: [number, number, number] = [0, 0, -1];
+
+    expect(scorePositiveZ([
+      {
+        target,
+        targetId: 0,
+        samplePoint: [0, 0, 0],
+        hit: { body: "Cover", point: [0, 0, 10] },
+        origin,
+        dir,
+      },
+      {
+        target,
+        targetId: 0,
+        samplePoint: [1, 1, -1],
+        hit: { body: "Floor", point: [1, 1, -40] },
+        origin,
+        dir,
+      },
+    ])).toBe(1);
+  });
+
+  it("selects only occluders blocking at least two non-exempt targets", () => {
+    const sample = (targetId: number, hitBody: string, targetProxy?: string): ProcessViewPickSample => ({
+      target: {
+        kind: "anchor",
+        point: [0, 0, 0],
+        ...(targetProxy ? { proxy_body: targetProxy } : {}),
+      },
+      targetId,
+      hit: { body: hitBody, depth: 80 },
+      origin: [0, 0, 100],
+      dir: [0, 0, -1],
+    });
+    const blocked = [
+      sample(0, "Cover"),
+      sample(1, "Cover"),
+      sample(0, "OneTarget"),
+      sample(0, "Envelope"),
+      sample(1, "Envelope"),
+      sample(0, "Highlight"),
+      sample(1, "Highlight"),
+      sample(0, "Proxy"),
+      sample(1, "Proxy"),
+      sample(0, "TargetProxy", "TargetProxy"),
+      sample(1, "TargetProxy", "TargetProxy"),
+    ];
+
+    expect(collectProcessViewCutawayBodies(blocked, {
+      bodyNames: new Set(["Cover", "OneTarget", "Envelope", "Highlight", "Proxy", "TargetProxy"]),
+      highlightBodies: new Set(["Highlight", "Proxy"]),
+      envelopeBodies: new Set(["Envelope"]),
+    })).toEqual(["Cover"]);
+  });
+
+  it("re-picks negative Z with the two covers hidden and selects that cutaway", async () => {
+    const bodies = [
+      { name: "TargetA", bbox: { min: [-2, -2, -2] as [number, number, number], max: [2, 2, 2] as [number, number, number] } },
+      { name: "TargetB", bbox: { min: [8, -2, -2] as [number, number, number], max: [12, 2, 2] as [number, number, number] } },
+      { name: "CoverA", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
+      { name: "CoverB", bbox: { min: [-3, -3, -3] as [number, number, number], max: [13, 3, 3] as [number, number, number] } },
+    ];
+    const view = {
+      camera: { target: [0, 0, 0] as [number, number, number], yaw: 0, pitch: Math.PI / 2, distance: 100 },
+      process_only: true,
+      highlight: ["TargetA", "TargetB"],
+      context: ["CoverA", "CoverB"],
+      callouts: [],
+      active_bboxes_px: [],
+    };
+    const parts = [{ part_code: "P", bom_name: "Screw", occurrences: ["TargetA", "TargetB"] }];
+    const targets = processViewProbeTargets(view, [800, 600], bodies, parts);
+    const samplePoints = targets.flatMap((target) => target.samples ?? [target.point]);
+    const callLog: Array<{ hidden: string[]; direction: [number, number, number] | undefined }> = [];
+    const runner = async (_bin: string, scriptPath: string) => {
+      const script = JSON.parse(readFileSync(scriptPath, "utf8")) as {
+        commands: Array<{ command: string; params: { items?: string[]; rays?: Array<{ origin: number[]; dir: number[] }> } }>;
+      };
+      const hidden = script.commands.flatMap((command) =>
+        command.command === "browser.visibility" ? command.params.items ?? [] : [],
+      );
+      const rays = script.commands.find((command) => command.command === "view.pick")!.params.rays!;
+      callLog.push({ hidden, direction: rays[0]?.dir as [number, number, number] | undefined });
+      const hits = rays.map((ray, index) => {
+        const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
+        if (hidden.includes("CoverA") && hidden.includes("CoverB")) {
+          if (!isNegativeZ) return null;
+          const point = samplePoints[index]!;
+          const target = targets[Math.floor(index / 5)]!;
+          return { body: target.body, point };
+        }
+        if (!isNegativeZ) return null;
+        const sampleIndex = Math.floor(index / 6);
+        const target = targets[Math.floor(sampleIndex / 5)]!;
+        const point = samplePoints[sampleIndex]!;
+        const distance = Math.hypot(...ray.dir);
+        const targetDepth = point.reduce((sum, coordinate, axis) => sum + (coordinate - ray.origin[axis]!) * ray.dir[axis]!, 0) / distance;
+        return { body: sampleIndex % 2 ? "CoverB" : "CoverA", depth: targetDepth - 10 };
+      });
+      return JSON.stringify([{ frame: "rays", hits }]);
+    };
+    const measurement = await measureProcessViewDirection(
+      "solidcraft",
+      "model.step",
+      bodies.map((body) => body.name),
+      bodies,
+      view,
+      parts,
+      new Set(),
+      [800, 600],
+      runner,
+    );
+
+    expect(measurement.scores.negativeZ).toBe(2);
+    expect(measurement.cutawayByDirection?.["negative-z"]).toEqual(["CoverA", "CoverB"]);
+    expect(chooseProcessViewDirection(measurement.scores, measurement.cutawayByDirection)).toBe("negative-z");
+    expect(callLog).toHaveLength(2);
+    expect(callLog[1]?.hidden).toContain("CoverA");
+    expect(callLog[1]?.hidden).toContain("CoverB");
+  });
+
   it("scores exact target and proxy body hits even when they are in front of the target", () => {
     expect(scorePositiveZ([
       {
@@ -409,6 +545,13 @@ describe("planOperationView", () => {
     const targets = processViewProbeTargets(view, size, bodies, parts);
     expect(targets).toHaveLength(12);
     expect(targets[0]).toMatchObject({ kind: "body", point: [21, 21, 21] });
+    expect(targets[0]?.samples).toEqual([
+      [21, 21, 21],
+      [20.5, 20.5, 20.5],
+      [21.5, 21.5, 20.5],
+      [21.5, 20.5, 21.5],
+      [20.5, 21.5, 21.5],
+    ]);
     expect(targets.slice(1).every((target) =>
       target.kind === "anchor" && target.point[1] === 0 && target.point[2] === 0,
     )).toBe(true);
@@ -473,6 +616,47 @@ describe("planOperationView", () => {
     expect(commands.find((command) => command.command === "appearance.assign")).toMatchObject({
       params: { bodies: ["Housing"], color: "#c9ced6", opacity: 0.35 },
     });
+  });
+
+  it("hides cutaway bodies and excludes them from context appearance", () => {
+    const commands = operationViewCommands({
+      camera: { target: [0, 0, 0], yaw: 0, pitch: 0, distance: 1 },
+      process_only: true,
+      highlight: ["Target"],
+      context: ["Housing", "Cover"],
+      cutaway: ["Cover"],
+      callouts: [],
+      active_bboxes_px: [],
+    }, ["Target", "Housing", "Cover"]);
+
+    expect(commands).toContainEqual({
+      command: "browser.visibility",
+      params: { items: ["Cover"], visible: false },
+    });
+    expect(commands).toContainEqual({
+      command: "appearance.assign",
+      params: { bodies: ["Housing"], color: "#c9ced6", opacity: 0.35 },
+    });
+  });
+
+  it("removes cutaway bodies from the planned process-only context", () => {
+    const view = planOperationView(
+      [
+        { name: "Target", bbox: { min: [-1, -1, -1], max: [1, 1, 1] } },
+        { name: "Cover", bbox: { min: [2, 2, 2], max: [3, 3, 3] } },
+        { name: "Housing", bbox: { min: [10, 10, 10], max: [20, 20, 20] } },
+      ],
+      { active_parts: [], historical_occurrences: ["Target", "Cover", "Housing"] },
+      [800, 600],
+      [{ part_code: "P1", bom_name: "Target", occurrences: ["Target"] }],
+      "positive-z",
+      true,
+      undefined,
+      ["Cover"],
+    );
+
+    expect(view.cutaway).toEqual(["Cover"]);
+    expect(view.context).toEqual(["Housing"]);
   });
 
   it("frames the installed context without letting hidden eval bodies change the zoom", () => {
@@ -688,6 +872,75 @@ describe("planOperationView", () => {
     expect(view.callouts[0]?.label).toBe("1 等2种×2");
     expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
+  });
+
+  it("uses the trimmed BOM base name for process-only labels", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "TAP",
+        bom_name: "  抽头片\\SGR80409777-D_V100  ",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0]],
+      }],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片");
+  });
+
+  it("uses one base name for mixed clusters whose members share it", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [
+        { part_code: "TAP-A", bom_name: "抽头片\\PART-A", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        { part_code: "TAP-B", bom_name: "抽头片\\PART-B", occurrences: [], anchors_mm: [[0, 0, 0]] },
+      ],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片×2");
+  });
+
+  it("preserves the mixed suffix when different base names leave no room for a name", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [
+        { part_code: "TAP", bom_name: "抽头片\\PART-A", occurrences: [], anchors_mm: [[0, 0, 0]] },
+        {
+          part_code: "BOLT",
+          bom_name: "螺栓\\PART-B",
+          occurrences: [],
+          anchors_mm: [[0, 0, 0], [1, 0, 0]],
+        },
+      ],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 等2种×3");
+  });
+
+  it("keeps the quantity suffix for repeated single-part anchors", () => {
+    const view = planOperationView(
+      [{ name: "Housing", bbox: { min: [-500, -500, -500], max: [500, 500, 500] } }],
+      { active_parts: [], historical_occurrences: ["Housing"] },
+      [800, 600],
+      [{
+        part_code: "TAP",
+        bom_name: "抽头片\\PART-A",
+        occurrences: [],
+        anchors_mm: [[0, 0, 0], [1, 0, 0]],
+      }],
+      "positive-z",
+    );
+
+    expect(view.callouts[0]?.label).toBe("1 抽头片×2");
   });
 
   it("preserves the cluster number and mixed-count suffix when the name does not fit", () => {
