@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { munkres } from "munkres";
 import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
 
 const execFileAsync = promisify(execFile);
@@ -582,96 +583,115 @@ function calloutLabel(bomName: string, suffix = "", prefix = ""): string {
   return `${prefix}${name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
 }
 
-type RailSide = "left" | "right" | "top" | "bottom";
 export type CalloutAnchor = { label: string; anchor: [number, number] };
-type SolverCallout = CalloutAnchor & { member_anchors_px?: [number, number][]; index: number; rail: RailSide; box_rect_px: Rect };
+type SolverCallout = CalloutAnchor & {
+  member_anchors_px?: [number, number][];
+  index: number;
+  slotIndex: number;
+  box_rect_px: Rect;
+};
 
-function projectSlots(targets: number[], lo: number, hi: number, minPitch: number): number[] {
-  const n = targets.length;
-  if (n === 0) return [];
-  if (n === 1) return [Math.min(Math.max(targets[0]!, lo), hi)];
-  const avail = Math.max(hi - lo, 1);
-  const pitch = Math.min(minPitch, avail / Math.max(n - 1, 1));
-  const slots = targets.map((target, i) =>
-    Math.min(Math.max(target, lo + i * pitch), hi - (n - 1 - i) * pitch));
-  for (let i = 1; i < n; i += 1) {
-    if (slots[i]! < slots[i - 1]! + pitch) slots[i] = slots[i - 1]! + pitch;
-  }
-  if (slots[n - 1]! > hi) {
-    slots[n - 1] = hi;
-    for (let i = n - 2; i >= 0; i -= 1) {
-      if (slots[i]! > slots[i + 1]! - pitch) slots[i] = slots[i + 1]! - pitch;
-    }
-  }
-  return slots;
+function calloutGutters(width: number, height: number): { gutterW: number; gutterH: number } {
+  return {
+    gutterW: Math.max(120, width * CALLOUT_GUTTER_RATIO),
+    gutterH: Math.max(72, height * CALLOUT_GUTTER_RATIO),
+  };
 }
 
-function nearestRail([x, y]: [number, number], width: number, height: number): RailSide {
-  const nx = x / Math.max(width, 1);
-  const ny = y / Math.max(height, 1);
-  if (nx < ny && nx < 1 - ny) return "left";
-  if (nx >= ny && nx >= 1 - ny) return "right";
-  if (ny <= nx && ny < 1 - nx) return "top";
-  return "bottom";
+export function calloutSegmentAnchorPenalty(
+  origin: [number, number],
+  target: [number, number],
+  anchors: readonly [number, number][],
+): number {
+  const dx = target[0] - origin[0];
+  const dy = target[1] - origin[1];
+  const lengthSquared = dx * dx + dy * dy;
+  for (const anchor of anchors) {
+    if (anchor[0] === origin[0] && anchor[1] === origin[1]) continue;
+    const projection = lengthSquared === 0
+      ? 0
+      : Math.min(1, Math.max(0, ((anchor[0] - origin[0]) * dx + (anchor[1] - origin[1]) * dy) / lengthSquared));
+    const nearestX = origin[0] + projection * dx;
+    const nearestY = origin[1] + projection * dy;
+    if (Math.hypot(anchor[0] - nearestX, anchor[1] - nearestY) <= 0.5) return 1e6;
+  }
+  return 0;
 }
 
+/** Anchors must lie inside the gutter-inset rectangle for the requested image size. */
 export function solveFourQuadrantCallouts(
   size: [number, number],
   anchors: CalloutAnchor[],
 ): CalloutPlacementDto[] {
+  if (anchors.length === 0) return [];
   const [width, height] = size;
-  const gutterW = Math.max(120, width * CALLOUT_GUTTER_RATIO);
-  const gutterH = Math.max(72, height * CALLOUT_GUTTER_RATIO);
+  const { gutterW, gutterH } = calloutGutters(width, height);
   const boxW = Math.min(Math.max(110, gutterW - 16), gutterW - 8);
   const boxH = 34;
   const gap = 12;
-  const placed: SolverCallout[] = anchors.map((anchor, index) => ({
-    ...anchor,
-    index,
-    rail: nearestRail(anchor.anchor, width, height),
-    box_rect_px: [0, 0, 0, 0] as Rect,
-  }));
   const yLo = gutterH + boxH * 0.5 + 4;
   const yHi = height - gutterH - boxH * 0.5 - 4;
   const xLo = gutterW + boxW * 0.5 + 6;
   const xHi = width - gutterW - boxW * 0.5 - 6;
-  const sideCapacity = Math.max(1, Math.floor((yHi - yLo) / (boxH + gap)) + 1);
-  const slotCallouts = () => {
-    for (const side of ["left", "right"] as const) {
-      const sideItems = placed.filter((item) => item.rail === side);
-      const overflow = sideItems.length - sideCapacity;
-      if (overflow > 0) {
-        const distanceFromRail = (item: SolverCallout) =>
-          side === "left" ? item.anchor[0] : width - item.anchor[0];
-        for (const item of [...sideItems]
-          .sort((a, b) => distanceFromRail(b) - distanceFromRail(a) || a.index - b.index)
-          .slice(0, overflow)) {
-          item.rail = item.anchor[1] < height / 2 ? "top" : "bottom";
-        }
-      }
-      const items = placed
-        .filter((item) => item.rail === side)
-        .sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
-      const ys = projectSlots(items.map((item) => item.anchor[1]), yLo, yHi, boxH + gap);
-      const x1 = side === "left" ? 8 : width - 8 - boxW;
-      items.forEach((item, index) => {
-        item.box_rect_px = [x1, ys[index]! - boxH * 0.5, x1 + boxW, ys[index]! + boxH * 0.5];
-      });
+  const slots: Rect[] = [];
+  const sideSlotCount = Math.max(0, Math.floor((yHi - yLo) / (boxH + gap)) + 1);
+  const topSlotCount = Math.max(0, Math.floor((xHi - xLo) / (boxW + gap)) + 1);
+  for (const x1 of [8, width - 8 - boxW]) {
+    for (let index = 0; index < sideSlotCount; index += 1) {
+      const y = yLo + index * (boxH + gap);
+      slots.push([x1, y - boxH * 0.5, x1 + boxW, y + boxH * 0.5]);
     }
-    for (const side of ["top", "bottom"] as const) {
-      const items = placed
-        .filter((item) => item.rail === side)
-        .sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
-      if (items.length === 0) continue;
-      const availW = Math.max(xHi - xLo, 40);
-      const boxWidth = Math.min(boxW, Math.max(1, (availW - (items.length - 1) * gap) / items.length));
-      const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
-      const y1 = side === "top" ? 8 : height - 8 - boxH;
-      items.forEach((item, index) => {
-        item.box_rect_px = [xs[index]! - boxWidth * 0.5, y1, xs[index]! + boxWidth * 0.5, y1 + boxH];
-      });
+  }
+  for (const y1 of [8, height - 8 - boxH]) {
+    for (let index = 0; index < topSlotCount; index += 1) {
+      const x = xLo + index * (boxW + gap);
+      slots.push([x - boxW * 0.5, y1, x + boxW * 0.5, y1 + boxH]);
     }
+  }
+  if (slots.length < anchors.length) {
+    throw new Error(`Four-quadrant callout solver has ${slots.length} slots for ${anchors.length} callouts`);
+  }
+  const distanceToRect = (point: [number, number], rect: Rect): number => {
+    const dx = Math.max(rect[0] - point[0], 0, point[0] - rect[2]);
+    const dy = Math.max(rect[1] - point[1], 0, point[1] - rect[3]);
+    return Math.hypot(dx, dy);
   };
+  const anchorPositions = anchors.map(({ anchor }) => anchor);
+  const costMatrix = anchors.map(({ anchor }) =>
+    slots.map((slot, slotIndex) => {
+      const target: [number, number] = [
+        Math.min(Math.max(anchor[0], slot[0]), slot[2]),
+        Math.min(Math.max(anchor[1], slot[1]), slot[3]),
+      ];
+      return distanceToRect(anchor, slot) +
+        calloutSegmentAnchorPenalty(anchor, target, anchorPositions) +
+        1e-9 * slotIndex;
+    }),
+  );
+  const assignments = munkres(costMatrix);
+  if (assignments.length !== anchors.length) {
+    throw new Error(`Four-quadrant callout solver assigned ${assignments.length} of ${anchors.length} callouts`);
+  }
+  const slotForAnchor: Array<number | undefined> = Array(anchors.length).fill(undefined);
+  const assignedSlots = new Set<number>();
+  for (const [anchorIndex, slotIndex] of assignments) {
+    if (
+      anchorIndex < 0 || anchorIndex >= anchors.length ||
+      slotIndex < 0 || slotIndex >= slots.length ||
+      slotForAnchor[anchorIndex] !== undefined || assignedSlots.has(slotIndex)
+    ) {
+      throw new Error("Four-quadrant callout solver returned an invalid slot assignment");
+    }
+    slotForAnchor[anchorIndex] = slotIndex;
+    assignedSlots.add(slotIndex);
+  }
+  if (slotForAnchor.some((slotIndex) => slotIndex === undefined)) {
+    throw new Error("Four-quadrant callout solver left a callout unassigned");
+  }
+  const placed: SolverCallout[] = anchors.map((anchor, index) => {
+    const slotIndex = slotForAnchor[index]!;
+    return { ...anchor, index, slotIndex, box_rect_px: slots[slotIndex]! };
+  });
   const attachment = (callout: SolverCallout): [number, number] => [
     Math.min(Math.max(callout.anchor[0], callout.box_rect_px[0]), callout.box_rect_px[2]),
     Math.min(Math.max(callout.anchor[1], callout.box_rect_px[1]), callout.box_rect_px[3]),
@@ -694,58 +714,47 @@ export function solveFourQuadrantCallouts(
       (Math.abs(d3) <= 1e-6 && on(q, q2, p)) ||
       (Math.abs(d4) <= 1e-6 && on(q, q2, p2));
   };
-  const swapCalloutBoxes = () => {
-    for (let pass = 0; pass < placed.length * 2; pass += 1) {
-      let swapped = false;
-      for (let i = 0; i < placed.length; i += 1) {
-        for (let j = i + 1; j < placed.length; j += 1) {
-          if (intersects(placed[i]!, placed[j]!)) {
-            [placed[i]!.box_rect_px, placed[j]!.box_rect_px] =
-              [placed[j]!.box_rect_px, placed[i]!.box_rect_px];
-            [placed[i]!.rail, placed[j]!.rail] = [placed[j]!.rail, placed[i]!.rail];
-            swapped = true;
-          }
-        }
-      }
-      if (!swapped) break;
-    }
+  const swapSlots = (a: SolverCallout, b: SolverCallout) => {
+    [a.slotIndex, b.slotIndex] = [b.slotIndex, a.slotIndex];
+    a.box_rect_px = slots[a.slotIndex]!;
+    b.box_rect_px = slots[b.slotIndex]!;
   };
-  const crossingPairs = (): Array<[SolverCallout, SolverCallout]> => {
-    const pairs: Array<[SolverCallout, SolverCallout]> = [];
+  const crossingCount = () => {
+    let count = 0;
     for (let i = 0; i < placed.length; i += 1) {
       for (let j = i + 1; j < placed.length; j += 1) {
-        if (intersects(placed[i]!, placed[j]!)) pairs.push([placed[i]!, placed[j]!]);
+        if (intersects(placed[i]!, placed[j]!)) count += 1;
       }
     }
-    return pairs;
+    return count;
   };
-  const distanceFromRail = (callout: SolverCallout): number => {
-    switch (callout.rail) {
-      case "left": return callout.anchor[0];
-      case "right": return width - callout.anchor[0];
-      case "top": return callout.anchor[1];
-      case "bottom": return height - callout.anchor[1];
+  let currentCrossings = crossingCount();
+  for (let iteration = 0; iteration < anchors.length * anchors.length && currentCrossings > 0; iteration += 1) {
+    let bestSwap: { a: SolverCallout; b: SolverCallout; crossings: number; cost: number } | undefined;
+    for (let i = 0; i < placed.length; i += 1) {
+      for (let j = i + 1; j < placed.length; j += 1) {
+        const a = placed[i]!;
+        const b = placed[j]!;
+        if (!intersects(a, b)) continue;
+        const currentCost = costMatrix[a.index]![a.slotIndex]! + costMatrix[b.index]![b.slotIndex]!;
+        const swappedCost = costMatrix[a.index]![b.slotIndex]! + costMatrix[b.index]![a.slotIndex]!;
+        if (swappedCost > currentCost) continue;
+        swapSlots(a, b);
+        const crossings = crossingCount();
+        swapSlots(a, b);
+        if (
+          crossings < currentCrossings &&
+          (!bestSwap || crossings < bestSwap.crossings ||
+            (crossings === bestSwap.crossings && swappedCost < bestSwap.cost))
+        ) {
+          bestSwap = { a, b, crossings, cost: swappedCost };
+        }
+      }
     }
-  };
-  const perpendicularRail = (callout: SolverCallout): RailSide => {
-    if (callout.rail === "top" || callout.rail === "bottom") {
-      return callout.anchor[0] < width / 2 ? "left" : "right";
-    }
-    return callout.anchor[1] < height / 2 ? "top" : "bottom";
-  };
-  slotCallouts();
-  swapCalloutBoxes();
-  for (let round = 0; round < 4; round += 1) {
-    const pairs = crossingPairs();
-    if (pairs.length === 0) break;
-    for (const [a, b] of pairs) {
-      const toMove = distanceFromRail(a) > distanceFromRail(b) ? a : b;
-      toMove.rail = perpendicularRail(toMove);
-    }
-    slotCallouts();
-    swapCalloutBoxes();
+    if (!bestSwap) break;
+    swapSlots(bestSwap.a, bestSwap.b);
+    currentCrossings = bestSwap.crossings;
   }
-  placed.sort((a, b) => a.index - b.index);
   const result = placed.map(({ label, anchor, member_anchors_px, box_rect_px }, index) => ({
     id: `callout_${index + 1}`,
     label,
