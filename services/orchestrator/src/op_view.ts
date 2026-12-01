@@ -701,12 +701,14 @@ export async function measureProcessViewDirection(
               : []),
             { command: "view.pick", params: { rays } },
           ];
-          if (Date.now() > probeDeadline) {
+          const remainingMs = probeDeadline - Date.now();
+          if (remainingMs <= 0) {
             throw new Error("SolidCraft view.pick direction probe exceeded its time budget");
           }
           fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           try {
-            stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, abortSignal);
+            const deadlineSignal = AbortSignal.any([abortSignal, AbortSignal.timeout(remainingMs)]);
+            stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, deadlineSignal);
             if (Date.now() > probeDeadline) {
               throw new Error("SolidCraft view.pick direction probe exceeded its time budget");
             }
