@@ -1038,7 +1038,7 @@ describe("planOperationView", () => {
     );
 
     expect(view.callouts).toHaveLength(1);
-    expect(view.callouts[0]?.label).toBe("1 等2种×2");
+    expect(view.callouts[0]?.label).toBe("1 A等×2");
     expect(view.callouts[0]?.member_anchors_px).toHaveLength(2);
     expect(countSegmentCrossings(view.callouts)).toBe(0);
   });
@@ -1092,7 +1092,7 @@ describe("planOperationView", () => {
       "positive-z",
     );
 
-    expect(view.callouts[0]?.label).toBe("1 等2种×3");
+    expect(view.callouts[0]?.label).toBe("1 螺栓等×3");
   });
 
   it("keeps the quantity suffix for repeated single-part anchors", () => {
@@ -1130,7 +1130,7 @@ describe("planOperationView", () => {
 
     expect(view.callouts).toHaveLength(1);
     expect(label.startsWith("1 ")).toBe(true);
-    expect(label.endsWith("等10种×10")).toBe(true);
+    expect(label.endsWith("等×10")).toBe(true);
   });
 
   it("merges the 25 T01-like shared-target leaders before the normal crossing check", () => {

@@ -1213,7 +1213,7 @@ export function planOperationView(
       const firstName = baseNames[0]!;
       const sameBaseName = baseNames.every((name) => name === firstName);
       const suffix = partCounts.length > 1 && !sameBaseName
-        ? `等${partCounts.length}种\u00d7${item.count}`
+        ? `等\u00d7${item.count}`
         : item.count > 1 ? `\u00d7${item.count}` : "";
       item.label = calloutLabel(firstName, suffix, `${index + 1} `);
       item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
