@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { createViewRenderPlan } from "../src/server";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { cleanupSupersededStationRenderFiles, createViewRenderPlan } from "../src/server";
 import { operationViewCommands, type OperationView } from "../src/op_view";
 
 describe("createViewRenderPlan", () => {
@@ -35,5 +38,45 @@ describe("createViewRenderPlan", () => {
       command: "browser.visibility",
       params: { items: ["Cover"], visible: false },
     });
+  });
+});
+
+describe("cleanupSupersededStationRenderFiles", () => {
+  it("deletes only unreferenced PNG and script files inside the job render directory", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sop-view-render-cleanup-"));
+    try {
+      const renderDir = path.join(root, "views", "job-1");
+      fs.mkdirSync(renderDir, { recursive: true });
+      const previousPng = path.join(renderDir, "old.png");
+      const scriptJson = `${previousPng}.script.json`;
+      const newPng = path.join(renderDir, "new.png");
+      const outsidePng = path.join(root, "outside.png");
+      for (const file of [previousPng, scriptJson, newPng, outsidePng]) fs.writeFileSync(file, "render");
+      const job = {
+        view_pngs: { A06: newPng, T01: previousPng },
+        views: new Map<string, Promise<string>>(),
+      };
+
+      await cleanupSupersededStationRenderFiles(job, "A06", previousPng, newPng, renderDir);
+      expect(fs.existsSync(previousPng)).toBe(true);
+      expect(fs.existsSync(scriptJson)).toBe(true);
+
+      delete job.view_pngs.T01;
+      job.views.set("T01", Promise.resolve(previousPng));
+      await cleanupSupersededStationRenderFiles(job, "A06", previousPng, newPng, renderDir);
+      expect(fs.existsSync(previousPng)).toBe(true);
+
+      job.views.clear();
+      await cleanupSupersededStationRenderFiles(job, "A06", previousPng, newPng, renderDir);
+      expect(fs.existsSync(previousPng)).toBe(false);
+      expect(fs.existsSync(scriptJson)).toBe(false);
+      expect(fs.existsSync(newPng)).toBe(true);
+
+      await cleanupSupersededStationRenderFiles(job, "A06", previousPng, newPng, renderDir);
+      await cleanupSupersededStationRenderFiles(job, "A06", outsidePng, newPng, renderDir);
+      expect(fs.existsSync(outsidePng)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
