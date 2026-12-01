@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cleanupSupersededStationRenderFiles, createViewRenderPlan } from "../src/server";
+import { cleanupSupersededStationRenderFiles, copyPreservedStationRender, createViewRenderPlan } from "../src/server";
 import { operationViewCommands, type OperationView } from "../src/op_view";
 
 describe("createViewRenderPlan", () => {
@@ -75,6 +75,32 @@ describe("cleanupSupersededStationRenderFiles", () => {
       await cleanupSupersededStationRenderFiles(job, "A06", previousPng, newPng, renderDir);
       await cleanupSupersededStationRenderFiles(job, "A06", outsidePng, newPng, renderDir);
       expect(fs.existsSync(outsidePng)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("copyPreservedStationRender", () => {
+  it("copies the PNG and script into the revised job view directory", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sop-preserved-render-"));
+    try {
+      const baselineDir = path.join(root, "views", "job-baseline");
+      fs.mkdirSync(baselineDir, { recursive: true });
+      const savedView = path.join(baselineDir, "a06.png");
+      fs.writeFileSync(savedView, "png");
+      fs.writeFileSync(`${savedView}.script.json`, "{}");
+      const destDir = path.join(root, "views", "job-revised");
+
+      const copyPath = copyPreservedStationRender(savedView, "A06", destDir);
+
+      expect(copyPath).toBe(path.join(destDir, "preserved-A06-a06.png"));
+      expect(fs.readFileSync(copyPath!, "utf8")).toBe("png");
+      expect(fs.existsSync(`${copyPath}.script.json`)).toBe(true);
+      fs.rmSync(savedView);
+      fs.rmSync(`${savedView}.script.json`);
+      expect(fs.existsSync(copyPath!)).toBe(true);
+      expect(copyPreservedStationRender(savedView, "A06", destDir)).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

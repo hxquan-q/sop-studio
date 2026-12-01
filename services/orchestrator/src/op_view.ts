@@ -774,12 +774,15 @@ export async function measureProcessViewDirection(
       const samples = stage1SamplesByDirection[direction];
       const peelable = collectProcessViewCutawayBodies(samples, cutawayEligibility).slice(0, 4);
       const blockedTargets = blockedTargetCount(samples, peelable);
-      const centerOccludedTargets = new Set(samples
-        .filter((sample) => sample.target.kind === "body" && isProcessViewSampleOccluded(sample))
+      const unresolvedBodyTargets = new Set(samples
+        .filter((sample) =>
+          sample.target.kind === "body" &&
+          !finalVisibleByDirection[direction].has(processViewTargetKey(sample.target, sample.targetId)),
+        )
         .map((sample) => processViewTargetKey(sample.target, sample.targetId)));
-      return { direction, order, peelable, blockedTargets, centerOccludedTargets };
+      return { direction, order, peelable, blockedTargets, unresolvedBodyTargets };
     })
-      .filter(({ peelable, centerOccludedTargets }) => peelable.length > 0 || centerOccludedTargets.size > 0)
+      .filter(({ peelable, unresolvedBodyTargets }) => peelable.length > 0 || unresolvedBodyTargets.size > 0)
       .sort((a, b) =>
         scoreByDirection[b.direction] - scoreByDirection[a.direction] ||
         b.blockedTargets - a.blockedTargets ||

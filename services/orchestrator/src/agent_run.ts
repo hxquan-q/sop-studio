@@ -16,9 +16,9 @@ import type { StepModelSource } from "./models";
 import { resolveSupportingBodyProxies, type EvalBody } from "./op_view";
 import {
   envelopeOccurrenceNames,
-  groundHighlightPartCodesForOperation,
   listHighlightCandidates,
   operationHighlightText,
+  rankHighlightCandidatesForOperation,
   resolveHighlightParts,
 } from "./highlight_parts";
 import type { StoredJobState, StoredOperationState } from "./server";
@@ -559,7 +559,10 @@ export function createAgentTools(
         }
         const bodies = await options.loadBodies();
         if (!bodies) return toolOutput("SolidCraft eval 不可用", { ok: false, code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const candidates = listHighlightCandidates(job, params.op_code, bodies);
+        const candidates = rankHighlightCandidatesForOperation(
+          listHighlightCandidates(job, params.op_code, bodies),
+          operationHighlightText(operation),
+        ).slice(0, 80);
         return toolOutput(`找到 ${candidates.length} 个已安装高亮候选零件`, {
           op_code: params.op_code,
           candidates,
@@ -578,19 +581,7 @@ export function createAgentTools(
       async execute(_id, params) {
         const bodies = await options.loadBodies();
         if (!bodies) return toolOutput("SolidCraft eval 不可用", { ok: false, code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const validatedSelection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
-        if (!validatedSelection.ok) return toolOutput(validatedSelection.message, { ok: false, code: validatedSelection.code });
-        const operation = job.operations.get(params.op_code)!;
-        const groundedCodes = groundHighlightPartCodesForOperation(
-          listHighlightCandidates(job, params.op_code, bodies),
-          operationHighlightText(operation),
-          params.part_codes,
-        );
-        const codesChanged = groundedCodes.length !== params.part_codes.length ||
-          groundedCodes.some((code, index) => code !== params.part_codes[index]);
-        const selection = codesChanged
-          ? resolveHighlightParts(job, params.op_code, groundedCodes, bodies)
-          : validatedSelection;
+        const selection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
         if (!selection.ok) return toolOutput(selection.message, { ok: false, code: selection.code });
         const proxyBodies = resolveSupportingBodyProxies(
           bodies,

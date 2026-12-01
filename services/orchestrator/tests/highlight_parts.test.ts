@@ -50,7 +50,7 @@ function fixture() {
 }
 
 describe("process-only highlight candidates", () => {
-  it("grounds picks in named non-envelope candidates and falls back by occurrence count", () => {
+  it("filters picks to named non-envelope candidates and passes through when none match", () => {
     const candidates = [
       { part_code: "SCREW", bom_name: "调谐螺杆\\A", kind: "body" as const, count: 4, envelope: false },
       { part_code: "TAP-LOW", bom_name: "抽头片\\B", kind: "body" as const, count: 2, envelope: false },
@@ -68,8 +68,22 @@ describe("process-only highlight candidates", () => {
     expect(ranked.find((candidate) => candidate.part_code === "ENVELOPE")?.named_in_operation).toBe(false);
     expect(ranked.find((candidate) => candidate.part_code === "SHORT")?.named_in_operation).toBe(false);
     expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW", "TAP-LOW"])).toEqual(["TAP-LOW"]);
-    expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW"])).toEqual(["TAP-HIGH", "TAP-LOW"]);
+    expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW"])).toEqual(["SCREW"]);
     expect(groundHighlightPartCodesForOperation(candidates, "螺母", ["TAP-LOW", "SCREW"])).toEqual(["TAP-LOW", "SCREW"]);
+  });
+
+  it("does not treat generic two-character part names as operation-named", () => {
+    const candidates = [
+      { part_code: "SCREW", bom_name: "螺钉\\DIN7985", kind: "body" as const, count: 36, envelope: false },
+      { part_code: "COVER", bom_name: "盖板\\SGR", kind: "body" as const, count: 1, envelope: false },
+      { part_code: "TAP", bom_name: "抽头片\\SGR", kind: "body" as const, count: 4, envelope: false },
+    ];
+    const operationText = "检查盖板螺钉有无漏打，严禁勾压抽头片";
+    const ranked = rankHighlightCandidatesForOperation(candidates, operationText);
+    expect(ranked.find((candidate) => candidate.part_code === "SCREW")?.named_in_operation).toBe(false);
+    expect(ranked.find((candidate) => candidate.part_code === "COVER")?.named_in_operation).toBe(false);
+    expect(ranked.find((candidate) => candidate.part_code === "TAP")?.named_in_operation).toBe(true);
+    expect(groundHighlightPartCodesForOperation(candidates, operationText, ["SCREW", "COVER", "TAP"])).toEqual(["TAP"]);
   });
 
   it("builds grounding text from operation name, steps, checks, notes, and parameters", () => {

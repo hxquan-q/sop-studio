@@ -410,6 +410,17 @@ export function createViewRenderPlan(
   };
 }
 
+/** Copies a preserved station render into the revised job's own view directory so later baseline re-renders cannot delete it. */
+export function copyPreservedStationRender(savedView: string, opCode: string, destDir: string): string | undefined {
+  if (!fs.existsSync(savedView)) return undefined;
+  fs.mkdirSync(destDir, { recursive: true });
+  const copyPath = path.join(destDir, `preserved-${opCode}-${path.basename(savedView)}`);
+  fs.copyFileSync(savedView, copyPath);
+  const savedScript = `${savedView}.script.json`;
+  if (fs.existsSync(savedScript)) fs.copyFileSync(savedScript, `${copyPath}.script.json`);
+  return copyPath;
+}
+
 export async function cleanupSupersededStationRenderFiles(
   job: {
     view_pngs: Record<string, string>;
@@ -1586,7 +1597,10 @@ export async function buildOrchestratorServer(
         nextOp.author = oldOp.author;
         nextOp.chat = structuredClone(oldOp.chat);
         const savedView = baseline.view_pngs[opCode];
-        if (savedView && fs.existsSync(savedView)) revised.view_pngs[opCode] = savedView;
+        if (savedView) {
+          const copyPath = copyPreservedStationRender(savedView, opCode, path.join(record.dir, "views", newJobId));
+          if (copyPath) revised.view_pngs[opCode] = copyPath;
+        }
       }
       rescore(revised);
       revised.views = new Map(
@@ -2148,11 +2162,11 @@ export async function buildOrchestratorServer(
         if (estimatePromptTokenCount(systemPrompt + prompt) >= 6000) {
           throw Object.assign(new Error("高亮建议提示超过 6000 token 上限"), { code: "CONTEXT_BUDGET_EXCEEDED" });
         }
-        let answer: string | undefined;
-        if (options.highlightSuggestionRunner) {
-          answer = await options.highlightSuggestionRunner(systemPrompt, prompt, opCode);
-        } else {
-          const scratchDir = path.join(dataRoot, "agent-runs", job.job_id, "highlight-suggestions");
+        const scratchDir = path.join(dataRoot, "agent-runs", job.job_id, "highlight-suggestions");
+        const generateAnswer = async (): Promise<string> => {
+          if (options.highlightSuggestionRunner) {
+            return options.highlightSuggestionRunner(systemPrompt, prompt, opCode);
+          }
           fs.mkdirSync(scratchDir, { recursive: true });
           const models = await resolveTaskModels("step_chat");
           const attempts = models.length ? models : [undefined];
@@ -2164,22 +2178,33 @@ export async function buildOrchestratorServer(
                 modelRuntime: candidate.runtime,
                 ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
               } : {};
-              answer = await promptNonEmpty(() => {
+              return await promptNonEmpty(() => {
                 return promptOnce(systemPrompt, prompt, scratchDir, {
                   ...promptOptions,
                 });
               });
-              break;
             } catch (error) {
               lastError = error;
             }
           }
-          if (answer === undefined) throw lastError ?? new Error("没有可用的 step_chat 模型");
+          throw lastError ?? new Error("没有可用的 step_chat 模型");
+        };
+        const parseAnswer = (answer: string) => {
+          try {
+            return z.object({
+              part_codes: z.array(z.string().trim().min(1)).min(1).max(20),
+              reason: z.string().trim().min(1).max(500),
+            }).strict().safeParse(extractJsonObject(answer));
+          } catch {
+            return { success: false as const };
+          }
+        };
+        let answer = await generateAnswer();
+        let parsed = parseAnswer(answer);
+        if (!parsed.success) {
+          answer = await generateAnswer();
+          parsed = parseAnswer(answer);
         }
-        const parsed = z.object({
-          part_codes: z.array(z.string().trim().min(1)).min(1).max(20),
-          reason: z.string().trim().min(1).max(500),
-        }).strict().safeParse(extractJsonObject(answer));
         if (!parsed.success) throw Object.assign(new Error("模型输出不符合高亮建议 JSON 格式"), { code: "INVALID_SUGGESTION_JSON" });
         const candidateCodes = new Set(candidates.map((part) => part.part_code));
         if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
@@ -2192,6 +2217,11 @@ export async function buildOrchestratorServer(
         );
         const selection = resolveHighlightParts(job, opCode, groundedCodes, bodies);
         if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
+        const filtered = groundedCodes.length !== parsed.data.part_codes.length ||
+          groundedCodes.some((code, index) => code !== parsed.data.part_codes[index]);
+        const reason = filtered
+          ? `${parsed.data.reason}（已按工序步骤和检查内容过滤，仅保留点名零件）`.slice(0, 500)
+          : parsed.data.reason;
         const proxyBodies = resolveSupportingBodyProxies(
           bodies,
           operation.slice.historical_occurrences,
@@ -2204,7 +2234,7 @@ export async function buildOrchestratorServer(
           op_code: opCode,
           payload: {
             parts: selection.parts,
-            reason: parsed.data.reason,
+            reason,
             proxy_count: new Set(proxyBodies.map(({ body }) => body)).size,
           },
           summary: `${opCode}：建议高亮 ${selection.parts.length} 个零件`,

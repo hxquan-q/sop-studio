@@ -130,7 +130,7 @@ export function rankHighlightCandidatesForOperation(
       const baseName = candidate.bom_name.split("\\", 1)[0]!.trim();
       return {
         ...candidate,
-        named_in_operation: !candidate.envelope && Array.from(baseName).length >= 2 && operationText.includes(baseName),
+        named_in_operation: !candidate.envelope && Array.from(baseName).length >= 3 && operationText.includes(baseName),
         index,
       };
     })
@@ -138,6 +138,7 @@ export function rankHighlightCandidatesForOperation(
     .map(({ index: _index, ...candidate }) => candidate);
 }
 
+/** Filters model picks to operation-named candidates, or passes them through when none are named. */
 export function groundHighlightPartCodesForOperation(
   candidates: HighlightCandidateRow[],
   operationText: string,
@@ -148,9 +149,7 @@ export function groundHighlightPartCodesForOperation(
   if (!named.length) return [...proposedCodes];
   const namedCodes = new Set(named.map((candidate) => candidate.part_code));
   const grounded = proposedCodes.filter((code) => namedCodes.has(code));
-  return grounded.length
-    ? grounded
-    : [...named].sort((a, b) => b.count - a.count).slice(0, 20).map(({ part_code }) => part_code);
+  return grounded.length ? grounded : [...proposedCodes];
 }
 
 export function listHighlightCandidates(
