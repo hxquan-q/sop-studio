@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { countSegmentCrossings, type PartNodeDto } from "../src/guardrails";
+import { countSegmentCrossings, type CalloutPlacementDto, type PartNodeDto } from "../src/guardrails";
 import {
+  calloutSegmentAnchorPenalty,
   chooseProcessViewDirection,
   layoutActivePartCallouts,
   operationViewCommands,
@@ -12,6 +13,18 @@ import {
   solveFourQuadrantCallouts,
   type ProcessViewPickSample,
 } from "../src/op_view";
+
+const countBoxOverlaps = (callouts: CalloutPlacementDto[]) => {
+  let overlaps = 0;
+  for (let i = 0; i < callouts.length; i += 1) {
+    for (let j = i + 1; j < callouts.length; j += 1) {
+      const a = callouts[i]!.box_rect_px;
+      const b = callouts[j]!.box_rect_px;
+      if (a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]) overlaps += 1;
+    }
+  }
+  return overlaps;
+};
 
 const scorePositiveZ = (samples: ProcessViewPickSample[], envelopeBodies: string[] = []) =>
   scoreProcessViewPickHits(
@@ -27,6 +40,14 @@ const scorePositiveZ = (samples: ProcessViewPickSample[], envelopeBodies: string
   ).positiveZ;
 
 describe("planOperationView", () => {
+  it("penalizes a leader segment that passes through another anchor", () => {
+    const anchor: [number, number] = [100, 100];
+    const topRailAttachment: [number, number] = [100, 20];
+
+    expect(calloutSegmentAnchorPenalty(anchor, topRailAttachment, [[100, 60], anchor])).toBe(1e6);
+    expect(calloutSegmentAnchorPenalty(anchor, topRailAttachment, [anchor])).toBe(0);
+  });
+
   it("maps anchor-only parts to the smallest containing or nearest installed non-envelope body", () => {
     const bodies = [
       { name: "Housing", bbox: { min: [-100, -100, -100] as [number, number, number], max: [100, 100, 100] as [number, number, number] } },
@@ -119,7 +140,7 @@ describe("planOperationView", () => {
     }
   });
 
-  it("matches the Python solver's fixed four-quadrant parity slots", () => {
+  it("assigns the closest fixed slots for a small noncrossing view", () => {
     const callouts = solveFourQuadrantCallouts([1200, 900], [
       { label: "Solder", anchor: [360, 280] },
       { label: "Nut", anchor: [380, 520] },
@@ -127,9 +148,9 @@ describe("planOperationView", () => {
     ]);
 
     expect(callouts.map(({ id, box_rect_px }) => [id, box_rect_px])).toEqual([
-      ["callout_1", [8, 263, 160.00000000000003, 297]],
-      ["callout_2", [8, 503, 160.00000000000003, 537]],
-      ["callout_3", [1040, 323, 1192, 357]],
+      ["callout_1", [8, 268, 160.00000000000003, 302]],
+      ["callout_2", [8, 498, 160.00000000000003, 532]],
+      ["callout_3", [1040, 314, 1192, 348]],
     ]);
   });
 
@@ -149,10 +170,12 @@ describe("planOperationView", () => {
     }
   });
 
-  it("spills crowded right-rail callouts without overlapping boxes", () => {
-    const callouts = solveFourQuadrantCallouts([720, 560], Array.from({ length: 20 }, (_, index) => ({
+  it("assigns twenty crowded right-rail anchors without crossings or box overlaps", () => {
+    const width = 720;
+    const gutterW = Math.max(120, width * 0.14);
+    const callouts = solveFourQuadrantCallouts([width, 560], Array.from({ length: 20 }, (_, index) => ({
       label: `Part ${index + 1}`,
-      anchor: [700, 200 + index * 3] as [number, number],
+      anchor: [width - gutterW - 14, 200 + index * 3] as [number, number],
     })));
 
     expect(callouts).toHaveLength(20);
@@ -163,6 +186,94 @@ describe("planOperationView", () => {
         const b = callouts[j]!.box_rect_px;
         expect(a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]).toBe(false);
       }
+    }
+  });
+
+  it("throws clearly when there are more callouts than fixed rail slots", () => {
+    const anchors = Array.from({ length: 25 }, (_, index) => ({
+      label: `Part ${index + 1}`,
+      anchor: [700, 200] as [number, number],
+    }));
+
+    expect(() => solveFourQuadrantCallouts([720, 560], anchors))
+      .toThrow("Four-quadrant callout solver has 22 slots for 25 callouts");
+  });
+
+  it("assigns eleven right-side callouts without residual crossings", () => {
+    const width = 720;
+    const gutterW = Math.max(120, width * 0.14);
+    const anchors: Array<[number, number]> = [
+      [700, 131.5755014680326],
+      [700, 196.56554718501866],
+      [700, 272.4126134067774],
+      [700, 130.31538634561002],
+      [700, 423.44139674678445],
+      [700, 435.90441160835326],
+      [700, 435.7168644294143],
+      [700, 378.748841015622],
+      [700, 399.5759984664619],
+      [700, 443.8318577129394],
+      [700, 427.94410064816475],
+    ];
+    const callouts = solveFourQuadrantCallouts([width, 560], anchors.map((anchor, index) => ({
+      label: `Part ${index + 1}`,
+      anchor: [width - gutterW - 14, anchor[1]],
+    })));
+
+    expect(callouts).toHaveLength(11);
+    expect(countSegmentCrossings(callouts)).toBe(0);
+    expect(countBoxOverlaps(callouts)).toBe(0);
+  });
+
+  it("accepts a crossing-reducing swap even when its slot has an anchor penalty", () => {
+    const anchors: Array<[number, number]> = [
+      [136.06279314123094, 297.00033587403595],
+      [496.53187125362456, 277.20452919602394],
+      [430.39900971762836, 249.41435913555324],
+      [391.0151237268001, 257.0569562725723],
+      [431.81451966427267, 249.15930756367743],
+      [295.35391182638705, 391.4415104314685],
+    ];
+
+    expect(calloutSegmentAnchorPenalty(anchors[2]!, [602, 266.4], anchors)).toBe(1e6);
+
+    const callouts = solveFourQuadrantCallouts([720, 560], anchors.map((anchor, index) => ({
+      label: `Part ${index + 1}`,
+      anchor,
+    })));
+
+    expect(countSegmentCrossings(callouts)).toBe(0);
+  });
+
+  it("keeps seeded random callout assignments crossing-free and non-overlapping", () => {
+    let state = 0x5eed1234;
+    const random = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 0x100000000;
+    };
+
+    for (let trial = 0; trial < 300; trial += 1) {
+      const size: [number, number] = trial < 150 ? [720, 560] : [1600, 1000];
+      const [width, height] = size;
+      const gutterW = Math.max(120, width * 0.14);
+      const gutterH = Math.max(72, height * 0.14);
+      const xMin = gutterW + 12;
+      const xMax = width - gutterW - 12;
+      const yMin = gutterH + 12;
+      const yMax = height - gutterH - 12;
+      const count = 1 + Math.floor(random() * 20);
+      const anchors = Array.from({ length: count }, (_, index) => ({
+        label: `Part ${trial + 1}-${index + 1}`,
+        anchor: [
+          xMin + random() * (xMax - xMin),
+          yMin + random() * (yMax - yMin),
+        ] as [number, number],
+      }));
+      const callouts = solveFourQuadrantCallouts(size, anchors);
+
+      expect(callouts).toHaveLength(count);
+      expect(countSegmentCrossings(callouts)).toBe(0);
+      expect(countBoxOverlaps(callouts)).toBe(0);
     }
   });
 
@@ -397,6 +508,64 @@ describe("planOperationView", () => {
     );
 
     expect(Math.abs(view.camera.target[0] - -70)).toBeLessThan(Math.abs(view.camera.target[0] - 200));
+  });
+
+  it("frames process-only target anchors inside the callout gutters", () => {
+    const size: [number, number] = [720, 560];
+    const [width, height] = size;
+    const gutterW = Math.max(120, width * 0.14);
+    const gutterH = Math.max(72, height * 0.14);
+    const view = planOperationView(
+      [
+        {
+          name: "LeftTarget",
+          bbox: { min: [-1000, -10, 0] as [number, number, number], max: [-990, 10, 10] as [number, number, number] },
+        },
+        {
+          name: "RightTarget",
+          bbox: { min: [990, -10, 0] as [number, number, number], max: [1000, 10, 10] as [number, number, number] },
+        },
+      ],
+      { active_parts: [], historical_occurrences: ["LeftTarget", "RightTarget"] },
+      size,
+      [
+        { part_code: "LEFT", bom_name: "Left target", occurrences: ["LeftTarget"], anchors_mm: [[-995, 0, 5]] },
+        { part_code: "RIGHT", bom_name: "Right target", occurrences: ["RightTarget"], anchors_mm: [[995, 0, 5]] },
+      ],
+      "positive-z",
+    );
+    const points = view.callouts.flatMap(({ anchor_px, member_anchors_px }) => [
+      anchor_px,
+      ...(member_anchors_px ?? []),
+    ]);
+
+    expect(view.callouts).toHaveLength(2);
+    expect(view.callouts.every(({ member_anchors_px }) => member_anchors_px?.length === 2)).toBe(true);
+    expect(points.length).toBeGreaterThan(view.callouts.length);
+    for (const [x, y] of points) {
+      expect(x).toBeGreaterThanOrEqual(gutterW + 12);
+      expect(x).toBeLessThanOrEqual(width - gutterW - 12);
+      expect(y).toBeGreaterThanOrEqual(gutterH + 12);
+      expect(y).toBeLessThanOrEqual(height - gutterH - 12);
+    }
+  });
+
+  it("keeps projection-only process views at the pre-callout frame", () => {
+    const size: [number, number] = [800, 600];
+    const bodies = [{
+      name: "Target",
+      bbox: { min: [-500, -500, 0] as [number, number, number], max: [500, 500, 0] as [number, number, number] },
+    }];
+    const slice = { active_parts: [], historical_occurrences: ["Target"] };
+    const parts = [{ part_code: "P1", bom_name: "Target", occurrences: ["Target"] }];
+    const probeView = planOperationView(bodies, slice, size, parts, "positive-z", false);
+    const calloutView = planOperationView(bodies, slice, size, parts, "positive-z");
+    const legacyFit = Math.min((size[0] - 200 - 24) / 1000, (size[1] - 48) / 1000);
+    const legacyDistance = size[1] / (0.8 * legacyFit * 0.8);
+
+    expect(probeView.callouts).toEqual([]);
+    expect(probeView.camera.distance).toBeCloseTo(legacyDistance);
+    expect(probeView.camera.distance).not.toBeCloseTo(calloutView.camera.distance, 3);
   });
 
   it("uses the station quantity in active-part callout labels", () => {
