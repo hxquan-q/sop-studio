@@ -389,7 +389,7 @@ export function scoreProcessViewPickHits(
       );
 
       const behindTarget = hitDepth >= targetDepth - 3;
-      if (targetBodyHit || behindTarget) {
+      if (targetBodyHit || (target.kind === "anchor" && behindTarget)) {
         visibleTargets.add(
           targetId === undefined
             ? `${target.kind}:${target.body ?? ""}:${target.proxy_body ?? ""}:${target.point.join(",")}`

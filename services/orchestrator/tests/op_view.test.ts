@@ -347,7 +347,7 @@ describe("planOperationView", () => {
     ])).toBe(1);
   });
 
-  it("scores a body-target ray that misses the thin target and hits the floor behind", () => {
+  it("does not score a body-target ray that misses the target and hits background behind it", () => {
     const target: ProcessViewPickSample["target"] = {
       kind: "body",
       point: [0, 0, 0],
@@ -360,7 +360,7 @@ describe("planOperationView", () => {
       hit: { body: "Floor", depth: 140 },
       origin: [0, 0, 100],
       dir: [0, 0, -1],
-    }])).toBe(1);
+    }])).toBe(0);
   });
 
   it("does not score a null hit or a hit with no usable depth", () => {
@@ -380,7 +380,7 @@ describe("planOperationView", () => {
     ])).toBe(0);
   });
 
-  it("scores a body target once when a visible tetrahedral corner remains exposed", () => {
+  it("does not count a body corner ray that misses the target and hits background behind it", () => {
     const target: ProcessViewPickSample["target"] = {
       kind: "body",
       point: [0, 0, 0],
@@ -407,7 +407,7 @@ describe("planOperationView", () => {
         origin,
         dir,
       },
-    ])).toBe(1);
+    ])).toBe(0);
   });
 
   it("selects only occluders blocking at least two non-exempt targets", () => {
