@@ -1,5 +1,5 @@
 import type { EvalBody, HighlightPart, Vec3 } from "./op_view";
-import type { StoredJobState } from "./server";
+import type { StoredJobState, StoredOperationState } from "./server";
 
 export type HighlightSelection =
   | { ok: true; parts: HighlightPart[] }
@@ -107,6 +107,50 @@ export interface HighlightCandidateRow {
   kind: "body" | "anchor";
   count: number;
   envelope: boolean;
+}
+
+export function operationHighlightText(operation: StoredOperationState): string {
+  const routing = operation.routing;
+  return [
+    operation.op_name ?? operation.slice.sheet_name,
+    ...(operation.routing_steps ?? []),
+    ...(routing?.mutual_checks ?? []),
+    ...(routing?.self_checks ?? []),
+    ...(routing?.notes ?? []),
+    ...(routing?.params ?? []),
+  ].join("\n");
+}
+
+export function rankHighlightCandidatesForOperation(
+  candidates: HighlightCandidateRow[],
+  operationText: string,
+): Array<HighlightCandidateRow & { named_in_operation: boolean }> {
+  return candidates
+    .map((candidate, index) => {
+      const baseName = candidate.bom_name.split("\\", 1)[0]!.trim();
+      return {
+        ...candidate,
+        named_in_operation: !candidate.envelope && Array.from(baseName).length >= 2 && operationText.includes(baseName),
+        index,
+      };
+    })
+    .sort((a, b) => Number(b.named_in_operation) - Number(a.named_in_operation) || a.index - b.index)
+    .map(({ index: _index, ...candidate }) => candidate);
+}
+
+export function groundHighlightPartCodesForOperation(
+  candidates: HighlightCandidateRow[],
+  operationText: string,
+  proposedCodes: string[],
+): string[] {
+  const named = rankHighlightCandidatesForOperation(candidates, operationText)
+    .filter((candidate) => !candidate.envelope && candidate.named_in_operation);
+  if (!named.length) return [...proposedCodes];
+  const namedCodes = new Set(named.map((candidate) => candidate.part_code));
+  const grounded = proposedCodes.filter((code) => namedCodes.has(code));
+  return grounded.length
+    ? grounded
+    : [...named].sort((a, b) => b.count - a.count).slice(0, 20).map(({ part_code }) => part_code);
 }
 
 export function listHighlightCandidates(

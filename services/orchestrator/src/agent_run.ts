@@ -14,7 +14,13 @@ import { Type } from "typebox";
 import { estimatePromptTokenCount } from "./pi_worker";
 import type { StepModelSource } from "./models";
 import { resolveSupportingBodyProxies, type EvalBody } from "./op_view";
-import { envelopeOccurrenceNames, listHighlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import {
+  envelopeOccurrenceNames,
+  groundHighlightPartCodesForOperation,
+  listHighlightCandidates,
+  operationHighlightText,
+  resolveHighlightParts,
+} from "./highlight_parts";
 import type { StoredJobState, StoredOperationState } from "./server";
 
 export const AGENT_TOOL_NAMES = [
@@ -572,7 +578,19 @@ export function createAgentTools(
       async execute(_id, params) {
         const bodies = await options.loadBodies();
         if (!bodies) return toolOutput("SolidCraft eval 不可用", { ok: false, code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const selection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
+        const validatedSelection = resolveHighlightParts(job, params.op_code, params.part_codes, bodies);
+        if (!validatedSelection.ok) return toolOutput(validatedSelection.message, { ok: false, code: validatedSelection.code });
+        const operation = job.operations.get(params.op_code)!;
+        const groundedCodes = groundHighlightPartCodesForOperation(
+          listHighlightCandidates(job, params.op_code, bodies),
+          operationHighlightText(operation),
+          params.part_codes,
+        );
+        const codesChanged = groundedCodes.length !== params.part_codes.length ||
+          groundedCodes.some((code, index) => code !== params.part_codes[index]);
+        const selection = codesChanged
+          ? resolveHighlightParts(job, params.op_code, groundedCodes, bodies)
+          : validatedSelection;
         if (!selection.ok) return toolOutput(selection.message, { ok: false, code: selection.code });
         const proxyBodies = resolveSupportingBodyProxies(
           bodies,

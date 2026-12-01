@@ -676,6 +676,79 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
+  it("grounds highlight suggestions in named installed parts before model picks", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-grounding-"));
+    const { evalPath } = await seedHighlightJob("job-highlight-grounding", dataDir, ["A06", "T01"]);
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    const a05 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "A05")!;
+    const a06 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "A06")!;
+    const t01 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "T01")!;
+    const tapParts = [
+      { ...SAMPLE_SLICE.active_parts[0]!, part_code: "TAP1", bom_name: "抽头片\\SGR-A", bom_qty: 1, occurrences: ["Tap_1"] },
+      { ...SAMPLE_SLICE.active_parts[0]!, part_code: "TAP2", bom_name: "抽头片\\SGR-B", bom_qty: 1, occurrences: ["Tap_2"] },
+    ];
+    (a05.slice as { active_parts: unknown[] }).active_parts.push(...tapParts);
+    (a06.slice as { historical_occurrences: string[] }).historical_occurrences.push("Tap_1", "Tap_2");
+    a06.op_name = "A06 抽头片调试";
+    a06.routing_steps = ["调试抽头片"];
+    a06.routing = { std: "", tools: [], mutual_checks: ["互检确认抽头片位置"], self_checks: [], notes: [], params: [] };
+    t01.op_name = "T01";
+    t01.routing_steps = [];
+    t01.routing = { std: "", tools: [], mutual_checks: [], self_checks: [], notes: [], params: [] };
+    const graph = stored!.product_graph as { parts: Array<Record<string, unknown>> };
+    graph.parts.push(...tapParts.map(({ part_code, bom_name, bom_qty, occurrences }) => ({
+      part_code,
+      bom_name,
+      bom_qty,
+      occurrences,
+    })));
+    const evalData = JSON.parse(fs.readFileSync(evalPath, "utf8")) as { bodies: Array<Record<string, unknown>> };
+    evalData.bodies.push(
+      { name: "Tap_1", bbox: { min: [40, 40, 40], max: [41, 41, 41] } },
+      { name: "Tap_2", bbox: { min: [50, 50, 50], max: [51, 51, 51] } },
+    );
+    fs.writeFileSync(evalPath, JSON.stringify(evalData));
+    store.save("job-highlight-grounding", { ...stored, operations, product_graph: graph });
+    store.close();
+
+    const calls: Array<{ opCode: string; prompt: string }> = [];
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      highlightSuggestionRunner: async (_system, prompt, opCode) => {
+        calls.push({ opCode, prompt });
+        return JSON.stringify({
+          part_codes: opCode === "A06" ? ["SCREW", "TAP1"] : ["SCREW"],
+          reason: "工序实际操作的零件",
+        });
+      },
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-grounding/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06", "T01"] },
+    });
+    const proposals = response.json().proposals as Array<{ op_code: string; payload: { parts: Array<{ part_code: string }> } }>;
+    const a06Proposal = proposals.find((proposal) => proposal.op_code === "A06")!;
+    const t01Proposal = proposals.find((proposal) => proposal.op_code === "T01")!;
+    const candidateJson = calls[0]!.prompt.split("可选的已安装零件（编码、名称）：")[1]!;
+    const promptedCandidates = JSON.parse(candidateJson) as Array<{ part_code: string; named_in_operation: boolean }>;
+
+    expect(response.statusCode).toBe(200);
+    expect(a06Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["TAP1"]);
+    expect(t01Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["SCREW"]);
+    expect(promptedCandidates.slice(0, 2)).toEqual([
+      expect.objectContaining({ part_code: "TAP1", named_in_operation: true }),
+      expect.objectContaining({ part_code: "TAP2", named_in_operation: true }),
+    ]);
+    expect(promptedCandidates.find(({ part_code }) => part_code === "SCREW")?.named_in_operation).toBe(false);
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it("creates bounded strict-JSON highlight suggestions and reports per-operation failures", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
     await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);

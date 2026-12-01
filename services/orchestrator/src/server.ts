@@ -38,7 +38,15 @@ import {
   type HighlightPart,
   type OperationView,
 } from "./op_view";
-import { envelopeOccurrenceNames, highlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import {
+  envelopeOccurrenceNames,
+  groundHighlightPartCodesForOperation,
+  highlightCandidates,
+  listHighlightCandidates,
+  operationHighlightText,
+  rankHighlightCandidatesForOperation,
+  resolveHighlightParts,
+} from "./highlight_parts";
 import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount } from "./pi_worker";
 import {
   AgentReplyError,
@@ -2095,12 +2103,25 @@ export async function buildOrchestratorServer(
       }
       try {
         if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
-        const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
+        const candidatesByCode = new Map(highlightCandidates(job, opCode, bodies).slice(0, 80)
+          .map((part) => [part.part_code, part]));
+        const operationText = operationHighlightText(operation);
+        const candidateRows = rankHighlightCandidatesForOperation(
+          listHighlightCandidates(job, opCode, bodies).filter((part) => !part.envelope),
+          operationText,
+        );
+        const candidates = candidateRows
+          .map(({ part_code }) => candidatesByCode.get(part_code))
+          .filter((part): part is NonNullable<typeof part> => Boolean(part));
         if (!candidates.length) {
           throw Object.assign(new Error("本工序没有可用的已安装实体候选"), { code: "NO_INSTALLED_CANDIDATES" });
         }
         const routing = operation.routing;
-        const candidateList = JSON.stringify(candidates.map((part) => [part.part_code, part.bom_name.slice(0, 24)]));
+        const candidateList = JSON.stringify(candidateRows.map(({ part_code, bom_name, named_in_operation }) => ({
+          part_code,
+          bom_name: bom_name.slice(0, 24),
+          named_in_operation,
+        })));
         let maxItems = 12;
         let maxChars = 160;
         const buildPrompt = () => {
@@ -2164,7 +2185,12 @@ export async function buildOrchestratorServer(
         if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
           throw Object.assign(new Error("模型选择了候选列表之外的零件"), { code: "INVALID_HIGHLIGHT_PARTS" });
         }
-        const selection = resolveHighlightParts(job, opCode, parsed.data.part_codes, bodies);
+        const groundedCodes = groundHighlightPartCodesForOperation(
+          candidateRows,
+          operationText,
+          parsed.data.part_codes,
+        );
+        const selection = resolveHighlightParts(job, opCode, groundedCodes, bodies);
         if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
         const proxyBodies = resolveSupportingBodyProxies(
           bodies,

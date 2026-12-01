@@ -274,17 +274,28 @@ describe("Agent read-only job tools", () => {
   it("creates highlight proposals only from installed eval-body candidates", async () => {
     const job = fixtureJob();
     const operation = job.operations.get("A06")!;
+    const screwPart = operation.slice.active_parts[0]!;
     operation.slice.active_parts = [];
-    operation.slice.historical_occurrences = ["螺杆实体"];
+    operation.slice.historical_occurrences = ["螺杆实体", "柱实体"];
     job.product_graph = {
-      parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] }],
+      parts: [
+        { part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["螺杆实体"] },
+        { part_code: "POST-1", bom_name: "谐振柱", occurrences: ["柱实体"] },
+      ],
     };
     installEarlierPart(job, "A06", "SCREW-1", "螺杆", "螺杆实体");
+    job.operations.get("A06-PRIOR")!.slice.active_parts.push({
+      ...screwPart,
+      part_code: "POST-1",
+      bom_name: "谐振柱",
+      occurrences: ["柱实体"],
+    });
     let persistCalls = 0;
     const tool = createAgentTools(job, {
       loadBodies: async () => [
         { name: "Product", bbox: { min: [0, 0, 0], max: [100, 100, 100] } },
         { name: "螺杆实体", bbox: { min: [10, 10, 10], max: [11, 11, 11] } },
+        { name: "柱实体", bbox: { min: [20, 20, 20], max: [21, 21, 21] } },
       ],
       persist: () => { persistCalls += 1; },
     }).find((candidate) => candidate.name === "propose_highlight") as unknown as {
@@ -302,7 +313,7 @@ describe("Agent read-only job tools", () => {
 
     const result = await tool.execute("valid", {
       op_code: "A06",
-      part_codes: ["SCREW-1"],
+      part_codes: ["POST-1"],
       reason: "调试时需要确认螺杆位置",
     });
     expect(result.details.approval).toMatchObject({
