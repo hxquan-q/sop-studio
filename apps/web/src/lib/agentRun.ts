@@ -9,7 +9,7 @@ export type AgentSseEvent =
       event: "approval";
       data: {
         id: string;
-        action: "revise_instructions" | "regenerate";
+        action: "revise_instructions" | "regenerate" | "highlight_parts";
         op_code: string;
         payload: Record<string, unknown>;
         summary: string;
@@ -40,11 +40,12 @@ export type AgentRunPart =
   | {
       kind: "approval";
       id: string;
-      action: "revise_instructions" | "regenerate";
+      action: "revise_instructions" | "regenerate" | "highlight_parts";
       op_code: string;
       summary: string;
       payload: Record<string, unknown>;
       state: "pending" | "accepted" | "rejected" | "stale";
+      render_status?: "rendering" | "failed";
       error?: string;
     };
 

@@ -11,7 +11,7 @@ from typing import Any
 import zipfile
 from lxml import etree
 
-from .callout_solver import PlacedCallout, segments_intersect
+from .callout_solver import PlacedCallout, compute_callout_adj, segments_intersect
 
 EMU_PER_PX = 9525  # 1 px @ 96 DPI = 9,525 EMU
 ELLIPSE_STROKE_EMU = 28575  # 2.25 pt = 28,575 EMU
@@ -181,33 +181,36 @@ def _build_grp_sp_anchor(
 
     # Children 2..M: hollow #E11D48 2.25pt <xdr:sp prst="ellipse"> rings
     for c in callouts:
-        rx1, ry1, rx2, ry2 = c.ring_bbox_px
-        rx_emu = int(round(rx1 * EMU_PER_PX))
-        ry_emu = int(round(ry1 * EMU_PER_PX))
-        rw_emu = max(int(round((rx2 - rx1) * EMU_PER_PX)), EMU_PER_PX * 8)
-        rh_emu = max(int(round((ry2 - ry1) * EMU_PER_PX)), EMU_PER_PX * 8)
-
-        sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
-        nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
-        etree.SubElement(
-            nv_sp,
-            f"{{{xdr}}}cNvPr",
-            id=str(next_id),
-            name=f"SOP_Ring_{c.anchor_id}",
+        rings = [(f"SOP_Ring_{c.anchor_id}", c.ring_bbox_px)]
+        rings.extend(
+            (
+                f"SOP_Member_Ring_{c.anchor_id}_{index + 1}",
+                (x - 5.0, y - 5.0, x + 5.0, y + 5.0),
+            )
+            for index, (x, y) in enumerate(c.member_anchors_px)
         )
-        next_id += 1
-        etree.SubElement(nv_sp, f"{{{xdr}}}cNvSpPr")
+        for name, (rx1, ry1, rx2, ry2) in rings:
+            rx_emu = int(round(rx1 * EMU_PER_PX))
+            ry_emu = int(round(ry1 * EMU_PER_PX))
+            rw_emu = max(int(round((rx2 - rx1) * EMU_PER_PX)), EMU_PER_PX * 8)
+            rh_emu = max(int(round((ry2 - ry1) * EMU_PER_PX)), EMU_PER_PX * 8)
 
-        sp_pr = etree.SubElement(sp, f"{{{xdr}}}spPr")
-        s_xfrm = etree.SubElement(sp_pr, f"{{{a}}}xfrm")
-        etree.SubElement(s_xfrm, f"{{{a}}}off", x=str(rx_emu), y=str(ry_emu))
-        etree.SubElement(s_xfrm, f"{{{a}}}ext", cx=str(rw_emu), cy=str(rh_emu))
-        prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="ellipse")
-        etree.SubElement(prst, f"{{{a}}}avLst")
-        etree.SubElement(sp_pr, f"{{{a}}}noFill")
-        ln = etree.SubElement(sp_pr, f"{{{a}}}ln", w=str(ELLIPSE_STROKE_EMU))
-        sfill = etree.SubElement(ln, f"{{{a}}}solidFill")
-        etree.SubElement(sfill, f"{{{a}}}srgbClr", val="E11D48")
+            sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
+            nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
+            etree.SubElement(nv_sp, f"{{{xdr}}}cNvPr", id=str(next_id), name=name)
+            next_id += 1
+            etree.SubElement(nv_sp, f"{{{xdr}}}cNvSpPr")
+
+            sp_pr = etree.SubElement(sp, f"{{{xdr}}}spPr")
+            s_xfrm = etree.SubElement(sp_pr, f"{{{a}}}xfrm")
+            etree.SubElement(s_xfrm, f"{{{a}}}off", x=str(rx_emu), y=str(ry_emu))
+            etree.SubElement(s_xfrm, f"{{{a}}}ext", cx=str(rw_emu), cy=str(rh_emu))
+            prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="ellipse")
+            etree.SubElement(prst, f"{{{a}}}avLst")
+            etree.SubElement(sp_pr, f"{{{a}}}noFill")
+            ln = etree.SubElement(sp_pr, f"{{{a}}}ln", w=str(ELLIPSE_STROKE_EMU))
+            sfill = etree.SubElement(ln, f"{{{a}}}solidFill")
+            etree.SubElement(sfill, f"{{{a}}}srgbClr", val="E11D48")
 
     # Children M+1..N: editable <xdr:sp prst="wedgeRoundRectCallout"> bubbles with exact adj1/adj2
     for c in callouts:
@@ -216,6 +219,13 @@ def _build_grp_sp_anchor(
         by_emu = int(round(by1 * EMU_PER_PX))
         bw_emu = max(int(round((bx2 - bx1) * EMU_PER_PX)), EMU_PER_PX * 24)
         bh_emu = max(int(round((by2 - by1) * EMU_PER_PX)), EMU_PER_PX * 16)
+        final_box = (
+            bx_emu / EMU_PER_PX,
+            by_emu / EMU_PER_PX,
+            (bx_emu + bw_emu) / EMU_PER_PX,
+            (by_emu + bh_emu) / EMU_PER_PX,
+        )
+        adj1, adj2 = compute_callout_adj(c.tip_px, final_box)
 
         sp = etree.SubElement(grp, f"{{{xdr}}}sp", macro="", textlink="")
         nv_sp = etree.SubElement(sp, f"{{{xdr}}}nvSpPr")
@@ -235,8 +245,8 @@ def _build_grp_sp_anchor(
 
         prst = etree.SubElement(sp_pr, f"{{{a}}}prstGeom", prst="wedgeRoundRectCallout")
         av_lst = etree.SubElement(prst, f"{{{a}}}avLst")
-        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj1", fmla=f"val {c.adj1}")
-        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj2", fmla=f"val {c.adj2}")
+        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj1", fmla=f"val {adj1}")
+        etree.SubElement(av_lst, f"{{{a}}}gd", name="adj2", fmla=f"val {adj2}")
 
         fill = etree.SubElement(sp_pr, f"{{{a}}}solidFill")
         etree.SubElement(fill, f"{{{a}}}srgbClr", val="FFFFFF")

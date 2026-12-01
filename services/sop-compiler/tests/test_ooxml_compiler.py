@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import zipfile
+
 import ezdxf
+import xlsxwriter
+from lxml import etree
 from PIL import Image, ImageDraw
 from ooxml_compiler.callout_solver import (
     AnchorSpec,
+    PlacedCallout,
     compute_callout_adj,
     count_leader_crossings,
     solve_four_quadrant_callouts,
@@ -93,9 +98,28 @@ def test_four_quadrant_monotonic_rail_solver_guarantees_zero_crossings():
         assert c.adj2 == exp_adj2
 
 
-def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp_path: Path):
-    import xlsxwriter
+def test_four_quadrant_solver_keeps_seven_top_rail_boxes_separate():
+    anchors = [
+        AnchorSpec(
+            anchor_id=f"T{idx + 1}",
+            label=f"Part {idx + 1}",
+            tip_px=(float(200 + idx * 60), 50.0),
+            ring_bbox_px=(float(186 + idx * 60), 36.0, float(214 + idx * 60), 64.0),
+        )
+        for idx in range(7)
+    ]
 
+    placed = solve_four_quadrant_callouts(canvas_size_px=(800, 600), anchors=anchors)
+
+    assert len(placed) == 7
+    for i, callout in enumerate(placed):
+        for other in placed[i + 1 :]:
+            x1, y1, x2, y2 = callout.box_rect_px
+            ox1, oy1, ox2, oy2 = other.box_rect_px
+            assert not (x1 < ox2 and x2 > ox1 and y1 < oy2 and y2 > oy1)
+
+
+def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp_path: Path):
     source_xlsx = tmp_path / "synthetic_shape_reference.xlsx"
     workbook = xlsxwriter.Workbook(source_xlsx)
     worksheet = workbook.add_worksheet("A06")
@@ -152,3 +176,69 @@ def test_zip_ooxml_preserves_all_existing_template_shapes_and_injects_grp_sp(tmp
     assert audit["injected_ellipses"] == 3
     assert audit["injected_callouts"] == 3
     assert EMU_PER_PX == 9525
+
+
+def test_narrow_callout_tip_offsets_match_the_final_widened_box(tmp_path: Path):
+    source_xlsx = tmp_path / "narrow_callout_source.xlsx"
+    workbook = xlsxwriter.Workbook(source_xlsx)
+    workbook.add_worksheet("A06")
+    workbook.close()
+
+    composite_png = tmp_path / "narrow_callout.png"
+    Image.new("RGB", (1200, 900), (255, 255, 255)).save(composite_png)
+    tip_px = (100.0, 80.0)
+    original_box = (20.0, 40.0, 30.0, 48.0)
+    adj1, adj2 = compute_callout_adj(tip_px, original_box)
+    callout = PlacedCallout(
+        anchor_id="N1",
+        label="Narrow",
+        rail="left",
+        tip_px=tip_px,
+        ring_bbox_px=(86.0, 66.0, 114.0, 94.0),
+        box_rect_px=original_box,
+        adj1=adj1,
+        adj2=adj2,
+        member_anchors_px=((98.0, 80.0), (102.0, 80.0)),
+    )
+    output_xlsx = tmp_path / "narrow_callout_output.xlsx"
+    inject_editable_callout_groups(
+        source_xlsx,
+        output_xlsx,
+        [CalloutGroup("A06", composite_png, (1200, 900), [callout])],
+    )
+
+    ns = {
+        "xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    }
+    with zipfile.ZipFile(output_xlsx) as archive:
+        drawing_name = next(name for name in archive.namelist() if name.startswith("xl/drawings/drawing") and name.endswith(".xml"))
+        root = etree.fromstring(archive.read(drawing_name))
+
+    member_shapes = [
+        shape
+        for shape in root.findall(".//xdr:sp", namespaces=ns)
+        if shape.find("xdr:nvSpPr/xdr:cNvPr", namespaces=ns).attrib.get("name", "").startswith("SOP_Member_Ring_N1_")
+    ]
+    assert len(member_shapes) == 2
+
+    shape = next(
+        shape
+        for shape in root.findall(".//xdr:sp", namespaces=ns)
+        if shape.find("xdr:nvSpPr/xdr:cNvPr", namespaces=ns).attrib.get("name") == "SOP_Callout_N1"
+    )
+    assert shape is not None
+    off = shape.find("xdr:spPr/a:xfrm/a:off", namespaces=ns)
+    ext = shape.find("xdr:spPr/a:xfrm/a:ext", namespaces=ns)
+    assert off is not None and ext is not None
+    box_x = int(off.attrib["x"]) / EMU_PER_PX
+    box_y = int(off.attrib["y"]) / EMU_PER_PX
+    box_width = int(ext.attrib["cx"]) / EMU_PER_PX
+    box_height = int(ext.attrib["cy"]) / EMU_PER_PX
+    final_box = (box_x, box_y, box_x + box_width, box_y + box_height)
+
+    adjustments = {
+        guide.attrib["name"]: int(guide.attrib["fmla"].removeprefix("val "))
+        for guide in shape.findall("xdr:spPr/a:prstGeom/a:avLst/a:gd", namespaces=ns)
+    }
+    assert (adjustments["adj1"], adjustments["adj2"]) == compute_callout_adj(tip_px, final_box)

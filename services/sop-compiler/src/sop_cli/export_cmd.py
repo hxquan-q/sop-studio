@@ -113,6 +113,10 @@ def _placed_callouts(callouts: list[dict[str, Any]]) -> list[PlacedCallout]:
                 box_rect_px=box,
                 adj1=adj1,
                 adj2=adj2,
+                member_anchors_px=tuple(
+                    (float(point[0]), float(point[1]))
+                    for point in c.get("member_anchors_px", [])
+                ),
             )
         )
     return placed

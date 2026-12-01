@@ -38,6 +38,7 @@ export interface CalloutPlacementDto {
   id: string;
   label: string;
   anchor_px: [number, number];
+  member_anchors_px?: [number, number][];
   box_rect_px: [number, number, number, number]; // [xMin, yMin, xMax, yMax]
   visible: boolean;
 }

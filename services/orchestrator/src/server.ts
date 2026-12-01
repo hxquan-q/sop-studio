@@ -26,13 +26,24 @@ import {
   type IngestConfig,
   type IngestRecord,
 } from "./ingest";
-import { RoutingStepSchema, promptOnce, type RoutingStep } from "./routing_parser";
+import { RoutingStepSchema, extractJsonObject, promptOnce, type RoutingStep } from "./routing_parser";
 import { suggestMaterialOps, unreferencedMaterials } from "./material_assigner";
-import { planOperationView, renderOperationViews, type EvalBody, type OperationView } from "./op_view";
-import { ContextBudgetExceededError, MasterScheduler } from "./pi_worker";
+import {
+  chooseProcessViewDirection,
+  measureProcessViewDirection,
+  planOperationView,
+  renderOperationViews,
+  resolveSupportingBodyProxies,
+  type EvalBody,
+  type HighlightPart,
+  type OperationView,
+} from "./op_view";
+import { envelopeOccurrenceNames, highlightCandidates, resolveHighlightParts } from "./highlight_parts";
+import { ContextBudgetExceededError, MasterScheduler, estimatePromptTokenCount } from "./pi_worker";
 import {
   AgentReplyError,
   createPiStepAgent,
+  promptNonEmpty,
   type ChatReply,
   type StepAgent,
   type StepContext,
@@ -123,6 +134,7 @@ export interface StoredOperationState {
   op_name?: string;
   routing?: OperationRouting;
   routing_steps?: string[];
+  highlight_parts?: HighlightPart[];
 }
 
 export interface AuditEvent {
@@ -153,6 +165,7 @@ export interface StoredJobState {
   views?: Map<string, Promise<string>>;
   /// 已渲染完成的视图，随作业落盘；重启后据此恢复 `views`。
   view_pngs: Record<string, string>;
+  view_render_errors?: Record<string, string>;
   view_plan?: ViewRenderPlan;
   eval_path?: string;
   xlsx_path?: string;
@@ -175,6 +188,8 @@ export interface ServerBuildOptions {
   /// 默认用内置 Pi；测试注入替身。
   agent?: StepAgent;
   agentRunner?: typeof runAgentTurn;
+  highlightSuggestionRunner?: (systemPrompt: string, prompt: string, opCode: string) => Promise<string>;
+  processViewDirectionMeasurer?: typeof measureProcessViewDirection;
   scheduler?: MasterScheduler;
 }
 
@@ -345,20 +360,38 @@ function restoreJob(persisted: PersistedJob): StoredJobState {
     ...persisted,
     operations,
     view_pngs,
+    view_render_errors: { ...(persisted.view_render_errors ?? {}) },
     views,
     audit: persisted.audit ?? [],
     updated_at: persisted.updated_at ?? new Date().toISOString(),
   };
 }
 
-function createViewRenderPlan(
+function operationViewRenderStatus(job: StoredJobState): Record<string, {
+  status: "pending" | "rendering" | "ready" | "failed";
+  error?: string;
+}> {
+  return Object.fromEntries(
+    Object.entries(job.view_plan?.views ?? {})
+      .filter(([, view]) => view.highlight.length > 0 || view.callouts.length > 0)
+      .map(([opCode]) => {
+        if (job.view_pngs[opCode]) return [opCode, { status: "ready" as const }];
+        const error = job.view_render_errors?.[opCode];
+        if (error) return [opCode, { status: "failed" as const, error }];
+        if (job.views?.has(opCode)) return [opCode, { status: "rendering" as const }];
+        return [opCode, { status: "pending" as const }];
+      }),
+  );
+}
+
+export function createViewRenderPlan(
   stpPath: string,
   bodyNames: string[],
   size: [number, number],
   outDir: string,
   views: ReadonlyMap<string, OperationView>,
 ): ViewRenderPlan | undefined {
-  const highlightedViews = [...views].filter(([, view]) => view.highlight.length > 0);
+  const highlightedViews = [...views].filter(([, view]) => view.highlight.length > 0 || view.callouts.length > 0);
   if (!highlightedViews.length) return undefined;
   return {
     stp_path: stpPath,
@@ -466,16 +499,29 @@ export async function buildOrchestratorServer(
     const selectedViews = new Map(
       opCodes.flatMap((opCode) => {
         const view = plan.views[opCode];
-        return view?.highlight.length ? [[opCode, view] as const] : [];
+        return view && (view.highlight.length > 0 || view.callouts.length > 0)
+          ? [[opCode, view] as const]
+          : [];
       }),
     );
     if (!selectedViews.size) return new Map();
+    job.view_render_errors = { ...(job.view_render_errors ?? {}) };
+    for (const opCode of selectedViews.keys()) delete job.view_render_errors[opCode];
+    const markRenderStartFailure = (error: string) => {
+      job.view_render_errors = {
+        ...(job.view_render_errors ?? {}),
+        ...Object.fromEntries([...selectedViews.keys()].map((opCode) => [opCode, error])),
+      };
+      persistInBackground(job, "failed to start station view renders");
+    };
     if (!fs.existsSync(plan.stp_path)) {
       console.error(`Cannot render station views for ${job.job_id}: STEP file is missing: ${plan.stp_path}`);
+      markRenderStartFailure(`STEP file is missing: ${plan.stp_path}`);
       return new Map();
     }
     if (!ingestCfg) {
       console.error(`Cannot render station views for ${job.job_id}: ingest configuration is unavailable`);
+      markRenderStartFailure("Ingest configuration is unavailable");
       return new Map();
     }
     let renders: Map<string, Promise<string>>;
@@ -490,6 +536,7 @@ export async function buildOrchestratorServer(
       );
     } catch (err) {
       console.error(`Failed to start station view renders for ${job.job_id}:`, err);
+      markRenderStartFailure(err instanceof Error ? err.message : String(err));
       return new Map();
     }
     const jobViews = new Map(job.views ?? []);
@@ -498,10 +545,18 @@ export async function buildOrchestratorServer(
       void render.then(
         (png) => {
           job.view_pngs[opCode] = png;
+          const errors = { ...(job.view_render_errors ?? {}) };
+          delete errors[opCode];
+          job.view_render_errors = errors;
           persistInBackground(job, `rendered view ${opCode}`);
         },
         (err) => {
           console.error(`Failed to render station view ${job.job_id}/${opCode}:`, err);
+          job.view_render_errors = {
+            ...(job.view_render_errors ?? {}),
+            [opCode]: err instanceof Error ? err.message : String(err),
+          };
+          persistInBackground(job, `failed to render view ${opCode}`);
         },
       );
     }
@@ -734,6 +789,7 @@ export async function buildOrchestratorServer(
       ...meta,
       operations: opMap,
       view_pngs: {},
+      view_render_errors: {},
       audit: [],
       updated_at: new Date().toISOString(),
     };
@@ -1539,6 +1595,7 @@ export async function buildOrchestratorServer(
       audit: job.audit,
       agent_chat: job.agent_chat ?? [],
       agent_proposals: Object.values(job.agent_proposals ?? {}),
+      view_render_status: operationViewRenderStatus(job),
     };
   });
 
@@ -1548,11 +1605,19 @@ export async function buildOrchestratorServer(
       return reply.code(404).send({ error: "JOB_NOT_FOUND" });
     }
     const render = job.views?.get(req.params.opCode);
+    const plannedView = job.view_plan?.views[req.params.opCode];
+    const expectsStationView = Boolean(plannedView && (plannedView.highlight.length > 0 || plannedView.callouts.length > 0));
     let png: string | undefined;
     try {
-      png = render ? await render : job.backdrop_png;
+      png = render ? await render : expectsStationView ? undefined : job.backdrop_png;
     } catch {
+      if (expectsStationView) {
+        return reply.code(503).send({ error: "VIEW_RENDER_FAILED", code: "VIEW_RENDER_FAILED" });
+      }
       png = job.backdrop_png;
+    }
+    if (expectsStationView && !png) {
+      return reply.code(503).send({ error: "VIEW_RENDER_FAILED", code: "VIEW_RENDER_FAILED" });
     }
     if (!png) {
       return reply.code(404).send({ error: "VIEW_NOT_FOUND" });
@@ -1909,6 +1974,200 @@ export async function buildOrchestratorServer(
 
   app.post<{
     Params: { jobId: string };
+    Body: { op_codes?: unknown };
+  }>("/api/v1/jobs/:jobId/highlight-suggestions", async (req, reply) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) return reply.code(404).send({ error: "JOB_NOT_FOUND", code: "JOB_NOT_FOUND" });
+    const requested = req.body?.op_codes;
+    if (requested !== undefined && (!Array.isArray(requested) || requested.some((code) => typeof code !== "string"))) {
+      return reply.code(400).send({ error: "INVALID_OP_CODES", code: "INVALID_OP_CODES" });
+    }
+    const codes = requested === undefined
+      ? [...job.operations.values()].filter((op) => op.slice.active_parts.length === 0).map((op) => op.slice.op_code)
+      : [...new Set(requested as string[])];
+    if (codes.length > 80) return reply.code(400).send({ error: "TOO_MANY_OP_CODES", code: "TOO_MANY_OP_CODES" });
+    const proposals: AgentProposal[] = [];
+    const failures: Array<{ op_code: string; code: string; message: string }> = [];
+    const systemPrompt =
+      "你是制造业 SOP 工艺助手。选择工序步骤实际操作的具体零件，不得选择外壳或盖板等包络件；调谐工序优先选择调谐螺杆、螺母或谐振柱。优先选择名称与工序步骤或检查中提到对象相符的候选零件；仅当文本明确要求时才包括其他候选。只根据提供的工序和已安装零件候选作出选择，不得猜测或改写物料。只输出严格 JSON：{\"part_codes\":[\"...\"],\"reason\":\"...\"}；选择 1 至 20 个候选编码。";
+    const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+    const streaming = req.headers.accept?.includes("text/event-stream") ?? false;
+    if (streaming) {
+      sseHead(req, reply);
+      reply.raw.flushHeaders?.();
+    }
+    const writeEvent = (event: string, data: unknown) => {
+      if (streaming && !reply.raw.destroyed) {
+        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+    const progress = (opCode: string, index: number, state: "running" | "done" | "failed" | "skipped") => {
+      writeEvent("progress", { op_code: opCode, index: index + 1, total: codes.length, state });
+    };
+    let stopAfterModelError = false;
+
+    for (const [index, opCode] of codes.entries()) {
+      if (stopAfterModelError) {
+        failures.push({
+          op_code: opCode,
+          code: "SKIPPED_AFTER_MODEL_ERROR",
+          message: "前序模型调用发生认证、预算或服务错误，已停止后续建议",
+        });
+        progress(opCode, index, "skipped");
+        continue;
+      }
+      progress(opCode, index, "running");
+      const operation = job.operations.get(opCode);
+      if (!operation) {
+        failures.push({ op_code: opCode, code: "OP_NOT_FOUND", message: `未找到工序 ${opCode}` });
+        progress(opCode, index, "failed");
+        continue;
+      }
+      if (operation.slice.active_parts.length > 0) {
+        failures.push({ op_code: opCode, code: "HIGHLIGHT_REQUIRES_PROCESS_ONLY", message: "该工序已有物料，不能设置无物料高亮" });
+        progress(opCode, index, "failed");
+        continue;
+      }
+      const pending = Object.values(job.agent_proposals ?? {}).some((proposal) =>
+        proposal.op_code === opCode &&
+        proposal.action === "highlight_parts" &&
+        proposal.state === "pending",
+      );
+      const accepted = Object.values(job.agent_proposals ?? {}).some((proposal) =>
+        proposal.op_code === opCode &&
+        proposal.action === "highlight_parts" &&
+        proposal.state === "accepted",
+      );
+      if (pending || (requested === undefined && (accepted || operation.highlight_parts?.length))) {
+        progress(opCode, index, "skipped");
+        continue;
+      }
+      try {
+        if (!bodies) throw Object.assign(new Error("该作业没有 SolidCraft 解析结果"), { code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        const candidates = highlightCandidates(job, opCode, bodies).slice(0, 80);
+        if (!candidates.length) {
+          throw Object.assign(new Error("本工序没有可用的已安装实体候选"), { code: "NO_INSTALLED_CANDIDATES" });
+        }
+        const routing = operation.routing;
+        const candidateList = JSON.stringify(candidates.map((part) => [part.part_code, part.bom_name.slice(0, 24)]));
+        let maxItems = 12;
+        let maxChars = 160;
+        const buildPrompt = () => {
+          const list = (values: string[] | undefined) =>
+            (values ?? []).slice(0, maxItems).map((value) => value.slice(0, maxChars)).join("\n");
+          return [
+            `工序：${(operation.op_name ?? operation.slice.sheet_name).slice(0, 120)}`,
+            `工序号：${opCode}`,
+            `工艺标准：${(routing?.std ?? "").slice(0, 200)}`,
+            `工艺步骤：${list(operation.routing_steps)}`,
+            `互检要求：${list(routing?.mutual_checks)}`,
+            `自检要求：${list(routing?.self_checks)}`,
+            `工艺参数：${list(routing?.params)}`,
+            `备注：${list(routing?.notes)}`,
+            `可选的已安装零件（编码、名称）：${candidateList}`,
+          ].join("\n");
+        };
+        let prompt = buildPrompt();
+        while (estimatePromptTokenCount(systemPrompt + prompt) >= 6000 && (maxChars > 32 || maxItems > 1)) {
+          if (maxChars > 32) maxChars = Math.max(32, Math.floor(maxChars / 2));
+          else maxItems -= 1;
+          prompt = buildPrompt();
+        }
+        if (estimatePromptTokenCount(systemPrompt + prompt) >= 6000) {
+          throw Object.assign(new Error("高亮建议提示超过 6000 token 上限"), { code: "CONTEXT_BUDGET_EXCEEDED" });
+        }
+        let answer: string | undefined;
+        if (options.highlightSuggestionRunner) {
+          answer = await options.highlightSuggestionRunner(systemPrompt, prompt, opCode);
+        } else {
+          const scratchDir = path.join(dataRoot, "agent-runs", job.job_id, "highlight-suggestions");
+          fs.mkdirSync(scratchDir, { recursive: true });
+          const models = await resolveTaskModels("step_chat");
+          const attempts = models.length ? models : [undefined];
+          let lastError: unknown;
+          for (const candidate of attempts) {
+            try {
+              const promptOptions = candidate ? {
+                model: candidate.model,
+                modelRuntime: candidate.runtime,
+                ...(candidate.thinkingLevel ? { thinkingLevel: candidate.thinkingLevel } : {}),
+              } : {};
+              answer = await promptNonEmpty(() => {
+                return promptOnce(systemPrompt, prompt, scratchDir, {
+                  ...promptOptions,
+                });
+              });
+              break;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (answer === undefined) throw lastError ?? new Error("没有可用的 step_chat 模型");
+        }
+        const parsed = z.object({
+          part_codes: z.array(z.string().trim().min(1)).min(1).max(20),
+          reason: z.string().trim().min(1).max(500),
+        }).strict().safeParse(extractJsonObject(answer));
+        if (!parsed.success) throw Object.assign(new Error("模型输出不符合高亮建议 JSON 格式"), { code: "INVALID_SUGGESTION_JSON" });
+        const candidateCodes = new Set(candidates.map((part) => part.part_code));
+        if (parsed.data.part_codes.some((code) => !candidateCodes.has(code))) {
+          throw Object.assign(new Error("模型选择了候选列表之外的零件"), { code: "INVALID_HIGHLIGHT_PARTS" });
+        }
+        const selection = resolveHighlightParts(job, opCode, parsed.data.part_codes, bodies);
+        if (!selection.ok) throw Object.assign(new Error(selection.message), { code: selection.code });
+        const proxyBodies = resolveSupportingBodyProxies(
+          bodies,
+          operation.slice.historical_occurrences,
+          selection.parts,
+          envelopeOccurrenceNames(job, opCode, bodies),
+        );
+        const proposal: AgentProposal = {
+          id: randomUUID(),
+          action: "highlight_parts",
+          op_code: opCode,
+          payload: {
+            parts: selection.parts,
+            reason: parsed.data.reason,
+            proxy_count: new Set(proxyBodies.map(({ body }) => body)).size,
+          },
+          summary: `${opCode}：建议高亮 ${selection.parts.length} 个零件`,
+          state: "pending",
+          at: new Date().toISOString(),
+        };
+        job.agent_proposals ??= {};
+        job.agent_proposals[proposal.id] = proposal;
+        persist(job);
+        proposals.push(proposal);
+        progress(opCode, index, "done");
+      } catch (error) {
+        const errorCode = (error as { code?: string }).code ?? "HIGHLIGHT_SUGGESTION_FAILED";
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        failures.push({
+          op_code: opCode,
+          code: errorCode,
+          message: errorMessage.slice(0, 300),
+        });
+        progress(opCode, index, "failed");
+        if (
+          errorCode === "CONTEXT_BUDGET_EXCEEDED" ||
+          /^Pi assistant error:/iu.test(errorMessage) ||
+          /(?:\b401\b|\b402\b|\b403\b|\b429\b|budget|unauthori[sz]ed|authentication|api key|credential|provider|model unavailable)/iu.test(errorMessage)
+        ) {
+          stopAfterModelError = true;
+        }
+      }
+    }
+    const result = { proposals, failures };
+    if (streaming) {
+      writeEvent("result", result);
+      reply.raw.end();
+      return reply;
+    }
+    return result;
+  });
+
+  app.post<{
+    Params: { jobId: string };
     Body: { message?: unknown; op_code?: unknown; after_item_id?: unknown };
   }>("/api/v1/jobs/:jobId/agent/stream", async (req, reply) => {
     const job = jobs.get(req.params.jobId);
@@ -2056,6 +2315,129 @@ export async function buildOrchestratorServer(
         updateStoredApprovalPart(job, proposal);
         persist(job);
         return { proposal, scorecard: op.scorecard, quality_flags: op.slice.quality_flags };
+      }
+      if (proposal.action === "highlight_parts") {
+        if (!job.view_plan) {
+          return reply.code(422).send({ error: "VIEW_PLAN_UNAVAILABLE", code: "VIEW_PLAN_UNAVAILABLE" });
+        }
+        const bodies = await loadEvalBodies(resolveJobEvalPath(job, dataRoot));
+        if (!bodies) {
+          return reply.code(422).send({ error: "SOLIDCRAFT_EVAL_UNAVAILABLE", code: "SOLIDCRAFT_EVAL_UNAVAILABLE" });
+        }
+        const submittedParts = proposal.payload.parts;
+        const codes = Array.isArray(submittedParts)
+          ? submittedParts.map((part) =>
+              part && typeof part === "object" ? (part as { part_code?: unknown }).part_code : undefined,
+            )
+          : submittedParts;
+        const selection = resolveHighlightParts(job, proposal.op_code, codes, bodies);
+        if (!selection.ok) {
+          return reply.code(422).send({ error: selection.code, code: selection.code, message: selection.message });
+        }
+        const envelopeBodies = envelopeOccurrenceNames(job, proposal.op_code, bodies);
+        const provisionalView = planOperationView(
+          bodies,
+          op.slice,
+          job.view_plan.size,
+          selection.parts,
+          "positive-z",
+          false,
+          envelopeBodies,
+        );
+        if (selection.parts.some((part) => part.occurrences.length > 0) && !provisionalView.highlight.length) {
+          return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
+        }
+        const emptyScores = { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 };
+        let measurement: Awaited<ReturnType<typeof measureProcessViewDirection>> = {
+          scores: emptyScores,
+          firstHits: {
+            "positive-z": [], "negative-z": [], "positive-x": [],
+            "negative-x": [], "positive-y": [], "negative-y": [],
+          },
+        };
+        let probed = false;
+        if (ingestCfg && fs.existsSync(job.view_plan.stp_path) && fs.existsSync(ingestCfg.solidcraftBin)) {
+          probed = true;
+          try {
+            measurement = await (options.processViewDirectionMeasurer ?? measureProcessViewDirection)(
+              ingestCfg.solidcraftBin,
+              job.view_plan.stp_path,
+              job.view_plan.body_names,
+              bodies,
+              provisionalView,
+              selection.parts,
+              envelopeBodies,
+              job.view_plan.size,
+            );
+          } catch (error) {
+            if (proposal.state !== "pending") {
+              return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+            }
+            console.error(`Failed to probe process-only highlight visibility for ${proposal.op_code}:`, error);
+            return reply.code(503).send({
+              error: "VIEW_DIRECTION_UNAVAILABLE",
+              code: "VIEW_DIRECTION_UNAVAILABLE",
+              message: "无法判断工位高亮的可见方向，请重试",
+            });
+          }
+        }
+        if (proposal.state !== "pending") {
+          return reply.code(409).send({ error: "PROPOSAL_NOT_PENDING", code: "PROPOSAL_NOT_PENDING" });
+        }
+        const directionScores = measurement.scores;
+        const direction = chooseProcessViewDirection(directionScores);
+        if (probed && directionScores.positiveZ === 0 && directionScores.negativeZ === 0) {
+          console.warn(
+            `Process-only view first-hit samples for ${proposal.op_code}: ` +
+            JSON.stringify(Object.fromEntries(Object.entries(measurement.firstHits).map(([key, hits]) => [key, hits.slice(0, 5)]))),
+          );
+        }
+        const view = planOperationView(
+          bodies,
+          op.slice,
+          job.view_plan.size,
+          selection.parts,
+          direction,
+          true,
+          envelopeBodies,
+        );
+        if (!view.callouts.length) {
+          return reply.code(422).send({ error: "HIGHLIGHT_VIEW_EMPTY", code: "HIGHLIGHT_VIEW_EMPTY" });
+        }
+        console.info(
+          `Process-only view direction for ${proposal.op_code}: ${direction} ` +
+          `(+Z ${directionScores.positiveZ}, -Z ${directionScores.negativeZ}, ` +
+          `+X ${directionScores.positiveX}, -X ${directionScores.negativeX}, ` +
+          `+Y ${directionScores.positiveY}, -Y ${directionScores.negativeY})`,
+        );
+        op.highlight_parts = selection.parts;
+        proposal.payload = {
+          ...proposal.payload,
+          parts: selection.parts,
+          proxy_count: view.proxy_bodies?.length ?? 0,
+        };
+        op.candidate.callouts = view.callouts;
+        op.candidate.active_bboxes_px = view.active_bboxes_px;
+        op.signoff = undefined;
+        job.view_plan = {
+          ...job.view_plan,
+          views: { ...job.view_plan.views, [proposal.op_code]: view },
+        };
+        delete job.view_pngs[proposal.op_code];
+        job.views = new Map(job.views ?? []);
+        job.views.delete(proposal.op_code);
+        rescore(job);
+        proposal.state = "accepted";
+        updateStoredApprovalPart(job, proposal);
+        appendAudit(job, "highlight_parts_accepted", "engineer", "采纳无物料工位实体高亮", proposal.op_code, {
+          agent_proposal_id: proposal.id,
+          part_codes: selection.parts.map((part) => part.part_code),
+          view_direction: direction,
+          view_direction_scores: directionScores,
+        });
+        persist(job);
+        const renders = startViewRenders(job, job.view_plan, [proposal.op_code]);
+        return { proposal, operation: op, scorecard: op.scorecard, render_pending: renders.has(proposal.op_code) };
       }
       if (op.generation?.state === "queued" || op.generation?.state === "running") {
         return reply.code(409).send({ error: "GENERATION_IN_PROGRESS", code: "GENERATION_IN_PROGRESS" });

@@ -163,7 +163,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const job = await api.getJob(jobId);
       if (seq !== loadSeq || get().jobId !== jobId) return;
-      set({ job });
+      set((state) => ({
+        job,
+        jobs: state.jobs.map((summary) =>
+          summary.job_id === jobId
+            ? { ...summary, blocker_count: job.blockers.length, updated_at: job.updated_at }
+            : summary,
+        ),
+      }));
     } catch (e) {
       if (seq !== loadSeq || get().jobId !== jobId) return;
       set({ error: errorMessage(e) });

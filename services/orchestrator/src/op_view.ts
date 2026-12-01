@@ -1,18 +1,25 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto, type PartNodeDto } from "./guardrails";
+import { countSegmentCrossings, formatBomQty, type CalloutPlacementDto, type OperationSliceDto } from "./guardrails";
 
 const execFileAsync = promisify(execFile);
 
-type Vec3 = [number, number, number];
+export type Vec3 = [number, number, number];
 type Rect = [number, number, number, number];
 
 export interface EvalBody {
   name: string;
   bbox?: { min: Vec3; max: Vec3 } | null;
+}
+
+export interface HighlightPart {
+  part_code: string;
+  bom_name: string;
+  occurrences: string[];
+  anchors_mm?: Vec3[];
 }
 
 /// solidcraft 正交轨道相机：Z 朝上，可见半高 = 0.4 × distance。
@@ -25,23 +32,158 @@ export interface OrbitCamera {
 
 export interface OperationView {
   camera: OrbitCamera;
+  process_only?: boolean;
   highlight: string[];
-  /// 前序工序已装上的实体，淡灰半透明衬托；其余尚未装配的实体隐藏。
+  proxy_bodies?: string[];
+  anchor_proxies?: Array<{ anchor_mm: Vec3; body: string }>;
+  /// 前序工序已装上的实体作背景；其余尚未装配的实体隐藏。
   context: string[];
   callouts: CalloutPlacementDto[];
   active_bboxes_px: Rect[];
+}
+
+export type ProcessViewDirection =
+  | "positive-z"
+  | "negative-z"
+  | "positive-x"
+  | "negative-x"
+  | "positive-y"
+  | "negative-y"
+  | "iso";
+
+export interface ProcessViewDirectionScores {
+  positiveZ: number;
+  negativeZ: number;
+  positiveX: number;
+  negativeX: number;
+  positiveY: number;
+  negativeY: number;
+}
+
+export type ProcessViewPickHit = { body?: string | null; point?: Vec3 | null; depth?: number | null };
+export interface ProcessViewProbeTarget {
+  kind: "body" | "anchor";
+  point: Vec3;
+  body?: string;
+  bbox?: { min: Vec3; max: Vec3 };
+  proxy_body?: string;
+}
+export interface ProcessViewPickSample {
+  target: ProcessViewProbeTarget;
+  hit: ProcessViewPickHit | null;
+  origin: Vec3;
+  dir: Vec3;
+}
+export type ProcessViewDirectionKey = Exclude<ProcessViewDirection, "iso">;
+
+export interface ProcessViewDirectionMeasurement {
+  scores: ProcessViewDirectionScores;
+  firstHits: Record<ProcessViewDirectionKey, Array<{
+    kind: "body" | "anchor";
+    target: Vec3;
+    body: string;
+    point: Vec3 | null;
+    depth: number | null;
+  }>>;
 }
 
 /// 与 solidcraft 标准 iso 视角（右前上方）一致，和整机图朝向相同。
 const ISO_YAW = -Math.PI / 4;
 const ISO_PITCH = Math.atan(1 / Math.SQRT2);
 const MAX_CALLOUTS = 6;
+const MAX_PROCESS_CALLOUTS = 20;
+const MAX_DIRECTION_PROBE_TARGETS = 12;
+
+export interface ProcessCalloutCluster {
+  count: number;
+  partCounts: ReadonlyMap<number, number>;
+}
+
+export interface MergeableProcessCalloutCluster extends ProcessCalloutCluster {
+  anchor: [number, number];
+  radius: number;
+  member_anchors_px?: [number, number][];
+}
+
+export function selectProcessCalloutClusters<T extends ProcessCalloutCluster>(
+  clusters: T[],
+  partCount: number,
+  limit: number,
+): T[] {
+  const selected: T[] = [];
+  for (let partIndex = 0; partIndex < partCount && selected.length < limit; partIndex += 1) {
+    if (selected.some((cluster) => cluster.partCounts.has(partIndex))) continue;
+    const candidate = clusters
+      .filter((cluster) => cluster.partCounts.has(partIndex) && !selected.includes(cluster))
+      .sort((a, b) =>
+        (b.partCounts.get(partIndex) ?? 0) - (a.partCounts.get(partIndex) ?? 0) ||
+        clusters.indexOf(a) - clusters.indexOf(b),
+      )[0];
+    if (candidate) selected.push(candidate);
+  }
+  for (const cluster of [...clusters].sort((a, b) =>
+    b.count - a.count || clusters.indexOf(a) - clusters.indexOf(b),
+  )) {
+    if (selected.length >= limit) break;
+    if (!selected.includes(cluster)) selected.push(cluster);
+  }
+  return selected;
+}
+
+export function mergeProcessCalloutClusters<T extends MergeableProcessCalloutCluster>(clusters: T[]): T[] {
+  const merged = [...clusters];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < merged.length && !changed; i += 1) {
+      for (let j = i + 1; j < merged.length; j += 1) {
+        const a = merged[i]!;
+        const b = merged[j]!;
+        const samePixel =
+          Math.round(a.anchor[0]) === Math.round(b.anchor[0]) &&
+          Math.round(a.anchor[1]) === Math.round(b.anchor[1]);
+        if (!samePixel && Math.hypot(a.anchor[0] - b.anchor[0], a.anchor[1] - b.anchor[1]) >= Math.min(a.radius, b.radius)) {
+          continue;
+        }
+        const count = a.count + b.count;
+        const partCounts = new Map(a.partCounts);
+        for (const [partIndex, memberCount] of b.partCounts) {
+          partCounts.set(partIndex, (partCounts.get(partIndex) ?? 0) + memberCount);
+        }
+        merged[i] = {
+          ...a,
+          anchor: [
+            (a.anchor[0] * a.count + b.anchor[0] * b.count) / count,
+            (a.anchor[1] * a.count + b.anchor[1] * b.count) / count,
+          ],
+          count,
+          radius: Math.min(a.radius, b.radius),
+          partCounts,
+          member_anchors_px: [
+            ...(a.member_anchors_px ?? []),
+            ...(b.member_anchors_px ?? []),
+          ],
+        };
+        merged.splice(j, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return merged;
+}
+
+const CALLOUT_CLUSTER_RADIUS_PX = 24;
+const ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX = 16;
 const BOX_W = 152;
 const BOX_H = 36;
 const BOX_PITCH = 70;
 const BOX_LEFT = 24;
 const MODEL_LEFT = 200;
 const MARGIN = 24;
+const CALLOUT_GUTTER_RATIO = 0.14;
+const MAX_CALLOUT_LABEL_CODEPOINTS = 8;
+const PROCESS_CONTEXT_FIT = 0.8;
 /// 放大到零件时至少保留整机适配视野的这一比例，看得出零件装在哪里。
 const MIN_CONTEXT = 0.35;
 /// 每张图一个 solidcraft 进程，约 10–16 s、占一个 CPU 核。
@@ -62,6 +204,31 @@ const releaseRenderSlot = () => {
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const add = (a: Vec3, b: Vec3, k = 1): Vec3 => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+
+export function chooseProcessViewDirection(scores: ProcessViewDirectionScores): ProcessViewDirection {
+  const choices: Array<[ProcessViewDirection, number]> = [
+    ["positive-z", scores.positiveZ],
+    ["negative-z", scores.negativeZ],
+    ["positive-x", scores.positiveX],
+    ["negative-x", scores.negativeX],
+    ["positive-y", scores.positiveY],
+    ["negative-y", scores.negativeY],
+  ];
+  const best = choices.reduce((winner, choice) => choice[1] > winner[1] ? choice : winner);
+  return best[1] > 0 ? best[0] : "iso";
+}
+
+function processViewAngles(direction: ProcessViewDirection) {
+  switch (direction) {
+    case "positive-z": return { yaw: 0, pitch: Math.PI / 2 };
+    case "negative-z": return { yaw: Math.PI, pitch: -Math.PI / 2 };
+    case "positive-x": return { yaw: -Math.PI / 2, pitch: 0 };
+    case "negative-x": return { yaw: Math.PI / 2, pitch: 0 };
+    case "positive-y": return { yaw: Math.PI, pitch: 0 };
+    case "negative-y": return { yaw: 0, pitch: 0 };
+    case "iso": return { yaw: ISO_YAW, pitch: ISO_PITCH };
+  }
+}
 
 function basis(yaw: number, pitch: number) {
   const forward: Vec3 = [Math.sin(yaw) * Math.cos(pitch), Math.cos(yaw) * Math.cos(pitch), -Math.sin(pitch)];
@@ -103,36 +270,579 @@ function permutations(n: number): number[][] {
   );
 }
 
-/// 等轴测视角对准本工序零件，标注圈落在零件包围盒中心的投影上，标注框排在左栏、引线互不交叉。
-/// 没有对应实体（测试、包装、虚拟耗材）时 highlight 为空，调用方沿用整机图，不标注。
+export function layoutActivePartCallouts(
+  height: number,
+  anchors: Array<{ label: string; anchor: [number, number] }>,
+): CalloutPlacementDto[] {
+  const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
+  const slots: Rect[] = anchors.map((_, index) => [
+    BOX_LEFT,
+    top + index * BOX_PITCH,
+    BOX_LEFT + BOX_W,
+    top + index * BOX_PITCH + BOX_H,
+  ]);
+  const build = (order: number[]): CalloutPlacementDto[] =>
+    anchors.map(({ label, anchor }, index) => ({
+      id: `callout_${index + 1}`,
+      label,
+      anchor_px: anchor,
+      box_rect_px: slots[order[index]!]!,
+      visible: true,
+    }));
+  let callouts = build(anchors.map((_, index) => index));
+  if (countSegmentCrossings(callouts) > 0) {
+    callouts = permutations(anchors.length)
+      .map(build)
+      .reduce((best, next) => (countSegmentCrossings(next) < countSegmentCrossings(best) ? next : best));
+  }
+  return callouts;
+}
+
+function normalizedBodyName(name: string): string {
+  return name.replace(/\s+\(stp:.*$/, "");
+}
+
+export function resolveSupportingBodyProxies(
+  bodies: EvalBody[],
+  installedOccurrences: string[],
+  highlightParts: HighlightPart[],
+  envelopeOccurrences: ReadonlySet<string>,
+): Array<{ anchor_mm: Vec3; body: string }> {
+  const installed = new Set(installedOccurrences.map(normalizedBodyName));
+  const envelopes = new Set([...envelopeOccurrences].map(normalizedBodyName));
+  const candidates = bodies.flatMap((body) => body.bbox &&
+    installed.has(normalizedBodyName(body.name)) &&
+    !envelopes.has(normalizedBodyName(body.name))
+    ? [{
+        name: body.name,
+        bbox: body.bbox,
+        volume: body.bbox.max.reduce((volume, max, axis) => volume * Math.max(0, max - body.bbox!.min[axis]!), 1),
+      }]
+    : []);
+  const distanceToBox = (point: Vec3, box: { min: Vec3; max: Vec3 }) =>
+    Math.hypot(...point.map((value, axis) => Math.max(box.min[axis]! - value, 0, value - box.max[axis]!)));
+  const proxies: Array<{ anchor_mm: Vec3; body: string }> = [];
+  for (const part of highlightParts) {
+    if (part.occurrences.some((name) => candidates.some((body) => normalizedBodyName(body.name) === normalizedBodyName(name)))) continue;
+    for (const anchor of part.anchors_mm ?? []) {
+      const containing = candidates
+        .filter(({ bbox }) => anchor.every((value, axis) => value >= bbox.min[axis]! - 2 && value <= bbox.max[axis]! + 2))
+        .sort((a, b) => a.volume - b.volume)[0];
+      const nearest = containing ?? candidates
+        .map((body) => ({ body, distance: distanceToBox(anchor, body.bbox) }))
+        .filter(({ distance }) => distance <= 10)
+        .sort((a, b) => a.distance - b.distance || a.body.volume - b.body.volume)[0]?.body;
+      if (nearest) proxies.push({ anchor_mm: anchor, body: nearest.name });
+    }
+  }
+  return proxies;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+const PROCESS_VIEW_AXES = [
+  { direction: "positive-z", axis: 2, sign: 1 },
+  { direction: "negative-z", axis: 2, sign: -1 },
+  { direction: "positive-x", axis: 0, sign: 1 },
+  { direction: "negative-x", axis: 0, sign: -1 },
+  { direction: "positive-y", axis: 1, sign: 1 },
+  { direction: "negative-y", axis: 1, sign: -1 },
+] as const satisfies ReadonlyArray<{ direction: Exclude<ProcessViewDirection, "iso">; axis: 0 | 1 | 2; sign: 1 | -1 }>;
+
+export function scoreProcessViewPickHits(
+  hitsByDirection: Record<Exclude<ProcessViewDirection, "iso">, ProcessViewPickSample[]>,
+  envelopeBodies: ReadonlySet<string>,
+): ProcessViewDirectionScores {
+  const envelopeBodyNames = new Set([...envelopeBodies].map(normalizedBodyName));
+  const score = (direction: Exclude<ProcessViewDirection, "iso">) =>
+    hitsByDirection[direction].filter(({ target, hit, origin, dir }) => {
+      if (!hit) return false;
+      const directionLength = Math.hypot(...dir);
+      if (directionLength === 0) return false;
+      const rayDepth = (point: Vec3) =>
+        dot(point.map((coordinate, index) => coordinate - origin[index]!) as Vec3, dir) / directionLength;
+      const targetDepth = rayDepth(target.point);
+      const hitDepth = hit.point ? rayDepth(hit.point) : hit.depth;
+      if (typeof hitDepth !== "number" || !Number.isFinite(hitDepth) || !Number.isFinite(targetDepth)) return false;
+
+      const hitBodyName = typeof hit.body === "string" ? normalizedBodyName(hit.body) : undefined;
+      if (hitBodyName && (
+        (target.body !== undefined && hitBodyName === normalizedBodyName(target.body)) ||
+        (target.proxy_body !== undefined && hitBodyName === normalizedBodyName(target.proxy_body))
+      )) return true;
+
+      const behindTarget = hitDepth >= targetDepth - 3;
+      if (hitBodyName && envelopeBodyNames.has(hitBodyName)) return behindTarget;
+      return behindTarget;
+    }).length;
+  return {
+    positiveZ: score("positive-z"),
+    negativeZ: score("negative-z"),
+    positiveX: score("positive-x"),
+    negativeX: score("negative-x"),
+    positiveY: score("positive-y"),
+    negativeY: score("negative-y"),
+  };
+}
+
+export function processViewProbeTargets(
+  view: OperationView,
+  size: [number, number],
+  bodies: EvalBody[],
+  highlightParts: HighlightPart[],
+): ProcessViewProbeTarget[] {
+  const highlighted = new Set(view.highlight.map(normalizedBodyName));
+  const bodyTargets = bodies
+    .filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } =>
+      Boolean(body.bbox && highlighted.has(normalizedBodyName(body.name))),
+    )
+    .map((body) => ({ kind: "body" as const, point: center(body.bbox), body: body.name, bbox: body.bbox }));
+  const { right, up } = basis(view.camera.yaw, view.camera.pitch);
+  const scale = size[1] / (0.8 * view.camera.distance);
+  const targetR = dot(view.camera.target, right);
+  const targetU = dot(view.camera.target, up);
+  const project = (point: Vec3): [number, number] => [
+    size[0] / 2 + (dot(point, right) - targetR) * scale,
+    size[1] / 2 - (dot(point, up) - targetU) * scale,
+  ];
+  const projected = (point: Vec3) => project(point);
+  bodyTargets.sort((a, b) => {
+    const pointA = projected(a.point);
+    const pointB = projected(b.point);
+    return pointA[1] - pointB[1] || pointA[0] - pointB[0];
+  });
+  const clusters: Array<{ anchor: [number, number]; point: Vec3; radius: number; proxy_body?: string }> = [];
+  for (const part of highlightParts) {
+    const bodyBacked = part.occurrences.some((name) => highlighted.has(normalizedBodyName(name)));
+    const radius = bodyBacked ? CALLOUT_CLUSTER_RADIUS_PX : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
+    for (const point of part.anchors_mm ?? []) {
+      const pointOnScreen = project(point);
+      const proxyBody = view.anchor_proxies?.find((proxy) =>
+        proxy.anchor_mm.every((coordinate, axis) => coordinate === point[axis]),
+      )?.body;
+      const cluster = clusters.find((item) =>
+        (item.proxy_body ?? undefined) === proxyBody &&
+        Math.hypot(item.anchor[0] - pointOnScreen[0], item.anchor[1] - pointOnScreen[1]) <
+        Math.min(item.radius, radius),
+      );
+      if (cluster) {
+        cluster.radius = Math.min(cluster.radius, radius);
+      } else {
+        clusters.push({ anchor: pointOnScreen, point, radius, ...(proxyBody ? { proxy_body: proxyBody } : {}) });
+      }
+    }
+  }
+  clusters.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+  const anchorTargets: ProcessViewProbeTarget[] = clusters.slice(0, MAX_PROCESS_CALLOUTS).map((cluster) => ({
+    kind: "anchor",
+    point: cluster.point,
+    ...(cluster.proxy_body ? { proxy_body: cluster.proxy_body } : {}),
+  }));
+  const sample = <T,>(points: T[], count: number) => {
+    if (count >= points.length) return points;
+    return Array.from({ length: count }, (_, index) =>
+      points[Math.floor((index + 0.5) * points.length / count)]!,
+    );
+  };
+  const initialBodyCount = bodyTargets.length && anchorTargets.length
+    ? Math.min(2, bodyTargets.length)
+    : Math.min(MAX_DIRECTION_PROBE_TARGETS, bodyTargets.length);
+  const initialAnchorCount = Math.min(anchorTargets.length, MAX_DIRECTION_PROBE_TARGETS - initialBodyCount);
+  const remaining = MAX_DIRECTION_PROBE_TARGETS - initialBodyCount - initialAnchorCount;
+  const additionalBodyCount = Math.min(remaining, bodyTargets.length - initialBodyCount);
+  const bodyCount = initialBodyCount + additionalBodyCount;
+  const anchorCount = initialAnchorCount + Math.min(
+    remaining - additionalBodyCount,
+    anchorTargets.length - initialAnchorCount,
+  );
+  const sampledTargets = [...sample(bodyTargets, bodyCount), ...sample(anchorTargets, anchorCount)];
+  return [...new Map(sampledTargets.map((target) => [`${target.kind}:${target.body ?? ""}:${target.point.join(",")}`, target])).values()];
+}
+
+export async function measureProcessViewDirection(
+  solidcraftBin: string,
+  stpPath: string,
+  bodyNames: string[],
+  bodies: EvalBody[],
+  view: OperationView,
+  highlightParts: HighlightPart[],
+  envelopeBodies: ReadonlySet<string>,
+  size: [number, number],
+): Promise<ProcessViewDirectionMeasurement> {
+  const uniqueTargets = processViewProbeTargets(view, size, bodies, highlightParts);
+  const boxedBodies = bodies.filter((body): body is EvalBody & { bbox: NonNullable<EvalBody["bbox"]> } => Boolean(body.bbox));
+  const emptyHits: ProcessViewDirectionMeasurement["firstHits"] = {
+    "positive-z": [], "negative-z": [], "positive-x": [],
+    "negative-x": [], "positive-y": [], "negative-y": [],
+  };
+  const emptyScores: ProcessViewDirectionScores = {
+    positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0,
+  };
+  if (!boxedBodies.length || !uniqueTargets.length) return { scores: emptyScores, firstHits: emptyHits };
+  const min = [0, 1, 2].map((axis) => Math.min(...boxedBodies.map((body) => body.bbox.min[axis]!))) as Vec3;
+  const max = [0, 1, 2].map((axis) => Math.max(...boxedBodies.map((body) => body.bbox.max[axis]!))) as Vec3;
+  const margin = Math.max(1, ...max.map((value, axis) => value - min[axis]!)) + 1;
+  const visibilityCommands = operationViewCommands(view, bodyNames)
+    .filter((command) => command.command === "browser.visibility");
+  const probePath = `${stpPath}.${randomUUID()}.view-pick.json`;
+  try {
+    const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
+    let rays: Array<{ origin: Vec3; dir: Vec3 }> = [];
+    let stdout: string | undefined;
+    for (const [attempt, [offsetX, offsetY]] of rayOffsets.entries()) {
+      rays = uniqueTargets.flatMap(({ point }) => PROCESS_VIEW_AXES.map(({ axis, sign }) => {
+        const origin = [...point];
+        const dir: Vec3 = [0, 0, 0];
+        const crossAxes = [0, 1, 2].filter((index) => index !== axis);
+        origin[crossAxes[0]!] = origin[crossAxes[0]!]! + offsetX;
+        origin[crossAxes[1]!] = origin[crossAxes[1]!]! + offsetY;
+        origin[axis] = sign > 0 ? max[axis]! + margin : min[axis]! - margin;
+        dir[axis] = sign > 0 ? -1 : 1;
+        return { origin: origin as Vec3, dir };
+      }));
+      fs.writeFileSync(probePath, JSON.stringify({
+        commands: [
+          ...visibilityCommands,
+          { command: "view.pick", params: { rays } },
+        ],
+      }));
+      try {
+        ({ stdout } = await execFileAsync(
+          solidcraftBin,
+          ["run", probePath, "--in", stpPath, "--results"],
+          { windowsHide: true, timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
+        ));
+        break;
+      } catch (error) {
+        const errorText = isObject(error) && typeof error.stderr === "string"
+          ? error.stderr
+          : error instanceof Error ? error.message : String(error);
+        if (!errorText.includes("no outward normal") || attempt === rayOffsets.length - 1) throw error;
+      }
+    }
+    if (stdout === undefined) throw new Error("SolidCraft did not complete the view.pick direction probe");
+    const result: unknown = JSON.parse(stdout);
+    const entries = Array.isArray(result)
+      ? result
+      : isObject(result) && Array.isArray(result.results) ? result.results : [];
+    const pick = entries.find((entry) =>
+      isObject(entry) && entry.frame === "rays" && Array.isArray(entry.hits),
+    );
+    const hits = isObject(pick) && Array.isArray(pick.hits) ? pick.hits : undefined;
+    if (!hits || hits.length !== rays.length) {
+      throw new Error("SolidCraft returned an incomplete view.pick result");
+    }
+    const hitsByDirection: Record<ProcessViewDirectionKey, ProcessViewPickSample[]> = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    const firstHits: ProcessViewDirectionMeasurement["firstHits"] = {
+      "positive-z": [], "negative-z": [], "positive-x": [],
+      "negative-x": [], "positive-y": [], "negative-y": [],
+    };
+    uniqueTargets.forEach((target, targetIndex) => {
+      PROCESS_VIEW_AXES.forEach(({ direction }, directionIndex) => {
+        const rayIndex = targetIndex * PROCESS_VIEW_AXES.length + directionIndex;
+        const rawHit = hits[rayIndex];
+        const hit = isObject(rawHit)
+          ? {
+              body: typeof rawHit.body === "string" ? rawHit.body : null,
+              point: Array.isArray(rawHit.point) && rawHit.point.length === 3
+                ? rawHit.point as Vec3
+                : null,
+              depth: typeof rawHit.depth === "number" ? rawHit.depth : null,
+            }
+          : null;
+        const ray = rays[rayIndex]!;
+        hitsByDirection[direction].push({ target, hit, origin: ray.origin, dir: ray.dir });
+        firstHits[direction].push({
+          kind: target.kind,
+          target: target.point,
+          body: hit?.body ?? "<no-hit>",
+          point: hit?.point ?? null,
+          depth: hit?.depth ?? null,
+        });
+      });
+    });
+    return { scores: scoreProcessViewPickHits(hitsByDirection, envelopeBodies), firstHits };
+  } finally {
+    fs.rmSync(probePath, { force: true });
+  }
+}
+
+function calloutLabel(bomName: string, suffix = "", prefix = ""): string {
+  const name = Array.from(bomName.trim());
+  const prefixLength = Array.from(prefix).length;
+  const suffixLength = Array.from(suffix).length;
+  const maxNameLength = MAX_CALLOUT_LABEL_CODEPOINTS - prefixLength - suffixLength;
+  if (maxNameLength < 2) return `${prefix}${suffix}`;
+  if (name.length <= maxNameLength) return `${prefix}${name.join("")}${suffix}`;
+  return `${prefix}${name.slice(0, maxNameLength - 1).join("")}…${suffix}`;
+}
+
+type RailSide = "left" | "right" | "top" | "bottom";
+export type CalloutAnchor = { label: string; anchor: [number, number] };
+type SolverCallout = CalloutAnchor & { member_anchors_px?: [number, number][]; index: number; rail: RailSide; box_rect_px: Rect };
+
+function projectSlots(targets: number[], lo: number, hi: number, minPitch: number): number[] {
+  const n = targets.length;
+  if (n === 0) return [];
+  if (n === 1) return [Math.min(Math.max(targets[0]!, lo), hi)];
+  const avail = Math.max(hi - lo, 1);
+  const pitch = Math.min(minPitch, avail / Math.max(n - 1, 1));
+  const slots = targets.map((target, i) =>
+    Math.min(Math.max(target, lo + i * pitch), hi - (n - 1 - i) * pitch));
+  for (let i = 1; i < n; i += 1) {
+    if (slots[i]! < slots[i - 1]! + pitch) slots[i] = slots[i - 1]! + pitch;
+  }
+  if (slots[n - 1]! > hi) {
+    slots[n - 1] = hi;
+    for (let i = n - 2; i >= 0; i -= 1) {
+      if (slots[i]! > slots[i + 1]! - pitch) slots[i] = slots[i + 1]! - pitch;
+    }
+  }
+  return slots;
+}
+
+function nearestRail([x, y]: [number, number], width: number, height: number): RailSide {
+  const nx = x / Math.max(width, 1);
+  const ny = y / Math.max(height, 1);
+  if (nx < ny && nx < 1 - ny) return "left";
+  if (nx >= ny && nx >= 1 - ny) return "right";
+  if (ny <= nx && ny < 1 - nx) return "top";
+  return "bottom";
+}
+
+export function solveFourQuadrantCallouts(
+  size: [number, number],
+  anchors: CalloutAnchor[],
+): CalloutPlacementDto[] {
+  const [width, height] = size;
+  const gutterW = Math.max(120, width * CALLOUT_GUTTER_RATIO);
+  const gutterH = Math.max(72, height * CALLOUT_GUTTER_RATIO);
+  const boxW = Math.min(Math.max(110, gutterW - 16), gutterW - 8);
+  const boxH = 34;
+  const gap = 12;
+  const placed: SolverCallout[] = anchors.map((anchor, index) => ({
+    ...anchor,
+    index,
+    rail: nearestRail(anchor.anchor, width, height),
+    box_rect_px: [0, 0, 0, 0] as Rect,
+  }));
+  const yLo = gutterH + boxH * 0.5 + 4;
+  const yHi = height - gutterH - boxH * 0.5 - 4;
+  const xLo = gutterW + boxW * 0.5 + 6;
+  const xHi = width - gutterW - boxW * 0.5 - 6;
+  const sideCapacity = Math.max(1, Math.floor((yHi - yLo) / (boxH + gap)) + 1);
+  const slotCallouts = () => {
+    for (const side of ["left", "right"] as const) {
+      const sideItems = placed.filter((item) => item.rail === side);
+      const overflow = sideItems.length - sideCapacity;
+      if (overflow > 0) {
+        const distanceFromRail = (item: SolverCallout) =>
+          side === "left" ? item.anchor[0] : width - item.anchor[0];
+        for (const item of [...sideItems]
+          .sort((a, b) => distanceFromRail(b) - distanceFromRail(a) || a.index - b.index)
+          .slice(0, overflow)) {
+          item.rail = item.anchor[1] < height / 2 ? "top" : "bottom";
+        }
+      }
+      const items = placed
+        .filter((item) => item.rail === side)
+        .sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+      const ys = projectSlots(items.map((item) => item.anchor[1]), yLo, yHi, boxH + gap);
+      const x1 = side === "left" ? 8 : width - 8 - boxW;
+      items.forEach((item, index) => {
+        item.box_rect_px = [x1, ys[index]! - boxH * 0.5, x1 + boxW, ys[index]! + boxH * 0.5];
+      });
+    }
+    for (const side of ["top", "bottom"] as const) {
+      const items = placed
+        .filter((item) => item.rail === side)
+        .sort((a, b) => a.anchor[0] - b.anchor[0] || a.anchor[1] - b.anchor[1]);
+      if (items.length === 0) continue;
+      const availW = Math.max(xHi - xLo, 40);
+      const boxWidth = Math.min(boxW, Math.max(1, (availW - (items.length - 1) * gap) / items.length));
+      const xs = projectSlots(items.map((item) => item.anchor[0]), xLo, xHi, boxWidth + gap);
+      const y1 = side === "top" ? 8 : height - 8 - boxH;
+      items.forEach((item, index) => {
+        item.box_rect_px = [xs[index]! - boxWidth * 0.5, y1, xs[index]! + boxWidth * 0.5, y1 + boxH];
+      });
+    }
+  };
+  const attachment = (callout: SolverCallout): [number, number] => [
+    Math.min(Math.max(callout.anchor[0], callout.box_rect_px[0]), callout.box_rect_px[2]),
+    Math.min(Math.max(callout.anchor[1], callout.box_rect_px[1]), callout.box_rect_px[3]),
+  ];
+  const intersects = (a: SolverCallout, b: SolverCallout): boolean => {
+    const p = a.anchor;
+    const p2 = attachment(a);
+    const q = b.anchor;
+    const q2 = attachment(b);
+    const cross = (u: [number, number], v: [number, number], w: [number, number]) =>
+      (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
+    const on = (u: [number, number], v: [number, number], w: [number, number]) =>
+      Math.min(u[0], v[0]) - 1e-6 <= w[0] && w[0] <= Math.max(u[0], v[0]) + 1e-6 &&
+      Math.min(u[1], v[1]) - 1e-6 <= w[1] && w[1] <= Math.max(u[1], v[1]) + 1e-6;
+    const [d1, d2, d3, d4] = [cross(p, p2, q), cross(p, p2, q2), cross(q, q2, p), cross(q, q2, p2)];
+    if (((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) &&
+        ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6))) return true;
+    return (Math.abs(d1) <= 1e-6 && on(p, p2, q)) ||
+      (Math.abs(d2) <= 1e-6 && on(p, p2, q2)) ||
+      (Math.abs(d3) <= 1e-6 && on(q, q2, p)) ||
+      (Math.abs(d4) <= 1e-6 && on(q, q2, p2));
+  };
+  const swapCalloutBoxes = () => {
+    for (let pass = 0; pass < placed.length * 2; pass += 1) {
+      let swapped = false;
+      for (let i = 0; i < placed.length; i += 1) {
+        for (let j = i + 1; j < placed.length; j += 1) {
+          if (intersects(placed[i]!, placed[j]!)) {
+            [placed[i]!.box_rect_px, placed[j]!.box_rect_px] =
+              [placed[j]!.box_rect_px, placed[i]!.box_rect_px];
+            [placed[i]!.rail, placed[j]!.rail] = [placed[j]!.rail, placed[i]!.rail];
+            swapped = true;
+          }
+        }
+      }
+      if (!swapped) break;
+    }
+  };
+  const crossingPairs = (): Array<[SolverCallout, SolverCallout]> => {
+    const pairs: Array<[SolverCallout, SolverCallout]> = [];
+    for (let i = 0; i < placed.length; i += 1) {
+      for (let j = i + 1; j < placed.length; j += 1) {
+        if (intersects(placed[i]!, placed[j]!)) pairs.push([placed[i]!, placed[j]!]);
+      }
+    }
+    return pairs;
+  };
+  const distanceFromRail = (callout: SolverCallout): number => {
+    switch (callout.rail) {
+      case "left": return callout.anchor[0];
+      case "right": return width - callout.anchor[0];
+      case "top": return callout.anchor[1];
+      case "bottom": return height - callout.anchor[1];
+    }
+  };
+  const perpendicularRail = (callout: SolverCallout): RailSide => {
+    if (callout.rail === "top" || callout.rail === "bottom") {
+      return callout.anchor[0] < width / 2 ? "left" : "right";
+    }
+    return callout.anchor[1] < height / 2 ? "top" : "bottom";
+  };
+  slotCallouts();
+  swapCalloutBoxes();
+  for (let round = 0; round < 4; round += 1) {
+    const pairs = crossingPairs();
+    if (pairs.length === 0) break;
+    for (const [a, b] of pairs) {
+      const toMove = distanceFromRail(a) > distanceFromRail(b) ? a : b;
+      toMove.rail = perpendicularRail(toMove);
+    }
+    slotCallouts();
+    swapCalloutBoxes();
+  }
+  placed.sort((a, b) => a.index - b.index);
+  const result = placed.map(({ label, anchor, member_anchors_px, box_rect_px }, index) => ({
+    id: `callout_${index + 1}`,
+    label,
+    anchor_px: anchor,
+    ...(member_anchors_px?.length ? { member_anchors_px } : {}),
+    box_rect_px,
+    visible: true,
+  }));
+  const crossings = countSegmentCrossings(result);
+  if (crossings > 0) {
+    throw new Error(`Four-quadrant callout solver left ${crossings} leader-line crossing(s)`);
+  }
+  let boxOverlaps = 0;
+  for (let i = 0; i < result.length; i += 1) {
+    for (let j = i + 1; j < result.length; j += 1) {
+      const a = result[i]!.box_rect_px;
+      const b = result[j]!.box_rect_px;
+      if (a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]) boxOverlaps += 1;
+    }
+  }
+  if (boxOverlaps > 0) {
+    throw new Error(`Four-quadrant callout solver left ${boxOverlaps} overlapping callout box(es)`);
+  }
+  return result;
+}
+
+/// 按工序类型选择相机；工位高亮可由实体或合成锚点驱动。
 export function planOperationView(
   bodies: EvalBody[],
   slice: Pick<OperationSliceDto, "active_parts" | "historical_occurrences">,
   [width, height]: [number, number],
+  highlightParts?: HighlightPart[],
+  processDirection?: ProcessViewDirection,
+  includeCallouts = true,
+  envelopeOccurrences?: ReadonlySet<string>,
 ): OperationView {
-  const activeParts = slice.active_parts;
+  const processOnly = slice.active_parts.length === 0;
+  const plannedParts = slice.active_parts.length > 0
+    ? slice.active_parts.map((part) => ({
+        part_code: part.part_code,
+        bom_name: part.bom_name,
+        occurrences: part.occurrences,
+        anchors_mm: [] as Vec3[],
+        label: calloutLabel(part.bom_name, `×${formatBomQty(part.station_qty ?? part.bom_qty)}`),
+      }))
+    : (highlightParts ?? []).map((part) => ({
+        part_code: part.part_code,
+        bom_name: part.bom_name,
+        occurrences: part.occurrences,
+        anchors_mm: part.anchors_mm ?? [],
+        label: calloutLabel(part.bom_name),
+      }));
   const boxes = new Map<string, { min: Vec3; max: Vec3 }>();
   for (const body of bodies) {
     if (body.bbox) boxes.set(body.name, body.bbox);
   }
-  const { forward, right, up } = basis(ISO_YAW, ISO_PITCH);
-  const partBodies = activeParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
-  const highlight = [...new Set(partBodies.flat())];
+  if (processOnly && plannedParts.length > 0 && processDirection === undefined) {
+    throw new Error("Process-only highlight views require a geometry-selected camera direction");
+  }
+  const processAngles = processOnly && processDirection ? processViewAngles(processDirection) : undefined;
+  const yaw = processAngles?.yaw ?? (processOnly ? 0 : ISO_YAW);
+  const viewPitch = processAngles?.pitch ?? (processOnly ? Math.PI / 2 : ISO_PITCH);
+  const { forward, right, up } = basis(yaw, viewPitch);
+  const partBodies = plannedParts.map((part) => [...new Set(part.occurrences.filter((name) => boxes.has(name)))]);
+  const anchor_proxies = processOnly && envelopeOccurrences
+    ? resolveSupportingBodyProxies(bodies, slice.historical_occurrences, highlightParts ?? [], envelopeOccurrences)
+    : [];
+  const proxy_bodies = [...new Set(anchor_proxies.map(({ body }) => body))];
+  const highlight = [...new Set([...partBodies.flat(), ...proxy_bodies])];
   const lit = new Set(highlight);
   const context = [...new Set(slice.historical_occurrences.filter((name) => boxes.has(name) && !lit.has(name)))];
+  const bodyTargets = highlight.map((name) => center(boxes.get(name)!));
+  const anchorTargets = processOnly ? plannedParts.flatMap((part) => part.anchors_mm) : [];
+  const hasTargets = bodyTargets.length > 0 || anchorTargets.length > 0;
 
-  const whole = screenExtent([...boxes.values()].flatMap(corners), right, up);
-  const focusPoints = highlight.length ? highlight.flatMap((name) => corners(boxes.get(name)!)) : [...boxes.values()].flatMap(corners);
+  const allBodyPoints = [...boxes.values()].flatMap(corners);
+  const visibleBodyPoints = [...new Set([...highlight, ...context])]
+    .flatMap((name) => boxes.has(name) ? corners(boxes.get(name)!) : []);
+  const framePoints = processOnly && hasTargets && visibleBodyPoints.length ? visibleBodyPoints : allBodyPoints;
+  const whole = screenExtent(framePoints, right, up);
+  const focusPoints = hasTargets
+    ? [...highlight.flatMap((name) => corners(boxes.get(name)!)), ...anchorTargets]
+    : allBodyPoints;
   const focus = screenExtent(focusPoints, right, up);
-  const region: Rect = highlight.length
+  const region: Rect = hasTargets
     ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]
     : [MARGIN, MARGIN, width - MARGIN, height - MARGIN];
   const regionW = region[2] - region[0];
   const regionH = region[3] - region[1];
   const fit = (e: typeof whole) => Math.min(regionW / Math.max(e.rMax - e.rMin, 1e-6), regionH / Math.max(e.uMax - e.uMin, 1e-6));
-  const scale = Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
+  const scale = processOnly && hasTargets
+    ? Math.min(fit(focus), fit(whole) * PROCESS_CONTEXT_FIT)
+    : Math.min(fit(focus), fit(whole) / MIN_CONTEXT);
 
-  const focusCenter3d = focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3);
+  const focusCenter3d = focusPoints.length
+    ? focusPoints.reduce((acc, p) => add(acc, p, 1 / focusPoints.length), [0, 0, 0] as Vec3)
+    : [0, 0, 0] as Vec3;
   const targetR = (focus.rMin + focus.rMax) / 2 - ((region[0] + region[2]) / 2 - width / 2) / scale;
   const targetU = (focus.uMin + focus.uMax) / 2 - (height / 2 - (region[1] + region[3]) / 2) / scale;
   const target = add(add(add([0, 0, 0], forward, dot(focusCenter3d, forward)), right, targetR), up, targetU);
@@ -140,45 +850,124 @@ export function planOperationView(
     width / 2 + (dot(p, right) - targetR) * scale,
     height / 2 - (dot(p, up) - targetU) * scale,
   ];
-  const camera: OrbitCamera = { target, yaw: ISO_YAW, pitch: ISO_PITCH, distance: height / (0.8 * scale) };
+  const camera: OrbitCamera = { target, yaw, pitch: viewPitch, distance: height / (0.8 * scale) };
 
-  // 多个物料可能对应同一实体；同一点引出两条引线会被 G4 判为交叉，只标第一项。
-  const anchors: Array<{ part: PartNodeDto; anchor: [number, number] }> = [];
-  activeParts.forEach((part, idx) => {
-    const first = partBodies[idx]![0];
-    if (!first || anchors.length >= MAX_CALLOUTS) return;
-    const [x, y] = project(center(boxes.get(first)!));
-    if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
-    anchors.push({ part, anchor: [Math.round(x), Math.round(y)] });
-  });
-  anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
-  const top = Math.round((height - (anchors.length - 1) * BOX_PITCH - BOX_H) / 2);
-  const slots: Rect[] = anchors.map((_, i) => [BOX_LEFT, top + i * BOX_PITCH, BOX_LEFT + BOX_W, top + i * BOX_PITCH + BOX_H]);
-  const build = (order: number[]): CalloutPlacementDto[] =>
-    anchors.map(({ part, anchor }, i) => ({
-      id: `callout_${i + 1}`,
-      label: `${part.bom_name.slice(0, 10)}×${formatBomQty(part.station_qty ?? part.bom_qty)}`,
-      anchor_px: anchor,
-      box_rect_px: slots[order[i]!]!,
-      visible: true,
-    }));
-  let callouts = build(anchors.map((_, i) => i));
-  if (countSegmentCrossings(callouts) > 0) {
-    callouts = permutations(anchors.length)
-      .map(build)
-      .reduce((best, next) => (countSegmentCrossings(next) < countSegmentCrossings(best) ? next : best));
+  const anchors: Array<{
+    label: string;
+    anchor: [number, number];
+    member_anchors_px?: [number, number][];
+    count: number;
+    radius: number;
+    partCounts: Map<number, number>;
+  }> = [];
+  if (processOnly) {
+    plannedParts.forEach((part, partIndex) => {
+      const radius = partBodies[partIndex]!.length
+        ? CALLOUT_CLUSTER_RADIUS_PX
+        : ANCHOR_ONLY_CALLOUT_CLUSTER_RADIUS_PX;
+      const points = [
+        ...partBodies[partIndex]!.map((name) => center(boxes.get(name)!)),
+        ...part.anchors_mm,
+      ];
+      for (const point of points) {
+        const projected = project(point);
+        const cluster = anchors.find((item) =>
+          Math.hypot(item.anchor[0] - projected[0], item.anchor[1] - projected[1]) < Math.min(item.radius, radius),
+        );
+        if (cluster) {
+          const count = cluster.count + 1;
+          cluster.anchor = [
+            (cluster.anchor[0] * cluster.count + projected[0]) / count,
+            (cluster.anchor[1] * cluster.count + projected[1]) / count,
+          ];
+          (cluster.member_anchors_px ??= []).push(projected);
+          cluster.count = count;
+          cluster.radius = Math.min(cluster.radius, radius);
+          cluster.partCounts.set(partIndex, (cluster.partCounts.get(partIndex) ?? 0) + 1);
+        } else {
+          anchors.push({
+            label: part.label,
+            anchor: projected,
+            member_anchors_px: [projected],
+            count: 1,
+            radius,
+            partCounts: new Map([[partIndex, 1]]),
+          });
+        }
+      }
+    });
+    anchors.splice(0, anchors.length, ...mergeProcessCalloutClusters(anchors));
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+    anchors.splice(
+      0,
+      anchors.length,
+      ...selectProcessCalloutClusters(anchors, plannedParts.length, MAX_PROCESS_CALLOUTS),
+    );
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1] || a.anchor[0] - b.anchor[0]);
+    anchors.forEach((item, index) => {
+      const partCounts = [...(item.partCounts ?? [])].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+      const firstName = plannedParts[partCounts[0]![0]]!.bom_name;
+      const suffix = partCounts.length > 1
+        ? `等${partCounts.length}种\u00d7${item.count}`
+        : item.count > 1 ? `\u00d7${item.count}` : "";
+      item.label = calloutLabel(firstName, suffix, `${index + 1} `);
+      item.anchor = [Math.round(item.anchor[0]), Math.round(item.anchor[1])];
+      if (item.count > 1) {
+        item.member_anchors_px = (item.member_anchors_px ?? []).map(([x, y]) => [Math.round(x), Math.round(y)]);
+      } else delete item.member_anchors_px;
+    });
+  } else {
+    plannedParts.forEach((part, idx) => {
+      const first = partBodies[idx]![0];
+      if (!first || anchors.length >= MAX_CALLOUTS) return;
+      const [x, y] = project(center(boxes.get(first)!));
+      if (anchors.some((a) => Math.hypot(a.anchor[0] - x, a.anchor[1] - y) < 6)) return;
+      anchors.push({
+        label: part.label,
+        anchor: [Math.round(x), Math.round(y)],
+        count: 1,
+        radius: CALLOUT_CLUSTER_RADIUS_PX,
+        partCounts: new Map([[idx, 1]]),
+      });
+    });
+    anchors.sort((a, b) => a.anchor[1] - b.anchor[1]);
   }
+  const callouts: CalloutPlacementDto[] = !includeCallouts
+    ? []
+    : processOnly
+      ? anchors.length > 0 ? solveFourQuadrantCallouts([width, height], anchors) : []
+      : layoutActivePartCallouts(height, anchors);
 
   const active_bboxes_px: Rect[] = [];
-  if (highlight.length) {
+  if (highlight.length && !processOnly) {
     const [x0, y0] = project(add(add([0, 0, 0], right, focus.rMin), up, focus.uMax));
     const [x1, y1] = project(add(add([0, 0, 0], right, focus.rMax), up, focus.uMin));
     active_bboxes_px.push([Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)]);
   }
-  return { camera, highlight, context, callouts, active_bboxes_px };
+  return { camera, process_only: processOnly, highlight, proxy_bodies, anchor_proxies, context, callouts, active_bboxes_px };
 }
 
-/// 本工序零件实色高亮，前序已装零件淡灰半透明，未装零件隐藏。
+export function operationViewCommands(view: OperationView, bodyNames: string[]): Array<Record<string, unknown>> {
+  const shown = new Set([...view.highlight, ...view.context]);
+  const hidden = bodyNames.filter((name) => !shown.has(name));
+  return [
+    ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
+    ...(view.context.length
+      ? [{
+          command: "appearance.assign",
+          params: {
+            bodies: view.context,
+            color: view.process_only ? "#c9ced6" : "#b8c0ca",
+            opacity: view.process_only ? 0.35 : 0.3,
+          },
+        }]
+      : []),
+    ...(view.highlight.length
+      ? [{ command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } }]
+      : []),
+  ];
+}
+
 export async function renderOperationView(
   solidcraftBin: string,
   stpPath: string,
@@ -187,21 +976,10 @@ export async function renderOperationView(
   [width, height]: [number, number],
   outPng: string,
 ): Promise<void> {
-  const shown = new Set([...view.highlight, ...view.context]);
-  const hidden = bodyNames.filter((name) => !shown.has(name));
   const scriptPath = `${outPng}.script.json`;
   fs.writeFileSync(
     scriptPath,
-    JSON.stringify({
-      commands: [
-        // solidcraft 对空 items 直接报错。
-        ...(hidden.length ? [{ command: "browser.visibility", params: { items: hidden, visible: false } }] : []),
-        ...(view.context.length
-          ? [{ command: "appearance.assign", params: { bodies: view.context, color: "#b8c0ca", opacity: 0.3 } }]
-          : []),
-        { command: "appearance.assign", params: { bodies: view.highlight, color: "#e8542c", opacity: 1 } },
-      ],
-    }),
+    JSON.stringify({ commands: operationViewCommands(view, bodyNames) }),
   );
   await execFileAsync(
     solidcraftBin,
@@ -225,7 +1003,7 @@ export async function renderOperationView(
   );
 }
 
-/// 只渲染有高亮实体的工序，最多同时跑 RENDER_CONCURRENCY 个；返回工序号 → 出图路径。
+/// 只渲染有高亮实体或锚点标注的工序，最多同时跑 RENDER_CONCURRENCY 个。
 export function renderOperationViews(
   solidcraftBin: string,
   stpPath: string,
@@ -237,7 +1015,7 @@ export function renderOperationViews(
   fs.mkdirSync(outDir, { recursive: true });
   const renders = new Map<string, Promise<string>>();
   for (const [opCode, view] of views) {
-    if (!view.highlight.length) continue;
+    if (!view.highlight.length && !view.callouts.length) continue;
     const fileCode = createHash("sha256").update(opCode).digest("hex").slice(0, 16);
     const outPng = path.join(outDir, `${fileCode}.png`);
     const render = acquireRenderSlot()

@@ -16,6 +16,7 @@ import {
   MasterScheduler,
   buildSolidCraftMcpArgs,
   createIsolatedPiWorkerConfig,
+  estimatePromptTokenCount,
 } from "../src/pi_worker";
 import { runPoseAndJigLoop } from "../src/pose_loop";
 import {
@@ -29,6 +30,7 @@ import { buildGenerationCacheKey, buildOrchestratorServer, processSpecSources, t
 import { buildAuthorPrompt, buildChatPrompt, type StepAgent } from "../src/step_agent";
 import { JobStore } from "../src/job_store";
 import { createAgentTools, type AgentProposal } from "../src/agent_run";
+import type { ProcessViewDirectionMeasurement } from "../src/op_view";
 
 const SAMPLE_SLICE: OperationSliceDto = {
   op_code: "A06★",
@@ -474,9 +476,102 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     });
   const getOp = async (app: Awaited<ReturnType<typeof buildOrchestratorServer>>, jobId: string) => {
     const res = await app.inject({ method: "GET", url: `/api/v1/jobs/${jobId}`, headers });
-    return { job: res.json(), op: res.json().operations[0] };
+    const job = res.json();
+    return { job, op: job.operations.find((operation: { slice: { op_code: string } }) => operation.slice.op_code === "A06") ?? job.operations[0] };
   };
   const opUrl = (jobId: string) => `/api/v1/jobs/${jobId}/operations/A06%E2%98%85`;
+  const highlightBomName = "外壳零件名称非常非常非常非常非常非常非常非常非常长";
+  const seedHighlightJob = async (jobId: string, dataDir: string, opCodes = ["A06"], proposals: AgentProposal[] = []) => {
+    const seed = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+    const installedParts = [
+      { ...SAMPLE_SLICE.active_parts[0]!, part_code: "HOUSING", bom_name: highlightBomName, bom_qty: 1, occurrences: ["Housing_Base"] },
+      { ...SAMPLE_SLICE.active_parts[0]!, part_code: "SCREW", bom_name: "调谐螺杆", bom_qty: 1, occurrences: ["Screw_1"] },
+      { ...SAMPLE_SLICE.active_parts[0]!, part_code: "POST", bom_name: "谐振柱", bom_qty: 1, occurrences: ["Post_1"] },
+    ];
+    const slices = [{
+      ...SAMPLE_SLICE,
+      op_code: "A05",
+      sheet_name: "A05 安装候选零件",
+      is_critical_star: false,
+      active_parts: installedParts,
+      historical_occurrences: [],
+      authorized_constraints: [],
+      slice_sha256: "slice-A05",
+    }, ...opCodes.map((opCode) => ({
+      ...SAMPLE_SLICE,
+      op_code: opCode,
+      sheet_name: `${opCode} 调试`,
+      is_critical_star: false,
+      active_parts: [],
+      historical_occurrences: ["Housing_Base", "Screw_1", "Post_1"],
+      authorized_constraints: [],
+      slice_sha256: `slice-${opCode}`,
+    }))];
+    const created = await seed.inject({
+      method: "POST",
+      url: "/api/v1/jobs",
+      headers,
+      payload: { job_id: jobId, product_code: "ZX-1149KM", bom_version: "V1.01", operations: slices },
+    });
+    expect(created.statusCode).toBe(200);
+    await seed.close();
+
+    const ingestDir = path.join(dataDir, "ingest", "highlight-ingest");
+    fs.mkdirSync(ingestDir, { recursive: true });
+    const evalPath = path.join(ingestDir, "eval.json");
+    fs.writeFileSync(evalPath, JSON.stringify({
+      bodies: [
+        { name: "Housing_Base", bbox: { min: [0, 0, 0], max: [100, 100, 100] } },
+        { name: "Screw_1", bbox: { min: [10, 10, 10], max: [15, 15, 15] } },
+        { name: "Post_1", bbox: { min: [30, 30, 30], max: [35, 35, 35] } },
+      ],
+    }));
+    const stpPath = path.join(ingestDir, "product.stp");
+    fs.writeFileSync(stpPath, "");
+
+    const store = new JobStore(dataDir);
+    const [stored] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = stored!.operations as Array<Record<string, unknown>>;
+    for (const operation of operations) {
+      const opCode = (operation.slice as { op_code: string }).op_code;
+      operation.candidate = {
+        instructions_text: opCode === "A05"
+          ? `1、安装 ${installedParts.map((part) => `${part.bom_name}（${part.part_code}）${part.bom_qty}件`).join("；")}。`
+          : "1、检查外壳位置并记录调试结果。",
+        callouts: [],
+        active_bboxes_px: [],
+        has_section_cut: false,
+        vlm_clarity_passed: true,
+      };
+      operation.signoff = {
+        process_engineer: "张工",
+        quality_engineer: "李工",
+        signed_at: "2026-01-01T00:00:00.000Z",
+      };
+    }
+    store.save(jobId, {
+      ...stored,
+      operations,
+      eval_path: evalPath,
+      product_graph: {
+        parts: [
+          { part_code: "HOUSING", bom_name: highlightBomName, bom_qty: 1, occurrences: ["Housing_Base"] },
+          { part_code: "SCREW", bom_name: "调谐螺杆", bom_qty: 1, occurrences: ["Screw_1"] },
+          { part_code: "POST", bom_name: "谐振柱", bom_qty: 1, occurrences: ["Post_1"] },
+        ],
+      },
+      view_plan: {
+        stp_path: stpPath,
+        body_names: ["Housing_Base", "Screw_1", "Post_1"],
+        size: [720, 560],
+        out_dir: path.join(dataDir, "views", jobId),
+        views: {},
+      },
+      agent_proposals: Object.fromEntries(proposals.map((proposal) => [proposal.id, proposal])),
+    });
+    store.close();
+    return { evalPath, stpPath };
+  };
 
   it("validates Agent stream jobs, messages, and context budget before opening SSE", async () => {
     const app = await buildOrchestratorServer({ authToken: "agent-token" });
@@ -577,6 +672,304 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     expect(rejectAccepted.json().code).toBe("PROPOSAL_NOT_PENDING");
     expect((await getOp(app, "job-agent-proposal-state")).op.candidate.instructions_text).toBe("修订后的作业指导。");
 
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("creates bounded strict-JSON highlight suggestions and reports per-operation failures", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-suggestions-"));
+    await seedHighlightJob("job-highlight-suggestions", dataDir, ["A06", "T01"]);
+    const store = new JobStore(dataDir);
+    const [seededJob] = store.loadAll() as Array<Record<string, unknown>>;
+    const operations = seededJob!.operations as Array<Record<string, unknown>>;
+    const a06 = operations.find((operation) => (operation.slice as { op_code: string }).op_code === "A06")!;
+    a06.routing = {
+      std: "",
+      tools: [],
+      mutual_checks: ["互检确认抽头片位置"],
+      self_checks: ["自检确认零件贴合"],
+      notes: [],
+      params: ["参数符合工艺要求"],
+    };
+    store.save("job-highlight-suggestions", { ...seededJob, operations });
+    store.close();
+    const calls: Array<{ opCode: string; system: string; prompt: string }> = [];
+    let a06Calls = 0;
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      highlightSuggestionRunner: async (system, prompt, opCode) => {
+        calls.push({ opCode, system, prompt });
+        return opCode === "A06"
+          ? JSON.stringify({ part_codes: [a06Calls++ === 0 ? "SCREW" : "POST"], reason: "工序实际操作的零件" })
+          : "not strict JSON";
+      },
+    });
+    const result = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06", "T01"] },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().proposals).toHaveLength(1);
+    expect(result.json().failures).toMatchObject([{ op_code: "T01", code: "HIGHLIGHT_SUGGESTION_FAILED" }]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.prompt).toContain("SCREW");
+    expect(calls[0]?.prompt).toContain("POST");
+    expect(calls[0]?.system).toContain("不得选择外壳或盖板");
+    expect(calls[0]?.system).toContain("优先选择名称与工序步骤或检查中提到对象相符的候选零件");
+    expect(calls[0]?.prompt).toContain("互检确认抽头片位置");
+    expect(calls[0]?.prompt).toContain("自检确认零件贴合");
+    expect(calls[0]?.prompt).toContain("参数符合工艺要求");
+    expect(estimatePromptTokenCount(`${calls[0]?.system}\n${calls[0]?.prompt}`)).toBeLessThan(6000);
+    expect(calls[0]?.prompt).not.toContain(highlightBomName);
+    const stored = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-suggestions", headers });
+    expect(stored.json().agent_proposals[0]).toMatchObject({
+      action: "highlight_parts",
+      op_code: "A06",
+      state: "pending",
+      summary: "A06：建议高亮 1 个零件",
+      payload: { parts: [{ part_code: "SCREW", bom_name: "调谐螺杆", occurrences: ["Screw_1"] }] },
+    });
+    const retry = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06"] },
+    });
+    expect(retry.json().proposals).toEqual([]);
+    expect(calls).toHaveLength(2);
+
+    const firstProposalId = result.json().proposals[0].id;
+    const acceptFirst = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/job-highlight-suggestions/agent/proposals/${firstProposalId}/accept`,
+      headers,
+    });
+    expect(acceptFirst.statusCode).toBe(200);
+    const resuggest = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-suggestions/highlight-suggestions",
+      headers,
+      payload: { op_codes: ["A06"] },
+    });
+    expect(resuggest.json().proposals).toMatchObject([
+      { action: "highlight_parts", op_code: "A06", state: "pending", summary: "A06：建议高亮 1 个零件" },
+    ]);
+    const secondProposalId = resuggest.json().proposals[0].id;
+    const acceptSecond = await app.inject({
+      method: "POST",
+      url: `/api/v1/jobs/job-highlight-suggestions/agent/proposals/${secondProposalId}/accept`,
+      headers,
+    });
+    expect(acceptSecond.statusCode).toBe(200);
+    const afterResuggest = await app.inject({
+      method: "GET",
+      url: "/api/v1/jobs/job-highlight-suggestions",
+      headers,
+    });
+    expect(afterResuggest.json().operations.find((operation: { slice: { op_code: string } }) => operation.slice.op_code === "A06").highlight_parts).toMatchObject([
+      { part_code: "POST", occurrences: ["Post_1"] },
+    ]);
+    expect(afterResuggest.json().operations.find((operation: { slice: { op_code: string } }) => operation.slice.op_code === "A06").candidate.callouts).toMatchObject([{ label: "1 谐振柱" }]);
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("streams per-operation progress and stops after a provider budget error", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-progress-"));
+    await seedHighlightJob("job-highlight-progress", dataDir, ["A06", "T01"]);
+    let calls = 0;
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      highlightSuggestionRunner: async () => {
+        calls += 1;
+        throw new Error("Pi assistant error: HTTP 402 Vibe budget exhausted");
+      },
+    });
+
+    const result = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-progress/highlight-suggestions",
+      headers: { ...headers, accept: "text/event-stream", origin: "tauri://localhost" },
+      payload: { op_codes: ["A06", "T01"] },
+    });
+
+    expect(result.statusCode).toBe(200);
+    expect(result.headers["content-type"]).toContain("text/event-stream");
+    expect(result.headers["access-control-allow-origin"]).toBe("tauri://localhost");
+    expect(result.body).toContain('event: progress\ndata: {"op_code":"A06","index":1,"total":2,"state":"running"}');
+    expect(result.body).toContain('"op_code":"A06","index":1,"total":2,"state":"failed"');
+    expect(result.body).toContain('"op_code":"T01","index":2,"total":2,"state":"skipped"');
+    expect(result.body).toContain('"code":"SKIPPED_AFTER_MODEL_ERROR"');
+    expect(calls).toBe(1);
+
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("reports missing eval before validating highlight proposal parts", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-missing-eval-"));
+    const invalidProposal: AgentProposal = {
+      id: "highlight-no-eval",
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: { parts: [{ part_code: "UNKNOWN", bom_name: "未知", occurrences: [] }], reason: "测试" },
+      summary: "建议高亮",
+      state: "pending",
+      at: "2026-01-01T00:00:00.000Z",
+    };
+    const { evalPath } = await seedHighlightJob("job-highlight-missing-eval", dataDir, ["A06"], [invalidProposal]);
+    fs.unlinkSync(evalPath);
+    const app = await buildOrchestratorServer({ authToken: "agent-token", dataDir });
+
+    const result = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-missing-eval/agent/proposals/highlight-no-eval/accept",
+      headers,
+    });
+
+    expect(result.statusCode).toBe(422);
+    expect(result.json().code).toBe("SOLIDCRAFT_EVAL_UNAVAILABLE");
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("accepts a process-only highlight without changing slice materials and keeps export blocked until its view renders", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-accept-"));
+    const proposal = (id: string, code: string): AgentProposal => ({
+      id,
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: {
+        parts: [{
+          part_code: code,
+          bom_name: code === "SCREW" ? "调谐螺杆" : "ignored",
+          occurrences: [code === "SCREW" ? "Screw_1" : "ignored"],
+        }],
+        reason: "便于调试定位",
+      },
+      summary: "建议高亮",
+      state: "pending",
+      at: "2026-01-01T00:00:00.000Z",
+    });
+    const { stpPath } = await seedHighlightJob("job-highlight-accept", dataDir, ["A06"], [
+      proposal("highlight-valid", "SCREW"),
+      proposal("highlight-invalid", "UNKNOWN"),
+    ]);
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: ["node"],
+        templatePath: path.join(dataDir, "template.xlsx"),
+        solidcraftBin: path.join(dataDir, "missing-solidcraft"),
+        workDir: dataDir,
+      },
+    });
+    const before = (await getOp(app, "job-highlight-accept")).op;
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/agent/proposals/highlight-valid/accept",
+      headers,
+    });
+    expect(accepted.statusCode).toBe(200);
+    const after = (await getOp(app, "job-highlight-accept")).op;
+    expect(after.highlight_parts).toEqual([{
+      part_code: "SCREW",
+      bom_name: "调谐螺杆",
+      occurrences: ["Screw_1"],
+    }]);
+    expect(after.slice.active_parts).toEqual(before.slice.active_parts);
+    expect(after.slice.slice_sha256).toBe(before.slice.slice_sha256);
+    expect(after.signoff).toBeUndefined();
+    expect(after.candidate.callouts.map((callout: { label: string }) => callout.label)).toEqual([
+      "1 调谐螺杆",
+    ]);
+    expect(after.scorecard.gates.G4.passed).toBe(true);
+    expect(countSegmentCrossings(after.candidate.callouts)).toBe(0);
+    expect(after.candidate.active_bboxes_px).toEqual([]);
+    const job = (await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept", headers })).json();
+    expect(job.audit.some((event: { action: string }) => event.action === "highlight_parts_accepted")).toBe(true);
+
+    const invalid = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/agent/proposals/highlight-invalid/accept",
+      headers,
+    });
+    expect(invalid.statusCode).toBe(422);
+    expect(invalid.json().code).toBe("INVALID_HIGHLIGHT_PARTS");
+
+    expect(fs.existsSync(stpPath)).toBe(true);
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/v1/jobs/job-highlight-accept/export",
+      headers,
+    });
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.json()).toMatchObject({ error: "VIEW_RENDER_FAILED", op_codes: ["A06"] });
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("does not accept a proposal rejected while direction probing is in flight", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sop-highlight-accept-race-"));
+    const proposal: AgentProposal = {
+      id: "highlight-race",
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: {
+        parts: [{ part_code: "SCREW", bom_name: "è°ƒè°èžºæ†", occurrences: ["Screw_1"] }],
+        reason: "æµ‹è¯•å¹¶å‘çŠ¶æ€",
+      },
+      summary: "å»ºè®®é«˜äº®",
+      state: "pending",
+      at: "2026-01-01T00:00:00.000Z",
+    };
+    const { stpPath } = await seedHighlightJob("job-highlight-accept-race", dataDir, ["A06"], [proposal]);
+    const solidcraftBin = path.join(dataDir, "solidcraft");
+    fs.writeFileSync(solidcraftBin, "");
+    let startProbe!: () => void;
+    const probeStarted = new Promise<void>((resolve) => { startProbe = resolve; });
+    let finishProbe!: (measurement: ProcessViewDirectionMeasurement) => void;
+    const probeResult = new Promise<ProcessViewDirectionMeasurement>((resolve) => { finishProbe = resolve; });
+    const app = await buildOrchestratorServer({
+      authToken: "agent-token",
+      dataDir,
+      ingest: {
+        sopCli: ["node"],
+        templatePath: path.join(dataDir, "template.xlsx"),
+        solidcraftBin,
+        workDir: dataDir,
+      },
+      processViewDirectionMeasurer: async () => {
+        startProbe();
+        return probeResult;
+      },
+    });
+    const proposalUrl = `/api/v1/jobs/job-highlight-accept-race/agent/proposals/${proposal.id}`;
+    const accepting = app.inject({ method: "POST", url: `${proposalUrl}/accept`, headers });
+    await probeStarted;
+    const rejected = await app.inject({ method: "POST", url: `${proposalUrl}/reject`, headers });
+    expect(rejected.statusCode).toBe(200);
+    finishProbe({
+      scores: { positiveZ: 0, negativeZ: 0, positiveX: 0, negativeX: 0, positiveY: 0, negativeY: 0 },
+      firstHits: {
+        "positive-z": [],
+        "negative-z": [],
+        "positive-x": [],
+        "negative-x": [],
+        "positive-y": [],
+        "negative-y": [],
+      },
+    });
+
+    const accepted = await accepting;
+    expect(accepted.statusCode).toBe(409);
+    const job = await app.inject({ method: "GET", url: "/api/v1/jobs/job-highlight-accept-race", headers });
+    expect(job.json().agent_proposals).toMatchObject([{ id: proposal.id, state: "rejected" }]);
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

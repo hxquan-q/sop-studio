@@ -67,6 +67,29 @@ describe("applyAgentEvent", () => {
     ]);
   });
 
+  it("reduces highlight_parts approval events with their selected part payload", () => {
+    const current = applyAgentEvent(turn(), {
+      event: "approval",
+      data: {
+        id: "highlight-1",
+        action: "highlight_parts",
+        op_code: "A06",
+        summary: "A06：建议高亮螺杆",
+        payload: {
+          parts: [{ part_code: "SCREW-1", bom_name: "螺杆", occurrences: ["Screw_1"] }],
+          reason: "调试时便于定位。",
+        },
+      },
+    });
+    expect(current.parts[0]).toMatchObject({
+      kind: "approval",
+      action: "highlight_parts",
+      op_code: "A06",
+      payload: { parts: [{ part_code: "SCREW-1" }], reason: "调试时便于定位。" },
+      state: "pending",
+    });
+  });
+
   it("records errors and closes any active reasoning part", () => {
     const current = applyAgentEvent(
       applyAgentEvent(

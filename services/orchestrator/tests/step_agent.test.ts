@@ -1,6 +1,48 @@
 import { describe, expect, it } from "vitest";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { OperationSliceDto } from "../src/guardrails";
-import { buildAuthorPrompt } from "../src/step_agent";
+import { buildAuthorPrompt, promptNonEmpty } from "../src/step_agent";
+import { assistantEventError, extractJsonObject } from "../src/routing_parser";
+
+describe("empty and fenced Agent replies", () => {
+  it("retries a thinking-only completion and extracts fenced JSON with surrounding prose", async () => {
+    let attempts = 0;
+    const reply = await promptNonEmpty(async () => {
+      attempts += 1;
+      return attempts === 1 ? "" : '```json\n{"part_codes":["P1"],"reason":"定位"}\n```';
+    });
+    expect(attempts).toBe(2);
+    expect(extractJsonObject(reply)).toEqual({ part_codes: ["P1"], reason: "定位" });
+  });
+
+  it("surfaces an errored empty Pi message instead of treating it as JSON", () => {
+    const error = assistantEventError({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: '402: {"message":"Mistral API rejected the request","type":"invalid_request_error"}',
+      },
+    } as unknown as AgentSessionEvent);
+    expect(error).toContain("402");
+    expect(error).toContain("Mistral API rejected the request");
+  });
+
+  it("does not retry a provider error as an empty reply", async () => {
+    const error = assistantEventError({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "402: budget exhausted" },
+    } as unknown as AgentSessionEvent);
+    let attempts = 0;
+    await expect(
+      promptNonEmpty(async () => {
+        attempts += 1;
+        throw new Error(`Pi assistant error: ${error}`);
+      }),
+    ).rejects.toThrow("402: budget exhausted");
+    expect(attempts).toBe(1);
+  });
+});
 
 describe("buildAuthorPrompt", () => {
   it("uses station quantities in the material context and falls back to BOM shares", () => {

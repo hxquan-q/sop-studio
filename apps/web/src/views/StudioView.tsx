@@ -184,7 +184,7 @@ function useOperationView(opCode: string): HTMLImageElement | null {
   return image;
 }
 
-function CalloutCanvas({ opCode }: { opCode: string }) {
+export function CalloutCanvas({ opCode }: { opCode: string }) {
   const operation = useWorkbenchStore((s) => s.operation(opCode));
   const updateCallouts = useWorkbenchStore((s) => s.updateCallouts);
   const backdrop = useOperationView(opCode);
@@ -375,7 +375,7 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
             })}
             {callouts
               .filter((c) => c.visible)
-              .map((c) => (
+              .flatMap((c) => [
                 <Circle
                   key={`anchor_${c.id}`}
                   x={c.anchor_px[0]}
@@ -385,8 +385,20 @@ function CalloutCanvas({ opCode }: { opCode: string }) {
                   stroke={ANCHOR}
                   strokeWidth={1.5}
                   listening={false}
-                />
-              ))}
+                />,
+                ...(c.member_anchors_px ?? []).map(([x, y], index) => (
+                  <Circle
+                    key={`member_anchor_${c.id}_${index}`}
+                    x={x}
+                    y={y}
+                    radius={2.5}
+                    fill="none"
+                    stroke={ANCHOR}
+                    strokeWidth={1}
+                    listening={false}
+                  />
+                )),
+              ])}
           </Layer>
         </Stage>
       </div>

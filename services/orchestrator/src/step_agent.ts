@@ -222,7 +222,7 @@ export interface PiStepAgentOptions {
 }
 
 /// 本机 magpie 网关偶发返回空内容（实测 5 次生成中 2 次为空），仅在完全为空时重试一次。
-async function promptNonEmpty(run: () => Promise<string>): Promise<string> {
+export async function promptNonEmpty(run: () => Promise<string>): Promise<string> {
   const reply = await run();
   if (reply.trim()) return reply;
   const retried = await run();

@@ -26,6 +26,7 @@ class PlacedCallout:
     box_rect_px: tuple[float, float, float, float]  # (x1, y1, x2, y2)
     adj1: int
     adj2: int
+    member_anchors_px: tuple[tuple[float, float], ...] = ()
 
 
 def compute_callout_adj(
@@ -206,7 +207,7 @@ def solve_four_quadrant_callouts(
         if not items:
             continue
         avail_w = max(x_hi - x_lo, 40.0)
-        eff_box_w = min(box_w, max(78.0, (avail_w - (len(items) - 1) * gap) / max(len(items), 1)))
+        eff_box_w = min(box_w, max(1.0, (avail_w - (len(items) - 1) * gap) / max(len(items), 1)))
         xs = _project_1d_min_spacing([it.tip_px[0] for it in items], x_lo, x_hi, eff_box_w + gap)
         y1 = 8.0 if side == "top" else (height - 8.0 - box_h)
         y2 = y1 + box_h

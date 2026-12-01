@@ -4,6 +4,7 @@ import {
   SessionManager,
   createAgentSession,
   getAgentDir,
+  type AgentSessionEvent,
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
@@ -20,6 +21,7 @@ export interface PromptOnceOptions {
   thinkingLevel?: ThinkingLevel;
   /// 助手回复的增量文本，用于 SSE 逐字输出。
   onDelta?: (delta: string) => void;
+  onEvent?: (event: AgentSessionEvent) => void;
   signal?: AbortSignal;
 }
 
@@ -123,6 +125,31 @@ export function extractJsonArray(reply: string): unknown {
     throw new Error(`Pi reply contains no JSON array: ${reply.slice(0, 200)}`);
   }
   return JSON.parse(reply.slice(start, end + 1));
+}
+
+export function extractJsonObject(reply: string): unknown {
+  const start = reply.indexOf("{");
+  const end = reply.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error(`Pi reply contains no JSON object: ${reply.slice(0, 200)}`);
+  return JSON.parse(reply.slice(start, end + 1));
+}
+
+export function assistantEventError(event: AgentSessionEvent): string | null {
+  const raw = event as unknown as {
+    type?: string;
+    message?: { role?: string; stopReason?: string; errorMessage?: string };
+    messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
+    error?: { message?: string } | string;
+  };
+  if (raw.type === "message_end" && raw.message?.role === "assistant" && raw.message.stopReason === "error") {
+    return raw.message.errorMessage?.trim() || "Pi assistant stopped with an error";
+  }
+  if (raw.type === "agent_end" && raw.messages) {
+    const message = [...raw.messages].reverse().find((item) => item.role === "assistant");
+    if (message?.stopReason === "error") return message.errorMessage?.trim() || "Pi assistant stopped with an error";
+  }
+  if (raw.error) return (typeof raw.error === "string" ? raw.error : raw.error.message)?.trim() || "Pi agent error";
+  return null;
 }
 
 type RawRoutingStep = Record<string, unknown>;
@@ -250,19 +277,21 @@ export async function promptOnce(
     ...(opts.modelRuntime ? { modelRuntime: opts.modelRuntime } : {}),
     ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
   });
-  const unsubscribe = opts.onDelta
-    ? session.subscribe((event) => {
-        if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-          opts.onDelta?.(event.assistantMessageEvent.delta);
-        }
-      })
-    : undefined;
+  let assistantError: string | null = null;
+  const unsubscribe = session.subscribe((event) => {
+    assistantError = assistantEventError(event) ?? assistantError;
+    opts.onEvent?.(event);
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      opts.onDelta?.(event.assistantMessageEvent.delta);
+    }
+  });
   const abort = () => void session.abort();
   opts.signal?.addEventListener("abort", abort);
   try {
     throwIfAborted(opts.signal);
     await session.prompt(prompt);
     throwIfAborted(opts.signal);
+    if (assistantError) throw new Error(`Pi assistant error: ${assistantError}`);
     return session.getLastAssistantText() ?? "";
   } catch (err) {
     if (opts.signal?.aborted) throw abortError();

@@ -3583,6 +3583,9 @@ button.agent-chat-job-item { cursor: pointer; }
 .agent-chat-card-head { margin-bottom: 12px; }
 .agent-chat-card-head h2,.agent-chat-signers h2 { margin: 0; font-size: 14px; font-weight: 650; }
 .agent-chat-card-actions { justify-content: flex-end; margin-top: 12px; }
+.agent-highlight-op-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; }
+.agent-highlight-op-option { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--sop-line); border-radius: 8px; }
+.agent-highlight-op-option input { accent-color: var(--sop-accent); }
 .agent-chat-import-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .agent-chat-import-slots { display: grid; gap: 6px; margin-top: 14px; }
 
@@ -3849,6 +3852,9 @@ button.agent-job-item { cursor: pointer; }
 .agent-station-detail { display: grid; gap: 12px; }
 .agent-station-view { display: grid; min-height: 180px; place-items: center; overflow: hidden; border: 1px solid var(--sop-line); border-radius: 8px; background: var(--sop-subtle); }
 .agent-station-view img { display: block; width: 100%; height: auto; object-fit: contain; }
+.agent-station-image { position: relative; width: 100%; aspect-ratio: 720 / 560; }
+.agent-station-image img { position: absolute; inset: 0; width: 100%; height: 100%; }
+.agent-station-callouts { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .agent-station-view p { padding: 16px; color: var(--sop-muted); font-size: 12px; }
 .agent-station-skeleton { display: grid; width: 80%; gap: 10px; }
 .agent-station-skeleton span { height: 18px; border-radius: 4px; background: linear-gradient(90deg,var(--sop-line),var(--sop-subtle),var(--sop-line)); animation: agent-loading 1.2s linear infinite; }
@@ -4206,11 +4212,19 @@ button.agent-job-item { cursor: pointer; }
   overflow: hidden;
 }
 
+.main:has(.agent-chat-page) > .topbar {
+  flex: 0 0 var(--sop-topbar-h);
+}
+
 .content:has(.agent-chat-page) {
   flex: 1;
   height: auto;
   min-height: 0;
   overflow: hidden;
+}
+
+.main:has(.agent-chat-page) > .content {
+  flex: 1 1 0;
 }
 
 .agent-chat-page,
@@ -4232,6 +4246,32 @@ button.agent-job-item { cursor: pointer; }
 .agent-chat-stage { min-height: 40px; flex-direction: row; align-items: center; gap: 10px; padding: 0; }
 .agent-chat-stage-rail { align-self: stretch; align-items: flex-start; }
 .agent-chat-stage[data-current] .agent-chat-stage-dot { box-shadow: 0 0 0 3px var(--sop-accent-soft); }
+
+.shell:has([data-ai-workspace]),
+.main:has([data-ai-workspace]) {
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.main:has([data-ai-workspace]) > .topbar {
+  flex: 0 0 var(--sop-topbar-h);
+}
+
+.content:has([data-ai-workspace]) {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agent-workspace {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.agent-session-list {
+  overflow-y: auto;
+}
 .agent-chat-stage-connector { bottom: -10px; }
 .agent-chat-stage-details { align-items: center; justify-content: flex-start; gap: 10px; padding-top: 0; }
 .agent-chat-composer { flex: none; }

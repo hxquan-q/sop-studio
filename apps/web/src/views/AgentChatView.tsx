@@ -9,7 +9,8 @@ import {
   X,
 } from "lucide-react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
-import type { IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
+import type { AgentProposal, IngestUpload, JobDetail, StoredOperationState } from "../lib/api";
+import type { AgentRunPart, AgentRunTurn } from "../lib/agentRun";
 import { agentWelcomeText } from "../lib/agentWelcome";
 import { isExplicitCommand, parseCommand } from "../lib/agentCommands";
 import { detectComposerTrigger, type ComposerTrigger } from "../lib/composerTrigger";
@@ -19,6 +20,7 @@ import { hasInstructionStepMarkers, splitInstructionSteps } from "../lib/instruc
 import {
   currentStage,
   deriveStages,
+  mergeAcceptedAssignments,
   STAGE_LABEL,
   STAGE_ORDER,
   STAGE_OWNER,
@@ -56,6 +58,8 @@ import {
 import { Message, MessageContent, MessageResponse } from "../components/ai-elements/message";
 import { Shimmer } from "../components/ai-elements/shimmer";
 import { AgentRunParts } from "../components/agent-run-parts";
+import { Confirmation } from "../components/ai-elements/confirmation";
+import { StationViewCallouts } from "../components/station-view-callouts";
 import { Suggestion, Suggestions } from "../components/ai-elements/suggestion";
 import { Task, TaskContent, TaskTrigger } from "../components/ai-elements/task";
 import { Tool, ToolContent, ToolHeader, ToolOutput, type ToolState } from "../components/ai-elements/tool";
@@ -257,7 +261,69 @@ function ParseTool({
   );
 }
 
-function AssignmentTask({
+function proposalApprovalPart(
+  proposal: AgentProposal,
+  renderStatus?: "rendering" | "failed",
+  error?: string,
+): Extract<AgentRunPart, { kind: "approval" }> {
+  return {
+    kind: "approval",
+    id: proposal.id,
+    action: proposal.action,
+    op_code: proposal.op_code,
+    summary: proposal.summary,
+    payload: proposal.payload,
+    state: proposal.state,
+    render_status: renderStatus,
+    error,
+  };
+}
+
+function highlightRenderStateForJob(job: JobDetail | null) {
+  const renderState = new Map<string, { renderStatus: "rendering" | "failed"; error?: string }>();
+  if (!job) return renderState;
+  for (const proposal of job.agent_proposals ?? []) {
+    if (proposal.action !== "highlight_parts" || proposal.state !== "accepted") continue;
+    const operation = job.operations.find((item) => item.slice.op_code === proposal.op_code);
+    const currentParts = operation?.highlight_parts ?? [];
+    const proposalParts = proposal.payload.parts;
+    if (!currentParts.length || !Array.isArray(proposalParts)) continue;
+    const proposalPartCodes = proposalParts.flatMap((part) =>
+      typeof part === "object" && part !== null && "part_code" in part && typeof part.part_code === "string"
+        ? [part.part_code]
+        : [],
+    );
+    const currentPartCodes = new Set(currentParts.map((part) => part.part_code));
+    if (
+      proposalPartCodes.length !== proposalParts.length ||
+      currentPartCodes.size !== currentParts.length ||
+      proposalPartCodes.length !== currentParts.length ||
+      !proposalPartCodes.every((partCode) => currentPartCodes.has(partCode))
+    ) continue;
+    const status = job.view_render_status?.[proposal.op_code];
+    if (status?.status === "rendering") renderState.set(proposal.id, { renderStatus: "rendering" });
+    if (status?.status === "failed") {
+      renderState.set(proposal.id, { renderStatus: "failed", error: status.error });
+    }
+  }
+  return renderState;
+}
+
+function agentTurnWithHighlightRenderState(
+  turn: AgentRunTurn,
+  renderState: ReturnType<typeof highlightRenderStateForJob>,
+): AgentRunTurn {
+  return {
+    ...turn,
+    parts: turn.parts.map((part) => {
+      if (part.kind !== "approval" || part.action !== "highlight_parts" || part.state !== "accepted") return part;
+      const status = renderState.get(part.id);
+      return { ...part, render_status: status?.renderStatus, error: status?.error };
+    }),
+  };
+}
+
+export function AssignmentTask({
   jobId,
   isConfirmStage,
   onJobIdChange,
@@ -269,9 +335,33 @@ function AssignmentTask({
   onConfirm: (jobId: string) => void;
 }) {
   const suggestions = useAgentPipelineStore((state) => state.suggestions);
+  const ingest = useAgentPipelineStore((state) => state.ingest);
+  const job = useWorkbenchStore((state) => state.job);
   const suggesting = useAgentPipelineStore((state) => state.suggesting);
+  const highlightProgress = useAgentPipelineStore((state) => state.highlightSuggestionsProgress[job?.job_id ?? ""]);
   const pending = suggestions?.filter((suggestion) => suggestion.decision === "pending").length ?? 0;
   const accepted = suggestions?.filter((suggestion) => suggestion.decision === "accepted").length ?? 0;
+  const highlightLoading = useAgentPipelineStore((state) => state.highlightSuggestionsLoading[job?.job_id ?? ""] ?? false);
+  const highlightError = useAgentPipelineStore((state) => state.highlightSuggestionsError[job?.job_id ?? ""]);
+  const [selectedHighlightOps, setSelectedHighlightOps] = useState<string[]>([]);
+  const highlightProposals = job?.agent_proposals?.filter(
+    (proposal) => proposal.action === "highlight_parts",
+  ) ?? [];
+  const highlightRenderState = highlightRenderStateForJob(job);
+  const highlightOperations = job
+    ? job.operations
+      .filter((operation) => operation.slice.active_parts.length === 0)
+      .map((operation) => ({ op_code: operation.slice.op_code, op_name: operation.op_name ?? operation.slice.sheet_name }))
+    : ingest
+      ? mergeAcceptedAssignments(ingest.routing_steps, suggestions ?? [])
+        .filter((step) => step.materials.length === 0)
+        .map((step) => ({ op_code: step.op_code, op_name: step.op_name }))
+      : [];
+
+  useEffect(() => {
+    setSelectedHighlightOps([]);
+  }, [jobId, ingest?.ingest_id]);
+
   return (
     <Task defaultOpen>
       <TaskTrigger>
@@ -287,6 +377,67 @@ function AssignmentTask({
           onJobIdChange={onJobIdChange}
           onConfirm={onConfirm}
         />
+        {(isConfirmStage || job) ? (
+          <section className="agent-chat-card agent-highlight-suggestions">
+            <div className="agent-chat-card-head">
+              <h2>无物料工位高亮建议</h2>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!job || highlightLoading || selectedHighlightOps.length === 0}
+                onClick={() => {
+                  if (job) void useAgentPipelineStore.getState()
+                    .suggestHighlights(job.job_id, selectedHighlightOps)
+                    .catch(() => {});
+                }}
+              >
+                {highlightLoading
+                  ? highlightProgress?.state === "running"
+                    ? `正在生成 ${highlightProgress.op_code}（${highlightProgress.index}/${highlightProgress.total}）`
+                    : "正在生成建议"
+                  : highlightError ? "重试" : "生成高亮建议"}
+              </Button>
+            </div>
+            <div className="agent-highlight-op-list">
+              {highlightOperations.map((operation) => (
+                <label className="agent-highlight-op-option" key={operation.op_code}>
+                  <input
+                    type="checkbox"
+                    checked={selectedHighlightOps.includes(operation.op_code)}
+                    disabled={highlightLoading}
+                    onChange={(event) => setSelectedHighlightOps((current) =>
+                      event.target.checked
+                        ? [...current, operation.op_code]
+                        : current.filter((code) => code !== operation.op_code),
+                    )}
+                  />
+                  <span><strong>{operation.op_code}</strong> {operation.op_name}</span>
+                </label>
+              ))}
+            </div>
+            {highlightOperations.length === 0 ? <p className="agent-empty-note">暂无无物料工序。</p> : null}
+            {!job ? <p className="agent-empty-note">先完成物料确认，再为勾选的工序生成建议；不影响物料确认。</p> : null}
+            {highlightError ? <p className="agent-chat-card-error" role="alert">{highlightError}</p> : null}
+            {highlightProposals.map((proposal) => (
+              <Confirmation
+                key={proposal.id}
+                part={proposalApprovalPart(
+                  proposal,
+                  highlightRenderState.get(proposal.id)?.renderStatus,
+                  highlightRenderState.get(proposal.id)?.error,
+                )}
+                onAccept={() => useAgentPipelineStore.getState().acceptAgentProposal(job!.job_id, proposal.id)
+                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+                onReject={() => useAgentPipelineStore.getState().rejectAgentProposal(job!.job_id, proposal.id)
+                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+              />
+            ))}
+            {job && highlightProposals.length === 0 && !highlightLoading && !highlightError ? (
+              <p className="agent-empty-note">暂无待审批的高亮建议。</p>
+            ) : null}
+          </section>
+        ) : null}
       </TaskContent>
     </Task>
   );
@@ -511,6 +662,8 @@ export function AgentChatView() {
 
   const job = workbench.job;
   const agentTurns = job ? pipeline.agentTurnsByJob[job.job_id] ?? [] : [];
+  const highlightRenderState = highlightRenderStateForJob(job);
+  const selectedHighlightProgress = job ? pipeline.highlightSuggestionsProgress[job.job_id] : undefined;
   const activeIngest = Boolean(pipeline.ingestId || pipeline.ingest || pipeline.uploading);
   useEffect(() => {
     setArtifactOpen(Boolean(job || activeIngest));
@@ -642,7 +795,7 @@ export function AgentChatView() {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [workbench.api, job?.job_id, selectedOperation?.slice.op_code]);
+  }, [workbench.api, job?.job_id, selectedOperation?.slice.op_code, selectedOperation?.highlight_parts]);
 
   function addFiles(files: File[]) {
     const modelFile = [...files].reverse().find((file) => /\.(?:stp|step)$/i.test(file.name));
@@ -965,16 +1118,16 @@ export function AgentChatView() {
     } else if (item.kind === "agent_run" && item.agentTurn) {
       body = (
         <AgentRunParts
-          turn={item.agentTurn}
+          turn={agentTurnWithHighlightRenderState(item.agentTurn, highlightRenderState)}
           onSelectOperation={selectOperation}
           onAcceptProposal={(proposalId) => {
             if (!job) return;
-            void useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposalId)
+            return useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposalId)
               .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
           }}
           onRejectProposal={(proposalId) => {
             if (!job) return;
-            void useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposalId)
+            return useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposalId)
               .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)));
           }}
         />
@@ -1296,13 +1449,59 @@ export function AgentChatView() {
                     <TabsTrigger value="release">放行</TabsTrigger>
                   </TabsList>
                   <TabsContent value="station" className="agent-artifact-tab-content">
-                    {selectedOperation ? (
+                    {selectedOperation && job ? (
                       <div className="agent-station-detail">
                         <div className="agent-station-view" aria-busy={currentView?.loading || undefined}>
                           {currentView?.loading ? <div className="agent-station-skeleton"><span /><span /><span /></div> :
-                            currentView?.url ? <img src={currentView.url} alt={`${selectedOperation.slice.op_code} 工位视图`} /> :
+                            currentView?.url ? (
+                              <StationViewCallouts
+                                src={currentView.url}
+                                alt={`${selectedOperation.slice.op_code} 工位视图`}
+                                callouts={selectedOperation.candidate.callouts}
+                              />
+                            ) :
                               <p role={currentView?.error ? "alert" : undefined}>{currentView?.error ? `工位视图加载失败：${currentView.error}` : "暂无工位视图"}</p>}
                         </div>
+                        {selectedOperation.slice.active_parts.length === 0 ? (
+                          <section className="agent-station-section">
+                            <h3>无物料工位高亮建议</h3>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={pipeline.highlightSuggestionsLoading[job.job_id] ?? false}
+                              onClick={() => void useAgentPipelineStore.getState()
+                                .suggestHighlights(job.job_id, [selectedOperation.slice.op_code])
+                                .catch(() => {})}
+                            >
+                              {pipeline.highlightSuggestionsLoading[job.job_id]
+                                ? selectedHighlightProgress?.state === "running"
+                                  ? `正在生成建议（${selectedHighlightProgress.index}/${selectedHighlightProgress.total}）`
+                                  : "正在生成建议"
+                                : "建议高亮零件"}
+                            </Button>
+                            {pipeline.highlightSuggestionsError[job.job_id] ? (
+                              <p className="agent-chat-card-error" role="alert">{pipeline.highlightSuggestionsError[job.job_id]}</p>
+                            ) : null}
+                            {job.agent_proposals?.filter((proposal) =>
+                              proposal.action === "highlight_parts" &&
+                              proposal.op_code === selectedOperation.slice.op_code,
+                            ).map((proposal) => (
+                              <Confirmation
+                                key={proposal.id}
+                                part={proposalApprovalPart(
+                                  proposal,
+                                  highlightRenderState.get(proposal.id)?.renderStatus,
+                                  highlightRenderState.get(proposal.id)?.error,
+                                )}
+                                onAccept={() => useAgentPipelineStore.getState().acceptAgentProposal(job.job_id, proposal.id)
+                                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+                                onReject={() => useAgentPipelineStore.getState().rejectAgentProposal(job.job_id, proposal.id)
+                                  .catch((error) => useAgentPipelineStore.getState().reply(error instanceof Error ? error.message : String(error)))}
+                              />
+                            ))}
+                          </section>
+                        ) : null}
                         <section className="agent-station-section">
                           <h3>作业指导</h3>
                           {workbench.generationDrafts[selectedOperation.slice.op_code] ? (

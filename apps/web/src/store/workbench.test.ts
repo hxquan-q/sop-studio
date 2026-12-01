@@ -39,12 +39,12 @@ function resetStore() {
   });
 }
 
-function mockFetch(jobStatus = 200) {
+function mockFetch(jobStatus = 200, currentJob: unknown = jobPayload) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/api/v1/jobs")) return jsonResponse({ jobs: [] });
     if (url.includes("/api/v1/jobs/")) {
-      return jobStatus === 200 ? jsonResponse(jobPayload) : jsonResponse({ error: "JOB_NOT_FOUND" }, jobStatus);
+      return jobStatus === 200 ? jsonResponse(currentJob) : jsonResponse({ error: "JOB_NOT_FOUND" }, jobStatus);
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
@@ -142,6 +142,36 @@ describe("workbench job session persistence", () => {
     useWorkbenchStore.setState({ jobId: "OTHER-JOB", lastRelease: released });
     await useWorkbenchStore.getState().loadJob(jobPayload.job_id);
     expect(useWorkbenchStore.getState().lastRelease).toBeNull();
+  });
+
+  it("updates the session-list blocker count when refreshing the current job", async () => {
+    const refreshedJob = {
+      ...jobPayload,
+      updated_at: "2026-04-22T00:00:00.000Z",
+      blockers: ["OP10 质量标记未清除"],
+    };
+    mockFetch(200, refreshedJob);
+    await useWorkbenchStore.getState().boot();
+    await useWorkbenchStore.getState().refreshJobs();
+    useWorkbenchStore.setState({
+      jobId: jobPayload.job_id,
+      jobs: [{
+        job_id: jobPayload.job_id,
+        product_code: jobPayload.product_code,
+        bom_version: jobPayload.bom_version,
+        operation_count: 1,
+        blocker_count: 0,
+        updated_at: "2026-04-21T00:00:00.000Z",
+      }],
+    });
+
+    await useWorkbenchStore.getState().refreshJob();
+
+    expect(useWorkbenchStore.getState().jobs[0]).toMatchObject({
+      job_id: jobPayload.job_id,
+      blocker_count: 1,
+      updated_at: refreshedJob.updated_at,
+    });
   });
 
   it("forgets the saved job when the server no longer has it", async () => {

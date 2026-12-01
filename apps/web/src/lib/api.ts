@@ -10,7 +10,7 @@ export type { AgentSseEvent } from "./agentRun";
 
 export interface AgentProposal {
   id: string;
-  action: "revise_instructions" | "regenerate";
+  action: "revise_instructions" | "regenerate" | "highlight_parts";
   op_code: string;
   payload: Record<string, unknown>;
   summary: string;
@@ -71,6 +71,7 @@ export interface CalloutPlacementDto {
   id: string;
   label: string;
   anchor_px: [number, number];
+  member_anchors_px?: [number, number][];
   box_rect_px: [number, number, number, number];
   visible: boolean;
 }
@@ -109,6 +110,7 @@ export interface StoredOperationState {
   chat: ChatMessage[];
   op_name?: string;
   routing?: OperationRouting;
+  highlight_parts?: Array<{ part_code: string; bom_name: string; occurrences: string[] }>;
 }
 
 /// 作业内容当前的出处：导入模板、内置智能体生成、工程师手改（含采纳的对话修改稿）。
@@ -230,6 +232,18 @@ export interface GenerationStreamHandlers {
   onOp?: (status: GenerationStatus & { op_code: string }) => void;
 }
 
+export interface HighlightSuggestionProgress {
+  op_code: string;
+  index: number;
+  total: number;
+  state: "running" | "done" | "failed" | "skipped";
+}
+
+export interface HighlightSuggestionResult {
+  proposals: AgentProposal[];
+  failures: Array<{ op_code: string; code: string; message: string }>;
+}
+
 export type OperationRouting = Pick<RoutingStep, "std" | "tools" | "mutual_checks" | "self_checks" | "notes" | "params">;
 
 export interface AuditEvent {
@@ -261,6 +275,10 @@ export interface JobDetail {
   audit: AuditEvent[];
   agent_chat?: StoredAgentChatTurn[];
   agent_proposals?: AgentProposal[];
+  view_render_status?: Record<string, {
+    status: "pending" | "rendering" | "ready" | "failed";
+    error?: string;
+  }>;
 }
 
 export interface JobSummary {
@@ -385,6 +403,11 @@ export interface ApiClient {
   ): Promise<{ job_id: string; operation_count: number }>;
   listJobs(): Promise<{ jobs: JobSummary[] }>;
   getJob(jobId: string): Promise<JobDetail>;
+  suggestHighlights(
+    jobId: string,
+    opCodes?: string[],
+    onProgress?: (progress: HighlightSuggestionProgress) => void,
+  ): Promise<HighlightSuggestionResult>;
   applyEcn(
     jobId: string,
     body: { ingest_id: string; new_job_id: string; ecn_code?: string; routing_steps: RoutingStep[] },
@@ -431,7 +454,10 @@ export interface ApiClient {
     onEvent: (event: AgentSseEvent) => void,
     signal?: AbortSignal,
   ): Promise<void>;
-  acceptProposal(jobId: string, proposalId: string): Promise<{ proposal: AgentProposal }>;
+  acceptProposal(jobId: string, proposalId: string): Promise<{
+    proposal: AgentProposal;
+    render_pending?: boolean;
+  }>;
   rejectProposal(jobId: string, proposalId: string): Promise<{ proposal: AgentProposal }>;
   /// SSE 生成：草稿文本和工步状态变化逐条回调，全部完成后返回。
   streamGenerate(jobId: string, handlers: GenerationStreamHandlers, signal?: AbortSignal): Promise<void>;
@@ -487,7 +513,7 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
   async function postSse(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
     const res = await doFetch(`${endpoint.httpBaseUrl}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...endpoint.headers },
+      headers: { "content-type": "application/json", accept: "text/event-stream", ...endpoint.headers },
       body: JSON.stringify(body),
       signal,
     });
@@ -532,6 +558,24 @@ export function createApiClient(endpoint: RuntimeEndpoint, fetchImpl?: typeof fe
       call(`/ingest/${encodeURIComponent(ingestId)}/confirm`, { method: "POST", body: JSON.stringify(body) }),
     listJobs: () => call("/jobs"),
     getJob: (jobId) => call(`/jobs/${encodeURIComponent(jobId)}`),
+    suggestHighlights: async (jobId, opCodes, onProgress) => {
+      const res = await postSse(
+        `/jobs/${encodeURIComponent(jobId)}/highlight-suggestions`,
+        opCodes ? { op_codes: opCodes } : {},
+      );
+      let result: HighlightSuggestionResult | null = null;
+      await readSse(res, ({ event, data }) => {
+        const payload = parseSseJson<unknown>(data);
+        if (event === "progress") onProgress?.(payload as HighlightSuggestionProgress);
+        if (event === "result") result = payload as HighlightSuggestionResult;
+        if (event === "error") {
+          const error = payload as ErrorBody;
+          throw new ApiError(502, error.code ?? "HIGHLIGHT_SUGGESTION_FAILED", [], error.message);
+        }
+      });
+      if (!result) throw new ApiError(502, "STREAM_INCOMPLETE");
+      return result;
+    },
     applyEcn: (jobId, body) =>
       call(`/jobs/${encodeURIComponent(jobId)}/ecn/apply`, { method: "POST", body: JSON.stringify(body) }),
     patchOperation: (jobId, opCode, patch) =>
