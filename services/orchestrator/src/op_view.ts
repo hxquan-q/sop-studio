@@ -840,7 +840,7 @@ export function planOperationView(
     ? [...highlight.flatMap((name) => corners(boxes.get(name)!)), ...anchorTargets]
     : allBodyPoints;
   const focus = screenExtent(focusPoints, right, up);
-  const region: Rect = processOnly && hasTargets
+  const region: Rect = processOnly && hasTargets && includeCallouts
     ? [gutterW + 12, gutterH + 12, width - gutterW - 12, height - gutterH - 12]
     : hasTargets
       ? [MODEL_LEFT, MARGIN, width - MARGIN, height - MARGIN]

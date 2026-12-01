@@ -550,6 +550,24 @@ describe("planOperationView", () => {
     }
   });
 
+  it("keeps projection-only process views at the pre-callout frame", () => {
+    const size: [number, number] = [800, 600];
+    const bodies = [{
+      name: "Target",
+      bbox: { min: [-500, -500, 0] as [number, number, number], max: [500, 500, 0] as [number, number, number] },
+    }];
+    const slice = { active_parts: [], historical_occurrences: ["Target"] };
+    const parts = [{ part_code: "P1", bom_name: "Target", occurrences: ["Target"] }];
+    const probeView = planOperationView(bodies, slice, size, parts, "positive-z", false);
+    const calloutView = planOperationView(bodies, slice, size, parts, "positive-z");
+    const legacyFit = Math.min((size[0] - 200 - 24) / 1000, (size[1] - 48) / 1000);
+    const legacyDistance = size[1] / (0.8 * legacyFit * 0.8);
+
+    expect(probeView.callouts).toEqual([]);
+    expect(probeView.camera.distance).toBeCloseTo(legacyDistance);
+    expect(probeView.camera.distance).not.toBeCloseTo(calloutView.camera.distance, 3);
+  });
+
   it("uses the station quantity in active-part callout labels", () => {
     const part: PartNodeDto = {
       part_code: "P1",
