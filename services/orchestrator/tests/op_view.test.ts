@@ -764,9 +764,14 @@ describe("planOperationView", () => {
       // completion-order hit reassembly bug scrambles the scores this test asserts.
       startOrder += 1;
       await new Promise((resolve) => setTimeout(resolve, Math.max(1, 30 - startOrder * 4)));
+      // Stage-two refinement probes a single direction per run; nulling those runs
+      // keeps refinement from rescuing hits that scrambled stage-one ordering lost.
+      const stage2Run = rays.every((ray) =>
+        ray.dir[0] === rays[0]!.dir[0] && ray.dir[1] === rays[0]!.dir[1] && ray.dir[2] === rays[0]!.dir[2],
+      );
       const hits = rays.map((ray) => {
         const isNegativeZ = ray.dir[2] === 1 && ray.dir[0] === 0 && ray.dir[1] === 0;
-        if (!isNegativeZ) return null;
+        if (!isNegativeZ || stage2Run) return null;
         const index = Math.round((ray.origin[0]! - 1) / 10);
         const body = targetNames[index];
         if (body === undefined || Math.abs(ray.origin[1]! - 1) > 0.001) return null;
