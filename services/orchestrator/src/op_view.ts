@@ -103,6 +103,8 @@ const MAX_VIEW_PICK_RAYS = 120;
 // Exact B-Rep picks cost seconds per ray on dense assemblies and independent rays
 // never interact, so fan chunks out across parallel solidcraft processes.
 const VIEW_PROBE_PARALLELISM = Math.max(1, Number(process.env.SOP_VIEW_PROBE_PARALLELISM ?? 6) || 6);
+// Bounds pathological split-retry recovery; normal probing takes seconds per chunk.
+const VIEW_PROBE_DEADLINE_MS = Math.max(60_000, Number(process.env.SOP_VIEW_PROBE_TIMEOUT_MS ?? 600_000) || 600_000);
 
 export interface ProcessCalloutCluster {
   count: number;
@@ -652,6 +654,7 @@ export async function measureProcessViewDirection(
   const rayOffsets: Array<[number, number]> = [[0, 0], [0.37, 0.59], [-0.83, 0.47]];
   const abortController = new AbortController();
   const abortSignal = abortController.signal;
+  const probeDeadline = Date.now() + VIEW_PROBE_DEADLINE_MS;
   const runPick = async (
     targets: ProbeRay[],
     axes: typeof PROCESS_VIEW_AXES[number][],
@@ -696,6 +699,9 @@ export async function measureProcessViewDirection(
               : []),
             { command: "view.pick", params: { rays } },
           ];
+          if (Date.now() > probeDeadline) {
+            throw new Error("SolidCraft view.pick direction probe exceeded its time budget");
+          }
           fs.writeFileSync(chunkProbePath, JSON.stringify({ commands }));
           try {
             stdout = await runPickScript(solidcraftBin, chunkProbePath, stpPath, abortSignal);
