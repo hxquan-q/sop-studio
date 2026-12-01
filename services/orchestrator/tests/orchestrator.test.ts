@@ -749,7 +749,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       headers,
       payload: { op_codes: ["A06", "T01"] },
     });
-    const proposals = response.json().proposals as Array<{ op_code: string; payload: { parts: Array<{ part_code: string }> } }>;
+    const proposals = response.json().proposals as Array<{ op_code: string; payload: { parts: Array<{ part_code: string }>; reason: string } }>;
     const a06Proposal = proposals.find((proposal) => proposal.op_code === "A06")!;
     const t01Proposal = proposals.find((proposal) => proposal.op_code === "T01")!;
     const candidateJson = calls[0]!.prompt.split("可选的已安装零件（编码、名称）：")[1]!;
@@ -757,7 +757,9 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
 
     expect(response.statusCode).toBe(200);
     expect(a06Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["TAP1"]);
+    expect(a06Proposal.payload.reason).toContain("仅保留点名零件");
     expect(t01Proposal.payload.parts.map(({ part_code }) => part_code)).toEqual(["SCREW"]);
+    expect(t01Proposal.payload.reason).not.toContain("仅保留点名零件");
     expect(promptedCandidates).toHaveLength(80);
     expect(promptedCandidates.slice(0, 2)).toEqual([
       expect.objectContaining({ part_code: "TAP1", named_in_operation: true }),
@@ -805,8 +807,8 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
     });
     expect(result.statusCode).toBe(200);
     expect(result.json().proposals).toHaveLength(1);
-    expect(result.json().failures).toMatchObject([{ op_code: "T01", code: "HIGHLIGHT_SUGGESTION_FAILED" }]);
-    expect(calls).toHaveLength(2);
+    expect(result.json().failures).toMatchObject([{ op_code: "T01", code: "INVALID_SUGGESTION_JSON" }]);
+    expect(calls).toHaveLength(3);
     expect(calls[0]?.prompt).toContain("SCREW");
     expect(calls[0]?.prompt).toContain("POST");
     expect(calls[0]?.system).toContain("不得选择外壳或盖板");
@@ -831,7 +833,7 @@ describe("Built-in step agent, per-operation chat & job persistence", () => {
       payload: { op_codes: ["A06"] },
     });
     expect(retry.json().proposals).toEqual([]);
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
 
     const firstProposalId = result.json().proposals[0].id;
     const acceptFirst = await app.inject({
