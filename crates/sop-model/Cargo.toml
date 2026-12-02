@@ -1,0 +1,18 @@
+[package]
+name = "sop-model"
+description = "SOP Studio 的数据契约：公司库、产品项目、工序页、视图配方与签审记录。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

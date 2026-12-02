@@ -1,0 +1,26 @@
+[package]
+name = "sop-store"
+description = "本机存储：SQLite 记录配方、修订、复审、确认和署名；工作簿按内容寻址只写一次。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+sop-writer.workspace = true
+sop-audit.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+time.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

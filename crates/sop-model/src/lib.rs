@@ -1,0 +1,22 @@
+//! SOP Studio 的数据契约。
+//!
+//! 这里是 Rust 核心、本地服务和前端共用的唯一定义。`cargo test` 会把带
+//! `#[ts(export)]` 的类型写成 TypeScript，输出目录由 `.cargo/config.toml` 指定。
+
+mod library;
+mod page;
+mod project;
+mod proposal;
+mod review;
+mod source;
+mod state;
+mod view;
+
+pub use library::*;
+pub use page::*;
+pub use project::*;
+pub use proposal::*;
+pub use review::*;
+pub use source::*;
+pub use state::*;
+pub use view::*;

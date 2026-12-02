@@ -1,21 +1,37 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/solidcraft-sop-bridge",
-    "plugins/sop-authoring",
-    "apps/sop-viewport-web",
-]
-exclude = [
-    "vendor/solidcraft",
-    "apps/desktop-tauri/src-tauri",
-    "apps/sop-tui",
-]
+members = ["crates/sop-model", "crates/sop-writer", "crates/sop-audit", "crates/sop-store", "crates/sop-server", "crates/sop-agent", "crates/sop-ingest", "crates/sop-cli"]
+exclude = ["apps/desktop-tauri/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
+
+[workspace.dependencies]
+sop-model = { path = "crates/sop-model" }
+sop-writer = { path = "crates/sop-writer" }
+sop-audit = { path = "crates/sop-audit" }
+sop-store = { path = "crates/sop-store" }
+sop-server = { path = "crates/sop-server" }
+sop-agent = { path = "crates/sop-agent" }
+sop-ingest = { path = "crates/sop-ingest" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = "12.0.1"
+quick-xml = "0.42.0"
+thiserror = "2.0.21"
+clap = { version = "4.6.10", features = ["derive"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+sha2 = "0.11.3"
+time = { version = "0.3.55", features = ["formatting"] }
+tempfile = "3.27.0"
+axum = "0.8.9"
+base64 = "0.23.1"
+calamine = "0.39.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -24,7 +40,3 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
-
-[patch.crates-io]
-egui-wgpu = { path = "vendor/solidcraft/vendor/egui-wgpu" }
-winit = { path = "vendor/solidcraft/vendor/winit" }

@@ -1,0 +1,409 @@
+//! `/api` 路由与界面文件托管。
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use sop_agent::{AgentAskRequest, AgentConfig};
+use sop_model::{
+    CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
+};
+use sop_store::{ImportReport, ProposalDraft, Store};
+
+use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
+use crate::assets::{WebAssets, XLSX, mime_for};
+use crate::error::ApiError;
+
+/// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
+const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
+
+/// 路由共享的状态。存储是单机 SQLite，同一时刻只让一个请求使用。
+#[derive(Clone)]
+pub struct AppState {
+    store: Arc<Mutex<Store>>,
+    assets: Option<Arc<dyn WebAssets>>,
+    agent: Option<Arc<AgentConfig>>,
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// 在阻塞线程里使用存储，避免 SQLite 和文件读写卡住异步线程。
+async fn with_store<T, F>(state: &AppState, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Store) -> sop_store::Result<T> + Send + 'static,
+{
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .map_err(|_| ApiError::internal("存储在上一次请求中出错，请重启应用"))?;
+        f(&mut guard).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
+}
+
+/// 组装全部路由。`assets` 为空时只提供 `/api`；`agent` 为空时提问接口回 503，
+/// 其余功能不受影响。
+pub fn router(
+    store: Store,
+    assets: Option<Arc<dyn WebAssets>>,
+    agent: Option<Arc<AgentConfig>>,
+) -> Router {
+    let state = AppState {
+        store: Arc::new(Mutex::new(store)),
+        assets,
+        agent,
+    };
+    let api = Router::new()
+        .route("/library", get(library))
+        .route("/import", post(import))
+        .route("/projects", get(projects))
+        .route("/projects/{id}", get(project))
+        .route("/projects/{id}/pages", get(pages))
+        .route("/projects/{id}/pages/{page}", get(page))
+        .route("/projects/{id}/review", get(review))
+        .route("/projects/{id}/files/{*path}", get(project_file))
+        .route("/projects/{id}/generate", post(generate))
+        .route(
+            "/projects/{id}/revisions",
+            post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+        )
+        .route("/projects/{id}/revisions/{n}/file", get(revision_file))
+        .route("/projects/{id}/revisions/{n}/confirm", post(confirm))
+        .route("/projects/{id}/revisions/{n}/sign", post(sign))
+        .route(
+            "/projects/{id}/proposals",
+            get(proposals).post(add_proposal),
+        )
+        .route("/projects/{id}/proposals/{pid}/accept", post(accept))
+        .route("/projects/{id}/proposals/{pid}/reject", post(reject))
+        .route("/agent", get(agent_status))
+        .route("/projects/{id}/agent/ask", post(agent_ask))
+        .fallback(|| async { ApiError::not_found("没有这个接口") });
+    Router::new()
+        .nest("/api", api)
+        .fallback(web_asset)
+        .layer(middleware::from_fn(local_only))
+        .with_state(state)
+}
+
+/// 只接受发往本机地址的请求，挡住借 DNS 重绑定从网页访问本服务。
+async fn local_only(request: Request, next: Next) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    if is_local_host(host) {
+        next.run(request).await
+    } else {
+        ApiError::new(StatusCode::FORBIDDEN, "只接受本机访问").into_response()
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map(|(name, _)| name).unwrap_or("")
+    } else {
+        host.split_once(':').map(|(name, _)| name).unwrap_or(host)
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+async fn library(State(state): State<AppState>) -> ApiResult<Json<CompanyLibrary>> {
+    with_store(&state, |s| s.library()).await.map(Json)
+}
+
+async fn import(
+    State(state): State<AppState>,
+    Json(body): Json<ImportRequest>,
+) -> ApiResult<Json<ImportReport>> {
+    with_store(&state, move |s| {
+        s.import(std::path::Path::new(&body.dir), body.replace)
+    })
+    .await
+    .map(Json)
+}
+
+async fn projects(State(state): State<AppState>) -> ApiResult<Json<Vec<Project>>> {
+    with_store(&state, |s| s.projects()).await.map(Json)
+}
+
+async fn project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Project>> {
+    with_store(&state, move |s| s.project(&id)).await.map(Json)
+}
+
+async fn pages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<Page>>> {
+    with_store(&state, move |s| s.pages(&id)).await.map(Json)
+}
+
+async fn page(
+    State(state): State<AppState>,
+    Path((id, page)): Path<(String, String)>,
+) -> ApiResult<Json<Page>> {
+    with_store(&state, move |s| s.page(&id, &page))
+        .await
+        .map(Json)
+}
+
+async fn review(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ReviewState>> {
+    with_store(&state, move |s| s.review_state(&id))
+        .await
+        .map(Json)
+}
+
+async fn project_file(
+    State(state): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let mime = mime_for(&path);
+    let bytes = with_store(&state, move |s| {
+        let file = s.project_file(&id, &path)?;
+        std::fs::read(&file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => sop_store::StoreError::NotFound(format!("文件 {path}")),
+            _ => sop_store::StoreError::Io {
+                path: file.display().to_string(),
+                source: e,
+            },
+        })
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+}
+
+async fn generate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Revision>> {
+    with_store(&state, move |s| s.generate(&id)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadQuery {
+    file_name: String,
+}
+
+/// 收回工程师改过的工作簿：请求体是文件原始字节，按原样存为新修订。
+async fn upload(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Revision>> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if content_type != XLSX {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "只收 .xlsx 工作簿",
+        ));
+    }
+    with_store(&state, move |s| s.upload(&id, &query.file_name, &body))
+        .await
+        .map(Json)
+}
+
+async fn revision_file(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+) -> ApiResult<Response> {
+    let (name, bytes) = with_store(&state, move |s| {
+        let project = s.project(&id)?;
+        let (revision, bytes) = s.revision_bytes(&id, n)?;
+        Ok((download_name(&project, &revision), bytes))
+    })
+    .await?;
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"revision-{n}.xlsx\"; filename*=UTF-8''{}",
+        percent_encode(&name)
+    ))
+    .map_err(|e| ApiError::internal(format!("文件名无法放进响应头：{e}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(XLSX)),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// 下载文件名：项目编号、版本和修订号，Excel 回收的修订沿用工程师上传时的文件名。
+fn download_name(project: &Project, revision: &Revision) -> String {
+    match &revision.origin {
+        sop_model::RevisionOrigin::ExcelReturn { file_name } => file_name.clone(),
+        _ => format!(
+            "{}_{}_修订{}.xlsx",
+            project.id, project.revision, revision.number
+        ),
+    }
+}
+
+/// RFC 5987 的 `attr-char` 之外全部百分号编码。
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn confirm(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(body): Json<ConfirmRequest>,
+) -> ApiResult<Json<Confirmation>> {
+    with_store(&state, move |s| {
+        s.confirm(&id, n, &body.sha256, &body.name, body.note.as_deref())
+    })
+    .await
+    .map(Json)
+}
+
+async fn sign(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(body): Json<SignRequest>,
+) -> ApiResult<Json<Signature>> {
+    with_store(&state, move |s| {
+        s.sign(&id, n, &body.sha256, &body.name, body.role)
+    })
+    .await
+    .map(Json)
+}
+
+async fn proposals(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<Proposal>>> {
+    with_store(&state, move |s| s.proposals(&id))
+        .await
+        .map(Json)
+}
+
+async fn add_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(draft): Json<ProposalDraft>,
+) -> ApiResult<Json<Proposal>> {
+    with_store(&state, move |s| s.add_proposal(&id, draft))
+        .await
+        .map(Json)
+}
+
+async fn accept(
+    State(state): State<AppState>,
+    Path((id, pid)): Path<(String, String)>,
+    Json(body): Json<DecisionRequest>,
+) -> ApiResult<Json<Proposal>> {
+    with_store(&state, move |s| s.accept_proposal(&id, &pid, &body.by))
+        .await
+        .map(Json)
+}
+
+async fn reject(
+    State(state): State<AppState>,
+    Path((id, pid)): Path<(String, String)>,
+    Json(body): Json<DecisionRequest>,
+) -> ApiResult<Json<Proposal>> {
+    with_store(&state, move |s| {
+        s.reject_proposal(&id, &pid, &body.by, body.reason.as_deref())
+    })
+    .await
+    .map(Json)
+}
+
+async fn agent_status(State(state): State<AppState>) -> Json<AgentStatus> {
+    Json(AgentStatus {
+        available: state.agent.is_some(),
+    })
+}
+
+/// 让 Agent 针对一页提出一条建议，登记为待处理。问答期间不占用存储，
+/// 工程师可以继续编审。
+async fn agent_ask(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AgentAskRequest>,
+) -> ApiResult<Json<Proposal>> {
+    let config = state
+        .agent
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Agent 未配置"))?;
+    let store = Arc::clone(&state.store);
+    let (project_id, page_id) = (id.clone(), body.page_id.clone());
+    let ctx = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .map_err(|_| ApiError::internal("存储在上一次请求中出错，请重启应用"))?;
+        sop_agent::context(&guard, &project_id, &page_id).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+    let draft = sop_agent::ask(&config, &ctx, &body.question).await?;
+    with_store(&state, move |s| s.add_proposal(&id, draft))
+        .await
+        .map(Json)
+}
+
+/// 界面文件。找不到的路径交给前端路由，回 `index.html`。
+async fn web_asset(
+    State(state): State<AppState>,
+    method: Method,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(assets) = state.assets.as_ref() else {
+        return ApiError::not_found("没有这个页面").into_response();
+    };
+    if method != Method::GET && method != Method::HEAD {
+        return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "界面文件只能读取").into_response();
+    }
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    let found = assets.get(path).or_else(|| {
+        if path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains('.'))
+        {
+            None
+        } else {
+            assets.get("index.html")
+        }
+    });
+    match found {
+        Some(asset) => Response::builder()
+            .header(header::CONTENT_TYPE, asset.mime)
+            .body(Body::from(asset.bytes))
+            .unwrap_or_else(|e| ApiError::internal(e.to_string()).into_response()),
+        None => ApiError::not_found("没有这个页面").into_response(),
+    }
+}

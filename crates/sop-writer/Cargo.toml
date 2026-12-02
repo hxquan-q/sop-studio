@@ -1,0 +1,20 @@
+[package]
+name = "sop-writer"
+description = "按公司版式模板把工序页写成 XLSX：只改受管单元格和 DrawingML，样式与打印参数原样保留。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

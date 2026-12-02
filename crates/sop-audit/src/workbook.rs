@@ -1,0 +1,646 @@
+//! 从 XLSX 字节读出工作表的单元格、行高列宽、合并区和绘图形状。
+//!
+//! 关系文件按本地名解析，目标路径同时支持相对写法（`../drawings/drawing1.xml`）
+//! 和包内绝对写法（`/xl/worksheets/sheet1.xml`）。
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+
+use crate::cellref::CellRef;
+use crate::dom::Element;
+use crate::error::{AuditError, Result};
+
+/// 一个已解压的工作簿。
+#[derive(Debug, Clone)]
+pub struct Workbook {
+    parts: BTreeMap<String, Vec<u8>>,
+    sheets: Vec<SheetEntry>,
+    shared: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SheetEntry {
+    name: String,
+    hidden: bool,
+    path: String,
+}
+
+#[derive(Debug, Clone)]
+struct Rel {
+    id: String,
+    kind: String,
+    target: String,
+}
+
+/// 一张工作表里复审和差异计算用得到的内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sheet {
+    pub name: String,
+    pub hidden: bool,
+    /// 非空单元格的显示文字，换行统一为 `\n`。
+    pub cells: BTreeMap<CellRef, String>,
+    /// 有 `ht` 的行，单位磅。
+    pub row_heights: BTreeMap<u32, f64>,
+    /// 登记了宽度的列，相邻同宽的合成一段；写法不同而宽度相同的文件读出来一样。
+    pub columns: Vec<ColumnWidth>,
+    /// 合并区，按文字排序。
+    pub merges: Vec<String>,
+    pub shapes: Vec<Shape>,
+}
+
+/// `<col>` 登记的列宽。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnWidth {
+    pub min: u32,
+    pub max: u32,
+    pub width: Option<f64>,
+}
+
+/// DrawingML 单元格锚点，列和行从 0 起。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marker {
+    pub col: u32,
+    pub col_off: i64,
+    pub row: u32,
+    pub row_off: i64,
+}
+
+/// 形状的定位方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    TwoCell { from: Marker, to: Marker },
+    OneCell { from: Marker, cx: i64, cy: i64 },
+    Absolute { x: i64, y: i64, cx: i64, cy: i64 },
+}
+
+/// 绘图层上的一个形状。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    pub name: String,
+    pub id: Option<String>,
+    pub anchor: Anchor,
+    pub kind: ShapeKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeKind {
+    /// 图片；`media` 是包内路径。
+    Pic { media: Option<String> },
+    /// 自选图形。
+    Sp {
+        preset: Option<String>,
+        /// `spPr` 下直接的纯色填充。
+        fill: Option<String>,
+        adj1: Option<i64>,
+        adj2: Option<i64>,
+        /// 每段一行，段内换行也写成 `\n`。
+        text: String,
+    },
+    /// 组合、图表等，只记位置和名称。
+    Other,
+}
+
+/// 以 EMU 表示的矩形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i64,
+    pub y: i64,
+    pub cx: i64,
+    pub cy: i64,
+}
+
+impl Workbook {
+    /// 解压并读出工作表目录和共享字符串。
+    pub fn open(bytes: &[u8]) -> Result<Self> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut parts = BTreeMap::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            if file.is_dir() {
+                continue;
+            }
+            let name = file.name()?.trim_start_matches('/').to_owned();
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            parts.insert(name, buf);
+        }
+        let mut book = Self {
+            parts,
+            sheets: Vec::new(),
+            shared: Vec::new(),
+        };
+        let book_path = book
+            .rels("")?
+            .into_iter()
+            .find(|r| r.kind.ends_with("/officeDocument"))
+            .map(|r| r.target)
+            .ok_or_else(|| {
+                AuditError::MissingPart("_rels/.rels 里的 officeDocument 关系".into())
+            })?;
+        let root = Element::parse(book.require(&book_path)?)?;
+        let rels = book.rels(&book_path)?;
+        let list = root
+            .child("sheets")
+            .ok_or_else(|| AuditError::MissingPart(format!("{book_path} 的 sheets")))?;
+        for s in list.children_named("sheet") {
+            let name = s
+                .attr("name")
+                .ok_or_else(|| AuditError::Xml("工作表缺少 name".into()))?;
+            let rid = s
+                .attr("id")
+                .ok_or_else(|| AuditError::Xml(format!("工作表 {name} 缺少关系 ID")))?;
+            let path = rels
+                .iter()
+                .find(|r| r.id == rid)
+                .map(|r| r.target.clone())
+                .ok_or_else(|| AuditError::MissingPart(format!("工作表 {name} 的关系 {rid}")))?;
+            book.sheets.push(SheetEntry {
+                name: name.to_owned(),
+                hidden: matches!(s.attr("state"), Some("hidden" | "veryHidden")),
+                path,
+            });
+        }
+        if let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/sharedStrings")) {
+            let sst = Element::parse(book.require(&rel.target)?)?;
+            book.shared = sst.children_named("si").map(rich_text).collect();
+        }
+        Ok(book)
+    }
+
+    /// 按工作簿顺序列出工作表名。
+    pub fn sheet_names(&self) -> Vec<&str> {
+        self.sheets.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    pub fn has_sheet(&self, name: &str) -> bool {
+        self.sheets.iter().any(|s| s.name == name)
+    }
+
+    /// 包内部件的原始字节。
+    pub fn part(&self, path: &str) -> Option<&[u8]> {
+        self.parts
+            .get(path.trim_start_matches('/'))
+            .map(Vec::as_slice)
+    }
+
+    /// 读出一张工作表。
+    pub fn sheet(&self, name: &str) -> Result<Sheet> {
+        let entry = self
+            .sheets
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| AuditError::MissingSheet(name.to_owned()))?;
+        let root = Element::parse(self.require(&entry.path)?)?;
+
+        let mut cells = BTreeMap::new();
+        let mut row_heights = BTreeMap::new();
+        if let Some(data) = root.child("sheetData") {
+            let mut next_row = 1;
+            for row in data.children_named("row") {
+                let r = match row.attr("r") {
+                    Some(v) => parse_num::<u32>(v, "行号")?,
+                    None => next_row,
+                };
+                next_row = r + 1;
+                if let Some(ht) = row.attr("ht") {
+                    row_heights.insert(r, parse_num::<f64>(ht, "行高")?);
+                }
+                let mut next_col = 0;
+                for c in row.children_named("c") {
+                    let at = match c.attr("r") {
+                        Some(a) => CellRef::parse(a)?,
+                        None => CellRef {
+                            row: r,
+                            col: next_col,
+                        },
+                    };
+                    next_col = at.col + 1;
+                    if let Some(text) = self.cell_text(c)? {
+                        cells.insert(at, text);
+                    }
+                }
+            }
+        }
+
+        let mut columns: Vec<ColumnWidth> = Vec::new();
+        if let Some(cols) = root.child("cols") {
+            for c in cols.children_named("col") {
+                columns.push(ColumnWidth {
+                    min: parse_num(c.attr("min").unwrap_or("0"), "列号")?,
+                    max: parse_num(c.attr("max").unwrap_or("0"), "列号")?,
+                    width: c.attr("width").map(|w| parse_num(w, "列宽")).transpose()?,
+                });
+            }
+        }
+        columns.retain(|c| c.width.is_some());
+        columns.sort_by_key(|c| c.min);
+        let columns = columns
+            .into_iter()
+            .fold(Vec::new(), |mut runs: Vec<ColumnWidth>, c| {
+                match runs.last_mut() {
+                    Some(last) if last.max + 1 == c.min && last.width == c.width => {
+                        last.max = c.max
+                    }
+                    _ => runs.push(c),
+                }
+                runs
+            });
+
+        let mut merges: Vec<String> = root
+            .child("mergeCells")
+            .map(|m| {
+                m.children_named("mergeCell")
+                    .filter_map(|c| c.attr("ref").map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        merges.sort();
+
+        let mut shapes = Vec::new();
+        if let Some(rid) = root.child("drawing").and_then(|d| d.attr("id")) {
+            let rels = self.rels(&entry.path)?;
+            let drawing = rels
+                .iter()
+                .find(|r| r.id == rid)
+                .ok_or_else(|| AuditError::MissingPart(format!("{name} 的绘图关系 {rid}")))?;
+            shapes = self.shapes(&drawing.target)?;
+        }
+
+        Ok(Sheet {
+            name: entry.name.clone(),
+            hidden: entry.hidden,
+            cells,
+            row_heights,
+            columns,
+            merges,
+            shapes,
+        })
+    }
+
+    fn require(&self, path: &str) -> Result<&[u8]> {
+        self.part(path)
+            .ok_or_else(|| AuditError::MissingPart(path.to_owned()))
+    }
+
+    fn rels(&self, source: &str) -> Result<Vec<Rel>> {
+        let path = match source.rsplit_once('/') {
+            Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+            None if source.is_empty() => "_rels/.rels".to_owned(),
+            None => format!("_rels/{source}.rels"),
+        };
+        let Some(bytes) = self.part(&path) else {
+            return Ok(Vec::new());
+        };
+        let root = Element::parse(bytes)?;
+        Ok(root
+            .children_named("Relationship")
+            .filter(|r| r.attr("TargetMode") != Some("External"))
+            .filter_map(|r| {
+                Some(Rel {
+                    id: r.attr("Id")?.to_owned(),
+                    kind: r.attr("Type").unwrap_or_default().to_owned(),
+                    target: resolve_target(source, r.attr("Target")?),
+                })
+            })
+            .collect())
+    }
+
+    fn cell_text(&self, c: &Element) -> Result<Option<String>> {
+        let value = || c.child("v").map(Element::text);
+        let raw = match c.attr("t") {
+            Some("s") => match value() {
+                Some(v) => {
+                    let idx: usize = parse_num(&v, "共享字符串序号")?;
+                    self.shared
+                        .get(idx)
+                        .cloned()
+                        .ok_or_else(|| AuditError::Xml(format!("共享字符串序号 {idx} 超出范围")))?
+                }
+                None => String::new(),
+            },
+            Some("inlineStr") => c.child("is").map(rich_text).unwrap_or_default(),
+            Some("str" | "b" | "e") => value().unwrap_or_default(),
+            _ => value().map(|v| number_text(&v)).unwrap_or_default(),
+        };
+        let text = decode_escapes(&raw)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        Ok((!text.trim().is_empty()).then_some(text))
+    }
+
+    fn shapes(&self, path: &str) -> Result<Vec<Shape>> {
+        let root = Element::parse(self.require(path)?)?;
+        let rels = self.rels(path)?;
+        let mut anchors = Vec::new();
+        flatten(&root, &mut anchors);
+        let mut out = Vec::new();
+        for a in anchors {
+            if let Some(shape) = read_anchor(a, &rels)? {
+                out.push(shape);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Shape {
+    /// 形状所占矩形；单元格锚点按版式网格换算。
+    pub fn bounds(&self, grid: &Grid) -> Bounds {
+        match self.anchor {
+            Anchor::TwoCell { from, to } => {
+                let (x, y) = grid.point(&from);
+                let (x2, y2) = grid.point(&to);
+                Bounds {
+                    x,
+                    y,
+                    cx: x2 - x,
+                    cy: y2 - y,
+                }
+            }
+            Anchor::OneCell { from, cx, cy } => {
+                let (x, y) = grid.point(&from);
+                Bounds { x, y, cx, cy }
+            }
+            Anchor::Absolute { x, y, cx, cy } => Bounds { x, y, cx, cy },
+        }
+    }
+}
+
+/// 版式登记的列宽、行高累计边界，用来把单元格锚点换成 EMU。
+#[derive(Debug, Clone)]
+pub struct Grid {
+    col_starts: Vec<i64>,
+    row_starts: Vec<i64>,
+}
+
+impl Grid {
+    pub fn new(grid: &sop_model::SheetGrid) -> Self {
+        Self {
+            col_starts: starts(&grid.columns_emu),
+            row_starts: starts(&grid.rows_emu),
+        }
+    }
+
+    /// 锚点的绝对位置。超出网格的列、行按最后一条边界算。
+    pub fn point(&self, m: &Marker) -> (i64, i64) {
+        let at = |starts: &[i64], i: u32| {
+            let i = usize::try_from(i).unwrap_or(usize::MAX);
+            starts[i.min(starts.len() - 1)]
+        };
+        (
+            at(&self.col_starts, m.col) + m.col_off,
+            at(&self.row_starts, m.row) + m.row_off,
+        )
+    }
+}
+
+fn starts(sizes: &[i32]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(sizes.len() + 1);
+    let mut acc = 0i64;
+    out.push(acc);
+    for s in sizes {
+        acc += i64::from((*s).max(0));
+        out.push(acc);
+    }
+    out
+}
+
+/// 关系目标换成包内路径。`source` 为空表示包级关系。
+pub fn resolve_target(source: &str, target: &str) -> String {
+    let joined = match target.strip_prefix('/') {
+        Some(abs) => abs.to_owned(),
+        None => match source.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{target}"),
+            None => target.to_owned(),
+        },
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// `si`、`is` 这类富文本：直接的 `t` 加各 `r/t`，跳过注音。
+fn rich_text(el: &Element) -> String {
+    let mut out = String::new();
+    for c in el.children() {
+        match c.name.as_str() {
+            "t" => out.push_str(&c.text()),
+            "r" => {
+                if let Some(t) = c.child("t") {
+                    out.push_str(&t.text());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 数字单元格：整数写成不带小数点的形式，其余保留原文。
+fn number_text(raw: &str) -> String {
+    match raw.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", n as i64),
+        _ => raw.to_owned(),
+    }
+}
+
+/// 解开 `_xHHHH_` 转义。
+fn decode_escapes(s: &str) -> String {
+    if !s.contains("_x") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("_x") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let decoded = tail
+            .get(2..6)
+            .filter(|_| tail.as_bytes().get(6) == Some(&b'_'))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &tail[7..];
+            }
+            None => {
+                out.push_str("_x");
+                rest = &tail[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_num<T: std::str::FromStr>(v: &str, what: &str) -> Result<T> {
+    v.trim()
+        .parse()
+        .map_err(|_| AuditError::Xml(format!("{what}不是数字：{v}")))
+}
+
+/// 展开 `mc:AlternateContent`：有 `Choice` 取第一个，否则取 `Fallback`。
+fn alternate(el: &Element) -> Option<&Element> {
+    el.child("Choice").or_else(|| el.child("Fallback"))
+}
+
+fn flatten<'a>(root: &'a Element, out: &mut Vec<&'a Element>) {
+    for c in root.children() {
+        if c.name == "AlternateContent" {
+            if let Some(branch) = alternate(c) {
+                flatten(branch, out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+fn marker(el: Option<&Element>) -> Result<Marker> {
+    let el = el.ok_or_else(|| AuditError::Xml("锚点缺少 from/to".into()))?;
+    let num = |name: &str| -> Result<i64> {
+        let text = el
+            .child(name)
+            .map(Element::text)
+            .ok_or_else(|| AuditError::Xml(format!("锚点缺少 {name}")))?;
+        parse_num(&text, "锚点")
+    };
+    let idx = |name: &str| -> Result<u32> {
+        u32::try_from(num(name)?).map_err(|_| AuditError::Xml(format!("锚点 {name} 为负数")))
+    };
+    Ok(Marker {
+        col: idx("col")?,
+        col_off: num("colOff")?,
+        row: idx("row")?,
+        row_off: num("rowOff")?,
+    })
+}
+
+fn size(el: Option<&Element>, x: &str, y: &str) -> Result<(i64, i64)> {
+    let el = el.ok_or_else(|| AuditError::Xml("锚点缺少尺寸".into()))?;
+    let get = |k: &str| parse_num::<i64>(el.attr(k).unwrap_or("0"), "锚点尺寸");
+    Ok((get(x)?, get(y)?))
+}
+
+fn read_anchor(el: &Element, rels: &[Rel]) -> Result<Option<Shape>> {
+    let anchor = match el.name.as_str() {
+        "twoCellAnchor" => Anchor::TwoCell {
+            from: marker(el.child("from"))?,
+            to: marker(el.child("to"))?,
+        },
+        "oneCellAnchor" => {
+            let (cx, cy) = size(el.child("ext"), "cx", "cy")?;
+            Anchor::OneCell {
+                from: marker(el.child("from"))?,
+                cx,
+                cy,
+            }
+        }
+        "absoluteAnchor" => {
+            let (x, y) = size(el.child("pos"), "x", "y")?;
+            let (cx, cy) = size(el.child("ext"), "cx", "cy")?;
+            Anchor::Absolute { x, y, cx, cy }
+        }
+        _ => return Ok(None),
+    };
+    let body = el.children().find(|c| {
+        !matches!(
+            c.name.as_str(),
+            "from" | "to" | "ext" | "pos" | "clientData"
+        )
+    });
+    let Some(mut body) = body else {
+        return Ok(None);
+    };
+    if body.name == "AlternateContent" {
+        match alternate(body).and_then(|b| b.children().next()) {
+            Some(inner) => body = inner,
+            None => return Ok(None),
+        }
+    }
+    let nv = body
+        .children()
+        .find(|c| c.name.starts_with("nv"))
+        .and_then(|nv| nv.child("cNvPr"));
+    let name = nv
+        .and_then(|n| n.attr("name"))
+        .unwrap_or_default()
+        .to_owned();
+    let id = nv.and_then(|n| n.attr("id")).map(str::to_owned);
+    let kind = match body.name.as_str() {
+        "pic" => {
+            let embed = body
+                .path(&["blipFill", "blip"])
+                .and_then(|b| b.attr("embed"));
+            ShapeKind::Pic {
+                media: embed
+                    .and_then(|rid| rels.iter().find(|r| r.id == rid).map(|r| r.target.clone())),
+            }
+        }
+        "sp" => {
+            let sp_pr = body.child("spPr");
+            let geom = sp_pr.and_then(|s| s.child("prstGeom"));
+            let adj = |key: &str| {
+                geom.and_then(|g| g.child("avLst"))
+                    .and_then(|av| {
+                        av.children_named("gd")
+                            .find(|gd| gd.attr("name") == Some(key))
+                    })
+                    .and_then(|gd| gd.attr("fmla"))
+                    .and_then(|f| f.trim().strip_prefix("val"))
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+            };
+            ShapeKind::Sp {
+                preset: geom.and_then(|g| g.attr("prst")).map(str::to_owned),
+                fill: sp_pr
+                    .and_then(|s| s.path(&["solidFill", "srgbClr"]))
+                    .and_then(|c| c.attr("val"))
+                    .map(str::to_owned),
+                adj1: adj("adj1"),
+                adj2: adj("adj2"),
+                text: body.child("txBody").map(shape_text).unwrap_or_default(),
+            }
+        }
+        _ => ShapeKind::Other,
+    };
+    Ok(Some(Shape {
+        name,
+        id,
+        anchor,
+        kind,
+    }))
+}
+
+fn shape_text(body: &Element) -> String {
+    let paragraphs: Vec<String> = body
+        .children_named("p")
+        .map(|p| {
+            let mut line = String::new();
+            for c in p.children() {
+                match c.name.as_str() {
+                    "r" | "fld" => {
+                        if let Some(t) = c.child("t") {
+                            line.push_str(&t.text());
+                        }
+                    }
+                    "br" => line.push('\n'),
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect();
+    paragraphs
+        .join("\n")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}

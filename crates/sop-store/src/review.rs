@@ -1,0 +1,365 @@
+//! 修订的登记、生成、Excel 回收、确认和署名，以及每个修订能否署名的判定。
+
+use std::fs;
+
+use rusqlite::{OptionalExtension, params};
+use sop_model::{
+    Confirmation, FileChange, Finding, Page, Project, ReviewHistory, Revision, RevisionGate,
+    RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict, WorkState,
+};
+use sop_writer::{BookSheetInput, DirMedia, Template, write_book};
+
+use crate::error::{Result, StoreError, io_at};
+use crate::store::{Store, now, save_project, sha256_hex, to_json};
+
+/// 每个修订能否署名，顺序与修订一致。
+///
+/// 复审拦下的不能署名；复审需人工看、或差异里有复审覆盖不到的改动时，
+/// 须有人针对这份文件的摘要确认过才能署名。
+pub fn gates(history: &ReviewHistory) -> Vec<RevisionGate> {
+    history
+        .revisions
+        .iter()
+        .map(|rev| {
+            let unchecked: Vec<FileChange> = history
+                .diffs
+                .iter()
+                .filter(|d| d.to == rev.number)
+                .flat_map(|d| d.changes.iter())
+                .filter(|c| match c {
+                    FileChange::FileOnly { .. } => true,
+                    FileChange::Field { covered, .. } => !covered,
+                })
+                .cloned()
+                .collect();
+            let confirmed = history
+                .confirmations
+                .iter()
+                .any(|c| c.revision == rev.number && c.sha256 == rev.file.sha256);
+            let gate = match history.audits.iter().find(|a| a.revision == rev.number) {
+                None => SignGate::Unaudited,
+                Some(a) if a.verdict == Verdict::Blocked => SignGate::Blocked,
+                Some(a) if a.verdict == Verdict::NeedsReview || !unchecked.is_empty() => {
+                    if confirmed {
+                        SignGate::Ready
+                    } else {
+                        SignGate::NeedsConfirmation
+                    }
+                }
+                Some(_) => SignGate::Ready,
+            };
+            RevisionGate {
+                revision: rev.number,
+                gate,
+                unchecked,
+            }
+        })
+        .collect()
+}
+
+fn gate_message(gate: SignGate) -> &'static str {
+    match gate {
+        SignGate::Ready => "可以署名",
+        SignGate::NeedsConfirmation => "有待确认的改动，须先确认",
+        SignGate::Blocked => "复审未通过",
+        SignGate::Unaudited => "尚未复审",
+    }
+}
+
+pub(crate) fn role_key(role: SignRole) -> &'static str {
+    match role {
+        SignRole::Drafter => "drafter",
+        SignRole::Reviewer => "reviewer",
+        SignRole::Rechecker => "rechecker",
+        SignRole::Approver => "approver",
+    }
+}
+
+pub(crate) fn role_label(role: SignRole) -> &'static str {
+    match role {
+        SignRole::Drafter => "拟制",
+        SignRole::Reviewer => "初审",
+        SignRole::Rechecker => "复审",
+        SignRole::Approver => "批准",
+    }
+}
+
+/// 按新修订的复审结果更新有页面的工序状态。
+fn update_states(project: &mut Project, pages: &[Page], findings: &[Finding]) {
+    for op in &mut project.route {
+        let ids: Vec<&str> = pages
+            .iter()
+            .filter(|p| p.operation_id == op.id)
+            .map(|p| p.id.as_str())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let own: Vec<Finding> = findings
+            .iter()
+            .filter(|f| f.page_id.as_deref().is_some_and(|p| ids.contains(&p)))
+            .cloned()
+            .collect();
+        op.state = if own.iter().any(|f| f.severity == Severity::Blocking) {
+            WorkState::Conflict { findings: own }
+        } else if own.is_empty() {
+            WorkState::ReadyForReview
+        } else {
+            WorkState::NeedsConfirmation { findings: own }
+        };
+    }
+}
+
+fn has_pages(pages: &[Page], operation_id: &str) -> bool {
+    pages.iter().any(|p| p.operation_id == operation_id)
+}
+
+fn required(value: &str, what: &str) -> Result<String> {
+    let v = value.trim();
+    if v.is_empty() {
+        Err(StoreError::Invalid(format!("请填写{what}")))
+    } else {
+        Ok(v.to_owned())
+    }
+}
+
+impl Store {
+    /// 登记一个新修订：先对文件复审、与上一修订比差异，都成功后才存文件和记录。
+    /// 与最新修订字节相同时不新建，直接返回最新修订。
+    pub(crate) fn add_revision(
+        &mut self,
+        id: &str,
+        origin: RevisionOrigin,
+        bytes: &[u8],
+    ) -> Result<Revision> {
+        let mut project = self.project(id)?;
+        let latest = self.latest_revision(id)?;
+        let sha = sha256_hex(bytes);
+        if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
+            return Ok(l.clone());
+        }
+        let library = self.library()?;
+        let pages = self.pages(id)?;
+        let number = latest.as_ref().map_or(1, |l| l.number + 1);
+        let audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        let diff = match &latest {
+            Some(parent) => {
+                let (_, before) = self.revision_bytes(id, parent.number)?;
+                Some(sop_audit::diff(
+                    &library,
+                    &pages,
+                    (parent.number, &before),
+                    (number, bytes),
+                )?)
+            }
+            None => None,
+        };
+        let file = self.store_file(id, bytes)?;
+        let rev = Revision {
+            number,
+            origin,
+            file,
+            created_at: now()?,
+            parent: latest.map(|l| l.number),
+        };
+        update_states(&mut project, &pages, &audit.findings);
+
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO revisions (project_id, number, sha256, body) VALUES (?1, ?2, ?3, ?4)",
+            params![id, number, rev.file.sha256, to_json(&rev)?],
+        )?;
+        tx.execute(
+            "INSERT INTO audits (project_id, revision, body) VALUES (?1, ?2, ?3)",
+            params![id, number, to_json(&audit)?],
+        )?;
+        if let Some(d) = &diff {
+            tx.execute(
+                "INSERT INTO diffs (project_id, to_rev, body) VALUES (?1, ?2, ?3)",
+                params![id, number, to_json(d)?],
+            )?;
+        }
+        save_project(&tx, &project)?;
+        tx.commit()?;
+        Ok(rev)
+    }
+
+    /// 按当前配方从受控模板写出整本工作簿，登记为新修订。
+    pub fn generate(&mut self, id: &str) -> Result<Revision> {
+        let project = self.project(id)?;
+        let pages = self.pages(id)?;
+        let Some(first) = pages.first() else {
+            return Err(StoreError::Invalid("项目还没有工序页，无法生成".into()));
+        };
+        if let Some(other) = pages.iter().find(|p| p.layout_id != first.layout_id) {
+            return Err(StoreError::Invalid(format!(
+                "工序页 {} 用版式 {}，与 {} 的 {} 不同，暂不能写进同一本工作簿",
+                other.id, other.layout_id, first.id, first.layout_id
+            )));
+        }
+        let library = self.library()?;
+        let layout = library
+            .layouts
+            .iter()
+            .find(|l| l.id == first.layout_id)
+            .ok_or_else(|| StoreError::NotFound(format!("版式 {}", first.layout_id)))?;
+        let path = self.library_file(&layout.template_file)?;
+        let template = Template::open(&fs::read(&path).map_err(io_at(&path))?)?;
+        let sheets: Vec<BookSheetInput<'_>> = pages
+            .iter()
+            .map(|page| BookSheetInput {
+                page,
+                hidden: project
+                    .book
+                    .iter()
+                    .any(|b| b.sheet_name == page.sheet_name && b.hidden),
+            })
+            .collect();
+        let bytes =
+            write_book(&template, layout, &sheets, &DirMedia(self.project_dir(id)?))?.to_bytes()?;
+        let origin = if self.latest_revision(id)?.is_some() {
+            RevisionOrigin::Regenerated
+        } else {
+            RevisionOrigin::Generated
+        };
+        self.add_revision(id, origin, &bytes)
+    }
+
+    /// 收回在 Excel 里改过的文件，原样存为新修订。
+    pub fn upload(&mut self, id: &str, file_name: &str, bytes: &[u8]) -> Result<Revision> {
+        let file_name = required(file_name, "文件名")?;
+        self.add_revision(id, RevisionOrigin::ExcelReturn { file_name }, bytes)
+    }
+
+    /// 只能对最新修订操作，且调用方看到的摘要须与记录和磁盘文件一致。
+    fn current(&self, id: &str, number: u32, sha256: &str) -> Result<Revision> {
+        let latest = self
+            .latest_revision(id)?
+            .ok_or_else(|| StoreError::NotFound("修订".into()))?;
+        if latest.number != number {
+            return Err(StoreError::Conflict(format!(
+                "只能对最新的修订 {} 操作，修订 {number} 已不是最新",
+                latest.number
+            )));
+        }
+        if latest.file.sha256 != sha256 {
+            return Err(StoreError::Conflict(
+                "文件摘要与修订记录不一致，请刷新后再操作".into(),
+            ));
+        }
+        self.revision_bytes(id, number)?;
+        Ok(latest)
+    }
+
+    pub fn gate(&self, id: &str, number: u32) -> Result<RevisionGate> {
+        self.review_state(id)?
+            .gates
+            .into_iter()
+            .find(|g| g.revision == number)
+            .ok_or_else(|| StoreError::NotFound(format!("修订 {number}")))
+    }
+
+    /// 确认一个修订里复审覆盖不到或需人工看的改动。
+    pub fn confirm(
+        &mut self,
+        id: &str,
+        number: u32,
+        sha256: &str,
+        name: &str,
+        note: Option<&str>,
+    ) -> Result<Confirmation> {
+        let name = required(name, "确认人姓名")?;
+        let rev = self.current(id, number, sha256)?;
+        let gate = self.gate(id, number)?.gate;
+        if gate != SignGate::NeedsConfirmation {
+            return Err(StoreError::Conflict(format!(
+                "修订 {number} 不需要确认：{}",
+                gate_message(gate)
+            )));
+        }
+        let confirmation = Confirmation {
+            revision: number,
+            sha256: rev.file.sha256,
+            name,
+            confirmed_at: now()?,
+            note: note
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
+        };
+        let mut project = self.project(id)?;
+        let pages = self.pages(id)?;
+        for op in &mut project.route {
+            if matches!(op.state, WorkState::NeedsConfirmation { .. }) && has_pages(&pages, &op.id)
+            {
+                op.state = WorkState::ReadyForReview;
+            }
+        }
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO confirmations (project_id, revision, body) VALUES (?1, ?2, ?3)",
+            params![id, number, to_json(&confirmation)?],
+        )?;
+        save_project(&tx, &project)?;
+        tx.commit()?;
+        Ok(confirmation)
+    }
+
+    /// 在最新修订上署名。署名绑定文件摘要，是署名记录而非身份认证。
+    pub fn sign(
+        &mut self,
+        id: &str,
+        number: u32,
+        sha256: &str,
+        name: &str,
+        role: SignRole,
+    ) -> Result<Signature> {
+        let name = required(name, "署名人姓名")?;
+        let rev = self.current(id, number, sha256)?;
+        let gate = self.gate(id, number)?.gate;
+        if gate != SignGate::Ready {
+            return Err(StoreError::Conflict(format!(
+                "修订 {number} 不能署名：{}",
+                gate_message(gate)
+            )));
+        }
+        let taken: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT 1 FROM signatures WHERE project_id = ?1 AND revision = ?2 AND role = ?3",
+                params![id, number, role_key(role)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if taken.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "修订 {number} 已有{}署名",
+                role_label(role)
+            )));
+        }
+        let signature = Signature {
+            revision: number,
+            sha256: rev.file.sha256,
+            name,
+            role,
+            signed_at: now()?,
+        };
+        let mut project = self.project(id)?;
+        if role == SignRole::Approver {
+            let pages = self.pages(id)?;
+            for op in &mut project.route {
+                if has_pages(&pages, &op.id) {
+                    op.state = WorkState::Signed { revision: number };
+                }
+            }
+        }
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO signatures (project_id, revision, role, body) VALUES (?1, ?2, ?3, ?4)",
+            params![id, number, role_key(role), to_json(&signature)?],
+        )?;
+        save_project(&tx, &project)?;
+        tx.commit()?;
+        Ok(signature)
+    }
+}

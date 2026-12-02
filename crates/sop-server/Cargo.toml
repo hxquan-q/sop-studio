@@ -1,0 +1,27 @@
+[package]
+name = "sop-server"
+description = "本机 HTTP 接口：界面读写存储、生成与回收工作簿、确认和署名、处理修改建议，并托管界面文件。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+sop-store.workspace = true
+sop-agent.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+sop-writer.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints]
+workspace = true

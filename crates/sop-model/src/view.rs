@@ -1,0 +1,180 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::Source;
+
+/// 一张图的来源与用途。页面上的图通过视图找到它是怎么来的、能否重出。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct View {
+    pub id: String,
+    pub purpose: ViewPurpose,
+    pub source: ViewSource,
+    /// 坐标基准，局部坐标的配方使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_id: Option<String>,
+    /// 标注可以指向的三维点。
+    pub anchors: Vec<Anchor3d>,
+}
+
+/// 这张图要让操作员看清什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewPurpose {
+    /// 整机概览。
+    Overview,
+    /// 本工序装入零件的局部装配。
+    LocalAssembly,
+    /// 防止装反、装错的对照。
+    Foolproof,
+    /// 逐孔位的装配位置。
+    PerHole,
+    /// 接线。
+    Wiring,
+}
+
+/// 图的来源。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ViewSource {
+    /// 由三维模型按配方渲染，可重出。
+    Cad { recipe: CadRecipe },
+    /// 沿用历史文件中的图，缺少重出所需的参数。
+    Historical { asset: String, reason: String },
+    /// 由图卡模板填值生成，不经过三维模型。
+    FigureCard {
+        template: String,
+        values: BTreeMap<String, String>,
+    },
+    /// 固定插图，如工装照片。
+    FixedAsset { asset: String },
+}
+
+/// 从三维模型重出一张图所需的全部参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct CadRecipe {
+    /// 参与渲染的装配实例及其角色。
+    pub selectors: Vec<Selector>,
+    pub camera: Camera,
+    /// 输出图片的宽和高，单位像素。
+    pub resolution: [u32; 2],
+    /// 渲染后裁切的区域，单位像素。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<PixelRect>,
+    pub units: LengthUnit,
+    /// 这张图要表达的工艺意图，如“抽头片压在谐振柱底部”。
+    pub intent: String,
+    pub side: Side,
+    /// 已核对过这张图的依据。
+    pub verified: Vec<Source>,
+}
+
+/// 按装配实例路径选中的零件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Selector {
+    pub occurrence_path: String,
+    pub role: SelectorRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SelectorRole {
+    /// 本工序装入的零件，突出显示。
+    Focus,
+    /// 帮助定位的周边零件。
+    Context,
+    /// 遮挡视线、需要隐藏的零件。
+    Hidden,
+}
+
+/// 相机，坐标单位见配方的 `units`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Camera {
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    pub up: [f64; 3],
+    pub projection: Projection,
+    /// 正交投影时视口高度对应的长度；透视投影时是竖直视场角，单位度。
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum Projection {
+    Orthographic,
+    Perspective,
+}
+
+/// 图片上的矩形，单位像素，原点在左上角。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum LengthUnit {
+    Millimeter,
+    Inch,
+}
+
+/// 从产品的哪一面看。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum Side {
+    Front,
+    Back,
+    /// 双面工序，正反各出一张。
+    Both,
+}
+
+/// 三维锚点。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct Anchor3d {
+    pub id: String,
+    pub point: [f64; 3],
+    /// 锚点所在的装配实例。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_path: Option<String>,
+}
+
+/// 局部坐标基准面，用来对齐不同来源的模型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CoordinateDatum {
+    pub id: String,
+    /// 基准改动时递增，配方记录所用的版本。
+    pub version: u32,
+    pub name: String,
+    pub origin: [f64; 3],
+    /// 基准面的法向。
+    pub normal: [f64; 3],
+    pub basis: Source,
+}

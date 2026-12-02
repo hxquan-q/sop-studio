@@ -1,0 +1,27 @@
+[package]
+name = "sop-agent"
+description = "让 Rebon 针对一张工序页提出一条可拒绝的修改建议：整理页面事实、隔离启动 Rebon ACP、只放行只读查询工具、解析回复。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+sop-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+ts-rs.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time", "macros", "sync", "rt"] }
+
+[dev-dependencies]
+sop-writer.workspace = true
+tempfile.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time", "macros", "sync", "rt"] }
+
+[lints]
+workspace = true

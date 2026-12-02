@@ -1,0 +1,372 @@
+//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储导入、生成、回收、署名和启动服务。
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, SignRole, Verdict};
+use sop_server::{AgentConfig, DirAssets, WebAssets};
+use sop_store::Store;
+use sop_writer::{SourceBook, extract_template};
+
+#[derive(Parser)]
+#[command(name = "sop", version, about = "SOP Studio 命令行")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 版式模板
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
+    /// 不经存储，直接拿配方复审一个工作簿；有拦截项时退出码为 1
+    Audit {
+        /// 公司库 library.json
+        #[arg(long)]
+        library: PathBuf,
+        /// 存放工序页 *.json 的目录
+        #[arg(long)]
+        pages: PathBuf,
+        /// 要复审的工作簿
+        file: PathBuf,
+    },
+    /// 从导出目录导入公司库、项目、工序页、配图和已有修订
+    Import {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 导出目录
+        dir: PathBuf,
+        /// 项目已存在且内容不同时，以导入内容替换
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 按当前配方生成工作簿修订并复审
+    Generate {
+        #[command(flatten)]
+        store: StoreArg,
+        project: String,
+    },
+    /// 收回在 Excel 里改过的工作簿，存为新修订并复审
+    Upload {
+        #[command(flatten)]
+        store: StoreArg,
+        project: String,
+        file: PathBuf,
+    },
+    /// 列出各修订的复审结论和签核门禁
+    Review {
+        #[command(flatten)]
+        store: StoreArg,
+        project: String,
+    },
+    /// 以某个角色署名最新修订；须给出该修订文件的 SHA-256
+    Sign {
+        #[command(flatten)]
+        store: StoreArg,
+        project: String,
+        revision: u32,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum)]
+        role: Role,
+    },
+    /// 启动本机服务，界面和 /api 在同一端口
+    Serve {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 监听端口，只绑定 127.0.0.1
+        #[arg(long, default_value_t = 5180)]
+        port: u16,
+        /// 前端构建目录，例如 apps/web/dist；不给则只提供 /api
+        #[arg(long)]
+        web: Option<PathBuf>,
+        /// 已验证的 rebon.exe；与 --agent-profile 同时给出才启用 Agent 建议
+        #[arg(long, requires = "agent_profile")]
+        rebon: Option<PathBuf>,
+        /// Agent 专属档案目录，其中 rebon-config/config.json 配置模型提供方
+        #[arg(long, requires = "rebon")]
+        agent_profile: Option<PathBuf>,
+        /// Agent 一次提问的时限（秒）
+        #[arg(long, default_value_t = 180)]
+        agent_timeout: u64,
+    },
+    /// 供 Agent 调用的只读查询服务（MCP，经标准输入输出），由 serve 自动启动
+    #[command(hide = true)]
+    McpLookup {
+        /// 本次提问的事实文件
+        facts: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct StoreArg {
+    /// 本机存储目录（studio.sqlite 和不可变文件所在处）
+    #[arg(long = "store")]
+    path: PathBuf,
+}
+
+impl StoreArg {
+    fn open(&self) -> Result<Store, Box<dyn Error>> {
+        Ok(Store::open(&self.path)?)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Drafter,
+    Reviewer,
+    Rechecker,
+    Approver,
+}
+
+impl From<Role> for SignRole {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Drafter => SignRole::Drafter,
+            Role::Reviewer => SignRole::Reviewer,
+            Role::Rechecker => SignRole::Rechecker,
+            Role::Approver => SignRole::Approver,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TemplateCommand {
+    /// 从一本受控 SOP 的某张工序表抽出空白版式模板
+    Extract {
+        /// 受控 SOP 工作簿
+        #[arg(long)]
+        source: PathBuf,
+        /// 作为模板的工序表名
+        #[arg(long)]
+        sheet: String,
+        /// 公司库 library.json
+        #[arg(long)]
+        library: PathBuf,
+        /// 版式 ID
+        #[arg(long)]
+        layout: String,
+        /// 输出的模板文件
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("错误：{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
+    match cli.command {
+        Command::Template {
+            command:
+                TemplateCommand::Extract {
+                    source,
+                    sheet,
+                    library,
+                    layout,
+                    out,
+                },
+        } => {
+            let library: CompanyLibrary = read_json(&library)?;
+            let layout = library
+                .layouts
+                .iter()
+                .find(|l| l.id == layout)
+                .ok_or_else(|| format!("公司库里没有版式 {layout}"))?;
+            let book = SourceBook::open(&fs::read(&source)?)?;
+            let template = extract_template(&book, &sheet, layout)?;
+            let bytes = template.to_package("模板", layout)?.to_bytes()?;
+            if let Some(dir) = out.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(&out, bytes)?;
+            println!("已写出模板 {}", out.display());
+        }
+        Command::Audit {
+            library,
+            pages,
+            file,
+        } => {
+            let library: CompanyLibrary = read_json(&library)?;
+            let pages = read_pages(&pages)?;
+            let result = sop_audit::audit(&library, &pages, 0, &fs::read(&file)?)?;
+            print_audit(&result);
+            return Ok(if result.verdict == Verdict::Pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        Command::Import {
+            store,
+            dir,
+            replace,
+        } => {
+            let report = store.open()?.import(&dir, replace)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Generate { store, project } => {
+            let mut store = store.open()?;
+            let revision = store.generate(&project)?;
+            print_gate(&store, &project, revision.number)?;
+        }
+        Command::Upload {
+            store,
+            project,
+            file,
+        } => {
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("文件名无法识别")?
+                .to_owned();
+            let mut store = store.open()?;
+            let revision = store.upload(&project, &name, &fs::read(&file)?)?;
+            print_gate(&store, &project, revision.number)?;
+        }
+        Command::Review { store, project } => {
+            let state = store.open()?.review_state(&project)?;
+            for revision in &state.history.revisions {
+                let gate = state
+                    .gates
+                    .iter()
+                    .find(|g| g.revision == revision.number)
+                    .map(|g| format!("{:?}", g.gate))
+                    .unwrap_or_default();
+                println!(
+                    "修订 {}  {}  {}  门禁 {gate}",
+                    revision.number, revision.created_at, revision.file.sha256
+                );
+            }
+            for audit in &state.history.audits {
+                print_audit(audit);
+            }
+        }
+        Command::Sign {
+            store,
+            project,
+            revision,
+            sha256,
+            name,
+            role,
+        } => {
+            let signature = store
+                .open()?
+                .sign(&project, revision, &sha256, &name, role.into())?;
+            println!("{}", serde_json::to_string_pretty(&signature)?);
+        }
+        Command::Serve {
+            store,
+            port,
+            web,
+            rebon,
+            agent_profile,
+            agent_timeout,
+        } => {
+            let store = store.open()?;
+            let assets = web.map(|dir| Arc::new(DirAssets(dir)) as Arc<dyn WebAssets>);
+            let agent = match (rebon, agent_profile) {
+                (Some(rebon_exe), Some(profile_dir)) => Some(Arc::new(AgentConfig {
+                    rebon_exe,
+                    profile_dir,
+                    lookup_command: std::env::current_exe()?,
+                    lookup_args: vec!["mcp-lookup".to_owned()],
+                    timeout: Duration::from_secs(agent_timeout),
+                })),
+                _ => None,
+            };
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+                println!("SOP Studio 已启动：http://{}/", listener.local_addr()?);
+                sop_server::serve(listener, sop_server::router(store, assets, agent)).await
+            })?;
+        }
+        Command::McpLookup { facts } => {
+            let stdin = std::io::stdin().lock();
+            let stdout = std::io::stdout().lock();
+            sop_agent::serve_lookup(&facts, stdin, stdout)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
+    let text = fs::read_to_string(path).map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("{} 不是有效的 JSON：{e}", path.display()).into())
+}
+
+fn read_pages(dir: &Path) -> Result<Vec<Page>, Box<dyn Error>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    paths.sort();
+    paths.iter().map(|p| read_json(p)).collect()
+}
+
+fn print_gate(store: &Store, project: &str, number: u32) -> Result<(), Box<dyn Error>> {
+    let revision = store.revision(project, number)?;
+    let gate = store.gate(project, number)?;
+    println!(
+        "修订 {}  {}  门禁 {:?}",
+        revision.number, revision.file.sha256, gate.gate
+    );
+    for change in &gate.unchecked {
+        let line = match change {
+            FileChange::Field {
+                page_id,
+                field,
+                before,
+                after,
+                ..
+            } => format!("{page_id} {field:?}：「{before}」改为「{after}」，复审未覆盖"),
+            FileChange::FileOnly {
+                page_id,
+                description,
+            } => format!("{} {description}", page_id.as_deref().unwrap_or("-")),
+        };
+        println!("  [待确认] {line}");
+    }
+    let history = store.review(project)?;
+    if let Some(audit) = history.audits.iter().find(|a| a.revision == number) {
+        print_audit(audit);
+    }
+    Ok(())
+}
+
+fn print_audit(result: &AuditResult) {
+    println!("复审修订 {}：{:?}", result.revision, result.verdict);
+    for finding in &result.findings {
+        let level = match finding.severity {
+            Severity::Blocking => "拦截",
+            Severity::Review => "待看",
+        };
+        let page = finding.page_id.as_deref().unwrap_or("-");
+        let detail = match (&finding.expected, &finding.actual) {
+            (Some(e), Some(a)) => format!("（应为 {e}，文件为 {a}）"),
+            (Some(e), None) => format!("（应为 {e}）"),
+            (None, Some(a)) => format!("（文件为 {a}）"),
+            (None, None) => String::new(),
+        };
+        println!("  [{level}] {page} {}{detail}", finding.message);
+    }
+}

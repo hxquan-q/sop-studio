@@ -1,0 +1,21 @@
+[package]
+name = "sop-audit"
+description = "从最终 XLSX 独立读出事实，对照配方复审并计算修订差异；不依赖生成器。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sop-writer.workspace = true
+
+[lints]
+workspace = true
