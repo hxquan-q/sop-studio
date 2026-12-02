@@ -11,8 +11,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  web-orchestrator-compiler:
-    name: Web, orchestrator and compiler
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      # 前端类型由 Rust 契约生成，测试会重写 apps/web/src/model；有差异说明提交的类型过期。
+      - name: Generated TypeScript is current
+        run: |
+          git diff --exit-code -- apps/web/src/model
+          test -z "$(git status --porcelain -- apps/web/src/model)"
+
+  web:
+    name: Web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,64 +55,42 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Install JavaScript dependencies
-        run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: No product literals in code
+        run: pnpm check:literals
 
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
 
-      - name: Harness ratchets
-        run: python3 scripts/check_harness.py
-
-      - name: TypeScript typecheck
-        run: pnpm -r typecheck
-
-      - name: JavaScript unit and API tests
-        run: pnpm -r test
-
-      - name: Python compiler tests
-        run: uv run --project services/sop-compiler pytest
-
-      - name: Web production build
-        run: pnpm --filter @sop-studio/web build
-
-  rust-cleanroom:
-    name: Rust clean-room workspace
-    runs-on: ubuntu-latest
+  desktop:
+    name: Desktop shell
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache pinned SolidCraft source
-        uses: actions/cache@v4
+      - uses: pnpm/action-setup@v4
         with:
-          path: vendor/solidcraft
-          key: solidcraft-v0.44.1-e151d5ea6866fb055e011379153fb1cae0566f22
+          version: 12.21.0
+          run_install: false
 
-      - name: Bootstrap pinned SolidCraft
-        run: node scripts/bootstrap_solidcraft.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          targets: wasm32-unknown-unknown
-          components: clippy, rustfmt
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            vendor/solidcraft
+          workspaces: apps/desktop-tauri/src-tauri
 
-      - name: Test sandboxed SOP authoring plugin
-        run: cargo test -p sop-authoring
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @sop-studio/web build
 
-      - name: Check WASM viewport target
-        run: cargo check -p sop-viewport-web --target wasm32-unknown-unknown
-
-      - name: Verify clean-room brand split
-        run: python3 scripts/verify_brand_clean.py
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml --locked -- -D warnings

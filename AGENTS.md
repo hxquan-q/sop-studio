@@ -1,35 +1,41 @@
-# SOP Studio: Instructions for Coding Agents
+# SOP Studio 开发约定
 
-SOP Studio is an automated industrial SOP Work Instruction system built on a clean-room Web B/S architecture (same-source compatible with Tauri v2 offline desktop), powered by [tangency-labs/solidcraft](https://github.com/tangency-labs/solidcraft) `v0.44.1` and [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi) `>=1.0.0`.
-This file is a router: read the hard rules first, then load ONLY the spec and skill matching your active milestone in `feature_list.json`.
+SOP Studio 是通用的工业作业指导书（SOP）编制应用：导入受控 STEP、BOM 和工艺路线（可以只有工序名），生成可在 Excel 里自由编辑的作业指导书；文件交回后做差异、复审和署名。
 
-## Hard Rules (Enforced by `scripts/check_harness.py` & `CONSTRAINTS.md`)
+## 硬性规则
 
-1. **Zero GPL/LGPL/AGPL**: Never add, link, or read OpenCASCADE, FreeCAD, CadQuery, SolveSpace, or LibreCAD inside Rust/WASM crates (`cargo xtask licences --check`).
-2. **Clean-Room UI Split**: `apps/sop-viewport-web` must NEVER depend on `LICENSE-BRAND` crates (`ui-kit`, `look`, `theme`, `assets/branding`); link only `MIT OR Apache-2.0` core crates.
-3. **Minimal SolidCraft Delta**: Pin `vendor/solidcraft` at `v0.44.1` (`e151d5e`, `Rust 1.99.1`). Only add read-only `inspect.project_points` (`crates/solidcraft-sop-bridge`) and `apps/sop-viewport-web`; package step isolation and jig alignment as a sandboxed `craft:plugin@0.1.0` WASM plugin (`plugins/sop-authoring`).
-4. **Exact B-Rep Decisions**: Hole axes, mating planes, and camera ray occlusion MUST use exact B-Rep primitives (`body_topology` and `view.pick`), never display triangle meshes.
-5. **Verified Pi 1.0 Package**: Require `Node.js >= 22.19.0` and install `@earendil-works/pi-coding-agent` (`>=1.0.0`); NEVER install deprecated `@mariozechner/pi-coding-agent` (`0.73.1`).
-6. **Zero Arbitrary Shell in Runtime Workers**: Disable `bash`/`exec` tools on all runtime SOP workers; expose only allowlisted MCP tools (`--compact --param-check strict`) and embedded `skill_reference`.
-7. **Zero-History Step Slices**: LLM workers never read full BOMs or full STEP trees; spawn ephemeral 0-history workers conditioned solely on a validated `OperationSlice` (`< 6,000` input tokens) from `ProductGraph`.
-8. **Never Save Templates with `openpyxl`**: `openpyxl` strips all DrawingML shapes. Fill cells via `xltpl` and inject editable `<xdr:grpSp>` (`ellipse` + `wedgeRoundRectCallout`) into `xl/drawings/drawingN.xml` via `zipfile + lxml` with `0` leader-line crossings.
-9. **Same-Source Web + Tauri v2**: `apps/web` owns 100% of UI code via `RuntimeTransport`. In Tauri v2 (`apps/desktop-tauri`), JS uses `Command.sidecar("binaries/...")` while Rust uses bare filename `app.shell().sidecar("...")`.
-10. **Mandatory Human Release Gate**: Block final XLSX release (`HTTP 409`) whenever `quality_flags` is non-empty, `ambiguity_flag` is true, or any `★` critical station lacks engineer sign-off.
-11. **No Explanatory UI Scaffolding**: Do not add Alert/Modal/Tooltip-style explanatory components or browser `title` tooltips unless explicitly requested; functional errors/status use plain semantic elements.
-12. **Comment Discipline**: Code comments only explain complex algorithms or non-obvious correctness constraints; never narrate obvious code.
-13. **Field Metadata in Types**: Field notes belong in TypeScript interfaces or JSDoc, not statically rendered helper text in the UI.
+1. **程序里没有机型。** 仓库用到的两款产品只是开发样本：一款用于开发，另一款在程序冻结后导入，只许补数据。代码、测试和文档不出现机型号，`pnpm check:literals` 在 CI 中扫描。
+2. **生成与复审是两套代码。** 复审器从最终 XLSX 和受控输入重新计算，不读取生成器的中间结果或清单。
+3. **几何用精确 B-Rep。** 孔轴、配合面、遮挡和拾取都交给 SolidCraft，不从显示网格或位图反推。
+4. **Agent 只提建议。** Rebon 以 ACP 子进程运行，只挂应用自带的白名单 MCP 工具，不开 shell、不写文件。每条建议带出处，可以被拒绝。单工序切片少于 6000 token，不读整份 BOM 或整棵 STEP 树。
+5. **引擎版本钉死。** SolidCraft 和 Rebon 的版本、发行件与 SHA-256 记录在 `scripts/sidecars.json`，打包只用核对通过的文件。
+6. **许可。** 不引入 GPL、LGPL、AGPL 依赖，包括 OpenCASCADE、FreeCAD、CadQuery。
+7. **无 Python，无登录。** 存储用 SQLite 加不可变文件；修订文件写入后不再修改，署名绑定修订号与文件摘要。
+8. **放行门禁。** 存在未处理的冲突、待确认项，或关键工位缺少署名时，放行接口返回 HTTP 409。
+9. **真实资料不进仓库。** 受控原件、BOM、STEP 和人名只在本机。本地样本放 `apps/web/fixtures/`（已忽略），或用环境变量 `SOP_FIXTURE_DIR` 指向其他目录。
+10. **界面不加解释性文字。** 不写说明段落、提示气泡、装饰性编号；状态和错误用语义元素直接表达。
+11. **契约只有一处定义。** 数据类型在 `crates/sop-model` 定义，`apps/web/src/model` 由 `cargo test` 生成，不手改。字段含义写在 Rust 类型的文档注释里。
+12. **注释从简。** 只解释非显然的算法或正确性约束。
 
-## Task Routing Table (Read Before Coding)
+## 目录
 
-| Working On | Spec Contract to Read | Skill to Load |
-| :--- | :--- | :--- |
-| Monorepo, `RuntimeTransport`, workspace setup | `specs/01_monorepo_and_dual_mode.md` | — |
-| SolidCraft `v0.44.1`, `inspect.project_points`, WIT plugin, WASM viewport | `specs/02_solidcraft_v0441_delta_and_wasm.md` | `skills/sop-pose-and-jig/SKILL.md` |
-| BOM + Routing + AP242 STEP reconciliation, `ProductGraph`, Kahn+DfA sort | `specs/03_product_graph_and_bom_reconciler.md` | `skills/sop-bom-reconcile/SKILL.md` |
-| Pi 1.0 orchestrator, MCP pool, 6-view pose check, 4-gate guardrails | `specs/04_pi_sdk_orchestrator_and_guardrails.md` | `skills/sop-rf-torque-spec/SKILL.md` |
-| Dual-pass GPU+DXF render, 4-quadrant zero-crossing rails, OOXML ZIP injection | `specs/05_ooxml_compiler_and_callout_math.md` | `skills/sop-callout-layout/SKILL.md` |
-| React 19 + Univer + Konva 5-view UI, Tauri v2 sidecars, ECN diff rebuild | `specs/06_web_workbench_and_tauri_shell.md` | `skills/sop-ecndiff/SKILL.md` |
-| Rust SOP TUI agent-led pipeline, human acceptance, and headless scripts | `specs/07_tui_agent_led_pipeline.md` | — |
+| 路径 | 内容 |
+|---|---|
+| `crates/sop-model` | 数据契约：公司库、产品项目、页面、视图、状态、修订与署名 |
+| `apps/web` | 界面：项目、工序编审、签审三页 |
+| `apps/desktop-tauri` | Tauri v2 桌面外壳，承载 `apps/web` |
+| `scripts/` | 机型字面量扫描、引擎二进制打包 |
+| `docs/verification/` | 引擎实测与验收记录 |
 
-## Execution Loop
-Pick the first `"pending"` milestone in `feature_list.json` -> read its routed spec & skill -> write tests first -> implement -> run `verify_cmd` + `python3 scripts/check_harness.py` -> mark `"passed"` -> commit atomically.
+## 命令
+
+```powershell
+cargo test --workspace                     # 契约测试，并重新生成 apps/web/src/model
+cargo test -p sop-model --test fixtures -- --ignored   # 校验本地样本
+pnpm install
+pnpm --filter @sop-studio/web dev          # http://127.0.0.1:5179
+pnpm typecheck; pnpm test; pnpm build
+pnpm check:literals
+```
+
+提交前跑与改动相关的检查；改了 Rust 类型要连同生成的 TypeScript 一起提交。

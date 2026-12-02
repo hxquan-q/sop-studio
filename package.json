@@ -4,19 +4,17 @@
   "private": true,
   "packageManager": "pnpm@12.21.0",
   "engines": {
-    "node": ">=22.19.0",
-    "pnpm": ">=9.12.0"
+    "node": ">=22",
+    "pnpm": ">=10"
   },
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "build": "pnpm -r build",
-    "check:harness": "python3 scripts/check_harness.py",
-    "bootstrap:solidcraft": "node scripts/bootstrap_solidcraft.mjs"
+    "check:literals": "node scripts/check_no_product_literals.mjs",
+    "stage:sidecars": "node scripts/stage_sidecars.mjs"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2",
-    "postject": "1.0.0-alpha.6",
     "typescript": "^5.7.3"
   }
 }
