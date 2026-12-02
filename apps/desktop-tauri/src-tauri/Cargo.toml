@@ -1,18 +1,29 @@
 [package]
 name = "sop-studio-desktop"
 version = "0.1.0"
-description = "SOP Studio offline desktop shell"
+description = "SOP Studio 桌面外壳"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
+
+# 独立于根工作区：外壳依赖 Tauri 和 WebView，不进根工作区的检查。
+[workspace]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-shell = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rand = "0.8"
+sop-server = { path = "../../../crates/sop-server" }
+sop-store = { path = "../../../crates/sop-store" }
+sop-agent = { path = "../../../crates/sop-agent" }
+tokio = { version = "1.54.1", features = ["net"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

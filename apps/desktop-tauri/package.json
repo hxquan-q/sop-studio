@@ -4,17 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
-    "build": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.2.0",
-    "@tauri-apps/plugin-shell": "^2.2.0"
+    "tauri": "tauri"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.2.0",
-    "typescript": "^5.7.3",
-    "vitest": "^3.0.4"
+    "@tauri-apps/cli": "^2.2.0"
   }
 }
