@@ -1,0 +1,38 @@
+Scope: 3 of 4 workspace projects
+apps/desktop-tauri test$ vitest run --passWithNoTests
+services/orchestrator test$ vitest run
+apps/web test$ vitest run
+apps/desktop-tauri test: 
+apps/desktop-tauri test:  RUN  v3.2.7 D:/stp/sop-studio/apps/desktop-tauri
+apps/desktop-tauri test: 
+services/orchestrator test: 
+services/orchestrator test:  RUN  v3.2.7 D:/stp/sop-studio/services/orchestrator
+services/orchestrator test: 
+apps/desktop-tauri test: No test files found, exiting with code 0
+apps/desktop-tauri test: 
+apps/desktop-tauri test: include: **/*.{test,spec}.?(c|m)[jt]s?(x)
+apps/desktop-tauri test: exclude:  **/node_modules/**, **/dist/**, **/cypress/**, **/.{idea,git,cache,output,temp}/**, **/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*
+apps/desktop-tauri test: 
+apps/desktop-tauri test: Done
+apps/web test: 
+apps/web test:  RUN  v3.2.7 D:/stp/sop-studio/apps/web
+apps/web test: 
+apps/web test:  ✓ src/lib/callout.test.ts (4 tests) 5ms
+apps/web test:  ✓ src/lib/transport.test.ts (5 tests) 8ms
+apps/web test: 
+apps/web test:  Test Files  2 passed (2)
+apps/web test:       Tests  9 passed (9)
+apps/web test:    Start at  08:47:30
+apps/web test:    Duration  1.49s (transform 102ms, setup 0ms, collect 130ms, tests 13ms, environment 0ms, prepare 311ms)
+apps/web test: 
+apps/web test: Done
+services/orchestrator test:  ✓ tests/orchestrator.test.ts (10 tests) 1262ms
+services/orchestrator test:    ✓ M3: Pi 1.0 Zero-Context Worker, Pose Loop & 4-Gate PostGuardrail > caches validated step outputs by slice_sha256 and enforces HTTP 409 Release Gate until ★ sign-off  447ms
+services/orchestrator test:    ✓ Built-in step agent, per-operation chat & job persistence > streams generated instructions as SSE drafts and ends with the queued operations  451ms
+services/orchestrator test: 
+services/orchestrator test:  Test Files  1 passed (1)
+services/orchestrator test:       Tests  10 passed (10)
+services/orchestrator test:    Start at  08:47:30
+services/orchestrator test:    Duration  5.35s (transform 339ms, setup 0ms, collect 2.65s, tests 1.26s, environment 0ms, prepare 232ms)
+services/orchestrator test: 
+services/orchestrator test: Done

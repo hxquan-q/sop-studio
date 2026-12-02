@@ -2,11 +2,27 @@
 
 从 3D 模型（.stp）、工艺路线和生产 BOM 生成工位级作业指导书（SOP）：解析 → 逐工序智能体撰写 → 工程师审核签署 → 导出 xlsx。同一套前端代码支持浏览器与 Tauri v2 离线桌面两种运行方式。
 
+## 新版草稿工作台
+
+用 ZX-1149KM、ZX-1251KM 的受控基线核对工序，在助手里查询参数和检验要求，或提出标注重排。采纳提案后，可对照基线和新草稿，下载含可编辑标注的单页 XLSX。
+
+在 Studio 仓库根目录构建并启动（`D:\stp` 为已按[主仓开发指南](../docs/development.md)初始化、备齐两机型渲染缓存的 Harness 仓库）：
+
+```powershell
+pnpm -C apps/web exec vite build --config vite.studio-next.config.ts
+cargo run --locked --manifest-path crates/studio-core/Cargo.toml -- D:\stp
+```
+
+打开 <http://127.0.0.1:3792>，选择 `ZX-1149KM / A05`。点「重排当前工序标注」，确认变更范围后点「采纳重排」，再下载工序草稿。重排只移动标注框，沿用原图、零件锚点、标注文字和工艺值。
+
+草稿默认保存在 Harness 仓库的 `.scratch/studio-next/default/`。Harness 输入更新后，在启动命令末尾加一个新工作区名（例如 `december-build`），旧草稿仍保留。原工作区、审批和已发布文档仍由现有 Studio 管理。新版目前没有整本发布、CAD 重出图或模型接入。
+
 ## 组成
 
 | 目录 | 作用 |
 | --- | --- |
 | `apps/web` | React 19 工作台：导入、工步工作台、独立对话页、审核、工艺图、资产、设置 |
+| `crates/studio-core` | 新版工作台本机服务：受控资料索引、工序证据、提案和草稿修订 |
 | `apps/desktop-tauri` | Tauri v2 桌面壳，随机端口拉起 `sop-orchestrator` sidecar 并注入一次性 token |
 | `services/orchestrator` | 本地 HTTP 服务：导入流水线、工步生成、逐工序对话、签署、导出 |
 | `services/sop-compiler` | `sop_cli`，按模板渲染 SOP xlsx 并回填图片 |

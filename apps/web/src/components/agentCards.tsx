@@ -657,7 +657,7 @@ export function ReleaseCard({
   const blockers =
     outcome?.status === "blocked"
       ? outcome.blockers
-      : releasedOutcome
+      : releasedOutcome && canRelease
         ? []
         : job?.blockers ?? [];
 
@@ -722,7 +722,7 @@ export function ReleaseCard({
       <div className="agent-chat-card-actions">
         {releasedOutcome ? (
           <>
-            <Badge variant="success" icon={<CircleCheck size={14} />}>已放行</Badge>
+            <Badge variant="success" icon={<CircleCheck size={14} />}>{canRelease ? "已放行" : "上次已放行"}</Badge>
             <Button
               variant="outline"
               leadingIcon={<Download size={15} />}

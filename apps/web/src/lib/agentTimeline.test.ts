@@ -135,6 +135,15 @@ describe("buildTimeline", () => {
       "review_board",
     ]);
 
+    const failedJob = job([operation("OP10", "done"), operation("OP20", "failed")], ["OP20: agent generation failed"]);
+    const failed = buildTimeline(context({ job: failedJob }));
+    expect(failed.map((item) => item.id)).toEqual(["welcome", "generate_batch", "review_board"]);
+    const previouslyReleased = buildTimeline(context({
+      job: failedJob,
+      lastRelease: { status: "released", package: { job_id: failedJob.job_id } },
+    }));
+    expect(previouslyReleased.map((item) => item.id)).toContain("release_card");
+
     const readyForReview = buildTimeline(
       context({
         job: job([operation("OP10", "done"), operation("OP20", "done")], ["阻塞"]),

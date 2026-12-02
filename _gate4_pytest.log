@@ -1,0 +1,18 @@
+============================= test session starts =============================
+platform win32 -- Python 3.13.15, pytest-9.2.0, pluggy-1.7.0
+rootdir: D:\stp\sop-studio
+configfile: pytest.ini
+testpaths: services/sop-compiler/tests
+collected 9 items
+
+services\sop-compiler\tests\test_ecn_diff.py .                           [ 11%]
+services\sop-compiler\tests\test_ooxml_compiler.py ...                   [ 44%]
+services\sop-compiler\tests\test_reconcile_conservation.py .....         [100%]
+
+============================== warnings summary ===============================
+services/sop-compiler/tests/test_ooxml_compiler.py::test_dual_pass_300dpi_ezdxf_vector_compositor
+  D:\stp\sop-studio\services\sop-compiler\tests\test_ooxml_compiler.py:56: DeprecationWarning: Image.Image.getdata is deprecated and will be removed in Pillow 14 (2027-10-15). Use get_flattened_data instead.
+    pixels = list(comp_img.getdata())
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 9 passed, 1 warning in 17.97s ========================

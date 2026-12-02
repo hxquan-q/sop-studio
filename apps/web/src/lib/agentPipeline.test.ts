@@ -55,7 +55,7 @@ function ingest(overrides: Partial<IngestDetail> = {}): IngestDetail {
 function job(
   overrides: Omit<Partial<JobDetail>, "operations"> & {
     operations?: Array<{
-      generation?: { state: string };
+      generation?: NonNullable<JobDetail["operations"][number]["generation"]>;
       signoff?: { process_engineer?: string; quality_engineer?: string };
     }>;
   } = {},
@@ -207,6 +207,35 @@ describe("agent pipeline stage derivation", () => {
         }),
       ).agent_generate.state,
     ).toBe("running");
+  });
+
+  it("keeps a failed batch at generation until the failed operation is recovered", () => {
+    const signoff = { process_engineer: "PE", quality_engineer: "QE" };
+    const failed = { generation: { state: "failed" as const, error: "AGENT_TIMEOUT" }, signoff };
+    const done = { generation: { state: "done" as const }, signoff };
+    const failedJob = job({ operations: [done, failed] });
+    const stalled = deriveStages(context({ job: failedJob }));
+    expect(currentStage(stalled)).toBe("agent_generate");
+    expect(stalled.agent_generate).toEqual({ state: "failed", error: "AGENT_TIMEOUT" });
+    expect(stalled.human_review.state).toBe("pending");
+    expect(stalled.release.state).toBe("pending");
+    const previouslyReleased = deriveStages(context({
+      job: failedJob,
+      lastRelease: { status: "released", package: { job_id: failedJob.job_id } },
+    }));
+    expect(previouslyReleased.release.state).toBe("pending");
+
+    const retrying = deriveStages(context({
+      job: job({ operations: [failed, { generation: { state: "queued" } }] }),
+    }));
+    expect(retrying.agent_generate.state).toBe("running");
+    expect(retrying.human_review.state).toBe("pending");
+
+    const recovered = deriveStages(context({
+      job: job({ operations: [done, { generation: { state: "skipped" } }], blockers: ["OP20 未签署"] }),
+    }));
+    expect(recovered.agent_generate.state).toBe("done");
+    expect(currentStage(recovered)).toBe("human_review");
   });
 
   it("distinguishes BOM/routing failures from model failures", () => {

@@ -2,6 +2,8 @@ import type { StageId } from "./agentPipeline";
 
 export interface AgentCommandContext {
   stage: StageId;
+  generationFailed?: boolean;
+  hasReleasedPackage?: boolean;
   defaultJobId: string;
   signerReady: boolean;
   reviewOperations: Array<{ opCode: string; signed: boolean }>;
@@ -21,7 +23,7 @@ export type AgentCommand =
 
 const OP_CODE = "([A-Za-z]{1,4}\\d+[A-Za-z0-9.-]*)";
 
-function waitingFor(stage: StageId): string {
+function waitingFor({ stage, generationFailed }: AgentCommandContext): string {
   switch (stage) {
     case "import":
       return "我正在等待 STP、BOM 和工艺路线文件。";
@@ -32,7 +34,9 @@ function waitingFor(stage: StageId): string {
     case "human_confirm":
       return "我正在等待你确认物料分配并生成工序。";
     case "agent_generate":
-      return "Agent 正在逐工序生成作业内容。";
+      return generationFailed
+        ? "有工序生成失败，请在「逐工序生成」卡片中查看原因或重新生成。"
+        : "Agent 正在逐工序生成作业内容。";
     case "human_review":
       return "我正在等待你逐工序验收；可发送“修订 OPxx 内容”或“签署 OPxx”。";
     case "release":
@@ -44,8 +48,8 @@ function isAssignmentStage(stage: StageId) {
   return stage === "human_confirm";
 }
 
-function isReviewStage(stage: StageId) {
-  return stage === "human_review";
+function canReviewOperations({ stage, generationFailed }: AgentCommandContext) {
+  return stage === "human_review" || (stage === "agent_generate" && generationFailed === true);
 }
 
 function reply(text: string): AgentCommand {
@@ -61,22 +65,22 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
 
   if (/^(?:\/?新建(?:会话)?|\/?new)$/i.test(input)) return { type: "new" };
   if (/^(?:\/?全部采纳|\/?accept\s+all)$/i.test(input)) {
-    return isAssignmentStage(ctx.stage) ? { type: "accept_all" } : reply(waitingFor(ctx.stage));
+    return isAssignmentStage(ctx.stage) ? { type: "accept_all" } : reply(waitingFor(ctx));
   }
   if (/^(?:\/?全部拒绝|\/?reject\s+all)$/i.test(input)) {
-    return isAssignmentStage(ctx.stage) ? { type: "reject_all" } : reply(waitingFor(ctx.stage));
+    return isAssignmentStage(ctx.stage) ? { type: "reject_all" } : reply(waitingFor(ctx));
   }
 
   const confirmMatch = /^(?:\/?确认|\/?confirm)(?:\s+(.+))?$/i.exec(input);
   if (confirmMatch) {
-    if (!isAssignmentStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    if (!isAssignmentStage(ctx.stage)) return reply(waitingFor(ctx));
     const jobId = confirmMatch[1]?.trim() || ctx.defaultJobId.trim();
     return jobId ? { type: "confirm", jobId } : reply("请填写作业号后再确认。");
   }
 
   const signMatch = new RegExp(`^(?:\\/?签署|\\/?sign)\\s+${OP_CODE}$`, "i").exec(input);
   if (signMatch) {
-    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    if (!canReviewOperations(ctx)) return reply(waitingFor(ctx));
     const opCode = resolveOperation(signMatch[1]!, ctx);
     if (!opCode) return reply(`未找到工序 ${signMatch[1]}`);
     if (!ctx.signerReady) return reply("请先填写 PE 和 QE 签署人");
@@ -85,26 +89,26 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
 
   const adoptMatch = new RegExp(`^(?:\\/?采纳|\\/?adopt)\\s+${OP_CODE}$`, "i").exec(input);
   if (adoptMatch) {
-    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    if (!canReviewOperations(ctx)) return reply(waitingFor(ctx));
     const opCode = resolveOperation(adoptMatch[1]!, ctx);
     return opCode ? { type: "adopt", opCode } : reply(`未找到工序 ${adoptMatch[1]}`);
   }
 
   if (/^(?:\/?放行|\/?release)$/i.test(input)) {
-    return ctx.stage === "release" ? { type: "release" } : reply(waitingFor(ctx.stage));
+    return ctx.stage === "release" ? { type: "release" } : reply(waitingFor(ctx));
   }
 
   if (/^(?:\/?下载(?:\s+XLSX)?|\/?download(?:\s+XLSX)?)$/i.test(input)) {
-    return ctx.stage === "release" ? { type: "download" } : reply(waitingFor(ctx.stage));
+    return ctx.stage === "release" || ctx.hasReleasedPackage ? { type: "download" } : reply(waitingFor(ctx));
   }
 
   const explicitRevision = new RegExp(`^(?:\\/?修订|\\/?revise)\\s+${OP_CODE}\\s+(.+)$`, "i").exec(input);
   if (explicitRevision) {
-    if (!isReviewStage(ctx.stage)) return reply(waitingFor(ctx.stage));
+    if (!canReviewOperations(ctx)) return reply(waitingFor(ctx));
     const opCode = resolveOperation(explicitRevision[1]!, ctx);
     const revision = explicitRevision[2];
     if (!opCode) return reply(`未找到工序 ${explicitRevision[1]}`);
-    if (!revision) return reply(waitingFor(ctx.stage));
+    if (!revision) return reply(waitingFor(ctx));
     return {
       type: "revise",
       opCode,
@@ -112,7 +116,7 @@ export function parseCommand(text: string, ctx: AgentCommandContext): AgentComma
     };
   }
 
-  return reply(waitingFor(ctx.stage));
+  return reply(waitingFor(ctx));
 }
 
 const COMMAND_ARGUMENT = "[\\p{L}\\d][\\p{L}\\d._-]*";

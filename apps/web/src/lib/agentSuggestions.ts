@@ -26,7 +26,7 @@ export function deriveStageSuggestions(input: {
         { text: defaultJobId ? `确认 ${defaultJobId}` : "确认", action: "submit" },
       ];
     case "human_review": {
-      const unsigned = operations.filter((operation) => !isSigned(operation));
+      const unsigned = operations.filter((operation) => operation.generation?.state !== "failed" && !isSigned(operation));
       const next = unsigned.find((operation) => operation.slice.is_critical_star) ?? unsigned[0];
       const selected = operations.find((operation) => operation.slice.op_code === selectedOpCode);
       return [

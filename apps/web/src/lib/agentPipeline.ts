@@ -140,6 +140,10 @@ function failedParse(ingest: IngestDetail): StageStatus | null {
   return null;
 }
 
+export function hasReleasedPackage({ job, lastRelease }: Pick<PipelineContext, "job" | "lastRelease">): boolean {
+  return lastRelease?.status === "released" && lastRelease.package.job_id === job?.job_id;
+}
+
 export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus> {
   const jobLoaded = ctx.job !== null;
   const ingestId = ctx.ingestId ?? null;
@@ -158,6 +162,14 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
         operation.generation?.state === "queued" || operation.generation?.state === "running",
     ) ??
       false);
+  const failedGeneration = ctx.job?.operations.find(
+    (operation) => operation.generation?.state === "failed",
+  )?.generation;
+  const generationStage: StageStatus = generationRunning
+    ? { state: "running" }
+    : failedGeneration
+      ? { state: "failed", error: failedGeneration.error }
+      : { state: jobLoaded ? "done" : "pending" };
   const assignmentStage: StageStatus =
     jobLoaded && !ingest
       ? { state: "done" }
@@ -168,16 +180,14 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
           : ctx.suggestions !== null
             ? { state: "done" }
             : { state: "pending" };
+  const released = hasReleasedPackage(ctx);
   const reviewComplete =
-    (jobLoaded &&
-      ctx.lastRelease?.status === "released" &&
-      ctx.lastRelease.package.job_id === ctx.job?.job_id) ||
-    (jobLoaded &&
-      (ctx.job?.blockers.length ?? 0) === 0 &&
-      (ctx.job?.operations.every(
-        (operation) => Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer),
-      ) ??
-        false));
+    generationStage.state === "done" &&
+    (released ||
+      (ctx.job?.blockers.length === 0 &&
+        ctx.job.operations.every(
+          (operation) => Boolean(operation.signoff?.process_engineer && operation.signoff.quality_engineer),
+        )));
 
   const stages: Record<StageId, StageStatus> = {
     import: ctx.uploading
@@ -201,19 +211,15 @@ export function deriveStages(ctx: PipelineContext): Record<StageId, StageStatus>
         : assignmentStage.state === "done"
           ? { state: "awaiting_human" }
           : { state: "pending" },
-    agent_generate: generationRunning
-      ? { state: "running" }
-      : jobLoaded
-        ? { state: "done" }
-        : { state: "pending" },
-    human_review: !jobLoaded
+    agent_generate: generationStage,
+    human_review: generationStage.state !== "done"
       ? { state: "pending" }
       : reviewComplete
         ? { state: "done" }
         : { state: "awaiting_human" },
     release: !reviewComplete
       ? { state: "pending" }
-      : ctx.lastRelease?.status === "released" && ctx.lastRelease.package.job_id === ctx.job?.job_id
+      : released
         ? { state: "done" }
         : { state: "awaiting_human" },
   };

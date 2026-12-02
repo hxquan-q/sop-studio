@@ -20,6 +20,7 @@ import { hasInstructionStepMarkers, splitInstructionSteps } from "../lib/instruc
 import {
   currentStage,
   deriveStages,
+  hasReleasedPackage,
   mergeAcceptedAssignments,
   STAGE_LABEL,
   STAGE_ORDER,
@@ -723,7 +724,9 @@ export function AgentChatView() {
     [composerValue, caretPosition],
   );
   const stageSuggestions = deriveStageSuggestions({
-    stage: activeStage,
+    stage: activeStage === "agent_generate" && stages.agent_generate.state === "failed"
+      ? "human_review"
+      : activeStage,
     defaultJobId: confirmJobId.trim(),
     operations: job?.operations ?? [],
     selectedOpCode,
@@ -898,6 +901,8 @@ export function AgentChatView() {
     const stage = currentStage(currentStages);
     const command = parseCommand(value, {
       stage,
+      generationFailed: currentStages.agent_generate.state === "failed",
+      hasReleasedPackage: hasReleasedPackage(currentWorkbench),
       defaultJobId: confirmJobId.trim(),
       signerReady: Boolean(pipelineState.signer.pe.trim() && pipelineState.signer.qe.trim()),
       reviewOperations: currentWorkbench.job?.operations.map((operation) => ({

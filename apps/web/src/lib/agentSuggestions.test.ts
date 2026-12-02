@@ -76,6 +76,21 @@ describe("deriveStageSuggestions", () => {
     ]);
   });
 
+  it("does not suggest signing a failed operation but keeps its revision action", () => {
+    expect(deriveStageSuggestions({
+      stage: "human_review",
+      defaultJobId: "",
+      operations: [
+        { ...operation("A10", true), generation: { state: "failed" } },
+        { ...operation("A20", false), generation: { state: "done" } },
+      ],
+      selectedOpCode: "A10",
+    })).toEqual([
+      { text: "签署 A20", action: "submit" },
+      { text: "修订 A10", action: "fill" },
+    ]);
+  });
+
   it("falls back to the next unsigned non-critical operation and offers release actions", () => {
     expect(deriveStageSuggestions({
       stage: "human_review",

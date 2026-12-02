@@ -10,6 +10,7 @@ __pycache__/
 # Build & Rust artifacts
 target/
 dist/
+dist-next/
 *.tsbuildinfo
 *.wasm
 !plugins/sop-authoring/sop-authoring.wasm

@@ -90,6 +90,28 @@ describe("parseCommand", () => {
     expect(isExplicitCommand("放行")).toBe(true);
   });
 
+  it("explains a failed generation without blocking the existing repair commands", () => {
+    const failed = context("agent_generate", { generationFailed: true });
+    expect(parseCommand("放行", failed)).toEqual({
+      type: "reply",
+      text: "有工序生成失败，请在「逐工序生成」卡片中查看原因或重新生成。",
+    });
+    expect(parseCommand("修订 OP20 补充尺寸复核", failed)).toEqual({
+      type: "revise",
+      opCode: "OP20",
+      text: "补充尺寸复核",
+    });
+    expect(parseCommand("采纳 OP20", failed)).toEqual({ type: "adopt", opCode: "OP20" });
+    expect(parseCommand("签署 OP10", failed)).toEqual({ type: "sign", opCode: "OP10" });
+    const previouslyReleased = { ...failed, hasReleasedPackage: true };
+    expect(parseCommand("下载 XLSX", previouslyReleased)).toEqual({ type: "download" });
+    expect(parseCommand("放行", previouslyReleased)).toEqual(parseCommand("放行", failed));
+    expect(parseCommand("放行", context("agent_generate"))).toEqual({
+      type: "reply",
+      text: "Agent 正在逐工序生成作业内容。",
+    });
+  });
+
   it("answers with the current wait state for unrecognized or out-of-stage commands", () => {
     expect(parseCommand("全部采纳", context("agent_parse"))).toEqual({
       type: "reply",

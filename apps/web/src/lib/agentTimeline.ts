@@ -1,6 +1,6 @@
 import type { JobDetail } from "./api";
 import type { AgentRunTurn } from "./agentRun";
-import { currentStage, deriveStages, type PipelineContext, type StageId } from "./agentPipeline";
+import { currentStage, deriveStages, hasReleasedPackage, type PipelineContext, type StageId } from "./agentPipeline";
 
 export interface TranscriptEntry {
   id: string;
@@ -121,7 +121,7 @@ export function buildTimeline(ctx: TimelineContext): TimelineItem[] {
   if (ctx.job) {
     items.push(...generationItems(ctx.job), ...reviewItems(ctx.job));
     const activeStage = currentStage(deriveStages(ctx));
-    if (activeStage === "human_review" || canReleaseAtStage(activeStage)) {
+    if (activeStage === "human_review" || canReleaseAtStage(activeStage) || hasReleasedPackage(ctx)) {
       items.push({ id: "release_card", role: "agent", kind: "release_card" });
     }
   }
