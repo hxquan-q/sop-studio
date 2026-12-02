@@ -1,5 +1,0 @@
-/import "apps/sop-tui/e2e/fixtures/synthetic.step" "apps/sop-tui/e2e/fixtures/synthetic_bom.xls" "apps/sop-tui/e2e/fixtures/synthetic_routing.csv" SYN-TUI-001 v1
-/assign accept all
-/confirm SYN-TUI-002-v1
-/approve
-/release "apps/sop-tui/e2e/last_run.xlsx"

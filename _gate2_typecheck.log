@@ -1,6 +1,0 @@
-apps/desktop-tauri typecheck$ tsc --noEmit
-apps/web typecheck$ tsc --noEmit
-services/orchestrator typecheck$ tsc --noEmit
-apps/desktop-tauri typecheck: Done
-services/orchestrator typecheck: Done
-apps/web typecheck: Done
