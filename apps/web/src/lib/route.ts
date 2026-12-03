@@ -1,0 +1,41 @@
+import { useEffect, useState } from "react";
+
+export type Route =
+  | { page: "project" }
+  | { page: "operation"; operationId?: string }
+  | { page: "review"; revision?: number };
+
+export function parseRoute(hash: string): Route {
+  const [page, param] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (page === "operation") return { page: "operation", operationId: param || undefined };
+  if (page === "review") {
+    const revision = Number(param);
+    return { page: "review", revision: param && Number.isFinite(revision) ? revision : undefined };
+  }
+  return { page: "project" };
+}
+
+export function routeHref(route: Route): string {
+  switch (route.page) {
+    case "project":
+      return "#/project";
+    case "operation":
+      return route.operationId ? `#/operation/${encodeURIComponent(route.operationId)}` : "#/operation";
+    case "review":
+      return route.revision === undefined ? "#/review" : `#/review/${route.revision}`;
+  }
+}
+
+export function navigate(route: Route): void {
+  window.location.hash = routeHref(route);
+}
+
+export function useRoute(): Route {
+  const [route, setRoute] = useState(() => parseRoute(window.location.hash));
+  useEffect(() => {
+    const onChange = () => setRoute(parseRoute(window.location.hash));
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+  return route;
+}

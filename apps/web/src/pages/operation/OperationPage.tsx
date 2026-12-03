@@ -1,0 +1,190 @@
+import { EmptyState, Tabs } from "@raystack/apsara";
+import { FileText, Star } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { CompanyLibrary } from "../../model/CompanyLibrary";
+import type { FieldRef } from "../../model/FieldRef";
+import type { Finding } from "../../model/Finding";
+import type { Operation } from "../../model/Operation";
+import type { Page } from "../../model/Page";
+import type { Project } from "../../model/Project";
+import type { ReviewHistory } from "../../model/ReviewHistory";
+import { FieldList } from "../../components/FieldList";
+import { Section } from "../../components/Section";
+import { StateBadge, stateSummary } from "../../components/StateBadge";
+import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
+import { routeHref } from "../../lib/route";
+import { Inspector } from "./Inspector";
+import { OperationStatus } from "./OperationStatus";
+import { PreviewProvider } from "./preview";
+import { SheetPreview } from "./SheetPreview";
+
+type OperationPageProps = {
+  project: Project;
+  library: CompanyLibrary | null;
+  review: ReviewHistory | null;
+  pages: Page[];
+  operationId?: string;
+};
+
+/** 本页的发现：工序状态里的，加上最新修订审计中落在本页的，按编号去重。 */
+function pageFindings(operation: Operation, page: Page, review: ReviewHistory | null): Finding[] {
+  const fromState =
+    operation.state.kind === "conflict" || operation.state.kind === "needsConfirmation" ? operation.state.findings : [];
+  const latest = review?.audits.reduce<ReviewHistory["audits"][number] | undefined>(
+    (best, audit) => (!best || audit.revision > best.revision ? audit : best),
+    undefined,
+  );
+  const fromAudit = latest?.findings.filter((finding) => finding.pageId === page.id) ?? [];
+  const seen = new Set<string>();
+  return [...fromState, ...fromAudit].filter((finding) => {
+    if (seen.has(finding.id)) return false;
+    seen.add(finding.id);
+    return true;
+  });
+}
+
+function OperationList({ route, activeId, pageOps }: { route: Operation[]; activeId: string; pageOps: Set<string> }) {
+  const activeRef = useRef<HTMLAnchorElement>(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: mounted.current ? "nearest" : "center" });
+    mounted.current = true;
+  }, [activeId]);
+  return (
+    <nav className="op-list" aria-label="工序">
+      {route.map((operation) => {
+        const active = operation.id === activeId;
+        return (
+          <a
+            key={operation.id}
+            ref={active ? activeRef : undefined}
+            href={routeHref({ page: "operation", operationId: operation.id })}
+            className={active ? "op-item is-active" : "op-item"}
+            aria-current={active ? "page" : undefined}
+          >
+            <span className="op-item-line">
+              <code>{operation.code}</code>
+              {operation.keyStation && <Star className="op-star" size={12} aria-label="关键工位" />}
+              {pageOps.has(operation.id) && <FileText className="op-has-page" size={12} aria-label="有页面" />}
+              <StateBadge state={operation.state} />
+            </span>
+            <span className="op-item-name">{operation.name}</span>
+          </a>
+        );
+      })}
+    </nav>
+  );
+}
+
+function PageWorkspace({
+  operation,
+  page,
+  project,
+  library,
+  review,
+}: {
+  operation: Operation;
+  page: Page;
+  project: Project;
+  library: CompanyLibrary | null;
+  review: ReviewHistory | null;
+}) {
+  const [selected, setSelected] = useState<FieldRef | null>(null);
+  const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
+  const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <PreviewProvider value={{ selected, select: setSelected, flagged }}>
+      <div className="op-canvas">
+        <SheetPreview page={page} />
+      </div>
+      <aside className="op-side">
+        <Inspector page={page} project={project} library={library} findings={findings} selected={selected} onSelect={setSelected} />
+      </aside>
+    </PreviewProvider>
+  );
+}
+
+export function OperationPage({ project, library, review, pages, operationId }: OperationPageProps) {
+  const pagesByOperation = useMemo(() => {
+    const map = new Map<string, Page[]>();
+    pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
+    return map;
+  }, [pages]);
+  const fallback = project.route.find((operation) => pagesByOperation.has(operation.id)) ?? project.route[0];
+  const operation = project.route.find((item) => item.id === operationId) ?? fallback;
+  const [pageIndex, setPageIndex] = useState(0);
+  useEffect(() => setPageIndex(0), [operation?.id]);
+
+  if (!operation) {
+    return <EmptyState className="sop-empty" icon={<FileText size={28} />} heading="没有工序" />;
+  }
+  const operationPages = pagesByOperation.get(operation.id) ?? [];
+  const page = operationPages[pageIndex] ?? operationPages[0];
+  const sheets = project.book.filter((sheet) => sheet.operationId === operation.id);
+  const summary = stateSummary(operation.state);
+
+  return (
+    <div className="op-layout">
+      <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())} />
+      <div className="op-center">
+        <div className="op-toolbar">
+          <code className="op-code">{operation.code}</code>
+          <h1>{operation.name}</h1>
+          <StateBadge state={operation.state} />
+          {page && summary && <span className="op-summary">{summary}</span>}
+          <span className="op-toolbar-spacer" />
+          {operationPages.length > 1 ? (
+            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))} variant="segmented" size="small">
+              <Tabs.List>
+                {operationPages.map((item, index) => (
+                  <Tabs.Tab key={item.id} value={String(index)}>
+                    {item.sheetName}
+                  </Tabs.Tab>
+                ))}
+              </Tabs.List>
+            </Tabs>
+          ) : (
+            page && (
+              <span className="op-sheet">
+                {page.sheetName} · {page.document.page}/{page.document.pages}
+              </span>
+            )
+          )}
+        </div>
+        {page ? (
+          <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review} />
+        ) : (
+          <>
+            <div className="op-canvas">
+              <OperationStatus operation={operation} />
+            </div>
+            <aside className="op-side">
+              <div className="inspector">
+                <Section title="工序">
+                  <FieldList
+                    rows={[
+                      { label: "类别", value: operationKindLabels[operation.kind] },
+                      { label: "关键工位", value: operation.keyStation ? "是" : "否" },
+                      { label: "不投料", value: operation.noNewMaterial ? "是" : "否" },
+                      {
+                        label: "工作表",
+                        value: sheets.map((sheet) => `${sheet.sheetName}（${sheetKindLabels[sheet.kind]}）`).join("、"),
+                      },
+                    ]}
+                  />
+                </Section>
+              </div>
+            </aside>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
