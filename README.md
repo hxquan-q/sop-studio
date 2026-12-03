@@ -53,7 +53,7 @@ pnpm --filter @sop-studio/desktop-tauri tauri build
 |---|---|
 | 0 地基 | 引擎实测、三页样稿、数据契约 |
 | 1 一页走通 | 导入 → 出 Excel → 复审拦住红样本 → Excel 交回 → 署名；Agent 提一条可拒绝的建议 |
-| 2 对话派活 | 在 Studio 项目对话或自己的 Agent 里一句话派活，Agent 用 Studio 工具从导入做到复审，停在签署前；成品 SOP 一句话转成版式模板。见 [对话派活](docs/agent-chat.md) |
+| 2 对话派活 | 在 Studio 的对话框里一句话派活，内置 Agent 用 Studio 工具从导入做到复审，停在签署前；成品 SOP 一句话转成版式模板。见 [对话派活](docs/agent-chat.md) |
 | 3 一本做完 | 补齐封面、目录、流程图等非工序页，从 STEP、BOM 和薄路线起步做完整本，记录自动完成量和人工补充量 |
 | 4 换一款 | 程序冻结后导入另一款产品，只补数据；必须改程序的地方记为通用性缺陷 |
 
