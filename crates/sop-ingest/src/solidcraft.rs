@@ -70,6 +70,7 @@ impl SolidCraft {
     }
 
     fn command(&self) -> Command {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut cmd = Command::new(&self.exe);
         #[cfg(windows)]
         {
