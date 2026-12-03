@@ -114,6 +114,10 @@ pub enum FieldRef {
     History {
         index: u32,
     },
+    /// 整道工序，用于尚未成页的缺项，如工序缺料。
+    Operation {
+        operation_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -100,7 +100,7 @@ fn at_index<T>(list: &[T], index: usize, show: impl Fn(&T) -> String) -> Option<
 }
 
 /// 配方里某个字段的当前值，写法与复审从工作簿读回的一致。
-/// 可在末尾追加的空位返回空串；图片面板没有文字值，返回 `None`。
+/// 可在末尾追加的空位返回空串；图片面板和整道工序没有文字值，返回 `None`。
 pub fn field_value(page: &Page, target: &FieldRef, f: &TextFormats) -> Option<String> {
     match target {
         FieldRef::Header { field } => Some(match field {
@@ -144,7 +144,7 @@ pub fn field_value(page: &Page, target: &FieldRef, f: &TextFormats) -> Option<St
             .iter()
             .find(|c| &c.id == id)
             .map(|c| c.text.clone()),
-        FieldRef::Panel { .. } => None,
+        FieldRef::Panel { .. } | FieldRef::Operation { .. } => None,
         FieldRef::Document { field } => Some(field_text(
             page,
             f,
@@ -400,6 +400,11 @@ pub fn apply_value(page: &mut Page, target: &FieldRef, value: &str, f: &TextForm
         }
         FieldRef::Panel { .. } => {
             return Err(StoreError::Invalid("图片面板不能用文字修改".into()));
+        }
+        FieldRef::Operation { .. } => {
+            return Err(StoreError::Invalid(
+                "整道工序不是页面上的单个字段，不能用文字修改".into(),
+            ));
         }
         FieldRef::Document { field } => match field {
             DocumentField::Number => page.document.number = value.to_owned(),

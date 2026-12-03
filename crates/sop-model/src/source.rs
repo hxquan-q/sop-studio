@@ -23,6 +23,8 @@ pub enum SourceKind {
     ControlledSop,
     /// 生产 BOM。
     Bom,
+    /// 工艺路线表。
+    Routing,
     /// 三维模型中的实体或装配实例。
     Cad,
     /// 二维图纸，含 DXF。
