@@ -326,7 +326,9 @@ impl Store {
         for (field, before) in fields.into_iter().zip(previous) {
             let after = field_value(&page, &field, &layout.map.formats).unwrap_or_default();
             let before = before.unwrap_or_default();
-            if after != before {
+            // 防护勾选是裁定本身：即便与默认值相同也要留下工程师的记录。
+            let decision = matches!(field, FieldRef::Header { .. });
+            if decision || after != before {
                 page.overrides.push(FieldOverride {
                     after,
                     before,

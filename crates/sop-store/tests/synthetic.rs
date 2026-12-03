@@ -15,9 +15,8 @@ use serde_json::json;
 use sop_audit::{Workbook, read};
 use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
-    CompanyLibrary, DRAFT_LABEL, FieldOverride, FieldRef, FileChange, HeaderField, MaterialAttr,
-    OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source, SourceKind,
-    TextSection, Verdict, View, WorkState,
+    CompanyLibrary, DRAFT_LABEL, FieldRef, FileChange, MaterialAttr, OperationKind, Page, Project,
+    ProposalState, Quantity, SignGate, SignRole, TextSection, Verdict, View, WorkState,
 };
 use sop_store::{
     ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile, Store, StoreError,
@@ -201,7 +200,7 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
     project.route = route.operations;
     // 旧版本可能已把工序状态改为“可复审”，导入的类别缺项仍在。
     project.route[0].state = WorkState::ReadyForReview;
-    let mut project = store.create_project(
+    store.create_project(
         ProductDraft {
             project,
             bom: Vec::new(),
@@ -247,43 +246,22 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
     assert_ne!(stripped.number, rev.number);
     assert_draft(&mut store, &stripped)?;
 
-    let mut page = store.page(IMPORTED, "OP2")?;
-    let override_with = |field, after: &str| FieldOverride {
-        field,
-        before: "未勾选".into(),
-        after: after.into(),
-        basis: Source {
-            kind: SourceKind::Engineer,
-            reference: "工程师".into(),
-            note: Some("按工艺要求裁定".into()),
+    // HSF 与默认值同为未勾选，工程师在配方里确认后同样算已裁定。
+    store.save_recipe(
+        IMPORTED,
+        "OP2",
+        RecipeUpdate {
+            by: "工程师".into(),
+            basis: "按工艺要求裁定".into(),
+            kind: OperationKind::Other,
+            hsf: false,
+            esd: true,
+            no_new_material: true,
+            steps: vec!["检查支架固定".into()],
+            materials: Vec::new(),
+            parameters: Vec::new(),
         },
-        revision: 3,
-    };
-    page.steps.push("检查支架固定".into());
-    page.header.esd = true;
-    page.overrides.extend([
-        override_with(
-            FieldRef::Header {
-                field: HeaderField::Hsf,
-            },
-            "未勾选",
-        ),
-        override_with(
-            FieldRef::Header {
-                field: HeaderField::Esd,
-            },
-            "勾选",
-        ),
-        override_with(
-            FieldRef::Operation {
-                operation_id: "OP2".into(),
-            },
-            "Other / 无新增投料=true",
-        ),
-    ]);
-    project.route[0].kind = OperationKind::Other;
-    project.route[0].no_new_material = true;
-    store.put_project(&project, &[page])?;
+    )?;
     assert_draft(&mut store, &stripped)?;
 
     let complete = store.generate(IMPORTED)?;
