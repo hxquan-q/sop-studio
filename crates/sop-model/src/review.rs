@@ -48,6 +48,8 @@ pub enum SignGate {
     Ready,
     /// 审计需人工复核，或有审计未覆盖的改动，确认后才能签。
     NeedsConfirmation,
+    /// 仍是草稿，须补齐工序配方并交回完整文件，不能用差异确认放行。
+    Draft,
     /// 有阻断项，确认也不能放行。
     Blocked,
     /// 还没有审计结果。
@@ -152,6 +154,8 @@ pub struct AuditResult {
 #[ts(export)]
 pub enum Verdict {
     Pass,
+    /// 工作簿仍有草稿标识或结构性缺项。
+    Draft,
     /// 有与依据不符的内容，不能签核。
     Blocked,
     /// 有审计未覆盖的改动，须人工确认后才能签核。

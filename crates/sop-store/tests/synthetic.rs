@@ -12,18 +12,22 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
+use sop_audit::{Workbook, read};
+use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
-    CompanyLibrary, FieldRef, FileChange, MaterialAttr, Page, Project, ProposalState, Quantity,
-    SignGate, SignRole, TextSection, WorkState,
+    CompanyLibrary, DRAFT_LABEL, FieldOverride, FieldRef, FileChange, HeaderField, MaterialAttr,
+    OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source, SourceKind,
+    TextSection, Verdict, WorkState,
 };
 use sop_store::{ProjectImport, ProposalDraft, Store, StoreError};
-use sop_writer::{BookSheetInput, DirMedia, write_book};
+use sop_writer::{BookSheetInput, DirMedia, Package, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 const ID: &str = "demo";
+const IMPORTED: &str = "new-project";
 
 fn library() -> Result<CompanyLibrary, Box<dyn Error>> {
     let mut lib: CompanyLibrary = serde_json::from_value(json!({
@@ -178,6 +182,186 @@ fn text_change_needs_confirmation_before_signing() -> TestResult {
     assert_eq!(op_state(&store)?, WorkState::ReadyForReview);
     store.sign(ID, 2, &sha, "审核人", SignRole::Reviewer)?;
     assert!(is_conflict(store.confirm(ID, 2, &sha, "工艺员", None)));
+    Ok(())
+}
+
+#[test]
+fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state() -> TestResult {
+    let (dir, mut store) = store()?;
+    let route = dir.path().join("route.csv");
+    fs::write(&route, "工序号,工序名称\nOP2,装配支架\n")?;
+    let route = read_route(&route)?;
+    let mut project = project()?;
+    project.id = IMPORTED.into();
+    project.route = route.operations;
+    // 旧版本可能已把工序状态改为“可复审”，导入的类别缺项仍在。
+    project.route[0].state = WorkState::ReadyForReview;
+    let mut project = store.create_project(
+        ProductDraft {
+            project,
+            bom: Vec::new(),
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: route.findings,
+        },
+        &[],
+    )?;
+
+    let rev = store.generate(IMPORTED)?;
+    let (_, bytes) = store.revision_bytes(IMPORTED, rev.number)?;
+    let sheet = Workbook::open(&bytes)?.sheet("OP2")?;
+    let cell = sop_audit::cellref::CellRef::parse("B2")?;
+    assert_eq!(read::cell(&sheet, cell), format!("{DRAFT_LABEL}装配支架"));
+    for cb in layout()?.map.checkboxes {
+        assert_eq!(read::checkbox(&sheet, &cb).as_deref(), Some("未勾选"));
+    }
+    assert_draft(&mut store, &rev)?;
+    let findings = &store.review(IMPORTED)?.audits[0].findings;
+    for id in [
+        "operation:OP2:kind",
+        "operation:OP2:materials",
+        "OP2:draft:steps",
+        "OP2:draft:hsf",
+        "OP2:draft:esd",
+        "OP2:draft:marker",
+    ] {
+        assert!(findings.iter().any(|f| f.id == id), "缺少发现 {id}");
+    }
+
+    let mut pkg = Package::from_bytes(&bytes)?;
+    let sheet_path = "xl/worksheets/sheet1.xml";
+    pkg.set(
+        sheet_path,
+        pkg.text(sheet_path)?.replace(DRAFT_LABEL, "").into_bytes(),
+    );
+    let stripped = store.upload(IMPORTED, "删除草稿标识.xlsx", &pkg.to_bytes()?)?;
+    assert_ne!(stripped.number, rev.number);
+    assert_draft(&mut store, &stripped)?;
+
+    let mut page = store.page(IMPORTED, "OP2")?;
+    let override_with = |field, after: &str| FieldOverride {
+        field,
+        before: "未勾选".into(),
+        after: after.into(),
+        basis: Source {
+            kind: SourceKind::Engineer,
+            reference: "工程师".into(),
+            note: Some("按工艺要求裁定".into()),
+        },
+        revision: 3,
+    };
+    page.steps.push("检查支架固定".into());
+    page.header.esd = true;
+    page.overrides.extend([
+        override_with(
+            FieldRef::Header {
+                field: HeaderField::Hsf,
+            },
+            "未勾选",
+        ),
+        override_with(
+            FieldRef::Header {
+                field: HeaderField::Esd,
+            },
+            "勾选",
+        ),
+        override_with(
+            FieldRef::Operation {
+                operation_id: "OP2".into(),
+            },
+            "Other / 无新增投料=true",
+        ),
+    ]);
+    project.route[0].kind = OperationKind::Other;
+    project.route[0].no_new_material = true;
+    store.put_project(&project, &[page])?;
+    assert_draft(&mut store, &stripped)?;
+
+    let complete = store.generate(IMPORTED)?;
+    let (_, bytes) = store.revision_bytes(IMPORTED, complete.number)?;
+    let sheet = Workbook::open(&bytes)?.sheet("OP2")?;
+    assert_eq!(read::cell(&sheet, cell), "装配支架");
+    let checkboxes = layout()?.map.checkboxes;
+    assert_eq!(
+        read::checkbox(&sheet, &checkboxes[0]).as_deref(),
+        Some("未勾选")
+    );
+    assert_eq!(
+        read::checkbox(&sheet, &checkboxes[1]).as_deref(),
+        Some("勾选")
+    );
+    assert_eq!(store.gate(IMPORTED, complete.number)?.gate, SignGate::Ready);
+
+    // 配方完整也不能放行带草稿标识的文件。
+    let mut marked = Package::from_bytes(&bytes)?;
+    marked.set(
+        sheet_path,
+        marked
+            .text(sheet_path)?
+            .replace(">装配支架</t>", &format!(">{DRAFT_LABEL}装配支架</t>"))
+            .into_bytes(),
+    );
+    let returned = store.upload(IMPORTED, "仍是草稿.xlsx", &marked.to_bytes()?)?;
+    assert_ne!(returned.number, stripped.number);
+    assert_draft(&mut store, &returned)?;
+    let current = store.review(IMPORTED)?;
+    let findings = &current.audits.last().ok_or("找不到复审")?.findings;
+    assert!(findings.iter().any(|f| f.id == "OP2:draft:marker"));
+    assert!(!findings.iter().any(|f| f.id == "operation:OP2:kind"));
+
+    let mut edited = Package::from_bytes(&bytes)?;
+    let mut sheet = sop_writer::sheet::SheetXml::parse(&edited.text(sheet_path)?)?;
+    let h1 = sop_writer::CellRef::parse("H1")?;
+    sheet.set_text(h1, sheet.style(h1), "补充固定标题");
+    edited.set(sheet_path, sheet.to_xml().into_bytes());
+    let edited = store.upload(IMPORTED, "普通文件改动.xlsx", &edited.to_bytes()?)?;
+    let gate = store.gate(IMPORTED, edited.number)?;
+    assert_eq!(gate.gate, SignGate::NeedsConfirmation);
+    assert!(
+        gate.unchecked
+            .iter()
+            .any(|change| matches!(change, FileChange::FileOnly { .. }))
+    );
+    store.confirm(IMPORTED, edited.number, &edited.file.sha256, "审核人", None)?;
+    store.sign(
+        IMPORTED,
+        edited.number,
+        &edited.file.sha256,
+        "审核人",
+        SignRole::Reviewer,
+    )?;
+    Ok(())
+}
+
+fn assert_draft(store: &mut Store, rev: &sop_model::Revision) -> TestResult {
+    let review = store.review_state(IMPORTED)?;
+    assert_eq!(
+        review.gates.last().ok_or("找不到门禁")?.gate,
+        SignGate::Draft
+    );
+    assert_eq!(
+        review.history.audits.last().ok_or("找不到复审")?.verdict,
+        Verdict::Draft
+    );
+    assert!(is_conflict(store.confirm(
+        IMPORTED,
+        rev.number,
+        &rev.file.sha256,
+        "审核人",
+        None
+    )));
+    assert!(is_conflict(store.sign(
+        IMPORTED,
+        rev.number,
+        &rev.file.sha256,
+        "审核人",
+        SignRole::Reviewer
+    )));
+    assert!(review.history.confirmations.is_empty());
+    assert!(review.history.signatures.is_empty());
     Ok(())
 }
 

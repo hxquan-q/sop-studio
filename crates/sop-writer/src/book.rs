@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sop_model::{
-    HeaderFlag, Layout, MaterialRole, Page, Quantity, SheetField, TableColumn, TableMap,
-    TextFormats,
+    DRAFT_LABEL, HeaderFlag, Layout, MaterialRole, Page, Quantity, SheetField, TableColumn,
+    TableMap, TextFormats,
 };
 
 use crate::cellref::{self, CellRef};
@@ -52,6 +52,17 @@ pub fn write_book(
     sheets: &[BookSheetInput<'_>],
     media: &dyn MediaSource,
 ) -> Result<Package> {
+    write_book_with_drafts(template, layout, sheets, media, &BTreeSet::new())
+}
+
+/// 草稿页在印刷区内的工序名称格显示标识；未裁定的防护选项均不勾选。
+pub fn write_book_with_drafts(
+    template: &Template,
+    layout: &Layout,
+    sheets: &[BookSheetInput<'_>],
+    media: &dyn MediaSource,
+    drafts: &BTreeSet<&str>,
+) -> Result<Package> {
     let grid = Grid::new(&layout.map.grid)?;
     let managed = template::managed_cells(&layout.map)?;
     let (template_images, mut files) = template.media();
@@ -66,7 +77,8 @@ pub fn write_book(
                 page.id, page.layout_id, layout.id
             )));
         }
-        let values = page_values(page, layout)?;
+        let draft = drafts.contains(page.id.as_str());
+        let values = page_values(page, layout, draft)?;
         let mut sheet = template.sheet.clone();
         for &cell in &managed {
             let style = template.sheet.style(cell);
@@ -84,7 +96,8 @@ pub fn write_book(
                     a.name.starts_with(PANEL_PREFIX) || a.name.starts_with(CALLOUT_PREFIX)
                 })?;
                 for cb in &layout.map.checkboxes {
-                    let on = flag(page, cb.flag) == cb.value;
+                    let on = (!draft || page.protection_decided(cb.flag))
+                        && flag(page, cb.flag) == cb.value;
                     d.set_fill(
                         &cb.shape,
                         if on {
@@ -163,7 +176,7 @@ pub fn write_book(
 
         out.push(OutSheet {
             name: page.sheet_name.clone(),
-            hidden: input.hidden,
+            hidden: input.hidden && !draft,
             xml: sheet.to_xml(),
             drawing,
         });
@@ -187,11 +200,14 @@ fn flag(page: &Page, f: HeaderFlag) -> bool {
 }
 
 /// 一页里每个受管格应写的值。
-fn page_values(page: &Page, layout: &Layout) -> Result<BTreeMap<CellRef, Value>> {
+fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<CellRef, Value>> {
     let f = &layout.map.formats;
     let mut values = BTreeMap::new();
     for cf in &layout.map.fields {
-        let text = field_text(page, f, cf.field);
+        let mut text = field_text(page, f, cf.field);
+        if draft && cf.field == SheetField::OperationName {
+            text.insert_str(0, DRAFT_LABEL);
+        }
         values.insert(CellRef::parse(&cf.cell)?, Value::Text(text));
     }
 

@@ -2,11 +2,12 @@
 
 use sop_model::{
     AuditResult, CompanyLibrary, DocumentField, FieldRef, Finding, HeaderField, HeaderFlag, Layout,
-    MaterialAttr, Page, Severity, SheetField, SignRole, Source, SourceKind, TableColumn,
+    MaterialAttr, Page, Project, Severity, SheetField, SignRole, Source, SourceKind, TableColumn,
     TextSection, Verdict,
 };
 
 use crate::cellref::CellRef;
+use crate::draft;
 use crate::error::{AuditError, Result};
 use crate::expect::{self, field_cell, field_text};
 use crate::read::{self, Row};
@@ -22,8 +23,32 @@ pub fn audit(
     revision: u32,
     bytes: &[u8],
 ) -> Result<AuditResult> {
+    audit_book(library, pages, revision, bytes, false, Vec::new())
+}
+
+/// 复审由真实资料导入的项目；草稿标识和配方缺项任何一项存在都不能签署。
+pub fn audit_ingested(
+    library: &CompanyLibrary,
+    project: &Project,
+    pages: &[Page],
+    imported: &[Finding],
+    revision: u32,
+    bytes: &[u8],
+) -> Result<AuditResult> {
+    let findings = draft::recipe_draft_findings(project, pages, imported);
+    audit_book(library, pages, revision, bytes, true, findings)
+}
+
+fn audit_book(
+    library: &CompanyLibrary,
+    pages: &[Page],
+    revision: u32,
+    bytes: &[u8],
+    ingested: bool,
+    mut findings: Vec<Finding>,
+) -> Result<AuditResult> {
     let book = Workbook::open(bytes)?;
-    let mut findings = Vec::new();
+    let mut draft = !findings.is_empty();
     for page in pages {
         let layout = layout(library, &page.layout_id)?;
         if !book.has_sheet(&page.sheet_name) {
@@ -42,11 +67,18 @@ pub fn audit(
             continue;
         }
         let sheet = book.sheet(&page.sheet_name)?;
-        findings.extend(audit_page(layout, page, &sheet)?);
+        let sheet_drafts = draft::sheet_findings(layout, page, &sheet, ingested)?;
+        draft |= !sheet_drafts.is_empty();
+        findings.extend(sheet_drafts);
+        findings.extend(check_page(layout, page, &sheet, ingested)?);
     }
     Ok(AuditResult {
         revision,
-        verdict: verdict(&findings),
+        verdict: if draft {
+            Verdict::Draft
+        } else {
+            verdict(&findings)
+        },
         findings,
     })
 }
@@ -72,6 +104,12 @@ pub(crate) fn layout<'a>(library: &'a CompanyLibrary, id: &str) -> Result<&'a La
 
 /// 复审一张工序页。
 pub fn audit_page(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Finding>> {
+    let mut findings = draft::sheet_findings(layout, page, sheet, false)?;
+    findings.extend(check_page(layout, page, sheet, false)?);
+    Ok(findings)
+}
+
+fn check_page(layout: &Layout, page: &Page, sheet: &Sheet, ingested: bool) -> Result<Vec<Finding>> {
     let mut check = Check {
         layout,
         page,
@@ -83,7 +121,7 @@ pub fn audit_page(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Fin
     check.text()?;
     check.parameters()?;
     check.tools()?;
-    check.checkboxes();
+    check.checkboxes(ingested);
     check.panels();
     check.callouts();
     check.document()?;
@@ -150,7 +188,7 @@ impl Check<'_> {
             (
                 at,
                 field_text(self.page, self.formats(), field),
-                read::cell(self.sheet, at).to_owned(),
+                read::field(self.sheet, at, field).to_owned(),
             )
         }))
     }
@@ -390,9 +428,10 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn checkboxes(&mut self) {
+    fn checkboxes(&mut self, ingested: bool) {
         for cb in &self.layout.map.checkboxes {
-            let want = read::checked_text(flag(self.page, cb.flag) == cb.value);
+            let decided = !ingested || self.page.protection_decided(cb.flag);
+            let want = read::checked_text(decided && flag(self.page, cb.flag) == cb.value);
             let got = read::checkbox(self.sheet, cb).unwrap_or_default();
             if want != got {
                 self.push(Issue {

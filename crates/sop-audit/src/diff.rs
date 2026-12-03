@@ -106,7 +106,7 @@ fn facts(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Fact>> {
         if let Some(at) = field_cell(layout, sheet_field)? {
             out.push(Fact {
                 field: target,
-                value: read::cell(sheet, at).trim().to_owned(),
+                value: read::field(sheet, at, sheet_field).trim().to_owned(),
                 cell: Some(at),
             });
         }

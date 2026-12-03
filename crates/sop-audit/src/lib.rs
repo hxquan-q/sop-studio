@@ -3,6 +3,7 @@
 pub mod cellref;
 mod diff;
 pub mod dom;
+mod draft;
 mod error;
 pub mod expect;
 pub mod read;
@@ -10,6 +11,7 @@ mod rules;
 pub mod workbook;
 
 pub use diff::diff;
+pub use draft::recipe_draft_findings;
 pub use error::{AuditError, Result};
-pub use rules::{audit, audit_page, history_text, tool_text, verdict};
+pub use rules::{audit, audit_ingested, audit_page, history_text, tool_text, verdict};
 pub use workbook::{Sheet, Workbook};

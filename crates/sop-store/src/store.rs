@@ -308,7 +308,8 @@ impl Store {
 
     /// 复审记录加上每个修订能否署名。
     pub fn review_state(&self, id: &str) -> Result<ReviewState> {
-        let history = self.review(id)?;
+        let mut history = self.review(id)?;
+        self.refresh_draft_gate(id, &mut history)?;
         let gates = gates(&history);
         Ok(ReviewState { history, gates })
     }

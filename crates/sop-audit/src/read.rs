@@ -1,6 +1,6 @@
 //! 从读出的工作表里取配方关心的实际内容。复审和差异计算共用这一套读法。
 
-use sop_model::{CheckboxMap, Page, TableColumn, TableMap, TextFormats};
+use sop_model::{CheckboxMap, DRAFT_LABEL, Page, SheetField, TableColumn, TableMap, TextFormats};
 
 use crate::cellref::CellRef;
 use crate::error::Result;
@@ -15,6 +15,16 @@ const DEFAULT_ADJ2: i64 = 62_500;
 /// 单元格文字，空格返回空串。
 pub fn cell(sheet: &Sheet, at: CellRef) -> &str {
     sheet.cells.get(&at).map(String::as_str).unwrap_or_default()
+}
+
+/// 草稿前缀是文件状态，不属于工序名称。
+pub(crate) fn field(sheet: &Sheet, at: CellRef, field: SheetField) -> &str {
+    let text = cell(sheet, at);
+    if field == SheetField::OperationName {
+        text.trim_start().strip_prefix(DRAFT_LABEL).unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 /// 表格的一行实际内容。

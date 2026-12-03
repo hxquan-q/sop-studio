@@ -1,5 +1,6 @@
 //! 修订的登记、生成、Excel 回收、确认和署名，以及每个修订能否署名的判定。
 
+use std::collections::BTreeSet;
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
@@ -7,8 +8,10 @@ use sop_model::{
     Confirmation, FieldRef, FileChange, Finding, Operation, Page, Project, ReviewHistory, Revision,
     RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict, WorkState,
 };
-use sop_writer::{BookSheetInput, DirMedia, Template, write_book};
+use sop_writer::book::write_book_with_drafts;
+use sop_writer::{BookSheetInput, DirMedia, Template};
 
+use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
@@ -38,6 +41,7 @@ pub fn gates(history: &ReviewHistory) -> Vec<RevisionGate> {
                 .any(|c| c.revision == rev.number && c.sha256 == rev.file.sha256);
             let gate = match history.audits.iter().find(|a| a.revision == rev.number) {
                 None => SignGate::Unaudited,
+                Some(a) if a.verdict == Verdict::Draft => SignGate::Draft,
                 Some(a) if a.verdict == Verdict::Blocked => SignGate::Blocked,
                 Some(a) if a.verdict == Verdict::NeedsReview || !unchecked.is_empty() => {
                     if confirmed {
@@ -61,6 +65,7 @@ fn gate_message(gate: SignGate) -> &'static str {
     match gate {
         SignGate::Ready => "可以署名",
         SignGate::NeedsConfirmation => "有待确认的改动，须先确认",
+        SignGate::Draft => "工作簿仍为草稿，请补齐工序配方并提交完整文件",
         SignGate::Blocked => "复审未通过",
         SignGate::Unaudited => "尚未复审",
     }
@@ -177,6 +182,63 @@ fn required(value: &str, what: &str) -> Result<String> {
 }
 
 impl Store {
+    fn review_ingest(&self, id: &str) -> Result<Option<IngestRecord>> {
+        match self.ingest_record(id) {
+            Ok(record) => Ok(Some(record)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 只更新可操作的最新修订视图；历史审计和既有签字记录原样保留。
+    pub(crate) fn refresh_draft_gate(&self, id: &str, history: &mut ReviewHistory) -> Result<()> {
+        let Some(latest) = history.revisions.last() else {
+            return Ok(());
+        };
+        let Some(audit) = history
+            .audits
+            .iter_mut()
+            .find(|a| a.revision == latest.number)
+        else {
+            return Ok(());
+        };
+        if audit.verdict == Verdict::Draft {
+            return Ok(());
+        }
+        let Some(ingest) = self.review_ingest(id)? else {
+            return Ok(());
+        };
+        let pages = self.pages(id)?;
+        let project = self.project(id)?;
+        let drafts = sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings);
+        if !drafts.is_empty() {
+            audit.verdict = Verdict::Draft;
+            audit.findings.retain(|f| {
+                !drafts
+                    .iter()
+                    .any(|d| d.id == f.id && d.page_id == f.page_id)
+            });
+            audit.findings.extend(drafts);
+        } else {
+            // 配方补齐也不能沿用旧文件的放行判定，例如原文件按默认“无”出表，
+            // 而工程师后来裁定为“有”。
+            let path = self.project_file(id, &latest.file.path)?;
+            let bytes = fs::read(&path).map_err(io_at(&path))?;
+            let fresh = sop_audit::audit_ingested(
+                &self.library()?,
+                &project,
+                &pages,
+                &ingest.findings,
+                latest.number,
+                &bytes,
+            )?;
+            if fresh.verdict != Verdict::Pass {
+                *audit = fresh;
+            }
+        }
+        Ok(())
+    }
+
     /// 登记一个新修订：先对文件复审、与上一修订比差异，都成功后才存文件和记录。
     /// 与最新修订字节相同时不新建，直接返回最新修订。
     pub(crate) fn add_revision(
@@ -194,9 +256,16 @@ impl Store {
         let library = self.library()?;
         let pages = self.pages(id)?;
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
-        let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
-        audit.findings.extend(route_findings(&project, &pages));
-        audit.verdict = sop_audit::verdict(&audit.findings);
+        let audit = if let Some(ingest) = self.review_ingest(id)? {
+            sop_audit::audit_ingested(&library, &project, &pages, &ingest.findings, number, bytes)?
+        } else {
+            let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
+            audit.findings.extend(route_findings(&project, &pages));
+            if audit.verdict != Verdict::Draft {
+                audit.verdict = sop_audit::verdict(&audit.findings);
+            }
+            audit
+        };
         let diff = match &latest {
             Some(parent) => {
                 let (_, before) = self.revision_bytes(id, parent.number)?;
@@ -270,8 +339,21 @@ impl Store {
                     .any(|b| b.sheet_name == page.sheet_name && b.hidden),
             })
             .collect();
-        let bytes =
-            write_book(&template, layout, &sheets, &DirMedia(self.project_dir(id)?))?.to_bytes()?;
+        let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
+            sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
+        });
+        let drafts: BTreeSet<&str> = draft_findings
+            .iter()
+            .filter_map(|f| f.page_id.as_deref())
+            .collect();
+        let bytes = write_book_with_drafts(
+            &template,
+            layout,
+            &sheets,
+            &DirMedia(self.project_dir(id)?),
+            &drafts,
+        )?
+        .to_bytes()?;
         let origin = if self.latest_revision(id)?.is_some() {
             RevisionOrigin::Regenerated
         } else {

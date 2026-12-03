@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{FieldRef, Source};
+use crate::{FieldRef, HeaderField, HeaderFlag, Source, SourceKind};
+
+/// 工作簿工序名称格中保留的草稿前缀。
+pub const DRAFT_LABEL: &str = "【草稿·不得放行】";
 
 /// 一页作业指导书，续页也是独立的一页。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -47,6 +50,26 @@ pub struct Page {
     pub signoff: Signoff,
     /// 页脚的版本记录，新版本在前。
     pub history: Vec<HistoryEntry>,
+}
+
+impl Page {
+    /// 导入草稿的防护要求以最新工程师裁定为准；页眉默认值不算裁定。
+    pub fn protection_decided(&self, flag: HeaderFlag) -> bool {
+        let (field, value) = match flag {
+            HeaderFlag::Hsf => (HeaderField::Hsf, self.header.hsf),
+            HeaderFlag::Esd => (HeaderField::Esd, self.header.esd),
+            HeaderFlag::KeyStation => return true,
+        };
+        self.overrides
+            .iter()
+            .rev()
+            .find(|o| o.field == FieldRef::Header { field } && o.basis.kind == SourceKind::Engineer)
+            .is_some_and(|o| match o.after.trim() {
+                "勾选" | "true" => value,
+                "未勾选" | "false" => !value,
+                _ => false,
+            })
+    }
 }
 
 /// 页眉。
