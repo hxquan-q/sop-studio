@@ -20,7 +20,7 @@ use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
-use crate::imports;
+use crate::{imports, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -35,6 +35,8 @@ pub struct AppState {
     agent: Option<Arc<AgentConfig>>,
     pub(crate) solidcraft: Option<PathBuf>,
     pub(crate) imports: imports::Jobs,
+    pub(crate) renders: renders::Jobs,
+    pub(crate) render_session: renders::SessionSlot,
 }
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
@@ -71,6 +73,8 @@ pub fn router(
         agent,
         solidcraft,
         imports: imports::Jobs::default(),
+        renders: renders::Jobs::default(),
+        render_session: renders::SessionSlot::default(),
     };
     let api = Router::new()
         .route("/library", get(library))
@@ -109,6 +113,10 @@ pub fn router(
         .route("/projects/{id}/proposals/{pid}/reject", post(reject))
         .route("/agent", get(agent_status))
         .route("/projects/{id}/agent/ask", post(agent_ask))
+        .route("/render", get(renders::status))
+        .route("/renders", get(renders::jobs))
+        .route("/renders/{id}", get(renders::job))
+        .route("/projects/{id}/pages/{page}/views", post(renders::order))
         .fallback(|| async { ApiError::not_found("没有这个接口") });
     Router::new()
         .nest("/api", api)

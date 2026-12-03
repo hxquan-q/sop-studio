@@ -478,6 +478,13 @@ impl Renderer {
     }
 }
 
+impl ViewRequest {
+    /// 不打开模型先检查出图要求，便于在排队前拒绝。
+    pub fn check(&self) -> Result<(), RenderError> {
+        validate(self).map(|_| ())
+    }
+}
+
 fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
     if request.side == Side::Both {
         return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));

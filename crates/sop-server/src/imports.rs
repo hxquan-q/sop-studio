@@ -313,7 +313,7 @@ pub(crate) async fn jobs(State(state): State<AppState>) -> Json<Vec<ImportJob>> 
     Json(list)
 }
 
-fn job_number(id: &str) -> u64 {
+pub(crate) fn job_number(id: &str) -> u64 {
     id.rsplit('-')
         .next()
         .and_then(|n| n.parse().ok())

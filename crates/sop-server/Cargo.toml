@@ -12,6 +12,8 @@ sop-model.workspace = true
 sop-store.workspace = true
 sop-agent.workspace = true
 sop-ingest.workspace = true
+sop-render.workspace = true
+sop-writer.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 serde.workspace = true
@@ -20,7 +22,6 @@ tempfile.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
-sop-writer.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 zip.workspace = true

@@ -1077,6 +1077,7 @@ dependencies = [
  "sop-agent",
  "sop-ingest",
  "sop-model",
+ "sop-render",
  "sop-store",
  "sop-writer",
  "tempfile",
