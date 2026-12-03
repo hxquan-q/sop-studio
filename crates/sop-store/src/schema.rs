@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS proposals (
     body TEXT NOT NULL,
     PRIMARY KEY (project_id, id)
 );
+CREATE TABLE IF NOT EXISTS agent_turns (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
 ";
 
 /// 建表并核对库版本。
@@ -81,23 +88,30 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
             r.get(0)
         })
         .optional()?;
+    // v2 加导入归属停用标记；v3 只新增 agent_turns 表，已由上面的建表语句补齐。
     match found.as_deref() {
         None | Some("1") => {
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(
                 "ALTER TABLE projects ADD COLUMN ingest_superseded INTEGER NOT NULL DEFAULT 0;",
             )?;
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('schema', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [VERSION],
-            )?;
+            set_version(&tx)?;
             tx.commit()?;
             Ok(())
         }
+        Some("2") => set_version(db),
         Some(VERSION) => Ok(()),
         Some(other) => Err(StoreError::Invalid(format!(
             "数据库结构版本是 {other}，本程序只认 {VERSION}"
         ))),
     }
+}
+
+fn set_version(db: &Connection) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [VERSION],
+    )?;
+    Ok(())
 }

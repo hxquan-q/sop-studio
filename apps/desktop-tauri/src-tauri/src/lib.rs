@@ -44,7 +44,7 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     let addr = listener.local_addr()?;
     let assets =
         (!dev).then(|| Arc::new(BundledAssets(app.asset_resolver())) as Arc<dyn WebAssets>);
-    let router = sop_server::router(store, assets, agent, solidcraft()?);
+    let router = sop_server::router(store, assets, agent, solidcraft()?)?;
     tauri::async_runtime::spawn(async move {
         let served = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => sop_server::serve(listener, router).await,

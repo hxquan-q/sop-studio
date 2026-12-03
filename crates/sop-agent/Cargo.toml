@@ -1,6 +1,6 @@
 [package]
 name = "sop-agent"
-description = "让 Rebon 针对一张工序页提出一条可拒绝的修改建议：整理页面事实、隔离启动 Rebon ACP、只放行只读查询工具、解析回复。"
+description = "让 Rebon 就一张工序页回答问题，并提出可拒绝的修改建议或配方草案：整理页面事实与问答历史、隔离启动 Rebon ACP、只放行只读查询工具、解析回复。"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

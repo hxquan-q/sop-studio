@@ -395,15 +395,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 })),
                 _ => None,
             };
+            let app = sop_server::router(store, assets, agent, solidcraft)?;
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 println!("SOP Studio 已启动：http://{}/", listener.local_addr()?);
-                sop_server::serve(
-                    listener,
-                    sop_server::router(store, assets, agent, solidcraft),
-                )
-                .await
+                sop_server::serve(listener, app).await
             })?;
         }
         Command::McpLookup { facts } => {

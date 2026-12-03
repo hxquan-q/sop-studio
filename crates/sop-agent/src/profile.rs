@@ -7,7 +7,11 @@ use serde_json::{Map, Value, json};
 use crate::AgentError;
 
 /// 工作目录里的这些文件和目录会被 Rebon 读入：指令进提示词，`.rebon` 里的设置能覆盖钩子和插件。
+/// Rebon 每次运行都会建 `.rebon` 并在其中留下调度锁，除此以外的内容都算危险。
 const WORK_MARKERS: [&str; 3] = ["REBON.md", "REBON.local.md", ".rebon"];
+
+/// Rebon 自己在 `.rebon` 里写的运行态文件，不影响它的行为。
+const RUNTIME_STATE: [&str; 1] = [".scheduler.lock"];
 
 /// 应用专属档案目录。
 ///
@@ -80,10 +84,25 @@ impl Profile {
     fn check_work(&self) -> Result<(), AgentError> {
         for marker in WORK_MARKERS {
             let path = self.work.join(marker);
-            if path.exists() {
+            let found = if path.is_dir() {
+                let mut names = Vec::new();
+                for entry in fs::read_dir(&path)? {
+                    let name = entry?.file_name().to_string_lossy().into_owned();
+                    if !RUNTIME_STATE.contains(&name.as_str()) {
+                        names.push(name);
+                    }
+                }
+                names
+            } else if path.exists() {
+                vec![marker.to_owned()]
+            } else {
+                Vec::new()
+            };
+            if !found.is_empty() {
                 return Err(AgentError::Unsafe(format!(
-                    "{} 会被 Rebon 自动读入，移走后才能使用 Agent",
-                    path.display()
+                    "{} 会被 Rebon 自动读入（其中有 {}），移走后才能使用 Agent",
+                    path.display(),
+                    found.join("、")
                 )));
             }
         }
@@ -272,12 +291,21 @@ mod tests {
         )?;
         let work = root.join("rebon-config").join("workspaces").join("studio");
         fs::create_dir_all(work.join(".rebon"))?;
+        fs::write(work.join(".rebon").join(".scheduler.lock"), "")?;
+        Profile::prepare(&root)?;
+        fs::write(work.join(".rebon").join("settings.json"), "{}")?;
         assert!(matches!(
             Profile::prepare(&root),
             Err(AgentError::Unsafe(_))
         ));
-        fs::remove_dir(work.join(".rebon"))?;
+        fs::remove_file(work.join(".rebon").join("settings.json"))?;
         Profile::prepare(&root)?;
+        fs::write(work.join("REBON.md"), "x")?;
+        assert!(matches!(
+            Profile::prepare(&root),
+            Err(AgentError::Unsafe(_))
+        ));
+        fs::remove_file(work.join("REBON.md"))?;
 
         write_config(
             &root,

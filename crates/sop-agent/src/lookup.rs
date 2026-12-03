@@ -107,7 +107,9 @@ fn handle(facts: &Facts, method: &str, params: &Value) -> Result<Value, (i32, St
         "tools/list" => Ok(json!({"tools": [{
             "name": "lookup",
             "description": "查询本项目和公司库登记的事实：工序路线、各工序页的物料与参数、\
-                            标准、工具、标准步骤句、标准件和耗材。按空格分词，全部命中才返回。",
+                            生产 BOM 行（bomLine，数量是整机用量）、CAD 实例候选（cadCandidate）、\
+                            导入时的待核发现（ingestFinding）、标准、工具、标准步骤句、标准件和耗材。\
+                            按空格分词，全部命中才返回。",
             "inputSchema": {
                 "type": "object",
                 "properties": {"query": {

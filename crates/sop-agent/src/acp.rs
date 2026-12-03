@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 
 use crate::profile::Profile;
 use crate::{AgentError, LOOKUP_TOOL};
@@ -37,7 +38,8 @@ pub struct Turn {
     pub transcript: Vec<String>,
 }
 
-/// 在档案里启动 Rebon，问一轮，收尾并把记录写进 `run_dir`。
+/// 在档案里启动 Rebon，问一轮，收尾并把记录写进 `run_dir`。`cancel` 收到信号时
+/// 立即结束；发送端被丢弃不算取消。
 pub async fn run(
     exe: &Path,
     profile: &Profile,
@@ -45,6 +47,7 @@ pub async fn run(
     mcp: &McpServer,
     prompt: Vec<Value>,
     timeout: Duration,
+    cancel: oneshot::Receiver<()>,
 ) -> Result<Turn, AgentError> {
     let stderr = std::fs::File::create(run_dir.join("stderr.log"))?;
     let mut command = Command::new(exe);
@@ -72,8 +75,7 @@ pub async fn run(
     };
 
     let mut turn = Turn::default();
-    let outcome = tokio::time::timeout(
-        timeout,
+    let outcome = bounded(
         converse(
             BufReader::new(stdout),
             &mut stdin,
@@ -82,16 +84,31 @@ pub async fn run(
             prompt,
             &mut turn,
         ),
+        timeout,
+        cancel,
     )
     .await;
     // Rebon 正常退出时不收它起的 MCP 宿主，所以一轮结束就趁父进程还在整棵结束。
     kill_tree(&mut child).await;
     std::fs::write(run_dir.join("acp.jsonl"), turn.transcript.join("\n"))?;
+    outcome.map(|()| turn)
+}
 
-    match outcome {
-        Ok(Ok(())) => Ok(turn),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(AgentError::Timeout(timeout.as_secs())),
+/// 对话结束、超时、被取消，以先到者为准。
+async fn bounded(
+    conversation: impl Future<Output = Result<(), AgentError>>,
+    timeout: Duration,
+    cancel: oneshot::Receiver<()>,
+) -> Result<(), AgentError> {
+    let cancelled = async {
+        if cancel.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        done = conversation => done,
+        () = tokio::time::sleep(timeout) => Err(AgentError::Timeout(timeout.as_secs())),
+        () = cancelled => Err(AgentError::Cancelled),
     }
 }
 
@@ -449,6 +466,51 @@ mod tests {
         assert_eq!(replies[1]["result"]["outcome"]["optionId"], "reject_once");
         assert_eq!(replies[2]["error"]["code"], -32601, "未声明的能力一律拒绝");
         assert_eq!(seen[1]["params"]["mcpServers"][0]["args"][0], "mcp-lookup");
+        Ok(())
+    }
+
+    /// 假 Rebon 收下提问后不再回复：取消立即生效，没有取消就等到超时。
+    #[tokio::test]
+    async fn cancel_and_timeout_stop_a_silent_agent() -> TestResult {
+        let mcp = McpServer {
+            name: "studio".into(),
+            command: PathBuf::from("sop"),
+            args: Vec::new(),
+        };
+        for cancel_it in [true, false] {
+            let (ours, theirs) = duplex(64 * 1024);
+            let (read, mut write) = tokio::io::split(ours);
+            let mut turn = Turn::default();
+            let (tx, rx) = oneshot::channel();
+            let conversation = converse(
+                BufReader::new(read),
+                &mut write,
+                Path::new("work"),
+                &mcp,
+                vec![json!({"type":"text","text":"问"})],
+                &mut turn,
+            );
+            let limit = if cancel_it {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(50)
+            };
+            let stop = async {
+                if cancel_it {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx.send(());
+                } else {
+                    drop(tx);
+                }
+            };
+            let (outcome, ()) = tokio::join!(bounded(conversation, limit, rx), stop);
+            if cancel_it {
+                assert!(matches!(outcome, Err(AgentError::Cancelled)));
+            } else {
+                assert!(matches!(outcome, Err(AgentError::Timeout(_))));
+            }
+            drop(theirs);
+        }
         Ok(())
     }
 }

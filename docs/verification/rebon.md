@@ -2,7 +2,7 @@
 
 结论：Rebon CLI **v1.33.0** 以 ACP 模式作 Agent 运行时可用。在应用的启动方式下（`crates/sop-agent`），白名单内的查询工具执行 1 次，名单外工具和子 Agent 被请求后都没有执行，额外的指令、技能、记忆、钩子不会从工作目录上级或使用者主目录读进来，一轮会话只连本机。图片能原样送到模型提供方；真实视觉模型能否读图还没测。
 
-Agent 只提建议。模型不可用或验收不达标时，导入、出 Excel、复审、署名照常使用，工程师可以自己写建议并采纳。
+Agent 在工序页的对话里做两件事：给出单字段建议，由工程师采纳或拒绝；起草本页配方，只预填编辑器，由工程师署本人姓名保存。它也可以拒答。它不签署、不导出、不直接写配方。模型不可用或验收不达标时，导入、出 Excel、复审、署名照常使用，工程师可以自己写建议并采纳。
 
 ## 固定的构件
 
@@ -29,7 +29,7 @@ Agent 只提建议。模型不可用或验收不达标时，导入、出 Excel�
 <档案>/runs/<毫秒时间>/                 每次提问的事实文件和 ACP 记录
 ```
 
-工作目录必须放在 `REBON_CONFIG_DIR` 下。放在别处时，实测上级目录里的 `REBON.md`、`.rebon/REBON.md`、`.rebon/rules` 会进入提示词；放在配置目录下时，主目录和上级目录里放的 34 个诱饵标记一个都没被读到。工作目录里出现 `REBON.md`、`REBON.local.md` 或 `.rebon` 时，应用拒绝启动 Agent。
+工作目录必须放在 `REBON_CONFIG_DIR` 下。放在别处时，实测上级目录里的 `REBON.md`、`.rebon/REBON.md`、`.rebon/rules` 会进入提示词；放在配置目录下时，主目录和上级目录里放的 34 个诱饵标记一个都没被读到。Rebon 每次运行都会在工作目录建 `.rebon` 并写入调度锁 `.scheduler.lock`，应用只放行这一个文件。工作目录里出现 `REBON.md`、`REBON.local.md`，或 `.rebon` 里有其他条目时，应用拒绝启动这一轮，该轮记为失败。
 
 启动前应用整理配置：
 
@@ -62,7 +62,21 @@ Rebon 正常退出时不回收它起的 `__mcp-host` 和 MCP 服务进程。应�
 | 网络 | 通过（模型写明两项上限） | 代理日志为空，只有本机提供方和 `__mcp-host` 的 loopback 连接，没有 UDP。不写两项上限时，即使关了更新，启动也会连 `reboncode.ai:443` 查模型参数表 |
 | 图片 | 送达通过 | 每个请求都带 `image_url` data URL，base64 与发送内容逐字一致；图中标记没有以文字出现 |
 
-应用侧的 `agent_live` 测试用同一套档案和环境跑完整一轮：`SOP_REBON_EXE` 指向上表的 exe，`cargo test -p sop-agent -- --include-ignored`。
+应用侧的 `agent_live` 测试经 HTTP 接口用同一套档案和环境跑三轮（建议、配方草案、取消）：`SOP_REBON_EXE` 指向上表的 exe，`cargo test -p sop-cli --test agent_live -- --ignored`。
+
+## 应用里的一轮问答
+
+一次提问是一个异步轮次（`crates/sop-server/src/agent_turns.rs`，记录在 `crates/sop-store/src/agent.rs`）：
+
+| 接口 | 行为 |
+|---|---|
+| `POST /api/projects/{id}/agent/turns`，`{pageId, question}` | 立即返回 202 和 `Running` 轮次；没配 Agent 返回 503；本页已有进行中的轮次返回 409 |
+| `GET …/agent/turns?pageId=`、`GET …/agent/turns/{tid}` | 查本页轮次或单个轮次 |
+| `POST …/agent/turns/{tid}/cancel` | 202；已结束返回 409 |
+| `GET /api/agent` | `{available}`，前端据此显示对话面板 |
+| `POST /api/projects/{id}/proposals/{pid}/accept`、`/reject`，`{by, reason?}` | 采纳后写回页面，记一条工程师改写，工序退回草稿 |
+
+轮次结束时的状态：`Proposal`（已登记一条待处理建议）、`RecipeDraft`（配方草案和校验问题，只回给编辑器）、`Declined`、`Failed`、`Cancelled`。超时、模型回复不合格、协议错误都落成 `Failed` 轮次，不再作为接口错误返回。服务启动时，上次没结束的轮次一律记为失败。建议的作者固定为 Agent，接口不接受外部指定。
 
 ## 文档与代码不一致的地方
 

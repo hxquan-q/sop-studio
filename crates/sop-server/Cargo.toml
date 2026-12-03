@@ -1,6 +1,6 @@
 [package]
 name = "sop-server"
-description = "本机 HTTP 接口：界面读写存储、生成与回收工作簿、确认和署名、处理修改建议，并托管界面文件。"
+description = "本机 HTTP 接口：界面读写存储、生成与回收工作簿、确认和署名、与 Agent 逐页问答并处理修改建议，并托管界面文件。"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ sop-ingest.workspace = true
 sop-render.workspace = true
 sop-writer.workspace = true
 axum = { workspace = true, features = ["multipart"] }
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

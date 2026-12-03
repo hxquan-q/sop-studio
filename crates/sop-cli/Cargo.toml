@@ -28,7 +28,7 @@ serde_json.workspace = true
 sop-writer.workspace = true
 axum.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]

@@ -52,7 +52,8 @@ impl From<AgentError> for ApiError {
             AgentError::Store(e) => return Self::from(e),
             AgentError::Config(_) | AgentError::Unsafe(_) => StatusCode::SERVICE_UNAVAILABLE,
             AgentError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            AgentError::Declined(_) | AgentError::Reply(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            AgentError::Cancelled => StatusCode::CONFLICT,
+            AgentError::Reply(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AgentError::Protocol(_) | AgentError::Io(_) | AgentError::Json(_) => {
                 StatusCode::BAD_GATEWAY
             }

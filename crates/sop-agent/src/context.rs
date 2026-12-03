@@ -2,9 +2,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use sop_model::{
-    DocumentField, FieldRef, HeaderField, MaterialAttr, Page, TextFormats, TextSection,
+    DocumentField, FieldRef, HeaderField, MaterialAttr, Page, ProposalState, TextFormats,
+    TextSection,
 };
-use sop_store::{Store, field_value};
+use sop_store::{Store, StoreError, TurnStatus, field_value};
 
 use crate::AgentError;
 use crate::lookup::Facts;
@@ -24,7 +25,20 @@ pub struct AskContext {
     pub missing_images: Vec<String>,
     /// 供 `lookup` 查询的项目与公司库事实。
     pub facts: Facts,
+    /// 本页此前已结束的问答，按先后。
+    pub history: Vec<HistoryEntry>,
 }
+
+/// 本页的一轮旧问答，`outcome` 是结果的简述。
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub question: String,
+    pub reply: String,
+    pub outcome: String,
+}
+
+/// 旧回复交回模型时保留的最多字数。
+const HISTORY_REPLY_CHARS: usize = 4000;
 
 /// 一个可修改的位置。`value` 与复审从工作簿读回的写法一致。
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +112,28 @@ pub fn context(store: &Store, project_id: &str, page_id: &str) -> Result<AskCont
             )?;
         }
     }
+    match store.ingest_record(project_id) {
+        Ok(ingest) => {
+            for line in &ingest.bom {
+                facts.push(
+                    "bomLine",
+                    &format!("{} {} {}", line.row, line.part_no, line.name),
+                    line,
+                )?;
+            }
+            for m in &ingest.matches.lines {
+                for c in &m.candidates {
+                    facts.push("cadCandidate", &format!("bomRow {}", m.row), c)?;
+                }
+            }
+            for f in &ingest.findings {
+                facts.push("ingestFinding", &f.id, f)?;
+            }
+        }
+        // 从已编制资料导入的项目没有原件导入记录。
+        Err(StoreError::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
     let library = store.library()?;
     for s in &library.standards {
         facts.push("standard", "", s)?;
@@ -114,6 +150,7 @@ pub fn context(store: &Store, project_id: &str, page_id: &str) -> Result<AskCont
     for c in &library.consumables {
         facts.push("consumable", "", c)?;
     }
+    let history = history(store, project_id, page_id)?;
     Ok(AskContext {
         project_id: project_id.to_owned(),
         page_id: page_id.to_owned(),
@@ -122,7 +159,56 @@ pub fn context(store: &Store, project_id: &str, page_id: &str) -> Result<AskCont
         images,
         missing_images,
         facts,
+        history,
     })
+}
+
+/// 本页已结束的问答。建议写明是否已被采纳，配方草案以当前页面为准。
+fn history(
+    store: &Store,
+    project_id: &str,
+    page_id: &str,
+) -> Result<Vec<HistoryEntry>, AgentError> {
+    let mut entries = Vec::new();
+    for turn in store.agent_turns(project_id, Some(page_id))? {
+        let outcome = match &turn.status {
+            TurnStatus::Running => continue,
+            TurnStatus::Proposal { proposal_id } => {
+                let p = store.proposal(project_id, proposal_id)?;
+                let state = match &p.state {
+                    ProposalState::Open => "工程师尚未处理".to_owned(),
+                    ProposalState::Accepted { .. } => "已被采纳".to_owned(),
+                    ProposalState::Rejected { reason, .. } => match reason {
+                        Some(r) => format!("被拒绝：{r}"),
+                        None => "被拒绝".to_owned(),
+                    },
+                };
+                format!(
+                    "提出建议 {}：{} 改为 {}，{state}",
+                    p.id,
+                    serde_json::to_string(&p.target)?,
+                    serde_json::to_string(&p.after)?
+                )
+            }
+            TurnStatus::RecipeDraft { problem, .. } => match problem {
+                Some(p) => format!("给出配方草案，核对发现：{p}；是否采用以当前页面为准"),
+                None => "给出配方草案；是否采用以当前页面为准".to_owned(),
+            },
+            TurnStatus::Declined { reason } => format!("没有提出修改：{reason}"),
+            TurnStatus::Failed { message } => format!("本轮失败：{message}"),
+            TurnStatus::Cancelled => "工程师取消了本轮".to_owned(),
+        };
+        let reply = match turn.reply.char_indices().nth(HISTORY_REPLY_CHARS) {
+            Some((cut, _)) => format!("{}……（后文略）", &turn.reply[..cut]),
+            None => turn.reply,
+        };
+        entries.push(HistoryEntry {
+            question: turn.question,
+            reply,
+            outcome,
+        });
+    }
+    Ok(entries)
 }
 
 /// 列出模型可改的位置：表头、物料、文字段、参数、工具、标注和文件编号。

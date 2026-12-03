@@ -78,7 +78,7 @@ fn app() -> Result<(TempDir, Router), Box<dyn Error>> {
     fs::write(web.join("assets").join("app.js"), "console.log(1)")?;
     Ok((
         dir,
-        router(store, Some(Arc::new(DirAssets(web))), None, None),
+        router(store, Some(Arc::new(DirAssets(web))), None, None)?,
     ))
 }
 

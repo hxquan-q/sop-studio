@@ -20,9 +20,9 @@ pub enum AgentError {
     Protocol(String),
     #[error("Agent 超过 {0} 秒未答复，已停止")]
     Timeout(u64),
-    /// 模型明确表示不提建议。
-    #[error("Agent 没有提出建议：{0}")]
-    Declined(String),
+    /// 工程师取消了这一轮。
+    #[error("已取消本次提问")]
+    Cancelled,
     /// 回复里找不到可用的建议。
     #[error("Agent 的回复无法使用：{0}")]
     Reply(String),

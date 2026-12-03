@@ -3384,6 +3384,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sop-model",
+ "tempfile",
  "thiserror 2.0.21",
  "ts-rs",
 ]
@@ -3397,6 +3398,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sop-render"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sop-model",
+ "thiserror 2.0.21",
+ "ts-rs",
+]
+
+[[package]]
 name = "sop-server"
 version = "0.1.0"
 dependencies = [
@@ -3406,7 +3418,9 @@ dependencies = [
  "sop-agent",
  "sop-ingest",
  "sop-model",
+ "sop-render",
  "sop-store",
+ "sop-writer",
  "tempfile",
  "tokio",
  "ts-rs",
@@ -3424,6 +3438,7 @@ dependencies = [
  "sop-ingest",
  "sop-model",
  "sop-writer",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "ts-rs",

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sop_model::{
     FieldOverride, FieldRef, HeaderField, MaterialLine, MaterialRole, OperationKind, Page,
-    Parameter, Quantity, Source, SourceKind, TextSection, WorkState,
+    Parameter, Project, Quantity, Source, SourceKind, TextSection, WorkState,
 };
 use ts_rs::TS;
 
@@ -55,6 +55,27 @@ pub enum RecipeMaterial {
 
 impl Store {
     pub fn save_recipe(&mut self, id: &str, page_id: &str, update: RecipeUpdate) -> Result<Page> {
+        let (project, page) = self.prepare_recipe(id, page_id, update)?;
+        let tx = self.db.transaction()?;
+        save_page(&tx, id, &page)?;
+        save_project(&tx, &project)?;
+        tx.commit()?;
+        Ok(page)
+    }
+
+    /// 按保存时的同一套规则核对配方并返回将得到的页面，不写库。
+    /// Agent 的配方草案登记前先过这一关。
+    pub fn check_recipe(&self, id: &str, page_id: &str, update: RecipeUpdate) -> Result<Page> {
+        self.prepare_recipe(id, page_id, update)
+            .map(|(_, page)| page)
+    }
+
+    fn prepare_recipe(
+        &self,
+        id: &str,
+        page_id: &str,
+        update: RecipeUpdate,
+    ) -> Result<(Project, Page)> {
         let by = required(&update.by, "工程师姓名")?;
         let basis = required(&update.basis, "工序和步骤的依据")?;
         let steps = update
@@ -303,19 +324,19 @@ impl Store {
             revision,
         });
         for (field, before) in fields.into_iter().zip(previous) {
-            page.overrides.push(FieldOverride {
-                after: field_value(&page, &field, &layout.map.formats).unwrap_or_default(),
-                before: before.unwrap_or_default(),
-                basis: basis.clone(),
-                field,
-                revision,
-            });
+            let after = field_value(&page, &field, &layout.map.formats).unwrap_or_default();
+            let before = before.unwrap_or_default();
+            if after != before {
+                page.overrides.push(FieldOverride {
+                    after,
+                    before,
+                    basis: basis.clone(),
+                    field,
+                    revision,
+                });
+            }
         }
-        let tx = self.db.transaction()?;
-        save_page(&tx, id, &page)?;
-        save_project(&tx, &project)?;
-        tx.commit()?;
-        Ok(page)
+        Ok((project, page))
     }
 }
 

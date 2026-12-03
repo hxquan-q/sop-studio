@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use sop_agent::{AgentAskRequest, AgentConfig};
+use sop_agent::AgentConfig;
 use sop_model::{
     CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
 };
@@ -20,7 +20,7 @@ use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
-use crate::{imports, renders};
+use crate::{agent_turns, imports, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -32,7 +32,8 @@ const NEW_PROJECT_LIMIT: usize = 1024 * 1024 * 1024;
 pub struct AppState {
     pub(crate) store: Arc<Mutex<Store>>,
     assets: Option<Arc<dyn WebAssets>>,
-    agent: Option<Arc<AgentConfig>>,
+    pub(crate) agent: Option<Arc<AgentConfig>>,
+    pub(crate) agent_cancels: agent_turns::Cancels,
     pub(crate) solidcraft: Option<PathBuf>,
     pub(crate) imports: imports::Jobs,
     pub(crate) renders: renders::Jobs,
@@ -60,17 +61,19 @@ where
 
 /// 组装全部路由。`assets` 为空时只提供 `/api`；`agent` 为空时提问接口回 503；
 /// `solidcraft`（SolidCraft 命令行程序）为空时新建项目只收实例清单，不收 STEP。
-/// 其余功能不受影响。
+/// 其余功能不受影响。上次退出时没答完的问答在这里记为失败。
 pub fn router(
     store: Store,
     assets: Option<Arc<dyn WebAssets>>,
     agent: Option<Arc<AgentConfig>>,
     solidcraft: Option<PathBuf>,
-) -> Router {
+) -> sop_store::Result<Router> {
+    store.fail_running_turns()?;
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         assets,
         agent,
+        agent_cancels: agent_turns::Cancels::default(),
         solidcraft,
         imports: imports::Jobs::default(),
         renders: renders::Jobs::default(),
@@ -112,17 +115,25 @@ pub fn router(
         .route("/projects/{id}/proposals/{pid}/accept", post(accept))
         .route("/projects/{id}/proposals/{pid}/reject", post(reject))
         .route("/agent", get(agent_status))
-        .route("/projects/{id}/agent/ask", post(agent_ask))
+        .route(
+            "/projects/{id}/agent/turns",
+            get(agent_turns::turns).post(agent_turns::ask),
+        )
+        .route("/projects/{id}/agent/turns/{tid}", get(agent_turns::turn))
+        .route(
+            "/projects/{id}/agent/turns/{tid}/cancel",
+            post(agent_turns::cancel),
+        )
         .route("/render", get(renders::status))
         .route("/renders", get(renders::jobs))
         .route("/renders/{id}", get(renders::job))
         .route("/projects/{id}/pages/{page}/views", post(renders::order))
         .fallback(|| async { ApiError::not_found("没有这个接口") });
-    Router::new()
+    Ok(Router::new()
         .nest("/api", api)
         .fallback(web_asset)
         .layer(middleware::from_fn(local_only))
-        .with_state(state)
+        .with_state(state))
 }
 
 /// 只接受发往本机地址、且来自本机页面的请求：Host 挡住借 DNS 重绑定访问本服务，
@@ -393,33 +404,6 @@ async fn agent_status(State(state): State<AppState>) -> Json<AgentStatus> {
     Json(AgentStatus {
         available: state.agent.is_some(),
     })
-}
-
-/// 让 Agent 针对一页提出一条建议，登记为待处理。问答期间不占用存储，
-/// 工程师可以继续编审。
-async fn agent_ask(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<AgentAskRequest>,
-) -> ApiResult<Json<Proposal>> {
-    let config = state
-        .agent
-        .clone()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Agent 未配置"))?;
-    let store = Arc::clone(&state.store);
-    let (project_id, page_id) = (id.clone(), body.page_id.clone());
-    let ctx = tokio::task::spawn_blocking(move || {
-        let guard = store
-            .lock()
-            .map_err(|_| ApiError::internal("存储在上一次请求中出错，请重启应用"))?;
-        sop_agent::context(&guard, &project_id, &page_id).map_err(ApiError::from)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    let draft = sop_agent::ask(&config, &ctx, &body.question).await?;
-    with_store(&state, move |s| s.add_proposal(&id, draft))
-        .await
-        .map(Json)
 }
 
 /// 界面文件。找不到的路径交给前端路由，回 `index.html`。

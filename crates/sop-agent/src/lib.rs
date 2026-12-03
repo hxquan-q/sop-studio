@@ -1,9 +1,10 @@
-//! 让 Rebon 针对一张工序页提出一条可拒绝的修改建议。
+//! 让 Rebon 就一张工序页回答工程师的问题，并给出可拒绝的修改建议或配方草案。
 //!
-//! 流程：[`context`] 从存储整理页面事实、可改字段和配图；[`ask`] 在应用专属
-//! 档案里隔离启动 `rebon --acp`，只挂本应用的只读查询工具 `lookup`，按白名单
-//! 回答工具许可请求，再从回复末尾的 JSON 解析出 [`ProposalDraft`]。建议是否
-//! 采纳由工程师决定；Agent 不写配方、不签署。
+//! 流程：[`context`] 从存储整理页面事实、可改字段、配图和本页此前的问答；
+//! [`ask`] 在应用专属档案里隔离启动 `rebon --acp`，只挂本应用的只读查询工具
+//! `lookup`，按白名单回答工具许可请求，再从回复末尾的 JSON 解析出 [`Reply`]：
+//! 单个位置的建议、整道工序的配方草案或拒答。是否采用由工程师决定；Agent 不写
+//! 配方、不签署、不导出。
 
 mod acp;
 mod context;
@@ -18,13 +19,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub use context::{AskContext, EditableField, ImageInput, context};
+pub use context::{AskContext, EditableField, HistoryEntry, ImageInput, context};
 pub use error::AgentError;
 pub use lookup::{Fact, Facts, serve_lookup};
 pub use profile::Profile;
-pub use prompt::parse_reply;
+pub use prompt::{Reply, parse_reply};
 
-use sop_store::ProposalDraft;
+use tokio::sync::oneshot;
 
 /// 唯一放行的工具：本应用的只读查询。
 pub const LOOKUP_TOOL: &str = "mcp__studio__lookup";
@@ -47,21 +48,36 @@ pub struct AgentConfig {
     pub timeout: Duration,
 }
 
-/// 界面发给 Agent 的问题。
+/// 界面就一张工序页向 Agent 提的问题。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct AgentAskRequest {
+pub struct AgentTurnRequest {
     pub page_id: String,
     pub question: String,
 }
 
-/// 用整理好的页面事实问一次 Agent，返回待登记的建议。
+/// 一轮问答的结果。
+#[derive(Debug)]
+pub struct Answer {
+    /// 模型回复全文。
+    pub text: String,
+    /// 获准调用的工具。
+    pub allowed: Vec<String>,
+    /// 被拒绝的工具许可请求。
+    pub denied: Vec<String>,
+    /// 回复末尾的结论；格式不对时是原因，正文仍可展示。
+    pub reply: Result<Reply, String>,
+}
+
+/// 用整理好的页面事实问一次 Agent。`cancel` 收到信号时结束本轮并返回
+/// [`AgentError::Cancelled`]。
 pub async fn ask(
     config: &AgentConfig,
     ctx: &AskContext,
     question: &str,
-) -> Result<ProposalDraft, AgentError> {
+    cancel: oneshot::Receiver<()>,
+) -> Result<Answer, AgentError> {
     let profile = Profile::prepare(&config.profile_dir)?;
     let run_dir = profile.new_run()?;
     let facts_path = run_dir.join("facts.json");
@@ -82,7 +98,14 @@ pub async fn ask(
         &lookup,
         prompt,
         config.timeout,
+        cancel,
     )
     .await?;
-    prompt::parse_reply(ctx, &turn.text)
+    let reply = prompt::parse_reply(ctx, &turn.text).map_err(|e| e.to_string());
+    Ok(Answer {
+        text: turn.text,
+        allowed: turn.allowed,
+        denied: turn.denied,
+        reply,
+    })
 }
