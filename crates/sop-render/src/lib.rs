@@ -1,0 +1,81 @@
+//! 驱动 SolidCraft 按工序配方出图，并为焦点零件排布标注。
+//!
+//! 一个 [`Renderer`] 持有一个已打开模型的 SolidCraft 子进程。每次出图临时隔离、隐藏和着色
+//! 相关零件，截图后在同一显示状态下用视线拾取确认标注落在可见表面上，最后恢复模型的显示。
+
+mod camera;
+mod plan;
+mod renderer;
+mod session;
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
+use sop_model::{Callout, Finding, Rect, Side, View, ViewPurpose};
+use thiserror::Error;
+use ts_rs::TS;
+
+pub use renderer::Renderer;
+
+/// 需要突出显示并加标注的装配实例。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct FocusTarget {
+    /// 装配实例路径，如 `2/6`。
+    pub occurrence: String,
+    /// 标注文字；不填时用零件名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// 一张工序图的出图要求。
+#[derive(Debug, Clone)]
+pub struct ViewRequest {
+    /// 视图编号，同时是面板编号。
+    pub view_id: String,
+    /// 标注编号前缀，第 k 个焦点的标注编号为前缀加 k。
+    pub callout_prefix: String,
+    pub purpose: ViewPurpose,
+    pub focus: Vec<FocusTarget>,
+    /// 帮助定位、和焦点一起显示的装配实例路径。
+    pub context: Vec<String>,
+    /// 出图时隐藏的装配实例路径。
+    pub hidden: Vec<String>,
+    /// 只接受正面或背面；双面工序由调用方分两次出图。
+    pub side: Side,
+    pub intent: String,
+    /// 面板在工作表上的位置，单位 EMU。
+    pub rect: Rect,
+}
+
+/// 出图结果：带配方的视图、图片、排好的标注和需要工程师核对的问题。
+#[derive(Debug, Clone)]
+pub struct RenderedView {
+    pub view: View,
+    pub png: Vec<u8>,
+    pub callouts: Vec<Callout>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("无法启动 SolidCraft：{0}")]
+    Spawn(String),
+    #[error("SolidCraft 执行 {name} 失败：{message}")]
+    Command { name: String, message: String },
+    #[error("SolidCraft 执行 {method} 超过 {seconds} 秒未响应")]
+    Timeout { method: String, seconds: u64 },
+    #[error("SolidCraft 进程已退出：{stderr}")]
+    Exited { stderr: String },
+    #[error("SolidCraft 返回了无法识别的内容：{0}")]
+    Protocol(String),
+    #[error("出图要求无效：{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("出图后无法恢复模型显示状态：{0}")]
+    Restore(String),
+    #[error("渲染会话已中断，需要重新打开模型")]
+    Broken,
+}

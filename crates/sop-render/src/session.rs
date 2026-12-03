@@ -1,0 +1,278 @@
+//! SolidCraft MCP 子进程：按行收发 JSON-RPC，超时或断流后整个会话作废。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::RenderError;
+
+/// Windows 下不弹控制台窗口。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// stderr 只留末尾这么多字节，用于报错。
+const STDERR_TAIL: usize = 4096;
+
+pub(crate) struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<Vec<u8>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    next_id: u64,
+    broken: bool,
+}
+
+impl Session {
+    pub(crate) fn spawn(exe: &Path, allow: &[&Path]) -> Result<Self, RenderError> {
+        let mut cmd = Command::new(exe);
+        cmd.args(["mcp", "--headless", "--structured", "--all-tools"]);
+        for path in allow {
+            cmd.arg("--allow-path").arg(path);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RenderError::Spawn(format!("{}：{e}", exe.display())))?;
+        let (Some(stdin), Some(stdout), Some(mut stderr_pipe)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RenderError::Spawn("无法接管子进程的标准输入输出".into()));
+        };
+
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = buf.trim_ascii();
+                        if !line.is_empty() && tx.send(line.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let tail = Arc::clone(&stderr);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut kept = tail.lock().unwrap_or_else(|e| e.into_inner());
+                        kept.extend_from_slice(&chunk[..n]);
+                        let excess = kept.len().saturating_sub(STDERR_TAIL);
+                        kept.drain(..excess);
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+            stderr,
+            next_id: 0,
+            broken: false,
+        })
+    }
+
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub(crate) fn mark_broken(&mut self) {
+        self.broken = true;
+    }
+
+    /// MCP 握手。
+    pub(crate) fn initialize(&mut self, timeout: Duration) -> Result<(), RenderError> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "sop-render", "version": env!("CARGO_PKG_VERSION") },
+            }),
+            timeout,
+        )?;
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }))
+    }
+
+    /// 调用一个 MCP 工具，返回解包后的结构化结果。
+    pub(crate) fn tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        let result = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+            timeout,
+        )?;
+        let content = match result.get("structuredContent") {
+            Some(v) if !v.is_null() => v.clone(),
+            _ => {
+                let text: String = result
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
+            }
+        };
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(RenderError::Command {
+                name: name.to_owned(),
+                message: brief(&content),
+            });
+        }
+        match content {
+            Value::Object(mut map) if map.len() == 1 && map.contains_key("result") => {
+                Ok(map.remove("result").unwrap_or(Value::Null))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// 经 `call_command` 调用 SolidCraft 命令。
+    pub(crate) fn command(
+        &mut self,
+        id: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        self.tool(
+            "call_command",
+            json!({ "id": id, "params": params }),
+            timeout,
+        )
+        .map_err(|e| match e {
+            RenderError::Command { message, .. } => RenderError::Command {
+                name: id.to_owned(),
+                message,
+            },
+            other => other,
+        })
+    }
+
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        if self.broken {
+            return Err(RenderError::Broken);
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                        continue;
+                    };
+                    if message.get("id").and_then(Value::as_u64) != Some(id) {
+                        continue;
+                    }
+                    if let Some(error) = message.get("error") {
+                        return Err(RenderError::Command {
+                            name: method.to_owned(),
+                            message: brief(error),
+                        });
+                    }
+                    return message.get("result").cloned().ok_or_else(|| {
+                        RenderError::Protocol(format!("{method} 的响应缺少 result"))
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.broken = true;
+                    let _ = self.child.kill();
+                    return Err(RenderError::Timeout {
+                        method: method.to_owned(),
+                        seconds: timeout.as_secs(),
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.broken = true;
+                    let _ = self.child.wait();
+                    return Err(RenderError::Exited {
+                        stderr: self.stderr_tail(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), RenderError> {
+        let mut line = message.to_string();
+        line.push('\n');
+        let written = self
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush());
+        written.map_err(|e| {
+            self.broken = true;
+            RenderError::Exited {
+                stderr: format!("写入请求失败：{e}；{}", self.stderr_tail()),
+            }
+        })
+    }
+
+    fn stderr_tail(&self) -> String {
+        let kept = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        // 截断处可能落在多字节字符中间，跳过开头的续字节。
+        let start = kept
+            .iter()
+            .position(|b| b & 0xC0 != 0x80)
+            .unwrap_or(kept.len());
+        String::from_utf8_lossy(&kept[start..]).trim().to_owned()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 报错里只带前 600 个字符。
+fn brief(value: &Value) -> String {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    text.chars().take(600).collect()
+}

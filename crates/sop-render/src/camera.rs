@@ -1,0 +1,295 @@
+//! SolidCraft 的环绕相机与包围盒。
+//!
+//! 相机绕 `target` 以 `yaw`/`pitch` 观察，`fov=0` 时为正交投影，可见区域半高为 0.4 倍距离。
+
+use serde_json::{Value, json};
+use sop_model::{Camera, Projection};
+
+use crate::RenderError;
+
+pub(crate) type Vec3 = [f64; 3];
+
+/// 正交投影下可见区域高度与相机距离之比。
+const VIEW_HEIGHT_PER_DISTANCE: f64 = 0.8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Orbit {
+    pub target: Vec3,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub distance: f64,
+}
+
+impl Orbit {
+    /// 视线方向。
+    pub fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        [sy * cp, cy * cp, -sp]
+    }
+
+    /// 画面向右的方向。
+    pub fn right(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        [cy, -sy, 0.0]
+    }
+
+    /// 画面向上的方向。
+    pub fn up(&self) -> Vec3 {
+        cross(self.right(), self.forward())
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        add(self.target, scale(self.forward(), -self.distance))
+    }
+
+    /// 每单位长度对应的像素数。
+    pub fn pixels_per_unit(&self, height: u32) -> f64 {
+        f64::from(height) / (VIEW_HEIGHT_PER_DISTANCE * self.distance)
+    }
+
+    /// 世界坐标投影到图片像素，原点在左上角。
+    pub fn project(&self, point: Vec3, width: u32, height: u32) -> [f64; 2] {
+        let offset = sub(point, self.target);
+        let s = self.pixels_per_unit(height);
+        [
+            f64::from(width) / 2.0 + dot(offset, self.right()) * s,
+            f64::from(height) / 2.0 - dot(offset, self.up()) * s,
+        ]
+    }
+
+    /// 从对面观察：视线反向，画面上下不变、左右镜像。
+    pub fn flipped(self) -> Self {
+        Self {
+            yaw: self.yaw + std::f64::consts::PI,
+            pitch: -self.pitch,
+            ..self
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "target": self.target,
+            "yaw": self.yaw,
+            "pitch": self.pitch,
+            "distance": self.distance,
+            "fov": 0,
+        })
+    }
+
+    /// 读取 `render.camera.fit` 的结果。
+    pub fn from_fit(value: &Value) -> Result<Self, RenderError> {
+        let camera = value.get("camera").unwrap_or(value);
+        let number = |key: &str| {
+            camera
+                .get(key)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| RenderError::Protocol(format!("取景结果缺少 {key}")))
+        };
+        Ok(Self {
+            target: vec3(camera.get("target"))
+                .ok_or_else(|| RenderError::Protocol("取景结果缺少 target".into()))?,
+            yaw: number("yaw")?,
+            pitch: number("pitch")?,
+            distance: number("distance")?,
+        })
+    }
+
+    /// 写进配方的相机。
+    pub fn to_model(self) -> Camera {
+        Camera {
+            eye: self.eye(),
+            target: self.target,
+            up: [0.0, 0.0, 1.0],
+            projection: Projection::Orthographic,
+            scale: VIEW_HEIGHT_PER_DISTANCE * self.distance,
+        }
+    }
+
+    /// 以 `bounds` 中心为目标，让它在画面两个方向上都不超过 `fill` 比例。
+    pub fn framing(bounds: Bounds, yaw: f64, pitch: f64, aspect: f64, fill: f64) -> Self {
+        let mut orbit = Self {
+            target: bounds.center(),
+            yaw,
+            pitch,
+            distance: 1.0,
+        };
+        let (right, up) = (orbit.right(), orbit.up());
+        let (mut half_x, mut half_y) = (0.0_f64, 0.0_f64);
+        for corner in bounds.corners() {
+            let offset = sub(corner, orbit.target);
+            half_x = half_x.max(dot(offset, right).abs());
+            half_y = half_y.max(dot(offset, up).abs());
+        }
+        // 薄片正对视线时某一方向的投影接近 0，至少按 1 个长度单位取景。
+        let (width, height) = ((2.0 * half_x).max(1.0), (2.0 * half_y).max(1.0));
+        let view_height = (height / fill).max(width / (fill * aspect));
+        orbit.distance = view_height / VIEW_HEIGHT_PER_DISTANCE;
+        orbit
+    }
+}
+
+/// 轴对齐包围盒。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Bounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Bounds {
+    /// 读取 `occurrence.properties` 的结果：各实体包围盒的并集，没有实体时用总包围盒。
+    pub fn from_properties(value: &Value) -> Result<Self, RenderError> {
+        let bodies = value
+            .get("bodies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|body| Self::from_json(body.get("bbox")?));
+        let union = bodies.reduce(Self::union);
+        union
+            .or_else(|| Self::from_json(value.get("total")?.get("bbox")?))
+            .ok_or_else(|| RenderError::Protocol("零件属性中没有包围盒".into()))
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            min: vec3(value.get("min"))?,
+            max: vec3(value.get("max"))?,
+        })
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
+            max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
+        }
+    }
+
+    pub fn center(&self) -> Vec3 {
+        std::array::from_fn(|i| (self.min[i] + self.max[i]) / 2.0)
+    }
+
+    pub fn diag(&self) -> f64 {
+        norm(sub(self.max, self.min))
+    }
+
+    pub fn corners(&self) -> [Vec3; 8] {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|i| {
+                if k >> i & 1 == 0 {
+                    self.min[i]
+                } else {
+                    self.max[i]
+                }
+            })
+        })
+    }
+}
+
+fn vec3(value: Option<&Value>) -> Option<Vec3> {
+    let items = value?.as_array()?;
+    if items.len() != 3 {
+        return None;
+    }
+    Some([items[0].as_f64()?, items[1].as_f64()?, items[2].as_f64()?])
+}
+
+pub(crate) fn add(a: Vec3, b: Vec3) -> Vec3 {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
+pub(crate) fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+pub(crate) fn scale(a: Vec3, k: f64) -> Vec3 {
+    a.map(|v| v * k)
+}
+
+pub(crate) fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm(a: Vec3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SolidCraft 0.53.0 实测：同一相机下截图中各点的像素位置。
+    const PROBE: Orbit = Orbit {
+        target: [25.8, 144.4, 9.35],
+        yaw: 0.6,
+        pitch: 0.55,
+        distance: 141.050_392_509_787_34,
+    };
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn projection_matches_solidcraft_probe() {
+        let cases = [
+            ([58.85, 144.4, 9.35], [817.5606, 372.2026]),
+            ([-7.25, 144.4, 9.35], [382.4394, 527.7974]),
+            ([58.85, 144.4, 8.05], [817.5606, 381.0421]),
+        ];
+        for (point, pixel) in cases {
+            let [x, y] = PROBE.project(point, 1200, 900);
+            assert!(
+                close(x, pixel[0]) && close(y, pixel[1]),
+                "{point:?} -> {x},{y}"
+            );
+        }
+        assert!((PROBE.pixels_per_unit(900) - 7.9759).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flipped_camera_looks_back_along_the_same_line() {
+        let back = PROBE.flipped();
+        let (f, b) = (PROBE.forward(), back.forward());
+        assert!((0..3).all(|i| close(f[i], -b[i])));
+        assert!((0..3).all(|i| close(PROBE.up()[i], back.up()[i])));
+    }
+
+    #[test]
+    fn framing_keeps_bounds_inside_fill() {
+        let bounds = Bounds {
+            min: [-7.25, 134.0, 0.0],
+            max: [58.85, 154.8, 18.7],
+        };
+        let (width, height) = (1600, 900);
+        let orbit = Orbit::framing(bounds, 0.6, 0.55, 16.0 / 9.0, 0.6);
+        let pixels: Vec<[f64; 2]> = bounds
+            .corners()
+            .iter()
+            .map(|c| orbit.project(*c, width, height))
+            .collect();
+        let span = |axis: usize| {
+            let values = pixels.iter().map(|p| p[axis]);
+            values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+        };
+        let (w, h) = (span(0), span(1));
+        assert!(w <= 0.6 * 1600.0 + 1e-6 && h <= 0.6 * 900.0 + 1e-6);
+        assert!(close(w, 0.6 * 1600.0) || close(h, 0.6 * 900.0));
+    }
+
+    #[test]
+    fn bounds_fall_back_to_total() {
+        let value =
+            json!({ "bodies": [], "total": { "bbox": { "min": [0, 0, 0], "max": [3, 4, 0] } } });
+        let bounds = Bounds::from_properties(&value).ok();
+        assert_eq!(bounds.map(|b| b.diag()), Some(5.0));
+    }
+}

@@ -1056,6 +1056,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sop-render"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sop-model",
+ "tempfile",
+ "thiserror",
+ "ts-rs",
+]
+
+[[package]]
 name = "sop-server"
 version = "0.1.0"
 dependencies = [

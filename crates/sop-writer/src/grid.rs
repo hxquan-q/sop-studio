@@ -2,6 +2,7 @@
 
 use sop_model::{Rect, SheetGrid};
 
+use crate::cellref::parse_range;
 use crate::error::{Result, WriteError};
 
 /// DrawingML 的单元格锚点，列和行从 0 起。
@@ -41,6 +42,29 @@ impl Grid {
             row,
             row_off,
         }
+    }
+
+    /// `P9:AD36` 这类区域在工作表上占的矩形，含右下单元格。
+    pub fn area(&self, range: &str) -> Result<Rect> {
+        let (start, end) = parse_range(range)?;
+        let outside = || WriteError::CellRef(format!("{range} 超出版式网格"));
+        let edge = |starts: &[i64], i: u32| starts.get(i as usize).copied().ok_or_else(outside);
+        let x0 = edge(&self.col_starts, start.col)?;
+        let x1 = edge(&self.col_starts, end.col + 1)?;
+        let y0 = edge(&self.row_starts, start.row - 1)?;
+        let y1 = edge(&self.row_starts, end.row)?;
+        if x1 <= x0 || y1 <= y0 {
+            return Err(WriteError::CellRef(format!(
+                "{range} 不是从左上到右下的区域"
+            )));
+        }
+        let emu = |v: i64| i32::try_from(v).map_err(|_| outside());
+        Ok(Rect {
+            x: emu(x0)?,
+            y: emu(y0)?,
+            cx: emu(x1 - x0)?,
+            cy: emu(y1 - y0)?,
+        })
     }
 
     /// 矩形的起止锚点。

@@ -1,0 +1,21 @@
+[package]
+name = "sop-render"
+description = "驱动 SolidCraft 按工序配方出图，并为焦点零件排布标注。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sop-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,641 @@
+//! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sop_model::{
+    Anchor3d, CadRecipe, FieldRef, Finding, LengthUnit, Rect, Selector, SelectorRole, Severity,
+    Side, Source, SourceKind, View, ViewPurpose, ViewSource,
+};
+
+use crate::camera::{Bounds, Orbit, Vec3, add, dot, scale, sub};
+use crate::plan::{self, Mark};
+use crate::session::Session;
+use crate::{RenderError, RenderedView, ViewRequest};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 冷读大装配实测接近 36 分钟，留足余量。
+const OPEN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// 焦点件着色。
+const HIGHLIGHT: &str = "#E8590C";
+/// 局部视图的默认视角：从正面偏右上方斜看。
+const DEFAULT_YAW: f64 = 0.6;
+const DEFAULT_PITCH: f64 = 0.55;
+/// 局部视图中零件占画面的比例，两侧留给标注。
+const FILL: f64 = 0.6 / 1.1;
+
+/// 96 dpi 下一个像素对应的 EMU；出图按两倍分辨率。
+const EMU_PER_PIXEL: f64 = 9525.0;
+const PIXEL_DENSITY: f64 = 2.0;
+const MAX_SIDE: f64 = 4096.0;
+const MIN_SIDE: f64 = 16.0;
+
+/// 每个焦点件发出的拾取射线数：中心加八个方向各三圈。
+const RAYS_PER_FOCUS: usize = 25;
+const MAX_RAYS: usize = 1024;
+const RING: [f64; 3] = [0.35, 0.7, 0.92];
+const DIRECTIONS: [[f64; 2]; 8] = [
+    [1.0, 0.0],
+    [-1.0, 0.0],
+    [0.0, 1.0],
+    [0.0, -1.0],
+    [1.0, 1.0],
+    [1.0, -1.0],
+    [-1.0, 1.0],
+    [-1.0, -1.0],
+];
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// 持有一个已打开模型的 SolidCraft 子进程。
+pub struct Renderer {
+    session: Session,
+    version: String,
+    work_dir: PathBuf,
+    shots: u64,
+}
+
+/// 装配实例的名称和包围盒。
+struct Part {
+    path: Vec<u64>,
+    name: String,
+    bounds: Bounds,
+}
+
+/// 出图时对模型显示状态做过的改动，出图后据此恢复。
+#[derive(Default)]
+struct Changes {
+    isolated: bool,
+    hidden: Vec<Vec<u64>>,
+    colored: Vec<String>,
+}
+
+struct Shot {
+    orbit: Orbit,
+    png: Vec<u8>,
+    /// 每个焦点件第一条落在自身可见表面上的拾取结果。
+    hits: Vec<Option<Hit>>,
+}
+
+#[derive(Clone)]
+struct Hit {
+    point: Vec3,
+    path: Vec<u64>,
+}
+
+struct Paths {
+    focus: Vec<Vec<u64>>,
+    context: Vec<Vec<u64>>,
+    hidden: Vec<Vec<u64>>,
+}
+
+impl Renderer {
+    /// 启动 SolidCraft 并打开模型。大装配首次打开可能需要几十分钟。
+    pub fn open(exe: &Path, step: &Path, work_dir: &Path) -> Result<Self, RenderError> {
+        let step = std::path::absolute(step)?;
+        let work_dir = std::path::absolute(work_dir)?;
+        fs::create_dir_all(&work_dir)?;
+        let model_dir = step
+            .parent()
+            .ok_or_else(|| RenderError::Invalid("模型路径没有所在目录".to_owned()))?;
+        let step_text = step
+            .to_str()
+            .ok_or_else(|| RenderError::Invalid("模型路径含有无法识别的字符".to_owned()))?;
+
+        let mut session = Session::spawn(exe, &[model_dir, work_dir.as_path()])?;
+        session.initialize(INIT_TIMEOUT)?;
+        let version = session
+            .tool("version", json!({}), INIT_TIMEOUT)?
+            .get("version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RenderError::Protocol("version 没有返回版本号".to_owned()))?
+            .to_owned();
+        session.tool("open", json!({ "path": step_text }), OPEN_TIMEOUT)?;
+        Ok(Self {
+            session,
+            version,
+            work_dir,
+            shots: 0,
+        })
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// 会话因超时或显示状态无法恢复而中断，需要重新打开模型。
+    pub fn is_broken(&self) -> bool {
+        self.session.is_broken()
+    }
+
+    /// 按要求出一张图。模型的显示状态在返回前恢复；恢复失败时会话标记为中断。
+    pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
+        if self.session.is_broken() {
+            return Err(RenderError::Broken);
+        }
+        let paths = validate(request)?;
+        let size = image_size(request.rect);
+        let focus = paths
+            .focus
+            .iter()
+            .map(|path| self.part(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let context = paths
+            .context
+            .iter()
+            .map(|path| self.part(path))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut changes = Changes::default();
+        let staged = self.stage(request, &paths, &focus, &context, size, &mut changes);
+        let shot = match (staged, self.restore(&changes)) {
+            (Ok(shot), Ok(())) => shot,
+            (Err(error), Ok(())) => return Err(error),
+            (staged, Err(restore)) => {
+                self.session.mark_broken();
+                return Err(staged.err().unwrap_or(restore));
+            }
+        };
+        Ok(self.assemble(request, &paths, &focus, size, shot))
+    }
+
+    fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
+        let last = path.last().copied().unwrap_or_default();
+        let value = self.session.command(
+            "occurrence.properties",
+            json!({ "occurrence": last, "path": path }),
+            STEP_TIMEOUT,
+        )?;
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RenderError::Protocol("装配实例属性缺少名称".to_owned()))?
+            .to_owned();
+        Ok(Part {
+            path: path.to_vec(),
+            name,
+            bounds: Bounds::from_properties(&value)?,
+        })
+    }
+
+    /// 调整显示、截图并拾取。所做改动先记入 changes，无论成败都由调用方恢复。
+    fn stage(
+        &mut self,
+        request: &ViewRequest,
+        paths: &Paths,
+        focus: &[Part],
+        context: &[Part],
+        size: [u32; 2],
+        changes: &mut Changes,
+    ) -> Result<Shot, RenderError> {
+        let isolate = request.purpose != ViewPurpose::Overview;
+        let shown: Vec<Vec<u64>> = paths.focus.iter().chain(&paths.context).cloned().collect();
+        if isolate {
+            changes.isolated = true;
+            self.visibility(json!({ "visible": true, "isolate": true, "paths": shown }))?;
+        }
+        if !paths.hidden.is_empty() {
+            changes.hidden.clone_from(&paths.hidden);
+            self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
+        }
+        let mut components: Vec<String> = focus.iter().map(|part| part.name.clone()).collect();
+        components.sort();
+        components.dedup();
+        if !components.is_empty() {
+            changes.colored.clone_from(&components);
+            self.session.command(
+                "appearance.assign",
+                json!({ "components": components, "color": HIGHLIGHT }),
+                STEP_TIMEOUT,
+            )?;
+        }
+
+        let aspect = f64::from(size[0]) / f64::from(size[1]);
+        let mut orbit = if isolate {
+            let bounds = focus
+                .iter()
+                .chain(context)
+                .map(|part| part.bounds)
+                .reduce(Bounds::union)
+                .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?;
+            Orbit::framing(bounds, DEFAULT_YAW, DEFAULT_PITCH, aspect, FILL)
+        } else {
+            let fit = self.session.command(
+                "render.camera.fit",
+                json!({ "aspect": aspect }),
+                STEP_TIMEOUT,
+            )?;
+            Orbit::from_fit(&fit)?
+        };
+        if request.side == Side::Back {
+            orbit = orbit.flipped();
+        }
+
+        let png = self.screenshot(orbit, size)?;
+        let hits = self.pick(orbit, focus, &paths.hidden, isolate.then_some(&shown[..]))?;
+        Ok(Shot { orbit, png, hits })
+    }
+
+    fn visibility(&mut self, params: Value) -> Result<(), RenderError> {
+        self.session
+            .command("browser.visibility", params, STEP_TIMEOUT)
+            .map(drop)
+    }
+
+    fn screenshot(&mut self, orbit: Orbit, size: [u32; 2]) -> Result<Vec<u8>, RenderError> {
+        self.shots += 1;
+        let path = self
+            .work_dir
+            .join(format!("render-{}-{}.png", std::process::id(), self.shots));
+        let path_text = path
+            .to_str()
+            .ok_or_else(|| RenderError::Invalid("工作目录含有无法识别的字符".to_owned()))?;
+        self.session.tool(
+            "screenshot",
+            json!({
+                "camera": orbit.to_json(),
+                "width": size[0],
+                "height": size[1],
+                "path": path_text,
+                "grid": false,
+                "axes": false,
+            }),
+            STEP_TIMEOUT,
+        )?;
+        let png = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        if !png.starts_with(&PNG_SIGNATURE) {
+            return Err(RenderError::Protocol("截图不是 PNG 图片".to_owned()));
+        }
+        Ok(png)
+    }
+
+    /// 沿视线向每个焦点件发一束射线，取第一条落在该零件可见表面上的命中。
+    fn pick(
+        &mut self,
+        orbit: Orbit,
+        focus: &[Part],
+        hidden: &[Vec<u64>],
+        shown: Option<&[Vec<u64>]>,
+    ) -> Result<Vec<Option<Hit>>, RenderError> {
+        if focus.is_empty() {
+            return Ok(Vec::new());
+        }
+        let forward = orbit.forward();
+        let (right, up) = (orbit.right(), orbit.up());
+        let reach = 10.0 * orbit.distance
+            + focus
+                .iter()
+                .map(|part| part.bounds)
+                .reduce(Bounds::union)
+                .map_or(0.0, |bounds| bounds.diag());
+        let mut rays = Vec::with_capacity(focus.len() * RAYS_PER_FOCUS);
+        for part in focus {
+            let center = part.bounds.center();
+            let (half_width, half_height) = part.bounds.corners().iter().fold(
+                (0.0_f64, 0.0_f64),
+                |(width, height), &corner| {
+                    let offset = sub(corner, center);
+                    (
+                        width.max(dot(offset, right).abs()),
+                        height.max(dot(offset, up).abs()),
+                    )
+                },
+            );
+            let mut targets = vec![center];
+            for ring in RING {
+                for [dx, dy] in DIRECTIONS {
+                    let shift = add(
+                        scale(right, dx * ring * half_width),
+                        scale(up, dy * ring * half_height),
+                    );
+                    targets.push(add(center, shift));
+                }
+            }
+            rays.extend(targets.into_iter().map(
+                |target| json!({ "origin": sub(target, scale(forward, reach)), "dir": forward }),
+            ));
+        }
+        let value = self.session.command(
+            "view.pick",
+            json!({ "rays": rays, "all": true }),
+            STEP_TIMEOUT,
+        )?;
+        let entries = value
+            .get("hits")
+            .and_then(Value::as_array)
+            .filter(|entries| entries.len() == rays.len())
+            .ok_or_else(|| {
+                RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned())
+            })?;
+
+        let mut hits = Vec::with_capacity(focus.len());
+        for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
+            let mut found = None;
+            for entry in chunk {
+                let first = first_visible(entry, hidden, shown)?;
+                if let Some(hit) = first.filter(|hit| hit.path.starts_with(&part.path)) {
+                    found = Some(hit);
+                    break;
+                }
+            }
+            hits.push(found);
+        }
+        Ok(hits)
+    }
+
+    /// 尝试恢复全部改动，返回第一个失败。
+    fn restore(&mut self, changes: &Changes) -> Result<(), RenderError> {
+        let mut results = Vec::new();
+        if changes.isolated {
+            results.push(self.session.command(
+                "browser.visibility",
+                json!({ "visible": true, "unisolate": true }),
+                STEP_TIMEOUT,
+            ));
+        }
+        if !changes.hidden.is_empty() {
+            results.push(self.session.command(
+                "browser.visibility",
+                json!({ "visible": true, "paths": changes.hidden }),
+                STEP_TIMEOUT,
+            ));
+        }
+        if !changes.colored.is_empty() {
+            results.push(self.session.command(
+                "appearance.assign",
+                json!({ "components": changes.colored, "color": null }),
+                STEP_TIMEOUT,
+            ));
+        }
+        match results.into_iter().find_map(Result::err) {
+            Some(error) => Err(RenderError::Restore(error.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn assemble(
+        &self,
+        request: &ViewRequest,
+        paths: &Paths,
+        focus: &[Part],
+        size: [u32; 2],
+        shot: Shot,
+    ) -> RenderedView {
+        let mut anchors = Vec::new();
+        let mut verified = Vec::new();
+        let mut findings = Vec::new();
+        let mut marks = Vec::with_capacity(focus.len());
+        for (index, (part, target)) in focus.iter().zip(&request.focus).enumerate() {
+            let k = index + 1;
+            let id = format!("{}{k}", request.callout_prefix);
+            let hit = shot.hits.get(index).cloned().flatten();
+            let point = hit
+                .as_ref()
+                .map_or_else(|| part.bounds.center(), |hit| hit.point);
+            if let Some(hit) = &hit {
+                let path = join(&hit.path);
+                anchors.push(Anchor3d {
+                    id: id.clone(),
+                    point: hit.point,
+                    occurrence_path: Some(path.clone()),
+                });
+                verified.push(Source {
+                    kind: SourceKind::Cad,
+                    reference: path,
+                    note: Some(format!("SolidCraft {} 视线拾取命中可见表面", self.version)),
+                });
+            } else {
+                findings.push(Finding {
+                    id: format!("render:{}:{k}", request.view_id),
+                    severity: Severity::Review,
+                    page_id: None,
+                    target: FieldRef::Callout { id },
+                    message: "焦点件被遮挡或未命中，请核对标注位置".to_owned(),
+                    expected: None,
+                    actual: None,
+                    sources: Vec::new(),
+                });
+            }
+            marks.push(Mark {
+                k,
+                text: target
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| display_name(&part.name).to_owned()),
+                tip: shot.orbit.project(point, size[0], size[1]),
+                anchored: hit.is_some(),
+            });
+        }
+        let layout = plan::layout(
+            request.rect,
+            size,
+            &request.view_id,
+            &request.callout_prefix,
+            &marks,
+        );
+        findings.extend(layout.findings);
+
+        let selectors = [
+            (&paths.focus, SelectorRole::Focus),
+            (&paths.context, SelectorRole::Context),
+            (&paths.hidden, SelectorRole::Hidden),
+        ]
+        .into_iter()
+        .flat_map(|(list, role)| {
+            list.iter().map(move |path| Selector {
+                occurrence_path: join(path),
+                role,
+            })
+        })
+        .collect();
+        let recipe = CadRecipe {
+            selectors,
+            camera: shot.orbit.to_model(),
+            resolution: size,
+            crop: None,
+            units: LengthUnit::Millimeter,
+            intent: request.intent.clone(),
+            side: request.side,
+            verified,
+        };
+        RenderedView {
+            view: View {
+                id: request.view_id.clone(),
+                purpose: request.purpose,
+                source: ViewSource::Cad { recipe },
+                datum_id: None,
+                anchors,
+            },
+            png: shot.png,
+            callouts: layout.callouts,
+            findings,
+        }
+    }
+}
+
+fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
+    if request.side == Side::Both {
+        return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));
+    }
+    if request.purpose != ViewPurpose::Overview && request.focus.is_empty() {
+        return Err(RenderError::Invalid(
+            "局部视图至少需要一个焦点件".to_owned(),
+        ));
+    }
+    if request.rect.cx <= 0 || request.rect.cy <= 0 {
+        return Err(RenderError::Invalid("面板尺寸无效".to_owned()));
+    }
+    if request.focus.len() * RAYS_PER_FOCUS > MAX_RAYS {
+        return Err(RenderError::Invalid(format!(
+            "一张图最多标注 {} 个焦点件",
+            MAX_RAYS / RAYS_PER_FOCUS
+        )));
+    }
+    Ok(Paths {
+        focus: parse_all(
+            request
+                .focus
+                .iter()
+                .map(|target| target.occurrence.as_str()),
+        )?,
+        context: parse_all(request.context.iter().map(String::as_str))?,
+        hidden: parse_all(request.hidden.iter().map(String::as_str))?,
+    })
+}
+
+fn parse_all<'a>(paths: impl Iterator<Item = &'a str>) -> Result<Vec<Vec<u64>>, RenderError> {
+    paths.map(parse_path).collect()
+}
+
+/// 解析形如「2/6」的装配实例路径。
+fn parse_path(text: &str) -> Result<Vec<u64>, RenderError> {
+    let invalid = || RenderError::Invalid(format!("装配实例路径无效：{text}"));
+    text.trim()
+        .split('/')
+        .map(|step| step.trim().parse::<u64>().map_err(|_| invalid()))
+        .collect()
+}
+
+fn join(path: &[u64]) -> String {
+    path.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 面板按 96 dpi 的两倍出图，长边不超过 4096 像素。
+fn image_size(rect: Rect) -> [u32; 2] {
+    let width = f64::from(rect.cx) / EMU_PER_PIXEL * PIXEL_DENSITY;
+    let height = f64::from(rect.cy) / EMU_PER_PIXEL * PIXEL_DENSITY;
+    let shrink = (MAX_SIDE / width.max(height)).min(1.0);
+    let side = |value: f64| (value * shrink).round().max(MIN_SIDE) as u32;
+    [side(width), side(height)]
+}
+
+/// 去掉组件名末尾的实例序号，如「密封圈:1」显示为「密封圈」。
+fn display_name(name: &str) -> &str {
+    match name.rsplit_once(':') {
+        Some((base, number))
+            if !base.is_empty()
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
+    }
+}
+
+/// 一条射线由近到远的命中里，第一个在当前显示状态下可见的。
+fn first_visible(
+    entry: &Value,
+    hidden: &[Vec<u64>],
+    shown: Option<&[Vec<u64>]>,
+) -> Result<Option<Hit>, RenderError> {
+    let items = match entry {
+        Value::Null => return Ok(None),
+        Value::Array(items) => items,
+        _ => {
+            return Err(RenderError::Protocol(
+                "view.pick 的命中格式无法识别".to_owned(),
+            ));
+        }
+    };
+    for item in items {
+        let point = item
+            .get("point")
+            .and_then(Value::as_array)
+            .and_then(|values| match values.as_slice() {
+                [x, y, z] => Some([x.as_f64()?, y.as_f64()?, z.as_f64()?]),
+                _ => None,
+            })
+            .ok_or_else(|| RenderError::Protocol("view.pick 的命中缺少坐标".to_owned()))?;
+        let path: Vec<u64> = item
+            .get("occurrence")
+            .and_then(Value::as_array)
+            .map(|steps| steps.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let is_hidden = hidden.iter().any(|prefix| path.starts_with(prefix));
+        let outside =
+            shown.is_some_and(|shown| !shown.iter().any(|prefix| path.starts_with(prefix)));
+        if !is_hidden && !outside {
+            return Ok(Some(Hit { point, path }));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_names_are_parsed() {
+        assert_eq!(parse_path("2/6").ok(), Some(vec![2, 6]));
+        assert!(parse_path("2//6").is_err());
+        assert!(parse_path("").is_err());
+        assert_eq!(display_name("密封圈:1"), "密封圈");
+        assert_eq!(display_name("A:B"), "A:B");
+        assert_eq!(display_name(":3"), ":3");
+    }
+
+    #[test]
+    fn image_size_follows_panel() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cx: 7_200_000,
+            cy: 5_400_000,
+        };
+        assert_eq!(image_size(rect), [1512, 1134]);
+        let wide = Rect {
+            cx: 36_000_000,
+            ..rect
+        };
+        let [width, height] = image_size(wide);
+        assert_eq!(width, 4096);
+        assert!((16..4096).contains(&height));
+    }
+
+    #[test]
+    fn hidden_and_isolated_hits_are_skipped() -> Result<(), RenderError> {
+        let entry = json!([
+            { "point": [0.0, 0.0, 9.0], "occurrence": [2, 3] },
+            { "point": [0.0, 0.0, 5.0], "occurrence": [2, 7, 1] },
+            { "point": [0.0, 0.0, 1.0], "occurrence": [2, 6] }
+        ]);
+        let hidden = [vec![2, 3]];
+        let shown = [vec![2, 6]];
+        let hit = first_visible(&entry, &hidden, Some(&shown))?;
+        assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 6]));
+        let hit = first_visible(&entry, &hidden, None)?;
+        assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 7, 1]));
+        assert!(first_visible(&Value::Null, &hidden, None)?.is_none());
+        Ok(())
+    }
+}
