@@ -12,6 +12,7 @@ mod import;
 mod review;
 mod schema;
 mod store;
+mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
 pub use create::{IngestRecord, SourceFile};
@@ -20,3 +21,4 @@ pub use error::{Result, StoreError};
 pub use import::{ImportReport, ProjectImport};
 pub use review::gates;
 pub use store::{Store, sha256_hex};
+pub use views::RenderedPanel;

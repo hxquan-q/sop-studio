@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,31 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::NotFound(format!("项目 {id} 的导入记录")))
             }
+            Err(e) => Err(io_at(&path)(e)),
+        }
+    }
+
+    /// 当前导入的 STEP 原件及归档时记录的摘要。已替换的导入和实例清单不是出图来源。
+    pub fn step_source(&self, id: &str) -> Result<(PathBuf, StoredFile)> {
+        let missing = || StoreError::NotFound(format!("项目 {id} 的 STEP 原件"));
+        let source = self
+            .ingest_record(id)?
+            .sources
+            .into_iter()
+            .find(|file| {
+                Path::new(&file.path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("stp") || ext.eq_ignore_ascii_case("step")
+                    })
+            })
+            .ok_or_else(missing)?;
+        let path = self.project_file(id, &source.path)?;
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok((path, source)),
+            Ok(_) => Err(missing()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing()),
             Err(e) => Err(io_at(&path)(e)),
         }
     }

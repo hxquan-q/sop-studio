@@ -17,10 +17,13 @@ use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
     CompanyLibrary, DRAFT_LABEL, FieldOverride, FieldRef, FileChange, HeaderField, MaterialAttr,
     OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source, SourceKind,
-    TextSection, Verdict, WorkState,
+    TextSection, Verdict, View, WorkState,
 };
-use sop_store::{ProjectImport, ProposalDraft, RecipeUpdate, SourceFile, Store, StoreError};
-use sop_writer::{BookSheetInput, DirMedia, Package, write_book};
+use sop_store::{
+    ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile, Store, StoreError,
+    sha256_hex,
+};
+use sop_writer::{BookSheetInput, BookView, DirMedia, Package, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
 
@@ -506,6 +509,8 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
     let (dir, mut store) = store()?;
     let source = dir.path().join("route.csv");
     fs::write(&source, "工序号,工序名称\nOP2,装配支架\n")?;
+    let step = dir.path().join("assembly.STEP");
+    fs::write(&step, "ISO-10303-21;\nEND-ISO-10303-21;")?;
     let route = read_route(&source)?;
     let mut imported = project()?;
     imported.id = IMPORTED.into();
@@ -521,10 +526,16 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
             allocations: Vec::new(),
             findings: route.findings,
         },
-        &[SourceFile {
-            name: "route.csv",
-            path: &source,
-        }],
+        &[
+            SourceFile {
+                name: "route.csv",
+                path: &source,
+            },
+            SourceFile {
+                name: "assembly.STEP",
+                path: &step,
+            },
+        ],
     )?;
     let original_page = store.page(IMPORTED, "OP2")?;
     let archived = store.project_file(IMPORTED, "ingest.json")?;
@@ -540,6 +551,14 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
         store.ingest_record(IMPORTED)?.sources[0].path,
         "sources/route.csv"
     );
+    let (step_path, step_record) = store.step_source(IMPORTED)?;
+    assert_eq!(step_record, store.ingest_record(IMPORTED)?.sources[1]);
+    assert_eq!(step_record.path, "sources/assembly.STEP");
+    assert_eq!(fs::read(&step_path)?, fs::read(step)?);
+    assert!(matches!(
+        store.step_source(ID),
+        Err(StoreError::NotFound(_))
+    ));
 
     let mut legacy_page = original_page;
     legacy_page.steps = vec!["从已编制的工艺资料导入".into()];
@@ -571,11 +590,134 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
         reopened.ingest_record(IMPORTED),
         Err(StoreError::NotFound(_))
     ));
+    assert!(matches!(
+        reopened.step_source(IMPORTED),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(step_path.is_file(), "已废止的 STEP 仍保存在项目档案中");
     assert_eq!(reopened.page(IMPORTED, "OP2")?, legacy_page);
     assert_eq!(fs::read(archived)?, archive_contents);
     assert_eq!(
         fs::read(reopened.project_file(IMPORTED, "sources/route.csv")?)?,
         fs::read(source)?
     );
+    Ok(())
+}
+
+/// 生成两个不同颜色的 1×1 PNG，外壳共用，仅 IDAT 不同。
+fn pixel(warm: bool) -> Vec<u8> {
+    let header =
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90\x77\x53\xde";
+    let idat = if warm {
+        b"\0\0\0\x0cIDAT\x78\x9c\x63\xf8\xbf\x25\0\0\x04\xb9\x02\x04\x4e\xec\x8a\x04"
+    } else {
+        b"\0\0\0\x0cIDAT\x78\x9c\x63\x58\x75\xe2\x03\0\x04\x82\x02\x63\x35\xe8\x7e\x36"
+    };
+    let end = b"\0\0\0\0IEND\xae\x42\x60\x82";
+    [header.as_slice(), idat, end].concat()
+}
+
+#[test]
+fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResult {
+    use sop_model::ViewSource;
+
+    let (_dir, mut store) = store()?;
+    let original = store.page(ID, "OP2")?;
+    let mut view: View = serde_json::from_value(json!({
+        "id": "operation-view", "purpose": "localAssembly",
+        "source": { "kind": "cad", "recipe": {
+            "selectors": [], "camera": {
+                "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+                "projection": "orthographic", "scale": 1.0
+            },
+            "resolution": [1, 1], "units": "millimeter", "intent": "装配位置",
+            "side": "front", "verified": []
+        }},
+        "anchors": []
+    }))?;
+    let mut callout = original.callouts[0].clone();
+    callout.id = "operation-label-before".into();
+    callout.text = "装入位置".into();
+    let first_png = pixel(false);
+    let rect = original.panels[0].rect;
+    let first = store.attach_view(
+        ID,
+        "OP2",
+        RenderedPanel {
+            view: view.clone(),
+            rect,
+            callouts: vec![callout.clone()],
+            png: first_png.clone(),
+        },
+    )?;
+    let first_image = format!("media/{}.png", &sha256_hex(&first_png)[..16]);
+    assert_eq!(first.panels[1].image, first_image);
+    assert_eq!(first.panels[1].id, view.id);
+    assert_eq!(first.panels[1].view_id, view.id);
+    assert_eq!(first.callouts[1].panel_id, view.id);
+    assert_eq!(first.panels[0], original.panels[0]);
+    assert_eq!(first.callouts[0], original.callouts[0]);
+    assert_eq!(store.project(ID)?.views, [view.clone()]);
+    let rev1 = store.generate(ID)?;
+
+    let ViewSource::Cad { recipe } = &mut view.source else {
+        unreachable!("合成视图使用 CAD 配方");
+    };
+    recipe.intent = "复核装配面".into();
+    callout.id = "operation-label-after".into();
+    callout.text = "核对装配面".into();
+    let next_png = pixel(true);
+    let next_image = format!("media/{}.png", &sha256_hex(&next_png)[..16]);
+    let next_path = store.project_file(ID, &next_image)?;
+    let replacement = || RenderedPanel {
+        view: view.clone(),
+        rect,
+        callouts: vec![callout.clone()],
+        png: next_png.clone(),
+    };
+    let before_failure = store.project(ID)?;
+    let mut duplicate = replacement();
+    duplicate.callouts[0].id.clone_from(&duplicate.view.id);
+    assert!(matches!(
+        store.attach_view(ID, "OP2", duplicate),
+        Err(StoreError::Invalid(_))
+    ));
+    fs::write(&next_path, &first_png)?;
+    assert!(matches!(
+        store.attach_view(ID, "OP2", replacement()),
+        Err(StoreError::Integrity(_))
+    ));
+    assert_eq!(store.project(ID)?, before_failure);
+    assert_eq!(store.page(ID, "OP2")?, first);
+    assert_eq!(fs::read(&next_path)?, first_png);
+    fs::remove_file(&next_path)?;
+
+    let second = store.attach_view(ID, "OP2", replacement())?;
+    assert_eq!(second.panels.len(), 2);
+    assert_eq!(second.panels[0], original.panels[0]);
+    assert_eq!(second.panels[1].image, next_image);
+    assert_eq!(second.callouts.len(), 2);
+    assert_eq!(second.callouts[0], original.callouts[0]);
+    assert_eq!(second.callouts[1].id, callout.id);
+    assert_eq!(store.attach_view(ID, "OP2", replacement())?, second);
+    assert_eq!(store.project(ID)?.views, [view]);
+    assert_eq!(fs::read(store.project_file(ID, &first_image)?)?, first_png);
+    assert_eq!(fs::read(next_path)?, next_png);
+
+    let rev2 = store.generate(ID)?;
+    for (revision, label, png) in [
+        (rev1, "operation-label-before", first_png),
+        (rev2, "operation-label-after", next_png),
+    ] {
+        let (_, bytes) = store.revision_bytes(ID, revision.number)?;
+        let book = BookView::open(&bytes)?;
+        let sheet = book.sheet("工序二")?;
+        assert!(sheet.shape("operation-view").is_some());
+        assert!(sheet.shape(label).is_some());
+        let pkg = Package::from_bytes(&bytes)?;
+        assert!(pkg.names().any(|name| {
+            name.starts_with("xl/media/") && pkg.get(name) == Some(png.as_slice())
+        }));
+    }
     Ok(())
 }
