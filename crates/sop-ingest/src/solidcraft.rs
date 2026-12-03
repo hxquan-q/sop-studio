@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 
 use crate::IngestError;
 
@@ -17,6 +18,45 @@ const SCRIPT: &[u8] = br#"{"commands":[{"command":"component.list","params":{}}]
 /// Windows 下不弹控制台窗口。
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// SolidCraft 按扩展名选解析器。临时 .step 副本与使用它的会话共存，原件名不变。
+pub struct SolidCraftStep {
+    path: PathBuf,
+    _temporary: Option<TempDir>,
+}
+
+impl SolidCraftStep {
+    pub fn prepare(source: &Path) -> Result<Self, IngestError> {
+        let is_step_path = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+        if is_step_path {
+            return Ok(Self {
+                path: source.to_owned(),
+                _temporary: None,
+            });
+        }
+        let name = source.with_extension("step");
+        let name = name.file_name().ok_or_else(|| {
+            IngestError::Invalid(format!("STEP 原件没有文件名：{}", source.display()))
+        })?;
+        let temporary = tempfile::Builder::new()
+            .prefix("sop-step-")
+            .tempdir()
+            .map_err(|e| io_err(source, e))?;
+        let path = temporary.path().join(name);
+        fs::copy(source, &path).map_err(|e| io_err(source, e))?;
+        Ok(Self {
+            path,
+            _temporary: Some(temporary),
+        })
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
 
 /// 一个固定路径的 SolidCraft 命令行。
 #[derive(Debug, Clone)]
@@ -89,12 +129,13 @@ impl SolidCraft {
     }
 
     fn run(&self, step: &Path, json_out: &Path) -> Result<Vec<u8>, IngestError> {
+        let input = SolidCraftStep::prepare(step)?;
         let mut child = self
             .command()
             .arg("run")
             .arg("-")
             .arg("--in")
-            .arg(step)
+            .arg(input.as_path())
             .arg("--results")
             .arg("--quiet")
             .arg("--json-out")

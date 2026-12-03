@@ -43,13 +43,36 @@ pub struct IngestRecord {
     pub findings: Vec<Finding>,
 }
 
+/// 出图用的原件角色只留在本地归档，不改变导入记录的 API。
+#[derive(Serialize, Deserialize)]
+struct ArchivedIngest {
+    #[serde(flatten)]
+    record: IngestRecord,
+    #[serde(default)]
+    geometry: Option<ArchivedGeometry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ArchivedGeometry {
+    Step { index: usize },
+    NoStep,
+}
+
 impl Store {
     /// 新建项目。项目编号已存在时报冲突，不覆盖已有项目。
+    /// `step_index` 是 `sources` 中经过 STEP 导入的原件位置；仅有实例清单时为 `None`。
     pub fn create_project(
         &mut self,
         draft: ProductDraft,
         sources: &[SourceFile<'_>],
+        step_index: Option<usize>,
     ) -> Result<Project> {
+        let geometry = match step_index {
+            Some(index) if index < sources.len() => ArchivedGeometry::Step { index },
+            Some(_) => return Err(StoreError::Invalid("STEP 原件不在归档列表中".into())),
+            None => ArchivedGeometry::NoStep,
+        };
         let ProductDraft {
             mut project,
             bom,
@@ -91,7 +114,11 @@ impl Store {
             };
             let path = dir.join(RECORD);
             fs::create_dir_all(&dir).map_err(io_at(&dir))?;
-            fs::write(&path, to_json(&record)?).map_err(io_at(&path))?;
+            let archived = ArchivedIngest {
+                record,
+                geometry: Some(geometry),
+            };
+            fs::write(&path, to_json(&archived)?).map_err(io_at(&path))?;
             self.put_project(&project, &pages)
         })();
         if let Err(e) = written {
@@ -131,6 +158,10 @@ impl Store {
 
     /// 新建项目时保存的导入记录。
     pub fn ingest_record(&self, id: &str) -> Result<IngestRecord> {
+        Ok(self.archived_ingest(id)?.record)
+    }
+
+    fn archived_ingest(&self, id: &str) -> Result<ArchivedIngest> {
         let superseded: Option<bool> = self
             .db
             .query_row(
@@ -157,27 +188,47 @@ impl Store {
     /// 当前导入的 STEP 原件及归档时记录的摘要。已替换的导入和实例清单不是出图来源。
     pub fn step_source(&self, id: &str) -> Result<(PathBuf, StoredFile)> {
         let missing = || StoreError::NotFound(format!("项目 {id} 的 STEP 原件"));
-        let source = self
-            .ingest_record(id)?
-            .sources
-            .into_iter()
-            .find(|file| {
-                Path::new(&file.path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("stp") || ext.eq_ignore_ascii_case("step")
-                    })
-            })
-            .ok_or_else(missing)?;
-        let path = self.project_file(id, &source.path)?;
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => Ok((path, source)),
-            Ok(_) => Err(missing()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing()),
-            Err(e) => Err(io_at(&path)(e)),
+        let ArchivedIngest { record, geometry } = self.archived_ingest(id)?;
+        match geometry {
+            Some(ArchivedGeometry::Step { index }) => {
+                let source = record.sources.into_iter().nth(index).ok_or_else(|| {
+                    StoreError::Integrity(format!("项目 {id} 的 STEP 归档位置无效"))
+                })?;
+                let path = self.project_file(id, &source.path)?;
+                match fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => Ok((path, source)),
+                    Ok(_) => Err(missing()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Err(missing()),
+                    Err(e) => Err(io_at(&path)(e)),
+                }
+            }
+            Some(ArchivedGeometry::NoStep) => Err(missing()),
+            // 旧归档没有角色字段：用 Part 21 的文件头识别，不依赖上传文件名。
+            None => {
+                for source in record.sources.into_iter().rev() {
+                    let path = self.project_file(id, &source.path)?;
+                    if has_step_header(&path)? {
+                        return Ok((path, source));
+                    }
+                }
+                Err(missing())
+            }
         }
     }
+}
+
+fn has_step_header(path: &Path) -> Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_at(path)(e)),
+    };
+    let mut header = Vec::new();
+    file.take(256)
+        .read_to_end(&mut header)
+        .map_err(io_at(path))?;
+    let text = header.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&header);
+    Ok(text.trim_ascii_start().starts_with(b"ISO-10303-21;"))
 }
 
 /// 原件文件名只能是一个普通文件名。

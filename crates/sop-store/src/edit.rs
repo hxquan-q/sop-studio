@@ -9,12 +9,12 @@ use sop_audit::{history_text, tool_text};
 use sop_model::{
     DocumentField, FieldOverride, FieldRef, HeaderField, HistoryEntry, MaterialAttr, MaterialRole,
     Page, Proposal, ProposalState, Quantity, SheetField, SignRole, Source, SourceKind, TextFormats,
-    TextSection, ToolLine, WorkState,
+    TextSection, ToolLine,
 };
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError};
-use crate::review::open_route_findings;
+use crate::review::mark_operation_edited;
 use crate::store::{Store, now, save_page, save_project, to_json};
 
 /// 一条待登记的修改建议。
@@ -559,14 +559,7 @@ impl Store {
             revision: next,
         });
         let mut project = self.project(id)?;
-        if let Some(op) = project.route.iter_mut().find(|o| o.id == page.operation_id) {
-            let open = open_route_findings(op);
-            op.state = if open.is_empty() {
-                WorkState::Draft
-            } else {
-                WorkState::NeedsConfirmation { findings: open }
-            };
-        }
+        mark_operation_edited(&mut project, &page.operation_id);
         proposal.state = ProposalState::Accepted {
             by: by.to_owned(),
             at: now()?,

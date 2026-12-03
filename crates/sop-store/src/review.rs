@@ -130,7 +130,7 @@ fn materials_id(op: &Operation) -> String {
 }
 
 /// 工序上还没确认的导入待确认项（如工序类别）。缺料项每个修订按页面重算，不在此列。
-pub(crate) fn open_route_findings(op: &Operation) -> Vec<Finding> {
+fn open_route_findings(op: &Operation) -> Vec<Finding> {
     match &op.state {
         WorkState::NeedsConfirmation { findings } | WorkState::Conflict { findings } => findings
             .iter()
@@ -139,6 +139,22 @@ pub(crate) fn open_route_findings(op: &Operation) -> Vec<Finding> {
             .cloned()
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// 编辑工作页不改变已生成的修订，也不继承那份文件的签审状态。
+pub(crate) fn mark_operation_edited(project: &mut Project, operation_id: &str) {
+    if let Some(op) = project
+        .route
+        .iter_mut()
+        .find(|entry| entry.id == operation_id)
+    {
+        let open = open_route_findings(op);
+        op.state = if open.is_empty() {
+            WorkState::Draft
+        } else {
+            WorkState::NeedsConfirmation { findings: open }
+        };
     }
 }
 
@@ -485,7 +501,8 @@ impl Store {
         if role == SignRole::Approver {
             let pages = self.pages(id)?;
             for op in &mut project.route {
-                if has_pages(&pages, &op.id) {
+                // 署名属于已生成的文件；后来编辑的工作页仍是草稿。
+                if !matches!(op.state, WorkState::Draft) && has_pages(&pages, &op.id) {
                     op.state = WorkState::Signed { revision: number };
                 }
             }

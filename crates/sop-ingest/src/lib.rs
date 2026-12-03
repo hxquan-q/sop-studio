@@ -18,7 +18,7 @@ pub use assembly::{Occurrence, read_occurrences};
 pub use bom::{BomLine, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use route::{RouteDraft, read_route};
-pub use solidcraft::{SolidCraft, file_sha256};
+pub use solidcraft::{SolidCraft, SolidCraftStep, file_sha256};
 
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -213,6 +213,7 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
             findings: route.findings,
         },
         &[],
+        None,
     )?;
 
     let rev = store.generate(IMPORTED)?;
@@ -511,7 +512,7 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
     let (dir, mut store) = store()?;
     let source = dir.path().join("route.csv");
     fs::write(&source, "工序号,工序名称\nOP2,装配支架\n")?;
-    let step = dir.path().join("assembly.STEP");
+    let step = dir.path().join("assembly");
     fs::write(&step, "ISO-10303-21;\nEND-ISO-10303-21;")?;
     let route = read_route(&source)?;
     let mut imported = project()?;
@@ -534,10 +535,11 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
                 path: &source,
             },
             SourceFile {
-                name: "assembly.STEP",
+                name: "assembly",
                 path: &step,
             },
         ],
+        Some(1),
     )?;
     let original_page = store.page(IMPORTED, "OP2")?;
     let archived = store.project_file(IMPORTED, "ingest.json")?;
@@ -555,8 +557,18 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
     );
     let (step_path, step_record) = store.step_source(IMPORTED)?;
     assert_eq!(step_record, store.ingest_record(IMPORTED)?.sources[1]);
-    assert_eq!(step_record.path, "sources/assembly.STEP");
+    assert_eq!(step_record.path, "sources/assembly");
     assert_eq!(fs::read(&step_path)?, fs::read(step)?);
+    // 旧记录没有几何角色，仍可按文件头找到这个没有扩展名的原件。
+    fs::write(
+        &archived,
+        serde_json::to_vec(&store.ingest_record(IMPORTED)?)?,
+    )?;
+    assert_eq!(
+        store.step_source(IMPORTED)?,
+        (step_path.clone(), step_record)
+    );
+    fs::write(&archived, &archive_contents)?;
     assert!(matches!(
         store.step_source(ID),
         Err(StoreError::NotFound(_))
@@ -661,6 +673,31 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     assert_eq!(first.callouts[0], original.callouts[0]);
     assert_eq!(store.project(ID)?.views, [view.clone()]);
     let rev1 = store.generate(ID)?;
+    let first_signature = store.sign(
+        ID,
+        rev1.number,
+        &rev1.file.sha256,
+        "批准人",
+        SignRole::Approver,
+    )?;
+    let signed = WorkState::Signed {
+        revision: rev1.number,
+    };
+    assert_eq!(op_state(&store)?, signed);
+    assert_eq!(
+        store.attach_view(
+            ID,
+            "OP2",
+            RenderedPanel {
+                view: view.clone(),
+                rect,
+                callouts: vec![callout.clone()],
+                png: first_png.clone(),
+            },
+        )?,
+        first
+    );
+    assert_eq!(op_state(&store)?, signed, "原样重挂不改变工序状态");
 
     let ViewSource::Cad { recipe } = &mut view.source else {
         unreachable!("合成视图使用 CAD 配方");
@@ -715,11 +752,49 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     assert_eq!(second.callouts[0], original.callouts[0]);
     assert_eq!(second.callouts[1].id, callout.id);
     assert_eq!(store.attach_view(ID, "OP2", replacement())?, second);
-    assert_eq!(store.project(ID)?.views, [view]);
+    assert_eq!(store.project(ID)?.views, [view.clone()]);
+    assert_eq!(op_state(&store)?, WorkState::Draft);
+    assert_eq!(
+        store.review(ID)?.signatures,
+        std::slice::from_ref(&first_signature)
+    );
     assert_eq!(fs::read(store.project_file(ID, &first_image)?)?, first_png);
     assert_eq!(fs::read(next_path)?, next_png);
 
     let rev2 = store.generate(ID)?;
+    let mut amended = replacement();
+    let ViewSource::Cad { recipe } = &mut amended.view.source else {
+        unreachable!("合成视图使用 CAD 配方");
+    };
+    recipe.intent = "再核对装配面".into();
+    store.attach_view(ID, "OP2", amended)?;
+    assert_eq!(
+        store.gate(ID, rev2.number)?.gate,
+        SignGate::NeedsConfirmation
+    );
+    store.confirm(
+        ID,
+        rev2.number,
+        &rev2.file.sha256,
+        "工程师",
+        Some("复核修订配图"),
+    )?;
+    let second_signature = store.sign(
+        ID,
+        rev2.number,
+        &rev2.file.sha256,
+        "批准人",
+        SignRole::Approver,
+    )?;
+    assert_eq!(
+        op_state(&store)?,
+        WorkState::Draft,
+        "旧文件署名不应批准工作页"
+    );
+    assert_eq!(
+        store.review(ID)?.signatures,
+        [first_signature, second_signature]
+    );
     for (revision, label, png) in [
         (rev1, "Callout_OP2_1_0", first_png),
         (rev2, "Callout_OP2_1_1", next_png),

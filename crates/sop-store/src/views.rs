@@ -10,6 +10,7 @@ use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
 use tempfile::NamedTempFile;
 
 use crate::error::{Result, StoreError, io_at};
+use crate::review::mark_operation_edited;
 use crate::store::{Store, save_page, save_project, sha256_hex};
 
 /// 一张已渲染的工序图及其版面和标注。图与项目视图使用同一个 ID。
@@ -110,18 +111,29 @@ impl Store {
             callout.panel_id.clone_from(view_id);
         }
 
-        match page.panels.iter_mut().find(|entry| &entry.id == view_id) {
-            Some(existing) => *existing = panel,
-            None => page.panels.push(panel),
+        let existing_panel = page.panels.iter_mut().find(|entry| &entry.id == view_id);
+        let existing_callouts = page
+            .callouts
+            .iter()
+            .filter(|entry| &entry.panel_id == view_id);
+        if existing_view.as_deref() != Some(&view)
+            || existing_panel.as_deref() != Some(&panel)
+            || !existing_callouts.eq(callouts.iter())
+        {
+            match existing_panel {
+                Some(existing) => *existing = panel,
+                None => page.panels.push(panel),
+            }
+            page.callouts.retain(|entry| &entry.panel_id != view_id);
+            page.callouts.extend(callouts);
+            match existing_view {
+                Some(existing) => *existing = view,
+                None => project.views.push(view),
+            }
+            mark_operation_edited(&mut project, &page.operation_id);
+            save_project(&tx, &project)?;
+            save_page(&tx, id, &page)?;
         }
-        page.callouts.retain(|entry| &entry.panel_id != view_id);
-        page.callouts.extend(callouts);
-        match existing_view {
-            Some(existing) => *existing = view,
-            None => project.views.push(view),
-        }
-        save_project(&tx, &project)?;
-        save_page(&tx, id, &page)?;
         // 先发布不可变图片再提交引用，失败时页面和视图仍指向原来的图片。
         self.store_panel_png(id, &image, &png)?;
         tx.commit()?;

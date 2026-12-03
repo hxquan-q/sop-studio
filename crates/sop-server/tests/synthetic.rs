@@ -19,7 +19,7 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use sop_model::{CompanyLibrary, Page, Project, Quantity, Revision};
 use sop_server::{DirAssets, router};
-use sop_store::Store;
+use sop_store::{Store, StoreError};
 use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -471,7 +471,7 @@ fn new_project_form(
 
 #[tokio::test]
 async fn new_project_runs_as_job() -> TestResult {
-    let (_dir, app) = app()?;
+    let (dir, app) = app()?;
     let meta = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1"});
     let route = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\nA02,检验,否\n";
     let assembly = json!([{"components": [
@@ -500,15 +500,9 @@ async fn new_project_runs_as_job() -> TestResult {
         "未配置 SolidCraft 时不收 STEP"
     );
 
-    let accepted = send(
-        &app,
-        new_project_form(&parts((
-            "assembly",
-            "实例.json",
-            serde_json::to_vec(&assembly)?,
-        ))?)?,
-    )
-    .await?;
+    // 几何角色由上传字段决定，实例清单即使叫 .step 也不是三维原件。
+    let assembly_parts = parts(("assembly", "实例.step", serde_json::to_vec(&assembly)?))?;
+    let accepted = send(&app, new_project_form(&assembly_parts)?).await?;
     assert_eq!(
         accepted.status,
         StatusCode::ACCEPTED,
@@ -539,6 +533,13 @@ async fn new_project_runs_as_job() -> TestResult {
         .json()?;
     assert_eq!(record["bom"].as_array().map(Vec::len), Some(1));
     assert_eq!(record["sources"][0]["path"], "sources/路线.csv");
+    assert_eq!(record["sources"][2]["path"], "sources/实例.step");
+    assert!(record.get("geometry").is_none());
+    let store = Store::open(dir.path().join("data"))?;
+    assert!(matches!(
+        store.step_source("new-1"),
+        Err(StoreError::NotFound(_))
+    ));
     assert!(record["allocations"].as_array().is_some_and(Vec::is_empty));
     let pages = send(&app, get("/api/projects/new-1/pages")?)
         .await?
@@ -550,15 +551,7 @@ async fn new_project_runs_as_job() -> TestResult {
         "候选不应写进页面物料"
     );
 
-    let again = send(
-        &app,
-        new_project_form(&parts((
-            "assembly",
-            "实例.json",
-            serde_json::to_vec(&assembly)?,
-        ))?)?,
-    )
-    .await?;
+    let again = send(&app, new_project_form(&assembly_parts)?).await?;
     assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
     let list = send(&app, get("/api/imports")?).await?.json()?;
     assert_eq!(list.as_array().map(Vec::len), Some(1));

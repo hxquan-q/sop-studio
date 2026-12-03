@@ -300,7 +300,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .zip(files)
                 .map(|(name, path)| SourceFile { name, path })
                 .collect();
-            let project = store.create_project(draft, &sources)?;
+            let step_index = step.is_some().then_some(sources.len() - 1);
+            let project = store.create_project(draft, &sources, step_index)?;
             let record = store.ingest_record(&id)?;
             let pending = project
                 .route

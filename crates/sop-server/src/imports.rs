@@ -171,11 +171,12 @@ fn run(
         name: &u.name,
         path: &u.path,
     });
+    let step_index = matches!(geometry, Geometry::Step(..)).then_some(sources.len() - 1);
     let mut store = store
         .lock()
         .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
     store
-        .create_project(draft, &sources)
+        .create_project(draft, &sources, step_index)
         .map(drop)
         .map_err(|e| e.to_string())
 }
