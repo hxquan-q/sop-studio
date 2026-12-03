@@ -1,3 +1,4 @@
+import type { AgentStatus } from "../model/AgentStatus";
 import type { CompanyLibrary } from "../model/CompanyLibrary";
 import type { Confirmation } from "../model/Confirmation";
 import type { ConfirmRequest } from "../model/ConfirmRequest";
@@ -16,13 +17,13 @@ import type { Signature } from "../model/Signature";
 import type { SignRequest } from "../model/SignRequest";
 import type { ViewOrder } from "../model/ViewOrder";
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, { cache: "no-store", ...init });
@@ -42,7 +43,7 @@ function absentOn404<T>(error: unknown): T | null {
   throw error;
 }
 
-function projectPath(project: string) {
+export function projectPath(project: string) {
   return `/projects/${encodeURIComponent(project)}`;
 }
 
@@ -69,14 +70,15 @@ export function importLibrary(files: File[]) {
 export async function loadProject(projectId: string, signal?: AbortSignal) {
   const path = projectPath(projectId);
   const scope = new URLSearchParams({ projectId });
-  const [project, pages, review, ingest, render] = await Promise.all([
+  const [project, pages, review, ingest, render, agent] = await Promise.all([
     request<Project>(path, { signal }),
     request<Page[]>(`${path}/pages`, { signal }),
     request<ReviewState>(`${path}/review`, { signal }),
     request<IngestRecord>(`${path}/ingest`, { signal }).catch(absentOn404<IngestRecord>),
     request<RenderStatus>(`/render?${scope}`, { signal }),
+    request<AgentStatus>("/agent", { signal }),
   ]);
-  return { project, pages, review, ingest, canRender: render.available };
+  return { project, pages, review, ingest, canRender: render.available, agentAvailable: agent.available };
 }
 
 export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }) {

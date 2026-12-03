@@ -27,7 +27,20 @@ function SourceField({ name, source }: { name: string; source?: Source }) {
   </div>;
 }
 
-export function RecipeEditor({ page, operation, route, ingest, locked, save, close }: {
+/** Agent 草案转成编辑器行；草案只预填表单，保存仍走工程师本人的配方保存。
+ *  草案没写名称的 BOM 行沿用本页同一 BOM 行的现有名称，不让草案悄悄换成 BOM 通用名。 */
+function draftMaterial(draft: RecipeUpdate, current: MaterialRow[]): MaterialRow[] {
+  return draft.materials.map((line, id) => {
+    if (line.kind === "restated") {
+      return { id, kind: "restated", reference: line.operationId, name: line.name, amount: { kind: "count", value: line.count }, source: line.basis };
+    }
+    const reference = String(line.bomRow);
+    const name = line.name ?? current.find((row) => row.kind === "bom" && row.reference === reference)?.name;
+    return { id, kind: "bom", reference, name, amount: line.quantity, source: line.basis };
+  });
+}
+
+export function RecipeEditor({ page, operation, route, ingest, locked, save, close, draft, problem }: {
   page: Page;
   operation: Operation;
   route: Operation[];
@@ -35,24 +48,34 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
   locked: boolean;
   save: (recipe: RecipeUpdate) => Promise<void>;
   close: () => void;
+  /** Agent 给出的配方草案。 */
+  draft?: RecipeUpdate;
+  /** 草案按保存规则核对出的问题。 */
+  problem?: string;
 }) {
   const prior = route.slice(0, route.findIndex((item) => item.id === operation.id));
   const lastDecision = page.overrides.findLast((entry) => entry.field.kind === "operation" && entry.basis.kind === "engineer");
   const awaitingKind = !lastDecision && ingest.findings.some((finding) => finding.id === `operation:${operation.code}:kind`);
-  const [material, setMaterial] = useState<MaterialRow[]>(() => page.materials.map((line, id) => {
-    if (line.role.kind === "restated") {
-      const { fromOperation } = line.role;
-      return { id, kind: "restated", reference: prior.find((op) => op.code === fromOperation)?.id ?? "",
-        name: line.name, amount: line.qtyPage, source: line.sources[0] };
-    }
-    const bom = ingest.bom.find((row) => row.partNo === line.partNo &&
-      line.sources.some((source) => row.source.reference === source.reference && source.kind === "bom"));
-    return { id, kind: "bom", reference: bom ? String(bom.row) : "", name: line.name,
-      amount: line.qtyPage, source: line.sources[1] };
-  }));
-  const [parameters, setParameters] = useState<ParameterRow[]>(() => page.parameters.map((item, id) => ({ ...item, id })));
-  const [nextId, setNextId] = useState(Math.max(page.materials.length, page.parameters.length));
-  const [noNew, setNoNew] = useState(operation.noNewMaterial);
+  const [material, setMaterial] = useState<MaterialRow[]>(() => {
+    const current: MaterialRow[] = page.materials.map((line, id) => {
+      if (line.role.kind === "restated") {
+        const { fromOperation } = line.role;
+        return { id, kind: "restated", reference: prior.find((op) => op.code === fromOperation)?.id ?? "",
+          name: line.name, amount: line.qtyPage, source: line.sources[0] };
+      }
+      const bom = ingest.bom.find((row) => row.partNo === line.partNo &&
+        line.sources.some((source) => row.source.reference === source.reference && source.kind === "bom"));
+      return { id, kind: "bom", reference: bom ? String(bom.row) : "", name: line.name,
+        amount: line.qtyPage, source: line.sources[1] };
+    });
+    return draft ? draftMaterial(draft, current) : current;
+  });
+  const [parameters, setParameters] = useState<ParameterRow[]>(() =>
+    (draft?.parameters ?? page.parameters).map((item, id) => ({ ...item, id })));
+  const [nextId, setNextId] = useState(() => draft
+    ? Math.max(draft.materials.length, draft.parameters.length)
+    : Math.max(page.materials.length, page.parameters.length));
+  const [noNew, setNoNew] = useState(draft?.noNewMaterial ?? operation.noNewMaterial);
   const [error, setError] = useState("");
 
   function add(kind: MaterialRow["kind"] | "parameter") {
@@ -102,21 +125,24 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
 
   return <form className="recipe-form" onSubmit={submit}>
     <h2>工序配方</h2>
+    {draft && <p className="recipe-draft-note">已填入 Agent 草案。逐项核对后，以你的姓名保存才会写入配方。</p>}
+    {problem && <p className="flow-error" role="alert">草案未通过保存核对：{problem}</p>}
     <fieldset className="flow-fields" disabled={locked}>
       <legend>作业要求</legend>
-      <label>工序类别<select name="kind" required defaultValue={awaitingKind ? "" : operation.kind}>
+      <label>工序类别<select name="kind" required defaultValue={draft?.kind ?? (awaitingKind ? "" : operation.kind)}>
         <option value="">待确认</option>
         {Object.entries(operationKindLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       <div className="flow-grid">
         {(["hsf", "esd"] as const).map((flag) => <label key={flag}>{flag === "hsf" ? "HSF" : "静电防护"}
-          <select name={flag} required defaultValue={protectionNeedsDecision(page, flag) ? "" : page.header[flag] ? "yes" : "no"}>
+          <select name={flag} required defaultValue={draft ? (draft[flag] ? "yes" : "no")
+            : protectionNeedsDecision(page, flag) ? "" : page.header[flag] ? "yes" : "no"}>
             <option value="">待确认</option>
             <option value="yes">有</option>
             <option value="no">无</option>
           </select></label>)}
       </div>
-      <label>作业步骤（每行一步）<textarea name="steps" rows={4} defaultValue={page.steps.join("\n")} required /></label>
+      <label>作业步骤（每行一步）<textarea name="steps" rows={4} defaultValue={(draft?.steps ?? page.steps).join("\n")} required /></label>
     </fieldset>
     <fieldset className="flow-fields" disabled={locked}>
       <legend>工序用料</legend>
@@ -170,8 +196,8 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
     </fieldset>
     <fieldset className="flow-fields" disabled={locked}>
       <legend>编制记录</legend>
-      <label>工程师姓名<input name="by" defaultValue={lastDecision?.basis.reference} required /></label>
-      <label>工序与步骤依据<input name="basis" defaultValue={lastDecision?.basis.note} required /></label>
+      <label>工程师姓名<input name="by" defaultValue={draft ? "" : lastDecision?.basis.reference} required /></label>
+      <label>工序与步骤依据<input name="basis" defaultValue={draft?.basis ?? lastDecision?.basis.note} required /></label>
     </fieldset>
     {error && <p className="flow-error" role="alert">{error}</p>}
     <div className="flow-actions">

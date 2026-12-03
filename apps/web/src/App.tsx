@@ -184,7 +184,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
       {(route) => {
         if (result.status === "loading") return <Loading />;
         if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
-        const { project, pages, review, ingest, canRender } = result.data;
+        const { project, pages, review, ingest, canRender, agentAvailable } = result.data;
         return (
           <div className="live-body">
             {generateError && <p className="flow-error live-error" role="alert">{generateError}</p>}
@@ -193,6 +193,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
                   operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
+                  agent={agentAvailable ? { projectId, refresh: retry } : undefined}
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision}

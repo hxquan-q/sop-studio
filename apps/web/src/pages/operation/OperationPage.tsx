@@ -16,6 +16,7 @@ import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
 import { routeHref } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
+import { AgentPanel } from "./AgentPanel";
 import { Inspector } from "./Inspector";
 import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
@@ -36,6 +37,8 @@ type OperationPageProps = {
     save: (id: string, recipe: RecipeUpdate) => Promise<void>;
     locked: boolean;
   };
+  /** Agent 已配置时提供；断开模型时为空，人工编审不受影响。 */
+  agent?: { projectId: string; refresh: () => void };
 };
 
 /** 本页的发现：工序状态里的，加上最新修订审计中落在本页的，按编号去重。 */
@@ -98,6 +101,7 @@ function PageWorkspace({
   assetUrl,
   authoring,
   render,
+  agent,
 }: {
   operation: Operation;
   page: Page;
@@ -107,9 +111,11 @@ function PageWorkspace({
   assetUrl?: (path: string) => string;
   authoring?: OperationPageProps["authoring"];
   render?: OperationPageProps["render"];
+  agent?: OperationPageProps["agent"];
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
+  const [draft, setDraft] = useState<{ draft: RecipeUpdate; problem?: string }>();
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -130,7 +136,11 @@ function PageWorkspace({
         {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
-            close={() => setEditing(undefined)} />
+            draft={draft?.draft} problem={draft?.problem}
+            close={() => {
+              setEditing(undefined);
+              setDraft(undefined);
+            }} />
         ) : editing === "render" && authoring && render ? (
           <RenderForm page={page} ingest={authoring.ingest} slots={slots}
             start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} />
@@ -153,6 +163,11 @@ function PageWorkspace({
                 <ul>{job.state.findings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
               </Section>
             </div>}
+            {agent && <AgentPanel projectId={agent.projectId} pageId={page.id} refresh={agent.refresh}
+              openDraft={authoring && !authoring.locked ? (next, problem) => {
+                setDraft({ draft: next, problem });
+                setEditing("recipe");
+              } : undefined} />}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
               onSelect={setSelected} isIngested={Boolean(authoring)} />
           </>
@@ -162,7 +177,7 @@ function PageWorkspace({
   );
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render }: OperationPageProps) {
+export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, agent }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
@@ -211,7 +226,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
         </div>
         {page ? (
           <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
-            assetUrl={assetUrl} authoring={authoring} render={render} />
+            assetUrl={assetUrl} authoring={authoring} render={render} agent={agent} />
         ) : (
           <>
             <div className="op-canvas">
