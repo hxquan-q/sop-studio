@@ -27,6 +27,7 @@ import {
   viewSourceLabels,
 } from "../../lib/labels";
 import type { Source } from "../../model/Source";
+import { protectionNeedsDecision } from "./protection";
 
 type Inspected = { title: string; rows: FieldRow[]; sources: Source[] | null };
 
@@ -34,13 +35,15 @@ function rectMm(rect: Rect): string {
   return `${emuToMm(rect.x)}, ${emuToMm(rect.y)} · ${emuToMm(rect.cx)} × ${emuToMm(rect.cy)} mm`;
 }
 
-function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLibrary | null): Inspected | null {
+function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLibrary | null, isIngested: boolean): Inspected | null {
   switch (ref.kind) {
     case "header": {
       const value = page.header[ref.field];
+      const { field } = ref;
+      const pending = isIngested && (field === "hsf" || field === "esd") && protectionNeedsDecision(page, field);
       return {
         title: headerFieldLabels[ref.field],
-        rows: [{ label: "值", value: typeof value === "boolean" ? (value ? "是" : "否") : value }],
+        rows: [{ label: "值", value: pending ? "待确认" : typeof value === "boolean" ? (value ? "是" : "否") : value }],
         sources: null,
       };
     }
@@ -172,7 +175,8 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
           { label: "关键工位", value: operation.keyStation ? "是" : "否" },
           { label: "不新增投料", value: operation.noNewMaterial ? "是" : "否" },
         ],
-        sources: null,
+        sources: page.overrides.filter((entry) => entry.field.kind === "operation" &&
+          entry.field.operationId === operation.id).map((entry) => entry.basis),
       };
     }
   }
@@ -184,11 +188,12 @@ type InspectorProps = {
   library: CompanyLibrary | null;
   findings: Finding[];
   selected: FieldRef | null;
+  isIngested?: boolean;
   onSelect: (ref: FieldRef | null) => void;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect }: InspectorProps) {
-  const inspected = selected ? inspect(selected, page, project, library) : null;
+export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false }: InspectorProps) {
+  const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
   if (!selected || !inspected) {
     return (
       <div className="inspector">

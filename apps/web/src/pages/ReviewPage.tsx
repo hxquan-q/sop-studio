@@ -1,5 +1,6 @@
 import { Badge, Button, Link, Table } from "@raystack/apsara";
-import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, Download, FileX, PenLine } from "lucide-react";
+import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, ClipboardCheck, Download, FileX, PenLine } from "lucide-react";
+import type { ReactNode } from "react";
 import type { FileChange } from "../model/FileChange";
 import type { Page } from "../model/Page";
 import type { Revision } from "../model/Revision";
@@ -57,11 +58,11 @@ function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
         <span className="change-field">{refLabel(change.field)}</span>
         {change.covered ? (
           <Badge variant="neutral" size="micro" icon={<CircleCheck size={11} />}>
-            已覆盖
+            规则覆盖
           </Badge>
         ) : (
           <Badge variant="warning" size="micro" icon={<CircleDashed size={11} />}>
-            未覆盖
+            待人工核对
           </Badge>
         )}
       </div>
@@ -80,10 +81,12 @@ type DetailProps = {
   revision: Revision;
   gate: RevisionGate;
   pages: Page[];
+  isLatest: boolean;
   onSign?: SignHandler;
+  onConfirm?: (revision: Revision) => void;
 };
 
-function RevisionDetail({ review: { history }, revision, gate, pages, onSign }: DetailProps) {
+function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, onSign, onConfirm }: DetailProps) {
   const diff = history.diffs.find((item) => item.to === revision.number);
   const audit = history.audits.find((item) => item.revision === revision.number);
   const signatures = history.signatures.filter((item) => item.revision === revision.number);
@@ -108,13 +111,12 @@ function RevisionDetail({ review: { history }, revision, gate, pages, onSign }: 
         )}
       </Section>
       <div className="review-detail-side">
-        <Section title="审计" aside={audit && <VerdictBadge verdict={audit.verdict} />}>
-          {audit ? <FindingList findings={audit.findings} /> : <p className="sop-none">未审计</p>}
-        </Section>
         {(confirmations.length > 0 || gate.gate === "needsConfirmation") && (
           <Section title="确认" count={confirmations.length}>
             {confirmations.length === 0 ? (
-              <p className="sop-none">未确认</p>
+              isLatest && onConfirm
+                ? <Button size="small" leadingIcon={<ClipboardCheck size={14} />} onClick={() => onConfirm(revision)}>确认改动</Button>
+                : <p className="sop-none">未确认</p>
             ) : (
               <ul className="signature-list">
                 {confirmations.map((confirmation) => (
@@ -132,6 +134,9 @@ function RevisionDetail({ review: { history }, revision, gate, pages, onSign }: 
             )}
           </Section>
         )}
+        <Section title="审计" aside={audit && <VerdictBadge verdict={audit.verdict} />}>
+          {audit ? <FindingList findings={audit.findings} /> : <p className="sop-none">未审计</p>}
+        </Section>
         <Section title="署名" count={signatures.length} aside={<GateBadge gate={gate.gate} />}>
           {signatures.length === 0 ? (
             <p className="sop-none">未签署</p>
@@ -147,7 +152,7 @@ function RevisionDetail({ review: { history }, revision, gate, pages, onSign }: 
               ))}
             </ul>
           )}
-          {nextRole && (
+          {nextRole && isLatest && (
             <div className="sign-action">
               <Button
                 size="small"
@@ -171,9 +176,12 @@ type ReviewPageProps = {
   pages: Page[];
   revision?: number;
   onSign?: SignHandler;
+  onConfirm?: (revision: Revision) => void;
+  fileUrl?: (revision: Revision) => string;
+  actions?: ReactNode;
 };
 
-export function ReviewPage({ review, pages, revision, onSign }: ReviewPageProps) {
+export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl, actions }: ReviewPageProps) {
   const { history } = review;
   const latest = history.revisions.reduce<Revision | undefined>(
     (best, item) => (!best || item.number > best.number ? item : best),
@@ -185,72 +193,76 @@ export function ReviewPage({ review, pages, revision, onSign }: ReviewPageProps)
     <div className="review-layout">
       <div className="review-subject">
         <code>{history.subject}</code>
+        {actions}
       </div>
-      <Table className="revision-table">
-        <Table.Header>
-          <Table.Row>
-            <Table.Head>修订</Table.Head>
-            <Table.Head>来源</Table.Head>
-            <Table.Head className="num">大小</Table.Head>
-            <Table.Head>SHA-256</Table.Head>
-            <Table.Head>创建</Table.Head>
-            <Table.Head>上一修订</Table.Head>
-            <Table.Head>审计</Table.Head>
-            <Table.Head>签署</Table.Head>
-            <Table.Head className="num">署名</Table.Head>
-            <Table.Head className="col-action">文件</Table.Head>
-          </Table.Row>
-        </Table.Header>
-        <Table.Body>
-          {[...history.revisions]
-            .sort((a, b) => b.number - a.number)
-            .map((item) => {
-              const audit = history.audits.find((entry) => entry.revision === item.number);
-              const gate = review.gates.find((entry) => entry.revision === item.number);
-              const signed = history.signatures.filter((entry) => entry.revision === item.number).length;
-              const selected = item.number === current?.number;
-              return (
-                <Table.Row
-                  key={item.number}
-                  interactive
-                  className={selected ? "is-selected" : undefined}
-                  aria-selected={selected}
-                  onClick={() => navigate({ page: "review", revision: item.number })}
-                >
-                  <Table.Cell>
-                    <span className="revision-number">{item.number}</span>
-                  </Table.Cell>
-                  <Table.Cell>
-                    {originLabel(item.origin)}
-                    {item.origin.kind === "excelReturn" && <span className="muted"> · {item.origin.fileName}</span>}
-                  </Table.Cell>
-                  <Table.Cell className="num">{formatBytes(item.file.size)}</Table.Cell>
-                  <Table.Cell>
-                    <code title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
-                  </Table.Cell>
-                  <Table.Cell className="nowrap">{formatDateTime(item.createdAt)}</Table.Cell>
-                  <Table.Cell className="muted">{item.parent ?? "—"}</Table.Cell>
-                  <Table.Cell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="muted">—</span>}</Table.Cell>
-                  <Table.Cell>{gate && <GateBadge gate={gate.gate} />}</Table.Cell>
-                  <Table.Cell className="num">{signed}</Table.Cell>
-                  <Table.Cell className="col-action">
-                    <Link
-                      href={fixtureUrl(item.file.path)}
-                      download={fileName(item.file.path)}
-                      className="download-link"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <Download size={14} />
-                      {fileName(item.file.path)}
-                    </Link>
-                  </Table.Cell>
-                </Table.Row>
-              );
-            })}
-        </Table.Body>
-      </Table>
+      <div className="revision-table-frame">
+        <Table className="revision-table">
+          <Table.Header>
+            <Table.Row>
+              <Table.Head>修订</Table.Head>
+              <Table.Head>来源</Table.Head>
+              <Table.Head className="num">大小</Table.Head>
+              <Table.Head>SHA-256</Table.Head>
+              <Table.Head>创建</Table.Head>
+              <Table.Head>上一修订</Table.Head>
+              <Table.Head>审计</Table.Head>
+              <Table.Head>签署</Table.Head>
+              <Table.Head className="num">署名</Table.Head>
+              <Table.Head className="col-action">文件</Table.Head>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {[...history.revisions]
+              .sort((a, b) => b.number - a.number)
+              .map((item) => {
+                const audit = history.audits.find((entry) => entry.revision === item.number);
+                const gate = review.gates.find((entry) => entry.revision === item.number);
+                const signed = history.signatures.filter((entry) => entry.revision === item.number).length;
+                const selected = item.number === current?.number;
+                return (
+                  <Table.Row
+                    key={item.number}
+                    interactive
+                    className={selected ? "is-selected" : undefined}
+                    aria-selected={selected}
+                    onClick={() => navigate({ page: "review", revision: item.number })}
+                  >
+                    <Table.Cell>
+                      <span className="revision-number">{item.number}</span>
+                    </Table.Cell>
+                    <Table.Cell>
+                      {originLabel(item.origin)}
+                      {item.origin.kind === "excelReturn" && <span className="muted"> · {item.origin.fileName}</span>}
+                    </Table.Cell>
+                    <Table.Cell className="num">{formatBytes(item.file.size)}</Table.Cell>
+                    <Table.Cell>
+                      <code title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
+                    </Table.Cell>
+                    <Table.Cell className="nowrap">{formatDateTime(item.createdAt)}</Table.Cell>
+                    <Table.Cell className="muted">{item.parent ?? "—"}</Table.Cell>
+                    <Table.Cell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="muted">—</span>}</Table.Cell>
+                    <Table.Cell>{gate && <GateBadge gate={gate.gate} />}</Table.Cell>
+                    <Table.Cell className="num">{signed}</Table.Cell>
+                    <Table.Cell className="col-action">
+                      <Link
+                        href={fileUrl ? fileUrl(item) : fixtureUrl(item.file.path)}
+                        download={fileUrl ? undefined : fileName(item.file.path)}
+                        className="download-link"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <Download size={14} />
+                        {fileUrl ? "下载 XLSX" : fileName(item.file.path)}
+                      </Link>
+                    </Table.Cell>
+                  </Table.Row>
+                );
+              })}
+          </Table.Body>
+        </Table>
+      </div>
       {current && currentGate && (
-        <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages} onSign={onSign} />
+        <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
+          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm} />
       )}
     </div>
   );

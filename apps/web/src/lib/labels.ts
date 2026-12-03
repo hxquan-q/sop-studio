@@ -115,7 +115,7 @@ export const signRoleLabels: Record<SignRole, string> = {
 
 export const verdictLabels: Record<Verdict, string> = {
   pass: "通过",
-  draft: "草稿",
+  draft: "草稿 · 不得放行",
   blocked: "阻断",
   needsReview: "需复核",
 };

@@ -1,0 +1,31 @@
+import { useCallback, useEffect, useState } from "react";
+import { errorText } from "./api";
+
+type Resource<T> =
+  | { status: "loading" }
+  | { status: "error"; error: string }
+  | { status: "ready"; data: T };
+
+export function useResource<T>(load: (signal: AbortSignal) => Promise<T>) {
+  const [result, setResult] = useState<Resource<T>>({ status: "loading" });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal).then(
+      (data) => {
+        if (!controller.signal.aborted) setResult({ status: "ready", data });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) setResult({ status: "error", error: errorText(error) });
+      },
+    );
+    return () => controller.abort();
+  }, [load, attempt]);
+
+  const retry = useCallback(() => {
+    setResult({ status: "loading" });
+    setAttempt((value) => value + 1);
+  }, []);
+  return { result, retry };
+}

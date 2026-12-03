@@ -1,13 +1,15 @@
-import { EmptyState, Tabs } from "@raystack/apsara";
+import { Button, EmptyState, Tabs } from "@raystack/apsara";
 import { FileText, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
+import type { IngestRecord } from "../../model/IngestRecord";
 import type { Operation } from "../../model/Operation";
 import type { Page } from "../../model/Page";
 import type { Project } from "../../model/Project";
 import type { ReviewHistory } from "../../model/ReviewHistory";
+import type { RecipeUpdate } from "../../model/RecipeUpdate";
 import { FieldList } from "../../components/FieldList";
 import { Section } from "../../components/Section";
 import { StateBadge, stateSummary } from "../../components/StateBadge";
@@ -16,6 +18,7 @@ import { routeHref } from "../../lib/route";
 import { Inspector } from "./Inspector";
 import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
+import { RecipeEditor } from "./RecipeEditor";
 import { SheetPreview } from "./SheetPreview";
 
 type OperationPageProps = {
@@ -24,6 +27,12 @@ type OperationPageProps = {
   review: ReviewHistory | null;
   pages: Page[];
   operationId?: string;
+  assetUrl?: (path: string) => string;
+  authoring?: {
+    ingest: IngestRecord;
+    save: (id: string, recipe: RecipeUpdate) => Promise<void>;
+    locked: boolean;
+  };
 };
 
 /** 本页的发现：工序状态里的，加上最新修订审计中落在本页的，按编号去重。 */
@@ -34,7 +43,8 @@ function pageFindings(operation: Operation, page: Page, review: ReviewHistory | 
     (best, audit) => (!best || audit.revision > best.revision ? audit : best),
     undefined,
   );
-  const fromAudit = latest?.findings.filter((finding) => finding.pageId === page.id) ?? [];
+  const generatedFromCurrentPage = latest && !page.overrides.some((entry) => entry.revision > latest.revision);
+  const fromAudit = generatedFromCurrentPage ? latest.findings.filter((finding) => finding.pageId === page.id) : [];
   const seen = new Set<string>();
   return [...fromState, ...fromAudit].filter((finding) => {
     if (seen.has(finding.id)) return false;
@@ -82,14 +92,19 @@ function PageWorkspace({
   project,
   library,
   review,
+  assetUrl,
+  authoring,
 }: {
   operation: Operation;
   page: Page;
   project: Project;
   library: CompanyLibrary | null;
   review: ReviewHistory | null;
+  assetUrl?: (path: string) => string;
+  authoring?: OperationPageProps["authoring"];
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
+  const [editing, setEditing] = useState(false);
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
   const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
   useEffect(() => {
@@ -102,16 +117,28 @@ function PageWorkspace({
   return (
     <PreviewProvider value={{ selected, select: setSelected, flagged }}>
       <div className="op-canvas">
-        <SheetPreview page={page} />
+        <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
       <aside className="op-side">
-        <Inspector page={page} project={project} library={library} findings={findings} selected={selected} onSelect={setSelected} />
+        {editing && authoring ? (
+          <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
+            locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
+            close={() => setEditing(false)} />
+        ) : (
+          <>
+            {authoring && <div className="recipe-entry">
+              <Button type="button" onClick={() => setEditing(true)} disabled={authoring.locked}>编制工序</Button>
+            </div>}
+            <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
+              onSelect={setSelected} isIngested={Boolean(authoring)} />
+          </>
+        )}
       </aside>
     </PreviewProvider>
   );
 }
 
-export function OperationPage({ project, library, review, pages, operationId }: OperationPageProps) {
+export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
@@ -159,7 +186,8 @@ export function OperationPage({ project, library, review, pages, operationId }: 
           )}
         </div>
         {page ? (
-          <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review} />
+          <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
+            assetUrl={assetUrl} authoring={authoring} />
         ) : (
           <>
             <div className="op-canvas">

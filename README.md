@@ -1,6 +1,6 @@
 # SOP Studio
 
-把受控 STEP、生产 BOM 和工艺路线变成作业指导书。路线可以只有工序名：用料和视图由程序从 BOM 与装配结构推出，推不出的由工程师在图上圈选。生成的 XLSX 在 Excel 里自由编辑，交回后程序原样存为新修订，列出差异、重新复审，再由工程师署名。
+把受控 STEP、生产 BOM 和工艺路线变成作业指导书。路线可以只有工序号和名称。Studio 导入装配实例和 BOM，给出匹配候选；工程师补齐各工序的分料、步骤和参数后生成 XLSX。工作簿可在 Excel 里自由编辑，交回后原样存为新修订，列出差异并重新复审，不改写工序配方。达到签署条件的修订才可署名。
 
 ## 谁负责什么
 
@@ -15,7 +15,7 @@
 
 ## 数据怎么放
 
-- **公司通用库**：版式、规范、工具、标准步骤句、标准件、耗材。
+- **公司通用库**：版式、规范、工具、标准步骤句、标准件、耗材。首次启动时选择包含 `library.json` 和 `templates/` 的公司库目录；生产母版由公司提供。
 - **产品项目**：路线、每道工序的用料、视图、坐标基准。参数一律记成名称、值、单位和出处。
 - **修订**：每次生成或 Excel 交回都是一个不可变文件；SQLite 记录修订、差异、复审结论和署名。署名绑定修订号与文件摘要，文件一变签名即失效。
 
@@ -27,12 +27,18 @@
 
 ```powershell
 pnpm install
-pnpm --filter @sop-studio/web dev        # http://127.0.0.1:5179
 cargo test --workspace
 pnpm typecheck; pnpm test; pnpm build
 ```
 
-本地样本放 `apps/web/fixtures/`，或设 `SOP_FIXTURE_DIR` 指向其他目录。样本含受控资料，已被 `.gitignore` 排除。
+联调时在两个终端分别运行本机 API 和 Vite：
+
+```powershell
+cargo run -p sop-cli -- serve --store .local/store --solidcraft .\solidcraft-cli.exe
+pnpm --filter @sop-studio/web dev        # http://127.0.0.1:5179
+```
+
+将 `.\solidcraft-cli.exe` 换成已安装的 SolidCraft CLI 路径。本地演示样本放 `apps/web/fixtures/`，或设 `SOP_FIXTURE_DIR` 指向其他目录，再打开 `http://127.0.0.1:5179/?demo=1`。受控样本不进仓库。
 
 桌面版：
 

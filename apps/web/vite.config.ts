@@ -51,7 +51,12 @@ function fixtures(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [react(), fixtures()],
-  server: { host: "127.0.0.1", port: 5179, strictPort: true },
+  server: {
+    host: "127.0.0.1",
+    port: 5179,
+    strictPort: true,
+    proxy: { "/api": "http://127.0.0.1:5180" },
+  },
   build: { outDir: "dist", emptyOutDir: true },
   test: {
     environment: "jsdom",

@@ -1,25 +1,26 @@
-import { EmptyState, Spinner, Tabs, Theme } from "@raystack/apsara";
-import { FileSearch } from "lucide-react";
-import { useEffect, useRef } from "react";
-import { useFixtures } from "./data/fixtures";
+import { Badge, Button, EmptyState, Spinner, Tabs, Theme } from "@raystack/apsara";
+import { FileSearch, Plus, Upload } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { fixtureUrl, useFixtures } from "./data/fixtures";
+import { errorText, generate, getLibrary, listProjects, loadProject, projectFileUrl, revisionUrl, saveRecipe, uploadRevision } from "./lib/api";
 import { navigate, useRoute, type Route } from "./lib/route";
+import type { CompanyLibrary } from "./model/CompanyLibrary";
+import type { Project } from "./model/Project";
+import type { RecipeUpdate } from "./model/RecipeUpdate";
+import { LibraryImport } from "./pages/LibraryImport";
+import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
 import { OperationPage } from "./pages/operation/OperationPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
+import { useResource } from "./lib/useResource";
 
-function Missing({ file }: { file: string }) {
-  return (
-    <EmptyState
-      className="sop-empty"
-      icon={<FileSearch size={28} strokeWidth={1.6} />}
-      heading={`未读取到${file === "project.json" ? "项目" : "签审"}数据`}
-      subHeading={file}
-    />
-  );
-}
-
-export function App() {
-  const fixtures = useFixtures();
+function Shell({ project, catalog, actions, children }: {
+  project?: Project;
+  catalog?: ReactNode;
+  actions?: ReactNode;
+  children: (route: Route) => ReactNode;
+}) {
   const route = useRoute();
   const lastOperation = useRef<string | undefined>(undefined);
   const lastRevision = useRef<number | undefined>(undefined);
@@ -29,66 +30,250 @@ export function App() {
   }, [route]);
 
   const go = (page: string) => {
-    const next: Route =
-      page === "operation"
-        ? { page, operationId: lastOperation.current }
-        : page === "review"
-          ? { page, revision: lastRevision.current }
-          : { page: "project" };
+    const next: Route = page === "operation"
+      ? { page, operationId: lastOperation.current }
+      : page === "review"
+        ? { page, revision: lastRevision.current }
+        : { page: "project" };
     navigate(next);
   };
-
-  const project = fixtures?.project ?? null;
-  let body;
-  if (!fixtures) {
-    body = (
-      <div className="sop-loading">
-        <Spinner size={3} aria-label="读取中" />
-      </div>
-    );
-  } else if (!project) {
-    body = <Missing file="project.json" />;
-  } else if (route.page === "operation") {
-    body = (
-      <OperationPage
-        project={project}
-        library={fixtures.library}
-        review={fixtures.review?.history ?? null}
-        pages={fixtures.pages}
-        operationId={route.operationId}
-      />
-    );
-  } else if (route.page === "review") {
-    body = fixtures.review ? (
-      <ReviewPage review={fixtures.review} pages={fixtures.pages} revision={route.revision} />
-    ) : (
-      <Missing file="review.json" />
-    );
-  } else {
-    body = <ProjectPage project={project} pages={fixtures.pages} />;
-  }
 
   return (
     <Theme value={{ appearance: "light" }} className="sop-app">
       <header className="sop-topbar">
         <div className="sop-brand">
-          <span className="sop-brand-name">{project?.name ?? "SOP Studio"}</span>
+          {catalog ?? <span className="sop-brand-name">{project?.name ?? "SOP Studio"}</span>}
           {project && (
-            <span className="sop-brand-meta">
-              <code>{project.model}</code>
-              {project.revision}
-            </span>
+            <span className="sop-brand-meta"><code>{project.model}</code>{project.revision}</span>
           )}
         </div>
-        <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="sop-nav">
-          <Tabs.List>
-            <Tabs.Tab value="project">项目</Tabs.Tab>
-            <Tabs.Tab value="operation">工序编审</Tabs.Tab>
-            <Tabs.Tab value="review">签审</Tabs.Tab>
-          </Tabs.List>
-        </Tabs>
+        {project && (
+          <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="sop-nav">
+            <Tabs.List>
+              <Tabs.Tab value="project">项目</Tabs.Tab>
+              <Tabs.Tab value="operation">工序编审</Tabs.Tab>
+              <Tabs.Tab value="review">签审</Tabs.Tab>
+            </Tabs.List>
+          </Tabs>
+        )}
+        <div className="sop-actions">{actions}</div>
       </header>
-      <main className="sop-main">{body}</main>
+      <main className="sop-main">{children(route)}</main>
     </Theme>
   );
+}
+
+function Loading() {
+  return <div className="sop-loading"><Spinner size={3} aria-label="读取中" /></div>;
+}
+
+function LoadError({ error, retry }: { error: string; retry: () => void }) {
+  return <div className="flow-empty">
+    <p className="flow-error" role="alert">{error}</p>
+    <Button type="button" variant="outline" onClick={retry}>重试</Button>
+  </div>;
+}
+
+function Demo() {
+  const fixtures = useFixtures();
+  const project = fixtures?.project ?? undefined;
+  return (
+    <Shell project={project} actions={<Badge variant="neutral">演示</Badge>}>
+      {(route) => {
+        if (!fixtures) return <Loading />;
+        if (!project) return <EmptyState className="sop-empty" icon={<FileSearch size={28} />} heading="未读取到项目数据" />;
+        if (route.page === "operation") return <OperationPage
+          project={project} library={fixtures.library} review={fixtures.review?.history ?? null} pages={fixtures.pages}
+          operationId={route.operationId} assetUrl={fixtureUrl}
+        />;
+        if (route.page === "review") {
+          return fixtures.review
+            ? <ReviewPage review={fixtures.review} pages={fixtures.pages} revision={route.revision} />
+            : <EmptyState className="sop-empty" icon={<FileSearch size={28} />} heading="未读取到签审数据" />;
+        }
+        return <ProjectPage project={project} pages={fixtures.pages} assetUrl={fixtureUrl} />;
+      }}
+    </Shell>
+  );
+}
+
+type ProjectSelector = {
+  projects: Project[];
+  selectProject: (id: string) => void;
+};
+
+function ProjectSelector({ projects, selectProject, projectId, disabled }: ProjectSelector & {
+  projectId: string;
+  disabled: boolean;
+}) {
+  return (
+    <select className="flow-control project-selector" aria-label="当前项目" value={projectId}
+      disabled={disabled} onChange={(event) => selectProject(event.target.value)}>
+      {!projects.some((project) => project.id === projectId) && <option value={projectId}>{projectId}</option>}
+      {projects.map((project) => <option value={project.id} key={project.id}>{project.name} · {project.id}</option>)}
+    </select>
+  );
+}
+
+function LiveProject({ projectId, library, onNew, projects, selectProject }: ProjectSelector & {
+  projectId: string;
+  library: CompanyLibrary | null;
+  onNew: () => void;
+}) {
+  const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
+  const { result, retry } = useResource(loader);
+  const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
+  const [decision, setDecision] = useState<RevisionAction>();
+  const [generateError, setGenerateError] = useState("");
+  const revisionInput = useRef<HTMLInputElement>(null);
+  const data = result.status === "ready" ? result.data : undefined;
+  const assetUrl = (path: string) => projectFileUrl(projectId, path);
+
+  async function generateDraft() {
+    setMutation("generate");
+    setGenerateError("");
+    try {
+      const revision = await generate(projectId);
+      navigate({ page: "review", revision: revision.number });
+      retry();
+    } catch (error) {
+      setGenerateError(errorText(error));
+    } finally {
+      setMutation(undefined);
+    }
+  }
+
+  async function updateRecipe(pageId: string, recipe: RecipeUpdate) {
+    setMutation("recipe");
+    setGenerateError("");
+    try {
+      await saveRecipe(projectId, pageId, recipe);
+      retry();
+    } finally {
+      setMutation(undefined);
+    }
+  }
+
+  async function returnWorkbook(file: File) {
+    setMutation("return");
+    setGenerateError("");
+    try {
+      const revision = await uploadRevision(projectId, file);
+      navigate({ page: "review", revision: revision.number });
+      retry();
+    } catch (error) {
+      setGenerateError(errorText(error));
+    } finally {
+      setMutation(undefined);
+    }
+  }
+
+  return (
+    <Shell
+      project={data?.project}
+      catalog={<ProjectSelector projects={projects} selectProject={selectProject} projectId={projectId} disabled={Boolean(mutation)} />}
+      actions={<>
+        <Button type="button" variant="outline" onClick={onNew} disabled={Boolean(mutation)}><Plus size={15} />新建项目</Button>
+        <Button type="button" onClick={generateDraft} disabled={Boolean(mutation) || !data?.pages.length}>
+          {mutation === "generate" ? "正在生成 SOP…" : "生成 SOP"}
+        </Button>
+      </>}
+    >
+      {(route) => {
+        if (result.status === "loading") return <Loading />;
+        if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
+        const { project, pages, review, ingest } = result.data;
+        return (
+          <div className="live-body">
+            {generateError && <p className="flow-error live-error" role="alert">{generateError}</p>}
+            <div className="live-page">
+              {route.page === "operation" ? (
+                <OperationPage project={project} library={library} review={review.history} pages={pages}
+                  operationId={route.operationId} assetUrl={assetUrl}
+                  authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) } : undefined}
+                />
+              ) : route.page === "review" ? (
+                <ReviewPage review={review} pages={pages} revision={route.revision}
+                  onSign={mutation ? undefined : (number, role) => {
+                    const revision = review.history.revisions.find((item) => item.number === number);
+                    if (revision) setDecision({ kind: "sign", revision, role });
+                  }}
+                  onConfirm={mutation ? undefined : (revision) => setDecision({ kind: "confirm", revision })}
+                  fileUrl={(item) => revisionUrl(projectId, item.number)}
+                  actions={review.history.revisions.length > 0 && <div className="return-action">
+                    <input ref={revisionInput} type="file" accept=".xlsx" aria-label="回传工作簿" hidden
+                      onChange={(event) => {
+                        const file = event.currentTarget.files?.[0];
+                        event.currentTarget.value = "";
+                        if (file) void returnWorkbook(file);
+                      }} />
+                    <Button type="button" variant="outline" disabled={Boolean(mutation)} onClick={() => revisionInput.current?.click()}>
+                      <Upload size={15} />{mutation === "return" ? "正在复审…" : "回传 XLSX"}
+                    </Button>
+                  </div>} />
+              ) : (
+                <ProjectPage project={project} pages={pages} assetUrl={assetUrl} />
+              )}
+            </div>
+            {decision && <RevisionDecision projectId={projectId} action={decision}
+              close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); retry(); }} />}
+          </div>
+        );
+      }}
+    </Shell>
+  );
+}
+
+async function loadCatalog(signal: AbortSignal) {
+  const [projects, library] = await Promise.all([listProjects(signal), getLibrary(signal)]);
+  return { projects, library };
+}
+
+function Live() {
+  const { result, retry } = useResource(loadCatalog);
+  const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
+  const [creating, setCreating] = useState(false);
+
+  const selectProject = useCallback((id: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("project", id);
+    window.history.replaceState(null, "", url);
+    setSelected(id);
+    navigate({ page: "project" });
+  }, []);
+
+  const created = useCallback((id: string) => {
+    selectProject(id);
+    setCreating(false);
+    retry();
+  }, [selectProject, retry]);
+
+  if (result.status === "loading") return <Shell>{() => <Loading />}</Shell>;
+  if (result.status === "error") return <Shell>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
+  const { projects, library } = result.data;
+
+  if (!library?.layouts.length) return <Shell>{() => <LibraryImport onImported={retry} />}</Shell>;
+
+  if (creating) return (
+    <Shell>
+      {() => <NewProjectForm onCancel={() => setCreating(false)} onCreated={created} />}
+    </Shell>
+  );
+
+  const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
+  return projectId ? (
+    <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
+      selectProject={selectProject} onNew={() => setCreating(true)} />
+  ) : (
+    <Shell>
+      {() => <div className="flow-empty">
+        <EmptyState icon={<FileSearch size={28} />} heading="还没有项目" />
+        <Button type="button" onClick={() => setCreating(true)}><Plus size={15} />新建项目</Button>
+      </div>}
+    </Shell>
+  );
+}
+
+export function App() {
+  return new URLSearchParams(window.location.search).get("demo") === "1" ? <Demo /> : <Live />;
 }

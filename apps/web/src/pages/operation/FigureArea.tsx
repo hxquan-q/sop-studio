@@ -14,7 +14,7 @@ function boxStyle(rect: Rect, bounds: Rect) {
   return { left: `${box.left}%`, top: `${box.top}%`, width: `${box.width}%`, height: `${box.height}%` };
 }
 
-export function FigureArea({ panels, callouts }: { panels: Panel[]; callouts: Callout[] }) {
+export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string }) {
   const { selected } = usePreview();
   const bounds = figureBounds(panels, callouts);
   if (!bounds) return <div className="figure-empty">无图</div>;
@@ -32,7 +32,7 @@ export function FigureArea({ panels, callouts }: { panels: Panel[]; callouts: Ca
     >
       {panels.map((panel) => (
         <Pick key={panel.id} target={{ kind: "panel", id: panel.id }} className="figure-panel" style={boxStyle(panel.rect, bounds)} label={panel.id}>
-          <img src={fixtureUrl(panel.image)} alt="" draggable={false} />
+          <img src={assetUrl(panel.image)} alt="" draggable={false} />
         </Pick>
       ))}
       {callouts.map((callout) => (

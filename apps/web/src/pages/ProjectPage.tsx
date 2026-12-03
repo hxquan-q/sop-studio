@@ -87,7 +87,7 @@ function StateOverview({
   );
 }
 
-function ViewList({ views, pages }: { views: View[]; pages: Page[] }) {
+function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
   if (views.length === 0) return <p className="sop-none">无视图</p>;
   return (
     <ul className="view-list">
@@ -99,7 +99,7 @@ function ViewList({ views, pages }: { views: View[]; pages: Page[] }) {
           view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
         return (
           <li key={view.id} className="view-item">
-            <div className="view-thumb">{asset ? <img src={fixtureUrl(asset)} alt="" loading="lazy" /> : null}</div>
+            <div className="view-thumb">{asset ? <img src={assetUrl(asset)} alt="" loading="lazy" /> : null}</div>
             <div className="view-body">
               <div className="view-title">
                 <code>{view.id}</code>
@@ -124,7 +124,7 @@ function ViewList({ views, pages }: { views: View[]; pages: Page[] }) {
   );
 }
 
-export function ProjectPage({ project, pages }: { project: Project; pages: Page[] }) {
+export function ProjectPage({ project, pages, assetUrl = fixtureUrl }: { project: Project; pages: Page[]; assetUrl?: (path: string) => string }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [sideTab, setSideTab] = useState("book");
   const rows = useMemo(
@@ -213,7 +213,7 @@ export function ProjectPage({ project, pages }: { project: Project; pages: Page[
             </table>
           </Tabs.Content>
           <Tabs.Content value="views">
-            <ViewList views={project.views} pages={pages} />
+            <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
           </Tabs.Content>
         </Tabs>
       </aside>

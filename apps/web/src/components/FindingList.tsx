@@ -1,3 +1,4 @@
+import { Badge } from "@raystack/apsara";
 import type { Finding } from "../model/Finding";
 import type { FieldRef } from "../model/FieldRef";
 import { refLabel } from "../lib/labels";
@@ -13,12 +14,13 @@ export function FindingList({ findings, onPick }: FindingListProps) {
   if (findings.length === 0) return <p className="sop-none">无发现</p>;
   return (
     <ul className="sop-findings">
-      {findings.map((finding) => {
+      {[...findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).map((finding) => {
         const body = (
           <>
             <span className="sop-finding-target">
               {finding.pageId && <code>{finding.pageId}</code>}
               {refLabel(finding.target)}
+              {finding.severity === "blocking" && <Badge variant="danger" size="micro">阻断</Badge>}
             </span>
             <span className="sop-finding-message">{finding.message}</span>
             {(finding.expected !== undefined || finding.actual !== undefined) && (
@@ -38,7 +40,7 @@ export function FindingList({ findings, onPick }: FindingListProps) {
           </>
         );
         return (
-          <li key={finding.id} className="sop-finding">
+          <li key={`${finding.pageId ?? ""}:${finding.id}`} className="sop-finding">
             {onPick ? (
               <button type="button" className="sop-finding-main" onClick={() => onPick(finding.target, finding)}>
                 {body}

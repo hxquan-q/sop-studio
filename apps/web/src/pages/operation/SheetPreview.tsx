@@ -14,10 +14,12 @@ import {
 } from "../../lib/labels";
 import { FigureArea } from "./FigureArea";
 import { Pick, usePreview } from "./preview";
+import { protectionNeedsDecision } from "./protection";
 
 const headerFields: HeaderField[] = ["product", "operationCode", "operationName", "hsf", "esd", "keyStation"];
 
-function headerValue(page: Page, field: HeaderField): string {
+function headerValue(page: Page, field: HeaderField, isIngested: boolean): string {
+  if (isIngested && (field === "hsf" || field === "esd") && protectionNeedsDecision(page, field)) return "待确认";
   const value = page.header[field];
   return typeof value === "boolean" ? (value ? "是" : "否") : value;
 }
@@ -164,7 +166,11 @@ function ToolTable({ page }: { page: Page }) {
   );
 }
 
-export function SheetPreview({ page }: { page: Page }) {
+export function SheetPreview({ page, assetUrl, isIngested = false }: {
+  page: Page;
+  assetUrl?: (path: string) => string;
+  isIngested?: boolean;
+}) {
   const { select } = usePreview();
   const signers = (Object.keys(signRoleLabels) as (keyof typeof signRoleLabels)[]).map((role) => ({
     role,
@@ -176,13 +182,13 @@ export function SheetPreview({ page }: { page: Page }) {
         {headerFields.map((field) => (
           <Pick key={field} target={{ kind: "header", field }} className={`sheet-cell cell-${field}`}>
             <span className="sheet-label">{headerFieldLabels[field]}</span>
-            <span className="sheet-value">{headerValue(page, field)}</span>
+            <span className="sheet-value">{headerValue(page, field, isIngested)}</span>
           </Pick>
         ))}
       </div>
 
       <div className="sheet-figure">
-        <FigureArea panels={page.panels} callouts={page.callouts} />
+        <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
       </div>
 
       <div className="sheet-grid sheet-grid--tables">
