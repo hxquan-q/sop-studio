@@ -1,1 +1,115 @@
-//! 读取产品资料。
+//! 将原始工艺路线、生产 BOM 和 SolidCraft 实例树整理为项目草稿。
+//! 验证：`cargo test -p sop-ingest`；真实资料的命令见 tests/real_inputs.rs。
+
+mod assembly;
+mod bom;
+mod matching;
+mod route;
+mod table;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sop_model::{Finding, MaterialLine, Project, Source};
+use ts_rs::TS;
+
+pub use assembly::{Occurrence, read_occurrences};
+pub use bom::{BomLine, read_bom};
+pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
+pub use route::{RouteDraft, read_route};
+
+/// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProjectMeta {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub revision: String,
+}
+
+/// 从 CAD 中使用的标识到受控 BOM 料号的明确映射。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Alias {
+    pub from: String,
+    pub to: String,
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OperationAllocation {
+    pub operation_id: String,
+    pub lines: Vec<MaterialLine>,
+}
+
+/// 项目候选与缺项，不含自动裁定或已确认的分料。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProductDraft {
+    pub project: Project,
+    pub bom: Vec<BomLine>,
+    pub matches: MatchReport,
+    pub allocations: Vec<OperationAllocation>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    #[error("读取工作簿 {path} 失败：{source}")]
+    Workbook {
+        path: String,
+        #[source]
+        source: calamine::Error,
+    },
+    #[error("读取工艺路线 CSV {path} 失败：{source}")]
+    Csv {
+        path: String,
+        #[source]
+        source: csv::Error,
+    },
+    #[error("SolidCraft 实例清单不是有效 JSON：{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// 读取三份独立输入。实例文件由调用方生成；本函数不启动 SolidCraft。
+pub fn import_project(
+    meta: ProjectMeta,
+    route: &Path,
+    bom: &Path,
+    assembly_json: &[u8],
+    aliases: &[Alias],
+) -> Result<ProductDraft, IngestError> {
+    let RouteDraft {
+        operations,
+        mut findings,
+    } = read_route(route)?;
+    let bom = read_bom(bom)?;
+    let occurrences = read_occurrences(assembly_json)?;
+    let (matches, match_findings) = match_bom(&bom, &occurrences, aliases);
+    findings.extend(match_findings);
+    Ok(ProductDraft {
+        project: Project {
+            id: meta.id,
+            name: meta.name,
+            model: meta.model,
+            revision: meta.revision,
+            route: operations,
+            book: Vec::new(),
+            views: Vec::new(),
+            datums: Vec::new(),
+            substitutions: Vec::new(),
+        },
+        bom,
+        matches,
+        allocations: Vec::new(),
+        findings,
+    })
+}

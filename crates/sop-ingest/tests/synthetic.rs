@@ -1,0 +1,351 @@
+//! 验证路线、BOM、实例路径和候选报告；运行 `cargo test -p sop-ingest --test synthetic`。
+
+use std::{error::Error, fs, io::Write, path::Path};
+
+use serde_json::json;
+use sop_ingest::{Alias, MatchBasis, ProjectMeta, import_project, read_occurrences, read_route};
+use sop_model::{FieldRef, OperationKind, Quantity, Source, SourceKind, WorkState};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn workbook(path: &Path, sheet: &str, sheet_data: &str) -> TestResult {
+    let manifest = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
+    let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let book = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{sheet}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let data = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_data}</sheetData></worksheet>"#
+    );
+    let mut zip = ZipWriter::new(fs::File::create(path)?);
+    for (name, content) in [
+        ("[Content_Types].xml", manifest),
+        ("_rels/.rels", root),
+        ("xl/workbook.xml", &book),
+        ("xl/_rels/workbook.xml.rels", rels),
+        ("xl/worksheets/sheet1.xml", &data),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(content.as_bytes())?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+fn text(cell: &str, value: &str) -> String {
+    format!(r#"<c r="{cell}" t="inlineStr"><is><t>{value}</t></is></c>"#)
+}
+
+fn number(cell: &str, value: &str) -> String {
+    format!(r#"<c r="{cell}"><v>{value}</v></c>"#)
+}
+
+fn row(n: u32, values: &[String]) -> String {
+    format!("<row r=\"{n}\">{}</row>", values.concat())
+}
+
+fn bom_fixture(path: &Path) -> TestResult {
+    workbook(
+        path,
+        "生产物料清单",
+        &[
+            row(3, &[text("A3", "受控物料")]),
+            row(
+                5,
+                &[
+                    text("B5", "SAP新物料编码"),
+                    text("C5", "序号"),
+                    text("D5", "物料描述（名称＋规格）"),
+                    text("E5", "数量"),
+                    text("F5", "单位"),
+                    text("G5", "位号"),
+                    text("H5", "关键物料"),
+                    text("I5", "替换物料"),
+                ],
+            ),
+            row(
+                6,
+                &[
+                    text("B6", "GROUP"),
+                    number("C6", "1"),
+                    text("D6", "子装配"),
+                    number("E6", "2"),
+                    text("F6", "PC"),
+                ],
+            ),
+            row(
+                7,
+                &[
+                    text("B7", "BACKUP"),
+                    text("C7", "1.B"),
+                    text("D7", "外壳"),
+                    number("E7", "3"),
+                    text("F7", "PC"),
+                ],
+            ),
+            row(
+                8,
+                &[
+                    number("B8", "9000"),
+                    text("C8", "1B.1"),
+                    text("D8", "固定环\\prt7.321-A Ro"),
+                    number("E8", "1"),
+                    text("F8", "PC"),
+                    text("G8", "J5"),
+                    text("H8", "★"),
+                    text("I8", "DO_NOT_IMPORT"),
+                ],
+            ),
+            row(
+                9,
+                &[
+                    text("B9", "GLUE"),
+                    number("C9", "2"),
+                    text("D9", "胶"),
+                    text("E9", "1/4"),
+                    text("F9", "m"),
+                ],
+            ),
+            row(
+                10,
+                &[
+                    text("B10", "FITTING"),
+                    number("C10", "3"),
+                    text("D10", "附件"),
+                    text("E10", "\\"),
+                    text("F10", "PC"),
+                ],
+            ),
+            row(
+                11,
+                &[
+                    text("B11", "ALIAS"),
+                    number("C11", "4"),
+                    text("D11", "连接体"),
+                    number("E11", "1"),
+                    text("F11", "PC"),
+                ],
+            ),
+            row(
+                12,
+                &[
+                    text("B12", "ALT"),
+                    number("C12", "5"),
+                    text("D12", "替换环\\PRT.7321-A"),
+                    number("E12", "2"),
+                    text("F12", "PC"),
+                ],
+            ),
+            row(
+                13,
+                &[
+                    text("B13", "BARE"),
+                    number("C13", "6"),
+                    text("D13", "固定件\\PRT.7321"),
+                    number("E13", "3"),
+                    text("F13", "PC"),
+                ],
+            ),
+        ]
+        .concat(),
+    )
+}
+
+fn assembly() -> serde_json::Value {
+    json!([{
+        "components": [
+            {"id": 0, "parent": null, "name": "Root", "bodies": [], "children": [
+                {"id": 2, "component": 80, "name": "Group:1"},
+                {"id": 3, "component": 80, "name": "Group:2"},
+                {"id": 4, "component": 90, "name": "connector:1"},
+                {"id": 5, "component": 91, "name": "PRT7321-B:1"}
+            ]},
+            {"id": 80, "parent": 0, "name": "Group", "bodies": [], "children": [
+                {"id": 6, "component": 89, "name": "PRT7321-A_V100:1"}
+            ]},
+            {"id": 89, "parent": 80, "name": "PRT7321-A_V100", "bodies": ["solid", "skin"], "children": []},
+            {"id": 90, "parent": 0, "name": "connector", "bodies": ["metal"], "children": []},
+            {"id": 91, "parent": 0, "name": "PRT7321-B", "bodies": ["ring"], "children": []}
+        ]
+    }, {"rows": []}])
+}
+
+#[test]
+fn preserves_bom_quantities_and_does_not_allocate_candidates() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let route = dir.path().join("route.csv");
+    let bom = dir.path().join("bom.xlsx");
+    fs::write(
+        &route,
+        "工序路线表\n工序名称,物料(编码 名称 数量),工序号,关键工序,工序类别,无新增投料\n\"预制,固定环\",禁止作答案,A001,是,,否\n检验,禁止作答案,A002,否,检验,是\n",
+    )?;
+    bom_fixture(&bom)?;
+    let source = Source {
+        kind: SourceKind::CompanyStandard,
+        reference: "别名登记第1条".into(),
+        note: None,
+    };
+    let aliases = [Alias {
+        from: "Connector".into(),
+        to: "alias".into(),
+        source: source.clone(),
+    }];
+    let draft = import_project(
+        ProjectMeta {
+            id: "P".into(),
+            name: "试验项目".into(),
+            model: "D70".into(),
+            revision: "1".into(),
+        },
+        &route,
+        &bom,
+        &serde_json::to_vec(&assembly())?,
+        &aliases,
+    )?;
+    let mut problems = Vec::new();
+    let read_again = read_route(&route)?;
+    if draft.project.name != "试验项目"
+        || draft.project.route != read_again.operations
+        || !draft.allocations.is_empty()
+        || draft.project.route[0].kind != OperationKind::Other
+        || draft.project.route[0].name != "预制,固定环"
+        || !draft.project.route[0].key_station
+        || !matches!(draft.project.route[1].state, WorkState::Draft)
+        || !draft.findings.iter().any(|item| {
+            matches!(&item.target, FieldRef::Operation { operation_id } if operation_id == "A001")
+                && item.sources[0].reference == "第3行"
+        })
+    {
+        problems.push("路线内容、工序状态、来源或稳定 ID 不正确");
+    }
+    let ring = draft
+        .bom
+        .iter()
+        .find(|item| item.part_no == "9000")
+        .ok_or("找不到数字料号")?;
+    if ring.row != 8
+        || ring.position.as_deref() != Some("J5")
+        || !ring.key_material
+        || ring.parent_sequence.as_deref() != Some("1.B")
+        || ring.qty_product != Some(Quantity::Count { value: 6 })
+        || ring.source.reference != "第8行"
+        || draft.bom.iter().any(|item| item.part_no == "DO_NOT_IMPORT")
+    {
+        problems.push("表格行号、主体料号、位号或分级用量有误");
+    }
+    let observed = |part: &str| {
+        draft
+            .bom
+            .iter()
+            .find(|line| line.part_no == part)
+            .map(|line| line.qty_product.clone())
+    };
+    if observed("GLUE")
+        != Some(Some(Quantity::Measured {
+            value: 0.25,
+            unit: "m".into(),
+        }))
+        || observed("FITTING") != Some(None)
+    {
+        problems.push("分数或缺省用量语义有误");
+    }
+    let candidates = &draft
+        .matches
+        .lines
+        .iter()
+        .find(|line| line.row == ring.row)
+        .ok_or("未报告固定环")?
+        .candidates;
+    if candidates.iter().map(|item| item.occurrence_id.as_str()).collect::<Vec<_>>() != ["2/6", "3/6"]
+        || candidates.iter().any(|item| item.body_count != 2 || item.rank != 1)
+        || !draft.matches.unmatched_occurrences.iter().any(|item| item.occurrence_id == "2")
+        || !draft.matches.lines.iter().flat_map(|line| &line.candidates).any(
+            |item| matches!(&item.basis, MatchBasis::ControlledAlias { alias } if alias.source == source)
+        )
+    {
+        problems.push("重复子装配没有正确展开，或图号、别名及异版图号处理有误");
+    }
+    if !draft
+        .findings
+        .iter()
+        .any(|item| item.id == "bom:13:drawing-variant")
+        || !draft
+            .matches
+            .lines
+            .iter()
+            .find(|line| line.row == 13)
+            .is_some_and(|line| {
+                line.candidates.len() == 3
+                    && line.candidates.iter().all(|candidate| {
+                        matches!(
+                            candidate.basis,
+                            MatchBasis::Drawing {
+                                needs_confirmation: true,
+                                ..
+                            }
+                        )
+                    })
+            })
+    {
+        problems.push("基础图号没有给出异版候选，或跳过了必要的版次确认");
+    }
+    if !draft.findings.iter().any(|item| {
+        item.id == "bom:8:count"
+            && item.expected.as_deref() == Some("6")
+            && item.actual.as_deref() == Some("2")
+    }) || !draft
+        .findings
+        .iter()
+        .any(|item| item.id == "bom:8:ambiguous")
+    {
+        problems.push("未报告实物数量差异，或把 2 实例、4 几何体当作相同口径");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn reads_excel_route_and_rejects_duplicate_codes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("route.xlsx");
+    workbook(
+        &path,
+        "工艺路线",
+        &[
+            row(2, &[text("A2", "作业路线")]),
+            row(
+                4,
+                &[
+                    text("B4", "工序名称"),
+                    text("C4", "工序号"),
+                    text("D4", "关键工序"),
+                ],
+            ),
+            row(
+                5,
+                &[text("B5", "冲孔"), text("C5", "CUT"), text("D5", "是")],
+            ),
+        ]
+        .concat(),
+    )?;
+    let route = read_route(&path)?;
+    let csv = dir.path().join("route.csv");
+    fs::write(&csv, "工序号,工序名称\nX,工序甲\nX,工序乙\n")?;
+    let mut problems = Vec::new();
+    if route.operations.len() != 1
+        || route.operations[0].id != "CUT"
+        || !route.operations[0].key_station
+    {
+        problems.push("未正确读取 Excel 路线");
+    }
+    if !read_route(&csv).is_err_and(|e| e.to_string().contains("第3行")) {
+        problems.push("重复工序号未标明物理行");
+    }
+    if !read_occurrences(b"{\"components\":[]}").is_err() {
+        problems.push("装配树没有根实例却被接受");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
+}

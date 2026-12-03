@@ -1,0 +1,142 @@
+//! 读取 `component.list` 的定义与装配边，按实际实例路径展开重复子装配。
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::IngestError;
+
+/// 一个沿装配树实际发生的实例；几何体只用于显示与查找，不是用量。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Occurrence {
+    /// 由 SolidCraft 实例 ID 组成的完整路径（以 / 分隔）。
+    pub occurrence_id: String,
+    /// 供工程师识别的各级装配实例名。
+    pub path: Vec<String>,
+    pub component_name: String,
+    /// 该定义的直属几何体，不把所有后代几何体记为本层用量。
+    pub bodies: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Tree {
+    components: Vec<Component>,
+}
+
+#[derive(Deserialize)]
+struct Component {
+    id: u64,
+    name: String,
+    parent: Option<u64>,
+    bodies: Vec<String>,
+    children: Vec<Placement>,
+}
+
+#[derive(Deserialize)]
+struct Placement {
+    id: u64,
+    component: u64,
+    name: String,
+}
+
+struct Pending<'a> {
+    placement: &'a Placement,
+    parent_ids: String,
+    parent_names: Vec<String>,
+    ancestors: Vec<u64>,
+}
+
+/// 支持 `component.list` 本身，以及 CLI `run --results` 以它为首项的数组。
+pub fn read_occurrences(json: &[u8]) -> Result<Vec<Occurrence>, IngestError> {
+    let value: serde_json::Value = serde_json::from_slice(json)?;
+    let tree: Tree = match value {
+        serde_json::Value::Array(results) => {
+            serde_json::from_value(results.into_iter().next().ok_or_else(|| {
+                IngestError::Invalid("SolidCraft 输出中缺少 component.list 结果".into())
+            })?)?
+        }
+        value => serde_json::from_value(value)?,
+    };
+    let definitions: HashMap<_, _> = tree.components.iter().map(|c| (c.id, c)).collect();
+    if definitions.len() != tree.components.len() {
+        return Err(IngestError::Invalid(
+            "SolidCraft 实例清单有重复的组件定义编号".into(),
+        ));
+    }
+    let placed: HashSet<_> = tree
+        .components
+        .iter()
+        .flat_map(|c| c.children.iter().map(|child| child.component))
+        .collect();
+    let mut pending: Vec<_> = tree
+        .components
+        .iter()
+        .rev()
+        .filter(|c| c.parent.is_none() && !placed.contains(&c.id))
+        .flat_map(|root| {
+            root.children.iter().rev().map(|placement| Pending {
+                placement,
+                parent_ids: String::new(),
+                parent_names: Vec::new(),
+                ancestors: vec![root.id],
+            })
+        })
+        .collect();
+    if pending.is_empty() {
+        return Err(IngestError::Invalid(
+            "SolidCraft 实例清单没有可展开的根装配实例".into(),
+        ));
+    }
+    let mut occurrences = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(Pending {
+        placement,
+        parent_ids,
+        mut parent_names,
+        mut ancestors,
+    }) = pending.pop()
+    {
+        let definition = definitions.get(&placement.component).ok_or_else(|| {
+            IngestError::Invalid(format!(
+                "SolidCraft 实例 {} 引用不存在的组件 {}",
+                placement.id, placement.component
+            ))
+        })?;
+        if ancestors.contains(&definition.id) {
+            return Err(IngestError::Invalid(format!(
+                "SolidCraft 实例 {} 的装配路径出现循环",
+                placement.id
+            )));
+        }
+        let occurrence_id = if parent_ids.is_empty() {
+            placement.id.to_string()
+        } else {
+            format!("{parent_ids}/{}", placement.id)
+        };
+        if !seen.insert(occurrence_id.clone()) {
+            return Err(IngestError::Invalid(format!(
+                "SolidCraft 实例路径重复：{occurrence_id}"
+            )));
+        }
+        parent_names.push(placement.name.clone());
+        ancestors.push(definition.id);
+        for child in definition.children.iter().rev() {
+            pending.push(Pending {
+                placement: child,
+                parent_ids: occurrence_id.clone(),
+                parent_names: parent_names.clone(),
+                ancestors: ancestors.clone(),
+            });
+        }
+        occurrences.push(Occurrence {
+            occurrence_id,
+            path: parent_names,
+            component_name: definition.name.clone(),
+            bodies: definition.bodies.clone(),
+        });
+    }
+    Ok(occurrences)
+}
