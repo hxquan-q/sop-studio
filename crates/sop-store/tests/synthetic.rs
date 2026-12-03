@@ -19,7 +19,7 @@ use sop_model::{
     OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source, SourceKind,
     TextSection, Verdict, WorkState,
 };
-use sop_store::{ProjectImport, ProposalDraft, Store, StoreError};
+use sop_store::{ProjectImport, ProposalDraft, RecipeUpdate, SourceFile, Store, StoreError};
 use sop_writer::{BookSheetInput, DirMedia, Package, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -498,5 +498,84 @@ fn import_is_idempotent_and_drops_mismatched_signatures() -> TestResult {
     let mut other = Store::open(dir.path().join("other"))?;
     let report = other.import(&out, false)?;
     assert_eq!((report.signatures, report.dropped.len()), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> TestResult {
+    let (dir, mut store) = store()?;
+    let source = dir.path().join("route.csv");
+    fs::write(&source, "工序号,工序名称\nOP2,装配支架\n")?;
+    let route = read_route(&source)?;
+    let mut imported = project()?;
+    imported.id = IMPORTED.into();
+    imported.route = route.operations;
+    let original = store.create_project(
+        ProductDraft {
+            project: imported,
+            bom: Vec::new(),
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: route.findings,
+        },
+        &[SourceFile {
+            name: "route.csv",
+            path: &source,
+        }],
+    )?;
+    let original_page = store.page(IMPORTED, "OP2")?;
+    let archived = store.project_file(IMPORTED, "ingest.json")?;
+    let archive_contents = fs::read(&archived)?;
+    let out = dir.path().join("same-project");
+    fs::create_dir_all(out.join("pages"))?;
+    fs::write(out.join("project.json"), serde_json::to_vec(&original)?)?;
+    let page_path = out.join("pages/OP2.json");
+    fs::write(&page_path, serde_json::to_vec(&original_page)?)?;
+
+    assert_eq!(store.import(&out, true)?.project, ProjectImport::Unchanged);
+    assert_eq!(
+        store.ingest_record(IMPORTED)?.sources[0].path,
+        "sources/route.csv"
+    );
+
+    let mut legacy_page = original_page;
+    legacy_page.steps = vec!["从已编制的工艺资料导入".into()];
+    fs::write(&page_path, serde_json::to_vec(&legacy_page)?)?;
+    assert!(is_conflict(store.import(&out, false)));
+    assert!(store.ingest_record(IMPORTED).is_ok());
+    assert_eq!(store.import(&out, true)?.project, ProjectImport::Replaced);
+
+    let root = store.root().to_owned();
+    drop(store);
+    let mut reopened = Store::open(root)?;
+    let attempt = reopened.save_recipe(
+        IMPORTED,
+        "OP2",
+        RecipeUpdate {
+            by: "工程师".into(),
+            basis: "旧导入的证据".into(),
+            kind: OperationKind::Assembly,
+            hsf: false,
+            esd: false,
+            no_new_material: true,
+            steps: vec!["本不该写入的步骤".into()],
+            materials: Vec::new(),
+            parameters: Vec::new(),
+        },
+    );
+    assert!(matches!(attempt, Err(StoreError::NotFound(_))));
+    assert!(matches!(
+        reopened.ingest_record(IMPORTED),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(reopened.page(IMPORTED, "OP2")?, legacy_page);
+    assert_eq!(fs::read(archived)?, archive_contents);
+    assert_eq!(
+        fs::read(reopened.project_file(IMPORTED, "sources/route.csv")?)?,
+        fs::read(source)?
+    );
     Ok(())
 }

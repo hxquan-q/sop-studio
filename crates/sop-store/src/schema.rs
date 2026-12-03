@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -82,11 +82,17 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         })
         .optional()?;
     match found.as_deref() {
-        None => {
-            db.execute(
-                "INSERT INTO meta (key, value) VALUES ('schema', ?1)",
+        None | Some("1") => {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE projects ADD COLUMN ingest_superseded INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [VERSION],
             )?;
+            tx.commit()?;
             Ok(())
         }
         Some(VERSION) => Ok(()),

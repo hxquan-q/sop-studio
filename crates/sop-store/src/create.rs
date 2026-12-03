@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sop_ingest::{BomLine, MatchReport, OperationAllocation, ProductDraft};
@@ -130,7 +131,19 @@ impl Store {
 
     /// 新建项目时保存的导入记录。
     pub fn ingest_record(&self, id: &str) -> Result<IngestRecord> {
-        self.project(id)?;
+        let superseded: Option<bool> = self
+            .db
+            .query_row(
+                "SELECT ingest_superseded FROM projects WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match superseded {
+            None => return Err(StoreError::NotFound(format!("项目 {id}"))),
+            Some(true) => return Err(StoreError::NotFound(format!("项目 {id} 的当前导入记录"))),
+            Some(false) => {}
+        }
         let path = self.project_file(id, RECORD)?;
         match fs::read_to_string(&path) {
             Ok(text) => from_json(&text),

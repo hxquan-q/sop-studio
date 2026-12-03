@@ -559,6 +559,13 @@ impl Store {
         if outcome != ProjectImport::Unchanged {
             save_pages(&tx, &id, &pages)?;
         }
+        if outcome == ProjectImport::Replaced {
+            // 原件和导入记录仍归档，但不能给新配方提供 BOM 或草稿依据。
+            tx.execute(
+                "UPDATE projects SET ingest_superseded = 1 WHERE id = ?1",
+                [&id],
+            )?;
+        }
         for a in &added {
             let n = a.revision.number;
             tx.execute(
