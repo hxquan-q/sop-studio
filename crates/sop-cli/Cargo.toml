@@ -18,6 +18,7 @@ sop-audit.workspace = true
 sop-store.workspace = true
 sop-server.workspace = true
 sop-agent.workspace = true
+sop-ingest.workspace = true
 tokio.workspace = true
 serde.workspace = true
 clap.workspace = true

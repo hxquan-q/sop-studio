@@ -5,6 +5,7 @@ mod assembly;
 mod bom;
 mod matching;
 mod route;
+mod solidcraft;
 mod table;
 
 use std::path::Path;
@@ -17,6 +18,7 @@ pub use assembly::{Occurrence, read_occurrences};
 pub use bom::{BomLine, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use route::{RouteDraft, read_route};
+pub use solidcraft::{SolidCraft, file_sha256};
 
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -75,11 +77,19 @@ pub enum IngestError {
     },
     #[error("SolidCraft 实例清单不是有效 JSON：{0}")]
     Json(#[from] serde_json::Error),
+    #[error("SolidCraft（{exe}）{message}")]
+    SolidCraft { exe: String, message: String },
+    #[error("读写 {path} 失败：{source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("{0}")]
     Invalid(String),
 }
 
-/// 读取三份独立输入。实例文件由调用方生成；本函数不启动 SolidCraft。
+/// 读取三份独立输入。实例文件由调用方生成（可用 [`SolidCraft::assembly`]）；本函数不启动 SolidCraft。
 pub fn import_project(
     meta: ProjectMeta,
     route: &Path,

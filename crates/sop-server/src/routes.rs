@@ -1,5 +1,6 @@
 //! `/api` 路由与界面文件托管。
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
@@ -19,22 +20,27 @@ use sop_store::{ImportReport, ProposalDraft, Store};
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
+use crate::imports;
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
+/// 新建项目的整机 STEP 可达数百 MB。
+const NEW_PROJECT_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// 路由共享的状态。存储是单机 SQLite，同一时刻只让一个请求使用。
 #[derive(Clone)]
 pub struct AppState {
-    store: Arc<Mutex<Store>>,
+    pub(crate) store: Arc<Mutex<Store>>,
     assets: Option<Arc<dyn WebAssets>>,
     agent: Option<Arc<AgentConfig>>,
+    pub(crate) solidcraft: Option<PathBuf>,
+    pub(crate) imports: imports::Jobs,
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// 在阻塞线程里使用存储，避免 SQLite 和文件读写卡住异步线程。
-async fn with_store<T, F>(state: &AppState, f: F) -> ApiResult<T>
+pub(crate) async fn with_store<T, F>(state: &AppState, f: F) -> ApiResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut Store) -> sop_store::Result<T> + Send + 'static,
@@ -50,23 +56,34 @@ where
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
 }
 
-/// 组装全部路由。`assets` 为空时只提供 `/api`；`agent` 为空时提问接口回 503，
+/// 组装全部路由。`assets` 为空时只提供 `/api`；`agent` 为空时提问接口回 503；
+/// `solidcraft`（SolidCraft 命令行程序）为空时新建项目只收实例清单，不收 STEP。
 /// 其余功能不受影响。
 pub fn router(
     store: Store,
     assets: Option<Arc<dyn WebAssets>>,
     agent: Option<Arc<AgentConfig>>,
+    solidcraft: Option<PathBuf>,
 ) -> Router {
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         assets,
         agent,
+        solidcraft,
+        imports: imports::Jobs::default(),
     };
     let api = Router::new()
         .route("/library", get(library))
         .route("/import", post(import))
         .route("/projects", get(projects))
+        .route(
+            "/projects/new",
+            post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+        )
+        .route("/imports", get(imports::jobs))
+        .route("/imports/{id}", get(imports::job))
         .route("/projects/{id}", get(project))
+        .route("/projects/{id}/ingest", get(imports::ingest_record))
         .route("/projects/{id}/pages", get(pages))
         .route("/projects/{id}/pages/{page}", get(page))
         .route("/projects/{id}/review", get(review))
@@ -95,14 +112,22 @@ pub fn router(
         .with_state(state)
 }
 
-/// 只接受发往本机地址的请求，挡住借 DNS 重绑定从网页访问本服务。
+/// 只接受发往本机地址、且来自本机页面的请求：Host 挡住借 DNS 重绑定访问本服务，
+/// Origin 挡住其他网站直接向本机端口提交表单（表单上传不触发跨域预检）。
 async fn local_only(request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
+    let headers = request.headers();
+    let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if is_local_host(host) {
+    let local_origin = headers.get(header::ORIGIN).is_none_or(|origin| {
+        origin
+            .to_str()
+            .ok()
+            .and_then(|o| o.split_once("://"))
+            .is_some_and(|(_, authority)| is_local_host(authority))
+    });
+    if is_local_host(host) && local_origin {
         next.run(request).await
     } else {
         ApiError::new(StatusCode::FORBIDDEN, "只接受本机访问").into_response()

@@ -4,6 +4,7 @@
 //! 工作簿按内容摘要存成 `revisions/{sha256}.xlsx`，只写一次；模板放在
 //! `library/`，配图放在 `projects/{项目}/`。不需要服务端数据库和登录。
 
+mod create;
 mod edit;
 mod error;
 mod import;
@@ -11,6 +12,7 @@ mod review;
 mod schema;
 mod store;
 
+pub use create::{IngestRecord, SourceFile};
 pub use edit::{ProposalDraft, apply_value, field_value};
 pub use error::{Result, StoreError};
 pub use import::{ImportReport, ProjectImport};

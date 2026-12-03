@@ -11,6 +11,7 @@ publish = false
 sop-model.workspace = true
 sop-writer.workspace = true
 sop-audit.workspace = true
+sop-ingest.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 time.workspace = true

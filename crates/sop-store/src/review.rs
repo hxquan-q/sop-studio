@@ -4,8 +4,8 @@ use std::fs;
 
 use rusqlite::{OptionalExtension, params};
 use sop_model::{
-    Confirmation, FileChange, Finding, Page, Project, ReviewHistory, Revision, RevisionGate,
-    RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict, WorkState,
+    Confirmation, FieldRef, FileChange, Finding, Operation, Page, Project, ReviewHistory, Revision,
+    RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict, WorkState,
 };
 use sop_writer::{BookSheetInput, DirMedia, Template, write_book};
 
@@ -84,6 +84,59 @@ pub(crate) fn role_label(role: SignRole) -> &'static str {
     }
 }
 
+/// 放行前须由人裁定的工序事项，随复审一起记入新修订。
+///
+/// 需投料的工序在页面上一行物料都没有时，要么补上分料，要么由确认人裁定为例外；
+/// 导入时留下的其他工序待确认项一直带着，直到有人确认。
+fn route_findings(project: &Project, pages: &[Page]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for op in &project.route {
+        let own: Vec<&Page> = pages.iter().filter(|p| p.operation_id == op.id).collect();
+        let Some(first) = own.first() else {
+            continue;
+        };
+        out.extend(open_route_findings(op).into_iter().map(|f| Finding {
+            page_id: Some(first.id.clone()),
+            ..f
+        }));
+        if !op.no_new_material && own.iter().all(|p| p.materials.is_empty()) {
+            out.push(Finding {
+                id: materials_id(op),
+                severity: Severity::Review,
+                page_id: Some(first.id.clone()),
+                target: FieldRef::Operation {
+                    operation_id: op.id.clone(),
+                },
+                message: format!(
+                    "工序 {} 需投料但页面上没有物料，请补上分料，或确认为无新增投料的例外",
+                    op.code
+                ),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+fn materials_id(op: &Operation) -> String {
+    format!("operation:{}:materials", op.code)
+}
+
+/// 工序上还没确认的导入待确认项（如工序类别）。缺料项每个修订按页面重算，不在此列。
+pub(crate) fn open_route_findings(op: &Operation) -> Vec<Finding> {
+    match &op.state {
+        WorkState::NeedsConfirmation { findings } | WorkState::Conflict { findings } => findings
+            .iter()
+            .filter(|f| matches!(f.target, FieldRef::Operation { .. }))
+            .filter(|f| f.id != materials_id(op))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// 按新修订的复审结果更新有页面的工序状态。
 fn update_states(project: &mut Project, pages: &[Page], findings: &[Finding]) {
     for op in &mut project.route {
@@ -141,7 +194,9 @@ impl Store {
         let library = self.library()?;
         let pages = self.pages(id)?;
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
-        let audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        audit.findings.extend(route_findings(&project, &pages));
+        audit.verdict = sop_audit::verdict(&audit.findings);
         let diff = match &latest {
             Some(parent) => {
                 let (_, before) = self.revision_bytes(id, parent.number)?;

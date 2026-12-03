@@ -1,4 +1,4 @@
-//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储导入、生成、回收、署名和启动服务。
+//! `sop` 命令行：抽取版式模板、独立复审文件，以及对本机存储新建项目、导入、生成、回收、署名和启动服务。
 
 use std::error::Error;
 use std::fs;
@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
 use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, SignRole, Verdict};
 use sop_server::{AgentConfig, DirAssets, WebAssets};
-use sop_store::Store;
+use sop_store::{SourceFile, Store};
 use sop_writer::{SourceBook, extract_template};
 
 #[derive(Parser)]
@@ -37,6 +38,41 @@ enum Command {
         pages: PathBuf,
         /// 要复审的工作簿
         file: PathBuf,
+    },
+    /// 由工艺路线、BOM 和整机 STEP（或已读出的实例清单）新建项目
+    New {
+        #[command(flatten)]
+        store: StoreArg,
+        /// 项目编号
+        #[arg(long)]
+        id: String,
+        /// 产品名称
+        #[arg(long)]
+        name: String,
+        /// 产品型号
+        #[arg(long)]
+        model: String,
+        /// 产品版本
+        #[arg(long)]
+        revision: String,
+        /// 工艺路线（CSV 或工作簿）
+        #[arg(long)]
+        route: PathBuf,
+        /// BOM 工作簿
+        #[arg(long)]
+        bom: PathBuf,
+        /// CAD 名称或图号到 BOM 料号的别名表 JSON
+        #[arg(long)]
+        aliases: Option<PathBuf>,
+        /// 整机 STEP，经 --solidcraft 读出装配实例
+        #[arg(long, requires = "solidcraft", required_unless_present = "assembly")]
+        step: Option<PathBuf>,
+        /// SolidCraft 命令行程序
+        #[arg(long)]
+        solidcraft: Option<PathBuf>,
+        /// 已由 SolidCraft 读出的实例清单 JSON，代替 --step
+        #[arg(long, conflicts_with = "step")]
+        assembly: Option<PathBuf>,
     },
     /// 从导出目录导入公司库、项目、工序页、配图和已有修订
     Import {
@@ -99,6 +135,9 @@ enum Command {
         /// Agent 一次提问的时限（秒）
         #[arg(long, default_value_t = 180)]
         agent_timeout: u64,
+        /// SolidCraft 命令行程序；给出后新建项目可直接上传 STEP
+        #[arg(long)]
+        solidcraft: Option<PathBuf>,
     },
     /// 供 Agent 调用的只读查询服务（MCP，经标准输入输出），由 serve 自动启动
     #[command(hide = true)]
@@ -214,6 +253,68 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 ExitCode::FAILURE
             });
         }
+        Command::New {
+            store,
+            id,
+            name,
+            model,
+            revision,
+            route,
+            bom,
+            aliases,
+            step,
+            solidcraft,
+            assembly,
+        } => {
+            let mut store = store.open()?;
+            let geometry = step
+                .as_deref()
+                .or(assembly.as_deref())
+                .ok_or("须给出 --step 或 --assembly")?;
+            let files = [route.as_path(), bom.as_path(), geometry];
+            let names = files
+                .map(file_name)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            store.check_new_project(&id, &names)?;
+            let aliases: Vec<Alias> = match aliases {
+                Some(path) => read_json(&path)?,
+                None => Vec::new(),
+            };
+            let assembly_json = match (&step, solidcraft) {
+                (Some(step), Some(exe)) => {
+                    eprintln!("正在读取 STEP 装配，整机可能需要十几分钟……");
+                    SolidCraft::new(exe).assembly(step, &store.solidcraft_cache())?
+                }
+                _ => fs::read(geometry)?,
+            };
+            let meta = ProjectMeta {
+                id: id.clone(),
+                name,
+                model,
+                revision,
+            };
+            let draft = import_project(meta, &route, &bom, &assembly_json, &aliases)?;
+            let sources: Vec<SourceFile> = names
+                .iter()
+                .zip(files)
+                .map(|(name, path)| SourceFile { name, path })
+                .collect();
+            let project = store.create_project(draft, &sources)?;
+            let record = store.ingest_record(&id)?;
+            let pending = project
+                .route
+                .iter()
+                .filter(|op| matches!(op.state, sop_model::WorkState::NeedsConfirmation { .. }))
+                .count();
+            println!(
+                "已新建项目 {id}：{} 道工序（{pending} 道待确认），BOM {} 行，装配实例未匹配 {} 个，发现 {} 项",
+                project.route.len(),
+                record.bom.len(),
+                record.matches.unmatched_occurrences.len(),
+                record.findings.len()
+            );
+        }
         Command::Import {
             store,
             dir,
@@ -279,6 +380,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             rebon,
             agent_profile,
             agent_timeout,
+            solidcraft,
         } => {
             let store = store.open()?;
             let assets = web.map(|dir| Arc::new(DirAssets(dir)) as Arc<dyn WebAssets>);
@@ -296,7 +398,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 println!("SOP Studio 已启动：http://{}/", listener.local_addr()?);
-                sop_server::serve(listener, sop_server::router(store, assets, agent)).await
+                sop_server::serve(
+                    listener,
+                    sop_server::router(store, assets, agent, solidcraft),
+                )
+                .await
             })?;
         }
         Command::McpLookup { facts } => {
@@ -306,6 +412,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn file_name(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("无法识别文件名：{}", path.display()))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {

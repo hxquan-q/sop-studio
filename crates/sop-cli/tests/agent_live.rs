@@ -189,7 +189,7 @@ async fn agent_proposes_through_rebon() -> TestResult {
         lookup_args: vec!["mcp-lookup".to_owned()],
         timeout: Duration::from_secs(120),
     };
-    let app = router(store(dir.path())?, None, Some(Arc::new(agent)));
+    let app = router(store(dir.path())?, None, Some(Arc::new(agent)), None);
 
     let (status, available) = call(
         &app,

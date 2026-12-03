@@ -27,9 +27,12 @@ pub struct Store {
 
 /// 内容摘要，小写十六进制。
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest.iter() {
+    hex(&Sha256::digest(bytes))
+}
+
+pub(crate) fn hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
         let _ = write!(out, "{b:02x}");
     }
     out
@@ -88,6 +91,11 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// SolidCraft 读装配结果的缓存目录；同一 STEP 再次新建项目时不必重读。
+    pub fn solidcraft_cache(&self) -> PathBuf {
+        self.root.join("cache").join("solidcraft")
     }
 
     pub fn library(&self) -> Result<CompanyLibrary> {

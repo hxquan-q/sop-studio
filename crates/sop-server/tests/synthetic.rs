@@ -1,5 +1,5 @@
-//! 不依赖真实资料的接口检查：只放行本机 Host、错误码映射、生成→Excel 回收→署名
-//! 的主路径，以及界面文件托管。
+//! 不依赖真实资料的接口检查：只放行本机 Host 和 Origin、错误码映射、新建项目作业、
+//! 生成→Excel 回收→署名的主路径，以及界面文件托管。
 //!
 //! 运行：`cargo test -p sop-server --test synthetic`
 
@@ -9,7 +9,9 @@ mod support;
 
 use std::error::Error;
 use std::fs;
+use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -22,6 +24,8 @@ use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
 use tower::ServiceExt;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -72,7 +76,10 @@ fn app() -> Result<(TempDir, Router), Box<dyn Error>> {
     fs::create_dir_all(web.join("assets"))?;
     fs::write(web.join("index.html"), "<!doctype html><title>SOP</title>")?;
     fs::write(web.join("assets").join("app.js"), "console.log(1)")?;
-    Ok((dir, router(store, Some(Arc::new(DirAssets(web))), None)))
+    Ok((
+        dir,
+        router(store, Some(Arc::new(DirAssets(web))), None, None),
+    ))
 }
 
 /// 模拟在 Excel 里改过的文件：按改过的页面重写一本。
@@ -147,6 +154,30 @@ async fn foreign_host_is_refused() -> TestResult {
     assert_eq!(send(&app, request).await?.status, StatusCode::FORBIDDEN);
     assert_eq!(
         send(&app, get("/api/projects")?).await?.status,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_origin_is_refused() -> TestResult {
+    let (_dir, app) = app()?;
+    let from = |origin: &str| -> Result<Request<Body>, Box<dyn Error>> {
+        Ok(Request::get("/api/projects")
+            .header(header::HOST, "127.0.0.1:5180")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())?)
+    };
+    assert_eq!(
+        send(&app, from("https://evil.example")?).await?.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, from("null")?).await?.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, from("http://localhost:5179")?).await?.status,
         StatusCode::OK
     );
     Ok(())
@@ -356,5 +387,180 @@ async fn web_assets_fall_back_to_index() -> TestResult {
         send(&app, get("/assets/none.js")?).await?.status,
         StatusCode::NOT_FOUND
     );
+    Ok(())
+}
+
+/// 只有表头和一行料的 BOM 工作簿。
+fn bom_xlsx() -> Result<Vec<u8>, Box<dyn Error>> {
+    let cell = |r: &str, v: &str| format!(r#"<c r="{r}" t="inlineStr"><is><t>{v}</t></is></c>"#);
+    let header = [
+        "SAP新物料编码",
+        "序号",
+        "物料描述（名称＋规格）",
+        "数量",
+        "单位",
+    ];
+    let line = ["PART-1", "1", "支架", "2", "PC"];
+    let row = |n: u32, values: &[&str]| {
+        let cells: String = values
+            .iter()
+            .zip(["B", "C", "D", "E", "F"])
+            .map(|(v, col)| cell(&format!("{col}{n}"), v))
+            .collect();
+        format!(r#"<row r="{n}">{cells}</row>"#)
+    };
+    let sheet = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}{}</sheetData></worksheet>"#,
+        row(1, &header),
+        row(2, &line)
+    );
+    let parts = [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_owned(),
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_owned(),
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="生产物料清单" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_owned(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_owned(),
+        ),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ];
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, content) in parts {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(content.as_bytes())?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+/// 新建项目的表单：`(字段, 文件名, 内容)`，文件名为空的是普通字段。
+fn new_project_form(
+    parts: &[(&str, Option<&str>, Vec<u8>)],
+) -> Result<Request<Body>, Box<dyn Error>> {
+    const BOUNDARY: &str = "sop-test-boundary";
+    let mut body = Vec::new();
+    for (name, file, content) in parts {
+        let disposition = match file {
+            Some(file) => format!(r#"form-data; name="{name}"; filename="{file}""#),
+            None => format!(r#"form-data; name="{name}""#),
+        };
+        body.extend_from_slice(
+            format!("--{BOUNDARY}\r\nContent-Disposition: {disposition}\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    Ok(Request::post("/api/projects/new")
+        .header(header::HOST, "127.0.0.1:5180")
+        .header(header::ORIGIN, "http://localhost:5179")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))?)
+}
+
+#[tokio::test]
+async fn new_project_runs_as_job() -> TestResult {
+    let (_dir, app) = app()?;
+    let meta = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1"});
+    let route = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\nA02,检验,否\n";
+    let assembly = json!([{"components": [
+        {"id": 0, "parent": null, "name": "Root", "bodies": [], "children": [
+            {"id": 2, "component": 90, "name": "PART-1:1"}
+        ]},
+        {"id": 90, "parent": 0, "name": "PART-1", "bodies": ["solid"], "children": []}
+    ]}, {"rows": []}]);
+    let parts = |geometry: (&'static str, &'static str, Vec<u8>)| -> Result<_, Box<dyn Error>> {
+        Ok(vec![
+            ("meta", None, serde_json::to_vec(&meta)?),
+            ("route", Some("路线.csv"), route.as_bytes().to_vec()),
+            ("bom", Some("bom.xlsx"), bom_xlsx()?),
+            (geometry.0, Some(geometry.1), geometry.2),
+        ])
+    };
+
+    let no_cad = send(
+        &app,
+        new_project_form(&parts(("step", "整机.step", b"ISO-10303-21;".to_vec()))?)?,
+    )
+    .await?;
+    assert_eq!(
+        no_cad.status,
+        StatusCode::BAD_REQUEST,
+        "未配置 SolidCraft 时不收 STEP"
+    );
+
+    let accepted = send(
+        &app,
+        new_project_form(&parts((
+            "assembly",
+            "实例.json",
+            serde_json::to_vec(&assembly)?,
+        ))?)?,
+    )
+    .await?;
+    assert_eq!(
+        accepted.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&accepted.body)
+    );
+    let job = accepted.json()?["id"]
+        .as_str()
+        .ok_or("没有作业号")?
+        .to_owned();
+    let mut state = Value::Null;
+    for _ in 0..500 {
+        state = send(&app, get(&format!("/api/imports/{job}"))?)
+            .await?
+            .json()?["state"]
+            .clone();
+        if state["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state["kind"], "done", "{state}");
+
+    let project = send(&app, get("/api/projects/new-1")?).await?.json()?;
+    assert_eq!(project["route"].as_array().map(Vec::len), Some(2));
+    let record = send(&app, get("/api/projects/new-1/ingest")?)
+        .await?
+        .json()?;
+    assert_eq!(record["bom"].as_array().map(Vec::len), Some(1));
+    assert_eq!(record["sources"][0]["path"], "sources/路线.csv");
+    assert!(record["allocations"].as_array().is_some_and(Vec::is_empty));
+    let pages = send(&app, get("/api/projects/new-1/pages")?)
+        .await?
+        .json()?;
+    assert!(
+        pages.as_array().is_some_and(|p| p.len() == 2
+            && p.iter()
+                .all(|page| page["materials"].as_array().is_some_and(Vec::is_empty))),
+        "候选不应写进页面物料"
+    );
+
+    let again = send(
+        &app,
+        new_project_form(&parts((
+            "assembly",
+            "实例.json",
+            serde_json::to_vec(&assembly)?,
+        ))?)?,
+    )
+    .await?;
+    assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
+    let list = send(&app, get("/api/imports")?).await?.json()?;
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
     Ok(())
 }

@@ -14,6 +14,7 @@ use sop_model::{
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError};
+use crate::review::open_route_findings;
 use crate::store::{Store, now, save_page, save_project, to_json};
 
 /// 一条待登记的修改建议。
@@ -559,7 +560,12 @@ impl Store {
         });
         let mut project = self.project(id)?;
         if let Some(op) = project.route.iter_mut().find(|o| o.id == page.operation_id) {
-            op.state = WorkState::Draft;
+            let open = open_route_findings(op);
+            op.state = if open.is_empty() {
+                WorkState::Draft
+            } else {
+                WorkState::NeedsConfirmation { findings: open }
+            };
         }
         proposal.state = ProposalState::Accepted {
             by: by.to_owned(),
