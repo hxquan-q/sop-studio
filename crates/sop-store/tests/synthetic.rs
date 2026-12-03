@@ -23,7 +23,9 @@ use sop_store::{
     ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile, Store, StoreError,
     sha256_hex,
 };
-use sop_writer::{BookSheetInput, BookView, DirMedia, Package, write_book};
+use sop_writer::{
+    BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
+};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
 
@@ -624,7 +626,7 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     let (_dir, mut store) = store()?;
     let original = store.page(ID, "OP2")?;
     let mut view: View = serde_json::from_value(json!({
-        "id": "operation-view", "purpose": "localAssembly",
+        "id": "Panel_OP2_1", "purpose": "localAssembly",
         "source": { "kind": "cad", "recipe": {
             "selectors": [], "camera": {
                 "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
@@ -636,7 +638,7 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
         "anchors": []
     }))?;
     let mut callout = original.callouts[0].clone();
-    callout.id = "operation-label-before".into();
+    callout.id = "Callout_OP2_1_0".into();
     callout.text = "装入位置".into();
     let first_png = pixel(false);
     let rect = original.panels[0].rect;
@@ -664,7 +666,7 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
         unreachable!("合成视图使用 CAD 配方");
     };
     recipe.intent = "复核装配面".into();
-    callout.id = "operation-label-after".into();
+    callout.id = "Callout_OP2_1_1".into();
     callout.text = "核对装配面".into();
     let next_png = pixel(true);
     let next_image = format!("media/{}.png", &sha256_hex(&next_png)[..16]);
@@ -676,12 +678,25 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
         png: next_png.clone(),
     };
     let before_failure = store.project(ID)?;
+    let mut invalid_panel = replacement();
+    invalid_panel.view.id = "legacy-view".into();
+    assert!(matches!(
+        store.attach_view(ID, "OP2", invalid_panel),
+        Err(StoreError::Invalid(reason)) if reason.contains("Panel_")
+    ));
+    let mut invalid_callout = replacement();
+    invalid_callout.callouts[0].id = "legacy-callout".into();
+    assert!(matches!(
+        store.attach_view(ID, "OP2", invalid_callout),
+        Err(StoreError::Invalid(reason)) if reason.contains("Callout_")
+    ));
     let mut duplicate = replacement();
-    duplicate.callouts[0].id.clone_from(&duplicate.view.id);
+    duplicate.callouts.push(duplicate.callouts[0].clone());
     assert!(matches!(
         store.attach_view(ID, "OP2", duplicate),
-        Err(StoreError::Invalid(_))
+        Err(StoreError::Invalid(reason)) if reason.contains("重复")
     ));
+    assert!(!next_path.exists());
     fs::write(&next_path, &first_png)?;
     assert!(matches!(
         store.attach_view(ID, "OP2", replacement()),
@@ -706,18 +721,24 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
 
     let rev2 = store.generate(ID)?;
     for (revision, label, png) in [
-        (rev1, "operation-label-before", first_png),
-        (rev2, "operation-label-after", next_png),
+        (rev1, "Callout_OP2_1_0", first_png),
+        (rev2, "Callout_OP2_1_1", next_png),
     ] {
         let (_, bytes) = store.revision_bytes(ID, revision.number)?;
         let book = BookView::open(&bytes)?;
         let sheet = book.sheet("工序二")?;
-        assert!(sheet.shape("operation-view").is_some());
+        assert!(sheet.shape("Panel_OP2_1").is_some());
         assert!(sheet.shape(label).is_some());
         let pkg = Package::from_bytes(&bytes)?;
         assert!(pkg.names().any(|name| {
             name.starts_with("xl/media/") && pkg.get(name) == Some(png.as_slice())
         }));
+        let layout = layout()?;
+        let template = extract_template(&SourceBook::from_package(pkg)?, "工序二", &layout)?;
+        let template_book = BookView::open(&template.to_package("模板", &layout)?.to_bytes()?)?;
+        let sheet = template_book.sheet("模板")?;
+        assert!(sheet.shape("Panel_OP2_1").is_none());
+        assert!(sheet.shape(label).is_none());
     }
     Ok(())
 }

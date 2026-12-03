@@ -6,6 +6,7 @@ use std::io::{self, Write};
 
 use rusqlite::{Transaction, TransactionBehavior};
 use sop_model::{Callout, Page, Panel, Rect, View, ViewSource};
+use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
 use tempfile::NamedTempFile;
 
 use crate::error::{Result, StoreError, io_at};
@@ -33,10 +34,23 @@ impl Store {
             mut callouts,
             png,
         } = rendered;
-        if view.id.trim().is_empty() || !matches!(&view.source, ViewSource::Cad { .. }) {
-            return Err(StoreError::Invalid(
-                "工序图必须带有视图编号和 CAD 配方".into(),
-            ));
+        if !view.id.starts_with(PANEL_PREFIX) {
+            return Err(StoreError::Invalid(format!(
+                "工序图编号 {} 必须以 {PANEL_PREFIX} 开头",
+                view.id
+            )));
+        }
+        if !matches!(&view.source, ViewSource::Cad { .. }) {
+            return Err(StoreError::Invalid("工序图必须带有 CAD 配方".into()));
+        }
+        if let Some(callout) = callouts
+            .iter()
+            .find(|entry| !entry.id.starts_with(CALLOUT_PREFIX))
+        {
+            return Err(StoreError::Invalid(format!(
+                "标注编号 {} 必须以 {CALLOUT_PREFIX} 开头",
+                callout.id
+            )));
         }
         if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(StoreError::Invalid("工序图不是 PNG 文件".into()));
