@@ -8,10 +8,13 @@ import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { ProjectMeta } from "../model/ProjectMeta";
 import type { RecipeUpdate } from "../model/RecipeUpdate";
+import type { RenderJob } from "../model/RenderJob";
+import type { RenderStatus } from "../model/RenderStatus";
 import type { Revision } from "../model/Revision";
 import type { ReviewState } from "../model/ReviewState";
 import type { Signature } from "../model/Signature";
 import type { SignRequest } from "../model/SignRequest";
+import type { ViewOrder } from "../model/ViewOrder";
 
 class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -65,13 +68,15 @@ export function importLibrary(files: File[]) {
 
 export async function loadProject(projectId: string, signal?: AbortSignal) {
   const path = projectPath(projectId);
-  const [project, pages, review, ingest] = await Promise.all([
+  const scope = new URLSearchParams({ projectId });
+  const [project, pages, review, ingest, render] = await Promise.all([
     request<Project>(path, { signal }),
     request<Page[]>(`${path}/pages`, { signal }),
     request<ReviewState>(`${path}/review`, { signal }),
     request<IngestRecord>(`${path}/ingest`, { signal }).catch(absentOn404<IngestRecord>),
+    request<RenderStatus>(`/render?${scope}`, { signal }),
   ]);
-  return { project, pages, review, ingest };
+  return { project, pages, review, ingest, canRender: render.available };
 }
 
 export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }) {
@@ -91,6 +96,22 @@ export function saveRecipe(projectId: string, pageId: string, recipe: RecipeUpda
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(recipe),
   });
+}
+
+export function renderView(projectId: string, pageId: string, view: ViewOrder) {
+  return request<RenderJob>(`${projectPath(projectId)}/pages/${encodeURIComponent(pageId)}/views`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(view),
+  });
+}
+
+export function getRender(id: string, signal: AbortSignal) {
+  return request<RenderJob>(`/renders/${encodeURIComponent(id)}`, { signal });
+}
+
+export function listRenders(signal: AbortSignal) {
+  return request<RenderJob[]>("/renders", { signal });
 }
 
 export function generate(projectId: string) {

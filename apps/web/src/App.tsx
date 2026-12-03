@@ -13,6 +13,7 @@ import { ProjectPage } from "./pages/ProjectPage";
 import { OperationPage } from "./pages/operation/OperationPage";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
+import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
 function Shell({ project, catalog, actions, children }: {
@@ -127,6 +128,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
   const [generateError, setGenerateError] = useState("");
   const revisionInput = useRef<HTMLInputElement>(null);
   const data = result.status === "ready" ? result.data : undefined;
+  const render = useRenderJob(projectId, data?.canRender ?? false, retry);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
   async function generateDraft() {
@@ -174,7 +176,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
       catalog={<ProjectSelector projects={projects} selectProject={selectProject} projectId={projectId} disabled={Boolean(mutation)} />}
       actions={<>
         <Button type="button" variant="outline" onClick={onNew} disabled={Boolean(mutation)}><Plus size={15} />新建项目</Button>
-        <Button type="button" onClick={generateDraft} disabled={Boolean(mutation) || !data?.pages.length}>
+        <Button type="button" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
           {mutation === "generate" ? "正在生成 SOP…" : "生成 SOP"}
         </Button>
       </>}
@@ -182,15 +184,15 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
       {(route) => {
         if (result.status === "loading") return <Loading />;
         if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
-        const { project, pages, review, ingest } = result.data;
+        const { project, pages, review, ingest, canRender } = result.data;
         return (
           <div className="live-body">
             {generateError && <p className="flow-error live-error" role="alert">{generateError}</p>}
             <div className="live-page">
               {route.page === "operation" ? (
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
-                  operationId={route.operationId} assetUrl={assetUrl}
-                  authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) } : undefined}
+                  operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
+                  authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision}

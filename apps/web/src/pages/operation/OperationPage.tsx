@@ -1,4 +1,4 @@
-import { Button, EmptyState, Tabs } from "@raystack/apsara";
+import { Button, EmptyState, Spinner, Tabs } from "@raystack/apsara";
 import { FileText, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
@@ -15,10 +15,12 @@ import { Section } from "../../components/Section";
 import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
 import { routeHref } from "../../lib/route";
+import type { useRenderJob } from "../../lib/useRenderJob";
 import { Inspector } from "./Inspector";
 import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
 import { RecipeEditor } from "./RecipeEditor";
+import { RenderForm } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
 
 type OperationPageProps = {
@@ -28,6 +30,7 @@ type OperationPageProps = {
   pages: Page[];
   operationId?: string;
   assetUrl?: (path: string) => string;
+  render?: ReturnType<typeof useRenderJob>;
   authoring?: {
     ingest: IngestRecord;
     save: (id: string, recipe: RecipeUpdate) => Promise<void>;
@@ -94,6 +97,7 @@ function PageWorkspace({
   review,
   assetUrl,
   authoring,
+  render,
 }: {
   operation: Operation;
   page: Page;
@@ -102,9 +106,12 @@ function PageWorkspace({
   review: ReviewHistory | null;
   assetUrl?: (path: string) => string;
   authoring?: OperationPageProps["authoring"];
+  render?: OperationPageProps["render"];
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<"recipe" | "render">();
+  const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
+  const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
   const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
   useEffect(() => {
@@ -120,14 +127,31 @@ function PageWorkspace({
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
       <aside className="op-side">
-        {editing && authoring ? (
+        {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
-            close={() => setEditing(false)} />
+            close={() => setEditing(undefined)} />
+        ) : editing === "render" && authoring && render ? (
+          <RenderForm page={page} ingest={authoring.ingest} slots={slots}
+            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} />
         ) : (
           <>
-            {authoring && <div className="recipe-entry">
-              <Button type="button" onClick={() => setEditing(true)} disabled={authoring.locked}>编制工序</Button>
+            {authoring && <div className="recipe-entry flow-actions">
+              <Button type="button" onClick={() => setEditing("recipe")} disabled={authoring.locked}>编制工序</Button>
+              {render && slots.length > 0 && <Button type="button" variant="outline" onClick={() => setEditing("render")}
+                disabled={authoring.locked}>生成工序图</Button>}
+            </div>}
+            {render?.pollError && (!render.job || job?.state.kind === "running") ? <div className="recipe-entry">
+              <p className="flow-error" role="alert">无法查询出图进度：{render.pollError}</p>
+              <Button type="button" variant="outline" onClick={render.resume}>继续查询</Button>
+            </div> : job?.state.kind === "running" && <div className="recipe-entry flow-status" role="status">
+              <Spinner size={2} />{job.state.stage}
+            </div>}
+            {job?.state.kind === "failed" && <p className="recipe-entry flow-error" role="alert">{job.state.reason}</p>}
+            {job?.state.kind === "done" && job.state.findings.length > 0 && <div className="recipe-entry" role="status">
+              <Section title="配图待核对">
+                <ul>{job.state.findings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
+              </Section>
             </div>}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
               onSelect={setSelected} isIngested={Boolean(authoring)} />
@@ -138,7 +162,7 @@ function PageWorkspace({
   );
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring }: OperationPageProps) {
+export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
@@ -187,7 +211,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
         </div>
         {page ? (
           <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
-            assetUrl={assetUrl} authoring={authoring} />
+            assetUrl={assetUrl} authoring={authoring} render={render} />
         ) : (
           <>
             <div className="op-canvas">
