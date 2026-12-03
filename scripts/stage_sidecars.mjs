@@ -1,182 +1,92 @@
 #!/usr/bin/env node
 /**
- * Stages the three binaries `tauri.conf.json` names in `bundle.externalBin`:
+ * 把 `scripts/sidecars.json` 固定的引擎放进 `src-tauri/binaries/`，供 Tauri 的
+ * `bundle.externalBin` 和 `bundle.resources` 打进安装包：
  *
- *   binaries/solidcraft-cli-<triple>[.exe]     copied from the installed SolidCraft CLI
- *   binaries/sop-orchestrator-<triple>[.exe]   services/orchestrator bundled into a single executable
- *   binaries/sop-cli-<triple>[.exe]            services/sop-compiler's `sop_cli` frozen with PyInstaller (`uv` required)
+ *   binaries/<name>-<triple>.exe       Tauri 按主机三元组取用，装好后与主程序同目录，名为 <name>.exe
+ *   binaries/licenses/<name>/<文件>     随附的许可文件，装好后在 licenses/<name>/
  *
- * Tauri resolves the platform suffix itself, so the destination names must carry `rustc -vV`'s host
- * triple. `cargo check` fails the build script without them, and the bundle step copies them next to
- * the app where `app.shell().sidecar("sop-orchestrator")` expects them.
- *
- * The orchestrator is ESM, and its dependency tree uses `import.meta.url` at module load, so it is
- * bundled to CommonJS with `import.meta.url` rewritten to a banner-provided shim, then embedded in a
- * copy of the running `node` binary with Node's SEA (`--experimental-sea-config` + postject).
- * A plain ESM blob does not work: SEA's embedder runs a CommonJS entry point.
+ * 每个构件先核对下载包的 SHA-256，解出后再核对 exe 的 SHA-256，任何一项不符就中止。
+ * 下载包缓存在 SIDECAR_CACHE（默认仓库根的 .cache/sidecars），已有且摘要一致时不再下载。
+ * 解包用 Windows 自带的 bsdtar（zip 和 tgz 都能解）；PATH 里的 GNU tar 解不了 zip，也会把盘符当主机名。
  */
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
-import * as esbuild from "esbuild";
-
-const require = createRequire(import.meta.url);
-const { inject } = require("postject/dist/api.js");
-
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SRC_TAURI = path.join(ROOT, "apps", "desktop-tauri", "src-tauri");
-const BINARIES = path.join(SRC_TAURI, "binaries");
-
-const SEA_FUSE = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
+const DESKTOP = path.join(ROOT, "apps", "desktop-tauri");
+const BINARIES = path.join(DESKTOP, "src-tauri", "binaries");
+const MANIFEST = path.join(ROOT, "scripts", "sidecars.json");
+const CACHE = path.resolve(process.env.SIDECAR_CACHE ?? path.join(ROOT, ".cache", "sidecars"));
 
 function hostTriple() {
   const out = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
   const line = out.split(/\r?\n/).find((l) => l.startsWith("host: "));
-  if (!line) throw new Error("rustc -vV printed no host triple");
+  if (!line) throw new Error("rustc -vV 没有输出 host 三元组");
   return line.slice("host: ".length).trim();
 }
 
-function exeSuffix(triple) {
-  return triple.includes("windows") ? ".exe" : "";
+async function sha256(file) {
+  const hash = crypto.createHash("sha256");
+  await pipeline(fs.createReadStream(file), hash);
+  return hash.digest("hex");
 }
 
-/** Locates the installed SolidCraft CLI without depending on the shell's PATH layout. */
-function findSolidCraftCli() {
-  const fromEnv = process.env.SOLIDCRAFT_CLI_BIN;
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  try {
-    const out = execFileSync(process.platform === "win32" ? "where" : "which", ["solidcraft-cli"], {
-      encoding: "utf8",
-    });
-    const first = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-    if (first && fs.existsSync(first)) return first;
-  } catch {
-    // `where` exits non-zero when the CLI is not installed; the error below explains what to do.
+async function expectDigest(file, expected, what) {
+  const actual = await sha256(file);
+  if (actual !== expected) {
+    throw new Error(`${what} 的 SHA-256 不符：应为 ${expected}，实际 ${actual}（${file}）`);
   }
-  throw new Error(
-    "solidcraft-cli not found. Install SolidCraft, or set SOLIDCRAFT_CLI_BIN to the solidcraft-cli executable.",
-  );
 }
 
-async function stageSolidCraftCli(triple) {
-  const source = findSolidCraftCli();
-  const dest = path.join(BINARIES, `solidcraft-cli-${triple}${exeSuffix(triple)}`);
-  fs.copyFileSync(source, dest);
-  return { dest, bytes: fs.statSync(dest).size, source };
+/** 取得经核对的下载包：缓存里摘要一致就直接用，否则重新下载到缓存。 */
+async function fetchArchive({ url, sha256: expected }) {
+  fs.mkdirSync(CACHE, { recursive: true });
+  const file = path.join(CACHE, path.basename(new URL(url).pathname));
+  if (fs.existsSync(file) && (await sha256(file)) === expected) return file;
+
+  console.log(`下载 ${url}`);
+  const res = await fetch(url);
+  if (!res.ok || !res.body) throw new Error(`下载失败：${url} 返回 ${res.status}`);
+  const partial = `${file}.part`;
+  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(partial));
+  await expectDigest(partial, expected, path.basename(file));
+  fs.renameSync(partial, file);
+  return file;
 }
 
-async function stageOrchestrator(triple) {
-  const dest = path.join(BINARIES, `sop-orchestrator-${triple}${exeSuffix(triple)}`);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "sop-orchestrator-sea-"));
+function bsdtar() {
+  const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+  if (!fs.existsSync(tar)) throw new Error(`找不到 Windows 自带的 tar：${tar}`);
+  return tar;
+}
+
+async function stage(entry, triple) {
+  const archive = await fetchArchive(entry.archive);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `sidecar-${entry.name}-`));
   try {
-    // The SDK derives its VERSION from the package.json next to `__dirname`, which inside a SEA
-    // bundle is the app's own; inject the version of the SDK this bundle actually contains.
-    // Walk node_modules like Node's own resolver so pnpm symlinks, hoisting and a deployed
-    // workspace all work; the package's exports map rejects the "/package.json" subpath.
-    let piSdkRoot;
-    for (
-      let dir = path.join(ROOT, "services", "orchestrator");
-      ;
-      dir = path.dirname(dir)
-    ) {
-      const candidate = path.join(
-        dir,
-        "node_modules",
-        "@earendil-works",
-        "pi-coding-agent",
-      );
-      if (fs.existsSync(path.join(candidate, "package.json"))) {
-        piSdkRoot = candidate;
-        break;
-      }
-      if (path.dirname(dir) === dir) {
-        throw new Error("@earendil-works/pi-coding-agent is not installed under services/orchestrator");
-      }
+    execFileSync(bsdtar(), ["-xf", archive, "-C", scratch, entry.exe.path, ...entry.licenses], {
+      stdio: "inherit",
+    });
+    const exe = path.join(scratch, entry.exe.path);
+    await expectDigest(exe, entry.exe.sha256, `${entry.name} ${entry.version} 的可执行文件`);
+
+    const dest = path.join(BINARIES, `${entry.name}-${triple}.exe`);
+    fs.copyFileSync(exe, dest);
+
+    const licenseDir = path.join(BINARIES, "licenses", entry.name);
+    fs.rmSync(licenseDir, { recursive: true, force: true });
+    fs.mkdirSync(licenseDir, { recursive: true });
+    for (const license of entry.licenses) {
+      fs.copyFileSync(path.join(scratch, license), path.join(licenseDir, path.basename(license)));
     }
-    const piSdkVersion = JSON.parse(
-      fs.readFileSync(path.join(piSdkRoot, "package.json"), "utf8"),
-    ).version;
-
-    const bundlePath = path.join(scratch, "orchestrator.cjs");
-    await esbuild.build({
-      entryPoints: [path.join(ROOT, "services", "orchestrator", "src", "index.ts")],
-      outfile: bundlePath,
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      target: "node22",
-      // The dependency tree reads `import.meta.url` at load; SEA runs the entry as CommonJS, which
-      // has no `import.meta`, so it is replaced by a value derived from `__filename`.
-      define: {
-        "import.meta.url": "__IMPORT_META_URL__",
-        __PI_SDK_VERSION__: JSON.stringify(piSdkVersion),
-      },
-      banner: { js: 'const __IMPORT_META_URL__ = require("node:url").pathToFileURL(__filename).href;' },
-      logLevel: "warning",
-    });
-
-    const blobPath = path.join(scratch, "orchestrator.blob");
-    const seaConfigPath = path.join(scratch, "sea-config.json");
-    fs.writeFileSync(
-      seaConfigPath,
-      JSON.stringify(
-        {
-          main: bundlePath,
-          output: blobPath,
-          disableExperimentalSEAWarning: true,
-        },
-        null,
-        2,
-      ),
-    );
-    execFileSync(process.execPath, ["--experimental-sea-config", seaConfigPath], { stdio: "inherit" });
-
-    // The blob is only valid for the exact Node build that produced it, so ship that same binary.
-    fs.copyFileSync(process.execPath, dest);
-    await inject(dest, "NODE_SEA_BLOB", fs.readFileSync(blobPath), { sentinelFuse: SEA_FUSE });
-    return { dest, bytes: fs.statSync(dest).size };
-  } finally {
-    fs.rmSync(scratch, { recursive: true, force: true });
-  }
-}
-
-/** The desktop app is offline, so the Python compiler ships frozen instead of being resolved by uv at runtime. */
-function stageSopCli(triple) {
-  const compilerDir = path.join(ROOT, "services", "sop-compiler");
-  const dest = path.join(BINARIES, `sop-cli-${triple}${exeSuffix(triple)}`);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "sop-cli-pyinstaller-"));
-  try {
-    execFileSync(
-      "uv",
-      [
-        "run",
-        "--project",
-        compilerDir,
-        "--group",
-        "bundle",
-        "pyinstaller",
-        "--onefile",
-        "--noconfirm",
-        "--name",
-        "sop-cli",
-        "--paths",
-        path.join(compilerDir, "src"),
-        "--distpath",
-        path.join(scratch, "dist"),
-        "--workpath",
-        path.join(scratch, "build"),
-        "--specpath",
-        scratch,
-        path.join(compilerDir, "sop_cli_entry.py"),
-      ],
-      { stdio: "inherit" },
-    );
-    fs.copyFileSync(path.join(scratch, "dist", `sop-cli${exeSuffix(triple)}`), dest);
-    return { dest, bytes: fs.statSync(dest).size };
+    return dest;
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -184,18 +94,14 @@ function stageSopCli(triple) {
 
 async function main() {
   const triple = hostTriple();
+  const entries = JSON.parse(fs.readFileSync(MANIFEST, "utf8"))[triple];
+  if (!entries) throw new Error(`sidecars.json 没有 ${triple} 的构件`);
+
   fs.mkdirSync(BINARIES, { recursive: true });
-
-  const cli = await stageSolidCraftCli(triple);
-  const orchestrator = await stageOrchestrator(triple);
-  const sopCli = stageSopCli(triple);
-
-  for (const [label, { dest, bytes }] of [
-    ["solidcraft-cli", cli],
-    ["sop-orchestrator", orchestrator],
-    ["sop-cli", sopCli],
-  ]) {
-    console.log(`${label}: ${path.relative(ROOT, dest)} (${(bytes / 1024 / 1024).toFixed(1)} MB)`);
+  for (const entry of entries) {
+    const dest = await stage(entry, triple);
+    const mb = (fs.statSync(dest).size / 1024 / 1024).toFixed(1);
+    console.log(`${entry.name} ${entry.version}: ${path.relative(ROOT, dest)}（${mb} MB）`);
   }
 }
 

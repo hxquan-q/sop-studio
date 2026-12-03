@@ -71,6 +71,10 @@ Rebon 正常退出时不回收它起的 `__mcp-host` 和 MCP 服务进程。应�
 - 信任检查看的是进程工作目录，不是 `session/new` 里的 `cwd`。
 - 配置目录会持续写入会话 JSONL、file-history、提供方迁移结果和缓存，需要按会话清理或限额。
 
+## 打包形态
+
+安装包只带 `payload/rebon.exe` 和 3 个许可文件（`scripts/stage_sidecars.mjs` 按 `scripts/sidecars.json` 的摘要核对后放入）。把暂存出的 `rebon.exe` 单独复制到一个空目录，用它跑 `cargo test -p sop-cli --test agent_live -- --ignored`：白名单查询执行、子 Agent 被拒、建议登记，全部通过。payload 里的其他 exe、compose-runtime、marketplace 不是这条路径的依赖。
+
 ## 未测
 
 | 项目 | 影响 |
@@ -81,4 +85,3 @@ Rebon 正常退出时不回收它起的 `__mcp-host` 和 MCP 服务进程。应�
 | 工作目录在主目录下的布局、不设白名单的对照 | 只有源码推断 |
 | `REBON_MODEL_TABLE_URL`、`REBON_DISABLE_AUTO_MEMORY` 单独生效 | 两项都是兜底，主防线（写明模型上限、关闭自动记忆设置）已实测 |
 | `subAgentsEnabled:false` 的效果 | 目前靠白名单阻止子 Agent |
-| 只把 `rebon.exe` 复制到空目录单独运行 | 决定打包时是否只带 exe 和 3 个许可文件 |

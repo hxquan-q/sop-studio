@@ -5,8 +5,9 @@ target/
 dist/
 *.tsbuildinfo
 
-# 打包前放入的引擎二进制（scripts/stage_sidecars.mjs 生成）
+# 打包前放入的引擎二进制及其下载缓存（scripts/stage_sidecars.mjs 生成）
 apps/desktop-tauri/src-tauri/binaries/
+.cache/
 # tauri-build 每次构建重新生成
 apps/desktop-tauri/src-tauri/gen/
 

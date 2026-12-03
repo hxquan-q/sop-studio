@@ -92,5 +92,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @sop-studio/web build
 
+      # tauri-build 要求 externalBin 已就位；下载包按 sidecars.json 缓存，摘要由脚本核对。
+      - uses: actions/cache@v4
+        with:
+          path: .cache/sidecars
+          key: sidecars-${{ hashFiles('scripts/sidecars.json') }}
+
+      - name: Stage engines
+        run: pnpm stage:sidecars
+
       - name: Clippy
         run: cargo clippy --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml --locked -- -D warnings
