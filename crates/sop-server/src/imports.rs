@@ -1,7 +1,7 @@
 //! 新建项目：收下工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、建项目。
 //! 读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
+use sop_model::CompanyLibrary;
 use sop_store::{IngestRecord, SourceFile, Store};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
@@ -268,6 +269,39 @@ async fn save(mut field: Field<'_>, dir: &FsPath, kind: &str) -> ApiResult<Uploa
 
 fn bad_form(e: MultipartError) -> ApiError {
     ApiError::new(e.status(), format!("表单读取失败：{}", e.body_text()))
+}
+
+/// 公司库和母版从同一个本地目录选择，不需要先导入旧项目。
+pub(crate) async fn import_library(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<CompanyLibrary>> {
+    let mut library = None;
+    let mut templates = BTreeMap::new();
+    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
+        let name = field.name().unwrap_or_default().to_owned();
+        if name == "library" {
+            if library.is_some() {
+                return Err(ApiError::bad_request("只能上传一份 library.json"));
+            }
+            library = Some(json_field(field, "公司库").await?);
+        } else if name.starts_with("templates/") {
+            let bytes = field.bytes().await.map_err(bad_form)?;
+            if templates.insert(name.clone(), bytes.to_vec()).is_some() {
+                return Err(ApiError::bad_request(format!("母版「{name}」重复")));
+            }
+        } else {
+            return Err(ApiError::bad_request(
+                "公司库只接收 library.json 和 templates/ 下的母版",
+            ));
+        }
+    }
+    let library = library.ok_or_else(|| ApiError::bad_request("目录内缺少 library.json"))?;
+    with_store(&state, move |store| {
+        store.import_library(library, templates)
+    })
+    .await
+    .map(Json)
 }
 
 /// `GET /api/imports`：本次运行中提交过的作业，新的在前。

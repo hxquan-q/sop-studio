@@ -15,7 +15,7 @@ use sop_agent::{AgentAskRequest, AgentConfig};
 use sop_model::{
     CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
 };
-use sop_store::{ImportReport, ProposalDraft, Store};
+use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
 
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
@@ -74,6 +74,10 @@ pub fn router(
     };
     let api = Router::new()
         .route("/library", get(library))
+        .route(
+            "/library/import",
+            post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+        )
         .route("/import", post(import))
         .route("/projects", get(projects))
         .route(
@@ -86,6 +90,7 @@ pub fn router(
         .route("/projects/{id}/ingest", get(imports::ingest_record))
         .route("/projects/{id}/pages", get(pages))
         .route("/projects/{id}/pages/{page}", get(page))
+        .route("/projects/{id}/pages/{page}/recipe", post(save_recipe))
         .route("/projects/{id}/review", get(review))
         .route("/projects/{id}/files/{*path}", get(project_file))
         .route("/projects/{id}/generate", post(generate))
@@ -193,6 +198,16 @@ async fn review(
     Path(id): Path<String>,
 ) -> ApiResult<Json<ReviewState>> {
     with_store(&state, move |s| s.review_state(&id))
+        .await
+        .map(Json)
+}
+
+async fn save_recipe(
+    State(state): State<AppState>,
+    Path((id, page)): Path<(String, String)>,
+    Json(update): Json<RecipeUpdate>,
+) -> ApiResult<Json<Page>> {
+    with_store(&state, move |s| s.save_recipe(&id, &page, update))
         .await
         .map(Json)
 }

@@ -114,7 +114,10 @@ impl Store {
         }
         for (i, name) in source_names.iter().enumerate() {
             source_name(name)?;
-            if source_names[..i].contains(name) {
+            if source_names[..i]
+                .iter()
+                .any(|prior| prior.eq_ignore_ascii_case(name))
+            {
                 return Err(StoreError::Invalid(format!("原件文件名「{name}」重复")));
             }
         }
@@ -141,7 +144,28 @@ impl Store {
 
 /// 原件文件名只能是一个普通文件名。
 fn source_name(name: &str) -> Result<()> {
-    let ok = !name.starts_with('.') && safe_rel(name)?.components().count() == 1;
+    // 原件需在 Windows 和 Unix 上保留同一个归档名。
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+    let ok = !reserved
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        && safe_rel(name)?.components().count() == 1;
     if ok {
         Ok(())
     } else {
