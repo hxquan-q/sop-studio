@@ -45,17 +45,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      # pnpm 12 是原生可执行文件，这个 action 直接下载它，再装 Node 和依赖；pnpm 版本取自 package.json 的 packageManager。
+      - uses: pnpm/setup@v3
         with:
-          version: 12.21.0
-          run_install: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
+          runtime: node@24
+          cache: true
+          require-lockfile: true
 
       - name: No product literals in code
         run: pnpm check:literals
@@ -70,15 +65,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/setup@v3
         with:
-          version: 12.21.0
-          run_install: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
+          runtime: node@24
+          cache: true
+          require-lockfile: true
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -89,7 +80,6 @@ jobs:
         with:
           workspaces: apps/desktop-tauri/src-tauri
 
-      - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @sop-studio/web build
 
       # tauri-build 要求 externalBin 已就位；下载包按 sidecars.json 缓存，摘要由脚本核对。
