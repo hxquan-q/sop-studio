@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Agent 一次提问可能的失败。人工编审不受这些错误影响。
+/// 启动、配置或驱动 Agent 时可能的失败。人工编审不受这些错误影响。
 #[derive(Debug, Error)]
 pub enum AgentError {
     /// 档案目录或其上级放了 Rebon 会自动读取的指令文件。
@@ -13,8 +13,6 @@ pub enum AgentError {
     Io(#[from] std::io::Error),
     #[error("Agent 数据格式错误：{0}")]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Store(#[from] sop_store::StoreError),
     /// Rebon 返回错误或提前退出。
     #[error("Rebon 通信失败：{0}")]
     Protocol(String),
@@ -23,10 +21,4 @@ pub enum AgentError {
     Rejected(String),
     #[error("Agent 超过 {0} 秒未答复，已停止")]
     Timeout(u64),
-    /// 工程师取消了这一轮。
-    #[error("已取消本次提问")]
-    Cancelled,
-    /// 回复里找不到可用的建议。
-    #[error("Agent 的回复无法使用：{0}")]
-    Reply(String),
 }

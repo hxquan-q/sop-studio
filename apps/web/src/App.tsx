@@ -1,6 +1,8 @@
-import { Badge, Button, EmptyState, Spinner, Tabs, Theme } from "@raystack/apsara";
-import { FileSearch, Plus, Upload } from "lucide-react";
+import { Badge, Button, EmptyState, IconButton, Kbd, Spinner, Tabs, Theme } from "@raystack/apsara";
+import { FileSearch, MessagesSquare, Plus, Settings, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ChatPanel } from "./chat/ChatPanel";
+import type { Workspace } from "./chat/labels";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, projectFileUrl, revisionUrl, saveRecipe, uploadRevision } from "./lib/api";
 import { navigate, useRoute, type Route } from "./lib/route";
@@ -10,19 +12,54 @@ import type { RecipeUpdate } from "./model/RecipeUpdate";
 import { LibraryImport } from "./pages/LibraryImport";
 import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
-import { OperationPage } from "./pages/operation/OperationPage";
+import { OperationPage, shownOperation } from "./pages/operation/OperationPage";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
+import { SettingsPage } from "./pages/settings/SettingsPage";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
-function Shell({ project, catalog, actions, children }: {
+const CHAT_OPEN_KEY = "sop-studio.chat-open";
+
+/** 在线模式才有对话面板和设置页；Demo 不传。 */
+type ChatSlot = {
+  workspace?: Workspace;
+  projects?: readonly Project[];
+  onOpenProject: (projectId: string) => void;
+};
+
+function Shell({ project, catalog, actions, chat, children }: {
   project?: Project;
   catalog?: ReactNode;
   actions?: ReactNode;
+  chat?: ChatSlot;
   children: (route: Route) => ReactNode;
 }) {
   const route = useRoute();
+  const [chatOpen, setChatOpen] = useState(() => localStorage.getItem(CHAT_OPEN_KEY) !== "0");
+  const [expanded, setExpanded] = useState(false);
+  const hasChat = Boolean(chat);
+  const onSettings = hasChat && route.page === "settings";
+  // 编审页正开着的工序，作为发消息时 Agent 的焦点。
+  const ws = chat?.workspace;
+  const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
+
+  useEffect(() => {
+    localStorage.setItem(CHAT_OPEN_KEY, chatOpen ? "1" : "0");
+  }, [chatOpen]);
+
+  useEffect(() => {
+    if (!hasChat) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        setChatOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasChat]);
+
   const lastOperation = useRef<string | undefined>(undefined);
   const lastRevision = useRef<number | undefined>(undefined);
   useEffect(() => {
@@ -49,7 +86,8 @@ function Shell({ project, catalog, actions, children }: {
           )}
         </div>
         {project && (
-          <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="sop-nav">
+          <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented"
+            className={onSettings ? "sop-nav is-idle" : "sop-nav"}>
             <Tabs.List>
               <Tabs.Tab value="project">项目</Tabs.Tab>
               <Tabs.Tab value="operation">工序编审</Tabs.Tab>
@@ -57,9 +95,35 @@ function Shell({ project, catalog, actions, children }: {
             </Tabs.List>
           </Tabs>
         )}
-        <div className="sop-actions">{actions}</div>
+        <div className="sop-actions">
+          {actions}
+          {chat && (
+            <>
+              {actions && <span className="sop-actions-sep" aria-hidden="true" />}
+              <Button variant="ghost" color="neutral" className="sop-chat-toggle" aria-pressed={chatOpen}
+                leadingIcon={<MessagesSquare size={15} strokeWidth={2} />} trailingIcon={<Kbd>Ctrl L</Kbd>}
+                onClick={() => setChatOpen((open) => !open)}>对话</Button>
+              <IconButton size={4} className={onSettings ? "sop-icon-btn sop-icon-pressed" : "sop-icon-btn"} aria-label="设置"
+                aria-pressed={onSettings} onClick={() => navigate(onSettings ? { page: "project" } : { page: "settings" })}>
+                <Settings size={16} strokeWidth={2} />
+              </IconButton>
+            </>
+          )}
+        </div>
       </header>
-      <main className="sop-main">{children(route)}</main>
+      <div className={chat && chatOpen && expanded ? "sop-body is-focus" : "sop-body"}>
+        <main className="sop-main">{onSettings ? <SettingsPage /> : children(route)}</main>
+        {chat && chatOpen && (
+          <ChatPanel ws={chat.workspace} projects={chat.projects} onOpenProject={chat.onOpenProject}
+            focus={shown ? { kind: "operation", operationId: shown } : undefined}
+            currentOperation={shown}
+            expanded={expanded} onExpand={setExpanded}
+            onClose={() => {
+              setChatOpen(false);
+              setExpanded(false);
+            }} />
+        )}
+      </div>
     </Theme>
   );
 }
@@ -116,13 +180,14 @@ function ProjectSelector({ projects, selectProject, projectId, disabled }: Proje
   );
 }
 
-function LiveProject({ projectId, library, onNew, projects, selectProject }: ProjectSelector & {
+function LiveProject({ projectId, library, onNew, projects, selectProject, openProject }: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
   onNew: () => void;
+  openProject: (id: string) => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
-  const { result, retry } = useResource(loader);
+  const { result, retry, refresh } = useResource(loader);
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [generateError, setGenerateError] = useState("");
@@ -173,6 +238,11 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
   return (
     <Shell
       project={data?.project}
+      chat={{
+        workspace: data && { projectId, project: data.project, pages: data.pages },
+        projects,
+        onOpenProject: openProject,
+      }}
       catalog={<ProjectSelector projects={projects} selectProject={selectProject} projectId={projectId} disabled={Boolean(mutation)} />}
       actions={<>
         <Button type="button" variant="outline" onClick={onNew} disabled={Boolean(mutation)}><Plus size={15} />新建项目</Button>
@@ -184,7 +254,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
       {(route) => {
         if (result.status === "loading") return <Loading />;
         if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
-        const { project, pages, review, ingest, canRender, agentAvailable } = result.data;
+        const { project, pages, review, ingest, canRender } = result.data;
         return (
           <div className="live-body">
             {generateError && <p className="flow-error live-error" role="alert">{generateError}</p>}
@@ -193,7 +263,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject }: Pro
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
                   operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
-                  agent={agentAvailable ? { projectId, refresh: retry } : undefined}
+                  drafts={{ projectId, refresh }}
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision}
@@ -251,14 +321,16 @@ function Live() {
     retry();
   }, [selectProject, retry]);
 
-  if (result.status === "loading") return <Shell>{() => <Loading />}</Shell>;
-  if (result.status === "error") return <Shell>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
+  // 对话里建好项目后从面板打开它，和表单新建走同一条路。
+  const chat = { projects: result.status === "ready" ? result.data.projects : undefined, onOpenProject: created };
+  if (result.status === "loading") return <Shell chat={chat}>{() => <Loading />}</Shell>;
+  if (result.status === "error") return <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
   const { projects, library } = result.data;
 
-  if (!library?.layouts.length) return <Shell>{() => <LibraryImport onImported={retry} />}</Shell>;
+  if (!library?.layouts.length) return <Shell chat={chat}>{() => <LibraryImport onImported={retry} />}</Shell>;
 
   if (creating) return (
-    <Shell>
+    <Shell chat={chat}>
       {() => <NewProjectForm onCancel={() => setCreating(false)} onCreated={created} />}
     </Shell>
   );
@@ -266,9 +338,9 @@ function Live() {
   const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
   return projectId ? (
     <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-      selectProject={selectProject} onNew={() => setCreating(true)} />
+      selectProject={selectProject} onNew={() => setCreating(true)} openProject={created} />
   ) : (
-    <Shell>
+    <Shell chat={chat}>
       {() => <div className="flow-empty">
         <EmptyState icon={<FileSearch size={28} />} heading="还没有项目" />
         <Button type="button" onClick={() => setCreating(true)}><Plus size={15} />新建项目</Button>

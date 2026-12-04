@@ -3,11 +3,13 @@ import { useEffect, useState } from "react";
 export type Route =
   | { page: "project" }
   | { page: "operation"; operationId?: string }
-  | { page: "review"; revision?: number };
+  | { page: "review"; revision?: number }
+  | { page: "settings" };
 
 export function parseRoute(hash: string): Route {
   const [page, param] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (page === "operation") return { page: "operation", operationId: param || undefined };
+  if (page === "settings") return { page: "settings" };
   if (page === "review") {
     const revision = Number(param);
     return { page: "review", revision: param && Number.isFinite(revision) ? revision : undefined };
@@ -23,6 +25,8 @@ export function routeHref(route: Route): string {
       return route.operationId ? `#/operation/${encodeURIComponent(route.operationId)}` : "#/operation";
     case "review":
       return route.revision === undefined ? "#/review" : `#/review/${route.revision}`;
+    case "settings":
+      return "#/settings";
   }
 }
 

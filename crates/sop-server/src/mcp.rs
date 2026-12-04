@@ -10,6 +10,7 @@
 //! 没有确认草稿、署名、放行、删除和写公司库的工具。
 
 use std::collections::HashMap;
+use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
@@ -22,6 +23,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sop_ingest::ProjectMeta;
 use sop_model::{
     Actor, AskOption, ChatEvent, ChatMode, EventBody, FieldRef, Finding, FlowStep, Severity,
     Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
@@ -32,6 +34,7 @@ use sop_store::{
 };
 
 use crate::error::ApiError;
+use crate::imports::{self, NewProject, Upload};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -99,7 +102,7 @@ pub(crate) fn tool_names(role: &SeatRole) -> Vec<String> {
         .collect()
 }
 
-fn random_hex(bytes: usize) -> std::io::Result<String> {
+pub(crate) fn random_hex(bytes: usize) -> std::io::Result<String> {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(std::io::Error::other)?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
@@ -132,6 +135,11 @@ const TOOLS: &[ToolDef] = &[
         name: "open_project",
         access: Access::Main,
         description: "把本对话归到一个项目，之后的查询和写入都针对它。已归属的对话不能换项目。",
+    },
+    ToolDef {
+        name: "create_project",
+        access: Access::Main,
+        description: "用工程师给的工艺路线、BOM 和 STEP（或 SolidCraft 实例清单）新建项目。导入在后台进行，完成后本对话自动归到新项目，Studio 会发通知。route、bom、step、assembly 各填本对话附件的编号或本机文件的绝对路径；step 与 assembly 二选一，读 STEP 要本机配有 SolidCraft。id、name、model、revision 必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已归属项目的对话不能再新建。",
     },
     ToolDef {
         name: "project",
@@ -259,18 +267,35 @@ fn input_schema(name: &str) -> Value {
     let query = json!({"type": "string", "description": "空格分隔的关键词，全部出现才算命中"});
     let text = |description: &str| json!({"type": "string", "description": description});
     let ids = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
-    let sources = json!({
-        "type": "array",
-        "description": "出处",
-        "items": object(json!({
+    let source = object(
+        json!({
             "kind": {"type": "string", "enum": ["controlledSop", "bom", "routing", "cad", "drawing", "engineer", "companyStandard"]},
             "reference": text("出处内的定位，如工作表与单元格、BOM 行、装配实例路径"),
             "note": text("补充说明"),
-        }), &["kind", "reference"]),
-    });
+        }),
+        &["kind", "reference"],
+    );
+    let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
         "list_projects" | "project" | "tasks" => object(json!({"offset": offset}), &[]),
         "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
+        "create_project" => {
+            let file =
+                |what: &str| text(&format!("{what}：本对话附件的编号，或本机文件的绝对路径"));
+            object(
+                json!({
+                    "id": text("项目编号，由工程师给出"),
+                    "name": text("项目名称，由工程师给出"),
+                    "model": text("机型，由工程师给出"),
+                    "revision": text("版本，由工程师给出"),
+                    "route": file("工艺路线"),
+                    "bom": file("BOM"),
+                    "step": file("STEP 装配"),
+                    "assembly": file("SolidCraft 实例清单 JSON，与 step 二选一"),
+                }),
+                &["id", "name", "model", "revision", "route", "bom"],
+            )
+        }
         "bom" | "occurrences" => object(json!({"query": query, "offset": offset}), &[]),
         "import_findings" => object(
             json!({"operationId": text("只看这道工序"), "offset": offset}),
@@ -390,6 +415,7 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
     match name {
         "list_projects" => "列出项目".into(),
         "open_project" => format!("打开项目 {}", s("projectId")),
+        "create_project" => format!("新建项目 {}", s("id")),
         "project" => "读取项目和路线".into(),
         "bom" => with_query("查 BOM"),
         "occurrences" => with_query("查 STEP 实例"),
@@ -542,7 +568,7 @@ impl Ctx {
     fn project(&self) -> sop_store::Result<&str> {
         self.project_id.as_deref().ok_or_else(|| {
             StoreError::Invalid(
-                "对话还没归到项目，先用 list_projects 和 open_project 选定项目".into(),
+                "对话还没归到项目，先用 list_projects 和 open_project 选定项目，或用 create_project 新建".into(),
             )
         })
     }
@@ -768,6 +794,18 @@ struct ProjectArgs {
 }
 
 #[derive(Deserialize)]
+struct CreateProjectArgs {
+    id: String,
+    name: String,
+    model: String,
+    revision: String,
+    route: String,
+    bom: String,
+    step: Option<String>,
+    assembly: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageArgs {
     page_id: String,
@@ -954,6 +992,7 @@ fn refused(message: &str) -> Value {
 async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
     match name {
         "render" => render(state, ctx, args).await,
+        "create_project" => create_project(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
@@ -993,7 +1032,7 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     ctx.may_touch(&operation)?;
     // 主 Agent 安排的出图：完成时由对话运行时告诉它，这一轮等它出完再结束。
     let done = match (&ctx.role, &state.chat) {
-        (SeatRole::Main, Some(chat)) => Some(chat.render_watch(state, &ctx.cid, &ctx.turn_id)?),
+        (SeatRole::Main, Some(chat)) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
         _ => None,
     };
     let job = renders::queue(state, pid, a.page_id, a.order, done).await?;
@@ -1002,6 +1041,120 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         "state": job.state,
         "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
     })))
+}
+
+/// 排上新建项目，立即返回作业号。这一轮等导入结束：成功时先把本对话归到新项目，再通知主 Agent。
+async fn create_project(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: CreateProjectArgs = parse(args)?;
+    ctx.may_write()?;
+    if let Some(bound) = &ctx.project_id {
+        return Err(ApiError::bad_request(format!(
+            "本对话已归到项目 {bound}，不能再新建项目；新项目请工程师另开对话"
+        )));
+    }
+    let chat = state.chat()?;
+    let dir = chat.attachments(&ctx.cid);
+    let step = match &a.step {
+        Some(v) => Some(source_file(&dir, v, "step").await?),
+        None => None,
+    };
+    let assembly = match &a.assembly {
+        Some(v) => Some(source_file(&dir, v, "assembly").await?),
+        None => None,
+    };
+    let new = NewProject {
+        meta: ProjectMeta {
+            id: a.id,
+            name: a.name,
+            model: a.model,
+            revision: a.revision,
+        },
+        // 受控别名直接算匹配证据、不经草稿确认，Agent 不能填。
+        aliases: Vec::new(),
+        route: source_file(&dir, &a.route, "route").await?,
+        bom: source_file(&dir, &a.bom, "bom").await?,
+        step,
+        assembly,
+    };
+    let open = ctx.clone();
+    with_store(state, move |store| open.still_open(store)).await?;
+    let watch = chat.job_watch(state, &ctx.cid, &ctx.turn_id)?;
+    let (cid, pid) = (ctx.cid.clone(), new.meta.id.clone());
+    let job = imports::start(state, new, move |store, outcome| {
+        let note = match outcome {
+            Ok(()) => match bind(store, &cid, &pid) {
+                Ok(()) => {
+                    format!("- 新建项目 {pid} 已完成，本对话已归到这个项目，可用 project 查看。")
+                }
+                Err(reason) => format!("- 新建项目 {pid} 已完成，但没能把本对话归过去：{reason}"),
+            },
+            Err(reason) => format!("- 新建项目 {pid} 失败：{reason}"),
+        };
+        watch.finish(note);
+    })
+    .await?;
+    Ok(Output::json(json!({
+        "jobId": job.id,
+        "projectId": job.project_id,
+        "state": job.state,
+        "note": "导入在后台进行，读整机 STEP 可能要十几分钟；完成后 Studio 会通知你，不用查询",
+    })))
+}
+
+/// create_project 的一份文件：本对话的附件编号，或本机文件的绝对路径。`key` 是参数名，用在出错说明里。
+async fn source_file(attachments: &FsPath, value: &str, key: &str) -> ApiResult<Upload> {
+    let path = FsPath::new(value);
+    if path.is_absolute() {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("{key} 读不到 {value}：{e}")))?;
+        return match path.file_name() {
+            Some(name) if meta.is_file() => Ok(Upload {
+                name: name.to_string_lossy().into_owned(),
+                path: path.to_owned(),
+            }),
+            _ => Err(ApiError::bad_request(format!("{key} 的 {value} 不是文件"))),
+        };
+    }
+    let missing =
+        || ApiError::bad_request(format!("{key}：本对话没有附件 {value}，也不是本机绝对路径"));
+    // 附件编号只有字母和数字，挡住拼进目录的相对路径。
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(missing());
+    }
+    let dir = attachments.join(value);
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+        Err(e) => return Err(ApiError::internal(format!("读附件 {value} 失败：{e}"))),
+    };
+    let failed = |e: std::io::Error| ApiError::internal(format!("读附件 {value} 失败：{e}"));
+    while let Some(entry) = entries.next_entry().await.map_err(failed)? {
+        if entry.file_type().await.map_err(failed)?.is_file() {
+            return Ok(Upload {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry.path(),
+            });
+        }
+    }
+    Err(missing())
+}
+
+/// 把对话归到刚建好的项目。
+fn bind(store: &Mutex<Store>, cid: &str, pid: &str) -> Result<(), String> {
+    let store = store
+        .lock()
+        .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
+    store
+        .update_conversation(
+            cid,
+            ConversationUpdate {
+                project_id: Some(pid.to_owned()),
+                ..ConversationUpdate::default()
+            },
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -1696,6 +1849,7 @@ mod tests {
             "add_task",
             "ask",
             "open_project",
+            "create_project",
             "propose_plan",
             "dispatch",
         ] {

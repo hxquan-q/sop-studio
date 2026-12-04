@@ -1302,6 +1302,43 @@ fn confirmed_drafts_become_overrides_and_release_the_sign_gate() -> TestResult {
 }
 
 #[test]
+fn schema_v4_store_drops_agent_turns() -> TestResult {
+    let (dir, store) = store()?;
+    drop(store);
+    let path = dir.path().join("data").join("studio.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TABLE agent_turns (
+             project_id TEXT NOT NULL REFERENCES projects(id),
+             id TEXT NOT NULL,
+             page_id TEXT NOT NULL,
+             body TEXT NOT NULL,
+             PRIMARY KEY (project_id, id)
+         );
+         INSERT INTO agent_turns VALUES ('demo', 't1', 'OP2', '{}');
+         UPDATE meta SET value = '4' WHERE key = 'schema';",
+    )?;
+    drop(db);
+
+    let mut store = Store::open(dir.path().join("data"))?;
+    let db = rusqlite::Connection::open(&path)?;
+    let tables: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'agent_turns'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(tables, 0);
+    let schema: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(schema, "5");
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
+    let (_cid, turn) = running_turn(&mut store)?;
+    store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
+    Ok(())
+}
+
+#[test]
 fn schema_v3_store_gains_page_versions_and_chat_tables() -> TestResult {
     let (dir, store) = store()?;
     drop(store);

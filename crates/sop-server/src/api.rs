@@ -55,14 +55,6 @@ pub struct ErrorBody {
     pub error: String,
 }
 
-/// Agent 是否可用。未配置时界面隐藏提问入口，人工编审照常。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AgentStatus {
-    pub available: bool,
-}
-
 /// 新建对话。没给的项用默认值：标题“新对话”、派活模式、设置里的默认模型。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

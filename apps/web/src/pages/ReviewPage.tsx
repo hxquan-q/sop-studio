@@ -14,8 +14,11 @@ import { GateBadge, VerdictBadge } from "../components/VerdictBadge";
 import { fixtureUrl } from "../data/fixtures";
 import { formatBytes, formatDateTime, originLabel, refLabel, signGateReasons, signRoleLabels } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
+import { isDraftFinding } from "./operation/drafts";
 
 const signOrder: SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
+
+const draftSignReason = "有草稿，确认后才能署名";
 
 export type SignHandler = (revision: number, role: SignRole) => void;
 
@@ -33,8 +36,12 @@ function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision 
   );
 }
 
+function operationOf(pageId: string, pages: Page[]): string {
+  return pages.find((page) => page.id === pageId)?.operationId ?? pageId;
+}
+
 function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
-  const operationId = change.pageId ? (pages.find((page) => page.id === change.pageId)?.operationId ?? change.pageId) : null;
+  const operationId = change.pageId ? operationOf(change.pageId, pages) : null;
   const pageLink = change.pageId && operationId && (
     <a className="change-page" href={routeHref({ page: "operation", operationId })}>
       {change.pageId}
@@ -92,6 +99,7 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
   const signatures = history.signatures.filter((item) => item.revision === revision.number);
   const confirmations = history.confirmations.filter((item) => item.revision === revision.number);
   const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
+  const draftPages = audit?.findings.filter(isDraftFinding).flatMap((finding) => finding.pageId ?? []) ?? [];
   return (
     <div className="review-detail">
       <Section
@@ -157,12 +165,23 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
               <Button
                 size="small"
                 leadingIcon={<PenLine size={14} />}
-                disabled={gate.gate !== "ready" || !onSign}
+                disabled={gate.gate !== "ready" || draftPages.length > 0 || !onSign}
                 onClick={() => onSign?.(revision.number, nextRole)}
               >
                 签署 · {signRoleLabels[nextRole]}
               </Button>
-              {gate.gate !== "ready" && <span className={`sign-reason sign-reason--${gate.gate}`}>{signGateReasons[gate.gate]}</span>}
+              {draftPages.length > 0 ? (
+                <>
+                  <span className="sign-reason sign-reason--draft">{draftSignReason}</span>
+                  {draftPages.map((pageId) => (
+                    <Link key={pageId} href={routeHref({ page: "operation", operationId: operationOf(pageId, pages) })}>
+                      看差异 · {pageId}
+                    </Link>
+                  ))}
+                </>
+              ) : (
+                gate.gate !== "ready" && <span className={`sign-reason sign-reason--${gate.gate}`}>{signGateReasons[gate.gate]}</span>
+              )}
             </div>
           )}
         </Section>

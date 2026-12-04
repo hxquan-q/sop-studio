@@ -20,7 +20,7 @@ use ts_rs::TS;
 use crate::error::ApiError;
 use crate::imports::job_number;
 use crate::routes::{ApiResult, AppState, with_store};
-use crate::runtime::RenderWatch;
+use crate::runtime::JobWatch;
 
 /// 一次出图委托：工程师选定的焦点实例、图的用途，以及放在版式的哪个图位。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -147,7 +147,7 @@ pub(crate) async fn queue(
     project_id: String,
     page_id: String,
     order: ViewOrder,
-    watch: Option<RenderWatch>,
+    watch: Option<JobWatch>,
 ) -> ApiResult<RenderJob> {
     let exe = state
         .solidcraft
@@ -232,11 +232,12 @@ pub(crate) async fn queue(
         page_id,
         requests,
     };
-    let (store, session, jobs, job_id) = (
+    let (store, session, jobs, job_id, page) = (
         Arc::clone(&state.store),
         Arc::clone(&state.render_session),
         Arc::clone(&state.renders),
         job.id.clone(),
+        job.page_id.clone(),
     );
     tokio::task::spawn_blocking(move || {
         let set = |next: RenderJobState| {
@@ -250,19 +251,20 @@ pub(crate) async fn queue(
                 stage: stage.into(),
             });
         });
+        let note = match &outcome {
+            Ok(findings) if findings.is_empty() => format!("- 出图 {job_id}（页 {page}）已完成。"),
+            Ok(findings) => format!(
+                "- 出图 {job_id}（页 {page}）已完成，有 {} 条需核对的问题，用 render_status 查看。",
+                findings.len()
+            ),
+            Err(reason) => format!("- 出图 {job_id}（页 {page}）失败：{reason}"),
+        };
         set(match outcome {
             Ok(findings) => RenderJobState::Done { findings },
             Err(reason) => RenderJobState::Failed { reason },
         });
         if let Some(watch) = watch {
-            let job = jobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&job_id)
-                .cloned();
-            if let Some(job) = job {
-                watch.finish(&job);
-            }
+            watch.finish(note);
         }
     });
     Ok(job)

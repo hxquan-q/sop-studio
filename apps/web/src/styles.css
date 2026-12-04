@@ -154,6 +154,15 @@ code,
 
 /* 应用框架 */
 
+/* 令牌修正：灰字对浅底到 4.5:1，危险色用应用自己的红 */
+.rs-theme.sop-app {
+  --rs-font-body: var(--sop-font);
+  --rs-font-mono: var(--sop-mono);
+  --sop-muted: #68686d;
+  --rs-danger-9: var(--sop-danger);
+  --rs-danger-10: #912018;
+}
+
 .sop-app {
   display: grid;
   grid-template-rows: var(--sop-topbar-h) minmax(0, 1fr);
@@ -199,6 +208,7 @@ code,
 }
 
 .sop-actions {
+  grid-column: 3;
   display: flex;
   justify-content: flex-end;
   align-items: center;
@@ -961,79 +971,8 @@ button.sop-finding-main:hover .sop-finding-message {
   font-size: 13px;
 }
 
-.recipe-draft-note {
-  padding: 8px 10px;
-  border: 1px solid var(--sop-accent-line);
-  border-radius: var(--rs-radius-2);
-  background: var(--sop-accent-soft);
-  color: var(--sop-ink-2);
-  font-size: 13px;
-}
-
-/* 工序页上的 Agent 问答：只出建议和草案，由工程师处理 */
-.agent-panel {
-  display: grid;
-  gap: 12px;
-  padding: 16px;
-  border-bottom: 1px solid var(--sop-line);
-}
-
-.agent-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.agent-head h2 {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 15px;
-  font-weight: 650;
-}
-
-.agent-turns {
-  display: grid;
-  gap: 10px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.agent-turn {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--sop-line);
-  border-radius: var(--rs-radius-2);
-  font-size: 13px;
-}
-
-.agent-question {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  color: var(--sop-ink);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.agent-question code {
-  color: var(--sop-muted);
-  font-family: var(--sop-mono);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.agent-reply {
-  color: var(--sop-ink-2);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.agent-meta,
-.agent-note {
+/* 修改建议：只出建议，由工程师处理 */
+.agent-meta {
   color: var(--sop-muted);
   overflow-wrap: anywhere;
 }
@@ -1042,8 +981,7 @@ button.sop-finding-main:hover .sop-finding-message {
   font-size: 12px;
 }
 
-.agent-proposal,
-.agent-draft {
+.agent-proposal {
   display: grid;
   gap: 6px;
   padding: 10px;

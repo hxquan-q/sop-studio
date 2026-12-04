@@ -1,4 +1,4 @@
-//! 对话接口：对话的新建、列表、改名和事件流；发消息、停止、继续、停子 Agent、回答提问、
+//! 对话接口：对话的新建、列表、改名和事件流；发消息、传附件、停止、继续、停子 Agent、回答提问、
 //! 确认计划、取消账本任务；按轮看改动和整轮撤回，按页确认或撤回草稿；模型服务设置和测试连接。
 //!
 //! 没启用对话运行时，要用运行时的接口回 503，看对话、看改动和处理草稿照常。
@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, post};
@@ -15,8 +15,8 @@ use futures_util::Stream;
 use serde::Deserialize;
 use sop_agent::{AgentError, ProviderDraft, test_connection};
 use sop_model::{
-    Actor, AnswerChoice, ChatEvent, ChatMode, ChatSettings, ConnectionTest, Conversation,
-    EventBody, PageWrite, TaskState, Turn, UserMessage,
+    Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings, ConnectionTest,
+    Conversation, EventBody, PageWrite, TaskState, Turn, UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
@@ -25,7 +25,9 @@ use crate::api::{
     NewConversation, SendRequest,
 };
 use crate::error::ApiError;
-use crate::routes::{ApiResult, AppState, with_store};
+use crate::imports::{bad_form, write_field};
+use crate::mcp::random_hex;
+use crate::routes::{ApiResult, AppState, NEW_PROJECT_LIMIT, with_store};
 use crate::runtime::{DEFAULT_TITLE, Record};
 
 /// 事件流没有新事件时隔这么久再查，与 Agent 回复片段的攒批间隔一致。
@@ -43,6 +45,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}", get(conversation).patch(update))
         .route("/conversations/{cid}/events", get(events))
         .route("/conversations/{cid}/messages", post(send))
+        .route(
+            "/conversations/{cid}/attachments",
+            post(attach).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+        )
         .route("/conversations/{cid}/stop", post(stop))
         .route("/conversations/{cid}/resume", post(resume))
         .route("/conversations/{cid}/sub-agents/{aid}/stop", post(stop_sub))
@@ -122,6 +128,64 @@ async fn test_provider(
         .record_test(&pid, result.clone())
         .map_err(settings_error)?;
     Ok(Json(result))
+}
+
+/// 收下工程师放进对话的一份文件（表单字段 `file`），存到附件目录，回附件的编号、名称、
+/// 类型和大小。内容不进上下文，Agent 拿编号交给工具。
+async fn attach(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<Attachment>> {
+    let chat = state.chat()?;
+    let id = cid.clone();
+    with_store(&state, move |s| s.conversation(&id).map(drop)).await?;
+    let mut field = multipart
+        .next_field()
+        .await
+        .map_err(bad_form)?
+        .ok_or_else(|| ApiError::bad_request("缺少附件"))?;
+    if field.name() != Some("file") {
+        return Err(ApiError::bad_request("附件要放在表单字段 file 里"));
+    }
+    let name = field
+        .file_name()
+        .and_then(attachment_name)
+        .ok_or_else(|| ApiError::bad_request("附件没有可用的文件名"))?;
+    let media_type = field
+        .content_type()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let id = random_hex(8).map_err(|e| ApiError::internal(format!("生成附件编号失败：{e}")))?;
+    let dir = chat.attachments(&cid).join(&id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| ApiError::internal(format!("建附件目录失败：{e}")))?;
+    let bytes = match write_field(&mut field, &dir.join(&name), "附件").await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // 没收完的附件不留在盘上，最大可达 1 GB。
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(Attachment {
+        id,
+        name,
+        media_type,
+        bytes,
+    }))
+}
+
+/// 附件的存盘名：只取最后一段，去掉 Windows 文件名不许用的字符和首尾的点、空格。
+fn attachment_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let kept: String = last
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let name = kept.trim_matches(['.', ' ']);
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 async fn conversations(State(state): State<AppState>) -> ApiResult<Json<Vec<Conversation>>> {

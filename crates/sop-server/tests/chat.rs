@@ -1,10 +1,11 @@
 //! 对话运行时：用假 Rebon 走一轮的推进、插话、立即插话、停止、出错、防空转、
 //! 派子 Agent、主 Agent 进程的复用、换模型重启和空闲回收，以及重启应用时收尾未结束的轮次。
-//! 再经 `/api` 走模型服务设置和测试连接、新建对话和事件流、回答提问、确认计划，
-//! 以及没启用运行时的情形。
+//! 再经 `/api` 走模型服务设置和测试连接、新建对话和事件流、传附件、回答提问、确认计划，
+//! 主 Agent 用附件新建项目，以及没启用运行时的情形。
 //!
 //! 运行：`cargo test -p sop-server --test chat`
 
+mod sample;
 #[path = "../../sop-writer/tests/support/mod.rs"]
 #[allow(dead_code, reason = "共用辅助里只用到版式和页面")]
 mod support;
@@ -19,11 +20,12 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::routing::get;
 use futures_util::StreamExt;
+use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_model::{
     Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page, Project,
-    SubAgentState, Turn, TurnOutcome, UserMessage,
+    SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig};
 use sop_store::{NewTask, Store};
@@ -84,7 +86,7 @@ fn message(text: &str) -> UserMessage {
 }
 
 struct Harness {
-    _dir: TempDir,
+    dir: TempDir,
     side: Store,
     state: AppState,
     fake: FakeLauncher,
@@ -117,7 +119,7 @@ async fn harness(idle: Duration, stall: Duration) -> Result<Harness, Box<dyn Err
     let mut config = ChatConfig::new(Arc::new(fake.clone()), root, base_url);
     config.idle = idle;
     config.stall = stall;
-    let state = AppState::new(store, None, None, None)?.with_chat(config)?;
+    let state = AppState::new(store, None, None)?.with_chat(config)?;
     tokio::spawn(sop_server::serve(listener, state.router()));
 
     let side = Store::open(dir.path().join("data"))?;
@@ -125,7 +127,7 @@ async fn harness(idle: Duration, stall: Duration) -> Result<Harness, Box<dyn Err
         .create_conversation("新对话", Some(ID), ChatMode::Dispatch, model("m"))?
         .id;
     Ok(Harness {
-        _dir: dir,
+        dir,
         side,
         state,
         fake,
@@ -203,6 +205,21 @@ impl Harness {
         call(&self.state.router(), method, uri, body).await
     }
 
+    /// 经 `/api` 往对话 `cid` 里传一份附件。
+    async fn attach(
+        &self,
+        cid: &str,
+        name: &str,
+        content: Vec<u8>,
+    ) -> Result<(StatusCode, Value), Box<dyn Error>> {
+        let uri = format!("/api/conversations/{cid}/attachments");
+        respond(
+            &self.state.router(),
+            form(&uri, &[("file", Some(name), content)])?,
+        )
+        .await
+    }
+
     fn task(&mut self, title: &str) -> Result<String, Box<dyn Error>> {
         let task = self.side.add_task(
             &self.cid,
@@ -235,6 +252,14 @@ async fn call(
         Some(body) => request.body(Body::from(serde_json::to_vec(&body)?))?,
         None => request.body(Body::empty())?,
     };
+    respond(app, request).await
+}
+
+/// 发出请求，返回状态码和 JSON 答复（没有正文时为 null）。
+async fn respond(
+    app: &Router,
+    request: Request<Body>,
+) -> Result<(StatusCode, Value), Box<dyn Error>> {
     let response = app.clone().oneshot(request).await?;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await?;
@@ -610,7 +635,7 @@ fn restart_fails_unfinished_turns() -> TestResult {
         .id;
     let mut side = Store::open(dir.path().join("data"))?;
     let turn = side.start_turn(&cid, message("你好"), ChatMode::Ask, model("m"))?;
-    AppState::new(store, None, None, None)?;
+    AppState::new(store, None, None)?;
     assert!(matches!(
         side.turn(&turn.id)?.outcome,
         Some(TurnOutcome::Failed { .. })
@@ -861,14 +886,146 @@ async fn approving_the_plan_starts_the_work() -> TestResult {
 async fn without_the_runtime_only_chat_says_unavailable() -> TestResult {
     let dir = TempDir::new()?;
     let store = Store::open(dir.path().join("data"))?;
-    let app = AppState::new(store, None, None, None)?.router();
+    let app = AppState::new(store, None, None)?.router();
     let (status, body) = call(&app, Method::GET, "/api/chat/settings", None).await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let (status, _) = call(&app, Method::POST, "/api/conversations", Some(json!({}))).await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, list) = call(&app, Method::GET, "/api/conversations", None).await?;
     assert_eq!((status, list), (StatusCode::OK, json!([])));
+    let attach = form(
+        "/api/conversations/c1/attachments",
+        &[("file", Some("路线.csv"), ROUTE.as_bytes().to_vec())],
+    )?;
+    let (status, _) = respond(&app, attach).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = call(&app, Method::GET, "/api/projects", None).await?;
     assert_eq!(status, StatusCode::OK, "其余功能照常");
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_is_stored_and_described() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let (status, attached) = h
+        .attach(&h.cid, "资料/路线.csv", ROUTE.as_bytes().to_vec())
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{attached}");
+    assert_eq!(
+        (
+            &attached["name"],
+            &attached["mediaType"],
+            &attached["bytes"]
+        ),
+        (
+            &json!("路线.csv"),
+            &json!("application/octet-stream"),
+            &json!(ROUTE.len())
+        )
+    );
+    let id = attached["id"].as_str().ok_or("附件没有编号")?;
+    let stored = h
+        .dir
+        .path()
+        .join("chat/attachments")
+        .join(&h.cid)
+        .join(id)
+        .join("路线.csv");
+    assert_eq!(fs::read(stored)?, ROUTE.as_bytes());
+
+    let (status, body) = h
+        .attach("none", "路线.csv", ROUTE.as_bytes().to_vec())
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_project_imports_the_files_and_binds_the_conversation() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    h.cid = h
+        .side
+        .create_conversation("新产品", None, ChatMode::Dispatch, model("m"))?
+        .id;
+    let mut ids = Vec::new();
+    for (name, content) in [
+        ("路线.csv", ROUTE.as_bytes().to_vec()),
+        ("实例.json", serde_json::to_vec(&assembly())?),
+    ] {
+        let (status, attached) = h.attach(&h.cid, name, content).await?;
+        assert_eq!(status, StatusCode::OK, "{attached}");
+        ids.push(attached["id"].as_str().ok_or("附件没有编号")?.to_owned());
+    }
+    // BOM 按本机绝对路径给。
+    let bom = h.dir.path().join("bom.xlsx");
+    fs::write(&bom, bom_xlsx()?)?;
+    let args = |route: &str| {
+        json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
+               "route": route, "bom": bom, "assembly": ids[1]})
+    };
+    let turn = h
+        .send(&format!(
+            "!tool create_project {}\n!tool create_project {}",
+            args("nope"),
+            args(&ids[0])
+        ))
+        .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+
+    let events = h.events()?;
+    let results: Vec<(&ToolOutcome, &str)> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::ToolResult {
+                outcome, output, ..
+            } => Some((outcome, output.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(results.first(), Some((ToolOutcome::Blocked { reason }, _)) if reason.contains("本对话没有附件 nope")),
+        "{results:?}"
+    );
+    let Some((ToolOutcome::Ok, output)) = results.get(1) else {
+        return Err(format!("新建项目没有排上：{results:?}").into());
+    };
+    let queued: Value = serde_json::from_str(output)?;
+    assert_eq!(queued["projectId"], "new-1");
+    // 导入完成的通知交给主 Agent 后，它又答了一段。
+    assert_eq!(replies(&events, agent), "好的。");
+    assert_eq!(
+        h.side.conversation(&h.cid)?.project_id.as_deref(),
+        Some("new-1")
+    );
+    assert_eq!(h.side.project("new-1")?.route.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn drafting_sub_agent_cannot_create_a_project() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let task = h.task("补齐用量")?;
+    let create = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
+                        "route": "a1", "bom": "a2", "assembly": "a3"});
+    let args = json!({"taskId": task, "scope": "draft", "operationIds": ["OP2"],
+                      "brief": format!("!tool create_project {create}\n!say 建不了")});
+    let turn = h.send(&format!("!tool dispatch {args}")).await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+
+    let allow = h.fake.allow_lists();
+    assert!(allow[0].contains("create_project"));
+    assert!(
+        !allow[1].contains("create_project"),
+        "起草的子 Agent 不能新建项目"
+    );
+    let events = h.events()?;
+    assert!(
+        !events.iter().any(
+            |e| matches!(&e.body, EventBody::ToolCall { tool, .. } if tool == "create_project")
+        ),
+        "许可被拒，没有调到 Studio"
+    );
+    let sub = |a: &Actor| matches!(a, Actor::SubAgent { .. });
+    assert_eq!(replies(&events, sub), "建不了");
     Ok(())
 }

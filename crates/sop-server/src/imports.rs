@@ -1,5 +1,6 @@
 //! 新建项目：收下工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、建项目。
-//! 读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。
+//! 读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。界面上传和 Agent 的
+//! `create_project` 共用 [`start`]。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
@@ -51,10 +52,10 @@ pub enum ImportState {
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportJob>>>;
 
-/// 一份上传后暂存的文件：原文件名，以及暂存位置（保留原扩展名，读路线时按它分辨格式）。
-struct Upload {
-    name: String,
-    path: PathBuf,
+/// 一份原件：原文件名，以及本机位置（保留原扩展名，读路线时按它分辨格式）。
+pub(crate) struct Upload {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
 }
 
 enum Geometry {
@@ -62,13 +63,14 @@ enum Geometry {
     Assembly(Upload),
 }
 
-struct Form {
-    meta: ProjectMeta,
-    aliases: Vec<Alias>,
-    route: Upload,
-    bom: Upload,
-    step: Option<Upload>,
-    assembly: Option<Upload>,
+/// 新建一个项目要的全部输入：STEP 和实例清单二选一。
+pub(crate) struct NewProject {
+    pub(crate) meta: ProjectMeta,
+    pub(crate) aliases: Vec<Alias>,
+    pub(crate) route: Upload,
+    pub(crate) bom: Upload,
+    pub(crate) step: Option<Upload>,
+    pub(crate) assembly: Option<Upload>,
 }
 
 /// `POST /api/projects/new`。表单字段：`meta`（项目信息 JSON）、可选 `aliases`（别名 JSON），
@@ -79,8 +81,20 @@ pub(crate) async fn new_project(
 ) -> ApiResult<(StatusCode, Json<ImportJob>)> {
     let temp =
         tempfile::tempdir().map_err(|e| ApiError::internal(format!("建暂存目录失败：{e}")))?;
-    let mut form = read_form(multipart, temp.path()).await?;
-    let geometry = match (form.step.take(), form.assembly.take()) {
+    let new = read_form(multipart, temp.path()).await?;
+    // 暂存目录留到作业结束。
+    let job = start(&state, new, move |_, _| drop(temp)).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// 检查输入后排队新建项目，立即返回作业。作业结束时在后台线程里调 `then`，
+/// 给出存储和结果（失败时是原因）；没排上时 `then` 随之丢弃。
+pub(crate) async fn start(
+    state: &AppState,
+    mut new: NewProject,
+    then: impl FnOnce(&Mutex<Store>, &Result<(), String>) + Send + 'static,
+) -> ApiResult<ImportJob> {
+    let geometry = match (new.step.take(), new.assembly.take()) {
         (Some(step), None) => {
             let exe = state.solidcraft.clone().ok_or_else(|| {
                 ApiError::bad_request("本机没有配置 SolidCraft，无法读取 STEP；可改传实例清单")
@@ -91,10 +105,10 @@ pub(crate) async fn new_project(
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),
     };
 
-    let project_id = form.meta.id.clone();
-    let names = [&form.route, &form.bom, geometry.upload()].map(|u| u.name.clone());
+    let project_id = new.meta.id.clone();
+    let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
     let id = project_id.clone();
-    let cache = with_store(&state, move |s| {
+    let cache = with_store(state, move |s| {
         s.check_new_project(&id, &names.each_ref().map(String::as_str))?;
         Ok(s.solidcraft_cache())
     })
@@ -124,23 +138,25 @@ pub(crate) async fn new_project(
                 job.state = next;
             }
         };
-        let outcome = run(form, geometry, &cache, &store, &|stage| {
+        let outcome = run(new, geometry, &cache, &store, &|stage| {
             set(ImportState::Running {
                 stage: stage.into(),
             });
         });
-        set(match outcome {
+        set(match &outcome {
             Ok(()) => ImportState::Done,
-            Err(reason) => ImportState::Failed { reason },
+            Err(reason) => ImportState::Failed {
+                reason: reason.clone(),
+            },
         });
-        drop(temp);
+        then(&store, &outcome);
     });
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    Ok(job)
 }
 
 /// 读装配、整理路线和 BOM、建项目。读装配期间不占用存储。
 fn run(
-    form: Form,
+    form: NewProject,
     geometry: Geometry,
     cache: &FsPath,
     store: &Mutex<Store>,
@@ -189,7 +205,7 @@ impl Geometry {
     }
 }
 
-async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<Form> {
+async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<NewProject> {
     let mut meta = None;
     let mut aliases = Vec::new();
     let mut files: HashMap<String, Upload> = HashMap::new();
@@ -221,7 +237,7 @@ async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<Form> {
             .remove(kind)
             .ok_or_else(|| ApiError::bad_request(format!("缺少{}", label(kind))))
     };
-    Ok(Form {
+    Ok(NewProject {
         meta,
         aliases,
         route: required("route")?,
@@ -259,16 +275,28 @@ async fn save(mut field: Field<'_>, dir: &FsPath, kind: &str) -> ApiResult<Uploa
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
     let path = dir.join(format!("{kind}{ext}"));
-    let io = |e: std::io::Error| ApiError::internal(format!("暂存{}失败：{e}", label(kind)));
-    let mut file = tokio::fs::File::create(&path).await.map_err(io)?;
-    while let Some(chunk) = field.chunk().await.map_err(bad_form)? {
-        file.write_all(&chunk).await.map_err(io)?;
-    }
-    file.flush().await.map_err(io)?;
+    write_field(&mut field, &path, label(kind)).await?;
     Ok(Upload { name, path })
 }
 
-fn bad_form(e: MultipartError) -> ApiError {
+/// 把表单里的一份文件边收边写到 `path`，返回字节数。`what` 用在出错说明里。
+pub(crate) async fn write_field(
+    field: &mut Field<'_>,
+    path: &FsPath,
+    what: &str,
+) -> ApiResult<u64> {
+    let io = |e: std::io::Error| ApiError::internal(format!("暂存{what}失败：{e}"));
+    let mut file = tokio::fs::File::create(path).await.map_err(io)?;
+    let mut bytes = 0;
+    while let Some(chunk) = field.chunk().await.map_err(bad_form)? {
+        file.write_all(&chunk).await.map_err(io)?;
+        bytes += chunk.len() as u64;
+    }
+    file.flush().await.map_err(io)?;
+    Ok(bytes)
+}
+
+pub(crate) fn bad_form(e: MultipartError) -> ApiError {
     ApiError::new(e.status(), format!("表单读取失败：{}", e.body_text()))
 }
 

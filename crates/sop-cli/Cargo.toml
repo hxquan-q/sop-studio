@@ -17,19 +17,11 @@ sop-writer.workspace = true
 sop-audit.workspace = true
 sop-store.workspace = true
 sop-server.workspace = true
-sop-agent.workspace = true
 sop-ingest.workspace = true
 tokio.workspace = true
 serde.workspace = true
 clap.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-sop-writer.workspace = true
-axum.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
-tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
 workspace = true

@@ -3,19 +3,20 @@
 //!
 //! 运行：`cargo test -p sop-server --test synthetic`
 
+mod sample;
 #[path = "../../sop-writer/tests/support/mod.rs"]
 #[allow(dead_code, reason = "共用辅助里的 FixedMedia、source_book 这里用不到")]
 mod support;
 
 use std::error::Error;
 use std::fs;
-use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_model::{
     Actor, ChatMode, CompanyLibrary, EventBody, FieldRef, MaterialAttr, ModelRef, Page, Project,
@@ -28,13 +29,13 @@ use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 const ID: &str = "demo";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+/// 新建项目的上传地址。
+const NEW: &str = "/api/projects/new";
 
 fn library() -> Result<CompanyLibrary, Box<dyn Error>> {
     let mut lib: CompanyLibrary = serde_json::from_value(json!({
@@ -66,10 +67,7 @@ fn app() -> Result<(TempDir, Router), Box<dyn Error>> {
     fs::create_dir_all(web.join("assets"))?;
     fs::write(web.join("index.html"), "<!doctype html><title>SOP</title>")?;
     fs::write(web.join("assets").join("app.js"), "console.log(1)")?;
-    Ok((
-        dir,
-        router(store, Some(Arc::new(DirAssets(web))), None, None)?,
-    ))
+    Ok((dir, router(store, Some(Arc::new(DirAssets(web))), None)?))
 }
 
 /// 带公司库、模板、配图和一道工序的存储。
@@ -399,100 +397,14 @@ async fn web_assets_fall_back_to_index() -> TestResult {
     Ok(())
 }
 
-/// 只有表头和一行料的 BOM 工作簿。
-fn bom_xlsx() -> Result<Vec<u8>, Box<dyn Error>> {
-    let cell = |r: &str, v: &str| format!(r#"<c r="{r}" t="inlineStr"><is><t>{v}</t></is></c>"#);
-    let header = [
-        "SAP新物料编码",
-        "序号",
-        "物料描述（名称＋规格）",
-        "数量",
-        "单位",
-    ];
-    let line = ["PART-1", "1", "支架", "2", "PC"];
-    let row = |n: u32, values: &[&str]| {
-        let cells: String = values
-            .iter()
-            .zip(["B", "C", "D", "E", "F"])
-            .map(|(v, col)| cell(&format!("{col}{n}"), v))
-            .collect();
-        format!(r#"<row r="{n}">{cells}</row>"#)
-    };
-    let sheet = format!(
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}{}</sheetData></worksheet>"#,
-        row(1, &header),
-        row(2, &line)
-    );
-    let parts = [
-        (
-            "[Content_Types].xml",
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_owned(),
-        ),
-        (
-            "_rels/.rels",
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_owned(),
-        ),
-        (
-            "xl/workbook.xml",
-            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="生产物料清单" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_owned(),
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_owned(),
-        ),
-        ("xl/worksheets/sheet1.xml", sheet),
-    ];
-    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (name, content) in parts {
-        zip.start_file(name, SimpleFileOptions::default())?;
-        zip.write_all(content.as_bytes())?;
-    }
-    Ok(zip.finish()?.into_inner())
-}
-
-/// 新建项目的表单：`(字段, 文件名, 内容)`，文件名为空的是普通字段。
-fn new_project_form(
-    parts: &[(&str, Option<&str>, Vec<u8>)],
-) -> Result<Request<Body>, Box<dyn Error>> {
-    const BOUNDARY: &str = "sop-test-boundary";
-    let mut body = Vec::new();
-    for (name, file, content) in parts {
-        let disposition = match file {
-            Some(file) => format!(r#"form-data; name="{name}"; filename="{file}""#),
-            None => format!(r#"form-data; name="{name}""#),
-        };
-        body.extend_from_slice(
-            format!("--{BOUNDARY}\r\nContent-Disposition: {disposition}\r\n\r\n").as_bytes(),
-        );
-        body.extend_from_slice(content);
-        body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-    Ok(Request::post("/api/projects/new")
-        .header(header::HOST, "127.0.0.1:5180")
-        .header(header::ORIGIN, "http://localhost:5179")
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={BOUNDARY}"),
-        )
-        .body(Body::from(body))?)
-}
-
 #[tokio::test]
 async fn new_project_runs_as_job() -> TestResult {
     let (dir, app) = app()?;
     let meta = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1"});
-    let route = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\nA02,检验,否\n";
-    let assembly = json!([{"components": [
-        {"id": 0, "parent": null, "name": "Root", "bodies": [], "children": [
-            {"id": 2, "component": 90, "name": "PART-1:1"}
-        ]},
-        {"id": 90, "parent": 0, "name": "PART-1", "bodies": ["solid"], "children": []}
-    ]}, {"rows": []}]);
     let parts = |geometry: (&'static str, &'static str, Vec<u8>)| -> Result<_, Box<dyn Error>> {
         Ok(vec![
             ("meta", None, serde_json::to_vec(&meta)?),
-            ("route", Some("路线.csv"), route.as_bytes().to_vec()),
+            ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
             ("bom", Some("bom.xlsx"), bom_xlsx()?),
             (geometry.0, Some(geometry.1), geometry.2),
         ])
@@ -500,7 +412,10 @@ async fn new_project_runs_as_job() -> TestResult {
 
     let no_cad = send(
         &app,
-        new_project_form(&parts(("step", "整机.step", b"ISO-10303-21;".to_vec()))?)?,
+        form(
+            NEW,
+            &parts(("step", "整机.step", b"ISO-10303-21;".to_vec()))?,
+        )?,
     )
     .await?;
     assert_eq!(
@@ -510,8 +425,8 @@ async fn new_project_runs_as_job() -> TestResult {
     );
 
     // 几何角色由上传字段决定，实例清单即使叫 .step 也不是三维原件。
-    let assembly_parts = parts(("assembly", "实例.step", serde_json::to_vec(&assembly)?))?;
-    let accepted = send(&app, new_project_form(&assembly_parts)?).await?;
+    let assembly_parts = parts(("assembly", "实例.step", serde_json::to_vec(&assembly())?))?;
+    let accepted = send(&app, form(NEW, &assembly_parts)?).await?;
     assert_eq!(
         accepted.status,
         StatusCode::ACCEPTED,
@@ -560,7 +475,7 @@ async fn new_project_runs_as_job() -> TestResult {
         "候选不应写进页面物料"
     );
 
-    let again = send(&app, new_project_form(&assembly_parts)?).await?;
+    let again = send(&app, form(NEW, &assembly_parts)?).await?;
     assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
     let list = send(&app, get("/api/imports")?).await?.json()?;
     assert_eq!(list.as_array().map(Vec::len), Some(1));
@@ -682,7 +597,7 @@ impl Chat {
 
 fn chat(mode: ChatMode, project: Option<&str>) -> Result<Chat, Box<dyn Error>> {
     let (dir, store) = seeded()?;
-    let state = AppState::new(store, None, None, None)?;
+    let state = AppState::new(store, None, None)?;
     let mut side = Store::open(dir.path().join("data"))?;
     let model = ModelRef {
         provider_id: "local".into(),
@@ -796,8 +711,10 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = drafter.tool_names().await?;
     assert!(names.iter().any(|n| n == "write_page"));
     assert!(!names.iter().any(|n| n == "generate" || n == "ask"));
-    let refused = drafter.blocked("generate", json!({})).await?;
-    assert!(refused.contains("没有工具"), "{refused}");
+    for main_only in ["generate", "create_project"] {
+        let refused = drafter.blocked(main_only, json!({})).await?;
+        assert!(refused.contains("没有工具"), "{refused}");
+    }
     let base = chat.main.ok("page", json!({"pageId": "OP2"})).await?["version"].clone();
     let out_of_scope = drafter
         .blocked("write_page", qty_write(&base, "5", true)?)

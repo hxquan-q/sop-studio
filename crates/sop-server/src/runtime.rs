@@ -1,8 +1,8 @@
 //! 对话运行时：每个对话一个驱动任务，管主 Agent 进程、一轮的推进、插话、停止、子 Agent、
-//! 出图通知和防空转。
+//! 后台作业（出图、导入）的通知和防空转。
 //!
 //! 一轮从工程师发出消息开始。主 Agent 答完一段后，有排着的消息或待交代的通知（子 Agent
-//! 交差、出图完成）就接着再问一段；还有子 Agent 或出图没完就等；都没有了这一轮才结束。
+//! 交差、出图或导入完成）就接着再问一段；还有子 Agent 或后台作业没完就等；都没有了这一轮才结束。
 //! 运行中工程师再发的消息默认插进正在答的一段，“立即插话”先停下这一段再交给它。
 //!
 //! 主 Agent 进程跨轮常驻，对话空闲一段时间后结束，下次用时重启并接回原会话；换了模型或
@@ -34,7 +34,6 @@ use tokio::time::Instant;
 
 use crate::error::ApiError;
 use crate::mcp::{self, SeatRole};
-use crate::renders::{RenderJob, RenderJobState};
 use crate::routes::{ApiResult, AppState, with_store};
 
 /// 新对话的默认标题。Rebon 起了标题就换掉它，工程师改过的标题不动。
@@ -123,11 +122,11 @@ enum Input {
         brief: String,
         reply: Reply<SubAgentInfo>,
     },
-    RenderStarted {
+    JobStarted {
         turn_id: String,
     },
-    /// `note` 为空时出图没排上，只撤掉等待。
-    RenderDone {
+    /// `note` 为空时作业没排上，只撤掉等待。
+    JobDone {
         turn_id: String,
         note: Option<String>,
     },
@@ -154,6 +153,11 @@ impl Chat {
             settings: Mutex::new(settings),
             drivers: Mutex::default(),
         })
+    }
+
+    /// 对话 `cid` 的附件目录：每份附件一个子目录，以附件编号命名，里面是原文件名的文件。
+    pub(crate) fn attachments(&self, cid: &str) -> PathBuf {
+        self.config.root.join("attachments").join(cid)
     }
 
     /// 模型服务设置。持有期间别的请求读不了设置，不要跨 `await` 持有。
@@ -223,19 +227,20 @@ impl Chat {
         .await
     }
 
-    /// 主 Agent 在 `turn_id` 这一轮安排的一次出图：这一轮等它出完，出完后告诉主 Agent。
-    pub(crate) fn render_watch(
+    /// 主 Agent 在 `turn_id` 这一轮安排的一件后台作业（出图、新建项目）：这一轮等它结束，
+    /// 结束后告诉主 Agent。
+    pub(crate) fn job_watch(
         self: &Arc<Self>,
         state: &AppState,
         cid: &str,
         turn_id: &str,
-    ) -> ApiResult<RenderWatch> {
+    ) -> ApiResult<JobWatch> {
         let tx = self.driver(state, cid);
-        tx.send(Input::RenderStarted {
+        tx.send(Input::JobStarted {
             turn_id: turn_id.to_owned(),
         })
         .map_err(|_| stopped())?;
-        Ok(RenderWatch {
+        Ok(JobWatch {
             tx,
             turn_id: turn_id.to_owned(),
             note: None,
@@ -243,36 +248,24 @@ impl Chat {
     }
 }
 
-/// 主 Agent 安排的一次出图。出完时调 [`RenderWatch::finish`]；没出就丢弃（排队失败）时
+/// 主 Agent 安排的一件后台作业。结束时调 [`JobWatch::finish`] 交代结果；没排上就丢弃时
 /// 只撤掉这一轮的等待，不发通知。
-pub(crate) struct RenderWatch {
+pub(crate) struct JobWatch {
     tx: mpsc::UnboundedSender<Input>,
     turn_id: String,
     note: Option<String>,
 }
 
-impl RenderWatch {
-    pub(crate) fn finish(mut self, job: &RenderJob) {
-        let (id, page) = (&job.id, &job.page_id);
-        self.note = match &job.state {
-            RenderJobState::Done { findings } if findings.is_empty() => {
-                Some(format!("- 出图 {id}（页 {page}）已完成。"))
-            }
-            RenderJobState::Done { findings } => Some(format!(
-                "- 出图 {id}（页 {page}）已完成，有 {} 条需核对的问题，用 render_status 查看。",
-                findings.len()
-            )),
-            RenderJobState::Failed { reason } => {
-                Some(format!("- 出图 {id}（页 {page}）失败：{reason}"))
-            }
-            RenderJobState::Running { .. } => None,
-        };
+impl JobWatch {
+    /// `note` 是交给主 Agent 的一行结果。
+    pub(crate) fn finish(mut self, note: String) {
+        self.note = Some(note);
     }
 }
 
-impl Drop for RenderWatch {
+impl Drop for JobWatch {
     fn drop(&mut self) {
-        let _ = self.tx.send(Input::RenderDone {
+        let _ = self.tx.send(Input::JobDone {
             turn_id: std::mem::take(&mut self.turn_id),
             note: self.note.take(),
         });
@@ -389,8 +382,8 @@ struct Running {
     injected: VecDeque<Vec<Value>>,
     /// 攒着要告诉主 Agent 的事，它答完一段后一起发。
     notices: Vec<String>,
-    /// 还没出完的图。
-    renders: u32,
+    /// 还没结束的后台作业。
+    jobs: u32,
     subs: BTreeMap<String, Sub>,
     /// 工程师停止后等主 Agent 停下的期限。
     stopping: Option<Instant>,
@@ -411,7 +404,7 @@ impl Running {
             followups: Vec::new(),
             injected: VecDeque::new(),
             notices: Vec::new(),
-            renders: 0,
+            jobs: 0,
             subs: BTreeMap::new(),
             stopping: None,
             stalled: false,
@@ -518,14 +511,14 @@ impl Driver {
                 let result = self.dispatch(&turn_id, task_id, scope, brief).await;
                 let _ = reply.send(result);
             }
-            Input::RenderStarted { turn_id } => {
+            Input::JobStarted { turn_id } => {
                 if let Some(turn) = self.turn_mut(&turn_id) {
-                    turn.renders += 1;
+                    turn.jobs += 1;
                 }
             }
-            Input::RenderDone { turn_id, note } => {
+            Input::JobDone { turn_id, note } => {
                 if let Some(turn) = self.turn_mut(&turn_id) {
-                    turn.renders = turn.renders.saturating_sub(1);
+                    turn.jobs = turn.jobs.saturating_sub(1);
                     turn.notices.extend(note);
                     self.advance().await;
                 }
@@ -860,7 +853,7 @@ impl Driver {
         }
     }
 
-    /// 主 Agent 停下时决定下一步：交排着的消息、交通知、等子 Agent 和出图，或结束这一轮。
+    /// 主 Agent 停下时决定下一步：交排着的消息、交通知、等子 Agent 和后台作业，或结束这一轮。
     async fn advance(&mut self) {
         let Some(turn) = &mut self.turn else { return };
         if turn.prompting.is_some() || turn.stalled || turn.stopping.is_some() {
@@ -880,7 +873,7 @@ impl Driver {
             self.prompt(vec![text(notice)]).await;
             return;
         }
-        if turn.renders == 0 && turn.subs.is_empty() {
+        if turn.jobs == 0 && turn.subs.is_empty() {
             self.finish(TurnOutcome::Completed).await;
         }
     }
@@ -1457,7 +1450,7 @@ fn turn_context(
             lines.push(format!("项目：{} {}", project.id, project.name));
         }
         None => lines
-            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定".into()),
+            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定，或用 create_project 新建".into()),
     }
     let open: Vec<String> = store.tasks(cid)?.iter().filter_map(task_line).collect();
     if !open.is_empty() {

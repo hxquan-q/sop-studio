@@ -1,5 +1,6 @@
 import { IconButton } from "@raystack/apsara";
 import { X } from "lucide-react";
+import type { ReactNode } from "react";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
@@ -27,6 +28,7 @@ import {
   viewSourceLabels,
 } from "../../lib/labels";
 import type { Source } from "../../model/Source";
+import { cellFor, roundsLabel, type DraftCell } from "./drafts";
 import { protectionNeedsDecision } from "./protection";
 
 type Inspected = { title: string; rows: FieldRow[]; sources: Source[] | null };
@@ -182,6 +184,69 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
+function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: FieldRef) => void }) {
+  return (
+    <ul className="sop-findings">
+      {cells.map((cell, index) => {
+        const body = (
+          <>
+            <span className="sop-finding-target">{refLabel(cell.target)}</span>
+            <span className="sop-finding-message">{cell.rationale}</span>
+            <span className="sop-finding-values">
+              <span>原 <b>{cell.before || "（空）"}</b></span>
+              <span>改为 <b>{cell.after || "（空）"}</b></span>
+            </span>
+            <span className="sop-finding-by">Agent · 第 {cell.round} 轮</span>
+          </>
+        );
+        return (
+          <li key={index} className="sop-finding is-change">
+            {onPick ? (
+              <button type="button" className="sop-finding-main" onClick={() => onPick(cell.target)}>{body}</button>
+            ) : (
+              <div className="sop-finding-main">{body}</div>
+            )}
+            <SourceList sources={cell.sources} />
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** 本页 Agent 草稿逐格列出；点一格选中它。 */
+export function ChangeSection({ cells, onSelect }: { cells: DraftCell[]; onSelect: (ref: FieldRef) => void }) {
+  return (
+    <Section title="本页改动" count={cells.length}>
+      <ChangeList cells={cells} onPick={onSelect} />
+    </Section>
+  );
+}
+
+export function FindingSection({ findings, onSelect }: { findings: Finding[]; onSelect: (ref: FieldRef) => void }) {
+  return (
+    <Section title="本页发现" count={findings.length}>
+      <FindingList findings={findings} onPick={(target) => onSelect(target)} />
+    </Section>
+  );
+}
+
+export function PageSection({ page, cells }: { page: Page; cells: DraftCell[] }) {
+  const rows: FieldRow[] = [
+    { label: "工作表", value: page.sheetName },
+    { label: "版式", value: <code>{page.layoutId}</code> },
+    { label: "物料", value: page.materials.length },
+    { label: "图 / 标注", value: `${page.panels.length} / ${page.callouts.length}` },
+    { label: "人工改写", value: page.overrides.length },
+  ];
+  if (cells.length > 0) rows.push({ label: "Agent 写入", value: `${cells.length} · ${roundsLabel(cells)}`, emphasis: true });
+  return (
+    <Section title="页面">
+      <FieldList rows={rows} />
+    </Section>
+  );
+}
+
 type InspectorProps = {
   page: Page;
   project: Project;
@@ -190,31 +255,26 @@ type InspectorProps = {
   selected: FieldRef | null;
   isIngested?: boolean;
   onSelect: (ref: FieldRef | null) => void;
+  /** 本页 Agent 草稿。 */
+  cells: DraftCell[];
+  /** 在线项目的修改建议。 */
+  proposals?: ReactNode;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false }: InspectorProps) {
+export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals }: InspectorProps) {
   const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
   if (!selected || !inspected) {
     return (
       <div className="inspector">
-        <Section title="本页发现" count={findings.length}>
-          <FindingList findings={findings} onPick={(target) => onSelect(target)} />
-        </Section>
-        <Section title="页面">
-          <FieldList
-            rows={[
-              { label: "工作表", value: page.sheetName },
-              { label: "版式", value: <code>{page.layoutId}</code> },
-              { label: "物料", value: page.materials.length },
-              { label: "图 / 标注", value: `${page.panels.length} / ${page.callouts.length}` },
-              { label: "人工改写", value: page.overrides.length },
-            ]}
-          />
-        </Section>
+        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} />}
+        {proposals}
+        <FindingSection findings={findings} onSelect={onSelect} />
+        <PageSection page={page} cells={cells} />
       </div>
     );
   }
   const hits = findingsFor(selected, findings);
+  const change = cellFor(cells, selected);
   return (
     <div className="inspector">
       <header className="inspector-head">
@@ -224,6 +284,11 @@ export function Inspector({ page, project, library, findings, selected, onSelect
         </IconButton>
       </header>
       <FieldList rows={inspected.rows} />
+      {change && (
+        <Section title="Agent 改动">
+          <ChangeList cells={[change]} />
+        </Section>
+      )}
       <Section title="来源" count={inspected.sources?.length ?? 0}>
         <SourceList sources={inspected.sources ?? []} />
       </Section>

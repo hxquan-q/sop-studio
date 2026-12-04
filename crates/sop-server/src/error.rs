@@ -49,11 +49,8 @@ impl From<StoreError> for ApiError {
 impl From<AgentError> for ApiError {
     fn from(e: AgentError) -> Self {
         let status = match e {
-            AgentError::Store(e) => return Self::from(e),
             AgentError::Config(_) | AgentError::Unsafe(_) => StatusCode::SERVICE_UNAVAILABLE,
             AgentError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            AgentError::Cancelled => StatusCode::CONFLICT,
-            AgentError::Reply(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AgentError::Protocol(_)
             | AgentError::Rejected(_)
             | AgentError::Io(_)

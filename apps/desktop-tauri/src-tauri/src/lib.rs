@@ -6,19 +6,14 @@
 //! 随附 Rebon 时启用对话 Agent，模型服务设置和各对话的 Agent 档案放在 `chat`。
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use sop_server::{AgentConfig, AppState, Asset, ChatConfig, RebonLauncher, WebAssets};
+use sop_server::{AppState, Asset, ChatConfig, RebonLauncher, WebAssets};
 use sop_store::Store;
 use tauri::{AppHandle, AssetResolver, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
-/// Agent 调用只读查询服务时，在事实文件路径前传的子命令。
-pub const LOOKUP_ARG: &str = "mcp-lookup";
-
 const DEV_API_PORT: u16 = 5180;
-const AGENT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 启动桌面应用。
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -28,16 +23,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// 作为 Agent 的只读查询服务运行（MCP，经标准输入输出）。
-pub fn lookup(facts: &Path) -> Result<(), Box<dyn Error>> {
-    sop_agent::serve_lookup(facts, std::io::stdin().lock(), std::io::stdout().lock())?;
-    Ok(())
-}
-
 fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     let data = app.path().app_data_dir()?;
     let store = Store::open(data.join("store"))?;
-    let agent = agent_config(&data)?;
     let dev = tauri::is_dev();
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", if dev { DEV_API_PORT } else { 0 }))?;
@@ -45,7 +33,7 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     let addr = listener.local_addr()?;
     let assets =
         (!dev).then(|| Arc::new(BundledAssets(app.asset_resolver())) as Arc<dyn WebAssets>);
-    let mut state = AppState::new(store, assets, agent, solidcraft()?)?;
+    let mut state = AppState::new(store, assets, solidcraft()?)?;
     if let Some(exe) = rebon()? {
         let launcher = Arc::new(RebonLauncher { exe });
         let config = ChatConfig::new(launcher, data.join("chat"), format!("http://{addr}"));
@@ -73,30 +61,6 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
         .min_inner_size(1024.0, 680.0)
         .build()?;
     Ok(())
-}
-
-/// Agent 只在两样都齐时启用：程序旁随附的 Rebon，以及数据目录下
-/// `agent/rebon-config/config.json` 里配置的模型提供方。缺任一样，界面隐藏提问入口。
-fn agent_config(data: &Path) -> Result<Option<Arc<AgentConfig>>, Box<dyn Error>> {
-    let exe = std::env::current_exe()?;
-    let Some(rebon_exe) = rebon()? else {
-        return Ok(None);
-    };
-    let profile_dir = data.join("agent");
-    if !profile_dir
-        .join("rebon-config")
-        .join("config.json")
-        .is_file()
-    {
-        return Ok(None);
-    }
-    Ok(Some(Arc::new(AgentConfig {
-        rebon_exe,
-        profile_dir,
-        lookup_command: exe,
-        lookup_args: vec![LOOKUP_ARG.to_owned()],
-        timeout: AGENT_TIMEOUT,
-    })))
 }
 
 /// 程序旁随附的 Rebon；没有时对话接口回 503，界面隐藏对话入口。

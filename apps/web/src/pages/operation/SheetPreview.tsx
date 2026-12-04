@@ -12,8 +12,9 @@ import {
   signRoleLabels,
   textSectionLabels,
 } from "../../lib/labels";
+import { cellFor } from "./drafts";
 import { FigureArea } from "./FigureArea";
-import { Pick, usePreview } from "./preview";
+import { Changed, Pick, usePreview } from "./preview";
 import { protectionNeedsDecision } from "./protection";
 
 const headerFields: HeaderField[] = ["product", "operationCode", "operationName", "hsf", "esd", "keyStation"];
@@ -38,7 +39,7 @@ function TextBlock({ section, items }: { section: TextSection; items: string[] }
             <li key={index}>
               <Pick target={{ kind: "text", section, index }}>
                 <span className="sheet-line-no">{index + 1}.</span>
-                {item}
+                <Changed target={{ kind: "text", section, index }}>{item}</Changed>
               </Pick>
             </li>
           ))}
@@ -98,7 +99,9 @@ function MaterialTable({ page }: { page: Page }) {
                 <td className="col-seq">{line.seq}</td>
                 {materialColumns.map((attr) => (
                   <td key={attr} className={attr.startsWith("qty") ? "col-qty" : undefined}>
-                    <Pick target={{ kind: "material", partNo: line.partNo, attr }}>{cell(attr)}</Pick>
+                    <Pick target={{ kind: "material", partNo: line.partNo, attr }}>
+                      <Changed target={{ kind: "material", partNo: line.partNo, attr }}>{cell(attr)}</Changed>
+                    </Pick>
                   </td>
                 ))}
               </tr>
@@ -125,7 +128,7 @@ function ParameterTable({ page }: { page: Page }) {
                   <Pick target={{ kind: "parameter", name: parameter.name }} className="sheet-pair">
                     <span>{parameter.name}</span>
                     <b>
-                      {parameter.value}
+                      <Changed target={{ kind: "parameter", name: parameter.name }}>{parameter.value}</Changed>
                       {parameter.unit && ` ${parameter.unit}`}
                     </b>
                   </Pick>
@@ -153,8 +156,10 @@ function ToolTable({ page }: { page: Page }) {
                 <td className="col-seq">{tool.seq}</td>
                 <td>
                   <Pick target={{ kind: "tool", seq: tool.seq }} className="sheet-pair">
-                    <span>{tool.name}</span>
-                    <b>{tool.qty.kind === "count" ? `×${tool.qty.value}` : formatQuantity(tool.qty)}</b>
+                    <Changed target={{ kind: "tool", seq: tool.seq }}>
+                      <span>{tool.name}</span>
+                      <b>{tool.qty.kind === "count" ? `×${tool.qty.value}` : formatQuantity(tool.qty)}</b>
+                    </Changed>
                   </Pick>
                 </td>
               </tr>
@@ -171,7 +176,8 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
   assetUrl?: (path: string) => string;
   isIngested?: boolean;
 }) {
-  const { select } = usePreview();
+  const { select, drafts } = usePreview();
+  const standard = { kind: "text", section: "standard", index: 0 } as const;
   const signers = (Object.keys(signRoleLabels) as (keyof typeof signRoleLabels)[]).map((role) => ({
     role,
     name: page.signoff[role],
@@ -182,7 +188,9 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
         {headerFields.map((field) => (
           <Pick key={field} target={{ kind: "header", field }} className={`sheet-cell cell-${field}`}>
             <span className="sheet-label">{headerFieldLabels[field]}</span>
-            <span className="sheet-value">{headerValue(page, field, isIngested)}</span>
+            <span className="sheet-value">
+              <Changed target={{ kind: "header", field }}>{headerValue(page, field, isIngested)}</Changed>
+            </span>
           </Pick>
         ))}
       </div>
@@ -212,7 +220,9 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
             <Pick target={{ kind: "text", section: "standard" }} className="sheet-block-title">
               {textSectionLabels.standard}
             </Pick>
-            <p className="sheet-standard">{page.standard ?? "—"}</p>
+            <p className={cellFor(drafts, standard) ? "sheet-standard is-agent-changed" : "sheet-standard"}>
+              <Changed target={standard}>{page.standard ?? "—"}</Changed>
+            </p>
           </div>
         </div>
       </div>
@@ -222,7 +232,9 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
           <Pick target={{ kind: "document", field: "number" }}>
             <dt>{documentFieldLabels.number}</dt>
             <dd>
-              <code>{page.document.number}</code>
+              <code>
+                <Changed target={{ kind: "document", field: "number" }}>{page.document.number}</Changed>
+              </code>
             </dd>
           </Pick>
           <Pick target={{ kind: "document", field: "templateNo" }}>

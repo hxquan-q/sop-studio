@@ -1,0 +1,74 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { errorText } from "../lib/api";
+import { announceWrites, getConversation, subscribe } from "../lib/chat";
+import type { ChatEvent } from "../model/ChatEvent";
+import type { ConversationView } from "../model/ConversationView";
+import { replay } from "./replay";
+
+/** 事件流一次补发很多条时攒一下再渲染，免得每条都重放一遍整段历史。 */
+const BATCH_MS = 32;
+
+/** 编审页要重读的页：撤回整轮时不确定哪些页，返回空表示全部重读；没有写入时返回 `undefined`。 */
+function writtenPages(batch: readonly ChatEvent[]): string[] | undefined {
+  const pages = new Set<string>();
+  let touched = false;
+  for (const { body } of batch) {
+    if (body.kind === "reverted") return [];
+    if (body.kind === "write") pages.add(body.write.pageId);
+    else if (body.kind === "turnFinished") body.pages.forEach((p) => pages.add(p));
+    else continue;
+    touched = true;
+  }
+  return touched ? [...pages] : undefined;
+}
+
+/** 打开一个对话：读出对话和轮次，订阅事件流并重放成对话历史。写入、撤回和一轮结束时通知编审页重读。 */
+export function useConversation(cid: string | undefined) {
+  const [view, setView] = useState<ConversationView>();
+  const [events, setEvents] = useState<ChatEvent[]>([]);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+
+  useEffect(() => {
+    setEvents([]);
+    setError("");
+    setView(undefined);
+    if (!cid) return;
+    const abort = new AbortController();
+    getConversation(cid, abort.signal).then(setView, (e: unknown) => {
+      if (!abort.signal.aborted) setError(errorText(e));
+    });
+    let pending: ChatEvent[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      timer = undefined;
+      const batch = pending;
+      pending = [];
+      setEvents((list) => {
+        const after = list.at(-1)?.seq ?? 0;
+        const fresh = batch.filter((e) => e.seq > after);
+        return fresh.length ? [...list, ...fresh] : list;
+      });
+      const pages = writtenPages(batch);
+      if (pages) announceWrites(pages);
+      // 标题在第一轮里改，轮次的开始和结束也要从对话本身读。
+      if (batch.some((e) => e.body.kind === "turnStarted" || e.body.kind === "turnFinished")) {
+        getConversation(cid, abort.signal).then(setView, () => undefined);
+      }
+    };
+    const close = subscribe(cid, 0, (event) => {
+      pending.push(event);
+      timer ??= setTimeout(flush, BATCH_MS);
+    }, () => setError("和 Studio 的连接断了"));
+    return () => {
+      abort.abort();
+      close();
+      if (timer) clearTimeout(timer);
+    };
+  }, [cid, attempt]);
+
+  const state = useMemo(() => replay(events), [events]);
+  return { view, state, error, reload };
+}

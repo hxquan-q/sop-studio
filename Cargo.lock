@@ -1330,14 +1330,10 @@ dependencies = [
 name = "sop-agent"
 version = "0.1.0"
 dependencies = [
- "axum",
- "base64 0.23.1",
  "reqwest",
  "serde",
  "serde_json",
  "sop-model",
- "sop-store",
- "sop-writer",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1360,20 +1356,16 @@ dependencies = [
 name = "sop-cli"
 version = "0.1.0"
 dependencies = [
- "axum",
  "clap",
  "serde",
  "serde_json",
- "sop-agent",
  "sop-audit",
  "sop-ingest",
  "sop-model",
  "sop-server",
  "sop-store",
  "sop-writer",
- "tempfile",
  "tokio",
- "tower",
 ]
 
 [[package]]

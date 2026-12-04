@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "4";
+const VERSION: &str = "5";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -70,13 +70,6 @@ CREATE TABLE IF NOT EXISTS proposals (
     body TEXT NOT NULL,
     PRIMARY KEY (project_id, id)
 );
-CREATE TABLE IF NOT EXISTS agent_turns (
-    project_id TEXT NOT NULL REFERENCES projects(id),
-    id TEXT NOT NULL,
-    page_id TEXT NOT NULL,
-    body TEXT NOT NULL,
-    PRIMARY KEY (project_id, id)
-);
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     project_id TEXT,
@@ -133,11 +126,12 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
             r.get(0)
         })
         .optional()?;
-    // v2 加导入归属停用标记；v3 新增 agent_turns 表；v4 新增对话各表并给页面加版本。
-    // 新增的表已由上面的建表语句补齐，这里只补旧表的列。
-    let needs_ingest_column = match found.as_deref() {
-        None | Some("1") => true,
-        Some("2") | Some("3") => false,
+    // v2 加导入归属停用标记；v3 曾加逐页问答表 agent_turns；v4 新增对话各表并给页面加版本；
+    // v5 删去 agent_turns。新增的表已由上面的建表语句补齐，这里只补旧表的列、删旧表。
+    let (needs_ingest_column, needs_page_version) = match found.as_deref() {
+        None | Some("1") => (true, true),
+        Some("2") | Some("3") => (false, true),
+        Some("4") => (false, false),
         Some(VERSION) => return Ok(()),
         Some(other) => {
             return Err(StoreError::Invalid(format!(
@@ -151,7 +145,10 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
             "ALTER TABLE projects ADD COLUMN ingest_superseded INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
-    tx.execute_batch(PAGE_VERSION)?;
+    if needs_page_version {
+        tx.execute_batch(PAGE_VERSION)?;
+    }
+    tx.execute_batch("DROP TABLE IF EXISTS agent_turns;")?;
     set_version(&tx)?;
     tx.commit()?;
     Ok(())

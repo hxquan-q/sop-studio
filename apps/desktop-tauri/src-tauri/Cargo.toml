@@ -17,7 +17,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 sop-server = { path = "../../../crates/sop-server" }
 sop-store = { path = "../../../crates/sop-store" }
-sop-agent = { path = "../../../crates/sop-agent" }
 tokio = { version = "1.54.1", features = ["net"] }
 
 [lints.rust]
