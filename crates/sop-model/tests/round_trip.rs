@@ -384,3 +384,165 @@ fn review_history_round_trips() -> TestResult {
     );
     Ok(())
 }
+
+fn agent() -> Actor {
+    Actor::Agent {
+        model: ModelRef {
+            provider_id: "local".into(),
+            model: "model-a".into(),
+        },
+    }
+}
+
+fn event(seq: u64, actor: Actor, body: EventBody) -> ChatEvent {
+    ChatEvent {
+        conversation_id: "c1".into(),
+        seq,
+        turn_id: Some("t1".into()),
+        actor,
+        at: "2026-12-04T09:00:00+08:00".into(),
+        body,
+    }
+}
+
+#[test]
+fn chat_events_round_trip() -> TestResult {
+    let write = PageWrite {
+        id: "w1".into(),
+        project_id: "p1".into(),
+        page_id: "OP-20".into(),
+        turn_id: "t1".into(),
+        actor: Actor::SubAgent {
+            agent_id: "a1".into(),
+        },
+        target: FieldRef::Material {
+            part_no: "SP-0001".into(),
+            attr: MaterialAttr::QtyPage,
+        },
+        before: "2".into(),
+        after: "4".into(),
+        rationale: "按 BOM 用量".into(),
+        sources: vec![source("BOM!C7")],
+        base_version: 3,
+        at: "2026-12-04T09:00:05+08:00".into(),
+        state: WriteState::Draft,
+    };
+    let events = vec![
+        event(
+            1,
+            Actor::Engineer { name: None },
+            EventBody::TurnStarted {
+                message: UserMessage {
+                    text: "把 OP-20 的物料补齐".into(),
+                    mentions: vec![Reference::Operation {
+                        operation_id: "OP-20".into(),
+                    }],
+                    focus: None,
+                    attachments: vec![],
+                },
+                mode: ChatMode::Dispatch,
+                model: ModelRef {
+                    provider_id: "local".into(),
+                    model: "model-a".into(),
+                },
+            },
+        ),
+        event(
+            2,
+            agent(),
+            EventBody::ToolResult {
+                call_id: "k1".into(),
+                outcome: ToolOutcome::Blocked {
+                    reason: "问答模式只读".into(),
+                },
+                output: String::new(),
+                pages: vec![],
+            },
+        ),
+        event(
+            3,
+            agent(),
+            EventBody::Ask {
+                question_id: "q1".into(),
+                prompt: "OP-20 的螺钉用量按哪份？".into(),
+                options: vec![AskOption {
+                    label: "按 BOM".into(),
+                    sources: vec![source("BOM!C7")],
+                }],
+            },
+        ),
+        event(
+            4,
+            agent(),
+            EventBody::Task {
+                task: LedgerTask {
+                    id: "k2".into(),
+                    conversation_id: "c1".into(),
+                    title: "补齐 OP-20 物料".into(),
+                    done_when: "物料与 BOM 一致".into(),
+                    depends_on: vec![],
+                    state: TaskState::AwaitingAnswer {
+                        question_id: "q1".into(),
+                    },
+                    rework: 0,
+                    operation_ids: vec!["OP-20".into()],
+                    job_id: None,
+                },
+            },
+        ),
+        event(
+            5,
+            Actor::Studio,
+            EventBody::Stalled {
+                idle_secs: 90,
+                repeat: Some(RepeatedCall {
+                    title: "读取 OP-20".into(),
+                    count: 4,
+                }),
+            },
+        ),
+        event(6, Actor::Studio, EventBody::Write { write }),
+    ];
+    let text = serde_json::to_string(&events)?;
+    let back: Vec<ChatEvent> = serde_json::from_str(&text)?;
+    assert_eq!(events, back);
+
+    let value = serde_json::to_value(&events)?;
+    assert_eq!(value[0]["actor"], json!({ "kind": "engineer" }));
+    assert_eq!(value[0]["body"]["mode"], "dispatch");
+    assert_eq!(
+        value[0]["body"]["message"]["mentions"][0],
+        json!({ "kind": "operation", "operationId": "OP-20" })
+    );
+    assert_eq!(
+        value[1]["body"]["outcome"],
+        json!({ "kind": "blocked", "reason": "问答模式只读" })
+    );
+    assert_eq!(value[2]["body"]["kind"], "ask");
+    assert_eq!(value[2]["body"]["questionId"], "q1");
+    assert_eq!(
+        value[3]["body"]["task"]["state"],
+        json!({ "kind": "awaitingAnswer", "questionId": "q1" })
+    );
+    assert!(value[3]["body"]["task"].get("jobId").is_none());
+    assert_eq!(
+        value[4]["body"],
+        json!({
+            "kind": "stalled",
+            "idleSecs": 90,
+            "repeat": { "title": "读取 OP-20", "count": 4 }
+        })
+    );
+    let written = &value[5]["body"]["write"];
+    assert_eq!(
+        written["actor"],
+        json!({ "kind": "subAgent", "agentId": "a1" })
+    );
+    assert_eq!(
+        written["target"],
+        json!({ "kind": "material", "partNo": "SP-0001", "attr": "qtyPage" })
+    );
+    assert_eq!(written["baseVersion"], 3);
+    assert_eq!(written["state"], json!({ "kind": "draft" }));
+    Ok(())
+}
