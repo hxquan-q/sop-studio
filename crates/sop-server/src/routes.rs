@@ -20,6 +20,7 @@ use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
+use crate::runtime::{self, ChatConfig};
 use crate::{agent_turns, imports, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
@@ -39,6 +40,7 @@ pub struct AppState {
     pub(crate) renders: renders::Jobs,
     pub(crate) render_session: renders::SessionSlot,
     pub(crate) seats: mcp::Seats,
+    pub(crate) chat: Option<Arc<runtime::Chat>>,
 }
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
@@ -75,12 +77,13 @@ pub fn router(
 impl AppState {
     /// 参数同 [`router`]。上次退出时没答完的问答在这里记为失败。
     pub fn new(
-        store: Store,
+        mut store: Store,
         assets: Option<Arc<dyn WebAssets>>,
         agent: Option<Arc<AgentConfig>>,
         solidcraft: Option<PathBuf>,
     ) -> sop_store::Result<Self> {
         store.fail_running_turns()?;
+        store.fail_running_chat_turns()?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             assets,
@@ -91,7 +94,14 @@ impl AppState {
             renders: renders::Jobs::default(),
             render_session: renders::SessionSlot::default(),
             seats: mcp::Seats::default(),
+            chat: None,
         })
+    }
+
+    /// 启用内置对话 Agent。模型服务设置读不了时报错。
+    pub fn with_chat(mut self, config: ChatConfig) -> Result<Self, sop_agent::AgentError> {
+        self.chat = Some(Arc::new(runtime::Chat::new(config)?));
+        Ok(self)
     }
 
     /// 共用这份状态的全部路由：`/api`、内置 Agent 的 `/mcp/{对话}/{agent}` 和界面文件。

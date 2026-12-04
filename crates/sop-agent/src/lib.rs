@@ -9,9 +9,13 @@
 mod acp;
 mod context;
 mod error;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 mod lookup;
 mod profile;
 mod prompt;
+mod session;
+mod settings;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,6 +28,11 @@ pub use error::AgentError;
 pub use lookup::{Fact, Facts, serve_lookup};
 pub use profile::Profile;
 pub use prompt::{Reply, parse_reply};
+pub use session::{
+    AgentProcess, AgentSpec, AgentUpdate, LaunchSpec, Launched, Launcher, RebonLauncher,
+    STUDIO_TOOL_PREFIX, Steered, StopReason, TOKEN_HEADER, UpdateSink,
+};
+pub use settings::{ProviderDraft, Settings, StoredProvider};
 
 use tokio::sync::oneshot;
 

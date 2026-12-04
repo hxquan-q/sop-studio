@@ -36,7 +36,7 @@ use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
 /// Agent 每次请求都要带的令牌头。
-pub const TOKEN_HEADER: &str = "x-studio-token";
+pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
 
 /// 单次工具结果的上限。
 const RESULT_TOKENS: usize = 6000;
@@ -82,6 +82,21 @@ impl AppState {
         );
         Ok(token)
     }
+
+    /// 关掉一条通道，之后带旧令牌的请求一律拒绝。
+    pub(crate) fn close_seat(&self, conversation_id: &str, agent: &str) {
+        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        seats.remove(&(conversation_id.to_owned(), agent.to_owned()));
+    }
+}
+
+/// 一条通道能用的工具短名，即启动 Rebon 时放行的清单。
+pub(crate) fn tool_names(role: &SeatRole) -> Vec<String> {
+    TOOLS
+        .iter()
+        .filter(|t| allowed(role, t.access))
+        .map(|t| t.name.to_owned())
+        .collect()
 }
 
 fn random_hex(bytes: usize) -> std::io::Result<String> {
@@ -209,6 +224,11 @@ const TOOLS: &[ToolDef] = &[
         description: "计划模式下，把写好的任务按执行顺序交给工程师确认。交完就结束这一轮，确认后再动手。",
     },
     ToolDef {
+        name: "dispatch",
+        access: Access::Main,
+        description: "派一个子 Agent 做账本里的一项。scope 为 draft 时它只能写 operationIds 这些工序的页面，为 review 时只读复核这些工序。brief 写清要做什么、完成标准和该看的出处。子 Agent 只能用 Studio 工具、不向工程师提问，做完或失败时 Studio 会发消息告诉你，不用轮询；同时运行的子 Agent 有上限。",
+    },
+    ToolDef {
         name: "ask",
         access: Access::Main,
         description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填正在做、因此卡住的任务。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），BOM 匹配一步按此核验。问完就结束这一轮，回答会作为下一条消息发来。",
@@ -331,6 +351,15 @@ fn input_schema(name: &str) -> Value {
             object(json!({"taskId": text("任务编号")}), &["taskId"])
         }
         "propose_plan" => object(json!({"taskIds": ids("按执行顺序")}), &["taskIds"]),
+        "dispatch" => object(
+            json!({
+                "taskId": text("交给它的账本任务"),
+                "scope": {"type": "string", "enum": ["draft", "review"], "description": "draft 起草，review 只读复核"},
+                "operationIds": ids("它负责的工序编号"),
+                "brief": text("工作说明：要做什么、完成标准、该看的出处"),
+            }),
+            &["taskId", "scope", "operationIds", "brief"],
+        ),
         "ask" => object(
             json!({
                 "question": text("问题"),
@@ -352,7 +381,7 @@ fn input_schema(name: &str) -> Value {
 }
 
 /// 工具卡片上给人看的一句话。
-fn title(name: &str, args: &Value) -> String {
+pub(crate) fn title(name: &str, args: &Value) -> String {
     let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     let with_query = |what: &str| match s("query") {
         "" => what.to_owned(),
@@ -379,6 +408,7 @@ fn title(name: &str, args: &Value) -> String {
         "submit_task" => format!("交任务 {} 核验", s("taskId")),
         "cancel_task" => format!("取消任务 {}", s("taskId")),
         "propose_plan" => "交计划给你确认".into(),
+        "dispatch" => format!("派子 Agent 做任务 {}", s("taskId")),
         "ask" => "向你提问".into(),
         other => other.to_owned(),
     }
@@ -924,6 +954,7 @@ fn refused(message: &str) -> Value {
 async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
     match name {
         "render" => render(state, ctx, args).await,
+        "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
             let job = state
@@ -960,11 +991,62 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     })
     .await?;
     ctx.may_touch(&operation)?;
-    let job = renders::queue(state, pid, a.page_id, a.order).await?;
+    // 主 Agent 安排的出图：完成时由对话运行时告诉它，这一轮等它出完再结束。
+    let done = match (&ctx.role, &state.chat) {
+        (SeatRole::Main, Some(chat)) => Some(chat.render_watch(state, &ctx.cid, &ctx.turn_id)?),
+        _ => None,
+    };
+    let job = renders::queue(state, pid, a.page_id, a.order, done).await?;
     Ok(Output::json(json!({
         "jobId": job.id,
         "state": job.state,
         "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DispatchArgs {
+    task_id: String,
+    scope: DispatchScope,
+    operation_ids: Vec<String>,
+    brief: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DispatchScope {
+    Draft,
+    Review,
+}
+
+async fn dispatch(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: DispatchArgs = parse(args)?;
+    ctx.may_start(&a.task_id)?;
+    ctx.project()?;
+    if a.operation_ids.is_empty() {
+        return Err(ApiError::bad_request("operationIds 至少填一道工序"));
+    }
+    if a.brief.trim().is_empty() {
+        return Err(ApiError::bad_request("brief 要写清交给它做什么"));
+    }
+    let Some(chat) = &state.chat else {
+        return Err(ApiError::bad_request("没有启用对话运行时，不能派子 Agent"));
+    };
+    let scope = match a.scope {
+        DispatchScope::Draft => SubAgentScope::Draft {
+            operation_ids: a.operation_ids,
+        },
+        DispatchScope::Review => SubAgentScope::Review {
+            operation_ids: a.operation_ids,
+        },
+    };
+    let info = chat
+        .dispatch(state, &ctx.cid, &ctx.turn_id, a.task_id, scope, a.brief)
+        .await?;
+    Ok(Output::json(json!({
+        "agentId": info.id,
+        "note": "子 Agent 已开始；做完或失败时 Studio 会发消息告诉你，不用轮询",
     })))
 }
 
@@ -1615,6 +1697,7 @@ mod tests {
             "ask",
             "open_project",
             "propose_plan",
+            "dispatch",
         ] {
             assert!(!drafter.contains(&main_only) && !reviewer.contains(&main_only));
         }

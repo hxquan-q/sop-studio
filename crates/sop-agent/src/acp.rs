@@ -55,17 +55,13 @@ pub async fn run(
         .arg("--acp")
         .current_dir(&profile.work)
         .env_clear()
-        .envs(child_env(profile))
+        .envs(child_env(profile, LOOKUP_TOOL))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true);
     #[cfg(windows)]
-    {
-        // 桌面应用里启动时不弹控制台窗口。
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    command.creation_flags(CREATE_NO_WINDOW);
     let mut child = command
         .spawn()
         .map_err(|e| AgentError::Protocol(format!("无法启动 {}：{e}", exe.display())))?;
@@ -112,8 +108,9 @@ async fn bounded(
     }
 }
 
-/// 子进程只拿到系统必需的变量；主目录、临时目录和 Rebon 配置都指向档案。
-fn child_env(profile: &Profile) -> Vec<(String, String)> {
+/// 子进程只拿到系统必需的变量；主目录、临时目录和 Rebon 配置都指向档案。`allow` 是放行的
+/// 工具全名，逗号分隔，不能为空。
+pub(crate) fn child_env(profile: &Profile, allow: &str) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for key in ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
         if let Ok(value) = std::env::var(key) {
@@ -164,7 +161,7 @@ fn child_env(profile: &Profile) -> Vec<(String, String)> {
         ("TEMP".to_owned(), dir(&profile.tmp)),
         ("TMP".to_owned(), dir(&profile.tmp)),
         ("REBON_CONFIG_DIR".to_owned(), dir(&profile.config)),
-        ("REBON_ALLOW_TOOLS".to_owned(), LOOKUP_TOOL.to_owned()),
+        ("REBON_ALLOW_TOOLS".to_owned(), allow.to_owned()),
         ("REBON_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()),
         // 万一仍去查模型参数表，指向本机不监听的端口，而不是 reboncode.ai。
         (
@@ -175,19 +172,41 @@ fn child_env(profile: &Profile) -> Vec<(String, String)> {
     env
 }
 
+/// 桌面应用里启动子进程时不弹控制台窗口。
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Rebon 会再起 MCP 宿主和 MCP 服务，只杀父进程会留下它们。
-async fn kill_tree(child: &mut Child) {
+pub(crate) async fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status()
             .await;
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
+}
+
+/// 工具许可的答复：放行只选 `allow_once`，否则选 `reject_once`，从不选“总是允许”。
+/// 先按 `kind` 找，再按 `optionId` 找，都没有就取消。
+pub(crate) fn choose_option(options: &Value, allow: bool) -> Value {
+    let wanted = if allow { "allow_once" } else { "reject_once" };
+    let option = options.as_array().and_then(|options| {
+        options
+            .iter()
+            .find(|o| o["kind"] == wanted)
+            .or_else(|| options.iter().find(|o| o["optionId"] == wanted))
+            .and_then(|o| o["optionId"].as_str())
+    });
+    match option {
+        Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
 }
 
 /// 在给定的读写端上完成一轮 ACP 问答。
@@ -321,23 +340,12 @@ where
         }
         let tool = params["toolName"].as_str().unwrap_or_default().to_owned();
         let allow = tool == LOOKUP_TOOL;
-        let wanted = if allow { "allow_once" } else { "reject_once" };
-        let option = params["options"].as_array().and_then(|options| {
-            options
-                .iter()
-                .find(|o| o["kind"] == wanted)
-                .or_else(|| options.iter().find(|o| o["optionId"] == wanted))
-                .and_then(|o| o["optionId"].as_str())
-        });
         if allow {
             self.turn.allowed.push(tool);
         } else {
             self.turn.denied.push(tool);
         }
-        Ok(match option {
-            Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
-            None => json!({"outcome": {"outcome": "cancelled"}}),
-        })
+        Ok(choose_option(&params["options"], allow))
     }
 
     fn notice(&mut self, method: &str, params: &Value) {

@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# 测试用的假 Rebon（`sop_agent::fake`），供下游 crate 的测试启用。
+fake = ["tokio/net"]
+
 [dependencies]
 sop-model.workspace = true
 sop-store.workspace = true
@@ -21,7 +25,7 @@ tokio = { workspace = true, features = ["process", "io-util", "time", "macros", 
 sop-writer.workspace = true
 tempfile.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["process", "io-util", "time", "macros", "sync", "rt"] }
+tokio = { workspace = true, features = ["process", "io-util", "time", "macros", "sync", "rt", "net"] }
 
 [lints]
 workspace = true

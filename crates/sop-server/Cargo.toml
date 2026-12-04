@@ -17,13 +17,14 @@ sop-writer.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 base64.workspace = true
 getrandom.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time", "rt", "macros"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
+sop-agent = { workspace = true, features = ["fake"] }
 tokio = { workspace = true, features = ["macros", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 zip.workspace = true

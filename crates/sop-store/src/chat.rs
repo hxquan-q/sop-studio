@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
     FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, PageWrite, Revision, Severity,
-    Source, SourceKind, TaskState, Turn, TurnOutcome, UserMessage, WriteState,
+    Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
+    WriteState,
 };
 
 use crate::edit::{apply_value, editable_fields, field_value};
@@ -454,6 +455,67 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(turn)
+    }
+
+    /// 应用启动时把上次没跑完的对话轮次记为中断，其中还在运行的子 Agent 一并记为失败，
+    /// 返回处理的轮数。
+    pub fn fail_running_chat_turns(&mut self) -> Result<usize> {
+        const MESSAGE: &str = "应用重启，本轮中断";
+        let running: Vec<Turn> = list(&self.db, "SELECT body FROM turns ORDER BY rowid", [])?
+            .into_iter()
+            .filter(|t: &Turn| t.outcome.is_none())
+            .collect();
+        for turn in &running {
+            let mut subs: Vec<SubAgentInfo> = Vec::new();
+            for event in self.events(&turn.conversation_id, 0)? {
+                if let EventBody::SubAgent { agent } = event.body
+                    && agent.turn_id == turn.id
+                {
+                    subs.retain(|s| s.id != agent.id);
+                    subs.push(agent);
+                }
+            }
+            for mut sub in subs {
+                if sub.state == SubAgentState::Running {
+                    sub.state = SubAgentState::Failed {
+                        message: MESSAGE.into(),
+                    };
+                    let actor = Actor::SubAgent {
+                        agent_id: sub.id.clone(),
+                    };
+                    self.append_event(
+                        &turn.conversation_id,
+                        Some(&turn.id),
+                        &actor,
+                        EventBody::SubAgent { agent: sub },
+                    )?;
+                }
+            }
+            self.finish_turn(
+                &turn.id,
+                TurnOutcome::Failed {
+                    message: MESSAGE.into(),
+                },
+            )?;
+        }
+        Ok(running.len())
+    }
+
+    /// 一轮里某个执行者写过的页面和格数，如子 Agent 交差时汇报。
+    pub fn writes_by(&self, turn_id: &str, actor: &Actor) -> Result<(Vec<String>, u32)> {
+        let writes: Vec<PageWrite> = list(
+            &self.db,
+            "SELECT body FROM page_writes WHERE turn_id = ?1 ORDER BY rowid",
+            [turn_id],
+        )?;
+        let mine: Vec<&PageWrite> = writes.iter().filter(|w| w.actor == *actor).collect();
+        let mut pages: Vec<String> = Vec::new();
+        for w in &mine {
+            if !pages.contains(&w.page_id) {
+                pages.push(w.page_id.clone());
+            }
+        }
+        Ok((pages, distinct_cells(mine)?))
     }
 
     pub fn turns(&self, cid: &str) -> Result<Vec<Turn>> {

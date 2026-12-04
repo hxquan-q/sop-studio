@@ -9,6 +9,7 @@ mod imports;
 mod mcp;
 mod renders;
 mod routes;
+mod runtime;
 
 pub use api::{
     AgentStatus, ConfirmRequest, DecisionRequest, ErrorBody, ImportRequest, SignRequest,
@@ -19,6 +20,7 @@ pub use imports::{ImportJob, ImportState};
 pub use mcp::{SeatRole, TOKEN_HEADER};
 pub use renders::{RenderJob, RenderJobState, RenderStatus, ViewOrder};
 pub use routes::{AppState, router};
+pub use runtime::ChatConfig;
 pub use sop_agent::{AgentConfig, AgentTurnRequest};
 pub use sop_store::{AgentTurn, TurnStatus};
 

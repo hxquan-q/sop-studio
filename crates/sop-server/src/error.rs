@@ -54,9 +54,10 @@ impl From<AgentError> for ApiError {
             AgentError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             AgentError::Cancelled => StatusCode::CONFLICT,
             AgentError::Reply(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            AgentError::Protocol(_) | AgentError::Io(_) | AgentError::Json(_) => {
-                StatusCode::BAD_GATEWAY
-            }
+            AgentError::Protocol(_)
+            | AgentError::Rejected(_)
+            | AgentError::Io(_)
+            | AgentError::Json(_) => StatusCode::BAD_GATEWAY,
         };
         Self::new(status, e.to_string())
     }

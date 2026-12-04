@@ -18,6 +18,9 @@ pub enum AgentError {
     /// Rebon 返回错误或提前退出。
     #[error("Rebon 通信失败：{0}")]
     Protocol(String),
+    /// Rebon 对请求回了错误，多为模型服务出错（限流、密钥无效、连不上），原文照录。
+    #[error("{0}")]
+    Rejected(String),
     #[error("Agent 超过 {0} 秒未答复，已停止")]
     Timeout(u64),
     /// 工程师取消了这一轮。

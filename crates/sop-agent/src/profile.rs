@@ -3,8 +3,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+use sop_model::ModelSpec;
 
 use crate::AgentError;
+use crate::settings::StoredProvider;
+
+/// 对话 Agent 的配置里唯一的提供方名。Rebon 用它作 `providers/` 下的文件名，
+/// 所以不用设置里使用者起的名称。
+const AGENT_PROVIDER: &str = "studio";
 
 /// 工作目录里的这些文件和目录会被 Rebon 读入：指令进提示词，`.rebon` 里的设置能覆盖钩子和插件。
 /// Rebon 每次运行都会建 `.rebon` 并在其中留下调度锁，除此以外的内容都算危险。
@@ -60,6 +66,91 @@ impl Profile {
             profile.sanitize_settings(name)?;
         }
         Ok(profile)
+    }
+
+    /// 对话里一个 Agent 的档案，配置由 [`Profile::write_agent_config`] 按设置整份生成：
+    ///
+    /// - `config/`：`REBON_CONFIG_DIR`，放 `config.json`、`settings.json` 和工作说明 `REBON.md`；
+    /// - `config/workspaces/studio/`：工作目录，保持为空；
+    /// - `home/`、`tmp/`：子进程的主目录和临时目录。
+    pub fn for_agent(root: &Path) -> Result<Self, AgentError> {
+        let root = std::path::absolute(root)?;
+        let config = root.join("config");
+        let profile = Self {
+            work: config.join("workspaces").join("studio"),
+            config,
+            home: root.join("home"),
+            tmp: root.join("tmp"),
+            runs: root.join("runs"),
+            root,
+        };
+        for dir in [
+            &profile.config,
+            &profile.appdata(),
+            &profile.local_appdata(),
+            &profile.tmp,
+            &profile.work,
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        profile.check_work()?;
+        Ok(profile)
+    }
+
+    /// 按设置重写这个 Agent 的 Rebon 配置：只有一个提供方和一个模型，写明上下文窗口和
+    /// 最大输出；关掉子 Agent、回退渠道、自动更新和自动记忆；工作说明放在配置目录，
+    /// 不放进工作目录。
+    pub fn write_agent_config(
+        &self,
+        provider: &StoredProvider,
+        model: &ModelSpec,
+        guide: &str,
+    ) -> Result<(), AgentError> {
+        // Rebon 首次启动后把提供方迁到 `providers/` 并以那份为准，换模型或密钥前删掉。
+        let migrated = self.config.join("providers");
+        if migrated.exists() {
+            fs::remove_dir_all(&migrated)?;
+        }
+        for stale in ["config.json.bak-provider-store", "settings.local.json"] {
+            let path = self.config.join(stale);
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+        }
+        let mut projects = Map::new();
+        projects.insert(self.trust_key(), json!({ "hasTrustDialogAccepted": true }));
+        let config = json!({
+            "activeCustomProvider": AGENT_PROVIDER,
+            "customProviders": [{
+                "name": AGENT_PROVIDER,
+                "format": "openai",
+                "baseUrl": provider.base_url,
+                "apiKey": provider.api_key,
+                "model": model.id,
+                "models": [{
+                    "id": model.id,
+                    "contextWindow": model.context_window,
+                    "maxOutputTokens": model.max_output_tokens,
+                }],
+            }],
+            "subAgentsEnabled": false,
+            "claudeCodexFallbackEnabled": false,
+            "configSchemaVersion": 1,
+            "updates": {"disabled": true},
+            "projects": projects,
+        });
+        fs::write(
+            self.config.join("config.json"),
+            serde_json::to_vec_pretty(&config)?,
+        )?;
+        let settings =
+            json!({"plugins": {"updater": {"enabled": false}}, "autoMemoryEnabled": false});
+        fs::write(
+            self.config.join("settings.json"),
+            serde_json::to_vec_pretty(&settings)?,
+        )?;
+        fs::write(self.config.join("REBON.md"), guide)?;
+        self.check_work()
     }
 
     pub fn appdata(&self) -> PathBuf {

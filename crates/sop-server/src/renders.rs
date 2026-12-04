@@ -20,6 +20,7 @@ use ts_rs::TS;
 use crate::error::ApiError;
 use crate::imports::job_number;
 use crate::routes::{ApiResult, AppState, with_store};
+use crate::runtime::RenderWatch;
 
 /// 一次出图委托：工程师选定的焦点实例、图的用途，以及放在版式的哪个图位。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -135,16 +136,18 @@ pub(crate) async fn order(
     Path((project_id, page_id)): Path<(String, String)>,
     Json(order): Json<ViewOrder>,
 ) -> ApiResult<(StatusCode, Json<RenderJob>)> {
-    let job = queue(&state, project_id, page_id, order).await?;
+    let job = queue(&state, project_id, page_id, order, None).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 /// 检查委托并排队出图，立即返回作业；出完后挂到该页。界面和 Agent 共用。
+/// `watch` 在作业结束时收到最终状态，排队失败时随之丢弃。
 pub(crate) async fn queue(
     state: &AppState,
     project_id: String,
     page_id: String,
     order: ViewOrder,
+    watch: Option<RenderWatch>,
 ) -> ApiResult<RenderJob> {
     let exe = state
         .solidcraft
@@ -251,6 +254,16 @@ pub(crate) async fn queue(
             Ok(findings) => RenderJobState::Done { findings },
             Err(reason) => RenderJobState::Failed { reason },
         });
+        if let Some(watch) = watch {
+            let job = jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&job_id)
+                .cloned();
+            if let Some(job) = job {
+                watch.finish(&job);
+            }
+        }
     });
     Ok(job)
 }
