@@ -7,9 +7,9 @@ use sop_audit::expect::{field_text, part_no, quantity};
 use sop_audit::read::checked_text;
 use sop_audit::{history_text, tool_text};
 use sop_model::{
-    DocumentField, FieldOverride, FieldRef, HeaderField, HistoryEntry, MaterialAttr, MaterialRole,
-    Page, Proposal, ProposalState, Quantity, SheetField, SignRole, Source, SourceKind, TextFormats,
-    TextSection, ToolLine,
+    Actor, DocumentField, FieldOverride, FieldRef, HeaderField, HistoryEntry, MaterialAttr,
+    MaterialRole, Page, Proposal, ProposalState, Quantity, SheetField, SignRole, Source,
+    SourceKind, TextFormats, TextSection, ToolLine,
 };
 use ts_rs::TS;
 
@@ -564,8 +564,11 @@ impl Store {
             by: by.to_owned(),
             at: now()?,
         };
+        let writer = Actor::Engineer {
+            name: Some(by.to_owned()),
+        };
         let tx = self.db.transaction()?;
-        save_page(&tx, id, &page)?;
+        save_page(&tx, id, &page, &writer, None, None)?;
         save_project(&tx, &project)?;
         update_proposal(&tx, id, &proposal)?;
         tx.commit()?;

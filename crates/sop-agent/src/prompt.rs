@@ -159,6 +159,7 @@ pub fn parse_reply(ctx: &AskContext, text: &str) -> Result<Reply, AgentError> {
             .map_err(|e| AgentError::Reply(format!("配方草案缺少字段或格式不对：{e}")))?;
         return Ok(Reply::Recipe(RecipeUpdate {
             by: AGENT_AUTHOR.to_owned(),
+            base_version: None,
             basis: r.basis,
             kind: r.kind,
             hsf: r.hsf,

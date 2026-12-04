@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use sop_model::{
-    AuditResult, CompanyLibrary, Confirmation, FileDiff, Page, Project, ReviewHistory, ReviewState,
-    Revision, Signature, StoredFile,
+    Actor, AuditResult, CompanyLibrary, Confirmation, FileDiff, Page, PageConflict, Project,
+    ReviewHistory, ReviewState, Revision, Signature, StoredFile, VersionedPage,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -168,9 +168,23 @@ impl Store {
         }
     }
 
-    /// 改写一张已有的工序页。
-    pub fn put_page(&self, id: &str, page: &Page) -> Result<()> {
-        save_page(&self.db, id, page)
+    /// 工序页和它当前的版本。
+    pub fn versioned_page(&self, id: &str, page_id: &str) -> Result<VersionedPage> {
+        let row: Option<(String, i64)> = self
+            .db
+            .query_row(
+                "SELECT body, version FROM pages WHERE project_id = ?1 AND page_id = ?2",
+                [id, page_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((body, version)) => Ok(VersionedPage {
+                page: from_json(&body)?,
+                version: uint(version)?,
+            }),
+            None => Err(StoreError::NotFound(format!("工序页 {page_id}"))),
+        }
     }
 
     pub(crate) fn bodies<T: DeserializeOwned>(&self, sql: &str, id: &str) -> Result<Vec<T>> {
@@ -333,15 +347,33 @@ pub(crate) fn save_project(db: &Connection, project: &Project) -> Result<()> {
     Ok(())
 }
 
+/// 整体换掉项目的工序页。留下的页版本加一，新列表里没有的页删掉。
 pub(crate) fn save_pages(db: &Connection, id: &str, pages: &[Page]) -> Result<()> {
-    db.execute("DELETE FROM pages WHERE project_id = ?1", [id])?;
+    let existing: Vec<String> = {
+        let mut stmt = db.prepare("SELECT page_id FROM pages WHERE project_id = ?1")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for old in &existing {
+        if !pages.iter().any(|p| &p.id == old) {
+            db.execute(
+                "DELETE FROM pages WHERE project_id = ?1 AND page_id = ?2",
+                [id, old.as_str()],
+            )?;
+        }
+    }
     let at = now()?;
+    let writer = to_json(&Actor::Studio)?;
     for (ord, page) in pages.iter().enumerate() {
         check_page(page)?;
         let ord = i64::try_from(ord).map_err(|_| StoreError::Invalid("工序页过多".into()))?;
         db.execute(
-            "INSERT INTO pages (project_id, page_id, ord, body, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, page.id, ord, to_json(page)?, at],
+            "INSERT INTO pages (project_id, page_id, ord, body, updated_at, writer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(project_id, page_id) DO UPDATE SET
+                 ord = excluded.ord, body = excluded.body, updated_at = excluded.updated_at,
+                 version = pages.version + 1, writer = excluded.writer, writer_turn = NULL",
+            params![id, page.id, ord, to_json(page)?, at, writer],
         )?;
     }
     Ok(())
@@ -355,14 +387,76 @@ fn check_page(page: &Page) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn save_page(db: &Connection, id: &str, page: &Page) -> Result<()> {
+/// 改写一张已有的工序页，返回新版本。带了 `base` 而页面已不是这个版本时拒绝。
+pub(crate) fn save_page(
+    db: &Connection,
+    id: &str,
+    page: &Page,
+    writer: &Actor,
+    turn: Option<&str>,
+    base: Option<u64>,
+) -> Result<u64> {
     check_page(page)?;
-    let n = db.execute(
-        "UPDATE pages SET body = ?3, updated_at = ?4 WHERE project_id = ?1 AND page_id = ?2",
-        params![id, page.id, to_json(page)?, now()?],
-    )?;
-    if n == 0 {
-        return Err(StoreError::NotFound(format!("工序页 {}", page.id)));
+    let base = base.map(sql_int).transpose()?;
+    let version: Option<i64> = db
+        .query_row(
+            "UPDATE pages SET body = ?3, updated_at = ?4, version = version + 1,
+                 writer = ?5, writer_turn = ?6
+             WHERE project_id = ?1 AND page_id = ?2 AND (?7 IS NULL OR version = ?7)
+             RETURNING version",
+            params![
+                id,
+                page.id,
+                to_json(page)?,
+                now()?,
+                to_json(writer)?,
+                turn,
+                base
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match version {
+        Some(v) => uint(v),
+        None => Err(page_conflict(db, id, &page.id)?),
     }
-    Ok(())
+}
+
+/// 页面写不进去时的原因：页不存在，或已被别人改过。
+pub(crate) fn page_conflict(db: &Connection, id: &str, page_id: &str) -> Result<StoreError> {
+    let row: Option<(i64, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT version, writer, writer_turn FROM pages WHERE project_id = ?1 AND page_id = ?2",
+            [id, page_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((version, writer, turn)) = row else {
+        return Ok(StoreError::NotFound(format!("工序页 {page_id}")));
+    };
+    let by = match writer {
+        Some(w) => from_json(&w)?,
+        None => Actor::Studio,
+    };
+    let turn_seq = match turn {
+        Some(t) => db
+            .query_row("SELECT seq FROM turns WHERE id = ?1", [t], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    Ok(StoreError::PageConflict(PageConflict {
+        page_id: page_id.to_string(),
+        version: uint(version)?,
+        by,
+        turn_seq,
+    }))
+}
+
+/// SQLite 只存有符号整数。
+pub(crate) fn sql_int(v: u64) -> Result<i64> {
+    i64::try_from(v).map_err(|_| StoreError::Invalid(format!("数值 {v} 超出范围")))
+}
+
+pub(crate) fn uint(v: i64) -> Result<u64> {
+    u64::try_from(v).map_err(|_| StoreError::Invalid(format!("数值 {v} 不能为负")))
 }

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 
 use rusqlite::{Transaction, TransactionBehavior};
-use sop_model::{Callout, Page, Panel, Rect, View, ViewSource};
+use sop_model::{Actor, Callout, Page, Panel, Rect, View, ViewSource};
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
 use tempfile::NamedTempFile;
 
@@ -132,7 +132,7 @@ impl Store {
             }
             mark_operation_edited(&mut project, &page.operation_id);
             save_project(&tx, &project)?;
-            save_page(&tx, id, &page)?;
+            save_page(&tx, id, &page, &Actor::Studio, None, None)?;
         }
         // 先发布不可变图片再提交引用，失败时页面和视图仍指向原来的图片。
         self.store_panel_png(id, &image, &png)?;

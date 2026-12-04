@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{FieldRef, Source};
+use crate::{FieldRef, Page, Source};
 
 /// 对话里的固定上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -496,6 +496,30 @@ pub enum WriteState {
     Draft,
     Confirmed { by: String, at: String },
     Reverted { by: String, at: String },
+}
+
+/// 带版本号的页面。写入时带上读到的版本，别人先改过就会被拒绝。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct VersionedPage {
+    pub page: Page,
+    pub version: u64,
+}
+
+/// 写入时页面已被别人改过。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct PageConflict {
+    pub page_id: String,
+    /// 页面当前的版本。
+    pub version: u64,
+    /// 最后改这页的人。
+    pub by: Actor,
+    /// 最后一次改动所在的对话轮次。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u32>,
 }
 
 /// 对话设置。

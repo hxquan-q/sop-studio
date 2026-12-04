@@ -5,6 +5,10 @@ import type { RecipeMaterial } from "./RecipeMaterial";
 
 export type RecipeUpdate = { by: string, 
 /**
+ * 编辑时读到的页面版本；页面已被别人改过时拒绝保存。
+ */
+baseVersion?: number, 
+/**
  * 工序类别、防护和步骤的依据，如已受控文件的名称与工作表。
  */
 basis: string, kind: OperationKind, hsf: boolean, esd: boolean, noNewMaterial: boolean, steps: Array<string>, materials: Array<RecipeMaterial>, parameters: Array<Parameter>, };

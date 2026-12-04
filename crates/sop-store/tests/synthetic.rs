@@ -1,5 +1,5 @@
 //! 不依赖真实资料的存储流程检查：生成、Excel 回收、复审门禁、确认、署名、
-//! 修改建议，以及导出目录的导入与重复导入。
+//! 修改建议，导出目录的导入与重复导入，以及对话里的账本、草稿写入与撤回。
 //!
 //! 运行：`cargo test -p sop-store --test synthetic`
 
@@ -15,12 +15,14 @@ use serde_json::json;
 use sop_audit::{Workbook, read};
 use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
-    CompanyLibrary, DRAFT_LABEL, FieldRef, FileChange, MaterialAttr, OperationKind, Page, Project,
-    ProposalState, Quantity, SignGate, SignRole, TextSection, Verdict, View, WorkState,
+    Actor, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, MaterialAttr,
+    ModelRef, OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source,
+    SourceKind, TaskState, TextSection, TurnOutcome, UserMessage, Verdict, View, WorkState,
+    WriteState,
 };
 use sop_store::{
-    ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile, Store, StoreError,
-    sha256_hex,
+    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
+    Store, StoreError, TaskChange, sha256_hex,
 };
 use sop_writer::{
     BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
@@ -252,6 +254,7 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
         "OP2",
         RecipeUpdate {
             by: "工程师".into(),
+            base_version: None,
             basis: "按工艺要求裁定".into(),
             kind: OperationKind::Other,
             hsf: false,
@@ -567,6 +570,7 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
         "OP2",
         RecipeUpdate {
             by: "工程师".into(),
+            base_version: None,
             basis: "旧导入的证据".into(),
             kind: OperationKind::Assembly,
             hsf: false,
@@ -793,5 +797,384 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
         assert!(sheet.shape("Panel_OP2_1").is_none());
         assert!(sheet.shape(label).is_none());
     }
+    Ok(())
+}
+
+fn model() -> ModelRef {
+    ModelRef {
+        provider_id: "local".into(),
+        model: "test-model".into(),
+    }
+}
+
+fn agent() -> Actor {
+    Actor::Agent { model: model() }
+}
+
+fn message(text: &str) -> UserMessage {
+    UserMessage {
+        text: text.into(),
+        mentions: Vec::new(),
+        focus: None,
+        attachments: Vec::new(),
+    }
+}
+
+/// 归到示例项目的对话里正在运行的一轮。
+fn running_turn(store: &mut Store) -> Result<(String, String), Box<dyn Error>> {
+    let conversation =
+        store.create_conversation("补齐工序二", Some(ID), ChatMode::Dispatch, model())?;
+    let turn = store.start_turn(
+        &conversation.id,
+        message("按 BOM 补齐用量"),
+        ChatMode::Dispatch,
+        model(),
+    )?;
+    Ok((conversation.id, turn.id))
+}
+
+fn qty_target() -> FieldRef {
+    FieldRef::Material {
+        part_no: "M-002".into(),
+        attr: MaterialAttr::QtyPage,
+    }
+}
+
+fn qty(after: &str) -> DraftCell {
+    DraftCell {
+        target: qty_target(),
+        after: after.into(),
+        rationale: "BOM 每台用 5 件".into(),
+        sources: vec![Source {
+            kind: SourceKind::Bom,
+            reference: "BOM 第 3 行".into(),
+            note: None,
+        }],
+    }
+}
+
+fn step(after: &str) -> DraftCell {
+    DraftCell {
+        target: FieldRef::Text {
+            section: TextSection::Steps,
+            index: Some(1),
+        },
+        after: after.into(),
+        rationale: "补充检查动作".into(),
+        sources: Vec::new(),
+    }
+}
+
+fn task(title: &str, depends_on: Vec<String>) -> NewTask {
+    NewTask {
+        title: title.into(),
+        done_when: "用量与 BOM 一致".into(),
+        depends_on,
+        operation_ids: vec!["OP2".into()],
+    }
+}
+
+#[test]
+fn agent_draft_on_stale_page_version_is_refused_and_logged() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    let base = store.versioned_page(ID, "OP2")?.version;
+    assert_eq!(base, 1);
+    assert!(
+        store
+            .write_drafts(ID, "OP2", &turn, &agent(), base, vec![qty("4")])?
+            .is_empty()
+    );
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, base);
+
+    let writes = store.write_drafts(ID, "OP2", &turn, &agent(), base, vec![qty("5")])?;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].before, "4");
+    assert_eq!(writes[0].state, WriteState::Draft);
+    let base = store.versioned_page(ID, "OP2")?.version;
+    assert_eq!(base, 2);
+
+    let proposal = store.add_proposal(
+        ID,
+        ProposalDraft {
+            page_id: "OP2".into(),
+            target: FieldRef::Text {
+                section: TextSection::Steps,
+                index: Some(0),
+            },
+            after: "拧紧螺钉至贴合".into(),
+            rationale: "补充拧紧要求".into(),
+            sources: Vec::new(),
+            author: "工艺员".into(),
+        },
+    )?;
+    store.accept_proposal(ID, &proposal.id, "主管")?;
+    let current = store.versioned_page(ID, "OP2")?.version;
+    assert_eq!(current, 3);
+
+    let stale = store.write_drafts(ID, "OP2", &turn, &agent(), base, vec![step("核对间隙")]);
+    let Err(StoreError::PageConflict(conflict)) = stale else {
+        return Err("页面已被别人改过，旧版本应被拒绝".into());
+    };
+    assert_eq!(conflict.version, current);
+    assert!(matches!(conflict.by, Actor::Engineer { .. }));
+    assert!(store.events(&cid, 0)?.iter().any(|e| matches!(
+        &e.body,
+        EventBody::Conflict { page_id, .. } if page_id == "OP2"
+    )));
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, current);
+    Ok(())
+}
+
+#[test]
+fn agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (_cid, turn) = running_turn(&mut store)?;
+    let mut unsourced = qty("5");
+    unsourced.sources.clear();
+    assert!(matches!(
+        store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![unsourced]),
+        Err(StoreError::Invalid(_))
+    ));
+    let mut blank = qty("5");
+    for s in &mut blank.sources {
+        s.reference = " ".into();
+    }
+    assert!(matches!(
+        store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![blank]),
+        Err(StoreError::Invalid(_))
+    ));
+
+    let loose = store.create_conversation("随便问问", None, ChatMode::Ask, model())?;
+    let loose_turn = store.start_turn(&loose.id, message("看看工序二"), ChatMode::Ask, model())?;
+    assert!(matches!(
+        store.write_drafts(
+            ID,
+            "OP2",
+            &loose_turn.id,
+            &agent(),
+            1,
+            vec![step("核对间隙")]
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+    assert!(is_conflict(store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        1,
+        vec![step("核对间隙")]
+    )));
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
+    Ok(())
+}
+
+#[test]
+fn events_resume_after_a_sequence_and_reserved_kinds_are_refused() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    let reply = store.append_event(
+        &cid,
+        Some(&turn),
+        &agent(),
+        EventBody::Reply {
+            text: "先核对 BOM".into(),
+        },
+    )?;
+    let all = store.events(&cid, 0)?;
+    assert!(matches!(
+        all.first().map(|e| &e.body),
+        Some(EventBody::TurnStarted { .. })
+    ));
+    assert_eq!(all.last().map(|e| e.seq), Some(reply.seq));
+    assert!(store.events(&cid, reply.seq)?.is_empty());
+
+    for body in [
+        EventBody::Conflict {
+            page_id: "OP2".into(),
+            by: Actor::Studio,
+        },
+        EventBody::Reverted {
+            turn_id: turn.clone(),
+            cells: 1,
+        },
+    ] {
+        assert!(matches!(
+            store.append_event(&cid, Some(&turn), &agent(), body),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+    let rest = store.events(&cid, reply.seq)?;
+    assert_eq!(rest.len(), 1);
+    assert!(matches!(
+        rest.first().map(|e| &e.body),
+        Some(EventBody::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn ledger_task_blocks_on_fourth_failure_and_reopen_resets_rework() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    let turn = Some(turn.as_str());
+    let first = store.add_task(&cid, turn, &agent(), task("核对 OP2 用量", Vec::new()))?;
+    let second = store.add_task(&cid, turn, &agent(), task("出图", vec![first.id.clone()]))?;
+    assert!(is_conflict(store.update_task(
+        &cid,
+        &second.id,
+        turn,
+        &agent(),
+        TaskChange::Start
+    )));
+
+    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
+    let fail = || TaskChange::Fail {
+        reason: "用量仍是 4".into(),
+    };
+    for round in 1..=3 {
+        store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
+        let t = store.update_task(&cid, &first.id, turn, &Actor::Studio, fail())?;
+        assert_eq!(t.state, TaskState::InProgress);
+        assert_eq!(t.rework, round);
+    }
+    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
+    let blocked = store.update_task(&cid, &first.id, turn, &Actor::Studio, fail())?;
+    assert!(matches!(blocked.state, TaskState::Blocked { .. }));
+    assert_eq!(blocked.rework, 3);
+
+    let reopened = store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Reopen)?;
+    assert_eq!(reopened.state, TaskState::Todo);
+    assert_eq!(reopened.rework, 0);
+    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
+    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
+    assert!(matches!(
+        store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Pass),
+        Err(StoreError::Invalid(_))
+    ));
+    let done = store.update_task(&cid, &first.id, turn, &Actor::Studio, TaskChange::Pass)?;
+    assert_eq!(done.state, TaskState::Done);
+    let started = store.update_task(&cid, &second.id, turn, &agent(), TaskChange::Start)?;
+    assert_eq!(started.state, TaskState::InProgress);
+    Ok(())
+}
+
+#[test]
+fn reverting_a_turn_restores_its_drafts_but_keeps_later_edits() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (_cid, turn) = running_turn(&mut store)?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        1,
+        vec![qty("5"), step("核对间隙")],
+    )?;
+    assert!(is_conflict(store.revert_turn(&turn, "工艺员")));
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+
+    let proposal = store.add_proposal(
+        ID,
+        ProposalDraft {
+            page_id: "OP2".into(),
+            target: qty_target(),
+            after: "6".into(),
+            rationale: "主管按新 BOM 改为 6 件".into(),
+            sources: Vec::new(),
+            author: "主管".into(),
+        },
+    )?;
+    assert_eq!(proposal.before, "5");
+    store.accept_proposal(ID, &proposal.id, "主管")?;
+
+    let reverted = store.revert_turn(&turn, "工艺员")?;
+    assert_eq!(reverted.len(), 2);
+    assert!(
+        reverted
+            .iter()
+            .all(|w| matches!(w.state, WriteState::Reverted { .. }))
+    );
+    let page = store.page(ID, "OP2")?;
+    assert_eq!(page.materials[1].qty_page, Quantity::Count { value: 6 });
+    assert_eq!(page.steps[1], "检查间隙");
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    assert!(is_conflict(store.revert_turn(&turn, "工艺员")));
+    Ok(())
+}
+
+#[test]
+fn confirmed_drafts_become_overrides_and_release_the_sign_gate() -> TestResult {
+    let (_dir, mut store) = store()?;
+    store.generate(ID)?;
+    assert_eq!(store.gate(ID, 1)?.gate, SignGate::Ready);
+
+    let (_cid, turn) = running_turn(&mut store)?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        1,
+        vec![qty("5"), step("核对间隙")],
+    )?;
+    assert_eq!(store.gate(ID, 1)?.gate, SignGate::Draft);
+    assert_eq!(op_state(&store)?, WorkState::Draft);
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+
+    let confirmed = store.confirm_page_drafts(ID, "OP2", "工艺员")?;
+    assert_eq!(confirmed.len(), 2);
+    assert!(
+        confirmed
+            .iter()
+            .all(|w| matches!(w.state, WriteState::Confirmed { .. }))
+    );
+    let page = store.page(ID, "OP2")?;
+    assert_eq!(page.materials[1].qty_page, Quantity::Count { value: 5 });
+    assert_eq!(page.overrides.len(), 2);
+    assert!(
+        page.overrides
+            .iter()
+            .all(|o| o.revision == 2 && o.basis.kind == SourceKind::Engineer)
+    );
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+
+    let rev2 = store.generate(ID)?;
+    assert_eq!(rev2.number, 2);
+    assert_eq!(store.gate(ID, 2)?.gate, SignGate::Ready);
+    Ok(())
+}
+
+#[test]
+fn schema_v3_store_gains_page_versions_and_chat_tables() -> TestResult {
+    let (dir, store) = store()?;
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join("data").join("studio.sqlite"))?;
+    db.execute_batch(
+        "DROP TABLE page_writes;
+         DROP TABLE ledger_tasks;
+         DROP TABLE events;
+         DROP TABLE turns;
+         DROP TABLE conversations;
+         ALTER TABLE pages DROP COLUMN version;
+         ALTER TABLE pages DROP COLUMN writer;
+         ALTER TABLE pages DROP COLUMN writer_turn;
+         UPDATE meta SET value = '3' WHERE key = 'schema';",
+    )?;
+    drop(db);
+
+    let mut store = Store::open(dir.path().join("data"))?;
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
+    let (_cid, turn) = running_turn(&mut store)?;
+    store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 2);
     Ok(())
 }

@@ -11,6 +11,7 @@ use sop_model::{
 use sop_writer::book::write_book_with_drafts;
 use sop_writer::{BookSheetInput, DirMedia, Template};
 
+use crate::chat::draft_findings;
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
@@ -65,7 +66,7 @@ fn gate_message(gate: SignGate) -> &'static str {
     match gate {
         SignGate::Ready => "可以署名",
         SignGate::NeedsConfirmation => "有待确认的改动，须先确认",
-        SignGate::Draft => "工作簿仍为草稿，请补齐工序配方并提交完整文件",
+        SignGate::Draft => "工作簿仍为草稿：请补齐工序配方并提交完整文件，或先确认 Agent 草稿",
         SignGate::Blocked => "复审未通过",
         SignGate::Unaudited => "尚未复审",
     }
@@ -188,7 +189,7 @@ fn has_pages(pages: &[Page], operation_id: &str) -> bool {
     pages.iter().any(|p| p.operation_id == operation_id)
 }
 
-fn required(value: &str, what: &str) -> Result<String> {
+pub(crate) fn required(value: &str, what: &str) -> Result<String> {
     let v = value.trim();
     if v.is_empty() {
         Err(StoreError::Invalid(format!("请填写{what}")))
@@ -218,6 +219,12 @@ impl Store {
         else {
             return Ok(());
         };
+        let agent_drafts = draft_findings(&self.db, id)?;
+        if !agent_drafts.is_empty() {
+            audit.verdict = Verdict::Draft;
+            audit.findings.extend(agent_drafts);
+            return Ok(());
+        }
         if audit.verdict == Verdict::Draft {
             return Ok(());
         }

@@ -1,0 +1,1004 @@
+//! 对话、轮次、事件流、任务账本和 Agent 的草稿写入。
+//!
+//! 对话历史只由 events 表重放得到；Agent 对工序页的每次写入都先记成草稿，
+//! 工程师确认或撤回后才定下来，有未确认的草稿时不能署名。
+
+use rusqlite::{Connection, OptionalExtension, Params, params};
+use serde::de::DeserializeOwned;
+use sop_model::{
+    Actor, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride, FieldRef,
+    Finding, LedgerTask, MaterialAttr, ModelRef, PageWrite, Severity, Source, SourceKind,
+    TaskState, Turn, TurnOutcome, UserMessage, WriteState,
+};
+
+use crate::edit::{apply_value, field_value};
+use crate::error::{Result, StoreError};
+use crate::review::{mark_operation_edited, required};
+use crate::store::{
+    Store, from_json, now, page_conflict, save_page, save_project, sql_int, to_json, uint,
+};
+
+/// 账本里新增的一项。
+#[derive(Debug, Clone, Default)]
+pub struct NewTask {
+    pub title: String,
+    pub done_when: String,
+    pub depends_on: Vec<String>,
+    pub operation_ids: Vec<String>,
+}
+
+/// 账本项的状态变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskChange {
+    /// 开始做，依赖须都已完成。
+    Start,
+    /// 做完，交给核验。
+    Submit,
+    /// 核验通过，只由应用判定。
+    Pass,
+    /// 核验不过，返工；返工满上限仍不过就卡住。
+    Fail {
+        reason: String,
+    },
+    /// 停下来等工程师回答。
+    Await {
+        question_id: String,
+    },
+    /// 拿到回答，接着做。
+    Resume,
+    Cancel,
+    /// 重新打开已完成、卡住或取消的项，返工轮数清零。
+    Reopen,
+}
+
+/// Agent 要写的一格。
+#[derive(Debug, Clone)]
+pub struct DraftCell {
+    pub target: FieldRef,
+    pub after: String,
+    pub rationale: String,
+    pub sources: Vec<Source>,
+}
+
+/// 对话设置的改动，没给的项不变。
+#[derive(Debug, Clone, Default)]
+pub struct ConversationUpdate {
+    pub title: Option<String>,
+    pub mode: Option<ChatMode>,
+    pub model: Option<ModelRef>,
+    /// 只能从未归属改成某个项目。
+    pub project_id: Option<String>,
+}
+
+fn list<T: DeserializeOwned, P: Params>(db: &Connection, sql: &str, params: P) -> Result<Vec<T>> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(from_json(&row?)?);
+    }
+    Ok(out)
+}
+
+fn push_event(
+    db: &Connection,
+    cid: &str,
+    turn_id: Option<&str>,
+    actor: &Actor,
+    body: EventBody,
+) -> Result<ChatEvent> {
+    let last: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE conversation_id = ?1",
+        [cid],
+        |r| r.get(0),
+    )?;
+    let event = ChatEvent {
+        conversation_id: cid.to_owned(),
+        seq: uint(last)? + 1,
+        turn_id: turn_id.map(str::to_owned),
+        actor: actor.clone(),
+        at: now()?,
+        body,
+    };
+    db.execute(
+        "INSERT INTO events (conversation_id, seq, turn_id, body) VALUES (?1, ?2, ?3, ?4)",
+        params![cid, sql_int(event.seq)?, turn_id, to_json(&event)?],
+    )?;
+    Ok(event)
+}
+
+fn save_conversation(db: &Connection, conversation: &Conversation) -> Result<()> {
+    db.execute(
+        "UPDATE conversations SET project_id = ?2, body = ?3, updated_at = ?4 WHERE id = ?1",
+        params![
+            conversation.id,
+            conversation.project_id,
+            to_json(conversation)?,
+            conversation.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn last_turn(db: &Connection, cid: &str) -> Result<Option<Turn>> {
+    let body: Option<String> = db
+        .query_row(
+            "SELECT body FROM turns WHERE conversation_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [cid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    body.map(|b| from_json(&b)).transpose()
+}
+
+fn check_turn(db: &Connection, cid: &str, turn_id: Option<&str>) -> Result<()> {
+    let Some(turn_id) = turn_id else {
+        return Ok(());
+    };
+    let owner: Option<String> = db
+        .query_row(
+            "SELECT conversation_id FROM turns WHERE id = ?1",
+            [turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match owner {
+        Some(o) if o == cid => Ok(()),
+        Some(_) => Err(StoreError::Invalid(format!(
+            "轮次 {turn_id} 不属于对话 {cid}"
+        ))),
+        None => Err(StoreError::NotFound(format!("轮次 {turn_id}"))),
+    }
+}
+
+fn update_write(db: &Connection, write: &PageWrite) -> Result<()> {
+    db.execute(
+        "UPDATE page_writes SET state = ?3, body = ?4 WHERE project_id = ?1 AND id = ?2",
+        params![
+            write.project_id,
+            write.id,
+            state_key(&write.state),
+            to_json(write)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn state_key(state: &WriteState) -> &'static str {
+    match state {
+        WriteState::Draft => "draft",
+        WriteState::Confirmed { .. } => "confirmed",
+        WriteState::Reverted { .. } => "reverted",
+    }
+}
+
+/// 数量和工艺参数必须附出处才能写。
+fn needs_source(target: &FieldRef) -> bool {
+    matches!(
+        target,
+        FieldRef::Parameter { .. }
+            | FieldRef::Material {
+                attr: MaterialAttr::QtyPage | MaterialAttr::QtyProduct,
+                ..
+            }
+    )
+}
+
+fn count_u32(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| StoreError::Invalid(format!("数量 {n} 超出范围")))
+}
+
+/// 写过的格数，同一页同一格多次写入只算一格。
+fn distinct_cells<'a>(writes: impl IntoIterator<Item = &'a PageWrite>) -> Result<u32> {
+    let mut seen: Vec<(&str, &FieldRef)> = Vec::new();
+    for w in writes {
+        if !seen
+            .iter()
+            .any(|(page, target)| *page == w.page_id && **target == w.target)
+        {
+            seen.push((&w.page_id, &w.target));
+        }
+    }
+    count_u32(seen.len())
+}
+
+fn refuse(task: &LedgerTask, change: &TaskChange) -> StoreError {
+    let state = match &task.state {
+        TaskState::Todo => "待做",
+        TaskState::InProgress => "进行中",
+        TaskState::Verifying => "核验中",
+        TaskState::Done => "完成",
+        TaskState::Blocked { .. } => "卡住",
+        TaskState::Cancelled => "取消",
+        TaskState::AwaitingAnswer { .. } => "等你回答",
+    };
+    let action = match change {
+        TaskChange::Start => "开始",
+        TaskChange::Submit => "提交核验",
+        TaskChange::Pass => "判为通过",
+        TaskChange::Fail { .. } => "判为返工",
+        TaskChange::Await { .. } => "转为等回答",
+        TaskChange::Resume => "继续",
+        TaskChange::Cancel => "取消",
+        TaskChange::Reopen => "重新打开",
+    };
+    StoreError::Conflict(format!("任务 {} 当前为「{state}」，不能{action}", task.id))
+}
+
+/// 每张有未确认草稿的页给一条阻断项，署名门禁用它挡住。
+pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> {
+    let writes: Vec<PageWrite> = list(
+        db,
+        "SELECT body FROM page_writes WHERE project_id = ?1 AND state = 'draft' ORDER BY rowid",
+        [id],
+    )?;
+    let mut out: Vec<Finding> = Vec::new();
+    for w in writes {
+        if out
+            .iter()
+            .any(|f| f.page_id.as_deref() == Some(w.page_id.as_str()))
+        {
+            continue;
+        }
+        out.push(Finding {
+            id: format!("agent-draft:{}", w.page_id),
+            severity: Severity::Blocking,
+            page_id: Some(w.page_id),
+            target: w.target,
+            message: "有 Agent 草稿未确认，确认后才能署名".into(),
+            expected: None,
+            actual: None,
+            sources: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+impl Store {
+    /// 新建对话。给了项目时对话直接归到那个项目。
+    pub fn create_conversation(
+        &self,
+        title: &str,
+        project_id: Option<&str>,
+        mode: ChatMode,
+        model: ModelRef,
+    ) -> Result<Conversation> {
+        let title = required(title, "对话标题")?;
+        if let Some(p) = project_id {
+            self.project(p)?;
+        }
+        let count: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
+        let at = now()?;
+        let conversation = Conversation {
+            id: format!("c{}", count + 1),
+            title,
+            project_id: project_id.map(str::to_owned),
+            mode,
+            model,
+            created_at: at.clone(),
+            updated_at: at,
+        };
+        self.db.execute(
+            "INSERT INTO conversations (id, project_id, body, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                conversation.id,
+                conversation.project_id,
+                to_json(&conversation)?,
+                conversation.updated_at
+            ],
+        )?;
+        Ok(conversation)
+    }
+
+    /// 全部对话，最近有动静的在前。
+    pub fn conversations(&self) -> Result<Vec<Conversation>> {
+        list(
+            &self.db,
+            "SELECT body FROM conversations ORDER BY updated_at DESC, rowid DESC",
+            [],
+        )
+    }
+
+    pub fn conversation(&self, id: &str) -> Result<Conversation> {
+        let body: Option<String> = self
+            .db
+            .query_row("SELECT body FROM conversations WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match body {
+            Some(b) => from_json(&b),
+            None => Err(StoreError::NotFound(format!("对话 {id}"))),
+        }
+    }
+
+    /// 改标题、模式、模型，或把未归属的对话归到项目。已归属的不能改到别的项目。
+    pub fn update_conversation(
+        &self,
+        id: &str,
+        update: ConversationUpdate,
+    ) -> Result<Conversation> {
+        let mut conversation = self.conversation(id)?;
+        if let Some(title) = update.title {
+            conversation.title = required(&title, "对话标题")?;
+        }
+        if let Some(mode) = update.mode {
+            conversation.mode = mode;
+        }
+        if let Some(model) = update.model {
+            conversation.model = model;
+        }
+        if let Some(project_id) = update.project_id {
+            match &conversation.project_id {
+                Some(bound) if *bound == project_id => {}
+                Some(bound) => {
+                    return Err(StoreError::Conflict(format!(
+                        "对话已归到项目 {bound}，不能改到 {project_id}"
+                    )));
+                }
+                None => {
+                    self.project(&project_id)?;
+                    conversation.project_id = Some(project_id);
+                }
+            }
+        }
+        conversation.updated_at = now()?;
+        save_conversation(&self.db, &conversation)?;
+        Ok(conversation)
+    }
+
+    /// 开始新的一轮。上一轮没结束时拒绝，运行中只能插话或停止。
+    pub fn start_turn(
+        &mut self,
+        cid: &str,
+        message: UserMessage,
+        mode: ChatMode,
+        model: ModelRef,
+    ) -> Result<Turn> {
+        if message.text.trim().is_empty() && message.attachments.is_empty() {
+            return Err(StoreError::Invalid("请写下要交给 Agent 的事".into()));
+        }
+        let mut conversation = self.conversation(cid)?;
+        let last = last_turn(&self.db, cid)?;
+        if let Some(t) = &last
+            && t.outcome.is_none()
+        {
+            return Err(StoreError::Conflict(format!(
+                "第 {} 轮还没结束，可以插话或先停止",
+                t.seq
+            )));
+        }
+        let seq = last.map_or(1, |t| t.seq + 1);
+        let at = now()?;
+        let turn = Turn {
+            id: format!("{cid}-t{seq}"),
+            conversation_id: cid.to_owned(),
+            seq,
+            mode,
+            model: model.clone(),
+            started_at: at.clone(),
+            finished_at: None,
+            outcome: None,
+        };
+        conversation.mode = mode;
+        conversation.model = model.clone();
+        conversation.updated_at = at;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO turns (conversation_id, seq, id, body) VALUES (?1, ?2, ?3, ?4)",
+            params![cid, seq, turn.id, to_json(&turn)?],
+        )?;
+        save_conversation(&tx, &conversation)?;
+        push_event(
+            &tx,
+            cid,
+            Some(&turn.id),
+            &Actor::Engineer { name: None },
+            EventBody::TurnStarted {
+                message,
+                mode,
+                model,
+            },
+        )?;
+        tx.commit()?;
+        Ok(turn)
+    }
+
+    /// 结束一轮，汇总本轮写过的页和格数。已写的草稿保留。
+    pub fn finish_turn(&mut self, turn_id: &str, outcome: TurnOutcome) -> Result<Turn> {
+        let mut turn = self.turn(turn_id)?;
+        if turn.outcome.is_some() {
+            return Err(StoreError::Conflict(format!("第 {} 轮已经结束", turn.seq)));
+        }
+        let writes: Vec<PageWrite> = list(
+            &self.db,
+            "SELECT body FROM page_writes WHERE turn_id = ?1 ORDER BY rowid",
+            [turn_id],
+        )?;
+        let mut pages: Vec<String> = Vec::new();
+        for w in &writes {
+            if !pages.contains(&w.page_id) {
+                pages.push(w.page_id.clone());
+            }
+        }
+        let cells = distinct_cells(&writes)?;
+        turn.finished_at = Some(now()?);
+        turn.outcome = Some(outcome.clone());
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE turns SET body = ?2 WHERE id = ?1",
+            params![turn.id, to_json(&turn)?],
+        )?;
+        push_event(
+            &tx,
+            &turn.conversation_id,
+            Some(&turn.id),
+            &Actor::Studio,
+            EventBody::TurnFinished {
+                outcome,
+                pages,
+                cells,
+            },
+        )?;
+        tx.commit()?;
+        Ok(turn)
+    }
+
+    pub fn turns(&self, cid: &str) -> Result<Vec<Turn>> {
+        self.conversation(cid)?;
+        list(
+            &self.db,
+            "SELECT body FROM turns WHERE conversation_id = ?1 ORDER BY seq",
+            [cid],
+        )
+    }
+
+    pub fn turn(&self, turn_id: &str) -> Result<Turn> {
+        let body: Option<String> = self
+            .db
+            .query_row("SELECT body FROM turns WHERE id = ?1", [turn_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match body {
+            Some(b) => from_json(&b),
+            None => Err(StoreError::NotFound(format!("轮次 {turn_id}"))),
+        }
+    }
+
+    /// 记下回复、工具调用、提问这类事件。开始和结束一轮、账本、草稿、撤回和冲突
+    /// 由对应的操作自己记，不能从这里补。
+    pub fn append_event(
+        &self,
+        cid: &str,
+        turn_id: Option<&str>,
+        actor: &Actor,
+        body: EventBody,
+    ) -> Result<ChatEvent> {
+        if matches!(
+            body,
+            EventBody::TurnStarted { .. }
+                | EventBody::TurnFinished { .. }
+                | EventBody::Task { .. }
+                | EventBody::Write { .. }
+                | EventBody::Reverted { .. }
+                | EventBody::Conflict { .. }
+        ) {
+            return Err(StoreError::Invalid("这类事件只能由对应的操作记录".into()));
+        }
+        self.conversation(cid)?;
+        check_turn(&self.db, cid, turn_id)?;
+        push_event(&self.db, cid, turn_id, actor, body)
+    }
+
+    /// 序号在 `after` 之后的事件，事件流断线后按它续接。
+    pub fn events(&self, cid: &str, after: u64) -> Result<Vec<ChatEvent>> {
+        self.conversation(cid)?;
+        list(
+            &self.db,
+            "SELECT body FROM events WHERE conversation_id = ?1 AND seq > ?2 ORDER BY seq",
+            params![cid, sql_int(after)?],
+        )
+    }
+
+    pub fn tasks(&self, cid: &str) -> Result<Vec<LedgerTask>> {
+        self.conversation(cid)?;
+        list(
+            &self.db,
+            "SELECT body FROM ledger_tasks WHERE conversation_id = ?1 ORDER BY ord",
+            [cid],
+        )
+    }
+
+    /// 往账本加一项。依赖须是本对话已有的任务，工序须在对话所属项目的路线里。
+    pub fn add_task(
+        &mut self,
+        cid: &str,
+        turn_id: Option<&str>,
+        actor: &Actor,
+        task: NewTask,
+    ) -> Result<LedgerTask> {
+        let conversation = self.conversation(cid)?;
+        check_turn(&self.db, cid, turn_id)?;
+        let title = required(&task.title, "任务名称")?;
+        let done_when = required(&task.done_when, "完成标准")?;
+        let existing = self.tasks(cid)?;
+        if let Some(missing) = task
+            .depends_on
+            .iter()
+            .find(|d| !existing.iter().any(|t| t.id == **d))
+        {
+            return Err(StoreError::Invalid(format!(
+                "依赖的任务 {missing} 不在本对话的账本里"
+            )));
+        }
+        if !task.operation_ids.is_empty() {
+            let Some(pid) = &conversation.project_id else {
+                return Err(StoreError::Invalid("对话还没归到项目，不能指定工序".into()));
+            };
+            let project = self.project(pid)?;
+            if let Some(missing) = task
+                .operation_ids
+                .iter()
+                .find(|o| !project.route.iter().any(|op| op.id == **o))
+            {
+                return Err(StoreError::Invalid(format!(
+                    "工序 {missing} 不在项目 {pid} 的路线里"
+                )));
+            }
+        }
+        let ord = count_u32(existing.len())?;
+        let entry = LedgerTask {
+            id: format!("t{}", ord + 1),
+            conversation_id: cid.to_owned(),
+            title,
+            done_when,
+            depends_on: task.depends_on,
+            state: TaskState::Todo,
+            rework: 0,
+            operation_ids: task.operation_ids,
+            job_id: None,
+        };
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO ledger_tasks (conversation_id, id, ord, body) VALUES (?1, ?2, ?3, ?4)",
+            params![cid, entry.id, ord, to_json(&entry)?],
+        )?;
+        push_event(
+            &tx,
+            cid,
+            turn_id,
+            actor,
+            EventBody::Task {
+                task: entry.clone(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    /// 推进账本项的状态。核验不过时返工，返工满上限仍不过就卡住。
+    pub fn update_task(
+        &mut self,
+        cid: &str,
+        task_id: &str,
+        turn_id: Option<&str>,
+        actor: &Actor,
+        change: TaskChange,
+    ) -> Result<LedgerTask> {
+        let tasks = self.tasks(cid)?;
+        check_turn(&self.db, cid, turn_id)?;
+        let Some(mut task) = tasks.iter().find(|t| t.id == task_id).cloned() else {
+            return Err(StoreError::NotFound(format!("任务 {task_id}")));
+        };
+        let mut rework = task.rework;
+        let next = match (&task.state, &change) {
+            (TaskState::Todo, TaskChange::Start) => {
+                if let Some(wait) = task.depends_on.iter().find(|d| {
+                    !tasks
+                        .iter()
+                        .any(|t| t.id == **d && t.state == TaskState::Done)
+                }) {
+                    return Err(StoreError::Conflict(format!("要等任务 {wait} 完成")));
+                }
+                TaskState::InProgress
+            }
+            (TaskState::InProgress, TaskChange::Submit) => TaskState::Verifying,
+            (TaskState::Verifying, TaskChange::Pass) => {
+                if !matches!(actor, Actor::Studio) {
+                    return Err(StoreError::Invalid("核验通过只能由应用判定".into()));
+                }
+                TaskState::Done
+            }
+            (TaskState::Verifying, TaskChange::Fail { reason }) => {
+                let reason = required(reason, "返工原因")?;
+                if rework >= CHAT_LIMITS.max_rework {
+                    TaskState::Blocked {
+                        reason: format!("返工 {} 轮仍未通过：{reason}", CHAT_LIMITS.max_rework),
+                    }
+                } else {
+                    rework += 1;
+                    TaskState::InProgress
+                }
+            }
+            (TaskState::InProgress, TaskChange::Await { question_id }) => {
+                TaskState::AwaitingAnswer {
+                    question_id: required(question_id, "问题编号")?,
+                }
+            }
+            (TaskState::AwaitingAnswer { .. }, TaskChange::Resume) => TaskState::InProgress,
+            (TaskState::Done | TaskState::Cancelled, TaskChange::Cancel) => {
+                return Err(refuse(&task, &change));
+            }
+            (_, TaskChange::Cancel) => TaskState::Cancelled,
+            (
+                TaskState::Done | TaskState::Blocked { .. } | TaskState::Cancelled,
+                TaskChange::Reopen,
+            ) => {
+                rework = 0;
+                TaskState::Todo
+            }
+            _ => return Err(refuse(&task, &change)),
+        };
+        task.state = next;
+        task.rework = rework;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE ledger_tasks SET body = ?3 WHERE conversation_id = ?1 AND id = ?2",
+            params![cid, task.id, to_json(&task)?],
+        )?;
+        push_event(
+            &tx,
+            cid,
+            turn_id,
+            actor,
+            EventBody::Task { task: task.clone() },
+        )?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Agent 在运行中的一轮里写一页的若干格，都存成草稿。页面已不是 `base_version`
+    /// 时拒绝并在对话里记一条冲突；值没变的格不记。
+    pub fn write_drafts(
+        &mut self,
+        id: &str,
+        page_id: &str,
+        turn_id: &str,
+        actor: &Actor,
+        base_version: u64,
+        cells: Vec<DraftCell>,
+    ) -> Result<Vec<PageWrite>> {
+        let turn = self.turn(turn_id)?;
+        if turn.outcome.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "第 {} 轮已经结束，不能再写",
+                turn.seq
+            )));
+        }
+        let cid = turn.conversation_id;
+        if self.conversation(&cid)?.project_id.as_deref() != Some(id) {
+            return Err(StoreError::Invalid(format!("对话 {cid} 没有归到项目 {id}")));
+        }
+        if cells.is_empty() {
+            return Err(StoreError::Invalid("没有要写的格".into()));
+        }
+        for cell in &cells {
+            required(&cell.rationale, "写入理由")?;
+            if needs_source(&cell.target)
+                && (cell.sources.is_empty()
+                    || cell.sources.iter().any(|s| s.reference.trim().is_empty()))
+            {
+                return Err(StoreError::Invalid("改数量或工艺参数要附出处".into()));
+            }
+        }
+        let current = self.versioned_page(id, page_id)?;
+        if current.version != base_version {
+            let err = page_conflict(&self.db, id, page_id)?;
+            if let StoreError::PageConflict(c) = &err {
+                push_event(
+                    &self.db,
+                    &cid,
+                    Some(turn_id),
+                    &Actor::Studio,
+                    EventBody::Conflict {
+                        page_id: page_id.to_owned(),
+                        by: c.by.clone(),
+                    },
+                )?;
+            }
+            return Err(err);
+        }
+        let mut page = current.page;
+        let f = self.formats(&page)?;
+        let at = now()?;
+        let mut writes = Vec::new();
+        for cell in cells {
+            let Some(before) = field_value(&page, &cell.target, &f) else {
+                return Err(StoreError::Invalid("这个位置不能用文字修改".into()));
+            };
+            apply_value(&mut page, &cell.target, &cell.after, &f)
+                .map_err(|e| StoreError::Invalid(format!("无法写入：{e}")))?;
+            let after = field_value(&page, &cell.target, &f).unwrap_or_default();
+            if after == before {
+                continue;
+            }
+            writes.push(PageWrite {
+                id: String::new(),
+                project_id: id.to_owned(),
+                page_id: page_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                actor: actor.clone(),
+                target: cell.target,
+                before,
+                after,
+                rationale: cell.rationale.trim().to_owned(),
+                sources: cell.sources,
+                base_version,
+                at: at.clone(),
+                state: WriteState::Draft,
+            });
+        }
+        if writes.is_empty() {
+            return Ok(writes);
+        }
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM page_writes WHERE project_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let mut project = self.project(id)?;
+        mark_operation_edited(&mut project, &page.operation_id);
+        let tx = self.db.transaction()?;
+        save_page(&tx, id, &page, actor, Some(turn_id), Some(base_version))?;
+        save_project(&tx, &project)?;
+        for (n, w) in (uint(count)? + 1..).zip(writes.iter_mut()) {
+            w.id = format!("W{n}");
+            tx.execute(
+                "INSERT INTO page_writes (project_id, id, page_id, turn_id, state, body)
+                 VALUES (?1, ?2, ?3, ?4, 'draft', ?5)",
+                params![id, w.id, w.page_id, w.turn_id, to_json(w)?],
+            )?;
+            push_event(
+                &tx,
+                &cid,
+                Some(turn_id),
+                actor,
+                EventBody::Write { write: w.clone() },
+            )?;
+        }
+        tx.commit()?;
+        Ok(writes)
+    }
+
+    /// 一页上还没确认的草稿，按写入先后。
+    pub fn page_drafts(&self, id: &str, page_id: &str) -> Result<Vec<PageWrite>> {
+        self.page(id, page_id)?;
+        list(
+            &self.db,
+            "SELECT body FROM page_writes
+             WHERE project_id = ?1 AND page_id = ?2 AND state = 'draft' ORDER BY rowid",
+            [id, page_id],
+        )
+    }
+
+    /// 撤回一轮里还没确认的草稿。被别人改过的格保留现值。
+    pub fn revert_turn(&mut self, turn_id: &str, by: &str) -> Result<Vec<PageWrite>> {
+        let by = required(by, "撤回人姓名")?;
+        let turn = self.turn(turn_id)?;
+        if turn.outcome.is_none() {
+            return Err(StoreError::Conflict(format!(
+                "第 {} 轮还在运行，先停止再撤回",
+                turn.seq
+            )));
+        }
+        let writes: Vec<PageWrite> = list(
+            &self.db,
+            "SELECT body FROM page_writes WHERE turn_id = ?1 AND state = 'draft' ORDER BY rowid",
+            [turn_id],
+        )?;
+        let Some(project_id) = writes.first().map(|w| w.project_id.clone()) else {
+            return Err(StoreError::Conflict("这一轮没有待确认的草稿可撤回".into()));
+        };
+        self.revert_writes(&project_id, writes, &by)
+    }
+
+    /// 撤回一页上全部还没确认的草稿。
+    pub fn revert_page_drafts(
+        &mut self,
+        id: &str,
+        page_id: &str,
+        by: &str,
+    ) -> Result<Vec<PageWrite>> {
+        let by = required(by, "撤回人姓名")?;
+        let writes = self.page_drafts(id, page_id)?;
+        if writes.is_empty() {
+            return Err(StoreError::Conflict("这一页没有待确认的草稿".into()));
+        }
+        self.revert_writes(id, writes, &by)
+    }
+
+    /// 确认一页上的草稿，每格记一条带确认人的改动依据。确认前那格又被改过的草稿
+    /// 不再成立，改记为撤回。
+    pub fn confirm_page_drafts(
+        &mut self,
+        id: &str,
+        page_id: &str,
+        by: &str,
+    ) -> Result<Vec<PageWrite>> {
+        let by = required(by, "确认人姓名")?;
+        let drafts = self.page_drafts(id, page_id)?;
+        if drafts.is_empty() {
+            return Err(StoreError::Conflict("这一页没有待确认的草稿".into()));
+        }
+        let mut page = self.page(id, page_id)?;
+        let f = self.formats(&page)?;
+        let next = self.latest_revision(id)?.map_or(1, |r| r.number + 1);
+        let at = now()?;
+        let turns = self.write_turns(&drafts)?;
+        let mut groups: Vec<Vec<PageWrite>> = Vec::new();
+        for w in drafts {
+            match groups
+                .iter_mut()
+                .find(|g| g.first().is_some_and(|x| x.target == w.target))
+            {
+                Some(group) => group.push(w),
+                None => groups.push(vec![w]),
+            }
+        }
+        let mut confirmed = false;
+        let mut out = Vec::new();
+        for mut group in groups {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                continue;
+            };
+            let holds =
+                field_value(&page, &last.target, &f).as_deref() == Some(last.after.as_str());
+            if holds {
+                let ids: Vec<&str> = group.iter().map(|w| w.id.as_str()).collect();
+                page.overrides.push(FieldOverride {
+                    field: last.target.clone(),
+                    before: first.before.clone(),
+                    after: last.after.clone(),
+                    basis: Source {
+                        kind: SourceKind::Engineer,
+                        reference: by.clone(),
+                        note: Some(format!(
+                            "确认 Agent 草稿 {}：{}",
+                            ids.join("、"),
+                            last.rationale
+                        )),
+                    },
+                    revision: next,
+                });
+                confirmed = true;
+            }
+            let state = if holds {
+                WriteState::Confirmed {
+                    by: by.clone(),
+                    at: at.clone(),
+                }
+            } else {
+                WriteState::Reverted {
+                    by: by.clone(),
+                    at: at.clone(),
+                }
+            };
+            for w in &mut group {
+                w.state = state.clone();
+            }
+            out.extend(group);
+        }
+        let writer = Actor::Engineer {
+            name: Some(by.clone()),
+        };
+        let tx = self.db.transaction()?;
+        if confirmed {
+            save_page(&tx, id, &page, &writer, None, None)?;
+        }
+        for (turn_id, cid) in &turns {
+            for w in out.iter().filter(|w| w.turn_id == *turn_id) {
+                update_write(&tx, w)?;
+                push_event(
+                    &tx,
+                    cid,
+                    None,
+                    &writer,
+                    EventBody::Write { write: w.clone() },
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// 草稿所在的轮次和对话，按首次出现的顺序。
+    fn write_turns(&self, writes: &[PageWrite]) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for w in writes {
+            if !out.iter().any(|(t, _)| *t == w.turn_id) {
+                out.push((w.turn_id.clone(), self.turn(&w.turn_id)?.conversation_id));
+            }
+        }
+        Ok(out)
+    }
+
+    fn revert_writes(
+        &mut self,
+        id: &str,
+        mut writes: Vec<PageWrite>,
+        by: &str,
+    ) -> Result<Vec<PageWrite>> {
+        let writer = Actor::Engineer {
+            name: Some(by.to_owned()),
+        };
+        let turns = self.write_turns(&writes)?;
+        let mut project = self.project(id)?;
+        let mut page_ids: Vec<String> = Vec::new();
+        for w in &writes {
+            if !page_ids.contains(&w.page_id) {
+                page_ids.push(w.page_id.clone());
+            }
+        }
+        let mut pages = Vec::new();
+        for page_id in &page_ids {
+            let mut page = self.page(id, page_id)?;
+            let f = self.formats(&page)?;
+            let mut changed = false;
+            // 倒着撤，同一格写过多次时才能逐次回到最初的值。
+            for w in writes.iter().rev().filter(|w| w.page_id == *page_id) {
+                if field_value(&page, &w.target, &f).as_deref() == Some(w.after.as_str()) {
+                    apply_value(&mut page, &w.target, &w.before, &f)?;
+                    changed = true;
+                }
+            }
+            if changed {
+                mark_operation_edited(&mut project, &page.operation_id);
+                pages.push(page);
+            }
+        }
+        let at = now()?;
+        for w in &mut writes {
+            w.state = WriteState::Reverted {
+                by: by.to_owned(),
+                at: at.clone(),
+            };
+        }
+        let tx = self.db.transaction()?;
+        for page in &pages {
+            save_page(&tx, id, page, &writer, None, None)?;
+        }
+        if !pages.is_empty() {
+            save_project(&tx, &project)?;
+        }
+        for (turn_id, cid) in &turns {
+            let own: Vec<&PageWrite> = writes.iter().filter(|w| w.turn_id == *turn_id).collect();
+            for w in &own {
+                update_write(&tx, w)?;
+                push_event(
+                    &tx,
+                    cid,
+                    None,
+                    &writer,
+                    EventBody::Write {
+                        write: (*w).clone(),
+                    },
+                )?;
+            }
+            push_event(
+                &tx,
+                cid,
+                None,
+                &writer,
+                EventBody::Reverted {
+                    turn_id: turn_id.clone(),
+                    cells: distinct_cells(own.iter().copied())?,
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(writes)
+    }
+}

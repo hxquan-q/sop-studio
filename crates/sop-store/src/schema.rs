@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -77,6 +77,51 @@ CREATE TABLE IF NOT EXISTS agent_turns (
     body TEXT NOT NULL,
     PRIMARY KEY (project_id, id)
 );
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    body TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turns (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    seq INTEGER NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    body TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, seq)
+);
+CREATE TABLE IF NOT EXISTS events (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    seq INTEGER NOT NULL,
+    turn_id TEXT,
+    body TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, seq)
+);
+CREATE TABLE IF NOT EXISTS ledger_tasks (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    id TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, id)
+);
+CREATE TABLE IF NOT EXISTS page_writes (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX IF NOT EXISTS page_writes_turn ON page_writes (turn_id);
+CREATE INDEX IF NOT EXISTS page_writes_page ON page_writes (project_id, page_id);
+";
+
+/// v4 给页面加版本号和最后写入者，对话写入靠它发现并发修改。
+const PAGE_VERSION: &str = "
+ALTER TABLE pages ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE pages ADD COLUMN writer TEXT;
+ALTER TABLE pages ADD COLUMN writer_turn TEXT;
 ";
 
 /// 建表并核对库版本。
@@ -88,23 +133,28 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
             r.get(0)
         })
         .optional()?;
-    // v2 加导入归属停用标记；v3 只新增 agent_turns 表，已由上面的建表语句补齐。
-    match found.as_deref() {
-        None | Some("1") => {
-            let tx = db.unchecked_transaction()?;
-            tx.execute_batch(
-                "ALTER TABLE projects ADD COLUMN ingest_superseded INTEGER NOT NULL DEFAULT 0;",
-            )?;
-            set_version(&tx)?;
-            tx.commit()?;
-            Ok(())
+    // v2 加导入归属停用标记；v3 新增 agent_turns 表；v4 新增对话各表并给页面加版本。
+    // 新增的表已由上面的建表语句补齐，这里只补旧表的列。
+    let needs_ingest_column = match found.as_deref() {
+        None | Some("1") => true,
+        Some("2") | Some("3") => false,
+        Some(VERSION) => return Ok(()),
+        Some(other) => {
+            return Err(StoreError::Invalid(format!(
+                "数据库结构版本是 {other}，本程序只认 {VERSION}"
+            )));
         }
-        Some("2") => set_version(db),
-        Some(VERSION) => Ok(()),
-        Some(other) => Err(StoreError::Invalid(format!(
-            "数据库结构版本是 {other}，本程序只认 {VERSION}"
-        ))),
+    };
+    let tx = db.unchecked_transaction()?;
+    if needs_ingest_column {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN ingest_superseded INTEGER NOT NULL DEFAULT 0;",
+        )?;
     }
+    tx.execute_batch(PAGE_VERSION)?;
+    set_version(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn set_version(db: &Connection) -> Result<()> {

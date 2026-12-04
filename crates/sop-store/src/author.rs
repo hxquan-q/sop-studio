@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use sop_model::{
-    FieldOverride, FieldRef, HeaderField, MaterialLine, MaterialRole, OperationKind, Page,
+    Actor, FieldOverride, FieldRef, HeaderField, MaterialLine, MaterialRole, OperationKind, Page,
     Parameter, Project, Quantity, Source, SourceKind, TextSection, WorkState,
 };
 use ts_rs::TS;
@@ -15,9 +15,12 @@ use crate::store::{Store, save_page, save_project};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct RecipeUpdate {
     pub by: String,
+    /// 编辑时读到的页面版本；页面已被别人改过时拒绝保存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_version: Option<u64>,
     /// 工序类别、防护和步骤的依据，如已受控文件的名称与工作表。
     pub basis: String,
     pub kind: OperationKind,
@@ -55,9 +58,13 @@ pub enum RecipeMaterial {
 
 impl Store {
     pub fn save_recipe(&mut self, id: &str, page_id: &str, update: RecipeUpdate) -> Result<Page> {
+        let writer = Actor::Engineer {
+            name: Some(update.by.trim().to_owned()),
+        };
+        let base = update.base_version;
         let (project, page) = self.prepare_recipe(id, page_id, update)?;
         let tx = self.db.transaction()?;
-        save_page(&tx, id, &page)?;
+        save_page(&tx, id, &page, &writer, None, base)?;
         save_project(&tx, &project)?;
         tx.commit()?;
         Ok(page)
