@@ -1,5 +1,7 @@
 //! 对话运行时：用假 Rebon 走一轮的推进、插话、立即插话、停止、出错、防空转、
 //! 派子 Agent、主 Agent 进程的复用、换模型重启和空闲回收，以及重启应用时收尾未结束的轮次。
+//! 再经 `/api` 走模型服务设置和测试连接、新建对话和事件流、回答提问、确认计划，
+//! 以及没启用运行时的情形。
 //!
 //! 运行：`cargo test -p sop-server --test chat`
 
@@ -12,8 +14,12 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::StatusCode;
-use serde_json::json;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::routing::get;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_model::{
     Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page, Project,
@@ -24,6 +30,7 @@ use sop_store::{NewTask, Store};
 use support::{layout, page, tools};
 use tempfile::TempDir;
 use tokio::time::Instant;
+use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -185,6 +192,130 @@ impl Harness {
     fn events(&self) -> Result<Vec<ChatEvent>, Box<dyn Error>> {
         Ok(self.side.events(&self.cid, 0)?)
     }
+
+    /// 经 `/api` 发一个请求，返回状态码和 JSON 答复（没有正文时为 null）。
+    async fn http(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), Box<dyn Error>> {
+        call(&self.state.router(), method, uri, body).await
+    }
+
+    fn task(&mut self, title: &str) -> Result<String, Box<dyn Error>> {
+        let task = self.side.add_task(
+            &self.cid,
+            None,
+            &Actor::Engineer { name: None },
+            NewTask {
+                title: title.into(),
+                done_when: "用量与 BOM 一致".into(),
+                step: FlowStep::Draft,
+                depends_on: Vec::new(),
+                operation_ids: vec!["OP2".into()],
+            },
+        )?;
+        Ok(task.id)
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), Box<dyn Error>> {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:5180")
+        .header(header::CONTENT_TYPE, "application/json");
+    let request = match body {
+        Some(body) => request.body(Body::from(serde_json::to_vec(&body)?))?,
+        None => request.body(Body::empty())?,
+    };
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok((status, json))
+}
+
+/// 读事件流，直到读到的原文里出现 `until`，最多 10 秒。
+async fn stream(
+    app: &Router,
+    uri: &str,
+    last: Option<u64>,
+    until: &str,
+) -> Result<String, Box<dyn Error>> {
+    let mut request = Request::get(uri).header(header::HOST, "127.0.0.1:5180");
+    if let Some(last) = last {
+        request = request.header("last-event-id", last.to_string());
+    }
+    let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !text.contains(until) {
+        let chunk = tokio::time::timeout_at(deadline, body.next())
+            .await
+            .map_err(|_| format!("10 秒内事件流里没有 {until}：{text}"))?
+            .ok_or("事件流提前结束")??;
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    Ok(text)
+}
+
+/// 事件流里各条事件的序号。
+fn ids(text: &str) -> Vec<u64> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("id:"))
+        .filter_map(|id| id.trim().parse().ok())
+        .collect()
+}
+
+/// 假的模型服务：`/v1/models` 认得测试密钥时列两个模型，`/bad/models` 一律拒绝并回显收到的密钥。
+async fn model_service() -> Result<String, Box<dyn Error>> {
+    async fn models(headers: HeaderMap) -> (StatusCode, String) {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth == format!("Bearer {KEY}") {
+            (
+                StatusCode::OK,
+                json!({"data": [{"id": "a"}, {"id": "b"}]}).to_string(),
+            )
+        } else {
+            (StatusCode::UNAUTHORIZED, format!("bad key {auth}"))
+        }
+    }
+    async fn refuse(headers: HeaderMap) -> (StatusCode, String) {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        (StatusCode::UNAUTHORIZED, format!("invalid key: {auth}"))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/bad/models", get(refuse));
+    tokio::spawn(sop_server::serve(listener, app));
+    Ok(url)
+}
+
+fn provider_draft(base_url: &str) -> Value {
+    json!({"id": "local", "name": "本机", "baseUrl": base_url, "models": [
+        {"id": "m", "contextWindow": 128000, "maxOutputTokens": 8192, "vision": false},
+        {"id": "m2", "contextWindow": 64000, "maxOutputTokens": 4096, "vision": false}]})
 }
 
 /// 某类发出者的回复正文，按顺序拼起来。
@@ -303,6 +434,26 @@ async fn stop_ends_the_turn() -> TestResult {
 }
 
 #[tokio::test]
+async fn stop_also_ends_what_an_undelivered_steer_would_start() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    // `!sleep` 不收插话，插话停在 Rebon 里；这一段停下时 Rebon 会拿它另起一段。
+    let turn = h.send("!say 开始\n!sleep 5000").await?;
+    h.until("开始", said("开始")).await?;
+    let same = h.send("!hang").await?;
+    assert_eq!(same.id, turn.id);
+    api(h.state.stop_turn(&h.cid).await)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Stopped);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.fake.active() > 0 {
+        if Instant::now() > deadline {
+            return Err("停止后 Rebon 还在跑没送达的插话另起的一段".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_error_fails_the_turn_with_its_message() -> TestResult {
     let h = harness(LONG, LONG).await?;
     // 有的网关会在报错里回显密钥。
@@ -382,19 +533,8 @@ async fn silence_pauses_and_stop_ends() -> TestResult {
 #[tokio::test]
 async fn dispatched_sub_agent_reports_back() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
-    let task = h.side.add_task(
-        &h.cid,
-        None,
-        &Actor::Engineer { name: None },
-        NewTask {
-            title: "补齐用量".into(),
-            done_when: "用量与 BOM 一致".into(),
-            step: FlowStep::Draft,
-            depends_on: Vec::new(),
-            operation_ids: vec!["OP2".into()],
-        },
-    )?;
-    let args = json!({"taskId": task.id, "scope": "draft", "operationIds": ["OP2"],
+    let task = h.task("补齐用量")?;
+    let args = json!({"taskId": task, "scope": "draft", "operationIds": ["OP2"],
                       "brief": "!say 起草完了"});
     let turn = h.send(&format!("!tool dispatch {args}")).await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
@@ -475,5 +615,260 @@ fn restart_fails_unfinished_turns() -> TestResult {
         side.turn(&turn.id)?.outcome,
         Some(TurnOutcome::Failed { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_hide_the_key_and_test_the_connection() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let (status, settings) = h.http(Method::GET, "/api/chat/settings", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["providers"][0]["keySet"], true);
+    assert!(!settings.to_string().contains(KEY), "密钥进了设置答复");
+
+    // 改接口地址不填密钥，沿用已保存的。
+    let service = model_service().await?;
+    let draft = provider_draft(&format!("{service}/v1"));
+    let (status, settings) = h
+        .http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["providers"][0]["keySet"], true);
+    let (status, test) = h
+        .http(Method::POST, "/api/chat/providers/local/test", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&test["kind"], &test["models"]),
+        (&json!("ok"), &json!(2)),
+        "{test}"
+    );
+    let (_, settings) = h.http(Method::GET, "/api/chat/settings", None).await?;
+    assert_eq!(settings["providers"][0]["lastTest"], test);
+
+    // 服务拒绝时写明原因，回显的密钥换成 ***。
+    let draft = provider_draft(&format!("{service}/bad"));
+    h.http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    let (_, test) = h
+        .http(Method::POST, "/api/chat/providers/local/test", None)
+        .await?;
+    let message = test["message"]
+        .as_str()
+        .ok_or(format!("没有失败原因：{test}"))?;
+    assert!(
+        message.starts_with("401") && message.contains("***"),
+        "{message}"
+    );
+    assert!(!message.contains(KEY), "密钥进了测试结果");
+
+    let (status, _) = h
+        .http(Method::POST, "/api/chat/providers/missing/test", None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let wrong = json!({"defaultModel": {"providerId": "local", "model": "nope"}});
+    let (status, _) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(wrong))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let patch = json!({"defaultModel": {"providerId": "local", "model": "m2"}, "subAgents": 2});
+    let (status, settings) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["subAgents"], 2);
+    let (_, created) = h
+        .http(Method::POST, "/api/conversations", Some(json!({})))
+        .await?;
+    assert_eq!(created["model"]["model"], "m2", "新对话用默认模型");
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_over_http_streams_its_events() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let (status, created) = h
+        .http(Method::POST, "/api/conversations", Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    // 没设默认模型时用第一个填了密钥的服务的第一个模型。
+    assert_eq!(
+        created["model"],
+        json!({"providerId": "local", "model": "m"})
+    );
+    assert_eq!(
+        (&created["title"], &created["mode"]),
+        (&json!("新对话"), &json!("dispatch"))
+    );
+    let cid = created["id"].as_str().ok_or("新对话没有编号")?;
+
+    let send = json!({"message": {"text": "!say 你好", "mentions": [], "attachments": []},
+                      "mode": "dispatch", "model": {"providerId": "local", "model": "m"}});
+    let (status, turn) = h
+        .http(
+            Method::POST,
+            &format!("/api/conversations/{cid}/messages"),
+            Some(send),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let tid = turn["id"].as_str().ok_or("没有轮次编号")?;
+
+    let app = h.state.router();
+    let feed = format!("/api/conversations/{cid}/events");
+    let text = stream(&app, &feed, None, "\"turnFinished\"").await?;
+    assert!(text.contains("你好"), "{text}");
+    let seen = ids(&text);
+    assert_eq!(seen.first(), Some(&1));
+    assert!(seen.windows(2).all(|w| w[1] == w[0] + 1), "{seen:?}");
+    // 断线重连按 Last-Event-ID 续接，不重发已收到的。
+    let last = seen.last().copied().ok_or("事件流里没有序号")?;
+    let again = stream(&app, &feed, Some(last - 1), "\"turnFinished\"").await?;
+    assert_eq!(ids(&again), [last]);
+
+    let (_, view) = h
+        .http(Method::GET, &format!("/api/conversations/{cid}"), None)
+        .await?;
+    assert_eq!(view["turns"].as_array().map(Vec::len), Some(1));
+    assert_eq!(view["turns"][0]["outcome"]["kind"], "completed");
+    let (_, writes) = h
+        .http(Method::GET, &format!("/api/turns/{tid}/writes"), None)
+        .await?;
+    assert_eq!(writes, json!([]));
+    let (status, _) = h
+        .http(
+            Method::POST,
+            &format!("/api/turns/{tid}/revert"),
+            Some(json!({"by": "张工"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "没有草稿可撤回");
+
+    let rename = json!({"title": "核对用量"});
+    let (_, renamed) = h
+        .http(
+            Method::PATCH,
+            &format!("/api/conversations/{cid}"),
+            Some(rename),
+        )
+        .await?;
+    assert_eq!(renamed["title"], "核对用量");
+    let (_, list) = h.http(Method::GET, "/api/conversations", None).await?;
+    assert!(
+        list.as_array()
+            .is_some_and(|l| l.iter().any(|c| c["id"] == cid))
+    );
+    let (status, _) = h
+        .http(Method::GET, "/api/conversations/missing/events", None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn answer_goes_to_the_agent_as_the_next_message() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let ask = json!({"question": "用哪种螺钉", "options": [{"label": "M3"}, {"label": "M4"}]});
+    let turn = h.send(&format!("!tool ask {ask}")).await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let qid = h
+        .events()?
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::Ask { question_id, .. } => Some(question_id.clone()),
+            _ => None,
+        })
+        .ok_or("没有记下提问")?;
+
+    let uri = format!("/api/conversations/{}/questions/{qid}/answer", h.cid);
+    let wrong = json!({"answer": {"kind": "choice", "index": 5}});
+    let (status, _) = h.http(Method::POST, &uri, Some(wrong)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, next) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({"answer": {"kind": "choice", "index": 1}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["seq"], 2);
+    let next: Turn = serde_json::from_value(next)?;
+    assert_eq!(h.outcome(&next).await?, TurnOutcome::Completed);
+    let events = h.events()?;
+    assert!(events.iter().any(|e| matches!(
+        &e.body, EventBody::Answer { question_id, .. } if *question_id == qid
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.body, EventBody::TurnStarted { message, .. } if message.text.contains("选「M4」")
+    )));
+
+    let (status, _) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({"answer": {"kind": "skipped"}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "同一问题不能答两次");
+    Ok(())
+}
+
+#[tokio::test]
+async fn approving_the_plan_starts_the_work() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let approve = format!("/api/conversations/{}/plan/approve", h.cid);
+    let (status, _) = h.http(Method::POST, &approve, None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "没交计划也能确认");
+
+    let task = h.task("补齐用量")?;
+    let plan = json!({"taskIds": [task]});
+    let turn = api(h
+        .state
+        .send_message(
+            &h.cid,
+            message(&format!("!tool propose_plan {plan}")),
+            ChatMode::Plan,
+            model("m"),
+            false,
+        )
+        .await)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let (status, next) = h.http(Method::POST, &approve, None).await?;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["mode"], "plan");
+    let next: Turn = serde_json::from_value(next)?;
+    assert_eq!(h.outcome(&next).await?, TurnOutcome::Completed);
+    assert!(
+        h.events()?
+            .iter()
+            .any(|e| e.body == EventBody::PlanApproved)
+    );
+
+    let (status, _) = h.http(Method::POST, &approve, None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "同一份计划不能确认两次");
+
+    let cancel = format!("/api/conversations/{}/tasks/{task}/cancel", h.cid);
+    let (status, cancelled) = h.http(Method::POST, &cancel, None).await?;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["state"]["kind"], "cancelled");
+    let (status, _) = h.http(Method::POST, &cancel, None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "已取消的任务不能再取消");
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_the_runtime_only_chat_says_unavailable() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = Store::open(dir.path().join("data"))?;
+    let app = AppState::new(store, None, None, None)?.router();
+    let (status, body) = call(&app, Method::GET, "/api/chat/settings", None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, _) = call(&app, Method::POST, "/api/conversations", Some(json!({}))).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, list) = call(&app, Method::GET, "/api/conversations", None).await?;
+    assert_eq!((status, list), (StatusCode::OK, json!([])));
+    let (status, _) = call(&app, Method::GET, "/api/projects", None).await?;
+    assert_eq!(status, StatusCode::OK, "其余功能照常");
     Ok(())
 }

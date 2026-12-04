@@ -7,6 +7,7 @@
 //! 配方、不签署、不导出。
 
 mod acp;
+mod connection;
 mod context;
 mod error;
 #[cfg(any(test, feature = "fake"))]
@@ -23,6 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub use connection::test_connection;
 pub use context::{AskContext, HistoryEntry, ImageInput, context};
 pub use error::AgentError;
 pub use lookup::{Fact, Facts, serve_lookup};

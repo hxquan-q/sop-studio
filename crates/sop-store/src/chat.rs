@@ -266,6 +266,23 @@ pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> 
 }
 
 impl Store {
+    /// 把几步对话写入合成一步：`f` 出错时它做过的写入全部撤回。对话的写入方法用保存点，
+    /// 可以在这里面调用；自开事务的其他写入方法不行。
+    pub fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.db.execute_batch("SAVEPOINT atomic")?;
+        match f(self) {
+            Ok(value) => {
+                self.db.execute_batch("RELEASE atomic")?;
+                Ok(value)
+            }
+            Err(e) => {
+                self.db
+                    .execute_batch("ROLLBACK TO atomic; RELEASE atomic")?;
+                Err(e)
+            }
+        }
+    }
+
     /// 新建对话。给了项目时对话直接归到那个项目。
     pub fn create_conversation(
         &self,
@@ -396,7 +413,7 @@ impl Store {
         conversation.mode = mode;
         conversation.model = model.clone();
         conversation.updated_at = at;
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         tx.execute(
             "INSERT INTO turns (conversation_id, seq, id, body) VALUES (?1, ?2, ?3, ?4)",
             params![cid, seq, turn.id, to_json(&turn)?],
@@ -437,7 +454,7 @@ impl Store {
         let cells = distinct_cells(&writes)?;
         turn.finished_at = Some(now()?);
         turn.outcome = Some(outcome.clone());
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         tx.execute(
             "UPDATE turns SET body = ?2 WHERE id = ?1",
             params![turn.id, to_json(&turn)?],
@@ -516,6 +533,16 @@ impl Store {
             }
         }
         Ok((pages, distinct_cells(mine)?))
+    }
+
+    /// 一轮写过的全部格，含已确认和已撤回的，按写入先后。
+    pub fn turn_writes(&self, turn_id: &str) -> Result<Vec<PageWrite>> {
+        self.turn(turn_id)?;
+        list(
+            &self.db,
+            "SELECT body FROM page_writes WHERE turn_id = ?1 ORDER BY rowid",
+            [turn_id],
+        )
     }
 
     pub fn turns(&self, cid: &str) -> Result<Vec<Turn>> {
@@ -637,7 +664,7 @@ impl Store {
             operation_ids: task.operation_ids,
             job_id: None,
         };
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         tx.execute(
             "INSERT INTO ledger_tasks (conversation_id, id, ord, body) VALUES (?1, ?2, ?3, ?4)",
             params![cid, entry.id, ord, to_json(&entry)?],
@@ -720,7 +747,7 @@ impl Store {
         };
         task.state = next;
         task.rework = rework;
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         tx.execute(
             "UPDATE ledger_tasks SET body = ?3 WHERE conversation_id = ?1 AND id = ?2",
             params![cid, task.id, to_json(&task)?],
@@ -952,7 +979,7 @@ impl Store {
         )?;
         let mut project = self.project(id)?;
         mark_operation_edited(&mut project, &page.operation_id);
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         save_page(&tx, id, &page, actor, Some(turn_id), Some(base_version))?;
         save_project(&tx, &project)?;
         for (n, w) in (uint(count)? + 1..).zip(writes.iter_mut()) {
@@ -1095,7 +1122,7 @@ impl Store {
         let writer = Actor::Engineer {
             name: Some(by.clone()),
         };
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         if confirmed {
             save_page(&tx, id, &page, &writer, None, None)?;
         }
@@ -1167,7 +1194,7 @@ impl Store {
                 at: at.clone(),
             };
         }
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         for page in &pages {
             save_page(&tx, id, page, &writer, None, None)?;
         }

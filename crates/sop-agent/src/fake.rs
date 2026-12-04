@@ -4,14 +4,17 @@
 //! - `!tool 短名 {参数}`：调 Studio 工具，先请求许可，放行后经会话挂的 MCP 通道真的调用；
 //! - `!builtin 名称 {参数}`：调 Rebon 自带的工具，只请求许可，放行也不执行；
 //! - `!fail 原因`：本轮以 JSON-RPC 错误结束，相当于模型服务出错；
-//! - `!hang`：一直等到取消，期间不发任何消息；
-//! - `!wait`：等一条插话，回显后继续；或等到取消；
-//! - `!sleep 毫秒`、`!title 标题`、`!compact`；
+//! - `!hang`：一直等到取消，期间只并入插话；
+//! - `!wait`：等一条插话，并入后继续；或等到取消；
+//! - `!sleep 毫秒`：期间不并入插话，取消立即停下；
+//! - `!title 标题`、`!compact`；
 //! - `!exit`：进程退出，不答复这一轮。
 //!
-//! 没有指令时回一句话。插话在指令之间并入，回显为一段正文。
+//! 没有指令时回一句话。和 Rebon 一样，会话同一时间只答一段，后来的提问排队；插话先排着，
+//! 在指令之间和答完前并入，回显 `queued_user_message` 后答一句“收到：…”；一段停下时还没并入的
+//! 插话另起一段来答，那一段没有答复。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -35,9 +38,16 @@ struct Registry {
     allow_lists: Vec<String>,
     loads: usize,
     next_session: u32,
+    /// 各进程正在答的段数。
+    active: usize,
 }
 
 impl FakeLauncher {
+    /// 所有进程里正在答的段数，包括用没并入的插话另起、没人等答复的段。
+    pub fn active(&self) -> usize {
+        lock(&self.registry).active
+    }
+
     /// 每次启动收到的放行工具清单，按启动顺序。
     pub fn allow_lists(&self) -> Vec<String> {
         lock(&self.registry).allow_lists.clone()
@@ -67,6 +77,7 @@ impl Launcher for FakeLauncher {
             registry: self.registry.clone(),
             state: Arc::new(Mutex::new(State::default())),
             exit: Arc::new(Notify::new()),
+            released: Arc::new(Notify::new()),
         };
         tokio::spawn(fake.run(their_read));
         Ok(Launched {
@@ -92,20 +103,27 @@ async fn pump(mut writer: impl AsyncWrite + Unpin, mut queue: mpsc::UnboundedRec
 
 enum Signal {
     Cancel,
-    Steer(String),
+    /// 有插话排进来了。
+    Steered,
 }
+
+type Signals = mpsc::UnboundedReceiver<Signal>;
 
 #[derive(Default)]
 struct State {
     /// 会话挂的 MCP 地址和令牌。
     mcp: Option<(String, String)>,
     session: String,
-    /// 正在进行的一轮收取消和插话的通道。
-    running: Option<mpsc::UnboundedSender<Signal>>,
+    /// 正在答的一段：编号，和它收取消、插话提醒的通道。
+    running: Option<(u64, mpsc::UnboundedSender<Signal>)>,
+    /// 回过 `injected`、还没并入的插话。
+    steers: VecDeque<String>,
     /// 我方发给客户端、等答复的请求。
     replies: HashMap<u64, oneshot::Sender<Value>>,
     next_id: u64,
     next_call: u32,
+    next_turn: u64,
+    next_steer: u64,
 }
 
 #[derive(Clone)]
@@ -114,6 +132,8 @@ struct Fake {
     registry: Arc<Mutex<Registry>>,
     state: Arc<Mutex<State>>,
     exit: Arc<Notify>,
+    /// 一段答完、会话空出来了。
+    released: Arc<Notify>,
 }
 
 enum Done {
@@ -205,26 +225,34 @@ impl Fake {
                 }
             }
             "session/prompt" => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                lock(&self.state).running = Some(tx);
                 let text = blocks_text(&params["prompt"]);
-                tokio::spawn(self.clone().turn(id, text, rx));
+                tokio::spawn(self.clone().queued(id, text));
             }
             "session/cancel" => {
-                if let Some(running) = &lock(&self.state).running {
+                if let Some((_, running)) = &lock(&self.state).running {
                     let _ = running.send(Signal::Cancel);
                 }
             }
             "_session/steering" => {
                 let text = blocks_text(&params["prompt"]);
-                let injected = lock(&self.state)
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.send(Signal::Steer(text)).is_ok());
-                let outcome = if injected {
-                    "injected"
-                } else {
-                    "startedNewTurn"
+                let started = {
+                    let mut state = lock(&self.state);
+                    match state.running.as_ref().map(|(_, r)| r.clone()) {
+                        Some(running) => {
+                            state.steers.push_back(text.clone());
+                            let _ = running.send(Signal::Steered);
+                            None
+                        }
+                        None => Some(self.take_slot(&mut state)),
+                    }
+                };
+                let outcome = match started {
+                    None => "injected",
+                    // 没有在答的一段：这条插话另起一段，没有答复。
+                    Some((turn, signals)) => {
+                        self.spawn_turn(turn, None, text, signals);
+                        "startedNewTurn"
+                    }
                 };
                 self.reply(&id, json!({"outcome": outcome}));
             }
@@ -246,31 +274,121 @@ impl Fake {
         state.mcp = server["url"].as_str().map(|url| (url.to_owned(), token));
     }
 
-    async fn turn(self, id: Value, text: String, mut signals: mpsc::UnboundedReceiver<Signal>) {
+    /// 占住会话；已有在答的一段时返回 `None`。
+    fn occupy(&self) -> Option<(u64, Signals)> {
+        let mut state = lock(&self.state);
+        if state.running.is_some() {
+            return None;
+        }
+        Some(self.take_slot(&mut state))
+    }
+
+    /// 在空着的会话上开一段。
+    fn take_slot(&self, state: &mut State) -> (u64, Signals) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        state.next_turn += 1;
+        state.running = Some((state.next_turn, tx));
+        lock(&self.registry).active += 1;
+        (state.next_turn, rx)
+    }
+
+    /// 提问排在正在答的一段之后。
+    async fn queued(self, id: Value, text: String) {
+        let (turn, signals) = loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            // 先登记再查，查完到等之间空出来也不会错过。
+            released.as_mut().enable();
+            if let Some(slot) = self.occupy() {
+                break slot;
+            }
+            released.await;
+        };
+        self.spawn_turn(turn, Some(id), text, signals);
+    }
+
+    fn spawn_turn(&self, turn: u64, id: Option<Value>, text: String, signals: Signals) {
+        tokio::spawn(self.clone().turn(turn, id, text, signals));
+    }
+
+    /// 答一段。`id` 为空的段没有答复。
+    async fn turn(self, turn: u64, id: Option<Value>, text: String, mut signals: Signals) {
         let done = self.play(&text, &mut signals).await;
-        lock(&self.state).running = None;
-        match done {
-            Done::Stop(reason) => self.reply(&id, json!({"stopReason": reason})),
-            Done::Fail(message) => self.fail(&id, -32603, &message),
-            Done::Exit => self.exit.notify_one(),
+        let leftover: Vec<String> = {
+            let mut state = lock(&self.state);
+            if state.running.as_ref().is_some_and(|(n, _)| *n == turn) {
+                state.running = None;
+            }
+            if matches!(done, Done::Exit) {
+                Vec::new()
+            } else {
+                state.steers.drain(..).collect()
+            }
+        };
+        {
+            let mut registry = lock(&self.registry);
+            registry.active = registry.active.saturating_sub(1);
+        }
+        // 和 Rebon 一样，先用没并入的插话另起一段，再答复这一段。
+        if !leftover.is_empty()
+            && let Some((next, signals)) = self.occupy()
+        {
+            self.spawn_turn(next, None, leftover.join("\n"), signals);
+        }
+        self.released.notify_waiters();
+        match (done, id) {
+            (Done::Exit, _) => self.exit.notify_one(),
+            (_, None) => {}
+            (Done::Stop(reason), Some(id)) => self.reply(&id, json!({"stopReason": reason})),
+            (Done::Fail(message), Some(id)) => self.fail(&id, -32603, &message),
         }
     }
 
-    async fn play(&self, text: &str, signals: &mut mpsc::UnboundedReceiver<Signal>) -> Done {
+    /// 指令之间：有取消就停下；否则并入排着的插话。返回是否取消了。
+    fn poll(&self, signals: &mut Signals) -> bool {
+        let mut cancelled = false;
+        while let Ok(signal) = signals.try_recv() {
+            cancelled |= matches!(signal, Signal::Cancel);
+        }
+        if !cancelled {
+            self.deliver();
+        }
+        cancelled
+    }
+
+    /// 并入排着的插话：回显后答一句。
+    fn deliver(&self) {
+        let steers: Vec<(u64, String)> = {
+            let mut state = lock(&self.state);
+            let steers: Vec<String> = state.steers.drain(..).collect();
+            steers
+                .into_iter()
+                .map(|text| {
+                    state.next_steer += 1;
+                    (state.next_steer, text)
+                })
+                .collect()
+        };
+        for (n, text) in steers {
+            self.notify(
+                json!({"sessionUpdate": "queued_user_message", "uuid": format!("u-steer-{n:x}"),
+                               "content": [{"type": "text", "text": text}]}),
+            );
+            self.say(&format!("收到：{text}"));
+        }
+    }
+
+    async fn play(&self, text: &str, signals: &mut Signals) -> Done {
         let directives: Vec<&str> = text
             .lines()
             .filter_map(|l| l.trim().strip_prefix('!'))
             .collect();
         if directives.is_empty() {
             self.say("好的。");
-            return Done::Stop("end_turn");
         }
         for directive in directives {
-            while let Ok(signal) = signals.try_recv() {
-                match signal {
-                    Signal::Cancel => return Done::Stop("cancelled"),
-                    Signal::Steer(text) => self.say(&format!("收到：{text}")),
-                }
+            if self.poll(signals) {
+                return Done::Stop("cancelled");
             }
             let (verb, rest) = directive.split_once(' ').unwrap_or((directive, ""));
             match verb {
@@ -285,23 +403,34 @@ impl Fake {
                 }
                 "sleep" => {
                     let ms = rest.trim().parse().unwrap_or(0);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+                    loop {
+                        match tokio::time::timeout_at(until, signals.recv()).await {
+                            Err(_) => break,
+                            Ok(Some(Signal::Steered)) => {}
+                            Ok(Some(Signal::Cancel) | None) => return Done::Stop("cancelled"),
+                        }
+                    }
                 }
                 "tool" | "builtin" => self.tool(verb == "tool", rest).await,
                 "fail" => return Done::Fail(rest.to_owned()),
                 "hang" => loop {
                     match signals.recv().await {
-                        Some(Signal::Steer(text)) => self.say(&format!("收到：{text}")),
+                        Some(Signal::Steered) => self.deliver(),
                         Some(Signal::Cancel) | None => return Done::Stop("cancelled"),
                     }
                 },
                 "wait" => match signals.recv().await {
-                    Some(Signal::Steer(text)) => self.say(&format!("收到：{text}")),
+                    Some(Signal::Steered) => self.deliver(),
                     Some(Signal::Cancel) | None => return Done::Stop("cancelled"),
                 },
                 "exit" => return Done::Exit,
                 _ => {}
             }
+        }
+        // 答完前再并入一次。
+        if self.poll(signals) {
+            return Done::Stop("cancelled");
         }
         Done::Stop("end_turn")
     }

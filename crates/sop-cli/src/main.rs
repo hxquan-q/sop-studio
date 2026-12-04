@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
 use sop_model::{AuditResult, CompanyLibrary, FileChange, Page, Severity, SignRole, Verdict};
-use sop_server::{AgentConfig, DirAssets, WebAssets};
+use sop_server::{AgentConfig, AppState, ChatConfig, DirAssets, RebonLauncher, WebAssets};
 use sop_store::{SourceFile, Store};
 use sop_writer::{SourceBook, extract_template};
 
@@ -126,8 +126,8 @@ enum Command {
         /// 前端构建目录，例如 apps/web/dist；不给则只提供 /api
         #[arg(long)]
         web: Option<PathBuf>,
-        /// 已验证的 rebon.exe；与 --agent-profile 同时给出才启用 Agent 建议
-        #[arg(long, requires = "agent_profile")]
+        /// 已验证的 rebon.exe；与 --agent-profile 同时给出启用 Agent 建议，与 --chat 同时给出启用对话
+        #[arg(long)]
         rebon: Option<PathBuf>,
         /// Agent 专属档案目录，其中 rebon-config/config.json 配置模型提供方
         #[arg(long, requires = "rebon")]
@@ -135,6 +135,9 @@ enum Command {
         /// Agent 一次提问的时限（秒）
         #[arg(long, default_value_t = 180)]
         agent_timeout: u64,
+        /// 对话 Agent 的档案根目录：模型服务设置 chat-settings.json 和各对话的 Agent 档案
+        #[arg(long, requires = "rebon")]
+        chat: Option<PathBuf>,
         /// SolidCraft 命令行程序；给出后新建项目可直接上传 STEP
         #[arg(long)]
         solidcraft: Option<PathBuf>,
@@ -381,13 +384,14 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             rebon,
             agent_profile,
             agent_timeout,
+            chat,
             solidcraft,
         } => {
             let store = store.open()?;
             let assets = web.map(|dir| Arc::new(DirAssets(dir)) as Arc<dyn WebAssets>);
-            let agent = match (rebon, agent_profile) {
+            let agent = match (&rebon, agent_profile) {
                 (Some(rebon_exe), Some(profile_dir)) => Some(Arc::new(AgentConfig {
-                    rebon_exe,
+                    rebon_exe: rebon_exe.clone(),
                     profile_dir,
                     lookup_command: std::env::current_exe()?,
                     lookup_args: vec!["mcp-lookup".to_owned()],
@@ -395,12 +399,19 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 })),
                 _ => None,
             };
-            let app = sop_server::router(store, assets, agent, solidcraft)?;
+            let mut state = AppState::new(store, assets, agent, solidcraft)?;
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-                println!("SOP Studio 已启动：http://{}/", listener.local_addr()?);
-                sop_server::serve(listener, app).await
+                let addr = listener.local_addr()?;
+                if let (Some(exe), Some(root)) = (rebon, chat) {
+                    let launcher = Arc::new(RebonLauncher { exe });
+                    let config = ChatConfig::new(launcher, root, format!("http://{addr}"));
+                    state = state.with_chat(config)?;
+                }
+                println!("SOP Studio 已启动：http://{addr}/");
+                sop_server::serve(listener, state.router()).await?;
+                Ok::<(), Box<dyn Error>>(())
             })?;
         }
         Command::McpLookup { facts } => {

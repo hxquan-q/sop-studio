@@ -1014,6 +1014,26 @@ fn agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities() 
 }
 
 #[test]
+fn atomic_chat_writes_roll_back_together() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    let before = store.events(&cid, 0)?.len();
+    let reply = || EventBody::Reply {
+        text: "先核对 BOM".into(),
+    };
+    // 回复记下了，但上一轮没结束、开不出新的一轮：回复一起撤回。
+    let failed = store.atomic(|s| {
+        s.append_event(&cid, Some(&turn), &agent(), reply())?;
+        s.start_turn(&cid, message("再来一轮"), ChatMode::Dispatch, model())
+    });
+    assert!(is_conflict(failed));
+    assert_eq!(store.events(&cid, 0)?.len(), before);
+    store.atomic(|s| s.append_event(&cid, Some(&turn), &agent(), reply()))?;
+    assert_eq!(store.events(&cid, 0)?.len(), before + 1);
+    Ok(())
+}
+
+#[test]
 fn events_resume_after_a_sequence_and_reserved_kinds_are_refused() -> TestResult {
     let (_dir, mut store) = store()?;
     let (cid, turn) = running_turn(&mut store)?;

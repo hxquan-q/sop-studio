@@ -2,14 +2,15 @@
 //!
 //! 开发时界面来自 `devUrl`，服务固定在 5180 端口，由 vite 把 `/api` 转发过来；
 //! 打包后服务绑定随机端口，界面文件从程序内嵌资源读出，窗口直接打开该地址。
-//! 数据放在系统应用数据目录下的 `store`。程序旁随附 SolidCraft 时，新建项目可直接上传 STEP。
+//! 数据放在系统应用数据目录下的 `store`。程序旁随附 SolidCraft 时，新建项目可直接上传 STEP；
+//! 随附 Rebon 时启用对话 Agent，模型服务设置和各对话的 Agent 档案放在 `chat`。
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sop_server::{AgentConfig, Asset, WebAssets};
+use sop_server::{AgentConfig, AppState, Asset, ChatConfig, RebonLauncher, WebAssets};
 use sop_store::Store;
 use tauri::{AppHandle, AssetResolver, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
@@ -44,7 +45,13 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     let addr = listener.local_addr()?;
     let assets =
         (!dev).then(|| Arc::new(BundledAssets(app.asset_resolver())) as Arc<dyn WebAssets>);
-    let router = sop_server::router(store, assets, agent, solidcraft()?)?;
+    let mut state = AppState::new(store, assets, agent, solidcraft()?)?;
+    if let Some(exe) = rebon()? {
+        let launcher = Arc::new(RebonLauncher { exe });
+        let config = ChatConfig::new(launcher, data.join("chat"), format!("http://{addr}"));
+        state = state.with_chat(config)?;
+    }
+    let router = state.router();
     tauri::async_runtime::spawn(async move {
         let served = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => sop_server::serve(listener, router).await,
@@ -72,13 +79,14 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
 /// `agent/rebon-config/config.json` 里配置的模型提供方。缺任一样，界面隐藏提问入口。
 fn agent_config(data: &Path) -> Result<Option<Arc<AgentConfig>>, Box<dyn Error>> {
     let exe = std::env::current_exe()?;
-    let rebon_exe = exe.with_file_name(format!("rebon{}", std::env::consts::EXE_SUFFIX));
+    let Some(rebon_exe) = rebon()? else {
+        return Ok(None);
+    };
     let profile_dir = data.join("agent");
-    if !rebon_exe.is_file()
-        || !profile_dir
-            .join("rebon-config")
-            .join("config.json")
-            .is_file()
+    if !profile_dir
+        .join("rebon-config")
+        .join("config.json")
+        .is_file()
     {
         return Ok(None);
     }
@@ -89,6 +97,13 @@ fn agent_config(data: &Path) -> Result<Option<Arc<AgentConfig>>, Box<dyn Error>>
         lookup_args: vec![LOOKUP_ARG.to_owned()],
         timeout: AGENT_TIMEOUT,
     })))
+}
+
+/// 程序旁随附的 Rebon；没有时对话接口回 503，界面隐藏对话入口。
+fn rebon() -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let exe =
+        std::env::current_exe()?.with_file_name(format!("rebon{}", std::env::consts::EXE_SUFFIX));
+    Ok(exe.is_file().then_some(exe))
 }
 
 /// 程序旁随附的 SolidCraft 命令行程序；没有时新建项目只收实例清单。

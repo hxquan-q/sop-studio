@@ -1,7 +1,9 @@
 //! 界面提交的请求体。字段与 `sop-model` 一样用 camelCase，并导出 TypeScript 类型。
 
 use serde::{Deserialize, Serialize};
-use sop_model::SignRole;
+use sop_model::{
+    AnswerChoice, ChatMode, Conversation, LedgerTask, ModelRef, SignRole, Turn, UserMessage,
+};
 use ts_rs::TS;
 
 /// 确认一份需人工确认的修订：绑定文件摘要和确认人。
@@ -59,4 +61,84 @@ pub struct ErrorBody {
 #[ts(export)]
 pub struct AgentStatus {
     pub available: bool,
+}
+
+/// 新建对话。没给的项用默认值：标题“新对话”、派活模式、设置里的默认模型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct NewConversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ChatMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+}
+
+/// 改对话的标题、模式、模型，或把未归属的对话归到项目。没给的项不变。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ConversationPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ChatMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+}
+
+/// 一个对话的设置、各轮和任务账本。对话内容从事件流重放。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConversationView {
+    pub conversation: Conversation,
+    pub turns: Vec<Turn>,
+    pub tasks: Vec<LedgerTask>,
+}
+
+/// 工程师发的消息。没有进行中的一轮时以它开始新的一轮；否则插进去，
+/// `interrupt` 时先停下 Agent 正在答的一段。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SendRequest {
+    pub message: UserMessage,
+    pub mode: ChatMode,
+    pub model: ModelRef,
+    #[serde(default)]
+    pub interrupt: bool,
+}
+
+/// 回答 Agent 的提问。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AnswerRequest {
+    pub answer: AnswerChoice,
+}
+
+/// 确认或撤回草稿的人。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ByRequest {
+    pub by: String,
+}
+
+/// 改对话设置：新对话的默认模型、子 Agent 同时运行上限。没给的项不变。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ChatSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_agents: Option<u32>,
 }

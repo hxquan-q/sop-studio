@@ -11,7 +11,7 @@
 //! 防空转：主 Agent 连续以同样参数调同一工具，或一段时间没有任何动静，就停下这一段并记一条
 //! 暂停，等工程师选择继续、插话或停止。子 Agent 出现同样情况直接判失败，交给主 Agent 处理。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,7 +38,7 @@ use crate::renders::{RenderJob, RenderJobState};
 use crate::routes::{ApiResult, AppState, with_store};
 
 /// 新对话的默认标题。Rebon 起了标题就换掉它，工程师改过的标题不动。
-const DEFAULT_TITLE: &str = "新对话";
+pub(crate) const DEFAULT_TITLE: &str = "新对话";
 /// 主 Agent 的编号，也是它 MCP 地址的末段。
 const MAIN: &str = "main";
 /// 连续这么多次同样的调用算空转。
@@ -92,6 +92,10 @@ pub(crate) struct Chat {
 
 type Reply<T> = oneshot::Sender<ApiResult<T>>;
 
+/// 随消息一起写进存储的事（回答、确认计划）。驱动核对过这条消息能交出去才写，
+/// 和开始一轮或记下插话在同一次存储操作里；它报错时消息不交。
+pub(crate) type Record = Box<dyn FnOnce(&mut Store) -> sop_store::Result<()> + Send>;
+
 /// 交给驱动任务的事，逐条处理。
 enum Input {
     Send {
@@ -99,6 +103,7 @@ enum Input {
         mode: ChatMode,
         model: ModelRef,
         interrupt: bool,
+        record: Option<Record>,
         reply: Reply<Turn>,
     },
     Stop {
@@ -151,8 +156,13 @@ impl Chat {
         })
     }
 
+    /// 模型服务设置。持有期间别的请求读不了设置，不要跨 `await` 持有。
+    pub(crate) fn settings(&self) -> MutexGuard<'_, Settings> {
+        lock(&self.settings)
+    }
+
     fn resolve(&self, model: &ModelRef) -> Result<(StoredProvider, ModelSpec), AgentError> {
-        let settings = lock(&self.settings);
+        let settings = self.settings();
         let (provider, spec) = settings.resolve(model)?;
         Ok((provider.clone(), spec.clone()))
     }
@@ -270,12 +280,16 @@ impl Drop for RenderWatch {
 }
 
 impl AppState {
+    /// 对话运行时。没启用时回 503。
+    pub(crate) fn chat(&self) -> ApiResult<Arc<Chat>> {
+        self.chat
+            .clone()
+            .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "没有启用对话 Agent"))
+    }
+
     /// 对话运行时，并确认对话存在。没启用运行时回 503。
     async fn chat_for(&self, cid: &str) -> ApiResult<Arc<Chat>> {
-        let chat = self
-            .chat
-            .clone()
-            .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "没有启用对话 Agent"))?;
+        let chat = self.chat()?;
         let id = cid.to_owned();
         with_store(self, move |s| s.conversation(&id)).await?;
         Ok(chat)
@@ -292,12 +306,27 @@ impl AppState {
         model: ModelRef,
         interrupt: bool,
     ) -> ApiResult<Turn> {
+        self.send_recorded(cid, message, mode, model, interrupt, None)
+            .await
+    }
+
+    /// 同 [`Self::send_message`]，消息能交出去时先写下 `record`。
+    pub(crate) async fn send_recorded(
+        &self,
+        cid: &str,
+        message: UserMessage,
+        mode: ChatMode,
+        model: ModelRef,
+        interrupt: bool,
+        record: Option<Record>,
+    ) -> ApiResult<Turn> {
         let chat = self.chat_for(cid).await?;
         chat.request(self, cid, |reply| Input::Send {
             message,
             mode,
             model,
             interrupt,
+            record,
             reply,
         })
         .await
@@ -356,6 +385,8 @@ struct Running {
     cancelling: bool,
     /// 排着要交给主 Agent 的消息，按发出顺序，下一段一起交。
     followups: Vec<Value>,
+    /// 插进正在答的一段、还没送进模型的话，按发出顺序，每条一组。
+    injected: VecDeque<Vec<Value>>,
     /// 攒着要告诉主 Agent 的事，它答完一段后一起发。
     notices: Vec<String>,
     /// 还没出完的图。
@@ -378,6 +409,7 @@ impl Running {
             prompting: None,
             cancelling: false,
             followups: Vec::new(),
+            injected: VecDeque::new(),
             notices: Vec::new(),
             renders: 0,
             subs: BTreeMap::new(),
@@ -464,12 +496,13 @@ impl Driver {
                 mode,
                 model,
                 interrupt,
+                record,
                 reply,
             } => {
                 if self.turn.is_some() {
-                    self.steer(message, interrupt, reply).await;
+                    self.steer(message, interrupt, record, reply).await;
                 } else {
-                    self.start(message, mode, model, reply).await;
+                    self.start(message, mode, model, record, reply).await;
                 }
             }
             Input::Stop { reply } => self.stop(reply).await,
@@ -575,6 +608,7 @@ impl Driver {
         message: UserMessage,
         mode: ChatMode,
         model: ModelRef,
+        record: Option<Record>,
         reply: Reply<Turn>,
     ) {
         if let Err(e) = self.chat.resolve(&model) {
@@ -582,10 +616,16 @@ impl Driver {
             return;
         }
         let (cid, first) = (self.cid.clone(), message.clone());
+        // 记录、开轮和读上下文一起成败，免得记下了回答却没开出这一轮。
         let started = with_store(&self.state, move |s| {
-            let turn = s.start_turn(&cid, first.clone(), mode, model)?;
-            let context = turn_context(s, &cid, mode, &first)?;
-            Ok((turn, context))
+            s.atomic(|s| {
+                if let Some(record) = record {
+                    record(s)?;
+                }
+                let turn = s.start_turn(&cid, first.clone(), mode, model)?;
+                let context = turn_context(s, &cid, mode, &first)?;
+                Ok((turn, context))
+            })
         })
         .await;
         let (turn, context) = match started {
@@ -606,7 +646,13 @@ impl Driver {
     }
 
     /// 运行中又发来的消息：记下后插进正在答的一段，或排到它之后。
-    async fn steer(&mut self, message: UserMessage, interrupt: bool, reply: Reply<Turn>) {
+    async fn steer(
+        &mut self,
+        message: UserMessage,
+        interrupt: bool,
+        record: Option<Record>,
+        reply: Reply<Turn>,
+    ) {
         let Some(turn) = &self.turn else { return };
         if turn.stopping.is_some() {
             let _ = reply.send(Err(conflict("正在停止这一轮，停下后再发")));
@@ -618,13 +664,18 @@ impl Driver {
         }
         let (cid, tid, steer) = (self.cid.clone(), turn.id.clone(), message.clone());
         let recorded = with_store(&self.state, move |s| {
-            s.append_event(
-                &cid,
-                Some(&tid),
-                &engineer(),
-                EventBody::Steer { message: steer },
-            )?;
-            s.turn(&tid)
+            s.atomic(|s| {
+                if let Some(record) = record {
+                    record(s)?;
+                }
+                s.append_event(
+                    &cid,
+                    Some(&tid),
+                    &engineer(),
+                    EventBody::Steer { message: steer },
+                )?;
+                s.turn(&tid)
+            })
         })
         .await;
         match recorded {
@@ -642,7 +693,9 @@ impl Driver {
             turn.unstall();
         }
         if turn.prompting.is_none() {
-            self.prompt(blocks).await;
+            // 暂停时可能还排着先前的话，一起按先后交。
+            turn.followups.extend(blocks);
+            self.advance().await;
             return;
         }
         if turn.cancelling || interrupt {
@@ -651,24 +704,27 @@ impl Driver {
             self.cancel_segment();
             return;
         }
+        if !turn.followups.is_empty() {
+            // 前面还有没交出去的话，排在它们后面，免得后发的先到。
+            turn.followups.extend(blocks);
+            return;
+        }
         let Some(process) = self.main.as_ref().map(|m| Arc::clone(&m.process)) else {
             turn.followups.extend(blocks);
             return;
         };
         let steered = tokio::time::timeout(STEER_TIMEOUT, process.steer(blocks.clone())).await;
-        let (queue, cancelled) = match steered {
-            Ok(Ok(Steered::Injected)) => (false, false),
+        let Some(turn) = &mut self.turn else { return };
+        match steered {
+            Ok(Ok(Steered::Injected)) => turn.injected.push_back(blocks),
             Ok(Ok(Steered::StartedNewTurn)) => {
                 // 那一段刚好答完，Rebon 自己以这条消息另起了一段，没有答复可等：停下它，重新交。
                 let _ = process.cancel();
-                (true, true)
+                turn.followups.extend(blocks);
+                turn.cancelling = true;
             }
             // 没答复时宁可再交一次，也不丢掉工程师的话。
-            Ok(Err(_)) | Err(_) => (true, false),
-        };
-        if queue && let Some(turn) = &mut self.turn {
-            turn.followups.extend(blocks);
-            turn.cancelling |= cancelled;
+            Ok(Err(_)) | Err(_) => turn.followups.extend(blocks),
         }
     }
 
@@ -712,18 +768,12 @@ impl Driver {
         let _ = reply.send(Ok(()));
         turn.unstall();
         let id = turn.id.clone();
-        let blocks = vec![text(RESUME_TEXT.to_owned())];
-        let now = if turn.prompting.is_some() {
-            // 暂停时发出的停止还没答复，等它停下后再交。
-            turn.followups.extend(blocks);
-            None
-        } else {
-            Some(blocks)
-        };
-        self.record(Some(&id), engineer(), EventBody::Resumed).await;
-        if let Some(blocks) = now {
-            self.prompt(blocks).await;
+        // 还排着工程师的话时交那些话；暂停时发出的停止还没答复的，等它停下后再交。
+        if turn.followups.is_empty() {
+            turn.followups.push(text(RESUME_TEXT.to_owned()));
         }
+        self.record(Some(&id), engineer(), EventBody::Resumed).await;
+        self.advance().await;
     }
 
     async fn stop_sub(&mut self, agent_id: &str, reply: Reply<()>) {
@@ -786,6 +836,16 @@ impl Driver {
         turn.prompting = None;
         turn.cancelling = false;
         turn.active_at = Instant::now();
+        // 插进来还没送进模型的话，Rebon 会在这一段结束时拿它们另起一段，那一段没有答复可等，
+        // 停止也停不到它：停下它，把这些话排回最前面，由我方重新交。
+        let leftover = std::mem::take(&mut turn.injected);
+        if !leftover.is_empty() {
+            let queued = std::mem::take(&mut turn.followups);
+            turn.followups = leftover.into_iter().flatten().chain(queued).collect();
+            if let Some(main) = &self.main {
+                let _ = main.process.cancel();
+            }
+        }
         if turn.stopping.is_some() {
             self.finish(TurnOutcome::Stopped).await;
             return;
@@ -825,7 +885,7 @@ impl Driver {
         }
     }
 
-    /// 主 Agent 出错：记下原文（去掉密钥），这一轮失败。
+    /// 主 Agent 出错：记下原文（密钥已由 Rebon 会话一侧换掉），这一轮失败。
     async fn fail(&mut self, error: AgentError) {
         let Some(turn) = &self.turn else { return };
         let id = turn.id.clone();
@@ -833,7 +893,7 @@ impl Driver {
             AgentError::Rejected(_) => self.chat.resolve(&turn.model).ok().map(|(p, _)| p.name),
             _ => None,
         };
-        let message = self.describe(&turn.model, &error);
+        let message = error.to_string();
         self.record(
             Some(&id),
             Actor::Studio,
@@ -922,6 +982,8 @@ impl Driver {
         let pending = match &mut self.turn {
             Some(turn) if turn.prompting.is_some() && !turn.cancelling => {
                 turn.cancelling = true;
+                // 静默从发出停止算起，免得刚停就因之前的安静被判空转。
+                turn.active_at = Instant::now();
                 true
             }
             _ => false,
@@ -929,17 +991,6 @@ impl Driver {
         if pending && let Some(main) = &self.main {
             // 进程已经退出时这一段随之失败，不必另行处理。
             let _ = main.process.cancel();
-        }
-    }
-
-    /// 错误原文，去掉其中回显的密钥。
-    fn describe(&self, model: &ModelRef, error: &AgentError) -> String {
-        let message = error.to_string();
-        match self.chat.resolve(model) {
-            Ok((provider, _)) if !provider.api_key.is_empty() => {
-                message.replace(&provider.api_key, "***")
-            }
-            _ => message,
         }
     }
 
@@ -1023,6 +1074,7 @@ impl Driver {
                 let count = turn.repeat.note(format!("{tool} {input}"));
                 if count >= REPEAT_LIMIT
                     && turn.prompting.is_some()
+                    && !turn.cancelling
                     && !turn.stalled
                     && turn.stopping.is_none()
                 {
@@ -1033,6 +1085,9 @@ impl Driver {
                     };
                     self.stall(idle_secs, Some(repeat)).await;
                 }
+            }
+            AgentUpdate::Delivered { .. } => {
+                turn.injected.pop_front();
             }
             AgentUpdate::Title { .. } | AgentUpdate::Exited { .. } => {}
         }
@@ -1196,8 +1251,10 @@ impl Driver {
                     self.advance().await;
                 }
             }
-            // 退出时它的这一段随之失败，由 `sub_done` 收尾。
-            AgentUpdate::Title { .. } | AgentUpdate::Exited { .. } => {}
+            // 退出时它的这一段随之失败，由 `sub_done` 收尾；子 Agent 不收插话。
+            AgentUpdate::Title { .. }
+            | AgentUpdate::Exited { .. }
+            | AgentUpdate::Delivered { .. } => {}
         }
     }
 
@@ -1208,14 +1265,13 @@ impl Driver {
             return;
         };
         let turn_id = turn.id.clone();
-        let model = turn.model.clone();
         let task_id = sub.info.task_id.clone();
         let state = match result {
             Ok(StopReason::Cancelled) => SubAgentState::Failed {
                 message: "被取消".into(),
             },
             Err(e) => SubAgentState::Failed {
-                message: self.describe(&model, &e),
+                message: e.to_string(),
             },
             Ok(_) => {
                 let (tid, actor) = (

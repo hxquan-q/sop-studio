@@ -126,6 +126,21 @@ impl Settings {
         self.file.sub_agents
     }
 
+    pub fn provider(&self, id: &str) -> Option<&StoredProvider> {
+        self.file.providers.iter().find(|p| p.id == id)
+    }
+
+    /// 新对话用的模型：设置里的默认模型；没设时取第一个填了密钥的服务的第一个模型。
+    pub fn default_model(&self) -> Option<ModelRef> {
+        self.file.default_model.clone().or_else(|| {
+            let p = self.file.providers.iter().find(|p| !p.api_key.is_empty())?;
+            Some(ModelRef {
+                provider_id: p.id.clone(),
+                model: p.models.first()?.id.clone(),
+            })
+        })
+    }
+
     /// 找到对话选的模型；服务、密钥或模型缺了时说明去设置里补什么。
     pub fn resolve(&self, model: &ModelRef) -> Result<(&StoredProvider, &ModelSpec), AgentError> {
         let provider = self
@@ -237,8 +252,13 @@ impl Settings {
         self.write()
     }
 
-    pub fn set_default_model(&mut self, model: Option<ModelRef>) -> Result<(), AgentError> {
-        if let Some(m) = &model
+    /// 改默认模型和子 Agent 上限，没给的不动。都核对过才一起写入，有一项不对就都不改。
+    pub fn update(
+        &mut self,
+        default_model: Option<ModelRef>,
+        sub_agents: Option<u32>,
+    ) -> Result<(), AgentError> {
+        if let Some(m) = &default_model
             && self.resolve_model(m).is_none()
         {
             return Err(AgentError::Config(format!(
@@ -246,18 +266,20 @@ impl Settings {
                 m.provider_id, m.model
             )));
         }
-        self.file.default_model = model;
-        self.write()
-    }
-
-    pub fn set_sub_agents(&mut self, n: u32) -> Result<(), AgentError> {
-        if !(CHAT_LIMITS.sub_agents_min..=CHAT_LIMITS.sub_agents_max).contains(&n) {
+        if let Some(n) = sub_agents
+            && !(CHAT_LIMITS.sub_agents_min..=CHAT_LIMITS.sub_agents_max).contains(&n)
+        {
             return Err(AgentError::Config(format!(
                 "子 Agent 同时运行上限在 {} 到 {} 之间",
                 CHAT_LIMITS.sub_agents_min, CHAT_LIMITS.sub_agents_max
             )));
         }
-        self.file.sub_agents = n;
+        if default_model.is_some() {
+            self.file.default_model = default_model;
+        }
+        if let Some(n) = sub_agents {
+            self.file.sub_agents = n;
+        }
         self.write()
     }
 
@@ -358,7 +380,7 @@ mod tests {
             provider_id: "p1".into(),
             model: "deepseek-reasoner".into(),
         };
-        settings.set_default_model(Some(model.clone()))?;
+        settings.update(Some(model.clone()), None)?;
         let reloaded = Settings::load(dir.path())?;
         let (provider, found) = reloaded.resolve(&model)?;
         assert_eq!(provider.api_key, "sk-secret");
@@ -392,8 +414,14 @@ mod tests {
             model: "m".into(),
         });
         assert!(matches!(missing_key, Err(AgentError::Config(m)) if m.contains("密钥")));
-        assert!(settings.set_sub_agents(0).is_err());
-        settings.set_sub_agents(5)?;
+        // 有一项不对就都不改。
+        let model = ModelRef {
+            provider_id: "p1".into(),
+            model: "m".into(),
+        };
+        assert!(settings.update(Some(model.clone()), Some(0)).is_err());
+        assert_eq!(Settings::load(dir.path())?.view().default_model, None);
+        settings.update(Some(model), Some(5))?;
         settings.remove_provider("p1")?;
         assert!(Settings::load(dir.path())?.view().providers.is_empty());
         Ok(())

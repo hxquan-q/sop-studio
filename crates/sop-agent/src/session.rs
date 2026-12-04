@@ -41,6 +41,8 @@ const FLUSH_EVERY: Duration = Duration::from_millis(250);
 const RESULT_CHARS: usize = 2000;
 /// 档案目录里记会话编号的文件。
 const SESSION_FILE: &str = "session.json";
+/// Rebon 给插话编的消息编号前缀；回显 `queued_user_message` 时带这个编号的就是插话已送进模型。
+const STEER_UUID_PREFIX: &str = "u-steer-";
 
 /// 启动一个 Agent 进程所需的东西。
 pub struct LaunchSpec {
@@ -127,6 +129,9 @@ pub enum AgentUpdate {
     },
     /// Rebon 给会话起的标题。
     Title { agent: String, title: String },
+    /// 一条回过 [`Steered::Injected`] 的插话已送进模型，按插话的先后逐条交出。
+    /// 一段结束时还没送达的插话，Rebon 会用它们另起一段，那一段没有 `session/prompt` 的答复。
+    Delivered { agent: String },
     /// 进程退出了，未完成的请求随后失败。
     Exited { agent: String, message: String },
 }
@@ -202,6 +207,7 @@ impl AgentProcess {
             lines: lines.downgrade(),
             shared: shared.clone(),
             allow: spec.tools.iter().cloned().collect(),
+            secret: spec.provider.api_key.clone(),
             on_update,
             log: log.clone(),
             text: None,
@@ -435,6 +441,8 @@ struct Reader {
     shared: Arc<Shared>,
     /// 放行的 Studio 工具短名。
     allow: HashSet<String>,
+    /// 启动时用的密钥。Rebon 的错误原文里回显时换成 `***`，不进对话记录。
+    secret: String,
     on_update: UpdateSink,
     log: PathBuf,
     text: Option<(TextKind, String)>,
@@ -508,12 +516,17 @@ impl Reader {
                 });
                 if let Some(waiter) = waiter {
                     let result = match message.get("error") {
-                        Some(error) => Err(AgentError::Rejected(
-                            error["message"]
+                        Some(error) => {
+                            let said = error["message"]
                                 .as_str()
-                                .unwrap_or("Rebon 回了错误但没说明原因")
-                                .to_owned(),
-                        )),
+                                .unwrap_or("Rebon 回了错误但没说明原因");
+                            let said = if self.secret.is_empty() {
+                                said.to_owned()
+                            } else {
+                                said.replace(&self.secret, "***")
+                            };
+                            Err(AgentError::Rejected(said))
+                        }
                         None => Ok(message["result"].clone()),
                     };
                     let _ = waiter.send(result);
@@ -556,6 +569,15 @@ impl Reader {
             "compacting_done" => {
                 self.flush();
                 self.event(EventBody::Compacted);
+            }
+            "queued_user_message"
+                if update["uuid"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with(STEER_UUID_PREFIX)) =>
+            {
+                self.emit(AgentUpdate::Delivered {
+                    agent: self.agent.clone(),
+                });
             }
             "session_info_update" => {
                 if let Some(title) = update["title"].as_str().filter(|t| !t.trim().is_empty()) {
@@ -829,6 +851,11 @@ mod tests {
         // 模型服务出错时原文交回。
         let failed = process.prompt(text("!fail 429 too many requests")).await;
         assert!(matches!(failed, Err(AgentError::Rejected(m)) if m.contains("429")));
+        // 原文回显的密钥换掉。
+        let leaked = process
+            .prompt(text("!fail 401 bad key sk-test-secret"))
+            .await;
+        assert!(matches!(leaked, Err(AgentError::Rejected(m)) if m == "401 bad key ***"));
 
         // 重启进程时接回原会话。
         process.shutdown().await;
