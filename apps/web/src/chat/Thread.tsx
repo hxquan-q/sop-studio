@@ -262,7 +262,7 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
         const sub = info.state.kind === "running"
           ? (lastTool?.kind === "tools" ? lastTool.calls.at(-1)?.title : undefined) ?? "进行中"
           : info.state.kind === "completed"
-            ? `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
+            ? info.scope.kind === "review" ? "复核完毕" : `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
             : info.state.kind === "stopped" ? "已停止" : info.state.message;
         const firstPage = info.state.kind === "completed" ? info.state.pages[0] : undefined;
         const operationId = firstPage === undefined ? undefined : pageOperation(ctx.ws, firstPage).operationId;

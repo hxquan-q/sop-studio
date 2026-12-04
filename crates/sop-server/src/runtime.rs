@@ -1284,6 +1284,11 @@ impl Driver {
             }
         };
         let notice = match &state {
+            SubAgentState::Completed { summary, .. }
+                if matches!(sub.info.scope, SubAgentScope::Review { .. }) =>
+            {
+                format!("- 子 Agent {agent_id}（任务 {task_id}）复核完毕。它的结论：{summary}")
+            }
             SubAgentState::Completed {
                 summary,
                 pages,
@@ -1407,16 +1412,18 @@ fn new_sub(
 }
 
 fn sub_context(project: &Project, task: &LedgerTask, info: &SubAgentInfo) -> String {
-    let scope = match &info.scope {
-        SubAgentScope::Draft { operation_ids } => {
+    let (scope, report) = match &info.scope {
+        SubAgentScope::Draft { operation_ids } => (
             format!(
                 "起草工序 {}，只能写这些工序的页面",
                 operation_ids.join("、")
-            )
-        }
-        SubAgentScope::Review { operation_ids } => {
-            format!("复核工序 {}，只读不写", operation_ids.join("、"))
-        }
+            ),
+            "做完后用一段话汇报：改了哪些页和格、依据哪些出处、还有什么没解决。",
+        ),
+        SubAgentScope::Review { operation_ids } => (
+            format!("复核工序 {}，只读不写", operation_ids.join("、")),
+            "做完后用一段话汇报：每道工序通过还是不通过；不通过的写明哪一页哪一格、页面上写的什么、出处说的什么。",
+        ),
     };
     [
         "<studio_context>".to_owned(),
@@ -1427,7 +1434,7 @@ fn sub_context(project: &Project, task: &LedgerTask, info: &SubAgentInfo) -> Str
             task.id, task.title, task.done_when
         ),
         format!("范围：{scope}"),
-        "做完后用一段话汇报：改了哪些页和格、依据哪些出处、还有什么没解决。".to_owned(),
+        report.to_owned(),
         "</studio_context>".to_owned(),
     ]
     .join("\n")
