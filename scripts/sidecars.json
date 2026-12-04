@@ -20,19 +20,19 @@
     },
     {
       "name": "rebon",
-      "version": "1.33.0",
+      "version": "1.33.0.1",
       "archive": {
-        "url": "https://registry.npmmirror.com/@rebon/cli-win32-x64/-/cli-win32-x64-1.33.0.tgz",
-        "sha256": "2cac4ad4d5fc5f40df3e2919861d38850eb1923d2c309879502ed1231eae693d"
+        "url": "https://github.com/hxquan-q/Rebon-Code/releases/download/studio-v1.33.0.1/rebon-1.33.0.1-windows-x64.zip",
+        "sha256": "cc39334127600259a1eb7f49ed75b1cbd608907d5f46e1a2068ae3fc8b8900aa"
       },
       "exe": {
-        "path": "package/payload/rebon.exe",
-        "sha256": "d4c825f2fb056aa194e9727fda1f3b3dbc6895c7dfbc1672a518d4a49f094cac"
+        "path": "rebon-1.33.0.1-windows-x64/rebon.exe",
+        "sha256": "fdec650494f1b20c28061351e1130f4800aff1db793aabb0c6d30746cf185e1d"
       },
       "licenses": [
-        "package/LICENSE",
-        "package/NOTICE",
-        "package/THIRD_PARTY_NOTICES.txt"
+        "rebon-1.33.0.1-windows-x64/LICENSE",
+        "rebon-1.33.0.1-windows-x64/NOTICE",
+        "rebon-1.33.0.1-windows-x64/THIRD_PARTY_NOTICES.txt"
       ]
     }
   ]
