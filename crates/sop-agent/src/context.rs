@@ -1,11 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Serialize;
-use sop_model::{
-    DocumentField, FieldRef, HeaderField, MaterialAttr, Page, ProposalState, TextFormats,
-    TextSection,
-};
-use sop_store::{Store, StoreError, TurnStatus, field_value};
+use sop_model::{Page, ProposalState};
+use sop_store::{EditableField, Store, StoreError, TurnStatus, editable_fields};
 
 use crate::AgentError;
 use crate::lookup::Facts;
@@ -39,13 +35,6 @@ pub struct HistoryEntry {
 
 /// 旧回复交回模型时保留的最多字数。
 const HISTORY_REPLY_CHARS: usize = 4000;
-
-/// 一个可修改的位置。`value` 与复审从工作簿读回的写法一致。
-#[derive(Debug, Clone, Serialize)]
-pub struct EditableField {
-    pub target: FieldRef,
-    pub value: String,
-}
 
 /// 一张配图，`data` 为 base64。
 #[derive(Debug, Clone)]
@@ -209,83 +198,6 @@ fn history(
         });
     }
     Ok(entries)
-}
-
-/// 列出模型可改的位置：表头、物料、文字段、参数、工具、标注和文件编号。
-/// 署名、修订记录和图片不交给 Agent。
-fn editable_fields(page: &Page, formats: &TextFormats) -> Vec<EditableField> {
-    let mut targets = Vec::new();
-    for field in [
-        HeaderField::Product,
-        HeaderField::OperationCode,
-        HeaderField::OperationName,
-        HeaderField::Hsf,
-        HeaderField::Esd,
-        HeaderField::KeyStation,
-    ] {
-        targets.push(FieldRef::Header { field });
-    }
-    for m in &page.materials {
-        for attr in [
-            MaterialAttr::PartNo,
-            MaterialAttr::Name,
-            MaterialAttr::QtyPage,
-            MaterialAttr::QtyProduct,
-        ] {
-            targets.push(FieldRef::Material {
-                part_no: m.part_no.clone(),
-                attr,
-            });
-        }
-    }
-    targets.push(FieldRef::Text {
-        section: TextSection::Standard,
-        index: Some(0),
-    });
-    for (section, list) in [
-        (TextSection::Steps, &page.steps),
-        (TextSection::MutualCheck, &page.mutual_check),
-        (TextSection::SelfCheck, &page.self_check),
-        (TextSection::Notes, &page.notes),
-        (
-            TextSection::TechnicalRequirements,
-            &page.technical_requirements,
-        ),
-    ] {
-        // 已有条目加上末尾的追加位。
-        for i in 0..=list.len() {
-            if let Ok(index) = u32::try_from(i) {
-                targets.push(FieldRef::Text {
-                    section,
-                    index: Some(index),
-                });
-            }
-        }
-    }
-    for p in &page.parameters {
-        targets.push(FieldRef::Parameter {
-            name: p.name.clone(),
-        });
-    }
-    for seq in 1..=page.tools.len() + 1 {
-        if let Ok(seq) = u32::try_from(seq) {
-            targets.push(FieldRef::Tool { seq });
-        }
-    }
-    for c in &page.callouts {
-        targets.push(FieldRef::Callout { id: c.id.clone() });
-    }
-    targets.push(FieldRef::Document {
-        field: DocumentField::Number,
-    });
-
-    targets
-        .into_iter()
-        .filter_map(|target| {
-            let value = field_value(page, &target, formats)?;
-            Some(EditableField { target, value })
-        })
-        .collect()
 }
 
 fn image_mime(path: &str) -> Option<&'static str> {

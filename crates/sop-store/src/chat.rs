@@ -3,15 +3,17 @@
 //! 对话历史只由 events 表重放得到；Agent 对工序页的每次写入都先记成草稿，
 //! 工程师确认或撤回后才定下来，有未确认的草稿时不能署名。
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
-    Actor, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride, FieldRef,
-    Finding, LedgerTask, MaterialAttr, ModelRef, PageWrite, Severity, Source, SourceKind,
-    TaskState, Turn, TurnOutcome, UserMessage, WriteState,
+    Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
+    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, PageWrite, Revision, Severity,
+    Source, SourceKind, TaskState, Turn, TurnOutcome, UserMessage, WriteState,
 };
 
-use crate::edit::{apply_value, field_value};
+use crate::edit::{apply_value, editable_fields, field_value};
 use crate::error::{Result, StoreError};
 use crate::review::{mark_operation_edited, required};
 use crate::store::{
@@ -19,12 +21,20 @@ use crate::store::{
 };
 
 /// 账本里新增的一项。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NewTask {
     pub title: String,
     pub done_when: String,
+    pub step: FlowStep,
     pub depends_on: Vec<String>,
     pub operation_ids: Vec<String>,
+}
+
+/// 交任务后的核验结果，`problems` 是没做到的地方，通过时为空。
+#[derive(Debug, Clone)]
+pub struct Verification {
+    pub task: LedgerTask,
+    pub problems: Vec<String>,
 }
 
 /// 账本项的状态变化。
@@ -534,6 +544,9 @@ impl Store {
                 "依赖的任务 {missing} 不在本对话的账本里"
             )));
         }
+        if task.step == FlowStep::Draft && task.operation_ids.is_empty() {
+            return Err(StoreError::Invalid("起草任务要指定工序".into()));
+        }
         if !task.operation_ids.is_empty() {
             let Some(pid) = &conversation.project_id else {
                 return Err(StoreError::Invalid("对话还没归到项目，不能指定工序".into()));
@@ -555,6 +568,7 @@ impl Store {
             conversation_id: cid.to_owned(),
             title,
             done_when,
+            step: task.step,
             depends_on: task.depends_on,
             state: TaskState::Todo,
             rework: 0,
@@ -660,6 +674,120 @@ impl Store {
         Ok(task)
     }
 
+    /// 交上一项任务：Studio 按任务所属的一步从项目数据核验，通过记完成，
+    /// 不通过退回返工并写明原因。起草和复审要对照当前页面的修订，修订落后时
+    /// 任务停在核验中，等 [`Store::verify_waiting`] 在生成修订后核验。
+    pub fn submit_task(
+        &mut self,
+        cid: &str,
+        task_id: &str,
+        turn_id: Option<&str>,
+        actor: &Actor,
+    ) -> Result<Verification> {
+        let Some(pid) = self.conversation(cid)?.project_id else {
+            return Err(StoreError::Conflict(
+                "对话还没归到项目，没有可核验的数据".into(),
+            ));
+        };
+        let Some(task) = self.tasks(cid)?.into_iter().find(|t| t.id == task_id) else {
+            return Err(StoreError::NotFound(format!("任务 {task_id}")));
+        };
+        if task.state != TaskState::InProgress {
+            return Err(refuse(&task, &TaskChange::Submit));
+        }
+        let problems = self.step_problems(&pid, task.step, &task.operation_ids)?;
+        let task = self.update_task(cid, task_id, turn_id, actor, TaskChange::Submit)?;
+        match problems {
+            Some(problems) => self.judge(cid, task_id, turn_id, problems),
+            None => Ok(Verification {
+                task,
+                problems: Vec::new(),
+            }),
+        }
+    }
+
+    /// 刚生成修订 `rev` 后，核验项目各对话里停在核验中、等修订的起草和复审任务。
+    /// `rev` 须是当前页面的修订，如 [`Store::generate`] 的返回值。
+    pub fn verify_waiting(&mut self, pid: &str, rev: &Revision) -> Result<Vec<Verification>> {
+        let cids: Vec<String> = {
+            let mut stmt = self
+                .db
+                .prepare("SELECT id FROM conversations WHERE project_id = ?1 ORDER BY id")?;
+            let rows = stmt.query_map([pid], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::new();
+        for cid in cids {
+            for task in self.tasks(&cid)? {
+                // 其余各步交上来当场核验，不会停在核验中。
+                if task.state != TaskState::Verifying
+                    || !matches!(task.step, FlowStep::Draft | FlowStep::Review)
+                {
+                    continue;
+                }
+                let problems = self.revision_problems(pid, task.step, &task.operation_ids, rev)?;
+                out.push(self.judge(&cid, &task.id, None, problems)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 按核验发现的问题判定：没有问题记完成，否则退回返工。
+    fn judge(
+        &mut self,
+        cid: &str,
+        task_id: &str,
+        turn_id: Option<&str>,
+        problems: Vec<String>,
+    ) -> Result<Verification> {
+        let verdict = if problems.is_empty() {
+            TaskChange::Pass
+        } else {
+            TaskChange::Fail {
+                reason: problems.join("；"),
+            }
+        };
+        let task = self.update_task(cid, task_id, turn_id, &Actor::Studio, verdict)?;
+        Ok(Verification { task, problems })
+    }
+
+    /// 工程师已答复（选了选项或另填）的问题所裁定的导入待核项，跨项目里的全部对话。
+    pub fn settled_findings(&self, pid: &str) -> Result<HashSet<String>> {
+        let events: Vec<ChatEvent> = list(
+            &self.db,
+            "SELECT e.body FROM events e JOIN conversations c ON c.id = e.conversation_id
+             WHERE c.project_id = ?1 ORDER BY e.conversation_id, e.seq",
+            [pid],
+        )?;
+        let mut asked: HashMap<(&str, &str), &[String]> = HashMap::new();
+        let mut settled = HashSet::new();
+        for e in &events {
+            match &e.body {
+                EventBody::Ask {
+                    question_id,
+                    findings,
+                    ..
+                } if !findings.is_empty() => {
+                    asked.insert((&e.conversation_id, question_id), findings);
+                }
+                EventBody::Answer {
+                    question_id,
+                    answer,
+                } if matches!(e.actor, Actor::Engineer { .. })
+                    && *answer != AnswerChoice::Skipped =>
+                {
+                    if let Some(ids) =
+                        asked.get(&(e.conversation_id.as_str(), question_id.as_str()))
+                    {
+                        settled.extend(ids.iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(settled)
+    }
+
     /// Agent 在运行中的一轮里写一页的若干格，都存成草稿。页面已不是 `base_version`
     /// 时拒绝并在对话里记一条冲突；值没变的格不记。
     pub fn write_drafts(
@@ -716,6 +844,17 @@ impl Store {
         let at = now()?;
         let mut writes = Vec::new();
         for cell in cells {
+            // 按逐格写过的页判断，同一段可以连续追加几条。
+            if !editable_fields(&page, &f)
+                .iter()
+                .any(|e| e.target == cell.target)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "{} 不在这一页可写的位置里：位置照抄 page 返回的 fields，文字段按条写；\
+                     署名、修订记录和图片只由工程师处理",
+                    to_json(&cell.target)?
+                )));
+            }
             let Some(before) = field_value(&page, &cell.target, &f) else {
                 return Err(StoreError::Invalid("这个位置不能用文字修改".into()));
             };

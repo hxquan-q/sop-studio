@@ -242,6 +242,10 @@ pub enum EventBody {
         prompt: String,
         /// 界面另给“其他”和“先跳过”。
         options: Vec<AskOption>,
+        /// 这个问题要工程师裁定的导入待核项编号；工程师选了选项或另填答复后，
+        /// 这几项算已处理，“先跳过”不算。
+        #[serde(default)]
+        findings: Vec<String>,
     },
     Answer {
         question_id: String,
@@ -375,6 +379,8 @@ pub struct LedgerTask {
     pub title: String,
     /// 完成标准，核验时对照。
     pub done_when: String,
+    /// 属于主流程的哪一步，Studio 按它核验。
+    pub step: FlowStep,
     /// 要先完成的任务。
     pub depends_on: Vec<String>,
     pub state: TaskState,
@@ -385,6 +391,23 @@ pub struct LedgerTask {
     /// 正在等的长任务，账本借它显示进度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+}
+
+/// 主流程的一步。任务提交后，Studio 按这一步从项目数据核验。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FlowStep {
+    /// 建项目并导入资料，有导入记录即完成。
+    Import,
+    /// BOM 待核项清零即完成。
+    BomMatch,
+    /// 起草或返工这些工序，最新修订里它们没有拦截项即完成。
+    Draft,
+    /// 最新修订与当前页面一致即完成。
+    Generate,
+    /// 最新修订复审没有拦截项即完成。
+    Review,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -1072,6 +1072,8 @@ name = "sop-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
+ "getrandom",
  "serde",
  "serde_json",
  "sop-agent",

@@ -5,8 +5,9 @@ use std::fs;
 
 use rusqlite::{OptionalExtension, params};
 use sop_model::{
-    Confirmation, FieldRef, FileChange, Finding, Operation, Page, Project, ReviewHistory, Revision,
-    RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict, WorkState,
+    Confirmation, FieldRef, FileChange, Finding, FlowStep, Operation, Page, Project, ReviewHistory,
+    Revision, RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict,
+    WorkState,
 };
 use sop_writer::book::write_book_with_drafts;
 use sop_writer::{BookSheetInput, DirMedia, Template};
@@ -189,6 +190,45 @@ fn has_pages(pages: &[Page], operation_id: &str) -> bool {
     pages.iter().any(|p| p.operation_id == operation_id)
 }
 
+/// 核验不过时最多列出的原因条数。
+const MAX_STEP_PROBLEMS: usize = 10;
+
+/// 发现所属的工序：整道工序的发现直接给出，其余按所在页。
+pub fn finding_operation<'a>(f: &'a Finding, pages: &'a [Page]) -> Option<&'a str> {
+    if let FieldRef::Operation { operation_id } = &f.target {
+        return Some(operation_id);
+    }
+    let page_id = f.page_id.as_deref()?;
+    pages
+        .iter()
+        .find(|p| p.id == page_id)
+        .map(|p| p.operation_id.as_str())
+}
+
+fn describe(f: &Finding) -> String {
+    match &f.page_id {
+        Some(page) => format!("{page} {}（{}）", f.message, f.id),
+        None => format!("{}（{}）", f.message, f.id),
+    }
+}
+
+fn is_agent_draft(f: &Finding) -> bool {
+    f.id.starts_with("agent-draft:")
+}
+
+fn trim_problems(mut problems: Vec<String>) -> Vec<String> {
+    if problems.len() > MAX_STEP_PROBLEMS {
+        let rest = problems.len() - MAX_STEP_PROBLEMS;
+        problems.truncate(MAX_STEP_PROBLEMS);
+        problems.push(format!("另有 {rest} 项"));
+    }
+    problems
+}
+
+fn no_ingest() -> Vec<String> {
+    vec!["项目还没有导入记录".to_owned()]
+}
+
 pub(crate) fn required(value: &str, what: &str) -> Result<String> {
     let v = value.trim();
     if v.is_empty() {
@@ -333,6 +373,106 @@ impl Store {
 
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
+        let bytes = self.book_bytes(id)?;
+        let origin = if self.latest_revision(id)?.is_some() {
+            RevisionOrigin::Regenerated
+        } else {
+            RevisionOrigin::Generated
+        };
+        self.add_revision(id, origin, &bytes)
+    }
+
+    /// 最新修订与按当前配方写出的工作簿字节相同时返回它。
+    pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
+        let Some(latest) = self.latest_revision(id)? else {
+            return Ok(None);
+        };
+        let sha = sha256_hex(&self.book_bytes(id)?);
+        Ok((latest.file.sha256 == sha).then_some(latest))
+    }
+
+    /// 按主流程的一步从项目数据核验，返回没做到的地方，空表示通过。起草和复审要对照
+    /// 当前页面的修订，修订落后于页面时返回 `None`，等下次生成修订后再核验。
+    pub(crate) fn step_problems(
+        &self,
+        id: &str,
+        step: FlowStep,
+        operation_ids: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        let problems = match step {
+            FlowStep::Import => match self.review_ingest(id)? {
+                Some(_) => Vec::new(),
+                None => no_ingest(),
+            },
+            FlowStep::BomMatch => match self.review_ingest(id)? {
+                Some(ingest) => {
+                    let settled = self.settled_findings(id)?;
+                    ingest
+                        .findings
+                        .iter()
+                        .filter(|f| f.id.starts_with("bom:") && !settled.contains(&f.id))
+                        .map(describe)
+                        .collect()
+                }
+                None => no_ingest(),
+            },
+            FlowStep::Generate => match self.current_revision(id)? {
+                Some(_) => Vec::new(),
+                None => vec!["最新修订与当前页面不一致，或还没有修订".to_owned()],
+            },
+            FlowStep::Draft | FlowStep::Review => match self.current_revision(id)? {
+                Some(rev) => {
+                    return self
+                        .revision_problems(id, step, operation_ids, &rev)
+                        .map(Some);
+                }
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(trim_problems(problems)))
+    }
+
+    /// 起草和复审两步按修订 `rev` 的复审结论核验；`rev` 须是当前页面的修订。
+    pub(crate) fn revision_problems(
+        &self,
+        id: &str,
+        step: FlowStep,
+        operation_ids: &[String],
+        rev: &Revision,
+    ) -> Result<Vec<String>> {
+        let pages = self.pages(id)?;
+        let in_scope = |f: &&Finding| {
+            step != FlowStep::Draft
+                || finding_operation(f, &pages)
+                    .is_some_and(|op| operation_ids.iter().any(|o| o == op))
+        };
+        let mut problems: Vec<String> = self
+            .review_state(id)?
+            .history
+            .audits
+            .iter()
+            .filter(|a| a.revision == rev.number)
+            .flat_map(|a| a.findings.iter())
+            .filter(|f| f.severity == Severity::Blocking && !is_agent_draft(f))
+            .filter(in_scope)
+            .map(describe)
+            .collect();
+        if step == FlowStep::Draft
+            && let Some(ingest) = self.review_ingest(id)?
+        {
+            let project = self.project(id)?;
+            problems.extend(
+                sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
+                    .iter()
+                    .filter(in_scope)
+                    .map(describe),
+            );
+        }
+        Ok(trim_problems(problems))
+    }
+
+    /// 按当前配方从受控模板写出的整本工作簿。
+    fn book_bytes(&self, id: &str) -> Result<Vec<u8>> {
         let project = self.project(id)?;
         let pages = self.pages(id)?;
         let Some(first) = pages.first() else {
@@ -369,20 +509,14 @@ impl Store {
             .iter()
             .filter_map(|f| f.page_id.as_deref())
             .collect();
-        let bytes = write_book_with_drafts(
+        Ok(write_book_with_drafts(
             &template,
             layout,
             &sheets,
             &DirMedia(self.project_dir(id)?),
             &drafts,
         )?
-        .to_bytes()?;
-        let origin = if self.latest_revision(id)?.is_some() {
-            RevisionOrigin::Regenerated
-        } else {
-            RevisionOrigin::Generated
-        };
-        self.add_revision(id, origin, &bytes)
+        .to_bytes()?)
     }
 
     /// 收回在 Excel 里改过的文件，原样存为新修订。

@@ -37,7 +37,12 @@ pages: Array<string>, } | { "kind": "job", jobId: string, title: string, done: n
 /**
  * 界面另给“其他”和“先跳过”。
  */
-options: Array<AskOption>, } | { "kind": "answer", questionId: string, answer: AnswerChoice, } | { "kind": "subAgent", agent: SubAgentInfo, } | { "kind": "write", write: PageWrite, } | { "kind": "conflict", pageId: string, by: Actor, } | { "kind": "steer", message: UserMessage, } | { "kind": "compacted" } | { "kind": "stalled", 
+options: Array<AskOption>, 
+/**
+ * 这个问题要工程师裁定的导入待核项编号；工程师选了选项或另填答复后，
+ * 这几项算已处理，“先跳过”不算。
+ */
+findings: Array<string>, } | { "kind": "answer", questionId: string, answer: AnswerChoice, } | { "kind": "subAgent", agent: SubAgentInfo, } | { "kind": "write", write: PageWrite, } | { "kind": "conflict", pageId: string, by: Actor, } | { "kind": "steer", message: UserMessage, } | { "kind": "compacted" } | { "kind": "stalled", 
 /**
  * 已经多久没有进展。
  */

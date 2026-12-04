@@ -1,0 +1,1639 @@
+//! 内置 Agent 调 Studio 工具的 MCP 服务：`POST /mcp/{对话}/{agent}`，每行一条 JSON-RPC，
+//! 只用 `initialize`、`tools/list`、`tools/call`（另答 `ping`，通知回 202）。
+//!
+//! 每个 Agent 一条地址和一个令牌（请求头 [`TOKEN_HEADER`]），Studio 据此知道是主 Agent
+//! 还是哪个子 Agent 在调、它能用哪些工具。工具直接读写存储；能不能写由 Studio 按这一轮的
+//! 模式、计划是否已确认和子 Agent 领到的范围判定，挡下时把原因作为工具结果交回，Agent 据此
+//! 补齐或提问。每次调用在对话里记一张工具卡片（调用与结果），Agent 运行时不必再记 Studio 工具。
+//! 单次结果控制在 6000 token 以内，列表按 `offset` 分片。
+//!
+//! 没有确认草稿、署名、放行、删除和写公司库的工具。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use sop_model::{
+    Actor, AskOption, ChatEvent, ChatMode, EventBody, FieldRef, Finding, FlowStep, Severity,
+    Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+};
+use sop_store::{
+    ConversationUpdate, DraftCell, IngestRecord, NewTask, Store, StoreError, TaskChange,
+    editable_fields, finding_operation,
+};
+
+use crate::error::ApiError;
+use crate::renders::{self, ViewOrder};
+use crate::routes::{ApiResult, AppState, with_store};
+
+/// Agent 每次请求都要带的令牌头。
+pub const TOKEN_HEADER: &str = "x-studio-token";
+
+/// 单次工具结果的上限。
+const RESULT_TOKENS: usize = 6000;
+/// 列表分片的预算，给结果里的其余字段留出余量。
+const CHUNK_TOKENS: usize = 4500;
+/// 能交给模型看的图片大小上限。
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 一条 MCP 通道属于谁。
+#[derive(Debug, Clone)]
+pub enum SeatRole {
+    /// 对话的主 Agent，执行者和轮次取对话里正在进行的一轮。
+    Main,
+    /// 主 Agent 派出的子 Agent，只在派出它的那一轮里、领到的范围内干活。
+    Sub(SubAgentInfo),
+}
+
+pub(crate) struct Seat {
+    token: String,
+    role: SeatRole,
+}
+
+/// 开着的通道，键是（对话，agent）。
+pub(crate) type Seats = Arc<Mutex<HashMap<(String, String), Seat>>>;
+
+impl AppState {
+    /// 给对话里的一个 Agent 开一条 MCP 通道 `/mcp/{conversation_id}/{agent}`，返回它每次
+    /// 请求要带的令牌。同一条通道重开时换新令牌，旧令牌作废。
+    pub fn open_seat(
+        &self,
+        conversation_id: &str,
+        agent: &str,
+        role: SeatRole,
+    ) -> std::io::Result<String> {
+        let token = random_hex(16)?;
+        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        seats.insert(
+            (conversation_id.to_owned(), agent.to_owned()),
+            Seat {
+                token: token.clone(),
+                role,
+            },
+        );
+        Ok(token)
+    }
+}
+
+fn random_hex(bytes: usize) -> std::io::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).map_err(std::io::Error::other)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 谁能用一个工具。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// 主 Agent 和所有子 Agent。
+    All,
+    /// 主 Agent 和起草的子 Agent。
+    Drafter,
+    /// 只有主 Agent。
+    Main,
+}
+
+struct ToolDef {
+    name: &'static str,
+    access: Access,
+    description: &'static str,
+}
+
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "list_projects",
+        access: Access::All,
+        description: "列出 Studio 里的产品项目，以及本对话当前归属的项目。",
+    },
+    ToolDef {
+        name: "open_project",
+        access: Access::Main,
+        description: "把本对话归到一个项目，之后的查询和写入都针对它。已归属的对话不能换项目。",
+    },
+    ToolDef {
+        name: "project",
+        access: Access::All,
+        description: "读取项目概况和工艺路线：每道工序的状态、所在页和页面版本、最新修订号、有没有导入记录。",
+    },
+    ToolDef {
+        name: "bom",
+        access: Access::All,
+        description: "按关键词检索导入的 BOM 行，带每行的 STEP 实例候选（依据和排名）和待核项。只有从 BOM 和 STEP 新建的项目才有。",
+    },
+    ToolDef {
+        name: "occurrences",
+        access: Access::All,
+        description: "按关键词检索导入时没对上 BOM 的 STEP 装配实例。",
+    },
+    ToolDef {
+        name: "import_findings",
+        access: Access::All,
+        description: "列出导入待核项，可按工序过滤。",
+    },
+    ToolDef {
+        name: "library",
+        access: Access::All,
+        description: "检索公司库：版式、标准、工具、步骤用语、标准件和辅料。kind 取 layout、standard、tool、stepPhrase、standardPart、consumable 之一，不填则全查。",
+    },
+    ToolDef {
+        name: "page",
+        access: Access::All,
+        description: "读取一张工序页：当前版本号、配图，以及可写的每一格（target 和现值）。还没确认的草稿格带 draft，写着改前的值和写入者。",
+    },
+    ToolDef {
+        name: "review",
+        access: Access::All,
+        description: "读取最新修订的复审结论：判定、能否签署、修订是否与当前页面一致，以及发现和与上一修订的差异，可按工序过滤。",
+    },
+    ToolDef {
+        name: "tasks",
+        access: Access::All,
+        description: "读取本对话的任务账本。",
+    },
+    ToolDef {
+        name: "render_status",
+        access: Access::All,
+        description: "查出图作业的进度和结果。",
+    },
+    ToolDef {
+        name: "view_image",
+        access: Access::All,
+        description: "看项目里的一张 PNG 或 JPEG 图片，如 page 返回的配图路径。模型不能读图时只会收到文字说明。",
+    },
+    ToolDef {
+        name: "write_page",
+        access: Access::Drafter,
+        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。每格都要写理由；改数量或工艺参数必须附出处（BOM 行、受控 SOP 单元格等），没有出处就别写，改用 ask 问工程师。页面已被别人改过时会被拒绝，重新读取后再写。",
+    },
+    ToolDef {
+        name: "render",
+        access: Access::Drafter,
+        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。order 的 focus 用 STEP 实例路径（occurrenceId），slot 是版式图位序号（从 0 起）。",
+    },
+    ToolDef {
+        name: "generate",
+        access: Access::Main,
+        description: "按当前页面生成新修订并自动复审，返回判定和发现数。之后用 review 看详情。",
+    },
+    ToolDef {
+        name: "add_task",
+        access: Access::Main,
+        description: "往任务账本加一项：目标、完成标准、属于主流程哪一步（import、bomMatch、draft、generate、review）、依赖和涉及的工序。起草任务必须指定工序。",
+    },
+    ToolDef {
+        name: "start_task",
+        access: Access::All,
+        description: "开始做账本里的一项，它依赖的任务须都已完成。",
+    },
+    ToolDef {
+        name: "submit_task",
+        access: Access::All,
+        description: "做完一项后交给 Studio 核验。Studio 按这一步从项目数据判定：通过记为完成，不过就退回返工并给出原因，返工 3 轮仍不过记为卡住。起草和复审对照当前页面的修订，修订落后时停在核验中，等 generate 后自动核验。",
+    },
+    ToolDef {
+        name: "cancel_task",
+        access: Access::Main,
+        description: "取消账本里的一项。",
+    },
+    ToolDef {
+        name: "propose_plan",
+        access: Access::Main,
+        description: "计划模式下，把写好的任务按执行顺序交给工程师确认。交完就结束这一轮，确认后再动手。",
+    },
+    ToolDef {
+        name: "ask",
+        access: Access::Main,
+        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填正在做、因此卡住的任务。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），BOM 匹配一步按此核验。问完就结束这一轮，回答会作为下一条消息发来。",
+    },
+];
+
+fn allowed(role: &SeatRole, access: Access) -> bool {
+    match (role, access) {
+        (SeatRole::Main, _) | (SeatRole::Sub(_), Access::All) => true,
+        (SeatRole::Sub(info), Access::Drafter) => {
+            matches!(info.scope, SubAgentScope::Draft { .. })
+        }
+        (SeatRole::Sub(_), Access::Main) => false,
+    }
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn input_schema(name: &str) -> Value {
+    let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，上次结果的 nextOffset"});
+    let query = json!({"type": "string", "description": "空格分隔的关键词，全部出现才算命中"});
+    let text = |description: &str| json!({"type": "string", "description": description});
+    let ids = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
+    let sources = json!({
+        "type": "array",
+        "description": "出处",
+        "items": object(json!({
+            "kind": {"type": "string", "enum": ["controlledSop", "bom", "routing", "cad", "drawing", "engineer", "companyStandard"]},
+            "reference": text("出处内的定位，如工作表与单元格、BOM 行、装配实例路径"),
+            "note": text("补充说明"),
+        }), &["kind", "reference"]),
+    });
+    match name {
+        "list_projects" | "project" | "tasks" => object(json!({"offset": offset}), &[]),
+        "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
+        "bom" | "occurrences" => object(json!({"query": query, "offset": offset}), &[]),
+        "import_findings" => object(
+            json!({"operationId": text("只看这道工序"), "offset": offset}),
+            &[],
+        ),
+        "library" => object(
+            json!({
+                "query": query,
+                "kind": {"type": "string", "enum": ["layout", "standard", "tool", "stepPhrase", "standardPart", "consumable"]},
+                "offset": offset,
+            }),
+            &[],
+        ),
+        "page" => object(
+            json!({"pageId": text("页编号"), "offset": offset}),
+            &["pageId"],
+        ),
+        "review" => object(
+            json!({"operationId": text("只看这道工序"), "offset": offset}),
+            &[],
+        ),
+        "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
+        "view_image" => object(
+            json!({"path": text("相对项目目录的路径，如 media/A05-0.png")}),
+            &["path"],
+        ),
+        "write_page" => object(
+            json!({
+                "pageId": text("页编号"),
+                "baseVersion": {"type": "integer", "minimum": 0, "description": "page 读到的版本号"},
+                "cells": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": object(json!({
+                        "target": {"type": "object", "description": "原样抄 page 返回的 target"},
+                        "value": text("写入后的文字，写法同 page 返回的现值"),
+                        "rationale": text("为什么这样写"),
+                        "sources": sources,
+                    }), &["target", "value", "rationale"]),
+                },
+            }),
+            &["pageId", "baseVersion", "cells"],
+        ),
+        "render" => object(
+            json!({
+                "pageId": text("页编号"),
+                "order": object(json!({
+                    "purpose": {
+                        "type": "string",
+                        "enum": ["overview", "localAssembly", "foolproof", "perHole", "wiring"],
+                        "description": "整机概览、局部装配、防错对照、逐孔位或接线",
+                    },
+                    "focus": {"type": "array", "items": object(json!({
+                        "occurrence": text("STEP 实例路径"),
+                        "label": text("标注文字"),
+                    }), &["occurrence"])},
+                    "context": ids("一起显示、帮助定位的实例路径"),
+                    "hidden": ids("出图时隐藏的实例路径"),
+                    "slot": {"type": "integer", "minimum": 0},
+                    "intent": text("这张图要让操作员看清什么"),
+                    "side": {"type": "string", "enum": ["front", "back", "both"]},
+                }), &["purpose", "focus", "slot", "intent", "side"]),
+            }),
+            &["pageId", "order"],
+        ),
+        "generate" => object(json!({}), &[]),
+        "add_task" => object(
+            json!({
+                "title": text("要做成什么"),
+                "doneWhen": text("完成标准"),
+                "step": {"type": "string", "enum": ["import", "bomMatch", "draft", "generate", "review"]},
+                "dependsOn": ids("要先完成的任务编号"),
+                "operationIds": ids("涉及的工序编号"),
+            }),
+            &["title", "doneWhen", "step"],
+        ),
+        "start_task" | "submit_task" | "cancel_task" => {
+            object(json!({"taskId": text("任务编号")}), &["taskId"])
+        }
+        "propose_plan" => object(json!({"taskIds": ids("按执行顺序")}), &["taskIds"]),
+        "ask" => object(
+            json!({
+                "question": text("问题"),
+                "options": {"type": "array", "items": object(json!({
+                    "label": text("选项"),
+                    "sources": sources,
+                }), &["label"])},
+                "taskId": text("因此卡住的任务"),
+                "findings": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "这个问题要工程师裁定的导入待核项编号，照抄 bom 返回的 findings[].id",
+                },
+            }),
+            &["question"],
+        ),
+        _ => object(json!({}), &[]),
+    }
+}
+
+/// 工具卡片上给人看的一句话。
+fn title(name: &str, args: &Value) -> String {
+    let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    let with_query = |what: &str| match s("query") {
+        "" => what.to_owned(),
+        q => format!("{what}：{q}"),
+    };
+    match name {
+        "list_projects" => "列出项目".into(),
+        "open_project" => format!("打开项目 {}", s("projectId")),
+        "project" => "读取项目和路线".into(),
+        "bom" => with_query("查 BOM"),
+        "occurrences" => with_query("查 STEP 实例"),
+        "import_findings" => "查导入待核项".into(),
+        "library" => with_query("查公司库"),
+        "page" => format!("读取 {}", s("pageId")),
+        "review" => "读取复审结论".into(),
+        "tasks" => "读取任务账本".into(),
+        "render_status" => format!("查出图作业 {}", s("jobId")),
+        "view_image" => format!("看图 {}", s("path")),
+        "write_page" => format!("写 {} 的草稿", s("pageId")),
+        "render" => format!("给 {} 安排出图", s("pageId")),
+        "generate" => "生成修订".into(),
+        "add_task" => format!("记任务：{}", s("title")),
+        "start_task" => format!("开始任务 {}", s("taskId")),
+        "submit_task" => format!("交任务 {} 核验", s("taskId")),
+        "cancel_task" => format!("取消任务 {}", s("taskId")),
+        "propose_plan" => "交计划给你确认".into(),
+        "ask" => "向你提问".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// `POST /mcp/{cid}/{agent}`。
+pub(crate) async fn serve(
+    State(state): State<AppState>,
+    Path((cid, agent)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok());
+    let role = {
+        let seats = state.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        match seats.get(&(cid.clone(), agent)) {
+            Some(seat) if Some(seat.token.as_str()) == token => seat.role.clone(),
+            _ => {
+                return ApiError::new(StatusCode::UNAUTHORIZED, "这条 MCP 通道没有开，或令牌不对")
+                    .into_response();
+            }
+        }
+    };
+    let message: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return rpc_reply(&Value::Null, Err((-32700, format!("JSON 有误：{e}")))),
+    };
+    // 通知和对服务端请求的应答都没有 id，不用回复。
+    let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let reply = match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => Ok(json!({
+            "protocolVersion": params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "studio", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        Some("ping") => Ok(json!({})),
+        Some("tools/list") => Ok(json!({
+            "tools": TOOLS
+                .iter()
+                .filter(|t| allowed(&role, t.access))
+                .map(|t| json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": input_schema(t.name),
+                }))
+                .collect::<Vec<_>>(),
+        })),
+        Some("tools/call") => Ok(call(&state, &cid, role, params).await),
+        Some(other) => Err((-32601, format!("不支持 {other}"))),
+        None => Err((-32600, "缺少 method".to_owned())),
+    };
+    rpc_reply(id, reply)
+}
+
+fn rpc_reply(id: &Value, reply: Result<Value, (i64, String)>) -> Response {
+    let body = match reply {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        }
+    };
+    Json(body).into_response()
+}
+
+/// 一次调用所在的位置：哪个对话、哪一轮、谁在调、这一轮允许做什么。
+#[derive(Clone)]
+struct Ctx {
+    cid: String,
+    turn_id: String,
+    mode: ChatMode,
+    /// 最近交的计划已确认。
+    plan_approved: bool,
+    /// 确认过的计划里的任务；计划模式下只能开始这些。
+    approved_tasks: Vec<String>,
+    actor: Actor,
+    role: SeatRole,
+    project_id: Option<String>,
+}
+
+impl Ctx {
+    fn resolve(store: &Store, cid: &str, role: SeatRole) -> sop_store::Result<Self> {
+        let conversation = store.conversation(cid)?;
+        let (turn, actor) = match &role {
+            SeatRole::Main => {
+                let turn = store
+                    .turns(cid)?
+                    .pop()
+                    .filter(|t| t.outcome.is_none())
+                    .ok_or_else(|| StoreError::Invalid("对话里没有进行中的一轮".into()))?;
+                let actor = Actor::Agent {
+                    model: turn.model.clone(),
+                };
+                (turn, actor)
+            }
+            SeatRole::Sub(info) => {
+                let turn = store.turn(&info.turn_id)?;
+                if turn.conversation_id != cid || turn.outcome.is_some() {
+                    return Err(StoreError::Invalid(
+                        "派出这个子 Agent 的那一轮已经结束".into(),
+                    ));
+                }
+                let actor = Actor::SubAgent {
+                    agent_id: info.id.clone(),
+                };
+                (turn, actor)
+            }
+        };
+        let (plan_approved, approved_tasks) = if turn.mode == ChatMode::Plan {
+            approvals(&store.events(cid, 0)?)
+        } else {
+            (false, Vec::new())
+        };
+        Ok(Self {
+            cid: cid.to_owned(),
+            turn_id: turn.id,
+            mode: turn.mode,
+            plan_approved,
+            approved_tasks,
+            actor,
+            role,
+            project_id: conversation.project_id,
+        })
+    }
+
+    fn project(&self) -> sop_store::Result<&str> {
+        self.project_id.as_deref().ok_or_else(|| {
+            StoreError::Invalid(
+                "对话还没归到项目，先用 list_projects 和 open_project 选定项目".into(),
+            )
+        })
+    }
+
+    /// 记账本、列计划：问答模式不行。
+    fn may_plan(&self) -> sop_store::Result<()> {
+        if self.mode == ChatMode::Ask {
+            return Err(StoreError::Invalid(
+                "问答模式只查不写；要动手请工程师切到派活或计划模式".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 写草稿、出图、生成、推进任务：计划模式要等计划确认。
+    fn may_write(&self) -> sop_store::Result<()> {
+        self.may_plan()?;
+        if self.mode == ChatMode::Plan && !self.plan_approved {
+            return Err(StoreError::Invalid(
+                "计划还没确认：先用 add_task 写好任务、propose_plan 交给工程师，确认后再动手"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 子 Agent 只能动领到的工序。
+    fn may_touch(&self, operation_id: &str) -> sop_store::Result<()> {
+        let SeatRole::Sub(info) = &self.role else {
+            return Ok(());
+        };
+        match &info.scope {
+            SubAgentScope::Draft { operation_ids }
+                if operation_ids.iter().any(|o| o == operation_id) =>
+            {
+                Ok(())
+            }
+            SubAgentScope::Draft { operation_ids } => Err(StoreError::Invalid(format!(
+                "你领到的工序是 {}，不能改 {operation_id}",
+                operation_ids.join("、")
+            ))),
+            SubAgentScope::Review { .. } => Err(StoreError::Invalid(
+                "复核只读不写，发现的问题写进结论交回".into(),
+            )),
+        }
+    }
+
+    /// 计划模式下只能开始确认过的计划里的任务。
+    fn may_start(&self, task_id: &str) -> sop_store::Result<()> {
+        self.may_write()?;
+        if self.mode == ChatMode::Plan && !self.approved_tasks.iter().any(|t| t == task_id) {
+            return Err(StoreError::Invalid(format!(
+                "任务 {task_id} 不在确认过的计划里：用 propose_plan 交给工程师确认后再做"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 解析之后这一轮可能已经结束（工程师停止或换了下一轮）；在存储锁内复查。
+    fn still_open(&self, store: &Store) -> sop_store::Result<()> {
+        if store.turn(&self.turn_id)?.outcome.is_some() {
+            return Err(StoreError::Conflict("这一轮已经结束，不再执行".into()));
+        }
+        Ok(())
+    }
+
+    /// 子 Agent 只能推进领到的任务。
+    fn own_task(&self, task_id: &str) -> sop_store::Result<()> {
+        match &self.role {
+            SeatRole::Sub(info) if info.task_id != task_id => Err(StoreError::Invalid(format!(
+                "你领到的是任务 {}，不能动 {task_id}",
+                info.task_id
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// 计划确认情况：最近交的计划是否已确认，以及历次确认过的计划里的任务。
+/// 确认针对它之前最近交的那份计划。
+fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
+    let mut pending: Option<&Vec<String>> = None;
+    let mut latest = false;
+    let mut approved = Vec::new();
+    for e in events {
+        match &e.body {
+            EventBody::Plan { task_ids } => {
+                pending = Some(task_ids);
+                latest = false;
+            }
+            EventBody::PlanApproved => {
+                if let Some(ids) = pending.take() {
+                    approved.extend(ids.iter().cloned());
+                    latest = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (latest, approved)
+}
+
+/// 交给模型的结果。
+struct Output {
+    text: String,
+    image: Option<(&'static str, String)>,
+    /// 这次调用写过的页。
+    pages: Vec<String>,
+}
+
+impl Output {
+    fn json(value: Value) -> Self {
+        Self {
+            text: cap(&value.to_string()),
+            image: None,
+            pages: Vec::new(),
+        }
+    }
+}
+
+/// 粗估 token：ASCII 约 3 字符一个，其余（多为汉字）按 1.5 个算，宁多勿少。
+fn tokens(s: &str) -> usize {
+    let (ascii, other) = s.chars().fold((0usize, 0usize), |(a, o), c| {
+        if c.is_ascii() { (a + 1, o) } else { (a, o + 1) }
+    });
+    estimate(ascii, other)
+}
+
+fn estimate(ascii: usize, other: usize) -> usize {
+    ascii.div_ceil(3) + other + other.div_ceil(2)
+}
+
+/// 超出上限时截断，并告诉模型结果不完整。
+fn cap(text: &str) -> String {
+    clip(text, RESULT_TOKENS, "…（结果过长已截断，请缩小范围再查）")
+}
+
+/// 不超过 `budget` 时原样返回，否则截到预算内并接上 `note`。
+fn clip(text: &str, budget: usize, note: &str) -> String {
+    if tokens(text) <= budget {
+        return text.to_owned();
+    }
+    let budget = budget.saturating_sub(tokens(note));
+    let (mut ascii, mut other, mut end) = (0, 0, 0);
+    for (i, c) in text.char_indices() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            other += 1;
+        }
+        if estimate(ascii, other) > budget {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    format!("{}{note}", &text[..end])
+}
+
+/// 从 `offset` 起按预算取一段，至少一条。`nextOffset` 为空表示已到末尾。
+/// 单条就超预算时换成截短的文本，保证这一段和翻页号完整交回。
+fn chunk(items: Vec<Value>, offset: usize) -> Value {
+    let total = items.len();
+    let mut used = 0;
+    let mut out = Vec::new();
+    for item in items.into_iter().skip(offset) {
+        let text = item.to_string();
+        let mut cost = tokens(&text);
+        let item = if cost > CHUNK_TOKENS {
+            // 截短的 JSON 放进字符串会再转义，只取一半预算。
+            let short =
+                json!({"truncated": clip(&text, CHUNK_TOKENS / 2, "…（这一条过长已截断）")});
+            cost = tokens(&short.to_string());
+            short
+        } else {
+            item
+        };
+        if !out.is_empty() && used + cost > CHUNK_TOKENS {
+            break;
+        }
+        used += cost;
+        out.push(item);
+    }
+    let end = offset.min(total) + out.len();
+    json!({
+        "total": total,
+        "offset": offset,
+        "items": out,
+        "nextOffset": (end < total).then_some(end),
+    })
+}
+
+fn terms(query: Option<&str>) -> Vec<String> {
+    query
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn hit(terms: &[String], item: &Value) -> bool {
+    let hay = item.to_string().to_lowercase();
+    terms.iter().all(|t| hay.contains(t.as_str()))
+}
+
+fn parse<T: DeserializeOwned>(args: Value) -> sop_store::Result<T> {
+    serde_json::from_value(args).map_err(|e| StoreError::Invalid(format!("参数不对：{e}")))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Listing {
+    query: Option<String>,
+    kind: Option<String>,
+    operation_id: Option<String>,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageArgs {
+    page_id: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobArgs {
+    job_id: String,
+}
+
+#[derive(Deserialize)]
+struct PathArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteArgs {
+    page_id: String,
+    base_version: u64,
+    cells: Vec<CellArgs>,
+}
+
+#[derive(Deserialize)]
+struct CellArgs {
+    target: FieldRef,
+    value: String,
+    rationale: String,
+    #[serde(default)]
+    sources: Vec<Source>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderArgs {
+    page_id: String,
+    order: ViewOrder,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskArgs {
+    title: String,
+    done_when: String,
+    step: FlowStep,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    operation_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskIdArgs {
+    task_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanArgs {
+    task_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskArgs {
+    question: String,
+    #[serde(default)]
+    options: Vec<OptionArgs>,
+    task_id: Option<String>,
+    #[serde(default)]
+    findings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OptionArgs {
+    label: String,
+    #[serde(default)]
+    sources: Vec<Source>,
+}
+
+/// 执行一次 `tools/call`，结果按 MCP 的 `CallToolResult` 交回。
+async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Value {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let args = match params.get("arguments") {
+        Some(Value::Null) | None => json!({}),
+        Some(a) => a.clone(),
+    };
+    let Some(tool) = TOOLS
+        .iter()
+        .find(|t| t.name == name && allowed(&role, t.access))
+    else {
+        return refused(&format!("没有工具 {name}"));
+    };
+
+    let (cid_owned, input, card) = (cid.to_owned(), args.to_string(), title(tool.name, &args));
+    let opened = with_store(state, move |store| {
+        let ctx = Ctx::resolve(store, &cid_owned, role)?;
+        let call_id = random_hex(8).map_err(|e| StoreError::Io {
+            path: "getrandom".into(),
+            source: e,
+        })?;
+        store.append_event(
+            &ctx.cid,
+            Some(&ctx.turn_id),
+            &ctx.actor,
+            EventBody::ToolCall {
+                call_id: call_id.clone(),
+                tool: name,
+                title: card,
+                input,
+            },
+        )?;
+        Ok((ctx, call_id))
+    })
+    .await;
+    let (ctx, call_id) = match opened {
+        Ok(opened) => opened,
+        Err(e) => return refused(&e.message),
+    };
+
+    let result = execute(state, &ctx, tool.name, args).await;
+    let (outcome, output) = match result {
+        Ok(output) => (ToolOutcome::Ok, output),
+        Err(e) => {
+            let outcome = if e.status.is_client_error() {
+                ToolOutcome::Blocked {
+                    reason: e.message.clone(),
+                }
+            } else {
+                ToolOutcome::Failed {
+                    message: e.message.clone(),
+                }
+            };
+            (
+                outcome,
+                Output {
+                    text: e.message,
+                    image: None,
+                    pages: Vec::new(),
+                },
+            )
+        }
+    };
+    let is_error = outcome != ToolOutcome::Ok;
+    let (text, pages) = (output.text.clone(), output.pages.clone());
+    let recorded = with_store(state, move |store| {
+        store.append_event(
+            &ctx.cid,
+            Some(&ctx.turn_id),
+            &ctx.actor,
+            EventBody::ToolResult {
+                call_id,
+                outcome,
+                output: text,
+                pages,
+            },
+        )
+    })
+    .await;
+    if let Err(e) = recorded {
+        return refused(&format!("工具已执行，但记录结果失败：{}", e.message));
+    }
+
+    let mut content = Vec::new();
+    if let Some((mime, data)) = output.image {
+        content.push(json!({"type": "image", "data": data, "mimeType": mime}));
+    }
+    content.push(json!({"type": "text", "text": output.text}));
+    json!({"content": content, "isError": is_error})
+}
+
+fn refused(message: &str) -> Value {
+    json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
+async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
+    match name {
+        "render" => render(state, ctx, args).await,
+        "render_status" => {
+            let a: JobArgs = parse(args)?;
+            let job = state
+                .renders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&a.job_id)
+                .cloned()
+                .filter(|job| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
+                .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
+            Ok(Output::json(
+                serde_json::to_value(job).map_err(StoreError::from)?,
+            ))
+        }
+        _ => {
+            let (ctx, name) = (ctx.clone(), name.to_owned());
+            with_store(state, move |store| {
+                ctx.still_open(store)?;
+                run(store, &ctx, &name, args)
+            })
+            .await
+        }
+    }
+}
+
+async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: RenderArgs = parse(args)?;
+    ctx.may_write()?;
+    let pid = ctx.project()?.to_owned();
+    let (id, page_id, open) = (pid.clone(), a.page_id.clone(), ctx.clone());
+    let operation = with_store(state, move |store| {
+        open.still_open(store)?;
+        Ok(store.page(&id, &page_id)?.operation_id)
+    })
+    .await?;
+    ctx.may_touch(&operation)?;
+    let job = renders::queue(state, pid, a.page_id, a.order).await?;
+    Ok(Output::json(json!({
+        "jobId": job.id,
+        "state": job.state,
+        "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
+    })))
+}
+
+fn ingest(store: &Store, pid: &str) -> sop_store::Result<Option<IngestRecord>> {
+    match store.ingest_record(pid) {
+        Ok(record) => Ok(Some(record)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
+    ingest(store, pid)?.ok_or_else(|| {
+        StoreError::Invalid(format!(
+            "项目 {pid} 没有导入记录：它是从成品 SOP 导入的，没有 BOM 和 STEP"
+        ))
+    })
+}
+
+fn state_json(state: &WorkState) -> sop_store::Result<Value> {
+    Ok(match state {
+        WorkState::Conflict { findings } => json!({"kind": "conflict", "findings": findings.len()}),
+        WorkState::NeedsConfirmation { findings } => {
+            json!({"kind": "needsConfirmation", "findings": findings.len()})
+        }
+        other => serde_json::to_value(other)?,
+    })
+}
+
+fn tagged<T: serde::Serialize>(kind: &str, list: &[T]) -> sop_store::Result<Vec<Value>> {
+    list.iter()
+        .map(|item| Ok(json!({"kind": kind, "item": serde_json::to_value(item)?})))
+        .collect()
+}
+
+fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Result<Output> {
+    let project = store.project(pid)?;
+    let pages = store.pages(pid)?;
+    let mut items = Vec::new();
+    for op in &project.route {
+        let mut op_pages = Vec::new();
+        for p in pages.iter().filter(|p| p.operation_id == op.id) {
+            let version = store.versioned_page(pid, &p.id)?.version;
+            op_pages.push(json!({"pageId": p.id, "sheet": p.sheet_name, "version": version}));
+        }
+        items.push(json!({
+            "id": op.id,
+            "code": op.code,
+            "name": op.name,
+            "kind": op.kind,
+            "keyStation": op.key_station,
+            "state": state_json(&op.state)?,
+            "pages": op_pages,
+        }));
+    }
+    Ok(Output::json(json!({
+        "id": project.id,
+        "name": project.name,
+        "model": project.model,
+        "revision": project.revision,
+        "imported": ingest(store, pid)?.is_some(),
+        "latestRevision": store.latest_revision(pid)?.map(|r| r.number),
+        "operations": chunk(items, offset),
+    })))
+}
+
+/// 一条发现是否属于要看的工序；没指定工序时都要。
+fn in_operation(f: &Finding, pages: &[sop_model::Page], operation_id: Option<&str>) -> bool {
+    operation_id.is_none_or(|op| finding_operation(f, pages) == Some(op))
+}
+
+fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Result<Output> {
+    match name {
+        "list_projects" => {
+            let a: Listing = parse(args)?;
+            let items = store
+                .projects()?
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "model": p.model,
+                        "revision": p.revision,
+                        "operations": p.route.len(),
+                    })
+                })
+                .collect();
+            Ok(Output::json(json!({
+                "current": ctx.project_id,
+                "projects": chunk(items, a.offset),
+            })))
+        }
+        "open_project" => {
+            let a: ProjectArgs = parse(args)?;
+            store.update_conversation(
+                &ctx.cid,
+                ConversationUpdate {
+                    project_id: Some(a.project_id.clone()),
+                    ..ConversationUpdate::default()
+                },
+            )?;
+            project_overview(store, &a.project_id, 0)
+        }
+        "project" => {
+            let a: Listing = parse(args)?;
+            project_overview(store, ctx.project()?, a.offset)
+        }
+        "bom" => {
+            let a: Listing = parse(args)?;
+            let pid = ctx.project()?;
+            let record = require_ingest(store, pid)?;
+            let settled = store.settled_findings(pid)?;
+            let terms = terms(a.query.as_deref());
+            let mut items = Vec::new();
+            for line in &record.bom {
+                let prefix = format!("bom:{}:", line.row);
+                let candidates: Vec<Value> = record
+                    .matches
+                    .lines
+                    .iter()
+                    .filter(|m| m.row == line.row)
+                    .flat_map(|m| &m.candidates)
+                    .map(|c| {
+                        json!({
+                            "occurrenceId": c.occurrence_id,
+                            "path": c.path.join(" / "),
+                            "basis": c.basis,
+                            "rank": c.rank,
+                        })
+                    })
+                    .collect();
+                let findings: Vec<Value> = record
+                    .findings
+                    .iter()
+                    .filter(|f| f.id.starts_with(&prefix))
+                    .map(|f| {
+                        json!({
+                            "id": f.id,
+                            "severity": f.severity,
+                            "message": f.message,
+                            "settled": settled.contains(&f.id),
+                        })
+                    })
+                    .collect();
+                let item = json!({
+                    "row": line.row,
+                    "sequence": line.sequence,
+                    "partNo": line.part_no,
+                    "drawingNo": line.drawing_no,
+                    "name": line.name,
+                    "specification": line.specification,
+                    "quantity": line.quantity,
+                    "unit": line.unit,
+                    "qtyProduct": line.qty_product,
+                    "keyMaterial": line.key_material,
+                    "candidates": candidates,
+                    "findings": findings,
+                });
+                if hit(&terms, &item) {
+                    items.push(item);
+                }
+            }
+            Ok(Output::json(json!({"bom": chunk(items, a.offset)})))
+        }
+        "occurrences" => {
+            let a: Listing = parse(args)?;
+            let record = require_ingest(store, ctx.project()?)?;
+            let terms = terms(a.query.as_deref());
+            let items = record
+                .matches
+                .unmatched_occurrences
+                .iter()
+                .map(|o| {
+                    json!({
+                        "occurrenceId": o.occurrence_id,
+                        "path": o.path.join(" / "),
+                        "component": o.component_name,
+                        "bodies": o.bodies.len(),
+                    })
+                })
+                .filter(|item| hit(&terms, item))
+                .collect();
+            Ok(Output::json(json!({"unmatched": chunk(items, a.offset)})))
+        }
+        "import_findings" => {
+            let a: Listing = parse(args)?;
+            let pid = ctx.project()?;
+            let record = require_ingest(store, pid)?;
+            let pages = store.pages(pid)?;
+            let items = record
+                .findings
+                .iter()
+                .filter(|f| in_operation(f, &pages, a.operation_id.as_deref()))
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            Ok(Output::json(json!({"findings": chunk(items, a.offset)})))
+        }
+        "library" => {
+            let a: Listing = parse(args)?;
+            const KINDS: [&str; 6] = [
+                "layout",
+                "standard",
+                "tool",
+                "stepPhrase",
+                "standardPart",
+                "consumable",
+            ];
+            if let Some(kind) = a.kind.as_deref()
+                && !KINDS.contains(&kind)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "kind 只能是 {}",
+                    KINDS.join("、")
+                )));
+            }
+            let lib = store.library()?;
+            let want = |kind: &str| a.kind.as_deref().is_none_or(|k| k == kind);
+            let mut items = Vec::new();
+            if want("layout") {
+                items.extend(
+                    lib.layouts
+                        .iter()
+                        .map(|l| json!({"kind": "layout", "item": {"id": l.id, "name": l.name}})),
+                );
+            }
+            if want("standard") {
+                items.extend(tagged("standard", &lib.standards)?);
+            }
+            if want("tool") {
+                items.extend(tagged("tool", &lib.tools)?);
+            }
+            if want("stepPhrase") {
+                items.extend(tagged("stepPhrase", &lib.step_phrases)?);
+            }
+            if want("standardPart") {
+                items.extend(tagged("standardPart", &lib.standard_parts)?);
+            }
+            if want("consumable") {
+                items.extend(tagged("consumable", &lib.consumables)?);
+            }
+            let terms = terms(a.query.as_deref());
+            items.retain(|item| hit(&terms, item));
+            Ok(Output::json(json!({"library": chunk(items, a.offset)})))
+        }
+        "page" => {
+            let a: PageArgs = parse(args)?;
+            let pid = ctx.project()?;
+            let current = store.versioned_page(pid, &a.page_id)?;
+            let formats = store.formats(&current.page)?;
+            let drafts = store.page_drafts(pid, &a.page_id)?;
+            let items = editable_fields(&current.page, &formats)
+                .into_iter()
+                .map(
+                    |field| match drafts.iter().rev().find(|w| w.target == field.target) {
+                        Some(w) => json!({
+                            "target": field.target,
+                            "value": field.value,
+                            "draft": {"before": w.before, "by": w.actor, "turnId": w.turn_id},
+                        }),
+                        None => json!({"target": field.target, "value": field.value}),
+                    },
+                )
+                .collect();
+            let page = &current.page;
+            Ok(Output::json(json!({
+                "pageId": page.id,
+                "operationId": page.operation_id,
+                "sheetName": page.sheet_name,
+                "layoutId": page.layout_id,
+                "version": current.version,
+                "panels": page.panels.iter().map(|p| json!({"id": p.id, "image": p.image})).collect::<Vec<_>>(),
+                "fields": chunk(items, a.offset),
+            })))
+        }
+        "review" => {
+            let a: Listing = parse(args)?;
+            let pid = ctx.project()?;
+            let Some(latest) = store.latest_revision(pid)? else {
+                return Ok(Output::json(json!({
+                    "revision": null,
+                    "note": "还没有修订，先 generate",
+                })));
+            };
+            let review = store.review_state(pid)?;
+            let pages = store.pages(pid)?;
+            let op = a.operation_id.as_deref();
+            let audit = review
+                .history
+                .audits
+                .iter()
+                .find(|x| x.revision == latest.number);
+            let mut items = Vec::new();
+            for f in audit.iter().flat_map(|x| &x.findings) {
+                if in_operation(f, &pages, op) {
+                    items.push(json!({"kind": "finding", "finding": f}));
+                }
+            }
+            let page_op = |page_id: Option<&str>| {
+                page_id.and_then(|id| {
+                    pages
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.operation_id.as_str())
+                })
+            };
+            for change in review
+                .history
+                .diffs
+                .iter()
+                .filter(|d| d.to == latest.number)
+                .flat_map(|d| &d.changes)
+            {
+                let page_id = match change {
+                    sop_model::FileChange::Field { page_id, .. } => Some(page_id.as_str()),
+                    sop_model::FileChange::FileOnly { page_id, .. } => page_id.as_deref(),
+                };
+                if op.is_none_or(|op| page_op(page_id) == Some(op)) {
+                    items.push(json!({"kind": "change", "change": change}));
+                }
+            }
+            Ok(Output::json(json!({
+                "revision": latest.number,
+                "origin": latest.origin,
+                "current": store.current_revision(pid)?.is_some(),
+                "verdict": audit.map(|x| x.verdict),
+                "gate": review.gates.iter().find(|g| g.revision == latest.number).map(|g| g.gate),
+                "items": chunk(items, a.offset),
+            })))
+        }
+        "tasks" => {
+            let a: Listing = parse(args)?;
+            let items = store
+                .tasks(&ctx.cid)?
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            Ok(Output::json(json!({"tasks": chunk(items, a.offset)})))
+        }
+        "view_image" => {
+            let a: PathArgs = parse(args)?;
+            let ext = a
+                .path
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                _ => return Err(StoreError::Invalid("只能看 PNG 或 JPEG 图片".into())),
+            };
+            let path = store.project_file(ctx.project()?, &a.path)?;
+            let missing = || StoreError::NotFound(format!("图片 {}", a.path));
+            let size = std::fs::metadata(&path).map_err(|_| missing())?.len();
+            if size > MAX_IMAGE_BYTES {
+                return Err(StoreError::Invalid(format!(
+                    "图片 {} 超过 {} MB",
+                    a.path,
+                    MAX_IMAGE_BYTES / 1024 / 1024
+                )));
+            }
+            let bytes = std::fs::read(&path).map_err(|_| missing())?;
+            Ok(Output {
+                text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
+                image: Some((mime, STANDARD.encode(bytes))),
+                pages: Vec::new(),
+            })
+        }
+        "write_page" => {
+            let a: WriteArgs = parse(args)?;
+            ctx.may_write()?;
+            let pid = ctx.project()?;
+            ctx.may_touch(&store.page(pid, &a.page_id)?.operation_id)?;
+            let asked = a.cells.len();
+            let cells = a
+                .cells
+                .into_iter()
+                .map(|c| DraftCell {
+                    target: c.target,
+                    after: c.value,
+                    rationale: c.rationale,
+                    sources: c.sources,
+                })
+                .collect();
+            let writes = store.write_drafts(
+                pid,
+                &a.page_id,
+                &ctx.turn_id,
+                &ctx.actor,
+                a.base_version,
+                cells,
+            )?;
+            let version = store.versioned_page(pid, &a.page_id)?.version;
+            let mut output = Output::json(json!({
+                "pageId": a.page_id,
+                "version": version,
+                "written": writes
+                    .iter()
+                    .map(|w| json!({"id": w.id, "target": w.target, "before": w.before, "after": w.after}))
+                    .collect::<Vec<_>>(),
+                "unchanged": asked - writes.len(),
+            }));
+            if !writes.is_empty() {
+                output.pages.push(a.page_id);
+            }
+            Ok(output)
+        }
+        "generate" => {
+            ctx.may_write()?;
+            let pid = ctx.project()?;
+            let rev = store.generate(pid)?;
+            let verified: Vec<Value> = store
+                .verify_waiting(pid, &rev)?
+                .into_iter()
+                .map(|v| json!({"task": v.task.id, "state": v.task.state, "problems": v.problems}))
+                .collect();
+            let review = store.review_state(pid)?;
+            let audit = review
+                .history
+                .audits
+                .iter()
+                .find(|x| x.revision == rev.number);
+            let count = |s: Severity| {
+                audit.map_or(0, |x| x.findings.iter().filter(|f| f.severity == s).count())
+            };
+            Ok(Output::json(json!({
+                "revision": rev.number,
+                "verdict": audit.map(|x| x.verdict),
+                "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
+                "blocking": count(Severity::Blocking),
+                "review": count(Severity::Review),
+                "verified": verified,
+                "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
+            })))
+        }
+        "add_task" => {
+            let a: TaskArgs = parse(args)?;
+            ctx.may_plan()?;
+            let task = store.add_task(
+                &ctx.cid,
+                Some(&ctx.turn_id),
+                &ctx.actor,
+                NewTask {
+                    title: a.title,
+                    done_when: a.done_when,
+                    step: a.step,
+                    depends_on: a.depends_on,
+                    operation_ids: a.operation_ids,
+                },
+            )?;
+            Ok(Output::json(serde_json::to_value(task)?))
+        }
+        "start_task" | "cancel_task" => {
+            let a: TaskIdArgs = parse(args)?;
+            let change = if name == "start_task" {
+                ctx.may_start(&a.task_id)?;
+                ctx.own_task(&a.task_id)?;
+                TaskChange::Start
+            } else {
+                ctx.may_plan()?;
+                TaskChange::Cancel
+            };
+            let task =
+                store.update_task(&ctx.cid, &a.task_id, Some(&ctx.turn_id), &ctx.actor, change)?;
+            Ok(Output::json(serde_json::to_value(task)?))
+        }
+        "submit_task" => {
+            let a: TaskIdArgs = parse(args)?;
+            ctx.may_write()?;
+            ctx.own_task(&a.task_id)?;
+            let checked =
+                store.submit_task(&ctx.cid, &a.task_id, Some(&ctx.turn_id), &ctx.actor)?;
+            let note = match &checked.task.state {
+                TaskState::Done => "核验通过",
+                TaskState::Blocked { .. } => {
+                    "返工满上限仍未通过，已交给工程师；用 ask 说明卡在哪里"
+                }
+                TaskState::Verifying => {
+                    "修订落后于当前页面，任务停在核验中；主 Agent 用 generate 生成修订后 Studio 自动核验"
+                }
+                _ => "核验不过，按 problems 返工后再交",
+            };
+            Ok(Output::json(json!({
+                "task": checked.task,
+                "problems": checked.problems,
+                "note": note,
+            })))
+        }
+        "propose_plan" => {
+            let a: PlanArgs = parse(args)?;
+            if ctx.mode != ChatMode::Plan {
+                return Err(StoreError::Invalid(
+                    "只有计划模式要先交计划；派活模式直接做".into(),
+                ));
+            }
+            if a.task_ids.is_empty() {
+                return Err(StoreError::Invalid("计划里至少要有一项任务".into()));
+            }
+            let tasks = store.tasks(&ctx.cid)?;
+            if let Some(missing) = a
+                .task_ids
+                .iter()
+                .find(|id| !tasks.iter().any(|t| t.id == **id))
+            {
+                return Err(StoreError::Invalid(format!("任务 {missing} 不在账本里")));
+            }
+            store.append_event(
+                &ctx.cid,
+                Some(&ctx.turn_id),
+                &ctx.actor,
+                EventBody::Plan {
+                    task_ids: a.task_ids,
+                },
+            )?;
+            Ok(Output::json(json!({
+                "note": "计划已交给工程师确认。现在结束这一轮，确认后再动手。",
+            })))
+        }
+        "ask" => {
+            let a: AskArgs = parse(args)?;
+            let question = a.question.trim();
+            if question.is_empty() {
+                return Err(StoreError::Invalid("请写下问题".into()));
+            }
+            if let Some(task_id) = &a.task_id {
+                ctx.may_plan()?;
+                if !store
+                    .tasks(&ctx.cid)?
+                    .iter()
+                    .any(|t| t.id == *task_id && t.state == TaskState::InProgress)
+                {
+                    return Err(StoreError::Invalid(format!("任务 {task_id} 不在进行中")));
+                }
+            }
+            if !a.findings.is_empty() {
+                let known = require_ingest(store, ctx.project()?)?.findings;
+                if let Some(unknown) = a
+                    .findings
+                    .iter()
+                    .find(|id| !known.iter().any(|f| f.id == **id))
+                {
+                    return Err(StoreError::Invalid(format!(
+                        "导入待核项里没有 {unknown}，编号照抄 bom 返回的"
+                    )));
+                }
+            }
+            let asked = store
+                .events(&ctx.cid, 0)?
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::Ask { .. }))
+                .count();
+            let question_id = format!("q{}", asked + 1);
+            store.append_event(
+                &ctx.cid,
+                Some(&ctx.turn_id),
+                &ctx.actor,
+                EventBody::Ask {
+                    question_id: question_id.clone(),
+                    prompt: question.to_owned(),
+                    options: a
+                        .options
+                        .into_iter()
+                        .map(|o| AskOption {
+                            label: o.label,
+                            sources: o.sources,
+                        })
+                        .collect(),
+                    findings: a.findings,
+                },
+            )?;
+            if let Some(task_id) = &a.task_id {
+                store.update_task(
+                    &ctx.cid,
+                    task_id,
+                    Some(&ctx.turn_id),
+                    &ctx.actor,
+                    TaskChange::Await {
+                        question_id: question_id.clone(),
+                    },
+                )?;
+            }
+            Ok(Output::json(json!({
+                "questionId": question_id,
+                "note": "问题已发给工程师。现在结束这一轮，回答会作为下一条消息发来。",
+            })))
+        }
+        other => Err(StoreError::Invalid(format!("没有工具 {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_pages_by_budget_and_reports_next_offset() {
+        let items: Vec<Value> = (0..400)
+            .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(3)}))
+            .collect();
+        let first = chunk(items.clone(), 0);
+        let next = first["nextOffset"].as_u64().unwrap_or(0);
+        assert!(next > 0 && next < 400);
+        assert!(tokens(&first.to_string()) <= RESULT_TOKENS);
+        let last = chunk(items, 399);
+        assert_eq!(last["items"].as_array().map(Vec::len), Some(1));
+        assert!(last["nextOffset"].is_null());
+    }
+
+    #[test]
+    fn cap_cuts_long_text_under_the_limit() {
+        let long = "工".repeat(10_000);
+        let out = cap(&long);
+        assert!(tokens(&out) <= RESULT_TOKENS);
+        assert!(out.ends_with("请缩小范围再查）"));
+        assert_eq!(cap("短"), "短");
+    }
+
+    #[test]
+    fn sub_agents_see_only_their_tools() {
+        let sub = |scope| {
+            SeatRole::Sub(SubAgentInfo {
+                id: "s1".into(),
+                turn_id: "c-t1".into(),
+                task_id: "t1".into(),
+                scope,
+                brief: String::new(),
+                state: sop_model::SubAgentState::Running,
+            })
+        };
+        let names = |role: &SeatRole| -> Vec<&str> {
+            TOOLS
+                .iter()
+                .filter(|t| allowed(role, t.access))
+                .map(|t| t.name)
+                .collect()
+        };
+        let drafter = names(&sub(SubAgentScope::Draft {
+            operation_ids: vec!["OP2".into()],
+        }));
+        let reviewer = names(&sub(SubAgentScope::Review {
+            operation_ids: vec!["OP2".into()],
+        }));
+        assert!(drafter.contains(&"write_page") && drafter.contains(&"submit_task"));
+        assert!(!reviewer.contains(&"write_page") && reviewer.contains(&"submit_task"));
+        for main_only in [
+            "generate",
+            "add_task",
+            "ask",
+            "open_project",
+            "propose_plan",
+        ] {
+            assert!(!drafter.contains(&main_only) && !reviewer.contains(&main_only));
+        }
+        assert_eq!(names(&SeatRole::Main).len(), TOOLS.len());
+    }
+
+    #[test]
+    fn no_tool_confirms_signs_releases_deletes_or_writes_the_library() {
+        for t in TOOLS {
+            for word in [
+                "sign",
+                "confirm",
+                "release",
+                "delete",
+                "remove",
+                "put_library",
+            ] {
+                assert!(!t.name.contains(word), "{} 不该开放", t.name);
+            }
+        }
+    }
+}

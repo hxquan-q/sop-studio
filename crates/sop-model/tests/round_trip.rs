@@ -469,6 +469,7 @@ fn chat_events_round_trip() -> TestResult {
                     label: "按 BOM".into(),
                     sources: vec![source("BOM!C7")],
                 }],
+                findings: vec!["bom:7:count".into()],
             },
         ),
         event(
@@ -480,6 +481,7 @@ fn chat_events_round_trip() -> TestResult {
                     conversation_id: "c1".into(),
                     title: "补齐 OP-20 物料".into(),
                     done_when: "物料与 BOM 一致".into(),
+                    step: FlowStep::Draft,
                     depends_on: vec![],
                     state: TaskState::AwaitingAnswer {
                         question_id: "q1".into(),
@@ -520,6 +522,7 @@ fn chat_events_round_trip() -> TestResult {
     );
     assert_eq!(value[2]["body"]["kind"], "ask");
     assert_eq!(value[2]["body"]["questionId"], "q1");
+    assert_eq!(value[2]["body"]["findings"], json!(["bom:7:count"]));
     assert_eq!(
         value[3]["body"]["task"]["state"],
         json!({ "kind": "awaitingAnswer", "questionId": "q1" })

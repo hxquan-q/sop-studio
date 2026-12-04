@@ -6,6 +6,7 @@ mod api;
 mod assets;
 mod error;
 mod imports;
+mod mcp;
 mod renders;
 mod routes;
 
@@ -15,6 +16,7 @@ pub use api::{
 pub use assets::{Asset, DirAssets, WebAssets};
 pub use error::ApiError;
 pub use imports::{ImportJob, ImportState};
+pub use mcp::{SeatRole, TOKEN_HEADER};
 pub use renders::{RenderJob, RenderJobState, RenderStatus, ViewOrder};
 pub use routes::{AppState, router};
 pub use sop_agent::{AgentConfig, AgentTurnRequest};

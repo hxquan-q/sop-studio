@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub use context::{AskContext, EditableField, HistoryEntry, ImageInput, context};
+pub use context::{AskContext, HistoryEntry, ImageInput, context};
 pub use error::AgentError;
 pub use lookup::{Fact, Facts, serve_lookup};
 pub use profile::Profile;

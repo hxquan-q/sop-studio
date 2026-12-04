@@ -20,7 +20,7 @@ use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
 use crate::api::{AgentStatus, ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
-use crate::{agent_turns, imports, renders};
+use crate::{agent_turns, imports, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -38,6 +38,7 @@ pub struct AppState {
     pub(crate) imports: imports::Jobs,
     pub(crate) renders: renders::Jobs,
     pub(crate) render_session: renders::SessionSlot,
+    pub(crate) seats: mcp::Seats,
 }
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
@@ -68,72 +69,91 @@ pub fn router(
     agent: Option<Arc<AgentConfig>>,
     solidcraft: Option<PathBuf>,
 ) -> sop_store::Result<Router> {
-    store.fail_running_turns()?;
-    let state = AppState {
-        store: Arc::new(Mutex::new(store)),
-        assets,
-        agent,
-        agent_cancels: agent_turns::Cancels::default(),
-        solidcraft,
-        imports: imports::Jobs::default(),
-        renders: renders::Jobs::default(),
-        render_session: renders::SessionSlot::default(),
-    };
-    let api = Router::new()
-        .route("/library", get(library))
-        .route(
-            "/library/import",
-            post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
-        )
-        .route("/import", post(import))
-        .route("/projects", get(projects))
-        .route(
-            "/projects/new",
-            post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
-        )
-        .route("/imports", get(imports::jobs))
-        .route("/imports/{id}", get(imports::job))
-        .route("/projects/{id}", get(project))
-        .route("/projects/{id}/ingest", get(imports::ingest_record))
-        .route("/projects/{id}/pages", get(pages))
-        .route("/projects/{id}/pages/{page}", get(page))
-        .route("/projects/{id}/pages/{page}/recipe", post(save_recipe))
-        .route("/projects/{id}/review", get(review))
-        .route("/projects/{id}/files/{*path}", get(project_file))
-        .route("/projects/{id}/generate", post(generate))
-        .route(
-            "/projects/{id}/revisions",
-            post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
-        )
-        .route("/projects/{id}/revisions/{n}/file", get(revision_file))
-        .route("/projects/{id}/revisions/{n}/confirm", post(confirm))
-        .route("/projects/{id}/revisions/{n}/sign", post(sign))
-        .route(
-            "/projects/{id}/proposals",
-            get(proposals).post(add_proposal),
-        )
-        .route("/projects/{id}/proposals/{pid}/accept", post(accept))
-        .route("/projects/{id}/proposals/{pid}/reject", post(reject))
-        .route("/agent", get(agent_status))
-        .route(
-            "/projects/{id}/agent/turns",
-            get(agent_turns::turns).post(agent_turns::ask),
-        )
-        .route("/projects/{id}/agent/turns/{tid}", get(agent_turns::turn))
-        .route(
-            "/projects/{id}/agent/turns/{tid}/cancel",
-            post(agent_turns::cancel),
-        )
-        .route("/render", get(renders::status))
-        .route("/renders", get(renders::jobs))
-        .route("/renders/{id}", get(renders::job))
-        .route("/projects/{id}/pages/{page}/views", post(renders::order))
-        .fallback(|| async { ApiError::not_found("没有这个接口") });
-    Ok(Router::new()
-        .nest("/api", api)
-        .fallback(web_asset)
-        .layer(middleware::from_fn(local_only))
-        .with_state(state))
+    Ok(AppState::new(store, assets, agent, solidcraft)?.router())
+}
+
+impl AppState {
+    /// 参数同 [`router`]。上次退出时没答完的问答在这里记为失败。
+    pub fn new(
+        store: Store,
+        assets: Option<Arc<dyn WebAssets>>,
+        agent: Option<Arc<AgentConfig>>,
+        solidcraft: Option<PathBuf>,
+    ) -> sop_store::Result<Self> {
+        store.fail_running_turns()?;
+        Ok(Self {
+            store: Arc::new(Mutex::new(store)),
+            assets,
+            agent,
+            agent_cancels: agent_turns::Cancels::default(),
+            solidcraft,
+            imports: imports::Jobs::default(),
+            renders: renders::Jobs::default(),
+            render_session: renders::SessionSlot::default(),
+            seats: mcp::Seats::default(),
+        })
+    }
+
+    /// 共用这份状态的全部路由：`/api`、内置 Agent 的 `/mcp/{对话}/{agent}` 和界面文件。
+    pub fn router(&self) -> Router {
+        let state = self.clone();
+        let api = Router::new()
+            .route("/library", get(library))
+            .route(
+                "/library/import",
+                post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+            )
+            .route("/import", post(import))
+            .route("/projects", get(projects))
+            .route(
+                "/projects/new",
+                post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+            )
+            .route("/imports", get(imports::jobs))
+            .route("/imports/{id}", get(imports::job))
+            .route("/projects/{id}", get(project))
+            .route("/projects/{id}/ingest", get(imports::ingest_record))
+            .route("/projects/{id}/pages", get(pages))
+            .route("/projects/{id}/pages/{page}", get(page))
+            .route("/projects/{id}/pages/{page}/recipe", post(save_recipe))
+            .route("/projects/{id}/review", get(review))
+            .route("/projects/{id}/files/{*path}", get(project_file))
+            .route("/projects/{id}/generate", post(generate))
+            .route(
+                "/projects/{id}/revisions",
+                post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+            )
+            .route("/projects/{id}/revisions/{n}/file", get(revision_file))
+            .route("/projects/{id}/revisions/{n}/confirm", post(confirm))
+            .route("/projects/{id}/revisions/{n}/sign", post(sign))
+            .route(
+                "/projects/{id}/proposals",
+                get(proposals).post(add_proposal),
+            )
+            .route("/projects/{id}/proposals/{pid}/accept", post(accept))
+            .route("/projects/{id}/proposals/{pid}/reject", post(reject))
+            .route("/agent", get(agent_status))
+            .route(
+                "/projects/{id}/agent/turns",
+                get(agent_turns::turns).post(agent_turns::ask),
+            )
+            .route("/projects/{id}/agent/turns/{tid}", get(agent_turns::turn))
+            .route(
+                "/projects/{id}/agent/turns/{tid}/cancel",
+                post(agent_turns::cancel),
+            )
+            .route("/render", get(renders::status))
+            .route("/renders", get(renders::jobs))
+            .route("/renders/{id}", get(renders::job))
+            .route("/projects/{id}/pages/{page}/views", post(renders::order))
+            .fallback(|| async { ApiError::not_found("没有这个接口") });
+        Router::new()
+            .nest("/api", api)
+            .route("/mcp/{cid}/{agent}", post(mcp::serve))
+            .fallback(web_asset)
+            .layer(middleware::from_fn(local_only))
+            .with_state(state)
+    }
 }
 
 /// 只接受发往本机地址、且来自本机页面的请求：Host 挡住借 DNS 重绑定访问本服务，
@@ -254,7 +274,13 @@ async fn generate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Revision>> {
-    with_store(&state, move |s| s.generate(&id)).await.map(Json)
+    with_store(&state, move |s| {
+        let rev = s.generate(&id)?;
+        s.verify_waiting(&id, &rev)?;
+        Ok(rev)
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]

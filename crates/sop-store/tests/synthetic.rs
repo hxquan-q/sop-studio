@@ -15,10 +15,10 @@ use serde_json::json;
 use sop_audit::{Workbook, read};
 use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
-    Actor, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, MaterialAttr,
-    ModelRef, OperationKind, Page, Project, ProposalState, Quantity, SignGate, SignRole, Source,
-    SourceKind, TaskState, TextSection, TurnOutcome, UserMessage, Verdict, View, WorkState,
-    WriteState,
+    Actor, AnswerChoice, AskOption, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef,
+    FileChange, Finding, FlowStep, MaterialAttr, ModelRef, OperationKind, Page, Project,
+    ProposalState, Quantity, Severity, SignGate, SignRole, Source, SourceKind, TaskState,
+    TextSection, TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
     DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
@@ -869,6 +869,7 @@ fn task(title: &str, depends_on: Vec<String>) -> NewTask {
     NewTask {
         title: title.into(),
         done_when: "用量与 BOM 一致".into(),
+        step: FlowStep::Draft,
         depends_on,
         operation_ids: vec!["OP2".into()],
     }
@@ -944,6 +945,46 @@ fn agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities() 
         store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![blank]),
         Err(StoreError::Invalid(_))
     ));
+    // 署名、修订记录和整段文字不交给 Agent。
+    for target in [
+        FieldRef::Signoff {
+            role: SignRole::Approver,
+        },
+        FieldRef::History { index: 0 },
+        FieldRef::Text {
+            section: TextSection::Steps,
+            index: None,
+        },
+    ] {
+        let cell = DraftCell {
+            target,
+            after: "示例签署人".into(),
+            rationale: "代签".into(),
+            sources: Vec::new(),
+        };
+        assert!(matches!(
+            store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![cell]),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    // 同一段可以连续追加两条。
+    let appended = store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        1,
+        vec![step("核对间隙"), {
+            let mut next = step("清理碎屑");
+            next.target = FieldRef::Text {
+                section: TextSection::Steps,
+                index: Some(2),
+            };
+            next
+        }],
+    )?;
+    assert_eq!(appended.len(), 2);
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 2);
 
     let loose = store.create_conversation("随便问问", None, ChatMode::Ask, model())?;
     let loose_turn = store.start_turn(&loose.id, message("看看工序二"), ChatMode::Ask, model())?;
@@ -965,10 +1006,10 @@ fn agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities() 
         "OP2",
         &turn,
         &agent(),
-        1,
-        vec![step("核对间隙")]
+        2,
+        vec![step("复查间隙")]
     )));
-    assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, 2);
     Ok(())
 }
 
@@ -1064,6 +1105,93 @@ fn ledger_task_blocks_on_fourth_failure_and_reopen_resets_rework() -> TestResult
     assert_eq!(done.state, TaskState::Done);
     let started = store.update_task(&cid, &second.id, turn, &agent(), TaskChange::Start)?;
     assert_eq!(started.state, TaskState::InProgress);
+    Ok(())
+}
+
+#[test]
+fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let mut project = project()?;
+    project.id = IMPORTED.into();
+    let finding = Finding {
+        id: "bom:3:count".into(),
+        severity: Severity::Review,
+        page_id: None,
+        target: qty_target(),
+        message: "BOM 第 3 行的件数与模型实例数不一致".into(),
+        expected: None,
+        actual: None,
+        sources: Vec::new(),
+    };
+    store.create_project(
+        ProductDraft {
+            project,
+            bom: Vec::new(),
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: vec![finding],
+        },
+        &[],
+        None,
+    )?;
+    let conversation =
+        store.create_conversation("核对 BOM", Some(IMPORTED), ChatMode::Dispatch, model())?;
+    let cid = conversation.id;
+    let turn = store.start_turn(&cid, message("核对 BOM"), ChatMode::Dispatch, model())?;
+    let turn = Some(turn.id.as_str());
+    let new_task = NewTask {
+        step: FlowStep::BomMatch,
+        operation_ids: Vec::new(),
+        ..task("核对 BOM", Vec::new())
+    };
+    let task = store.add_task(&cid, turn, &agent(), new_task)?;
+    store.update_task(&cid, &task.id, turn, &agent(), TaskChange::Start)?;
+    let submit = |store: &mut Store| store.submit_task(&cid, &task.id, turn, &agent());
+
+    let open = submit(&mut store)?;
+    assert_eq!(open.task.state, TaskState::InProgress);
+    assert!(
+        open.problems.iter().any(|p| p.contains("bom:3:count")),
+        "{:?}",
+        open.problems
+    );
+
+    let ask_and_answer = |store: &mut Store, question: &str, answer: AnswerChoice| {
+        store.append_event(
+            &cid,
+            turn,
+            &agent(),
+            EventBody::Ask {
+                question_id: question.into(),
+                prompt: "第 3 行按几件算？".into(),
+                options: vec![AskOption {
+                    label: "按模型 4 件".into(),
+                    sources: Vec::new(),
+                }],
+                findings: vec!["bom:3:count".into()],
+            },
+        )?;
+        store.append_event(
+            &cid,
+            None,
+            &Actor::Engineer { name: None },
+            EventBody::Answer {
+                question_id: question.into(),
+                answer,
+            },
+        )
+    };
+    // “先跳过”不算处理过。
+    ask_and_answer(&mut store, "q1", AnswerChoice::Skipped)?;
+    assert_eq!(submit(&mut store)?.task.state, TaskState::InProgress);
+
+    ask_and_answer(&mut store, "q2", AnswerChoice::Choice { index: 0 })?;
+    let settled = submit(&mut store)?;
+    assert!(settled.problems.is_empty(), "{:?}", settled.problems);
+    assert_eq!(settled.task.state, TaskState::Done);
     Ok(())
 }
 

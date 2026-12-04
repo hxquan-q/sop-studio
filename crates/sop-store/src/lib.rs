@@ -18,11 +18,11 @@ mod views;
 
 pub use agent::{AgentTurn, TurnStatus};
 pub use author::{RecipeMaterial, RecipeUpdate};
-pub use chat::{ConversationUpdate, DraftCell, NewTask, TaskChange};
+pub use chat::{ConversationUpdate, DraftCell, NewTask, TaskChange, Verification};
 pub use create::{IngestRecord, SourceFile};
-pub use edit::{ProposalDraft, apply_value, field_value};
+pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field_value};
 pub use error::{Result, StoreError};
 pub use import::{ImportReport, ProjectImport};
-pub use review::gates;
+pub use review::{finding_operation, gates};
 pub use store::{Store, sha256_hex};
 pub use views::RenderedPanel;

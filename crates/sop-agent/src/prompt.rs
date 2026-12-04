@@ -218,9 +218,9 @@ fn last_json_block(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EditableField;
     use crate::lookup::Facts;
     use sop_model::{HeaderField, Page, TextSection};
+    use sop_store::EditableField;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

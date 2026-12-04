@@ -135,6 +135,17 @@ pub(crate) async fn order(
     Path((project_id, page_id)): Path<(String, String)>,
     Json(order): Json<ViewOrder>,
 ) -> ApiResult<(StatusCode, Json<RenderJob>)> {
+    let job = queue(&state, project_id, page_id, order).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// 检查委托并排队出图，立即返回作业；出完后挂到该页。界面和 Agent 共用。
+pub(crate) async fn queue(
+    state: &AppState,
+    project_id: String,
+    page_id: String,
+    order: ViewOrder,
+) -> ApiResult<RenderJob> {
     let exe = state
         .solidcraft
         .clone()
@@ -145,7 +156,7 @@ pub(crate) async fn order(
     };
     let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
     let (id, page) = (project_id.clone(), page_id.clone());
-    let (step, sha256, rects, cache) = with_store(&state, move |store| {
+    let (step, sha256, rects, cache) = with_store(state, move |store| {
         let layout_id = store.page(&id, &page)?.layout_id;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
@@ -241,7 +252,7 @@ pub(crate) async fn order(
             Err(reason) => RenderJobState::Failed { reason },
         });
     });
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    Ok(job)
 }
 
 /// 等前一张图出完，必要时打开模型，逐面出图并挂到页上。出图期间不占用存储。
