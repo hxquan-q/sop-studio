@@ -216,7 +216,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
           <IconAction label="收起画布" onClick={closeCanvas}><X /></IconAction>
         </div>
       </header>
-      <main className="min-h-0 flex-1 overflow-auto">
+      <main className="@container/canvas min-h-0 flex-1 overflow-auto">
         {onSettings ? <SettingsPage />
           : layoutDraft !== undefined ? <LayoutPage key={layoutDraft} draftId={layoutDraft} />
           : children(route)}
@@ -283,7 +283,7 @@ function DemoShell({ project, actions, children }: ShellProps) {
         {project && <CanvasTabs route={route} go={go} />}
         <div className="ml-auto flex items-center gap-2">{actions}</div>
       </header>
-      <main className="min-h-0 flex-1 overflow-auto">{children(route)}</main>
+      <main className="@container/canvas min-h-0 flex-1 overflow-auto">{children(route)}</main>
     </div>
   );
 }
