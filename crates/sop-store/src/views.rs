@@ -117,9 +117,10 @@ impl Store {
         draft: Option<&RenderDraft>,
     ) -> Result<Page> {
         self.attach_checked_views(id, page_id, rendered, draft, None)
+            .map(|(page, _)| page)
     }
 
-    /// 渲染发生在事务外；工序页和待确认图位必须在发布时仍允许写入。
+    /// 渲染发生在事务外；只在可写时发布，并返回此次提交后的页面及版本。
     pub fn attach_checked_views(
         &mut self,
         id: &str,
@@ -127,7 +128,7 @@ impl Store {
         rendered: Vec<RenderedPanel>,
         draft: Option<&RenderDraft>,
         expected_version: Option<u64>,
-    ) -> Result<Page> {
+    ) -> Result<(Page, u64)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut project = self.project(id)?;
         let current = self.versioned_page(id, page_id)?;
@@ -321,7 +322,7 @@ impl Store {
             after.apply(&mut project, &mut page, &view_id);
             changed = true;
         }
-        if changed {
+        let version = if changed {
             mark_operation_edited(&mut project, &page.operation_id);
             save_project(&tx, &project)?;
             save_page(
@@ -330,11 +331,13 @@ impl Store {
                 &page,
                 draft.map_or(&Actor::Studio, |d| &d.actor),
                 draft.map(|d| d.turn_id.as_str()),
-                draft.map(|d| d.base_version),
-            )?;
-        }
+                expected_version.or_else(|| draft.map(|d| d.base_version)),
+            )?
+        } else {
+            current.version
+        };
         tx.commit()?;
-        Ok(page)
+        Ok((page, version))
     }
 
     fn panel_change(&self, write: &PageWrite) -> Result<PanelChange> {

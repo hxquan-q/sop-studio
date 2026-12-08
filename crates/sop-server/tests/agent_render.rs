@@ -606,6 +606,113 @@ fn engineer_order(slot: usize) -> Value {
 }
 
 #[tokio::test]
+async fn disjoint_queued_panels_survive_prior_publication_on_the_same_page() -> Result {
+    check_neighbour_slots(Studio::new(None, true)?, None, false).await
+}
+
+#[tokio::test]
+async fn disjoint_queued_panels_do_not_accept_a_recipe_change() -> Result {
+    check_neighbour_slots(Studio::new(None, true)?, None, true).await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_neighbour_slots_reach_the_same_workbook() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_neighbour_slots(Studio::new(Some((&exe, &step)), true)?, Some("2/4"), false).await
+}
+
+async fn check_neighbour_slots(
+    studio: Studio,
+    native_focus: Option<&str>,
+    recipe_changed: bool,
+) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let targets = studio.targets(TARGET).await?;
+    let hold = studio.dir.path().join("rpc.hold");
+    if native_focus.is_none() {
+        fs::write(&hold, b"")?;
+    }
+    let mut manual = engineer_order(0);
+    manual["direction"] = json!("top");
+    if let Some(path) = native_focus {
+        manual["focus"][0]["occurrence"] = json!(path);
+    }
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/pages/{TARGET}/views"),
+            Some(&manual),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let first: Value = serde_json::from_slice(&body)?;
+    if native_focus.is_none() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !studio.dir.path().join("rpc.entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    let mut second_order = order(TARGET, &targets["version"], json!([2]));
+    second_order["order"]["direction"] = json!("right");
+    let second = studio.tool("render", second_order, true).await?;
+    if recipe_changed {
+        studio.recipe(TARGET, 1).await?;
+    }
+    if native_focus.is_none() {
+        fs::remove_file(hold)?;
+    }
+    if recipe_changed {
+        for job in [&first["id"], &second["jobId"]] {
+            let terminal = studio.finish(job, 10).await?;
+            assert_eq!(terminal["state"]["code"], "pageChanged", "{terminal}");
+        }
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        assert_eq!(page["panels"], json!([]));
+        return Ok(());
+    }
+    assert_eq!(
+        studio.finish(&first["id"], 60).await?["state"]["kind"],
+        "done"
+    );
+    let neighbour = studio.finish(&second["jobId"], 60).await?;
+    assert_eq!(neighbour["state"]["kind"], "done", "{neighbour}");
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(page["panels"].as_array().map(Vec::len), Some(2));
+    for (i, id) in ["Panel_A02_0", PANEL].into_iter().enumerate() {
+        assert_eq!(page["panels"][i]["id"], id);
+        assert_eq!(
+            page["panels"][i]["rect"],
+            targets["slots"]["items"][i]["rect"]
+        );
+    }
+    if native_focus.is_some() {
+        assert_ne!(page["panels"][0]["image"], page["panels"][1]["image"]);
+    }
+    let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
+    assert_eq!(drafts.as_array().map(Vec::len), Some(1));
+    assert_eq!(drafts[0]["target"]["id"], PANEL);
+    let rev = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(rev["gate"], "draft");
+    let xlsx = studio.download(&rev["revision"]).await?;
+    let book = BookView::open(&xlsx)?;
+    assert!(book.sheet(TARGET)?.shape("Panel_A02_0").is_some());
+    assert!(book.sheet(TARGET)?.shape(PANEL).is_some());
+    assert!(book.sheet(OTHER)?.shape(PANEL).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn engineer_request_does_not_publish_after_page_changes_or_overtake_same_slot() -> Result {
     let studio = Studio::new(None, true)?;
     studio.recipe(TARGET, 2).await?;

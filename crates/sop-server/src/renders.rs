@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{
-    FieldRef, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, Side, ViewDirection,
-    ViewPurpose, ViewSource,
+    FieldRef, Finding, JobState, Page, RENDER_RESTART_UNCONFIRMED, Rect, RenderStyle, Side,
+    ViewDirection, ViewPurpose, ViewSource,
 };
 use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -172,7 +172,8 @@ pub struct RenderStatus {
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, Queued>>>;
 pub(crate) struct Queued {
     pub job: RenderJob,
-    slots: Vec<usize>,
+    targets: Vec<(usize, Rect)>,
+    page_version: u64,
     turn_id: Option<String>,
 }
 /// 常驻的模型会话；同一时刻只有一张图在出。
@@ -193,7 +194,6 @@ struct Work {
     work_dir: PathBuf,
     project_id: String,
     page_id: String,
-    page_version: u64,
     requests: Vec<(usize, ViewRequest)>,
     draft: Option<RenderDraft>,
 }
@@ -359,6 +359,7 @@ pub(crate) async fn queue(
         .map_err(|_| ApiError::internal("现在不能建立出图作业，请稍后重试"))?;
     let owner = draft.as_ref().map(|draft| draft.turn_id.clone());
     let is_draft = owner.is_some();
+    let targets = requests.iter().map(|(i, r)| (*i, r.rect)).collect();
     let jobs = Arc::clone(&state.renders);
     let (pid, page) = (project_id.clone(), page_id.clone());
     let job = with_store(state, move |store| {
@@ -367,11 +368,14 @@ pub(crate) async fn queue(
         {
             return Err(StoreError::Conflict("工程师已停止这一轮，不再安排出图".into()));
         }
+        if store.versioned_page(&pid, &page)?.version != page_version {
+            return Err(StoreError::Conflict(RenderFailureCode::PageChanged.reason().into()));
+        }
         let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let overlaps = |entry: &Queued| {
             entry.job.project_id == pid
                 && entry.job.page_id == page
-                && entry.slots.iter().any(|slot| slots.contains(slot))
+                && entry.targets.iter().any(|(slot, _)| slots.contains(slot))
         };
         // 人工可以替换尚在排队的同图位委托，但不能覆盖正在出图的一次发布。
         if jobs.values().any(|entry| overlaps(entry)
@@ -399,7 +403,8 @@ pub(crate) async fn queue(
             job.id.clone(),
             Queued {
                 job: job.clone(),
-                slots,
+                targets,
+                page_version,
                 turn_id: owner,
             },
         );
@@ -412,7 +417,6 @@ pub(crate) async fn queue(
         work_dir: cache.join("render"),
         project_id,
         page_id,
-        page_version,
         requests,
         draft,
     };
@@ -435,8 +439,8 @@ pub(crate) async fn queue(
         let outcome = run(work, &store, &session, &control).map_err(|code| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             match control.running(&mut jobs) {
-                Ok(job) => {
-                    job.state = code.state();
+                Ok(entry) => {
+                    entry.job.state = code.state();
                     code
                 }
                 Err(terminal) => terminal,
@@ -539,13 +543,12 @@ impl JobControl<'_> {
     fn running<'a>(
         &self,
         jobs: &'a mut HashMap<String, Queued>,
-    ) -> Result<&'a mut RenderJob, RenderFailureCode> {
-        let job = &mut jobs
+    ) -> Result<&'a mut Queued, RenderFailureCode> {
+        let entry = jobs
             .get_mut(self.id)
-            .ok_or(RenderFailureCode::JobUnavailable)?
-            .job;
-        match &job.state {
-            RenderJobState::Running { .. } => Ok(job),
+            .ok_or(RenderFailureCode::JobUnavailable)?;
+        match &entry.job.state {
+            RenderJobState::Running { .. } => Ok(entry),
             RenderJobState::Failed { code, .. } => {
                 Err(code.unwrap_or(RenderFailureCode::JobUnavailable))
             }
@@ -555,7 +558,7 @@ impl JobControl<'_> {
 
     fn stage(&self, stage: &str) -> Result<(), RenderFailureCode> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        self.running(&mut jobs)?.state = RenderJobState::Running {
+        self.running(&mut jobs)?.job.state = RenderJobState::Running {
             stage: stage.into(),
         };
         Ok(())
@@ -564,7 +567,7 @@ impl JobControl<'_> {
 
 /// 等前一张图出完，必要时打开模型；完成所有视图后才发布。同一委托不会只更新一面。
 fn run(
-    work: Work,
+    mut work: Work,
     store: &Mutex<Store>,
     session: &Mutex<Option<Session>>,
     control: &JobControl<'_>,
@@ -575,7 +578,9 @@ fn run(
         let store = store
             .lock()
             .map_err(|_| RenderFailureCode::StorageUnavailable)?;
-        check_work(&store, &work)?;
+        let mut jobs = control.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let version = control.running(&mut jobs)?.page_version;
+        check_work(&store, &work, version)?;
     }
     let open = match slot.take() {
         Some(open) if open.sha256 == work.sha256 && !open.renderer.is_broken() => open,
@@ -615,28 +620,67 @@ fn run(
         .lock()
         .map_err(|_| RenderFailureCode::StorageUnavailable)?;
     let mut jobs = control.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-    let job = control.running(&mut jobs)?;
-    check_work(&store, &work)?;
-    store
+    let before = control.running(&mut jobs)?.page_version;
+    let page = check_work(&store, &work, before)?;
+    if let Some(draft) = &mut work.draft {
+        draft.base_version = before;
+    }
+    let (_, after) = store
         .attach_checked_views(
             &work.project_id,
             &work.page_id,
             panels,
             work.draft.as_ref(),
-            Some(work.page_version),
+            Some(before),
         )
         .map_err(|error| match error {
             StoreError::PageConflict(_) | StoreError::NotFound(_) => RenderFailureCode::PageChanged,
             StoreError::Conflict(_) | StoreError::Invalid(_) => RenderFailureCode::SlotConflict,
             _ => RenderFailureCode::StorageUnavailable,
         })?;
-    job.state = RenderJobState::Done {
+    control.running(&mut jobs)?.job.state = RenderJobState::Done {
         findings: findings.clone(),
     };
+    if before != after {
+        advance_neighbour_slots(&mut jobs, &work, &page, before, after);
+    }
     Ok(findings)
 }
 
-fn check_work(store: &Store, work: &Work) -> Result<(), RenderFailureCode> {
+/// 只能接续本次事务前的版本；页面其它改动不在这条接续链里。
+fn advance_neighbour_slots(
+    jobs: &mut HashMap<String, Queued>,
+    work: &Work,
+    page: &Page,
+    before: u64,
+    after: u64,
+) {
+    for entry in jobs.values_mut().filter(|entry| {
+        entry.job.project_id == work.project_id
+            && entry.job.page_id == work.page_id
+            && entry.page_version == before
+            && matches!(&entry.job.state, RenderJobState::Running { stage } if stage == WAITING)
+    }) {
+        let overlaps = entry.targets.iter().any(|(slot, rect)| {
+            work.requests.iter().any(|(used, request)| {
+                used == slot
+                    || render_targets::overlaps(request.rect, *rect)
+                    || page.panels.iter().any(|panel| {
+                        panel.id == request.view_id && render_targets::overlaps(panel.rect, *rect)
+                    })
+            })
+        });
+        if !overlaps {
+            entry.page_version = after;
+        }
+    }
+}
+
+fn check_work(
+    store: &Store,
+    work: &Work,
+    expected_version: u64,
+) -> Result<Page, RenderFailureCode> {
     match store.step_source(&work.project_id) {
         Ok((_, file)) if file.sha256 == work.sha256 => {}
         Ok(_) => return Err(RenderFailureCode::SourceChanged),
@@ -648,11 +692,11 @@ fn check_work(store: &Store, work: &Work) -> Result<(), RenderFailureCode> {
             StoreError::NotFound(_) | StoreError::PageConflict(_) => RenderFailureCode::PageChanged,
             _ => RenderFailureCode::StorageUnavailable,
         })?;
-    if current.version != work.page_version {
+    if current.version != expected_version {
         return Err(RenderFailureCode::PageChanged);
     }
     let slots: Vec<usize> = work.requests.iter().map(|(i, _)| *i).collect();
-    let current = slot_rects(
+    let current_rects = slot_rects(
         store,
         &work.project_id,
         &current.page,
@@ -665,14 +709,14 @@ fn check_work(store: &Store, work: &Work) -> Result<(), RenderFailureCode> {
         }
         _ => RenderFailureCode::StorageUnavailable,
     })?;
-    if !current
+    if !current_rects
         .iter()
         .copied()
         .eq(work.requests.iter().map(|(_, request)| request.rect))
     {
         return Err(RenderFailureCode::SlotConflict);
     }
-    Ok(())
+    Ok(current.page)
 }
 
 fn stage_source(work: &Work, control: &JobControl<'_>) -> Result<Session, RenderFailureCode> {
@@ -773,7 +817,8 @@ mod tests {
                     job.id.clone(),
                     Queued {
                         job,
-                        slots: vec![0],
+                        targets: Vec::new(),
+                        page_version: 1,
                         turn_id: None,
                     },
                 );
