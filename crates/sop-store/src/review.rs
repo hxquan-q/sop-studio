@@ -638,6 +638,7 @@ impl Store {
                 gate_message(gate)
             )));
         }
+        self.no_open_comments(id)?;
         let taken: Option<i64> = self
             .db
             .query_row(

@@ -1,5 +1,5 @@
 //! 不依赖真实资料的存储流程检查：生成、Excel 回收、复审门禁、确认、署名、
-//! 修改建议，导出目录的导入与重复导入，以及对话里的账本、草稿写入与撤回。
+//! 修改建议、工序页评论，导出目录的导入与重复导入，以及对话里的账本、草稿写入与撤回。
 //!
 //! 运行：`cargo test -p sop-store --test synthetic`
 
@@ -15,10 +15,11 @@ use serde_json::json;
 use sop_audit::{Workbook, read};
 use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
-    Actor, AnswerChoice, AskOption, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef,
-    FileChange, Finding, FlowStep, MaterialAttr, ModelRef, OperationKind, Page, Project,
-    ProposalState, Quantity, Severity, SignGate, SignRole, Source, SourceKind, TaskState,
-    TextSection, TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
+    Actor, AnswerChoice, AskOption, ChatMode, CommentBody, CommentState, CommentTarget,
+    CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, Finding, FlowStep, MaterialAttr,
+    ModelRef, NewComment, OperationKind, Page, Project, ProposalState, Quantity, Severity,
+    SignGate, SignRole, Source, SourceKind, TaskState, TextSection, TurnOutcome, UserMessage,
+    Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
     DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
@@ -1392,5 +1393,82 @@ fn schema_v3_store_gains_page_versions_and_chat_tables() -> TestResult {
     let (_cid, turn) = running_turn(&mut store)?;
     store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
     assert_eq!(store.versioned_page(ID, "OP2")?.version, 2);
+    Ok(())
+}
+
+#[test]
+fn comment_threads_append_and_open_comments_block_signing() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let pin = |target: CommentTarget, text: &str| NewComment {
+        page_id: "OP2".into(),
+        target,
+        text: text.into(),
+        by: "工程师".into(),
+    };
+    assert!(matches!(
+        store.add_comment(ID, pin(CommentTarget::Slot { slot: 1 }, "换个角度")),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.add_comment(ID, pin(CommentTarget::Page, "  ")),
+        Err(StoreError::Invalid(_))
+    ));
+    let first = store.add_comment(ID, pin(CommentTarget::Slot { slot: 0 }, "换个角度"))?;
+    let second = store.add_comment(ID, pin(CommentTarget::Page, "整页再核对"))?;
+    assert_ne!(first.id, second.id);
+    assert_eq!((first.state, first.page_version), (CommentState::Open, 1));
+
+    let rev = store.generate(ID)?;
+    let sha = rev.file.sha256.clone();
+    let held = store.sign(ID, rev.number, &sha, "编制人", SignRole::Drafter);
+    assert!(
+        matches!(&held, Err(StoreError::Conflict(m)) if m.contains("2 条未解决的评论")),
+        "{held:?}"
+    );
+
+    store.reply_comment(
+        ID,
+        &first.id,
+        &agent(),
+        Some("t-1"),
+        "改成俯视",
+        vec!["OP2".into()],
+    )?;
+    assert!(matches!(
+        store.reply_comment(ID, &first.id, &agent(), None, "附页", vec!["OP9".into()]),
+        Err(StoreError::NotFound(_))
+    ));
+    store.resolve_comment(ID, &first.id, "工程师")?;
+    assert!(is_conflict(store.resolve_comment(ID, &first.id, "工程师")));
+    assert!(is_conflict(store.reply_comment(
+        ID,
+        &first.id,
+        &agent(),
+        None,
+        "再改",
+        Vec::new()
+    )));
+    let reopened = store.reopen_comment(ID, &first.id, "工程师")?;
+    assert_eq!(reopened.state, CommentState::Open);
+    let kinds: Vec<&CommentBody> = reopened.thread.iter().map(|e| &e.body).collect();
+    assert!(matches!(
+        kinds.as_slice(),
+        [
+            CommentBody::Note { .. },
+            CommentBody::Note { .. },
+            CommentBody::Resolved,
+            CommentBody::Reopened
+        ]
+    ));
+    assert_eq!(reopened.thread[1].turn_id.as_deref(), Some("t-1"));
+    assert!(
+        store
+            .comments(ID, None, Some(CommentState::Resolved))?
+            .is_empty()
+    );
+
+    store.resolve_comment(ID, &first.id, "工程师")?;
+    store.resolve_comment(ID, &second.id, "工程师")?;
+    store.sign(ID, rev.number, &sha, "编制人", SignRole::Drafter)?;
     Ok(())
 }
