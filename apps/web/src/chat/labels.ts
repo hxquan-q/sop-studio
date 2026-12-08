@@ -21,6 +21,14 @@ export function pageOperation(ws: Workspace | undefined, pageId: string) {
   return { operationId: page?.operationId, code: operation?.code ?? page?.sheetName ?? pageId, name: operation?.name ?? "" };
 }
 
+export function referenceKey(ref: Reference) {
+  switch (ref.kind) {
+    case "operation": return `operation:${ref.operationId}`;
+    case "part": return `part:${ref.partNo}`;
+    case "page": return `page:${ref.pageId}`;
+  }
+}
+
 export function referenceLabel(ws: Workspace | undefined, ref: Reference) {
   switch (ref.kind) {
     case "operation":
@@ -56,7 +64,7 @@ export function mentionItems(ws: Workspace | undefined): MentionItem[] {
   const pages = ws.pages.map((p) => ({
     value: `page:${p.id}`,
     label: p.sheetName,
-    detail: operationCode(ws, p.operationId),
+    detail: `工序 ${operationCode(ws, p.operationId)}${p.document?.page ? ` · 第 ${p.document.page} 页` : ""}`,
     group: "页面",
   }));
   return [...operations, ...parts.values(), ...pages];

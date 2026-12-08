@@ -1,9 +1,8 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
+  ArrowUp, Check, ChevronDown, Eye, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
@@ -21,8 +20,9 @@ import type { ChatSettings } from "../model/ChatSettings";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
-import { focusLabel, mentionItems, mentionReferences, modeLabels, type Workspace } from "./labels";
+import { focusLabel, mentionItems, mentionReferences, modeLabels, referenceKey, type Workspace } from "./labels";
 import { DraftAttachments, type DraftFile, type FileAction } from "./DraftAttachments";
+import { DraftReferences } from "./DraftReferences";
 import { usableModels } from "./useChatSettings";
 import { controlPending, type ControlPhase } from "./useControlRequest";
 
@@ -39,6 +39,7 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 };
 
 const WORKBOOK = /\.xlsx$/i;
+const NO_MENTIONS: string[] = [];
 
 export function Composer({
   ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
@@ -75,7 +76,13 @@ export function Composer({
   stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
 }) {
-  const [mentions, setMentions] = useState<string[]>([]);
+  const [selection, setSelection] = useState<{ projectId?: string; ids: string[] }>({ ids: [] });
+  const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
+  const mentions = mentionProject && selection.projectId === mentionProject ? selection.ids : NO_MENTIONS;
+  function setMentions(ids: string[]) {
+    if (!mentionProject) return;
+    setSelection({ projectId: mentionProject, ids });
+  }
   const [mentionOpen, setMentionOpen] = useState(false);
   const [files, setFiles] = useState<DraftFile[]>([]);
   const [fileAction, setFileAction] = useState<{ id: number; action: FileAction }>();
@@ -118,8 +125,7 @@ export function Composer({
     };
   }, [pickRef]);
 
-  const focusKey = focus ? JSON.stringify(focus) : "";
-  const focusOn = ws && focus && dismissed !== focusKey ? focus : undefined;
+  const focusKey = focus ? JSON.stringify([mentionProject, focus]) : "";
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
@@ -138,8 +144,13 @@ export function Composer({
   }, [value, mentions.length, files.length, preparing, running, disabled, onValue, inputRef]);
   const placeholder = disabled ? "对话暂不可用" : stopping ? "等待本轮停止，可以先编辑草稿" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
-  const items = mentionItems(ws);
+  const items = mentionItems(mentionProject ? ws : undefined);
   const byValue = new Map(items.map((item) => [item.value, item]));
+  const focusOn = focus && dismissed !== focusKey && byValue.has(referenceKey(focus)) ? focus : undefined;
+  const references = [...new Set(mentions)].flatMap((id) => {
+    const item = byValue.get(id);
+    return item ? [item] : [];
+  });
 
   const inScope = () => mounted.current && stillActive();
   const ownsFiles = () => inScope() && !attachmentsBlocked.current;
@@ -182,7 +193,7 @@ export function Composer({
       if (!allowDelivery() || (files.length > 0 && !ownsFiles())) return;
       const sent = await onSend({
         text: value.trim(),
-        mentions: mentionReferences(mentions.filter((entry) => byValue.has(entry))),
+        mentions: mentionReferences(references.map(({ value }) => value)),
         focus: focusOn,
         attachments,
       }, interrupt);
@@ -283,7 +294,7 @@ export function Composer({
     },
   };
 
-  const header = focusOn || files.length > 0;
+  const header = focusOn || references.length > 0 || files.length > 0;
 
   return (
     <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
@@ -294,10 +305,11 @@ export function Composer({
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
-            const q = term.toLowerCase();
+            const words = term.trim().toLocaleLowerCase().split(/\s+/);
             return options.filter((option) => {
               const item = byValue.get(option);
-              return item !== undefined && `${item.label} ${item.detail}`.toLowerCase().includes(q);
+              const label = item && `${item.group} ${item.label} ${item.detail}`.toLocaleLowerCase();
+              return label !== undefined && words.every((word) => label.includes(word));
             });
           }}>
           <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
@@ -307,9 +319,9 @@ export function Composer({
           </MentionInput>
           <MentionContent className="max-h-72 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
             {items.map((item) => (
-              <MentionItem key={item.value} value={item.value} label={item.label}>
-                <code className="font-mono text-xs">{item.label}</code>
-                <span className="min-w-0 flex-1 truncate text-muted-foreground">{item.detail}</span>
+              <MentionItem key={item.value} value={item.value} label={item.label} aria-label={`${item.group} · ${item.label} · ${item.detail}`}>
+                <code className="min-w-0 max-w-36 truncate font-mono text-xs" title={item.label}>{item.label}</code>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground" title={item.detail}>{item.detail}</span>
                 <span className="text-xs text-muted-foreground">{item.group}</span>
               </MentionItem>
             ))}
@@ -317,12 +329,9 @@ export function Composer({
         </Mention>
         {header && (
           <InputGroupAddon align="block-start" className="min-w-0 flex-col items-start gap-2">
-            {focusOn && <Badge variant="outline" className="h-auto min-h-6 max-w-full gap-1 pr-0.5 font-normal text-muted-foreground">
-              <FileText aria-hidden="true" />
-              <span className="min-w-0 truncate" title={focusLabel(ws, focusOn)}>项目引用 · {focusLabel(ws, focusOn)}</span>
-              <Button size="icon-xs" variant="ghost" className="size-5 shrink-0 rounded-full" aria-label="去掉焦点"
-                onClick={() => { setDismissed(focusKey); inputRef.current?.focus(); }}><X /></Button>
-            </Badge>}
+            <DraftReferences focus={focusOn && focusLabel(ws, focusOn)} references={references}
+              removeFocus={() => { setDismissed(focusKey); inputRef.current?.focus(); }}
+              remove={(value) => { setMentions(mentions.filter((item) => item !== value)); inputRef.current?.focus(); }} />
             <DraftAttachments files={files} active={fileAction} locked={filesLocked} localLocked={preparing || sending} canReturn={Boolean(projectId)}
               check={(file) => { void act(file, "check"); }}
               workbook={(file, action) => { void act(file, action); }}
