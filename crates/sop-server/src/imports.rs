@@ -402,10 +402,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancel_import_transitions_and_guards_completed_or_duplicate() {
+    fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), String> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
         {
-            let mut map = jobs.lock().unwrap();
+            let mut map = jobs.lock().map_err(|_| "test import map lock poisoned")?;
             map.insert(
                 "import-1".into(),
                 ImportEntry {
@@ -435,22 +435,31 @@ mod tests {
         }
 
         // 1. Cancel running -> Cancelled
-        let (cancelled, token) =
-            cancel_in_map(&jobs, "import-1").expect("running job should cancel");
+        let (cancelled, token) = cancel_in_map(&jobs, "import-1")
+            .map_err(|err| format!("running job did not cancel: {}", err.status))?;
         assert_eq!(cancelled.state, ImportState::Cancelled);
         token.cancel();
         assert!(token.is_cancelled());
 
         // 2. Duplicate cancel -> 409 Conflict
-        let dup = cancel_in_map(&jobs, "import-1").unwrap_err();
-        assert_eq!(dup.status, StatusCode::CONFLICT);
+        assert_eq!(
+            cancel_in_map(&jobs, "import-1").err().map(|err| err.status),
+            Some(StatusCode::CONFLICT)
+        );
 
         // 3. Cancel completed -> 409 Conflict
-        let done = cancel_in_map(&jobs, "import-2").unwrap_err();
-        assert_eq!(done.status, StatusCode::CONFLICT);
+        assert_eq!(
+            cancel_in_map(&jobs, "import-2").err().map(|err| err.status),
+            Some(StatusCode::CONFLICT)
+        );
 
         // 4. Cancel unknown -> 404 Not Found
-        let missing = cancel_in_map(&jobs, "import-99").unwrap_err();
-        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            cancel_in_map(&jobs, "import-99")
+                .err()
+                .map(|err| err.status),
+            Some(StatusCode::NOT_FOUND)
+        );
+        Ok(())
     }
 }

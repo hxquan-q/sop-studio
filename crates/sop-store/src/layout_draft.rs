@@ -75,12 +75,14 @@ fn matches_of(book: &SourceBook, sheet: &str, library: &CompanyLibrary) -> Resul
         .unwrap_or_default())
 }
 
+type ExtractedTemplate = (Layout, Vec<u8>);
+
 /// 检查草稿；没有问题时一并抽出母版，返回登记好勾选框的版式和母版字节。
 fn check(
     book: &SourceBook,
     draft: &LayoutDraft,
     library: &CompanyLibrary,
-) -> Result<(LayoutCheck, Option<(Layout, Vec<u8>)>)> {
+) -> Result<(LayoutCheck, Option<ExtractedTemplate>)> {
     let preview = draft_preview(book, &draft.sheet, &draft.layout)?;
     let taken: Vec<String> = library.layouts.iter().map(|l| l.id.clone()).collect();
     let mut layout = draft.layout.clone();

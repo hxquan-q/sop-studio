@@ -1,10 +1,13 @@
 //! 启动 `rebon --acp` 子进程的共用部分：隔离的环境变量、结束整棵进程树、工具许可的答复。
 
 use std::path::Path;
+#[cfg(windows)]
 use std::process::Stdio;
 
 use serde_json::{Value, json};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(windows)]
+use tokio::process::Command;
 
 use crate::profile::Profile;
 

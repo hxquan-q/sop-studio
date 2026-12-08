@@ -840,8 +840,14 @@ mod tests {
             .collect();
         let sampled = probe_sample(&parts, 6);
         assert_eq!(sampled.len(), 6);
-        assert_eq!(sampled.first().unwrap().path, vec![0]);
-        assert_eq!(sampled.last().unwrap().path, vec![19]);
+        assert_eq!(
+            sampled.first().map(|part| part.path.as_slice()),
+            Some(&[0][..])
+        );
+        assert_eq!(
+            sampled.last().map(|part| part.path.as_slice()),
+            Some(&[19][..])
+        );
         assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
     }
 }

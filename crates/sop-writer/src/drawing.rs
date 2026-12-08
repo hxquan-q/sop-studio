@@ -411,18 +411,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchor_cell_fill_and_rename_by_id() {
+    fn anchor_cell_fill_and_rename_by_id() -> Result<()> {
         let xml = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="4" name="AutoShape 2"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
-        let mut drawing = Drawing::parse(xml).unwrap();
-        let anchors = drawing.anchors().unwrap();
+        let mut drawing = Drawing::parse(xml)?;
+        let anchors = drawing.anchors()?;
         assert_eq!(anchors.len(), 1);
         assert_eq!(drawing.anchor_cell(&anchors[0]).as_deref(), Some("J6"));
         assert!(drawing.anchor_has_solid_fill(&anchors[0]));
-        assert!(drawing.rename_anchor_by_id(4, "Chk_hsf_yes").unwrap());
-        assert!(!drawing.rename_anchor_by_id(99, "Chk_hsf_no").unwrap());
+        assert!(drawing.rename_anchor_by_id(4, "Chk_hsf_yes")?);
+        assert!(!drawing.rename_anchor_by_id(99, "Chk_hsf_no")?);
         assert_eq!(
-            drawing.shape_fill("Chk_hsf_yes").unwrap().as_deref(),
+            drawing.shape_fill("Chk_hsf_yes")?.as_deref(),
             Some("FFFFFF")
         );
+        Ok(())
     }
 }

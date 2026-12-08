@@ -365,14 +365,16 @@ impl SolidCraft {
             return Err(IngestError::Cancelled);
         }
         let _guard = PidGuard { token: cancel, pid };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(SCRIPT) {
-                if cancel.is_cancelled() {
-                    let _ = child.wait_with_output();
-                    return Err(IngestError::Cancelled);
-                }
-                return Err(self.failed(format!("写入脚本失败：{e}")));
+        let write_result = child
+            .stdin
+            .take()
+            .map_or(Ok(()), |mut stdin| stdin.write_all(SCRIPT));
+        if let Err(e) = write_result {
+            if cancel.is_cancelled() {
+                let _ = child.wait_with_output();
+                return Err(IngestError::Cancelled);
             }
+            return Err(self.failed(format!("写入脚本失败：{e}")));
         }
         let out = child
             .wait_with_output()
@@ -449,16 +451,16 @@ pub fn file_sha256(path: &Path) -> Result<String, IngestError> {
         .collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
-    fn cancel_terminates_running_solidcraft_tree_and_cleans_tmp() {
-        let dir = TempDir::new().unwrap();
+    fn cancel_terminates_running_solidcraft_tree_and_cleans_tmp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
         let step = dir.path().join("slow.step");
-        fs::write(&step, b"ISO-10303-21;SLOW").unwrap();
+        fs::write(&step, b"ISO-10303-21;SLOW")?;
         let marker = dir.path().join("pids.txt");
         let cache = dir.path().join("cache");
 
@@ -472,7 +474,7 @@ mod tests {
             ),
             marker.display()
         );
-        fs::write(&ps, ps_body).unwrap();
+        fs::write(&ps, ps_body)?;
         let cmd = dir.path().join("fake_sc.cmd");
         fs::write(
             &cmd,
@@ -480,8 +482,7 @@ mod tests {
                 "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
                 ps.display()
             ),
-        )
-        .unwrap();
+        )?;
 
         let sc = SolidCraft::new(&cmd);
         let cancel = CancelToken::new();
@@ -508,12 +509,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let (child_pid, grandchild_pid) = pids.expect("fake SolidCraft did not start in time");
+        let (child_pid, grandchild_pid) = pids.ok_or("fake SolidCraft did not start in time")?;
         assert!(process_alive_windows(child_pid));
         assert!(process_alive_windows(grandchild_pid));
 
         cancel.cancel();
-        let outcome = handle.join().unwrap();
+        let outcome = handle.join().map_err(|_| "SolidCraft worker panicked")?;
         assert!(
             matches!(outcome, Err(IngestError::Cancelled)),
             "expected Cancelled, got {outcome:?}"
@@ -545,5 +546,6 @@ mod tests {
             let leftovers: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
             assert!(leftovers.is_empty(), "leftover cache files: {leftovers:?}");
         }
+        Ok(())
     }
 }
