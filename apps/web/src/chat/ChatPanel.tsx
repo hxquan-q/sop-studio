@@ -138,6 +138,7 @@ export function ChatPanel({
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const actions = useRef<PromptInputActions | null>(null);
+  const templateDialog = useRef<HTMLDivElement>(null);
   const creating = useRef<Promise<string> | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
@@ -203,6 +204,7 @@ export function ChatPanel({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (templateFile) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         newChat();
@@ -210,7 +212,45 @@ export function ChatPanel({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [newChat]);
+  }, [newChat, templateFile]);
+
+  useEffect(() => {
+    if (!templateFile) return;
+    const root = templateDialog.current;
+    if (!root) return;
+    const restore = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    const items = () => [...root.querySelectorAll<HTMLElement>("button, input, select, textarea, [href], [tabindex]:not([tabindex='-1'])")]
+      .filter((el) => !el.hasAttribute("disabled"));
+    items()[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (root.contains(document.activeElement)) e.stopPropagation();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setTemplateFile(undefined);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const focusable = items();
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+      if (!root.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      restore?.focus();
+    };
+  }, [templateFile]);
 
   /** 第一次发消息或上传文件时才建对话，同时触发的几次共用一个。 */
   function ensure() {
@@ -495,7 +535,7 @@ export function ChatPanel({
       </section>
       {templateFile && (
         <div className="chat-template-backdrop">
-          <div className="chat-template-dialog" role="dialog" aria-modal="true" aria-label="母版抽取">
+          <div ref={templateDialog} className="chat-template-dialog" role="dialog" aria-modal="true" aria-label="母版抽取">
             <div className="chat-template-head">
               <h2>母版抽取</h2>
               <IconButton size={2} aria-label="关闭" onClick={() => setTemplateFile(undefined)}><X size={14} strokeWidth={2} /></IconButton>
