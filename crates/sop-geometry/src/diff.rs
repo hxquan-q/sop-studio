@@ -16,6 +16,8 @@ pub const POSITION_TOL: f64 = 1e-3;
 pub const SIZE_TOL: f64 = 1e-3;
 /// 体积的相对判定容差。
 pub const VOLUME_REL_TOL: f64 = 1e-4;
+/// 两版实例世界姿态的夹角判定容差，弧度。
+pub const ROTATION_TOL: f64 = 1e-4;
 
 /// 一版 STEP 的出处。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct OccurrenceProperties {
     pub centroid: Option<Vec3>,
     /// 体积，mm³；SolidCraft 0.58 起才有该字段。
     pub volume: Option<f64>,
+    /// `placement.world.matrix` 的 3×3 旋转部分，按行；输出未带 placement 时为空。
+    pub rotation: Option<[[f64; 3]; 3]>,
 }
 
 /// 一个实例在一版里的零件名、形状与位置。
@@ -46,6 +50,8 @@ pub struct InstanceFacts {
     pub bbox: Option<Aabb>,
     pub centroid: Option<Vec3>,
     pub volume: Option<f64>,
+    /// 世界姿态的旋转部分，按行；缺失时只靠包围盒判朝向。
+    pub rotation: Option<[[f64; 3]; 3]>,
 }
 
 /// 一版 STEP 的实例快照。
@@ -123,6 +129,7 @@ impl Snapshot {
                 bbox: m.bbox,
                 centroid: m.centroid,
                 volume: m.volume,
+                rotation: m.rotation,
             });
         }
         Ok(Self {
@@ -149,7 +156,8 @@ pub fn read_occurrence_properties(json: &[u8]) -> Result<Vec<OccurrencePropertie
 
 /// 比较两版快照，返回按路径升序的变化列表：配对的条目取旧版路径，新增项取新版路径。
 ///
-/// 先按路径配对；路径对不上的旧/新实例再按零件名、包围盒尺寸与体积配对，配上的记为疑似。
+/// 先按路径配对；路径对不上的旧/新实例再按零件名、包围盒尺寸与体积配对，同一指纹有多个候选时
+/// 取包围盒中心最近的（距离相同再按路径），配上的记为疑似。
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
     let old_by_path: HashMap<&str, &InstanceFacts> =
         old.instances.iter().map(|i| (i.path.as_str(), i)).collect();
@@ -179,13 +187,27 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
     let mut paired = vec![false; added.len()];
     let mut unpaired = Vec::new();
     for gone in removed {
-        let found = added
-            .iter()
-            .enumerate()
-            .find(|(i, arrived)| !paired[*i] && same_fingerprint(gone, arrived))
-            .map(|(i, _)| i);
-        match found {
-            Some(i) => {
+        let mut best: Option<(f64, usize)> = None;
+        for (i, arrived) in added.iter().enumerate() {
+            if paired[i] || !same_fingerprint(gone, arrived) {
+                continue;
+            }
+            let distance = center_distance(gone, arrived);
+            let better = match best {
+                None => true,
+                Some((nearest, nearest_at)) => {
+                    distance
+                        .total_cmp(&nearest)
+                        .then(arrived.path.cmp(&added[nearest_at].path))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best = Some((distance, i));
+            }
+        }
+        match best {
+            Some((_, i)) => {
                 paired[i] = true;
                 changes.push(change(
                     ChangeKind::Suspected,
@@ -262,13 +284,35 @@ fn moved(old: &InstanceFacts, new: &InstanceFacts) -> bool {
     translated || shifted || rotated(old, new)
 }
 
-/// 包围盒各轴尺寸逐分量不同、但排序后一致，说明实例绕世界轴转了 90° 的整数倍。
+/// 朝向变化。两版都有世界姿态时比较旋转夹角；否则退回包围盒边长排列互换这一迹象，
+/// 它只能认出绕世界轴转 90° 的整数倍，绕零件自身轴的转动看不出来。
 fn rotated(old: &InstanceFacts, new: &InstanceFacts) -> bool {
+    if let (Some(a), Some(b)) = (old.rotation, new.rotation) {
+        return rotation_angle(a, b) > ROTATION_TOL;
+    }
     let (Some(a), Some(b)) = (old.bbox, new.bbox) else {
         return false;
     };
     let (ea, eb) = (a.extents(), b.extents());
     (ea - eb).norm() > SIZE_TOL && same_sorted_dims(ea, eb)
+}
+
+/// 两个旋转之间的夹角：`trace(aᵀ b) = Σ a[r][c]·b[r][c]`。
+fn rotation_angle(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> f64 {
+    let trace: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(row_a, row_b)| row_a.iter().zip(row_b).map(|(x, y)| x * y).sum::<f64>())
+        .sum();
+    ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos()
+}
+
+/// 两件实例包围盒中心的距离；指纹配对已保证两版都有包围盒。
+fn center_distance(a: &InstanceFacts, b: &InstanceFacts) -> f64 {
+    match (a.bbox, b.bbox) {
+        (Some(x), Some(y)) => (x.center() - y.center()).norm(),
+        _ => f64::INFINITY,
+    }
 }
 
 fn shape_changed(old: &InstanceFacts, new: &InstanceFacts) -> bool {
@@ -319,6 +363,20 @@ struct RawProperties {
     path: Vec<u64>,
     #[serde(default)]
     total: Option<RawTotal>,
+    #[serde(default)]
+    placement: Option<RawPlacement>,
+}
+
+#[derive(Deserialize)]
+struct RawPlacement {
+    #[serde(default)]
+    world: Option<RawPose>,
+}
+
+/// `PlacementPose.matrix`：三行四列，最后一列是平移。
+#[derive(Deserialize)]
+struct RawPose {
+    matrix: [[f64; 4]; 3],
 }
 
 #[derive(Deserialize)]
@@ -356,12 +414,29 @@ fn parse_properties(value: serde_json::Value) -> Result<OccurrenceProperties, Ge
         ),
         None => (None, None, None),
     };
+    let rotation = raw.placement.and_then(|p| p.world).and_then(rotation_of);
     Ok(OccurrenceProperties {
         path,
         bbox,
         centroid,
         volume,
+        rotation,
     })
+}
+
+/// 取矩阵左上 3×3；任一元素非有限时视为没有姿态。
+fn rotation_of(pose: RawPose) -> Option<[[f64; 3]; 3]> {
+    let mut rotation = [[0.0f64; 3]; 3];
+    for (row, out) in rotation.iter_mut().enumerate() {
+        for (col, cell) in out.iter_mut().enumerate() {
+            let value = pose.matrix[row][col];
+            if !value.is_finite() {
+                return None;
+            }
+            *cell = value;
+        }
+    }
+    Some(rotation)
 }
 
 fn valid_box(raw: RawBox) -> Option<Aabb> {

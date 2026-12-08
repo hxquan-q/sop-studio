@@ -12,8 +12,8 @@ mod tree;
 
 pub use cylinder::{BodyCylinders, Convexity, Cylinder, read_cylinders};
 pub use diff::{
-    Change, ChangeKind, InstanceFacts, OccurrenceProperties, POSITION_TOL, SIZE_TOL, Snapshot,
-    VOLUME_REL_TOL, Version, diff, read_occurrence_properties,
+    Change, ChangeKind, InstanceFacts, OccurrenceProperties, POSITION_TOL, ROTATION_TOL, SIZE_TOL,
+    Snapshot, VOLUME_REL_TOL, Version, diff, read_occurrence_properties,
 };
 pub use faces::{
     Classification, Classified, FacePoint, FacePoints, convexities, cylinder_convexity,
