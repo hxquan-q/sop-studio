@@ -19,6 +19,7 @@ pub use bom::{BomLine, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use route::{RouteDraft, read_route};
 pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
+pub use table::is_workbook;
 
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -118,6 +119,7 @@ pub fn import_project(
             views: Vec::new(),
             datums: Vec::new(),
             substitutions: Vec::new(),
+            folder: None,
         },
         bom,
         matches,

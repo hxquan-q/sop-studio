@@ -10,7 +10,7 @@
 //! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
 use std::collections::HashMap;
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
@@ -23,19 +23,18 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, Finding, FlowStep,
-    OperationKind, Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome,
-    WorkState,
+    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
+    FlowStep, FolderState, OperationKind, ProjectPatch, Severity, Source, SubAgentInfo,
+    SubAgentScope, TaskState, ToolOutcome, WorkState,
 };
 use sop_store::{
-    ConversationUpdate, DraftCell, IngestRecord, NewTask, OperationDraft, RecipeMaterial, Store,
-    StoreError, TaskChange, editable_fields, finding_operation,
+    ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
+    Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
 };
 
 use crate::error::ApiError;
-use crate::imports::{self, NewProject, Upload};
+use crate::folders;
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -138,14 +137,29 @@ const TOOLS: &[ToolDef] = &[
         description: "把本对话归到一个项目，之后的查询和写入都针对它。已归属的对话不能换项目。",
     },
     ToolDef {
-        name: "create_project",
+        name: "open_folder",
         access: Access::Main,
-        description: "用工程师给的工艺路线、BOM 和 STEP（或 SolidCraft 实例清单）新建项目。导入在后台进行，完成后本对话自动归到新项目，Studio 会发通知。route、bom、step、assembly 各填本对话附件的编号或本机文件的绝对路径；step 与 assembly 二选一，读 STEP 要本机配有 SolidCraft。公司库有多个版式时 layoutId 必填，用 library 查版式、请工程师选；一个版式都没有时不填，Studio 用内置的 A3 横版通用版式。id、name、model、revision 必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已归属项目的对话不能再新建。",
+        description: "打开工程师给的项目文件夹（绝对路径），没有就新建；一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
+    },
+    ToolDef {
+        name: "files",
+        access: Access::All,
+        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，读取会触发自动导入。",
+    },
+    ToolDef {
+        name: "set_file_role",
+        access: Access::Main,
+        description: "指认项目文件夹里一份文件的用处，指认优先于识别；role 为 null 时撤销指认。只在工程师说明了这份文件是什么之后用，不要自己猜。",
+    },
+    ToolDef {
+        name: "update_project",
+        access: Access::Main,
+        description: "改项目的名称、型号或版本，名称和型号会同步到各工序页页眉。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。",
     },
     ToolDef {
         name: "project",
         access: Access::All,
-        description: "读取项目概况和工艺路线：每道工序的状态、所在页、页面版本和页上未解决的评论数、最新修订号、有没有导入记录。",
+        description: "读取项目概况和工艺路线：项目文件夹、每道工序的状态、所在页、页面版本和页上未解决的评论数、最新修订号、有没有导入记录。",
     },
     ToolDef {
         name: "bom",
@@ -298,26 +312,34 @@ fn input_schema(name: &str) -> Value {
     );
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
-        "list_projects" | "project" | "tasks" => object(json!({"offset": offset}), &[]),
+        "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
         "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
-        "create_project" => {
-            let file =
-                |what: &str| text(&format!("{what}：本对话附件的编号，或本机文件的绝对路径"));
-            object(
-                json!({
-                    "id": text("项目编号，由工程师给出"),
-                    "name": text("项目名称，由工程师给出"),
-                    "model": text("机型，由工程师给出"),
-                    "revision": text("版本，由工程师给出"),
-                    "route": file("工艺路线"),
-                    "bom": file("BOM"),
-                    "step": file("STEP 装配"),
-                    "assembly": file("SolidCraft 实例清单 JSON，与 step 二选一"),
-                    "layoutId": text("新页面用的版式编号，由工程师选"),
-                }),
-                &["id", "name", "model", "revision", "route", "bom"],
-            )
-        }
+        "open_folder" => object(
+            json!({
+                "path": text("项目文件夹的绝对路径，由工程师给出"),
+                "attachments": ids("要复制进文件夹的本对话附件编号"),
+            }),
+            &["path"],
+        ),
+        "set_file_role" => object(
+            json!({
+                "path": text("相对项目文件夹的路径，照抄 files 返回的 path"),
+                "role": {
+                    "type": ["string", "null"],
+                    "enum": ["route", "bom", "step", "assembly", "finishedSop", "revision", null],
+                    "description": "这份文件的用处；null 撤销指认",
+                },
+            }),
+            &["path", "role"],
+        ),
+        "update_project" => object(
+            json!({
+                "name": text("项目名称，由工程师给出"),
+                "model": text("型号，由工程师给出"),
+                "revision": text("版本，由工程师给出"),
+            }),
+            &[],
+        ),
         "bom" | "occurrences" => object(json!({"query": query, "offset": offset}), &[]),
         "import_findings" => object(
             json!({"operationId": text("只看这道工序"), "offset": offset}),
@@ -475,7 +497,10 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
     match name {
         "list_projects" => "列出项目".into(),
         "open_project" => format!("打开项目 {}", s("projectId")),
-        "create_project" => format!("新建项目 {}", s("id")),
+        "open_folder" => format!("打开文件夹 {}", s("path")),
+        "files" => "查看项目文件夹".into(),
+        "set_file_role" => format!("指认 {} 的用处", s("path")),
+        "update_project" => "改项目信息".into(),
         "project" => "读取项目和路线".into(),
         "bom" => with_query("查 BOM"),
         "occurrences" => with_query("查 STEP 实例"),
@@ -638,7 +663,7 @@ impl Ctx {
     fn project(&self) -> sop_store::Result<&str> {
         self.project_id.as_deref().ok_or_else(|| {
             StoreError::Invalid(
-                "对话还没归到项目，先用 list_projects 和 open_project 选定项目，或用 create_project 新建".into(),
+                "对话还没归到项目，先用 list_projects 和 open_project 选定项目，或用 open_folder 打开项目文件夹".into(),
             )
         })
     }
@@ -864,17 +889,23 @@ struct ProjectArgs {
 }
 
 #[derive(Deserialize)]
-struct CreateProjectArgs {
-    id: String,
-    name: String,
-    model: String,
-    revision: String,
-    route: String,
-    bom: String,
-    step: Option<String>,
-    assembly: Option<String>,
-    #[serde(rename = "layoutId")]
-    layout_id: Option<String>,
+struct OpenFolderArgs {
+    path: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RoleArgs {
+    path: String,
+    role: Option<FileRole>,
+}
+
+#[derive(Deserialize)]
+struct ProjectInfoArgs {
+    name: Option<String>,
+    model: Option<String>,
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1114,7 +1145,9 @@ fn refused(message: &str) -> Value {
 async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
     match name {
         "render" => render(state, ctx, args).await,
-        "create_project" => create_project(state, ctx, args).await,
+        "open_folder" => open_folder(state, ctx, args).await,
+        "files" => files(state, ctx, args).await,
+        "set_file_role" => set_file_role(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
@@ -1165,122 +1198,121 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     })))
 }
 
-/// 排上新建项目，立即返回作业号。这一轮等导入结束：成功时先把本对话归到新项目，再通知主 Agent。
-async fn create_project(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
-    let a: CreateProjectArgs = parse(args)?;
+/// 打开或新建文件夹项目，把附件复制进去，返回文件夹状态（资料齐了随之排上导入）。
+/// 本对话已归到别的项目时不建也不改。
+async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: OpenFolderArgs = parse(args)?;
     ctx.may_write()?;
-    if let Some(bound) = &ctx.project_id {
-        return Err(ApiError::bad_request(format!(
-            "本对话已归到项目 {bound}，不能再新建项目；新项目请工程师另开对话"
-        )));
+    let mut incoming = Vec::with_capacity(a.attachments.len());
+    if !a.attachments.is_empty() {
+        let dir = state.chat()?.attachments(&ctx.cid);
+        for id in &a.attachments {
+            let (name, path) = attachment(&dir, id).await?;
+            incoming.push(Incoming { rel: name, path });
+        }
     }
-    let chat = state.chat()?;
-    let dir = chat.attachments(&ctx.cid);
-    let step = match &a.step {
-        Some(v) => Some(source_file(&dir, v, "step").await?),
-        None => None,
-    };
-    let assembly = match &a.assembly {
-        Some(v) => Some(source_file(&dir, v, "assembly").await?),
-        None => None,
-    };
-    let new = NewProject {
-        meta: ProjectMeta {
-            id: a.id,
-            name: a.name,
-            model: a.model,
-            revision: a.revision,
-        },
-        // 受控别名直接算匹配证据、不经草稿确认，Agent 不能填。
-        aliases: Vec::new(),
-        route: source_file(&dir, &a.route, "route").await?,
-        bom: source_file(&dir, &a.bom, "bom").await?,
-        step,
-        assembly,
-        layout_id: a
-            .layout_id
-            .map(|l| l.trim().to_owned())
-            .filter(|l| !l.is_empty()),
-    };
     let open = ctx.clone();
-    with_store(state, move |store| open.still_open(store)).await?;
-    let watch = chat.job_watch(state, &ctx.cid, &ctx.turn_id)?;
-    let (cid, pid) = (ctx.cid.clone(), new.meta.id.clone());
-    let job = imports::start(state, new, move |store, outcome| {
-        let note = match outcome {
-            Ok(()) => match bind(store, &cid, &pid) {
-                Ok(()) => {
-                    format!("- 新建项目 {pid} 已完成，本对话已归到这个项目，可用 project 查看。")
-                }
-                Err(reason) => format!("- 新建项目 {pid} 已完成，但没能把本对话归过去：{reason}"),
+    let project = with_store(state, move |s| {
+        open.still_open(s)?;
+        if let Some(bound) = &open.project_id {
+            return match s.folder_project(&a.path)? {
+                Some(id) if id == *bound => s.project(&id),
+                _ => Err(StoreError::Invalid(format!(
+                    "本对话已归到项目 {bound}，不能换到别的文件夹；新文件夹请工程师另开对话"
+                ))),
+            };
+        }
+        let project = s.open_folder(&a.path)?;
+        s.update_conversation(
+            &open.cid,
+            ConversationUpdate {
+                project_id: Some(project.id.clone()),
+                ..ConversationUpdate::default()
             },
-            Err(reason) => format!("- 新建项目 {pid} 失败：{reason}"),
-        };
-        watch.finish(note);
+        )?;
+        Ok(project)
     })
     .await?;
-    Ok(Output::json(json!({
-        "jobId": job.id,
-        "projectId": job.project_id,
-        "state": job.state,
-        "note": "导入在后台进行，读整机 STEP 可能要十几分钟；完成后 Studio 会通知你，不用查询",
-    })))
+    if !incoming.is_empty() {
+        let folder = PathBuf::from(project.folder.clone().unwrap_or_default());
+        tokio::task::spawn_blocking(move || place_files(&folder, &incoming, false))
+            .await
+            .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+    }
+    let folder = folders::folder_state(state, &project.id, false).await?;
+    let mut out = folder_json(&folder, 0)?;
+    out["project"] = json!({
+        "id": project.id,
+        "name": project.name,
+        "model": project.model,
+        "revision": project.revision,
+    });
+    Ok(Output::json(out))
 }
 
-/// create_project 的一份文件：本对话的附件编号，或本机文件的绝对路径。`key` 是参数名，用在出错说明里。
-async fn source_file(attachments: &FsPath, value: &str, key: &str) -> ApiResult<Upload> {
-    let path = FsPath::new(value);
-    if path.is_absolute() {
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| ApiError::bad_request(format!("{key} 读不到 {value}：{e}")))?;
-        return match path.file_name() {
-            Some(name) if meta.is_file() => Ok(Upload {
-                name: name.to_string_lossy().into_owned(),
-                path: path.to_owned(),
-            }),
-            _ => Err(ApiError::bad_request(format!("{key} 的 {value} 不是文件"))),
-        };
-    }
-    let missing =
-        || ApiError::bad_request(format!("{key}：本对话没有附件 {value}，也不是本机绝对路径"));
+async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: Listing = parse(args)?;
+    let pid = ctx.project()?.to_owned();
+    let open = ctx.clone();
+    with_store(state, move |s| open.still_open(s)).await?;
+    let folder = folders::folder_state(state, &pid, false).await?;
+    Ok(Output::json(folder_json(&folder, a.offset)?))
+}
+
+async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: RoleArgs = parse(args)?;
+    ctx.may_write()?;
+    let pid = ctx.project()?.to_owned();
+    let (open, id) = (ctx.clone(), pid.clone());
+    with_store(state, move |s| {
+        open.still_open(s)?;
+        s.assign_file_role(&id, &a.path, a.role)
+    })
+    .await?;
+    let folder = folders::folder_state(state, &pid, false).await?;
+    Ok(Output::json(folder_json(&folder, 0)?))
+}
+
+/// 文件夹状态交给模型，文件按预算分片。
+fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> {
+    let files = folder
+        .files
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+    Ok(json!({
+        "projectId": folder.project_id,
+        "folder": folder.folder,
+        "missing": folder.missing,
+        "truncated": folder.truncated,
+        "import": folder.import,
+        "files": chunk(files, offset),
+    }))
+}
+
+/// 本对话的一份附件：文件名和位置。
+async fn attachment(attachments: &FsPath, id: &str) -> ApiResult<(String, PathBuf)> {
+    let missing = || ApiError::bad_request(format!("本对话没有附件 {id}"));
     // 附件编号只有字母和数字，挡住拼进目录的相对路径。
-    if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(missing());
     }
-    let dir = attachments.join(value);
+    let dir = attachments.join(id);
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
-        Err(e) => return Err(ApiError::internal(format!("读附件 {value} 失败：{e}"))),
+        Err(e) => return Err(ApiError::internal(format!("读附件 {id} 失败：{e}"))),
     };
-    let failed = |e: std::io::Error| ApiError::internal(format!("读附件 {value} 失败：{e}"));
+    let failed = |e: std::io::Error| ApiError::internal(format!("读附件 {id} 失败：{e}"));
     while let Some(entry) = entries.next_entry().await.map_err(failed)? {
         if entry.file_type().await.map_err(failed)?.is_file() {
-            return Ok(Upload {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path(),
-            });
+            return Ok((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
         }
     }
     Err(missing())
-}
-
-/// 把对话归到刚建好的项目。
-fn bind(store: &Mutex<Store>, cid: &str, pid: &str) -> Result<(), String> {
-    let store = store
-        .lock()
-        .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
-    store
-        .update_conversation(
-            cid,
-            ConversationUpdate {
-                project_id: Some(pid.to_owned()),
-                ..ConversationUpdate::default()
-            },
-        )
-        .map(drop)
-        .map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -1340,7 +1372,7 @@ fn ingest(store: &Store, pid: &str) -> sop_store::Result<Option<IngestRecord>> {
 fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
     ingest(store, pid)?.ok_or_else(|| {
         StoreError::Invalid(format!(
-            "项目 {pid} 没有导入记录：它是从成品 SOP 导入的，没有 BOM 和 STEP"
+            "项目 {pid} 没有导入记录：文件夹里的资料还没导入（用 files 查看），或项目是从成品 SOP 导入的，没有 BOM 和 STEP"
         ))
     })
 }
@@ -1393,6 +1425,7 @@ fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Resul
         "name": project.name,
         "model": project.model,
         "revision": project.revision,
+        "folder": project.folder,
         "imported": ingest(store, pid)?.is_some(),
         "latestRevision": store.latest_revision(pid)?.map(|r| r.number),
         "operations": chunk(items, offset),
@@ -1417,6 +1450,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         "name": p.name,
                         "model": p.model,
                         "revision": p.revision,
+                        "folder": p.folder,
                         "operations": p.route.len(),
                     })
                 })
@@ -1440,6 +1474,25 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "project" => {
             let a: Listing = parse(args)?;
             project_overview(store, ctx.project()?, a.offset)
+        }
+        "update_project" => {
+            let a: ProjectInfoArgs = parse(args)?;
+            ctx.may_write()?;
+            let project = store.update_project_meta(
+                ctx.project()?,
+                ProjectPatch {
+                    name: a.name,
+                    model: a.model,
+                    revision: a.revision,
+                    folder: None,
+                },
+            )?;
+            Ok(Output::json(json!({
+                "id": project.id,
+                "name": project.name,
+                "model": project.model,
+                "revision": project.revision,
+            })))
         }
         "bom" => {
             let a: Listing = parse(args)?;
@@ -2127,7 +2180,9 @@ mod tests {
             "add_task",
             "ask",
             "open_project",
-            "create_project",
+            "open_folder",
+            "set_file_role",
+            "update_project",
             "propose_plan",
             "dispatch",
         ] {

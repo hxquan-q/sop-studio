@@ -5,6 +5,7 @@
 
 mod chat;
 mod comment;
+mod folder;
 mod layout_draft;
 mod library;
 mod page;
@@ -17,6 +18,7 @@ mod view;
 
 pub use chat::*;
 pub use comment::*;
+pub use folder::*;
 pub use layout_draft::*;
 pub use library::*;
 pub use page::*;

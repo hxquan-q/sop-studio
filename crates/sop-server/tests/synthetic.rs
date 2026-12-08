@@ -1,4 +1,4 @@
-//! 不依赖真实资料的接口检查：只放行本机 Host 和 Origin、错误码映射、新建项目作业、
+//! 不依赖真实资料的接口检查：只放行本机 Host 和 Origin、错误码映射、新建项目作业、文件夹项目、
 //! 生成→Excel 回收→署名的主路径、界面文件托管，以及内置 Agent 的 MCP 通道。
 //!
 //! 运行：`cargo test -p sop-server --test synthetic`
@@ -518,6 +518,146 @@ async fn new_project_runs_as_job() -> TestResult {
 }
 
 #[tokio::test]
+async fn folder_project_imports_once_its_files_are_in() -> TestResult {
+    let (dir, app) = app()?;
+    let path = dir.path().join("新产品");
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": path}))?,
+    )
+    .await?;
+    assert_eq!(
+        opened.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&opened.body)
+    );
+    let opened = opened.json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?.to_owned();
+    assert_eq!(opened["name"], "新产品");
+    let again = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": path}))?,
+    )
+    .await?;
+    assert_eq!(again.json()?["id"], id.as_str(), "同一文件夹是同一项目");
+
+    let base = format!("/api/projects/{id}/folder");
+    let empty = send(&app, get(&base)?).await?.json()?;
+    assert_eq!(
+        empty["import"],
+        json!({"kind": "waiting", "missing": ["route", "bom", "step"], "duplicated": [], "ambiguous": []})
+    );
+    let early = send(&app, post_json(&format!("{base}/import"), &json!({}))?).await?;
+    assert_eq!(early.status, StatusCode::CONFLICT, "资料不齐不能导入");
+
+    let files = format!("{base}/files");
+    let placed = send(
+        &app,
+        form(
+            &files,
+            &[
+                ("file", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
+                ("file", Some("实例.json"), serde_json::to_vec(&assembly())?),
+            ],
+        )?,
+    )
+    .await?;
+    assert_eq!(placed.status, StatusCode::OK);
+    assert_eq!(placed.json()?["import"]["missing"], json!(["bom"]));
+    let placed = send(
+        &app,
+        form(
+            &files,
+            &[
+                ("dir", None, "资料".as_bytes().to_vec()),
+                ("file", Some("清单.xlsx"), bom_xlsx()?),
+            ],
+        )?,
+    )
+    .await?;
+    assert_eq!(placed.status, StatusCode::OK);
+    assert!(path.join("资料").join("清单.xlsx").is_file());
+    assert!(
+        fs::read_dir(&path)?
+            .all(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.'))),
+        "暂存目录已删"
+    );
+
+    let mut state = placed.json()?;
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = send(&app, get(&base)?).await?.json()?;
+    }
+    assert_eq!(state["import"], json!({"kind": "imported", "changed": []}));
+    let pages = send(&app, get(&format!("/api/projects/{id}/pages"))?)
+        .await?
+        .json()?;
+    assert_eq!(pages.as_array().map(Vec::len), Some(2));
+    let record = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
+        .await?
+        .json()?;
+    assert_eq!(record["sources"][1]["path"], "sources/资料/清单.xlsx");
+    let reimport = send(&app, post_json(&format!("{base}/import"), &json!({}))?).await?;
+    assert_eq!(reimport.status, StatusCode::CONFLICT, "已导入不能再导入");
+
+    // 同名同内容的跳过，同名不同内容的不覆盖。
+    let same = send(
+        &app,
+        form(
+            &files,
+            &[("file", Some("路线.csv"), ROUTE.as_bytes().to_vec())],
+        )?,
+    )
+    .await?;
+    assert_eq!(same.status, StatusCode::OK);
+    let clash = send(
+        &app,
+        form(&files, &[("file", Some("路线.csv"), b"another".to_vec())])?,
+    )
+    .await?;
+    assert_eq!(clash.status, StatusCode::CONFLICT);
+    assert_eq!(fs::read_to_string(path.join("路线.csv"))?, ROUTE);
+
+    let role = |file: &str, role: Value| -> Result<Request<Body>, Box<dyn Error>> {
+        put_json(
+            &format!("{base}/roles"),
+            &json!({"path": file, "role": role}),
+        )
+    };
+    let assigned = send(&app, role("路线.csv", json!("route"))?).await?;
+    assert_eq!(assigned.status, StatusCode::OK);
+    let route = &assigned.json()?["files"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["path"] == "路线.csv").cloned())
+        .ok_or("没列出路线")?;
+    assert_eq!(
+        (&route["assigned"], &route["source"]),
+        (&json!("route"), &json!("current"))
+    );
+    let absent = send(&app, role("没有.csv", json!("route"))?).await?;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+
+    let patch = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/projects/{id}"))
+        .header(header::HOST, "127.0.0.1:5180")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&json!({"model": "N-2"}))?))?;
+    let patched = send(&app, patch).await?;
+    assert_eq!(patched.status, StatusCode::OK);
+    assert_eq!(patched.json()?["model"], "N-2");
+    let page = send(&app, get(&format!("/api/projects/{id}/pages"))?)
+        .await?
+        .json()?;
+    assert_eq!(page[0]["header"]["product"], "新产品 N-2");
+    Ok(())
+}
+
+#[tokio::test]
 async fn finished_sop_becomes_a_layout_and_new_projects_choose_one() -> TestResult {
     let (_dir, app) = app()?;
     let workbook = [("file", Some("成品.xlsx"), finished::book()?)];
@@ -990,7 +1130,7 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = drafter.tool_names().await?;
     assert!(names.iter().any(|n| n == "write_page"));
     assert!(!names.iter().any(|n| n == "generate" || n == "ask"));
-    for main_only in ["generate", "create_project"] {
+    for main_only in ["generate", "open_folder", "set_file_role", "update_project"] {
         let refused = drafter.blocked(main_only, json!({})).await?;
         assert!(refused.contains("没有工具"), "{refused}");
     }
@@ -1253,6 +1393,64 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
         .await?;
     assert_eq!(image["result"]["content"][0]["type"], "image");
     assert_eq!(image["result"]["content"][0]["mimeType"], "image/png");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_agent_opens_a_folder_and_lists_its_files_in_chunks() -> TestResult {
+    let chat = chat(ChatMode::Dispatch, None)?;
+    let folder = chat._dir.path().join("新产品");
+    fs::create_dir_all(&folder)?;
+    for n in 0..300 {
+        fs::write(folder.join(format!("说明-{n:04}.txt")), "随资料附的说明")?;
+    }
+
+    let opened = chat.main.ok("open_folder", json!({"path": folder})).await?;
+    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
+    assert_eq!(opened["project"]["name"], "新产品");
+    assert_eq!(opened["import"]["kind"], "waiting");
+    assert_eq!(
+        chat.side.conversation(&chat.cid)?.project_id.as_deref(),
+        Some(pid)
+    );
+    let first = &opened["files"];
+    assert_eq!(first["total"], 300);
+    let next = first["nextOffset"].as_u64().ok_or("300 个文件应分片")?;
+    assert!(
+        first["items"]
+            .as_array()
+            .is_some_and(|i| i.len() as u64 == next)
+    );
+    let rest = chat.main.ok("files", json!({"offset": next})).await?;
+    assert_eq!(
+        rest["files"]["items"][0]["path"],
+        format!("说明-{next:04}.txt")
+    );
+
+    let assigned = chat
+        .main
+        .ok(
+            "set_file_role",
+            json!({"path": "说明-0000.txt", "role": "route"}),
+        )
+        .await?;
+    assert_eq!(assigned["files"]["items"][0]["assigned"], "route");
+    assert_eq!(assigned["import"]["missing"], json!(["bom", "step"]));
+    let revoked = chat
+        .main
+        .ok(
+            "set_file_role",
+            json!({"path": "说明-0000.txt", "role": null}),
+        )
+        .await?;
+    assert!(revoked["files"]["items"][0].get("assigned").is_none());
+
+    let updated = chat
+        .main
+        .ok("update_project", json!({"model": "N-2"}))
+        .await?;
+    assert_eq!(updated["model"], "N-2");
+    assert_eq!(chat.side.project(pid)?.model, "N-2");
     Ok(())
 }
 

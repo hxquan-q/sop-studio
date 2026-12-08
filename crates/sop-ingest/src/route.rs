@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use crate::{
     IngestError,
-    table::{Row, cell, column, sheet_rows, workbook, workbook_error},
+    table::{Row, cell, column, is_workbook, sheet_rows, workbook, workbook_error},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -175,10 +175,9 @@ fn read_csv(path: &Path) -> Result<Option<RouteDraft>, IngestError> {
     parse_rows(&rows, "")
 }
 
-/// 读取 xls、xlsx 或 UTF-8 CSV，按列名查找路线表。
+/// 读取 xls、xlsx 或 UTF-8 CSV，按列名查找路线表。格式按文件头判断，不看扩展名。
 pub fn read_route(path: &Path) -> Result<RouteDraft, IngestError> {
-    let extension = path.extension().and_then(|ext| ext.to_str());
-    let draft = if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("csv")) {
+    let draft = if !is_workbook(path)? {
         read_csv(path)?
     } else {
         let mut book = workbook(path)?;

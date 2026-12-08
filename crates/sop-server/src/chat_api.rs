@@ -182,7 +182,7 @@ async fn attach(
 }
 
 /// 附件的存盘名：只取最后一段，去掉 Windows 文件名不许用的字符和首尾的点、空格。
-fn attachment_name(raw: &str) -> Option<String> {
+pub(crate) fn attachment_name(raw: &str) -> Option<String> {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let kept: String = last
         .chars()
