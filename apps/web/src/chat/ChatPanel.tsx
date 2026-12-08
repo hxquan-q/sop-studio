@@ -486,7 +486,8 @@ export function ChatPanel({
             <Chat.Messages aria-label="对话记录">{body}</Chat.Messages>
             {enabled && (
               <Chat.Composer>
-                <Composer key={session} ws={ws} focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
+                <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
+                  focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
                   running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} actionsRef={actions} pickRef={pick}
                   ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
                   ensureConversation={ensure} onSend={send} onStop={() => {

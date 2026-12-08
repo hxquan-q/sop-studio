@@ -155,7 +155,7 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
     try {
       await commitLayoutDraft(draft.id, name);
       rememberEngineer(name);
-      lock(work.layout.id);
+      lock(work.layout.id.trim());
       setPending(undefined);
       announceWrites([]);
     } catch (failure) {

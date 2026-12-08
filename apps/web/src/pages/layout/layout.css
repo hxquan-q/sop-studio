@@ -9,7 +9,6 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  container-type: inline-size;
 }
 
 .layout-head {
@@ -80,7 +79,7 @@
   background: var(--sop-surface);
 }
 
-@container (max-width: 820px) {
+@container canvas (max-width: 880px) {
   .layout-body {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(360px, 60%) auto;
@@ -404,10 +403,6 @@ button.sheet-shape {
 .sheet-mark[data-tone="slot"] {
   border-color: #7c3aed;
   background: rgba(124, 58, 237, 0.06);
-}
-
-.sheet-mark[data-tone="checkbox"] {
-  border-color: var(--sop-star);
 }
 
 .sheet-mark[data-tone="issue"] {

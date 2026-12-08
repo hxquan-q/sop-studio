@@ -17,7 +17,7 @@ import {
 
 /** 点格、拖选区域、点形状。 */
 export type PickMode = "cell" | "range" | "shape";
-export type MarkTone = "field" | "table" | "checkbox" | "slot" | "issue" | "selection";
+export type MarkTone = "field" | "table" | "slot" | "issue" | "selection";
 export type ShapeTone = "checkbox" | "candidate" | "removed";
 export type Mark = { range: string; tone: MarkTone };
 

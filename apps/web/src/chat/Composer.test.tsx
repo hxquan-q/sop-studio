@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
 import { Composer } from "./Composer";
@@ -40,6 +40,8 @@ function drop(target: Element, file: File) {
   fireEvent.dragEnter(target, { dataTransfer });
   fireEvent.drop(target, { dataTransfer });
 }
+
+afterEach(cleanup);
 
 beforeEach(() => {
   vi.clearAllMocks();

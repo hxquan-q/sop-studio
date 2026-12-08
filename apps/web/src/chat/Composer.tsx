@@ -33,10 +33,12 @@ export function usableModels(settings: ChatSettings | undefined) {
 }
 
 export function Composer({
-  ws, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, pickRef, ledger, alert,
-  ensureConversation, onSend, onStop, run,
+  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, pickRef, ledger,
+  alert, ensureConversation, onSend, onStop, run,
 }: {
   ws?: Workspace;
+  /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
+  projectId?: string;
   /** 编审页当前打开的对象，发出时随消息交给 Agent，可以去掉。 */
   focus?: Reference;
   settings?: ChatSettings;
@@ -130,22 +132,18 @@ export function Composer({
     setUploading(0);
   }
 
-  /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出的工作簿和其他文件照旧上传。 */
+  /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出（含打不开）的工作簿和其他文件照旧上传。 */
   async function receive(files: File[]) {
     const books = files.filter((file) => WORKBOOK.test(file.name));
-    const others = files.filter((file) => !WORKBOOK.test(file.name));
-    if (!books.length) return upload(others);
+    const plain = files.filter((file) => !WORKBOOK.test(file.name));
     setRecognizing((n) => n + books.length);
-    const plain: File[] = [];
-    const recognized = await run(async () => {
-      for (const file of books) {
-        const { sheets } = await recognizeWorkbook(file);
-        if (sheets.some((sheet) => sheet.sop)) setWorkbooks((list) => [...list, file]);
-        else plain.push(file);
-      }
-    });
+    for (const file of books) {
+      const sop = await recognizeWorkbook(file).then(({ sheets }) => sheets.some((sheet) => sheet.sop), () => false);
+      if (sop) setWorkbooks((list) => [...list, file]);
+      else plain.push(file);
+    }
     setRecognizing((n) => n - books.length);
-    if (recognized) await upload([...others, ...plain]);
+    await upload(plain);
   }
 
   const dismiss = (file: File) => setWorkbooks((list) => list.filter((item) => item !== file));
@@ -156,8 +154,6 @@ export function Composer({
     setActing(false);
     if (done) dismiss(file);
   }
-
-  const projectId = ws?.projectId;
 
   const dragHandlers = {
     onDragEnter: (e: DragEvent) => {

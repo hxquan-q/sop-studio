@@ -63,6 +63,16 @@ export function useLayoutDraft(initial: LayoutDraft) {
     return () => clearTimeout(timer);
   }, [committed, work, enqueue]);
 
+  // 离开页面时防抖还没到点的改动也要存下。
+  const latest = useRef({ work, committed, enqueue });
+  useEffect(() => {
+    latest.current = { work, committed, enqueue };
+  });
+  useEffect(() => () => {
+    const last = latest.current;
+    if (!last.committed && last.work.version > saved.current) void last.enqueue(last.work);
+  }, []);
+
   const edit = useCallback((change: (work: Work) => Partial<Omit<Work, "version">>) => {
     setWork((current) => ({ ...current, ...change(current), version: current.version + 1 }));
   }, []);
@@ -87,7 +97,8 @@ export function useLayoutDraft(initial: LayoutDraft) {
     retryPreview,
     /** 已写入公司库的版式编号。 */
     committed,
-    switching: work.sheet !== draft.sheet,
+    /** 换了工作表、新表的预览还没读回来。 */
+    switching: work.sheet !== draft.sheet || (preview.status === "ready" && preview.data.sheet !== draft.sheet),
     edit,
     changeSheet,
     flush,
