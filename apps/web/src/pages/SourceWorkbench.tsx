@@ -54,13 +54,20 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
     <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
       className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
       <WorkbenchSection title="受控原件" className="overflow-hidden" bodyClassName="-mx-4 -mb-4"
-        meta={folder && (state || folder.error) ? (
-          <div ref={statusRef} tabIndex={-1} className="rounded-sm focus-visible:outline-2 focus-visible:outline-ring">
-            <FolderStatus folder={folder} />
-          </div>
-        ) : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
+        meta={<>
+          {folder && (state || folder.error) ? (
+            <div ref={statusRef} tabIndex={-1} className="rounded-sm focus-visible:outline-2 focus-visible:outline-ring">
+              <FolderStatus folder={folder} />
+            </div>
+          ) : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : null}
+          {available && <span className="wrap-anywhere">装配图纸、物料清单与工艺路线</span>}
+        </>}
         actions={available && folder ? (
           <>
+            <Button ref={addButton} size="sm" className="aria-disabled:opacity-50" aria-disabled={locked}
+              onClick={() => { if (!locked) picker.current?.click(); }}>
+              <Upload data-icon="inline-start" />添加原件
+            </Button>
             {!folder.error && <Tooltip>
               <TooltipTrigger asChild>
                 <Button size="icon-sm" variant="ghost" aria-label="重新扫描项目文件"
@@ -68,10 +75,6 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
               </TooltipTrigger>
               <TooltipContent>重新扫描项目文件</TooltipContent>
             </Tooltip>}
-            <Button ref={addButton} size="sm" variant="outline" className="aria-disabled:opacity-50" aria-disabled={locked}
-              onClick={() => { if (!locked) picker.current?.click(); }}>
-              <Upload data-icon="inline-start" />添加原件
-            </Button>
             <input ref={picker} type="file" multiple hidden aria-label="添加受控原件" onChange={(event) => {
               const files = [...(event.currentTarget.files ?? [])];
               event.currentTarget.value = "";
@@ -79,7 +82,7 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
             }} />
           </>
         ) : !folder || state?.missing ? (
-          <Button size="sm" variant="outline" disabled={disabled} onClick={onRelocate}>
+          <Button size="sm" disabled={disabled} onClick={onRelocate}>
             <FolderOpen data-icon="inline-start" />{state?.missing ? "重新定位" : "绑定文件夹"}
           </Button>
         ) : undefined}>
@@ -91,7 +94,8 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
             </div>
           </div>
         )}
-        {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹" />}
+        {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹"
+          description="绑定存放图纸、BOM 和工艺路线的目录后，即可核对项目原件。" />}
         {available && state && folder ? (
           <SourceInventory state={state} folder={folder} locked={locked}
             feedback={(reviewFiles) => <FolderFeedback folder={folder} locked={locked} reviewFiles={reviewFiles} requestAction={requestAction} />}

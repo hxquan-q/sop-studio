@@ -1,6 +1,7 @@
+import { FolderKanban } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -48,19 +49,27 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved }: {
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
+      <DialogContent className="sm:max-w-md">
         <form onSubmit={(e) => void submit(e)} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>项目信息</DialogTitle>
+          <DialogHeader className="flex-row items-start gap-3 pr-6">
+            <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary-soft text-primary">
+              <FolderKanban aria-hidden="true" className="size-4" />
+            </div>
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <DialogTitle className="text-lg/6">项目信息</DialogTitle>
+              <DialogDescription>名称与型号会写入工序页页眉。修改项目信息不会移动原件。</DialogDescription>
+            </div>
           </DialogHeader>
-          <FieldGroup>
+          <FieldGroup className="gap-3">
             {field("name", "名称")}
-            {field("model", "型号", true)}
-            {field("revision", "版本", true)}
+            <div className="grid gap-3 min-[360px]:grid-cols-2">
+              {field("model", "型号", true)}
+              {field("revision", "版本", true)}
+            </div>
           </FieldGroup>
           {error && <p role="alert" className="text-sm break-all text-destructive">{error}</p>}
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button>
+          <DialogFooter className="flex-row justify-end bg-muted/40">
+            <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button>
             <Button type="submit" disabled={busy || !values.name.trim()}>{busy && <Spinner />}保存</Button>
           </DialogFooter>
         </form>
