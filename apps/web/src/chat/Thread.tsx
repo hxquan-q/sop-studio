@@ -29,7 +29,7 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { measuredProgress, renderEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
-import { ArtifactCard, ArtifactLink, describeArtifact } from "./ArtifactCard";
+import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
@@ -55,7 +55,7 @@ export type ThreadContext = {
   onStop: () => void;
   restoreRequest: (message: UserMessage) => void;
   editPlan: () => void;
-  onNavigate: (route: Route, projectId?: string) => void;
+  onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding) => void;
   onNavigateReference?: (request: SentReferenceVisit) => void;
 };
 
@@ -554,7 +554,8 @@ function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       if (block.kind !== "artifact" || block.conversationId !== ctx.cid
         || (block.artifact.kind === "panel" && block.artifact.write.turnId !== turn.id)) return [];
       const item = describeArtifact(block.artifact, ws);
-      return item?.target ? [{ title: item.title, route: item.target, projectId: ws.projectId }] : [];
+      return item?.target ? [{ title: item.title, route: item.target, projectId: ws.projectId,
+        workbookSha256: item.revisionEvidence?.file.sha256 }] : [];
     }).at(-1)
     : undefined;
   return (
@@ -571,7 +572,7 @@ function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       </p>}
       {(verified || ctx.canRecover || providerFailed) && <div className="flex flex-wrap items-center gap-1.5">
         {verified && <ArtifactLink size="sm" variant="outline" projectId={verified.projectId} route={verified.route}
-          label={`查看本轮产物：${verified.title}`} onNavigate={ctx.onNavigate}>查看本轮产物</ArtifactLink>}
+          label={`查看本轮产物：${verified.title}`} workbookSha256={verified.workbookSha256} onNavigate={ctx.onNavigate}>查看本轮产物</ArtifactLink>}
         {ctx.canRecover && turn.message.text.trim() && <Button size="sm" variant={verified ? "ghost" : "outline"}
           onClick={() => ctx.restoreRequest(turn.message)}>
           <PenLine data-icon="inline-start" />编辑原请求

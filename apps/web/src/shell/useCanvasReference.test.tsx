@@ -99,3 +99,28 @@ it("纸面被检查器遮住时只聚焦确切当前页，并仅横向滚动工�
   expect(sheet).toHaveFocus();
   expect(scrolled).toHaveBeenCalledExactlyOnceWith({ left: 200, behavior: "instant" });
 });
+
+it("工作簿只聚焦项目和文件摘要都匹配的修订，同号不同摘要不代替", () => {
+  const exactDigest = "a".repeat(64);
+  const route = { page: "review", revision: 2 } as const;
+  function Workbook({ digest }: { digest: string }) {
+    const { canvas, requestWorkbook } = useCanvasReference(route, "one", true);
+    return <><a href="/?project=one#/review/2" onClick={(event) => {
+      event.preventDefault();
+      window.history.replaceState(null, "", "/?project=one#/review/2");
+      requestWorkbook("one", 2, { origin: event.currentTarget, sha256: exactDigest }, () => true);
+    }}>查看归档</a>
+    <section ref={canvas}>
+      <section tabIndex={-1} aria-label="当前修订 R2" data-canvas-focus={`workbook:2:${digest}`} />
+    </section></>;
+  }
+  const { rerender } = render(<Workbook digest={"b".repeat(64)} />);
+  const opener = screen.getByRole("link", { name: "查看归档" });
+  opener.focus();
+  fireEvent.click(opener);
+  expect(opener).toHaveFocus();
+  rerender(<Workbook digest={exactDigest} />);
+  expect(opener).toHaveFocus();
+  fireEvent.click(opener);
+  expect(screen.getByRole("region", { name: "当前修订 R2" })).toHaveFocus();
+});

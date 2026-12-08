@@ -54,17 +54,18 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
   return { title, detail, action, target, preview, download, revisionEvidence };
 }
 
-export type ArtifactNavigation = (route: Route, projectId: string) => void;
+export type WorkbookLanding = { origin: HTMLAnchorElement; sha256: string };
+export type ArtifactNavigation = (route: Route, projectId: string, workbook?: WorkbookLanding) => void;
 
-export function ArtifactLink({ projectId, route, label, onNavigate, children, size = "xs", variant = "ghost" }: {
-  projectId: string; route: Route; label: string; onNavigate: ArtifactNavigation; children: ReactNode;
+export function ArtifactLink({ projectId, route, label, onNavigate, children, workbookSha256, size = "xs", variant = "ghost" }: {
+  projectId: string; route: Route; label: string; onNavigate: ArtifactNavigation; children: ReactNode; workbookSha256?: string;
 } & Pick<ComponentProps<typeof Button>, "size" | "variant">) {
   return <Button asChild size={size} variant={variant}>
     <a href={projectRouteHref(projectId, route)} aria-label={label} onClick={(event) => {
       if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }
       if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      onNavigate(route, projectId);
+      onNavigate(route, projectId, workbookSha256 ? { origin: event.currentTarget, sha256: workbookSha256 } : undefined);
     }}>
       {children}<ArrowUpRight data-icon="inline-end" />
     </a>
@@ -116,7 +117,8 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
               <ArtifactLink projectId={ws.projectId} route={target} label="在工序定位图位" size="sm" variant="default"
                 onNavigate={(route, id) => { close(); onNavigate(route, id); }}>在工序定位图位</ArtifactLink>
             )} />}
-          <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview ? "ghost" : "outline"} onNavigate={onNavigate}>
+          <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview ? "ghost" : "outline"}
+            workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
             {artifact.kind === "workbook" ? "查看修订" : "定位图位"}
           </ArtifactLink>
           {download && <Button asChild size="xs" variant="ghost">

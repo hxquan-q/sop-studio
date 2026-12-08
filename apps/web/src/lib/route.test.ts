@@ -1,5 +1,6 @@
+import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { navigateProjectRoute, parseRoute, projectRouteHref, routeHref, selectedProjectId, type Route } from "./route";
+import { navigateProjectRoute, parseRoute, projectRouteHref, routeHref, selectedProjectId, useRoute, type Route } from "./route";
 
 describe("版式路由", () => {
   it("带草稿编号时解析成版式页", () => {
@@ -39,6 +40,22 @@ it("历史引用实际地址与可复制链接一致：只插入一条含项目�
     expect(changed).toHaveBeenCalledTimes(1);
   } finally {
     window.removeEventListener("hashchange", changed);
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+it("浏览器同文档历史改了项目查询和哈希时，即使只收到 popstate 也同步画布", () => {
+  window.history.replaceState(null, "", "/?project=one#/review/1");
+  const { result, unmount } = renderHook(useRoute);
+  try {
+    expect(result.current).toEqual({ page: "review", revision: 1 });
+    act(() => {
+      window.history.replaceState(null, "", "/#/project");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(result.current).toEqual({ page: "project" });
+  } finally {
+    unmount();
     window.history.replaceState(null, "", "/");
   }
 });

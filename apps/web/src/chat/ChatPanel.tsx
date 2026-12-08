@@ -29,6 +29,7 @@ import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator"
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import type { SentReferenceVisit } from "./SentReferences";
+import type { WorkbookLanding } from "./ArtifactCard";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
@@ -45,7 +46,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
-  onNavigate: (route: Route, projectId?: string) => void;
+  onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding, stillCurrent?: () => boolean) => void;
   onNavigateReference?: (request: SentReferenceVisit, stillCurrent: () => boolean) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -194,11 +195,15 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
+    onNavigate: (route, projectId, workbook) => {
+      const at = sessionRef.current;
+      onNavigate(route, projectId, workbook, () => sessionRef.current === at);
+    },
     onNavigateReference: onNavigateReference && ((request) => {
       const at = sessionRef.current;
       onNavigateReference(request, () => sessionRef.current === at);
     }),
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run,
     canRecover,
     stopping,
     onStop,

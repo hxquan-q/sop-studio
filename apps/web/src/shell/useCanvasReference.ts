@@ -1,8 +1,17 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { SentReferenceVisit } from "../chat/SentReferences";
+import type { WorkbookLanding } from "../chat/ArtifactCard";
 import { routeHref, selectedProjectId, type Route } from "../lib/route";
 
-type Request = SentReferenceVisit & { stillCurrent: () => boolean; href: string };
+type Request = {
+  projectId: string;
+  origin: HTMLAnchorElement;
+  stillCurrent: () => boolean;
+  href: string;
+  anchor: string;
+  sheetTab?: string;
+  alignAfterLayout?: boolean;
+};
 
 function showCurrentSheet(tab: HTMLElement) {
   const strip = tab.closest<HTMLElement>('[data-slot="sheet-navigation"]');
@@ -19,10 +28,22 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
   const pending = useRef<Request | null>(null);
   const [serial, setSerial] = useState(0);
 
-  function requestReference(visit: SentReferenceVisit, stillCurrent: () => boolean) {
-    pending.current = { ...visit, stillCurrent, href: routeHref(visit.destination) };
+  function requestLanding(request: Request) {
+    pending.current = request;
     // 激活已经打开的页面也要转移焦点，此时没有 hashchange。
     setSerial((value) => value + 1);
+  }
+
+  function requestReference({ projectId, origin, destination }: SentReferenceVisit, stillCurrent: () => boolean) {
+    const { pageId, operationId } = destination;
+    requestLanding({ projectId, origin, stillCurrent, href: routeHref(destination),
+      anchor: pageId === undefined ? `operation:${operationId}` : `page:${pageId}`,
+      sheetTab: pageId === undefined ? undefined : `sheet:${pageId}` });
+  }
+
+  function requestWorkbook(projectId: string, revision: number, { origin, sha256 }: WorkbookLanding, stillCurrent: () => boolean) {
+    requestLanding({ projectId, origin, stillCurrent, href: routeHref({ page: "review", revision }),
+      anchor: `workbook:${revision}:${sha256}`, alignAfterLayout: true });
   }
 
   useLayoutEffect(() => {
@@ -57,17 +78,26 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
       return;
     }
     if (!visible || projectId !== request.projectId || routeHref(route) !== request.href) return;
-    const { pageId, operationId } = request.destination;
     const anchors = Array.from(canvas.current?.querySelectorAll<HTMLElement>("[data-canvas-focus]") ?? []);
     const locate = (key: string) => anchors.find((target) => target.dataset.canvasFocus === key);
-    const paper = locate(pageId === undefined ? `operation:${operationId}` : `page:${pageId}`);
-    const sheetTab = pageId === undefined ? undefined : locate(`sheet:${pageId}`);
+    const anchor = locate(request.anchor);
+    const sheetTab = request.sheetTab === undefined ? undefined : locate(request.sheetTab);
     pending.current = null;
     if (sheetTab) showCurrentSheet(sheetTab);
-    if (paper && !paper.closest("[hidden]") && paper.checkVisibility?.() !== false) {
-      paper.focus({ preventScroll: true });
-      if (document.activeElement === paper) {
-        paper.scrollIntoView?.({ block: "start", inline: "nearest" });
+    if (anchor && !anchor.closest("[hidden]") && anchor.checkVisibility?.() !== false) {
+      anchor.focus({ preventScroll: true });
+      if (document.activeElement === anchor) {
+        if (request.alignAfterLayout) {
+          // 手机先展开画布再确定工作簿尺寸。只滚动画布，不能把已获焦的修订头卷出视口。
+          window.requestAnimationFrame(() => {
+            if (document.activeElement !== anchor || location.hash !== request.href || !request.stillCurrent()) return;
+            const scroller = anchor.closest("main");
+            if (!scroller) return;
+            const area = scroller.getBoundingClientRect();
+            const top = anchor.getBoundingClientRect().top - area.top;
+            if (top < 0 || top > area.height - 48) scroller.scrollTo?.({ top: scroller.scrollTop + top - 8, behavior: "instant" });
+          });
+        } else anchor.scrollIntoView?.({ block: "start", inline: "nearest" });
         return;
       }
     }
@@ -75,5 +105,5 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
     sheetTab?.focus({ preventScroll: true });
   }, [route, visible, projectId, serial]);
 
-  return { canvas, requestReference };
+  return { canvas, requestReference, requestWorkbook };
 }

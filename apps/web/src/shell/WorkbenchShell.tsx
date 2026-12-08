@@ -4,6 +4,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { ChatPanel } from "../chat/ChatPanel";
+import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
 import { useChatSettings, usableModels } from "../chat/useChatSettings";
 import { navigate, navigateProjectRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
@@ -63,7 +64,7 @@ export function WorkbenchShell({ project, chat, children }: {
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
-  const { canvas, requestReference } = useCanvasReference(route, ws?.projectId, showCanvas);
+  const { canvas, requestReference, requestWorkbook } = useCanvasReference(route, ws?.projectId, showCanvas);
   const currentRevision = route.page === "review"
     ? route.revision ?? chat.revisions?.reduce<number | undefined>((max, entry) => Math.max(max ?? 0, entry.number), undefined)
     : undefined;
@@ -116,8 +117,13 @@ export function WorkbenchShell({ project, chat, children }: {
     return ws?.projectId === id && ws.project.id === id && (selectedProjectId() ?? ws.projectId) === id;
   }
 
-  function openRoute(target: Route, projectId?: string) {
+  function openRoute(target: Route, projectId?: string, workbook?: WorkbookLanding, stillCurrent?: () => boolean) {
     if (projectId !== undefined && !inCurrentProject(projectId)) return;
+    if (workbook) {
+      if (!projectId || target.page !== "review" || target.revision === undefined || !stillCurrent?.() ||
+          !ws?.revisions?.some((item) => item.number === target.revision && item.file.sha256 === workbook.sha256)) return;
+      requestWorkbook(projectId, target.revision, workbook, stillCurrent);
+    }
     if (isCanvasRoute(target)) revealWorkspace();
     if (projectId !== undefined) navigateProjectRoute(projectId, target);
     else navigate(target);

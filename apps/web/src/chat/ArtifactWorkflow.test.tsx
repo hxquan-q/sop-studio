@@ -98,6 +98,8 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   fireEvent.click(workbook);
   expect(location.pathname + location.search + location.hash).toBe(workbook.getAttribute("href"));
   const detail = await screen.findByRole("region", { name: /修订 R1/ });
+  const landing = await screen.findByRole("region", { name: "当前修订 R1" });
+  await waitFor(() => expect(landing).toHaveFocus());
   expect(within(detail).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(window.location.hash).toBe("#/review/1");
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
