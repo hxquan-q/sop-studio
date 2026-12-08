@@ -4,7 +4,7 @@
 //! 都只写一次。
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sop_model::{
@@ -12,6 +12,7 @@ use sop_model::{
     ShapeChoice, SheetPreview, StoredFile, TemplateReplace, TemplateShapes, WorkbookRecognition,
 };
 use sop_writer::{SourceBook, Template, WriteError};
+use tempfile::NamedTempFile;
 
 use crate::error::{Result, StoreError, io_at};
 use crate::import::empty_library;
@@ -133,27 +134,28 @@ impl Store {
         }
     }
 
-    /// 把文件写进公司库目录，只写一次：已有同名文件时内容必须相同。返回是否新写了文件。
+    /// 把文件写进公司库目录，只写一次：先写临时文件再改名，已有同名文件时内容必须相同。
+    /// 返回是否新写了文件。
     pub(crate) fn put_library_file(&self, rel: &str, bytes: &[u8]) -> Result<bool> {
         let path = self.library_file(rel)?;
-        if path.exists() {
-            if fs::read(&path).map_err(io_at(&path))? != bytes {
-                return Err(StoreError::Integrity(format!(
-                    "公司库文件 {rel} 已存在但内容不同"
-                )));
+        let dir = path.parent().unwrap_or(self.root());
+        fs::create_dir_all(dir).map_err(io_at(dir))?;
+        let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+        tmp.write_all(bytes).map_err(io_at(tmp.path()))?;
+        tmp.as_file().sync_all().map_err(io_at(tmp.path()))?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&path).map_err(io_at(&path))? == bytes {
+                    Ok(false)
+                } else {
+                    Err(StoreError::Integrity(format!(
+                        "公司库文件 {rel} 已存在但内容不同"
+                    )))
+                }
             }
-            return Ok(false);
+            Err(e) => Err(io_at(&path)(e.error)),
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
-        }
-        let mut file = fs::File::create_new(&path).map_err(io_at(&path))?;
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            return Err(io_at(&path)(e));
-        }
-        Ok(true)
     }
 
     /// 草稿原件的字节；读出后重算摘要，与记录不符即报错。

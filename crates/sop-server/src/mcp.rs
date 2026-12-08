@@ -1137,7 +1137,10 @@ async fn create_project(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<O
         bom: source_file(&dir, &a.bom, "bom").await?,
         step,
         assembly,
-        layout_id: a.layout_id.filter(|l| !l.trim().is_empty()),
+        layout_id: a
+            .layout_id
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty()),
     };
     let open = ctx.clone();
     with_store(state, move |store| open.still_open(store)).await?;

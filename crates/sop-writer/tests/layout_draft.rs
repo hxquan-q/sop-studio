@@ -51,7 +51,7 @@ fn preview_reads_grid_merges_text_and_shapes() -> TestResult {
     assert_eq!(shape(2)?.kind, ShapeKind::Picture);
     assert_eq!(shape(2)?.range.as_deref(), Some("A6:D8"));
     assert_eq!(shape(3)?.range.as_deref(), Some("H12:H12"));
-    assert_eq!(shape(4)?.range.as_deref(), Some("C7:D7"));
+    assert_eq!(shape(4)?.range.as_deref(), Some("D5:E6"));
     assert_eq!(shape(4)?.text, "螺钉×4");
     assert_eq!(shape(5)?.kind, ShapeKind::Shape);
     assert_eq!(shape(5)?.fill.as_deref(), Some("FFFFFF"));
@@ -173,7 +173,7 @@ fn extraction_drops_panel_shapes_and_names_checkboxes() -> TestResult {
     let checkboxes = finished::checkboxes();
 
     let removed = panel_shapes(&layout, &[5, 6], &p);
-    assert_eq!(removed, [2, 4], "工序图和压在它上面的标注");
+    assert_eq!(removed, [2, 4], "工序图，以及从图外起笔、压到图上的标注");
     let (layout, mapping) = register_checkboxes(&layout, &checkboxes);
     let names: Vec<&str> = layout
         .map

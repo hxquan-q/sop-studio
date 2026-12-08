@@ -7,7 +7,7 @@ import type { SheetPreview } from "./SheetPreview";
  */
 export type LayoutCheck = { issues: Array<LayoutIssue>, 
 /**
- * 母版里要删掉的形状编号：放图区域里除勾选框以外的图片和形状。
+ * 母版里要删掉的形状编号：压到放图区域、又不是勾选框的图片和形状。
  */
 removed: Array<number>, 
 /**

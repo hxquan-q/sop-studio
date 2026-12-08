@@ -150,7 +150,7 @@ pub fn book() -> Result<Vec<u8>> {
     let anchors = [
         anchor((0, 5), (4, 8), |x| pic(2, "图片 1", "rId1", x)),
         anchor((7, 11), (8, 12), |x| pic(3, "图片 2", "rId2", x)),
-        anchor((2, 6), (4, 7), |x| callout(4, "标注 3", x)),
+        anchor((3, 4), (5, 6), |x| callout(4, "标注 3", x)),
         anchor((6, 0), (7, 1), |x| shape(5, "矩形 4", "FFFFFF", x)),
         anchor((6, 1), (7, 2), |x| shape(6, "矩形 5", "000000", x)),
     ];

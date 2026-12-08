@@ -229,7 +229,7 @@ fn is_cjk_font(name: &str) -> bool {
 }
 
 /// 用形状的绝对位置（`xfrm/off`）和左上锚点反推数字宽度：Excel 存盘时两者按同一套列宽算出。
-/// 没有可用的形状时用字体估计值。
+/// 没有可用的形状，或哪个宽度都对不上（每个形状差一像素以上）时用字体估计值。
 fn calibrate(setup: &Setup, shapes: &[ShapeView], estimate: u32) -> u32 {
     let samples: Vec<(u32, i64, i64)> = shapes
         .iter()
@@ -259,7 +259,11 @@ fn calibrate(setup: &Setup, shapes: &[ShapeView], estimate: u32) -> u32 {
             best = (e, mdw);
         }
     }
-    best.1
+    if best.0 <= samples.len() as i64 * EMU_PER_PX {
+        best.1
+    } else {
+        estimate
+    }
 }
 
 /// 绝对坐标落在哪一格（从 0 起），超出时夹到最后一格。
@@ -456,29 +460,40 @@ fn used_end(xml: &SheetXml, shared: &[String], setup: &Setup, shapes: &[ShapeVie
 }
 
 /// 逐张工作表判断像不像成品 SOP，并找出打印区域和字段格对得上的已有版式。
+/// 读不了的表（如图表工作表）按不是作业指导书处理。
 pub fn recognize(book: &SourceBook, layouts: &[Layout]) -> Result<Vec<RecognizedSheet>> {
-    let mut out = Vec::new();
-    for entry in book.sheets() {
-        let text = book.sheet_text(&entry.name)?;
-        let setup = Setup::read(&text)?;
-        let pictures = drawing_shapes(book, &entry.name)?
-            .iter()
-            .filter(|s| s.kind == ShapeKind::Picture)
-            .count();
-        let xml = SheetXml::parse(&text)?;
-        let area = book.print_area(&entry.name);
-        let matches = layouts
-            .iter()
-            .filter(|l| fits(l, area, &xml, book.shared_strings()))
-            .map(|l| l.id.clone())
-            .collect();
-        out.push(RecognizedSheet {
-            name: entry.name.clone(),
-            sop: pictures > 0 && !setup.merges.is_empty(),
-            matches,
-        });
-    }
-    Ok(out)
+    Ok(book
+        .sheets()
+        .iter()
+        .map(|entry| {
+            recognize_sheet(book, &entry.name, layouts).unwrap_or_else(|_| RecognizedSheet {
+                name: entry.name.clone(),
+                sop: false,
+                matches: Vec::new(),
+            })
+        })
+        .collect())
+}
+
+fn recognize_sheet(book: &SourceBook, name: &str, layouts: &[Layout]) -> Result<RecognizedSheet> {
+    let text = book.sheet_text(name)?;
+    let setup = Setup::read(&text)?;
+    let pictures = drawing_shapes(book, name)?
+        .iter()
+        .filter(|s| s.kind == ShapeKind::Picture)
+        .count();
+    let xml = SheetXml::parse(&text)?;
+    let area = book.print_area(name);
+    let matches = layouts
+        .iter()
+        .filter(|l| fits(l, area, &xml, book.shared_strings()))
+        .map(|l| l.id.clone())
+        .collect();
+    Ok(RecognizedSheet {
+        name: name.to_owned(),
+        sop: pictures > 0 && !setup.merges.is_empty(),
+        matches,
+    })
 }
 
 /// 打印区域相同（工作表登记了的话），且版式登记的字段格至少一半有文字。

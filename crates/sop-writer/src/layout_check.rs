@@ -46,7 +46,8 @@ pub fn register_checkboxes(
     (out, mapping)
 }
 
-/// 母版里要删的形状：左上角落在放图区域里、编号又不在 `keep`（勾选框）里的形状。
+/// 母版里要删的形状：压到放图区域、编号又不在 `keep`（勾选框）里的形状。
+/// 标注常从图外起笔，所以按覆盖区域相交判断，不只看左上角。
 pub fn panel_shapes(layout: &Layout, keep: &[u32], preview: &SheetPreview) -> Vec<u32> {
     let slots: Vec<(CellRef, CellRef)> = layout
         .map
@@ -62,10 +63,14 @@ pub fn panel_shapes(layout: &Layout, keep: &[u32], preview: &SheetPreview) -> Ve
             s.range
                 .as_deref()
                 .and_then(|r| cellref::parse_range(r).ok())
-                .is_some_and(|(top_left, _)| slots.iter().any(|slot| inside(top_left, *slot)))
+                .is_some_and(|range| slots.iter().any(|slot| overlaps(range, *slot)))
         })
         .map(|s| s.id)
         .collect()
+}
+
+fn overlaps((a, b): (CellRef, CellRef), (c, d): (CellRef, CellRef)) -> bool {
+    a.row <= d.row && c.row <= b.row && a.col <= d.col && c.col <= b.col
 }
 
 fn shape_ids(checkboxes: &[DraftCheckbox]) -> Vec<u32> {

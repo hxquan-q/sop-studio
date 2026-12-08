@@ -146,7 +146,7 @@ pub struct LayoutIssue {
 #[ts(export, optional_fields)]
 pub struct LayoutCheck {
     pub issues: Vec<LayoutIssue>,
-    /// 母版里要删掉的形状编号：放图区域里除勾选框以外的图片和形状。
+    /// 母版里要删掉的形状编号：压到放图区域、又不是勾选框的图片和形状。
     pub removed: Vec<u32>,
     /// 抽出的空白母版；有问题时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
