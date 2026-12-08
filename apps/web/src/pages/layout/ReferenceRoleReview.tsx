@@ -1,4 +1,4 @@
-import { ClipboardCheck, Download, History } from "lucide-react";
+import { ArrowDown, ClipboardCheck, Download, History } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -156,6 +156,7 @@ function SheetReview({ catalog, active, draftId, readOnly, onSending, onIssue, o
   onSending: (value: boolean) => void; onIssue: (kind: WriteIssue) => void; onSaved: (decision: ReferenceRoleDecision) => void;
 }) {
   const { identity } = active;
+  const roleHeading = useRef<HTMLHeadingElement>(null);
   const load = useCallback((signal: AbortSignal) => referenceSheetPreview(draftId, identity.sheetName, signal), [draftId, identity.sheetName]);
   const { result: preview, retry } = useResource(load);
   const known = isKnownSheet(catalog, identity);
@@ -170,9 +171,13 @@ function SheetReview({ catalog, active, draftId, readOnly, onSending, onIssue, o
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
           <h3 className="min-w-0 text-sm font-semibold wrap-anywhere">{sheetName(identity)}</h3>
           <WorkbenchStatus tone="neutral">只读预览</WorkbenchStatus>
+          <Button type="button" size="sm" variant="ghost" className="ml-auto px-2 min-[880px]:hidden"
+            onClick={() => roleHeading.current?.focus()}>
+            查看用途 <ArrowDown aria-hidden="true" data-icon="inline-end" />
+          </Button>
         </div>
         {previewed && preview.status === "ready" ? (
-          <div className="flex h-[clamp(12rem,38dvh,28rem)] min-w-0">
+          <div className="flex h-[clamp(8rem,26dvh,13rem)] min-w-0 min-[880px]:h-[clamp(12rem,38dvh,28rem)]">
             <SheetView key={identity.sheetIndex} preview={preview.data} marks={[]} mode="range" />
           </div>
         ) : (
@@ -184,7 +189,9 @@ function SheetReview({ catalog, active, draftId, readOnly, onSending, onIssue, o
         )}
       </section>
       <section aria-label="参考页用途" className="grid min-w-0 content-start gap-3 rounded-lg border bg-card p-3">
-        <h3 className="text-sm font-semibold">工作表用途</h3>
+        <h3 ref={roleHeading} tabIndex={-1} className="rounded-sm text-sm font-semibold focus-visible:outline-2 focus-visible:outline-ring">
+          工作表用途
+        </h3>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-sm">
           <dt className={LABEL}>原件声明</dt><dd className="min-w-0 wrap-anywhere">{sourceRole(active.sourceClassification)}</dd>
           <dt className={LABEL}>人审登记</dt><dd className="min-w-0 wrap-anywhere">
@@ -216,6 +223,19 @@ function RoleEditor({ draftId, active, previewed, decision, parents, dependents,
   const [by, setBy] = useState(engineerName);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
+  const openTrigger = useRef<HTMLButtonElement>(null);
+  const revokeTrigger = useRef<HTMLButtonElement>(null);
+  const kindInput = useRef<HTMLSelectElement>(null);
+  const auditor = useRef<HTMLInputElement>(null);
+  const canceled = useRef<"set" | "revoke" | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (form === "set") kindInput.current?.focus();
+    else if (form === "revoke") auditor.current?.focus();
+    else if (canceled.current) {
+      (canceled.current === "set" ? openTrigger.current : revokeTrigger.current)?.focus();
+      canceled.current = undefined;
+    }
+  }, [form]);
   const parentSheet = kind === "continuation" && decision
     ? parents.find((entry) => String(entry.identity.sheetIndex) === parent)?.identity : undefined;
   const editable = previewed && !busy;
@@ -262,17 +282,17 @@ function RoleEditor({ draftId, active, previewed, decision, parents, dependents,
       {!parents.length && <p className="text-xs text-muted-foreground">还没有同一原件中已人工确认的可见工序主页，暂不能登记或关联续页。</p>}
       {dependents.length > 0 && <p className="text-xs text-muted-foreground">有 {dependents.length} 张续页关联此页，请先更正或撤销续页再撤销主页。</p>}
       {!form ? <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" disabled={!editable || choices.length === 0} onClick={() => begin("set")}>
+        <Button ref={openTrigger} type="button" size="sm" disabled={!editable || choices.length === 0} onClick={() => begin("set")}>
           {!decision ? "登记用途" : decision.sheetKind ? "更正用途" : "重新登记用途"}
         </Button>
-        {decision?.sheetKind && <Button type="button" variant="outline" size="sm" disabled={!editable || !!dependents.length}
+        {decision?.sheetKind && <Button ref={revokeTrigger} type="button" variant="outline" size="sm" disabled={!editable || !!dependents.length}
           onClick={() => begin("revoke")}>撤销用途</Button>}
       </div> : (
         <form aria-label="确认本地人审用途" className="grid min-w-0 gap-3 rounded-md border bg-muted/30 p-3" onSubmit={(event) => void submit(event)}>
           {form === "set" ? <>
             <Field>
               <FieldLabel htmlFor="reference-kind">人工确认的用途</FieldLabel>
-              <select id="reference-kind" className={SELECT} value={kind} disabled={busy}
+              <select ref={kindInput} id="reference-kind" className={SELECT} value={kind} disabled={busy}
                 onChange={(event) => { setKind(event.currentTarget.value as SheetKind | ""); setParent(""); }}>
                 <option value="">选择已核对的用途</option>
                 {choices.map((choice) => <option key={choice} value={choice}>{roleName(choice)}</option>)}
@@ -288,10 +308,13 @@ function RoleEditor({ draftId, active, previewed, decision, parents, dependents,
           </> : <p className="text-sm">撤销当前人审用途，不删除原件、原始声明或历史决定。</p>}
           <Field>
             <FieldLabel htmlFor="reference-by">登记人</FieldLabel>
-            <Input id="reference-by" value={by} readOnly={busy} onChange={(event) => setBy(event.currentTarget.value)} />
+            <Input ref={auditor} id="reference-by" value={by} readOnly={busy} onChange={(event) => setBy(event.currentTarget.value)} />
           </Field>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => setForm(undefined)}>取消编辑</Button>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => {
+              canceled.current = form;
+              setForm(undefined);
+            }}>取消编辑</Button>
             <Button type="submit" size="sm" disabled={!valid} aria-disabled={busy || undefined}>
               {busy && <Spinner aria-hidden="true" />}{form === "revoke" ? "确认撤销" : decision ? "确认更新" : "确认登记"}
             </Button>

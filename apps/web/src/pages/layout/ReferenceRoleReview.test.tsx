@@ -91,9 +91,11 @@ it("reads the exact preview without changing the template and only registers exp
   expect(requests.some((request) => new URL(request, "http://fixture.local").searchParams.get("sheet") === names[0])).toBe(true);
   fireEvent.click(dialog.getByRole("button", { name: "登记用途" }));
   expect(dialog.getByRole("combobox", { name: "人工确认的用途" })).toHaveValue("");
+  expect(dialog.getByRole("combobox", { name: "人工确认的用途" })).toHaveFocus();
   expect(dialog.getByRole("button", { name: "确认登记" })).toBeDisabled();
   fireEvent.click(dialog.getByRole("button", { name: "取消编辑" }));
   expect(writes).toEqual([]);
+  expect(dialog.getByRole("button", { name: "登记用途" })).toHaveFocus();
   fireEvent.click(dialog.getByRole("button", { name: "登记用途" }));
   fireEvent.change(dialog.getByRole("combobox", { name: "人工确认的用途" }), { target: { value: "flowChart" } });
   fireEvent.change(dialog.getByRole("textbox", { name: "登记人" }), { target: { value: " 合成人审甲 " } });
@@ -126,7 +128,9 @@ it("offers only the confirmed visible operation parent, writes present parent id
   } }));
   await waitFor(() => expect(dialog.getByRole("button", { name: "撤销用途" })).toBeEnabled());
   fireEvent.click(dialog.getByRole("button", { name: "撤销用途" }));
+  expect(dialog.getByRole("textbox", { name: "登记人" })).toHaveFocus();
   fireEvent.click(dialog.getByRole("button", { name: "取消编辑" }));
+  expect(dialog.getByRole("button", { name: "撤销用途" })).toHaveFocus();
   expect(writes).toHaveLength(1);
   fireEvent.click(dialog.getByRole("button", { name: "撤销用途" }));
   fireEvent.click(dialog.getByRole("button", { name: "确认撤销" }));
