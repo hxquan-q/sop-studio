@@ -22,10 +22,14 @@ it("从资料类别定位冲突文件，支持路径与待核对筛选，不把�
       { path: "输出/副本.xlsx", recognized: ["bom"] },
     ] satisfies Pick<FolderState["files"][number], "path" | "recognized">[]).map((file) => ({ ...file, size: 4, modified: date })),
   };
-  const folder: FolderView = { state, busy: false, error: "", assign: vi.fn(), reload: vi.fn(), importNow: vi.fn(), upload: vi.fn() };
+  const folder: FolderView = { state, busy: false, scanning: false, error: "", actionError: "",
+    assign: vi.fn(), reload: vi.fn(), importNow: vi.fn(),
+    intake: { files: [], pending: false, error: "", placed: 0, add: vi.fn(), remove: vi.fn(), submit: vi.fn() },
+  };
   render(<TooltipProvider><SourceWorkbench folder={folder} archived={false} disabled={false} onRelocate={vi.fn()} /></TooltipProvider>);
   fireEvent.click(screen.getByRole("button", { name: "查看原件：生产 BOM" }));
   const table = screen.getByRole("table", { name: "项目文件" });
+  expect(screen.getByRole("textbox", { name: "按文件名或路径查找" })).toHaveFocus();
   expect(within(table).getAllByText("用途重复")).toHaveLength(2);
   expect(within(table).queryByText("路线.xlsx")).toBeNull();
   expect(within(table).queryByText("输出/副本.xlsx")).toBeNull();

@@ -3,14 +3,17 @@ import { assignFileRole, errorText, getFolder, importFolder, uploadToFolder } fr
 import { onWrites } from "../lib/chat";
 import type { FileRole } from "../model/FileRole";
 import type { FolderState } from "../model/FolderState";
+import { useSourceIntake, type SourceIntake } from "./useSourceIntake";
 
 const POLL_MS = 1500;
 
 export type FolderView = {
   state?: FolderState;
   error: string;
+  actionError: string;
   busy: boolean;
-  upload: (files: readonly File[]) => void;
+  scanning: boolean;
+  intake: SourceIntake;
   assign: (path: string, role: FileRole | null) => void;
   importNow: () => void;
   reload: () => void;
@@ -23,10 +26,13 @@ export type FolderView = {
 export function useFolder(projectId: string, enabled: boolean, onImported: () => void): FolderView {
   const [state, setState] = useState<FolderState>();
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const writing = useRef(false);
+  const scanningManually = useRef(false);
   // 读取各取一个序号，只采用最新发出那次的结果：轮询、回到窗口和 Agent 写入可能同时在途，先发的可能后到。
   const latest = useRef(0);
-  const latestWrite = useRef(0);
 
   const load = useCallback((signal?: AbortSignal) => {
     const seq = ++latest.current;
@@ -80,30 +86,48 @@ export function useFolder(projectId: string, enabled: boolean, onImported: () =>
     previous.current = kind;
   }, [state, onImported]);
 
-  // 写操作的结果是写之后的状态：只让位于更晚的写，并作废写完之前发出的读。
-  async function act(action: () => Promise<FolderState>) {
-    const seq = ++latestWrite.current;
+  // 写回状态优先于写完之前发出的读。背景扫描不能抹掉一次手工操作的错误。
+  async function act(action: () => Promise<FolderState>): Promise<void> {
+    if (writing.current) throw new Error("正在处理文件");
+    writing.current = true;
     setBusy(true);
-    setError("");
+    setActionError("");
     try {
       const next = await action();
-      if (seq !== latestWrite.current) return;
       latest.current += 1;
       setState(next);
-    } catch (e) {
-      if (seq === latestWrite.current) setError(errorText(e));
+      setError("");
     } finally {
+      writing.current = false;
       setBusy(false);
     }
+  }
+
+  const intake = useSourceIntake((files) => act(() => uploadToFolder(projectId, files)));
+
+  function reload() {
+    if (scanningManually.current) return;
+    scanningManually.current = true;
+    setScanning(true);
+    void load().finally(() => {
+      scanningManually.current = false;
+      setScanning(false);
+    });
+  }
+
+  function report(action: () => Promise<FolderState>) {
+    void act(action).catch((e: unknown) => setActionError(errorText(e)));
   }
 
   return {
     state,
     error,
+    actionError,
     busy,
-    upload: (files) => void act(() => uploadToFolder(projectId, files)),
-    assign: (path, role) => void act(() => assignFileRole(projectId, path, role)),
-    importNow: () => void act(() => importFolder(projectId)),
-    reload: () => void load(),
+    scanning,
+    intake,
+    assign: (path, role) => report(() => assignFileRole(projectId, path, role)),
+    importNow: () => report(() => importFolder(projectId)),
+    reload,
   };
 }

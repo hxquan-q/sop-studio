@@ -52,8 +52,9 @@ const folderSnapshot = (imported: boolean): FolderState => ({
   import: imported ? { kind: "imported", changed: [] } : { kind: "waiting", missing: ["bom", "route"], duplicated: [], ambiguous: [] },
 });
 
-function serve({ initiallyImported = true, revisions = [], comments = [], draft, generationError }: {
+function serve({ initiallyImported = true, revisions = [], comments = [], draft, generationError, scanError, uploadError }: {
   initiallyImported?: boolean; revisions?: Revision[]; comments?: Comment[]; draft?: PageWrite; generationError?: string;
+  scanError?: string; uploadError?: string;
 } = {}) {
   let imported = initiallyImported;
   const renderedPage: Page = draft && draft.target.kind === "panel" ? {
@@ -68,8 +69,20 @@ function serve({ initiallyImported = true, revisions = [], comments = [], draft,
     if (url === "/api/projects/project") return Response.json(selected);
     if (url === "/api/projects/project/pages") return Response.json(imported ? [first, renderedPage] : []);
     if (url === "/api/projects/project/ingest" && imported) return Response.json(ingest);
-    if (url === "/api/projects/project/folder") return Response.json(folderSnapshot(imported));
+    if (url === "/api/projects/project/folder") {
+      if (scanError) {
+        const error = scanError;
+        scanError = undefined;
+        return Response.json({ error }, { status: 503 });
+      }
+      return Response.json(folderSnapshot(imported));
+    }
     if (url === "/api/projects/project/folder/files" && init?.method === "POST") {
+      if (uploadError) {
+        const error = uploadError;
+        uploadError = undefined;
+        return Response.json({ error }, { status: 409 });
+      }
       imported = true;
       return Response.json(folderSnapshot(imported));
     }
@@ -119,12 +132,58 @@ it("从默认资料画布补齐原件，导入成功后直接进入工序编制"
   fireEvent.change(within(sources).getByLabelText("添加受控原件"), {
     target: { files: [new File(["bom"], "bom.xlsx"), new File(["route"], "路线.xlsx")] },
   });
+  expect(fetch).not.toHaveBeenCalledWith("/api/projects/project/folder/files", expect.anything());
+  fireEvent.click(within(sources).getByRole("button", { name: "上传这批原件" }));
   expect(await within(sources).findByText("已导入")).toBeVisible();
   expect(fetch).toHaveBeenCalledWith("/api/projects/project/folder/files", expect.objectContaining({ method: "POST" }));
   fireEvent.click(await screen.findByRole("link", { name: "进入工序" }));
   expect(await screen.findByRole("button", { name: "编制工序" })).toBeEnabled();
   expect(screen.getByText("工序图不可用")).toBeVisible();
   expect(await screen.findByText("准备部件")).toBeVisible();
+});
+
+it("扫描失败可以重读；批次移除、切画布和重试不产生额外上传", async () => {
+  const fetch = serve({ initiallyImported: false, scanError: "文件夹尚不可读", uploadError: "项目文件暂时冲突" });
+  render(<App />);
+  const sources = await screen.findByRole("region", { name: "受控原件" });
+  expect(await within(sources).findByRole("alert")).toHaveTextContent("文件夹尚不可读");
+  fireEvent.click(within(sources).getByRole("button", { name: "重新读取" }));
+  await within(sources).findByText("等待导入");
+
+  const bom = new File(["bom"], "bom.xlsx");
+  const repeated = new File(["different"], "BOM.xlsx");
+  const route = new File(["route"], "路线.xlsx");
+  fireEvent.drop(sources, { dataTransfer: { files: [bom, repeated, route] } });
+  const send = within(sources).getByRole("button", { name: "上传这批原件" });
+  expect(send).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(send);
+  const posts = () => fetch.mock.calls.filter(([url]) => url.endsWith("/folder/files"));
+  expect(posts()).toHaveLength(0);
+  fireEvent.click(within(sources).getByRole("button", { name: "移除待上传文件 2：BOM.xlsx" }));
+  expect(within(sources).getByRole("button", { name: "移除待上传文件 2：路线.xlsx" })).toHaveFocus();
+  expect(send).toHaveAttribute("aria-disabled", "false");
+
+  fireEvent.keyDown(screen.getByRole("tab", { name: "生成与复审" }), { key: "Enter" });
+  await screen.findByRole("button", { name: "生成 SOP" });
+  fireEvent.keyDown(screen.getByRole("tab", { name: "资料" }), { key: "Enter" });
+  const restored = await screen.findByRole("region", { name: "受控原件" });
+  expect(within(restored).getByRole("list", { name: "待上传文件" })).toHaveTextContent("bom.xlsx");
+  const firstSend = within(restored).getByRole("button", { name: "上传这批原件" });
+  firstSend.focus();
+  fireEvent.click(firstSend);
+  expect(await within(restored).findByRole("alert")).toHaveTextContent("项目文件暂时冲突");
+  expect(within(within(restored).getByRole("list", { name: "待上传文件" })).getAllByRole("listitem")).toHaveLength(2);
+  expect(posts()).toHaveLength(1);
+
+  const retry = within(restored).getByRole("button", { name: "重试上传" });
+  expect(retry).toHaveFocus();
+  fireEvent.click(retry);
+  expect(await within(restored).findByText("已放入项目文件夹 2 个原件")).toBeVisible();
+  expect(within(restored).getByRole("button", { name: "添加原件" })).toHaveFocus();
+  expect(posts()).toHaveLength(2);
+  for (const [, init] of posts()) {
+    expect((init?.body as FormData).getAll("file").map((part) => (part as File).name)).toEqual(["bom.xlsx", "路线.xlsx"]);
+  }
 });
 
 it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", { timeout: 12_000 }, async () => {
