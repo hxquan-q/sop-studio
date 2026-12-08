@@ -1,16 +1,16 @@
 //! 修订的登记、生成、Excel 回收、确认和署名，以及每个修订能否署名的判定。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
 use sop_model::{
-    Confirmation, FieldRef, FileChange, Finding, FlowStep, Operation, Page, Project, ReviewHistory,
-    Revision, RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict,
-    WorkState,
+    Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, Operation, Page, Project,
+    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SignGate,
+    SignRole, Signature, Verdict, WorkState, WorkbookFreshness,
 };
-use sop_writer::book::write_book_with_drafts;
-use sop_writer::{BookSheetInput, DirMedia, Template};
+use sop_writer::book::{MediaSource, write_book_with_drafts};
+use sop_writer::{BookSheetInput, Template, WriteError};
 
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
@@ -240,7 +240,110 @@ pub(crate) fn required(value: &str, what: &str) -> Result<String> {
     }
 }
 
+/// 写入器或快照规则有兼容性变更时递增，旧快照不作推断。
+const WORKBOOK_INPUT_VERSION: &str = "1";
+
+struct WorkbookInput {
+    template: Vec<u8>,
+    layout: Layout,
+    pages: Vec<Page>,
+    hidden: BTreeSet<String>,
+    drafts: BTreeSet<String>,
+    media: WorkbookMedia,
+}
+
+struct WorkbookMedia(BTreeMap<String, Vec<u8>>);
+
+impl MediaSource for WorkbookMedia {
+    fn load(&self, path: &str) -> sop_writer::Result<Vec<u8>> {
+        self.0
+            .get(path)
+            .cloned()
+            .ok_or_else(|| WriteError::InvalidPage("工序图不在输入快照中".into()))
+    }
+}
+
+impl WorkbookInput {
+    fn digest(&self) -> Result<String> {
+        let media: BTreeMap<_, _> = self
+            .media
+            .0
+            .iter()
+            .map(|(name, bytes)| (name, sha256_hex(bytes)))
+            .collect();
+        let json = to_json(&(
+            sha256_hex(&self.template),
+            &self.layout.map,
+            &self.pages,
+            &self.hidden,
+            &self.drafts,
+            media,
+        ))?;
+        Ok(sha256_hex(json.as_bytes()))
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let template = Template::open(&self.template)?;
+        let sheets: Vec<_> = self
+            .pages
+            .iter()
+            .map(|page| BookSheetInput {
+                page,
+                hidden: self.hidden.contains(&page.sheet_name),
+            })
+            .collect();
+        let drafts = self.drafts.iter().map(String::as_str).collect();
+        Ok(
+            write_book_with_drafts(&template, &self.layout, &sheets, &self.media, &drafts)?
+                .to_bytes()?,
+        )
+    }
+}
+
+fn save_workbook_input(
+    db: &rusqlite::Connection,
+    id: &str,
+    revision: u32,
+    digest: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO workbook_inputs (project_id, revision, schema_version, digest) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (project_id, revision) DO UPDATE SET schema_version = excluded.schema_version, digest = excluded.digest",
+        params![id, revision, WORKBOOK_INPUT_VERSION, digest],
+    )?;
+    Ok(())
+}
+
 impl Store {
+    pub(crate) fn workbook_freshness(
+        &self,
+        id: &str,
+        revisions: &[Revision],
+    ) -> Result<Vec<RevisionFreshness>> {
+        let mut stmt = self.db.prepare(
+            "SELECT revision, digest FROM workbook_inputs WHERE project_id = ?1 AND schema_version = ?2"
+        )?;
+        let known: BTreeMap<u32, String> = stmt
+            .query_map(params![id, WORKBOOK_INPUT_VERSION], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let current = (!known.is_empty())
+            .then(|| self.book_input(id).and_then(|input| input.digest()).ok())
+            .flatten();
+        Ok(revisions
+            .iter()
+            .map(|rev| RevisionFreshness {
+                revision: rev.number,
+                state: match (known.get(&rev.number), current.as_ref()) {
+                    (Some(saved), Some(now)) if saved == now => WorkbookFreshness::Current,
+                    (Some(_), Some(_)) => WorkbookFreshness::Stale,
+                    _ => WorkbookFreshness::Unknown,
+                },
+            })
+            .collect())
+    }
+
     fn review_ingest(&self, id: &str) -> Result<Option<IngestRecord>> {
         match self.ingest_record(id) {
             Ok(record) => Ok(Some(record)),
@@ -311,11 +414,19 @@ impl Store {
         id: &str,
         origin: RevisionOrigin,
         bytes: &[u8],
+        input_digest: Option<&str>,
     ) -> Result<Revision> {
         let mut project = self.project(id)?;
         let latest = self.latest_revision(id)?;
         let sha = sha256_hex(bytes);
         if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
+            if let Some(digest) =
+                input_digest.filter(|_| !matches!(l.origin, RevisionOrigin::ExcelReturn { .. }))
+            {
+                // 内容相同仍要核对真实归档字节，不能给外部改写的文件补凭证。
+                self.revision_bytes(id, l.number)?;
+                save_workbook_input(&self.db, id, l.number, digest)?;
+            }
             return Ok(l.clone());
         }
         let library = self.library()?;
@@ -359,6 +470,9 @@ impl Store {
             "INSERT INTO revisions (project_id, number, sha256, body) VALUES (?1, ?2, ?3, ?4)",
             params![id, number, rev.file.sha256, to_json(&rev)?],
         )?;
+        if let Some(digest) = input_digest {
+            save_workbook_input(&tx, id, number, digest)?;
+        }
         tx.execute(
             "INSERT INTO audits (project_id, revision, body) VALUES (?1, ?2, ?3)",
             params![id, number, to_json(&audit)?],
@@ -377,14 +491,16 @@ impl Store {
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
     /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
-        let bytes = self.book_bytes(id)?;
+        let input = self.book_input(id)?;
+        let digest = input.digest()?;
+        let bytes = input.bytes()?;
         let origin = if self.latest_revision(id)?.is_some() {
             RevisionOrigin::Regenerated
         } else {
             RevisionOrigin::Generated
         };
         let project = self.project(id)?;
-        let mut rev = self.add_revision(id, origin, &bytes)?;
+        let mut rev = self.add_revision(id, origin, &bytes, Some(&digest))?;
         rev.output_skipped = write_output(&project, &rev, &bytes);
         Ok(rev)
     }
@@ -394,7 +510,7 @@ impl Store {
         let Some(latest) = self.latest_revision(id)? else {
             return Ok(None);
         };
-        let sha = sha256_hex(&self.book_bytes(id)?);
+        let sha = sha256_hex(&self.book_input(id)?.bytes()?);
         Ok((latest.file.sha256 == sha).then_some(latest))
     }
 
@@ -454,7 +570,7 @@ impl Store {
                     .is_some_and(|op| operation_ids.iter().any(|o| o == op))
         };
         let mut problems: Vec<String> = self
-            .review_state(id)?
+            .review_with_gates(id)?
             .history
             .audits
             .iter()
@@ -499,8 +615,8 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// 按当前配方从受控模板写出的整本工作簿。
-    fn book_bytes(&self, id: &str) -> Result<Vec<u8>> {
+    /// XLSX 写入器使用的输入一起读取，图片摘要和实际写入始终来自同一份字节。
+    fn book_input(&self, id: &str) -> Result<WorkbookInput> {
         let project = self.project(id)?;
         let pages = self.pages(id)?;
         let Some(first) = pages.first() else {
@@ -519,17 +635,33 @@ impl Store {
             .find(|l| l.id == first.layout_id)
             .ok_or_else(|| StoreError::NotFound(format!("版式 {}", first.layout_id)))?;
         let path = self.library_file(&layout.template_file)?;
-        let template = Template::open(&fs::read(&path).map_err(io_at(&path))?)?;
-        let sheets: Vec<BookSheetInput<'_>> = pages
+        let template = fs::read(&path)
+            .map_err(|_| StoreError::Integrity("归档 SOP 模板读不到，请检查本机版式".into()))?;
+        let hidden = pages
             .iter()
-            .map(|page| BookSheetInput {
-                page,
-                hidden: project
+            .filter(|page| {
+                project
                     .book
                     .iter()
-                    .any(|b| b.sheet_name == page.sheet_name && b.hidden),
+                    .any(|book| book.hidden && book.sheet_name == page.sheet_name)
             })
+            .map(|page| page.sheet_name.clone())
             .collect();
+        let mut media = BTreeMap::new();
+        for image in pages
+            .iter()
+            .flat_map(|p| &p.panels)
+            .map(|p| &p.image)
+            .collect::<BTreeSet<_>>()
+        {
+            let path = self.project_file(id, image).map_err(|_| {
+                StoreError::Integrity("归档工序图路径无效，请检查本机项目文件".into())
+            })?;
+            let bytes = fs::read(&path).map_err(|_| {
+                StoreError::Integrity("归档工序图读不到，请检查本机项目文件".into())
+            })?;
+            media.insert(image.clone(), bytes);
+        }
         let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
         });
@@ -538,21 +670,20 @@ impl Store {
             .chain(crate::chat::draft_findings(&self.db, id)?)
             .filter_map(|f| f.page_id)
             .collect();
-        let drafts = drafts.iter().map(String::as_str).collect();
-        Ok(write_book_with_drafts(
-            &template,
-            layout,
-            &sheets,
-            &DirMedia(self.project_dir(id)?),
-            &drafts,
-        )?
-        .to_bytes()?)
+        Ok(WorkbookInput {
+            template,
+            layout: layout.clone(),
+            pages,
+            hidden,
+            drafts,
+            media: WorkbookMedia(media),
+        })
     }
 
     /// 收回在 Excel 里改过的文件，原样存为新修订。
     pub fn upload(&mut self, id: &str, file_name: &str, bytes: &[u8]) -> Result<Revision> {
         let file_name = required(file_name, "文件名")?;
-        self.add_revision(id, RevisionOrigin::ExcelReturn { file_name }, bytes)
+        self.add_revision(id, RevisionOrigin::ExcelReturn { file_name }, bytes, None)
     }
 
     /// 只能对最新修订操作，且调用方看到的摘要须与记录和磁盘文件一致。
@@ -576,7 +707,7 @@ impl Store {
     }
 
     pub fn gate(&self, id: &str, number: u32) -> Result<RevisionGate> {
-        self.review_state(id)?
+        self.review_with_gates(id)?
             .gates
             .into_iter()
             .find(|g| g.revision == number)

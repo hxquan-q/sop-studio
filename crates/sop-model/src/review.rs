@@ -27,6 +27,30 @@ pub struct ReviewState {
     pub history: ReviewHistory,
     /// 与 `history.revisions` 一一对应。
     pub gates: Vec<RevisionGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workbook_freshness: Option<Vec<RevisionFreshness>>,
+}
+
+/// XLSX 的输入快照与当前编制数据的对照。独立于签审与发布。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RevisionFreshness {
+    pub revision: u32,
+    pub state: WorkbookFreshness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum WorkbookFreshness {
+    /// 本机生成快照与当前输入相同。
+    Current,
+    /// 本机生成快照与当前输入不同，不判断两份 XLSX 的单元格差异。
+    Stale,
+    /// 没有可信生成快照，或当前输入无法读取。
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

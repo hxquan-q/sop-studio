@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS revisions (
     body TEXT NOT NULL,
     PRIMARY KEY (project_id, number)
 );
+CREATE TABLE IF NOT EXISTS workbook_inputs (
+    project_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    schema_version TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (project_id, revision),
+    FOREIGN KEY (project_id, revision) REFERENCES revisions(project_id, number) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS diffs (
     project_id TEXT NOT NULL,
     to_rev INTEGER NOT NULL,

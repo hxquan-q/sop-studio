@@ -147,6 +147,13 @@ fn returned_file_with_wrong_quantity_is_blocked() -> TestResult {
 
     let state = store.review_state(ID)?;
     assert_eq!(state.gates[1].gate, SignGate::Blocked);
+    assert_eq!(
+        serde_json::to_value(state.workbook_freshness.as_ref())?,
+        json!([
+            {"revision":rev1.number, "state":"current"},
+            {"revision":rev2.number, "state":"unknown"},
+        ])
+    );
     let diff = state.history.diffs.first().ok_or("没有差异")?;
     assert!(diff.changes.iter().any(|c| matches!(c,
         FileChange::Field { field: FieldRef::Material { part_no, attr: MaterialAttr::QtyPage }, before, after, .. }
@@ -457,7 +464,14 @@ fn import_is_idempotent_and_drops_mismatched_signatures() -> TestResult {
     assert_eq!((first.files_copied, first.revisions_added), (2, 1));
     assert_eq!(first.signatures, 1);
     assert!(first.dropped.is_empty(), "{:?}", first.dropped);
-    assert_eq!(target.review_state(ID)?.gates[0].gate, SignGate::Ready);
+    let review = target.review_state(ID)?;
+    assert_eq!(review.gates[0].gate, SignGate::Ready);
+    assert_eq!(
+        serde_json::to_value(&review.workbook_freshness)?,
+        json!([
+            {"revision":1, "state":"unknown"}
+        ])
+    );
     assert_eq!(target.pages(ID)?, source.pages(ID)?);
 
     let second = target.import(&out, false)?;
@@ -747,6 +761,21 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
     assert_eq!(fs::read(next_path)?, next_png);
 
     let rev2 = store.generate(ID)?;
+    assert_eq!(
+        serde_json::to_value(&store.review_state(ID)?.workbook_freshness)?,
+        json!([
+            {"revision":rev1.number,"state":"stale"}, {"revision":rev2.number,"state":"current"}
+        ])
+    );
+    let image_path = store.project_file(ID, &next_image)?;
+    fs::remove_file(&image_path)?;
+    assert_eq!(
+        serde_json::to_value(&store.review_state(ID)?.workbook_freshness)?,
+        json!([
+            {"revision":rev1.number,"state":"unknown"}, {"revision":rev2.number,"state":"unknown"}
+        ])
+    );
+    fs::write(image_path, &next_png)?;
     let mut amended = replacement();
     let ViewSource::Cad { recipe } = &mut amended.view.source else {
         unreachable!("合成视图使用 CAD 配方");

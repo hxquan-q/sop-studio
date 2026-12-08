@@ -321,11 +321,21 @@ impl Store {
 
     /// 复审记录加上每个修订能否署名。
     pub fn review_state(&self, id: &str) -> Result<ReviewState> {
+        let mut state = self.review_with_gates(id)?;
+        state.workbook_freshness = Some(self.workbook_freshness(id, &state.history.revisions)?);
+        Ok(state)
+    }
+
+    pub(crate) fn review_with_gates(&self, id: &str) -> Result<ReviewState> {
         let mut history = self.review(id)?;
         self.refresh_draft_gate(id, &mut history)?;
         let mut gates = gates(&history);
         self.hold_for_comments(id, &mut gates)?;
-        Ok(ReviewState { history, gates })
+        Ok(ReviewState {
+            history,
+            gates,
+            workbook_freshness: None,
+        })
     }
 }
 

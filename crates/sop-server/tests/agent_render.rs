@@ -33,6 +33,7 @@ const SLOT: usize = 1;
 const PANEL: &str = "Panel_A02_1";
 const INTENT: &str = "核对两处支架的安装位置";
 const PEER_LOG: &str = "SOP_TEST_SOLIDCRAFT_PEER_LOG";
+const PRIVATE_DIAGNOSTIC: &str = "/private/local-project/engine-stderr sentinel-private-token";
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
 
@@ -134,6 +135,16 @@ fn solidcraft_stdio_peer() -> Result {
                 }
             }
             (Some("tools/call"), Some("screenshot")) => {
+                if trace_path.with_extension("reject").exists() {
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,
+                        "error":{"code":-32000,"message":PRIVATE_DIAGNOSTIC}})
+                    )?;
+                    out.flush()?;
+                    continue;
+                }
                 let hold = trace_path.with_extension("hold");
                 if hold.exists() {
                     fs::write(trace_path.with_extension("entered"), b"")?;
@@ -580,6 +591,7 @@ async fn engineer_request_does_not_publish_after_page_changes_or_overtake_same_s
     fs::remove_file(hold)?;
     let finished = studio.finish(&queued["id"], 10).await?;
     assert_eq!(finished["state"]["kind"], "failed");
+    assert_eq!(finished["state"]["code"], "pageChanged");
     assert!(
         finished["state"]["reason"]
             .to_string()
@@ -662,6 +674,45 @@ async fn engineer_can_render_a_neighbour_slot_but_cannot_overwrite_a_pending_age
         "done"
     );
     assert_eq!(studio.api(&drafts_path, None).await?, json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    fs::write(studio.dir.path().join("rpc.reject"), b"")?;
+    let queued = studio
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    let mcp = studio.finish(&queued["jobId"], 10).await?;
+    assert_eq!(mcp["state"]["kind"], "failed");
+    assert_eq!(mcp["state"]["code"], "engineRejected");
+    assert!(mcp["state"]["reason"].to_string().contains("选件与视角"));
+    let job_id = queued["jobId"].as_str().ok_or("job id")?;
+    let (status, bytes) = studio
+        .request(Method::GET, &format!("/api/renders/{job_id}"), None, false)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, mcp);
+    let content = bytes
+        .iter()
+        .copied()
+        .chain(serde_json::to_vec(&studio.events()?)?)
+        .collect::<Vec<_>>();
+    let observed = String::from_utf8_lossy(&content);
+    assert!(
+        !observed.contains("private/local-project") && !observed.contains("sentinel-private-token")
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
+        json!([])
+    );
     Ok(())
 }
 
@@ -1040,6 +1091,11 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
     }
 
     let rev = studio.api("generate", Some(&json!({}))).await?;
+    let fresh = studio.api("review", None).await?;
+    assert_eq!(
+        fresh["workbookFreshness"],
+        json!([{"revision":rev["number"],"state":"current"}])
+    );
     let n = rev["number"].as_u64().ok_or("revision")?;
     let xlsx = studio.download(&rev["number"]).await?;
     assert_workbook(&xlsx, &image, slot, true)?;
@@ -1112,6 +1168,10 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
     );
     // 旧修订不可变：撤回页面草稿不改动工程师已经下载的 XLSX。
     assert_eq!(studio.download(&rev["number"]).await?, xlsx);
+    assert_eq!(
+        studio.api("review", None).await?["workbookFreshness"],
+        json!([{"revision":rev["number"],"state":"stale"}])
+    );
     Ok(())
 }
 
@@ -1150,6 +1210,10 @@ async fn confirm_after_restart(
     assert_eq!(confirmed[0]["state"]["kind"], "confirmed");
     assert_eq!(confirmed[0]["state"]["by"], "测试工程师");
     assert_eq!(studio.api(&drafts_path, None).await?, json!([]));
+    assert_eq!(
+        studio.api("review", None).await?["workbookFreshness"],
+        json!([{"revision":preview["number"],"state":"stale"}])
+    );
     let before = studio.tool("review", json!({}), true).await?;
     assert_eq!(before["revision"], preview["number"]);
     assert_eq!(before["gate"], "draft");
@@ -1162,6 +1226,12 @@ async fn confirm_after_restart(
     );
     assert_eq!(accepted["parent"], preview["number"]);
     assert_ne!(accepted["file"]["sha256"], preview["file"]["sha256"]);
+    assert_eq!(
+        studio.api("review", None).await?["workbookFreshness"],
+        json!([
+            {"revision":preview["number"],"state":"stale"}, {"revision":accepted["number"],"state":"current"}
+        ])
+    );
     let accepted_bytes = studio.download(&accepted["number"]).await?;
     assert_workbook(&accepted_bytes, image, slot, false)?;
     assert_eq!(studio.download(&preview["number"]).await?, preview_bytes);

@@ -25,7 +25,7 @@ pub use assets::{Asset, DirAssets, WebAssets};
 pub use error::ApiError;
 pub use imports::{ImportJob, ImportState};
 pub use mcp::{SeatRole, TOKEN_HEADER};
-pub use renders::{RenderJob, RenderJobState, RenderStatus, ViewOrder};
+pub use renders::{RenderFailureCode, RenderJob, RenderJobState, RenderStatus, ViewOrder};
 pub use routes::{AppState, router};
 pub use runtime::ChatConfig;
 pub use sop_agent::{ProviderDraft, RebonLauncher};

@@ -1995,7 +1995,10 @@ fn run(
             Ok(Output::json(json!({
                 "revision": latest.number,
                 "origin": latest.origin,
-                "current": store.current_revision(pid)?.is_some(),
+                "current": store.current_revision(pid).ok().flatten().is_some(),
+                "workbookFreshness": review.workbook_freshness.as_deref().unwrap_or_default().iter()
+                    .find(|entry| entry.revision == latest.number).map(|entry| entry.state)
+                    .unwrap_or(sop_model::WorkbookFreshness::Unknown),
                 "verdict": audit.map(|x| x.verdict),
                 "gate": review.gates.iter().find(|g| g.revision == latest.number).map(|g| g.gate),
                 "items": chunk(items, a.offset),
@@ -2191,8 +2194,9 @@ fn run(
                 "verified": verified,
                 "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
             });
-            if let Some(reason) = rev.output_skipped {
-                out["outputSkipped"] = json!(reason);
+            if rev.output_skipped.is_some() {
+                out["outputSkipped"] =
+                    json!("修订已归档，但未另存到项目文件夹；可在复审页下载并查看本机提示。");
             }
             Ok(Output {
                 workbook: Some(WorkbookArtifact {
