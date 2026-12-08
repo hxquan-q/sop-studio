@@ -355,6 +355,16 @@ details[open]>summary .chat-chev{transform:rotate(90deg)}
 .chat-drop{position:absolute;inset:8px;z-index:5;display:grid;place-content:center;justify-items:center;gap:6px;border:1.5px dashed var(--sop-accent);border-radius:12px;background:#f3f7fbe6;color:var(--sop-accent);text-align:center}
 .chat-drop p{margin:0;font-size:14px;font-weight:600}
 .chat-drop span{font-size:12px;color:var(--sop-ink-2)}
+.chat-workbook-choice{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--sop-line);border-radius:10px;background:var(--sop-surface);box-shadow:var(--sop-shadow);font-size:12px;color:var(--sop-ink-2)}
+.chat-workbook-choice>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-workbook-choice button{display:inline-flex;align-items:center;height:24px;padding:0 8px;border:1px solid var(--sop-line);border-radius:6px;background:var(--sop-subtle);font:inherit;font-size:12px;color:var(--sop-ink);cursor:pointer}
+.chat-workbook-choice button:hover{background:var(--sop-accent-soft);border-color:var(--sop-accent-line);color:var(--sop-accent)}
+.chat-workbook-choice button:disabled{color:var(--sop-muted);background:var(--sop-subtle);cursor:default}
+.chat-workbook-choice button[aria-label=取消]{width:24px;padding:0;justify-content:center;border:0;background:none;color:var(--sop-muted)}
+.chat-template-backdrop{position:fixed;inset:0;z-index:30;display:grid;place-items:center;background:rgba(17,24,39,.24)}
+.chat-template-dialog{box-sizing:border-box;width:min(560px,calc(100vw - 32px));max-height:calc(100vh - 48px);overflow:auto;padding:16px;border:1px solid var(--sop-line);border-radius:14px;background:var(--sop-bg);box-shadow:0 18px 48px rgba(17,24,39,.2)}
+.chat-template-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.chat-template-head h2{margin:0;font-size:16px;font-weight:650;color:var(--sop-ink)}
 .chat-empty{flex:1;display:grid;place-items:center}
 .chat-new{flex:1;display:flex;flex-direction:column;justify-content:flex-start;padding-top:8px}
 .chat-starters{display:grid;gap:2px}

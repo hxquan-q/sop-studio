@@ -305,3 +305,9 @@
 .settings-keys dd {
   gap: 4px;
 }
+
+.template-file-name {
+  font-size: 12px;
+  color: var(--sop-muted);
+  overflow-wrap: anywhere;
+}

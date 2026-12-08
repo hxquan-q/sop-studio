@@ -30,7 +30,7 @@ export function usableModels(settings: ChatSettings | undefined) {
 
 export function Composer({
   ws, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, ledger, alert,
-  ensureConversation, onSend, onStop, run,
+  ensureConversation, onSend, onStop, run, onTemplateFile,
 }: {
   ws?: Workspace;
   /** 编审页当前打开的对象，发出时随消息交给 Agent，可以去掉。 */
@@ -53,6 +53,8 @@ export function Composer({
   onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
   onStop: () => void;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
+  /** 工程师选择把拖入的成品 SOP 用于母版抽取。 */
+  onTemplateFile?: (file: File) => void;
 }) {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(0);
@@ -60,6 +62,7 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [dismissed, setDismissed] = useState("");
+  const [pendingWorkbook, setPendingWorkbook] = useState<File>();
   const interrupt = useRef(false);
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -113,9 +116,18 @@ export function Composer({
     setUploading(0);
   }
 
+  function receive(files: File[]) {
+    const only = files[0];
+    if (files.length === 1 && only && onTemplateFile && only.name.toLowerCase().endsWith(".xlsx")) {
+      setPendingWorkbook(only);
+      return;
+    }
+    void upload(files);
+  }
+
   const dragHandlers = {
     onDragEnter: (e: DragEvent) => {
-      if (disabled || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       dragDepth.current += 1;
       setDragging(true);
@@ -132,7 +144,7 @@ export function Composer({
       e.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
-      void upload([...e.dataTransfer.files]);
+      receive([...e.dataTransfer.files]);
     },
   };
 
@@ -140,6 +152,23 @@ export function Composer({
 
   return (
     <div className="chat-composer-stack" {...dragHandlers}>
+      {pendingWorkbook && (
+        <div className="chat-workbook-choice">
+          <FileSpreadsheet size={15} strokeWidth={2} />
+          <span>{pendingWorkbook.name}</span>
+          <button type="button" onClick={() => {
+            const file = pendingWorkbook;
+            setPendingWorkbook(undefined);
+            onTemplateFile?.(file);
+          }}>抽取母版</button>
+          <button type="button" disabled={disabled} onClick={() => {
+            const file = pendingWorkbook;
+            setPendingWorkbook(undefined);
+            void upload([file]);
+          }}>作为附件</button>
+          <button type="button" aria-label="取消" onClick={() => setPendingWorkbook(undefined)}><X size={12} strokeWidth={2} /></button>
+        </div>
+      )}
       {ledger}
       {alert}
       <div onKeyDownCapture={(e) => {
@@ -185,7 +214,7 @@ export function Composer({
             <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
               const files = [...(e.currentTarget.files ?? [])];
               e.currentTarget.value = "";
-              void upload(files);
+              receive(files);
             }} />
             <Menu>
               <Menu.Trigger className="chat-mode" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>

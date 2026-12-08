@@ -7,7 +7,7 @@ import {
   inspectWorkbookSheets,
 } from "../../lib/api";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
-import { TemplateExtractSection } from "./SettingsPage";
+import { TemplateExtractForm } from "./TemplateExtractForm";
 
 vi.mock("../../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/api")>();
@@ -42,7 +42,7 @@ beforeEach(() => {
 });
 
 it("把选中的候选形状映射传给模板抽取", async () => {
-  render(<TemplateExtractSection />);
+  render(<TemplateExtractForm />);
   const file = new File(["xlsx"], "source.xlsx", {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });

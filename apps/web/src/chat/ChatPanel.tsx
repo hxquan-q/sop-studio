@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ApiError, errorText } from "../lib/api";
 import { createConversation, deleteConversation, getChatSettings, listConversations, onChatSettings, sendMessage, stopTurn, updateConversation } from "../lib/chat";
 import { navigate } from "../lib/route";
+import { TemplateExtractForm } from "../pages/settings/TemplateExtractForm";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { Conversation } from "../model/Conversation";
@@ -133,6 +134,7 @@ export function ChatPanel({
   const { view, state, error, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState("");
+  const [templateFile, setTemplateFile] = useState<File>();
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const actions = useRef<PromptInputActions | null>(null);
@@ -483,7 +485,7 @@ export function ChatPanel({
                 <Composer key={session} ws={ws} focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
                   running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} actionsRef={actions}
                   ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
-                  ensureConversation={ensure} onSend={send} onStop={() => {
+                  ensureConversation={ensure} onSend={send} onTemplateFile={setTemplateFile} onStop={() => {
                     if (cid) void run(() => stopTurn(cid));
                   }} run={run} />
               </Chat.Composer>
@@ -491,6 +493,17 @@ export function ChatPanel({
           </Chat>
         </div>
       </section>
+      {templateFile && (
+        <div className="chat-template-backdrop">
+          <div className="chat-template-dialog" role="dialog" aria-modal="true" aria-label="母版抽取">
+            <div className="chat-template-head">
+              <h2>母版抽取</h2>
+              <IconButton size={2} aria-label="关闭" onClick={() => setTemplateFile(undefined)}><X size={14} strokeWidth={2} /></IconButton>
+            </div>
+            <TemplateExtractForm key={`${templateFile.name}-${templateFile.size}-${templateFile.lastModified}`} initialFile={templateFile} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
