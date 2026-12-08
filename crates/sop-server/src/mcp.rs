@@ -1437,13 +1437,11 @@ async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Ou
     let a: RoleArgs = parse(args)?;
     ctx.may_write()?;
     let pid = ctx.project()?.to_owned();
-    if a.role.is_some() {
-        folders::require_listed(state, &pid, &a.path).await?;
-    }
-    let (open, id) = (ctx.clone(), pid.clone());
-    with_store(state, move |s| {
-        open.still_open(s)?;
-        s.assign_file_role(&id, &open.actor, &a.path, a.role)
+    let prepared = folders::prepare_role(state, pid.clone(), a.path, a.role).await?;
+    let open = ctx.clone();
+    with_store(state, move |store| {
+        open.still_open(store)?;
+        prepared.apply(store, &open.actor)
     })
     .await?;
     let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
