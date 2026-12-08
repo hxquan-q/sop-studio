@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, Eye, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -100,7 +100,14 @@ export function Composer({
   latestValue.current = value;
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
-  const stopFocused = useRef(false);
+  const removedRunningAction = useRef<HTMLButtonElement | null>(null);
+  const onRunningActionRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      // React detaches the ref before removing the node. Read actual focus, not the last focus event.
+      if (document.activeElement === button) removedRunningAction.current = button;
+    };
+  }, []);
   // 停止已在执行的轮次时，不让刚完成上传的跟进消息自动排队。
   const stopEpoch = useRef(0);
   const interruptScope = useRef({ target: interruptTarget, epoch: 0 });
@@ -111,10 +118,14 @@ export function Composer({
     }
   }, [interruptTarget]);
   useLayoutEffect(() => {
-    if (running || !stopFocused.current) return;
-    stopFocused.current = false;
-    if (document.activeElement === document.body) inputRef.current?.focus();
-  }, [running, inputRef]);
+    const previous = removedRunningAction.current;
+    removedRunningAction.current = null;
+    if (running || !previous || previous.isConnected || document.activeElement !== document.body || !stillActive()) return;
+    const input = inputRef.current;
+    if (input?.isConnected && !input.closest("[hidden], [inert]") && input.checkVisibility?.({ visibilityProperty: true }) !== false) {
+      input.focus({ preventScroll: true });
+    }
+  });
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
@@ -439,9 +450,7 @@ export function Composer({
             {running && <>
               <Tooltip>
                 <TooltipTrigger asChild><Button size="sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}
-                  className={SEND_ACTION_CLASS}
-                  onFocus={() => { stopFocused.current = true; }}
-                  onBlur={(event) => { if (event.relatedTarget) stopFocused.current = false; }}
+                  className={SEND_ACTION_CLASS} ref={onRunningActionRef}
                   onClick={() => { if (!stopping) { stopEpoch.current += 1; onStop(); } }}>
                   {stopping ? <Spinner aria-hidden="true" className="motion-reduce:animate-none" /> : <Square data-icon="inline-start" />}
                   停止
@@ -451,7 +460,7 @@ export function Composer({
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button size="sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled || !interruptTarget}
-                    className={SEND_ACTION_CLASS} onClick={() => void submit(true)}>
+                    className={SEND_ACTION_CLASS} ref={onRunningActionRef} onClick={() => void submit(true)}>
                     <Zap data-icon="inline-start" />立即插话
                   </Button>
                 </TooltipTrigger>

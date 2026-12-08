@@ -222,3 +222,31 @@ it("未发送草稿、实际文件阻断和当前轮发送方式都通过文字�
   expect(onSend).not.toHaveBeenCalled();
   expect(onStop).not.toHaveBeenCalled();
 });
+
+it.each(["立即插话", "停止本轮"])("仅在有焦点的「%s」随本轮结束消失时回到草稿", (name) => {
+  const { update, onSend, onStop } = renderComposer({ running: true });
+  const action = screen.getByRole("button", { name });
+  act(() => action.focus());
+  expect(action).toHaveFocus();
+
+  update({ running: false, interruptTarget: undefined });
+
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("复核工序");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+});
+
+it.each(["排队按钮", "主动离焦", "对话已切换"])("本轮结束不会越过%s接管焦点", (destination) => {
+  let active = true;
+  const { update } = renderComposer({ running: true, stillActive: () => active });
+  const interrupt = screen.getByRole("button", { name: "立即插话" });
+  act(() => interrupt.focus());
+  if (destination === "排队按钮") act(() => screen.getByRole("button", { name: "排队发送" }).focus());
+  if (destination === "主动离焦") act(() => interrupt.blur());
+  if (destination === "对话已切换") active = false;
+
+  update({ running: false, interruptTarget: undefined });
+
+  expect(destination === "排队按钮" ? screen.getByRole("button", { name: "发送" }) : document.body).toHaveFocus();
+});
