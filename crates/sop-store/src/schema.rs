@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS turns (
     body TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE TABLE IF NOT EXISTS stopped_work (
+    turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     seq INTEGER NOT NULL,

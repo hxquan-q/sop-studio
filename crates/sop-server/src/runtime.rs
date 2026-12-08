@@ -746,11 +746,25 @@ impl Driver {
             let _ = reply.send(Err(conflict("没有进行中的一轮")));
             return;
         };
-        let _ = reply.send(Ok(()));
         if turn.stopping.is_some() {
+            let _ = reply.send(Ok(()));
             return;
         }
         let id = turn.id.clone();
+        let stop_id = id.clone();
+        let jobs = Arc::clone(&self.state.renders);
+        if let Err(error) = with_store(&self.state, move |store| {
+            store.request_turn_stop(&stop_id)?;
+            crate::renders::cancel_for_turn(&jobs, &stop_id);
+            Ok(())
+        })
+        .await
+        {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        self.state.close_seat(&self.cid, MAIN);
+        let _ = reply.send(Ok(()));
         let subs = std::mem::take(&mut turn.subs);
         turn.followups.clear();
         turn.notices.clear();
@@ -765,6 +779,7 @@ impl Driver {
         if prompting {
             self.cancel_segment();
         } else {
+            self.close_main().await;
             self.finish(TurnOutcome::Stopped).await;
         }
     }
@@ -860,6 +875,7 @@ impl Driver {
             }
         }
         if turn.stopping.is_some() {
+            self.close_main().await;
             self.finish(TurnOutcome::Stopped).await;
             return;
         }
@@ -1086,12 +1102,22 @@ impl Driver {
                 return;
             }
             AgentUpdate::Title { title, .. } => {
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.stopping.is_some())
+                {
+                    return;
+                }
                 self.retitle(title).await;
                 return;
             }
             other => other,
         };
         let Some(turn) = &mut self.turn else { return };
+        if turn.stopping.is_some() {
+            return;
+        }
         turn.active_at = Instant::now();
         match update {
             AgentUpdate::Event { body, .. } => {

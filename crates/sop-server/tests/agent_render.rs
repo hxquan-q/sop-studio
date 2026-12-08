@@ -418,7 +418,7 @@ impl Studio {
     }
 
     async fn job_events(&self, id: &str) -> Result<Vec<(u32, u32, JobState)>> {
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let events: Vec<_> = self
                     .events()?
@@ -1032,6 +1032,201 @@ async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -
         untouched
     );
     assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_live_turn_unblocks_export_before_its_worker_returns() -> Result {
+    check_stop_boundary(Studio::new(None, true)?, false).await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn stopping_live_turn_cancels_a_native_solidcraft_job() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_stop_boundary(Studio::new(Some((&exe, &step)), true)?, true).await
+}
+
+async fn check_stop_boundary(studio: Studio, native: bool) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let Studio { app, exe, dir, .. } = studio;
+    drop(app);
+
+    let data = dir.path().join("studio");
+    let root = dir.path().join("live-chat");
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join("chat-settings.json"),
+        serde_json::to_vec(&json!({
+            "providers":[{"id":"local","name":"合成测试","baseUrl":"http://127.0.0.1:1","apiKey":"fixture",
+                "models":[{"id":"m","contextWindow":128000,"maxOutputTokens":8192,"vision":false}]}],
+            "subAgents":0
+        }))?,
+    )?;
+    let state =
+        AppState::new(Store::open(&data)?, None, Some(exe.clone()))?.with_chat(ChatConfig::new(
+            Arc::new(FakeLauncher::default()),
+            root,
+            "http://127.0.0.1:1".into(),
+        ))?;
+    let side = Store::open(&data)?;
+    let model = ModelRef {
+        provider_id: "local".into(),
+        model: "m".into(),
+    };
+    let cid = side
+        .create_conversation("停止出图", Some(PROJECT), ChatMode::Dispatch, model.clone())?
+        .id;
+    let hold = dir.path().join("rpc.hold");
+    if !native {
+        fs::write(&hold, b"")?;
+    }
+    let send = |message: String| UserMessage {
+        text: message,
+        mentions: vec![],
+        focus: None,
+        attachments: vec![],
+    };
+    let turn = state
+        .send_message(
+            &cid,
+            send("!say 开始\n!hang".into()),
+            ChatMode::Dispatch,
+            model.clone(),
+            false,
+        )
+        .await
+        .map_err(|e| e.message)?;
+    let mut live = Studio {
+        app: state.router(),
+        token: String::new(),
+        conversation: cid.clone(),
+        turn: turn.id.clone(),
+        exe,
+        dir,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if live
+                .events()?
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Reply { text } if text == "开始"))
+            {
+                return Result::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // 通过实际 MCP 路由提交工作，模型替身负责 ACP 的停止确认。
+    live.token = state.open_seat(&cid, "main", SeatRole::Main)?;
+    let queued = live
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    let id = queued["jobId"].as_str().ok_or("missing job id")?.to_owned();
+    if native {
+        // 进入这个阶段意味着真实 SolidCraft 已完成初始化、打开归档 STEP。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (code, bytes) = live
+                    .request(Method::GET, &format!("/api/renders/{id}"), None, false)
+                    .await?;
+                assert_eq!(code, StatusCode::OK);
+                let job: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(job["state"]["kind"], "running", "{job}");
+                if job["state"]["stage"] == "生成视图" {
+                    return Result::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !live.dir.path().join("rpc.entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    let blocked = live
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    assert_eq!(blocked.0, StatusCode::CONFLICT);
+    state.stop_turn(&cid).await.map_err(|e| e.message)?;
+    assert!(side.turn_stop_requested(&turn.id)?);
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tasks","arguments":{}}});
+    assert_eq!(
+        live.request(Method::POST, &format!("/mcp/{cid}/main"), Some(&body), true)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (code, bytes) = live
+        .request(Method::GET, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(code, StatusCode::OK);
+    let cancelled: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(cancelled["state"]["code"], "cancelled");
+    // 导出不等 SolidCraft 的截图请求返回，也不会带入后来才计算完的新图。
+    let revision = live.api("generate", Some(&json!({}))).await?;
+    let page = live.api(&format!("pages/{TARGET}"), None).await?;
+    let book = BookView::open(&live.download(&revision["number"]).await?)?;
+    assert!(
+        book.sheet(page["sheetName"].as_str().ok_or("missing sheet")?)?
+            .shape(PANEL)
+            .is_none()
+    );
+    if !native {
+        fs::remove_file(hold)?;
+    }
+    assert_eq!(
+        live.job_events(&id).await?,
+        [(0, 1, JobState::Running), (0, 1, JobState::Cancelled)]
+    );
+    assert_eq!(
+        live.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if side.turn(&turn.id)?.outcome == Some(sop_model::TurnOutcome::Stopped) {
+                return Result::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let next = state
+        .send_message(
+            &cid,
+            send("!say 可以继续".into()),
+            ChatMode::Dispatch,
+            model,
+            false,
+        )
+        .await
+        .map_err(|e| e.message)?;
+    assert_ne!(next.id, turn.id);
+    assert_eq!(
+        live.request(Method::POST, &format!("/mcp/{cid}/main"), Some(&body), true)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
     Ok(())
 }
 

@@ -570,11 +570,14 @@ pub(crate) async fn serve(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let token = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok());
+    let token = headers
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     let role = {
         let seats = state.seats.lock().unwrap_or_else(PoisonError::into_inner);
-        match seats.get(&(cid.clone(), agent)) {
-            Some(seat) if Some(seat.token.as_str()) == token => seat.role.clone(),
+        match seats.get(&(cid.clone(), agent.clone())) {
+            Some(seat) if seat.token == token => seat.role.clone(),
             _ => {
                 return ApiError::new(StatusCode::UNAUTHORIZED, "这条 MCP 通道没有开，或令牌不对")
                     .into_response();
@@ -611,7 +614,7 @@ pub(crate) async fn serve(
                 }))
                 .collect::<Vec<_>>(),
         })),
-        Some("tools/call") => Ok(call(&state, &cid, role, params).await),
+        Some("tools/call") => Ok(call(&state, &cid, agent, token.to_owned(), role, params).await),
         Some(other) => Err((-32601, format!("不支持 {other}"))),
         None => Err((-32600, "缺少 method".to_owned())),
     };
@@ -671,6 +674,11 @@ impl Ctx {
                 (turn, actor)
             }
         };
+        if store.turn_stop_requested(&turn.id)? {
+            return Err(StoreError::Conflict(
+                "工程师正在停止这一轮，不再执行工具".into(),
+            ));
+        }
         let (plan_approved, approved_tasks) = if turn.mode == ChatMode::Plan {
             approvals(&store.events(cid, 0)?)
         } else {
@@ -752,7 +760,8 @@ impl Ctx {
 
     /// 解析之后这一轮可能已经结束（工程师停止或换了下一轮）；在存储锁内复查。
     fn still_open(&self, store: &Store) -> sop_store::Result<()> {
-        if store.turn(&self.turn_id)?.outcome.is_some() {
+        if store.turn_stop_requested(&self.turn_id)? || store.turn(&self.turn_id)?.outcome.is_some()
+        {
             return Err(StoreError::Conflict("这一轮已经结束，不再执行".into()));
         }
         Ok(())
@@ -1105,7 +1114,14 @@ struct OptionArgs {
 }
 
 /// 执行一次 `tools/call`，结果按 MCP 的 `CallToolResult` 交回。
-async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Value {
+async fn call(
+    state: &AppState,
+    cid: &str,
+    agent: String,
+    token: String,
+    role: SeatRole,
+    params: Value,
+) -> Value {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1123,7 +1139,19 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
     };
 
     let (cid_owned, card) = (cid.to_owned(), title(tool.name));
+    let seats = Arc::clone(&state.seats);
     let opened = with_store(state, move |store| {
+        let key = (cid_owned.clone(), agent);
+        if seats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_none_or(|seat| seat.token != token)
+        {
+            return Err(StoreError::Conflict(
+                "这条 MCP 通道已关闭，请重新开始".into(),
+            ));
+        }
         let ctx = Ctx::resolve(store, &cid_owned, role)?;
         let call_id = random_hex(8).map_err(|e| StoreError::Io {
             path: "getrandom".into(),

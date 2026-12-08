@@ -171,6 +171,7 @@ pub(crate) type Jobs = Arc<Mutex<HashMap<String, Queued>>>;
 pub(crate) struct Queued {
     pub job: RenderJob,
     slots: Vec<usize>,
+    turn_id: Option<String>,
 }
 /// 常驻的模型会话；同一时刻只有一张图在出。
 pub(crate) type SessionSlot = Arc<Mutex<Option<Session>>>;
@@ -354,23 +355,29 @@ pub(crate) async fn queue(
     // 历史对话可重放上次启动的作业号，不能把它复用给新作业并错误取消。
     let unique = crate::mcp::random_hex(12)
         .map_err(|_| ApiError::internal("现在不能建立出图作业，请稍后重试"))?;
-    let job = {
-        let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
+    let owner = draft.as_ref().map(|draft| draft.turn_id.clone());
+    let is_draft = owner.is_some();
+    let jobs = Arc::clone(&state.renders);
+    let (pid, page) = (project_id.clone(), page_id.clone());
+    let job = with_store(state, move |store| {
+        if let Some(id) = &owner
+            && store.turn_stop_requested(id)?
+        {
+            return Err(StoreError::Conflict("工程师已停止这一轮，不再安排出图".into()));
+        }
+        let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let overlaps = |entry: &Queued| {
-            entry.job.project_id == project_id
-                && entry.job.page_id == page_id
+            entry.job.project_id == pid
+                && entry.job.page_id == page
                 && entry.slots.iter().any(|slot| slots.contains(slot))
         };
         // 人工可以替换尚在排队的同图位委托，但不能覆盖正在出图的一次发布。
         if jobs.values().any(|entry| overlaps(entry)
-            && matches!(&entry.job.state, RenderJobState::Running { stage } if draft.is_some() || stage != WAITING))
+            && matches!(&entry.job.state, RenderJobState::Running { stage } if is_draft || stage != WAITING))
         {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "该图位已有出图作业，请等它完成或取消后重试",
-            ));
+            return Err(StoreError::Conflict("该图位已有出图作业，请等它完成或取消后重试".into()));
         }
-        if draft.is_none() {
+        if !is_draft {
             for existing in jobs.values_mut().filter(|entry| overlaps(entry)) {
                 if matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
                 {
@@ -380,8 +387,8 @@ pub(crate) async fn queue(
         }
         let job = RenderJob {
             id: format!("render-{unique}-{}", jobs.len() + 1),
-            project_id: project_id.clone(),
-            page_id: page_id.clone(),
+            project_id: pid,
+            page_id: page,
             state: RenderJobState::Running {
                 stage: WAITING.into(),
             },
@@ -390,11 +397,12 @@ pub(crate) async fn queue(
             job.id.clone(),
             Queued {
                 job: job.clone(),
-                slots: slots.clone(),
+                slots,
+                turn_id: owner,
             },
         );
-        job
-    };
+        Ok(job)
+    }).await?;
     let work = Work {
         exe,
         step,
@@ -681,6 +689,18 @@ fn stage_source(work: &Work, control: &JobControl<'_>) -> Result<Session, Render
     })
 }
 
+/// 只取消这一轮的未发布作业；按 store → jobs 的统一锁顺序调用。
+pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
+    let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in jobs.values_mut() {
+        if entry.turn_id.as_deref() == Some(turn_id)
+            && matches!(entry.job.state, RenderJobState::Running { .. })
+        {
+            entry.job.state = RenderFailureCode::Cancelled.state();
+        }
+    }
+}
+
 pub(crate) fn pending(jobs: &Jobs, project_id: &str) -> bool {
     jobs.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -752,6 +772,7 @@ mod tests {
                     Queued {
                         job,
                         slots: vec![0],
+                        turn_id: None,
                     },
                 );
             }

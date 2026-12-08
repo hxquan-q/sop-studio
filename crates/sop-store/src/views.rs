@@ -142,7 +142,8 @@ impl Store {
             }
             let turn = self.turn(&draft.turn_id)?;
             let cid = turn.conversation_id;
-            if !matches!(turn.outcome, None | Some(TurnOutcome::Completed))
+            if self.turn_stop_requested(&draft.turn_id)?
+                || !matches!(turn.outcome, None | Some(TurnOutcome::Completed))
                 || self.conversation(&cid)?.project_id.as_deref() != Some(id)
             {
                 return Err(StoreError::Conflict(

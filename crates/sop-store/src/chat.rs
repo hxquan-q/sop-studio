@@ -461,6 +461,25 @@ impl Store {
     }
 
     /// 结束一轮，汇总本轮写过的页和格数。已写的草稿保留。
+    /// 在等待 ACP 停止确认之前，先禁止这一轮开始或发布新工作。
+    pub fn request_turn_stop(&self, turn_id: &str) -> Result<()> {
+        if self.turn(turn_id)?.outcome.is_none() {
+            self.db.execute(
+                "INSERT OR IGNORE INTO stopped_work (turn_id) VALUES (?1)",
+                [turn_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn turn_stop_requested(&self, turn_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stopped_work WHERE turn_id = ?1)",
+            [turn_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn finish_turn(&mut self, turn_id: &str, outcome: TurnOutcome) -> Result<Turn> {
         let mut turn = self.turn(turn_id)?;
         if turn.outcome.is_some() {
