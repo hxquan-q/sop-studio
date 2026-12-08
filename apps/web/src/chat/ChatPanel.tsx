@@ -23,6 +23,7 @@ import { Composer } from "./Composer";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
+import { controlPending, useControlRequest } from "./useControlRequest";
 import { waitingQuestion } from "./replay";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
@@ -52,6 +53,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
+  const restore = useRef<((text: string) => boolean) | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState("");
   const creating = useRef<Promise<string> | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
@@ -102,6 +105,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     setCid(id);
     setDraft("");
     setActionError("");
+    setRecoveryNotice("");
   }, []);
 
   const newChat = useCallback(() => open(undefined), [open]);
@@ -171,10 +175,22 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
   const feedAvailable = !error && transport === "connected";
-  const questionId = feedAvailable ? waitingQuestion(state) : undefined;
+  const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
+  const stopping = controlPending(stop.phase);
+  const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
+  const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
+    && owner === ws?.projectId && (!ws || ws.project.id === owner));
+  const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
     ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
-    resend: (message) => void send(message, false),
+    canRecover,
+    stopping,
+    onStop,
+    restoreRequest: (message) => {
+      if (!canRecover || !message.text.trim()) return;
+      const ready = restore.current?.(message.text);
+      setRecoveryNotice(ready ? "已将原文填入输入框。不会自动发送，也不带原来的附件或引用。" : "输入框有未发送的草稿或附件。保留现有内容，请先处理后再取回原文。");
+    },
     editPlan: () => input.current?.focus(),
   };
 
@@ -201,6 +217,22 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
             card?.scrollIntoView?.({ block: "nearest" });
             card?.focus({ preventScroll: true });
           }}>定位提问</Button>
+        </div>
+      )}
+      {state.running && stop.phase !== "idle" && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs">
+          {stop.phase === "rejected" ? <>
+            <p role="alert" className="text-destructive">未收到停止请求确认。请核对本轮状态。</p>
+            <Button size="xs" variant="outline" onClick={onStop} disabled={!feedAvailable}>再尝试停止</Button>
+          </> : <p role="status" className="text-muted-foreground">
+            {stop.phase === "requesting" ? "正在请求停止本轮" : "停止请求已受理，等待本轮结束"}
+          </p>}
+        </div>
+      )}
+      {recoveryNotice && (
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs">
+          <p role="status" className="min-w-0 text-muted-foreground wrap-anywhere">{recoveryNotice}</p>
+          <Button size="icon-xs" variant="ghost" aria-label="关闭恢复提示" onClick={() => setRecoveryNotice("")}><X /></Button>
         </div>
       )}
       {actionError && (
@@ -272,6 +304,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         <div role="status" className="min-w-0 shrink-0 empty:hidden">
           {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
             : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
+            : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
             : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
             : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
             : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
@@ -300,11 +333,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <div className="mx-auto w-full max-w-3xl">
           <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
-            ensureConversation={ensure} onSend={send} onStop={() => {
-              if (cid) void run(() => stopTurn(cid));
-            }} run={run} />
+            ensureConversation={ensure} onSend={send} onStop={onStop} run={run} />
           </div>
         </div>
       )}

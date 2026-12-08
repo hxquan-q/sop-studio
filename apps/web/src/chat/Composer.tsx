@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
   AttachmentTitle,
@@ -28,6 +28,7 @@ import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, mentionItems, mentionReferences, modeLabels, type Workspace } from "./labels";
 import { usableModels } from "./useChatSettings";
+import { controlPending, type ControlPhase } from "./useControlRequest";
 
 const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
   { mode: "dispatch", icon: Hammer },
@@ -45,7 +46,7 @@ const WORKBOOK = /\.xlsx$/i;
 
 export function Composer({
   ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
-  alert, ensureConversation, onSend, onStop, run, onNavigate = navigate,
+  alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, run, onNavigate = navigate,
 }: {
   ws?: Workspace;
   /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
@@ -71,6 +72,8 @@ export function Composer({
   /** 交一条消息，成功后清空输入框。 */
   onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
   onStop: () => void;
+  stopPhase?: ControlPhase;
+  restoreRef?: RefObject<((text: string) => boolean) | null>;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   onNavigate?: (route: Route) => void;
 }) {
@@ -90,6 +93,12 @@ export function Composer({
   latestValue.current = value;
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
+  const stopFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (running || !stopFocused.current) return;
+    stopFocused.current = false;
+    if (document.activeElement === document.body) inputRef.current?.focus();
+  }, [running, inputRef]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -111,8 +120,15 @@ export function Composer({
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
   const preparing = Boolean(uploading || recognizing);
-  const actionDisabled = empty || sending || disabled || preparing;
-  const placeholder = disabled ? "对话暂不可用" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
+  const stopping = running && controlPending(stopPhase);
+  const actionDisabled = empty || sending || disabled || preparing || stopping;
+  useImperativeHandle(restoreRef, () => (text: string) => {
+    if (value.trim() || mentions.length || attachments.length || workbooks.length || preparing || sendingNow.current || acting || running || disabled) return false;
+    onValue(text);
+    inputRef.current?.focus();
+    return true;
+  }, [value, mentions.length, attachments.length, workbooks.length, preparing, acting, running, disabled, onValue, inputRef]);
+  const placeholder = disabled ? "对话暂不可用" : stopping ? "等待本轮停止，可以先编辑草稿" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
   const items = mentionItems(ws);
   const byValue = new Map(items.map((item) => [item.value, item]));
@@ -375,10 +391,14 @@ export function Composer({
           <div className="ml-auto flex shrink-0 items-center gap-1">
             {running && <>
               <Tooltip>
-                <TooltipTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="停止本轮" onClick={onStop}>
-                  <Square />
+                <TooltipTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}
+                  className="aria-disabled:opacity-50"
+                  onFocus={() => { stopFocused.current = true; }}
+                  onBlur={(event) => { if (event.relatedTarget) stopFocused.current = false; }}
+                  onClick={() => { if (!stopping) onStop(); }}>
+                  {stopping ? <Spinner aria-hidden="true" className="motion-reduce:animate-none" /> : <Square />}
                 </Button></TooltipTrigger>
-                <TooltipContent>停止本轮</TooltipContent>
+                <TooltipContent>{stopping ? "等待 Studio 确认停止" : "停止本轮"}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>

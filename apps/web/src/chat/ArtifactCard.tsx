@@ -11,9 +11,7 @@ import type { Workspace } from "./labels";
 import type { ChatArtifact } from "./replay";
 
 /** 事件是留档，不是当前状态。只有仍能在此项目对上的产物才提供打开入口。 */
-export function ArtifactCard({ artifact, ws, onNavigate }: {
-  artifact: ChatArtifact; ws: Workspace; onNavigate: (route: Route) => void;
-}) {
+export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
   if (ws.project.id !== ws.projectId) return null;
   let title: string, detail: string, action: string | undefined, target: Route | undefined, preview: string | undefined, download: string | undefined;
   if (artifact.kind === "panel") {
@@ -47,6 +45,15 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
       download = revisionUrl(projectId, revision);
     }
   }
+  return { title, detail, action, target, preview, download };
+}
+
+export function ArtifactCard({ artifact, ws, onNavigate }: {
+  artifact: ChatArtifact; ws: Workspace; onNavigate: (route: Route) => void;
+}) {
+  const item = describeArtifact(artifact, ws);
+  if (!item) return null;
+  const { title, detail, action, target, preview, download } = item;
   const route = target;
   return <Attachment className="w-full gap-2 px-2 py-2" role="group" aria-label={title}>
     <AttachmentMedia variant={preview ? "image" : "icon"}>

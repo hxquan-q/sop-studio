@@ -38,7 +38,8 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
   const state = stateOf(call, live);
   const { label, tone, icon: StatusIcon } = STATES[state];
   const Icon = state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
-  const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : undefined;
+  const reason = state === "blocked" ? "请求未通过工具检查。请核对前置条件或工程师审批。"
+    : state === "failed" ? "工具没有完成。不会自动重试。" : undefined;
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
   return (
     <TraceCollapsible data-state-kind={state}>

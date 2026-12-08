@@ -1,8 +1,8 @@
 import {
   Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
-  LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug,
+  ArrowUpRight, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -20,7 +20,7 @@ import { Progress } from "@/components/ui/progress";
 import { Trace, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
-import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent, stopTurn } from "../lib/chat";
+import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { routeHref, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
@@ -28,9 +28,10 @@ import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
-import { ArtifactCard } from "./ArtifactCard";
+import { ArtifactCard, describeArtifact } from "./ArtifactCard";
 import { changedPages, type Block, type Part, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
+import { controlPending, useControlRequest } from "./useControlRequest";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -43,7 +44,10 @@ export type ThreadContext = {
   currentPage?: string;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
-  resend: (message: UserMessage) => void;
+  canRecover: boolean;
+  stopping: boolean;
+  onStop: () => void;
+  restoreRequest: (message: UserMessage) => void;
   editPlan: () => void;
   onNavigate: (route: Route) => void;
 };
@@ -104,8 +108,6 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   </span>
                   <span className="font-semibold text-foreground">Agent</span>
                   <span className="text-muted-foreground">{modeLabels[turn.mode]}</span>
-                  {turn.outcome?.kind === "failed" && <WorkbenchStatus tone="danger">本轮失败</WorkbenchStatus>}
-                  {turn.outcome?.kind === "stopped" && <WorkbenchStatus>本轮已停止</WorkbenchStatus>}
                 </MessageHeader>}
                 <TurnBlocks blocks={group.blocks} ctx={ctx} live={live} isTail={isTail} turn={turn} />
                 {isTail && live && group.blocks.length === 0 && <Trace>
@@ -115,6 +117,7 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   </TraceLine>
                 </Trace>}
                 {isTail && turn.outcome && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
+                {isTail && turn.outcome && turn.outcome.kind !== "completed" && <TurnRecovery turn={turn} ctx={ctx} />}
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap px-0 font-normal wrap-anywhere">{turnFooter(turn)}</MessageFooter>}
               </MessageContent>
             </Message>
@@ -247,7 +250,7 @@ function BlockView({ block, ctx, live, last, turn }: {
     case "stall":
       return <Stall block={block} ctx={ctx} />;
     case "error":
-      return <ErrorCard block={block} ctx={ctx} turn={turn} />;
+      return turn?.outcome?.kind === "failed" ? null : <ErrorNotice provider={Boolean(block.provider)} ctx={ctx} />;
   }
 }
 
@@ -274,7 +277,7 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
           ? (lastTool?.kind === "tools" ? lastTool.calls.at(-1)?.title : undefined) ?? "进行中"
           : info.state.kind === "completed"
             ? info.scope.kind === "review" ? "复核完毕" : `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
-            : info.state.kind === "stopped" ? "已停止" : info.state.message;
+            : info.state.kind === "stopped" ? "已停止" : "执行失败";
         const firstPage = info.state.kind === "completed" ? info.state.pages[0] : undefined;
         const operationId = firstPage === undefined ? undefined : pageOperation(ctx.ws, firstPage).operationId;
         const C = info.state.kind === "running" ? LoaderCircle : info.state.kind === "completed" ? CircleCheck
@@ -323,43 +326,54 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
 
 function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   const job = ctx.state.jobs[jobId];
-  const [busy, setBusy] = useState(false);
-  const [cancelRequested, setCancelRequested] = useState(false);
+  const group = useRef<HTMLDivElement>(null);
+  const cancelFocused = useRef(false);
+  const { phase, request } = useControlRequest(job?.state.kind === "running" ? jobId : undefined);
+  const running = ctx.feedAvailable && job?.state.kind === "running";
+  const pending = controlPending(phase);
+  useLayoutEffect(() => {
+    if (!job || job.state.kind === "running" || !cancelFocused.current) return;
+    cancelFocused.current = false;
+    if (document.activeElement === document.body) group.current?.focus();
+  }, [job?.state.kind]);
+
   if (!job) return null;
   const hasCount = Number.isFinite(job.total) && job.total > 0;
   const percent = hasCount ? Math.min(100, Math.max(0, (job.done / job.total) * 100)) : undefined;
-  const running = ctx.feedAvailable && job.state.kind === "running";
-  const canCancel = running && !cancelRequested && (jobId.startsWith("render-") || jobId.startsWith("import-"));
+  const render = jobId.startsWith("render-");
+  const canCancel = running && (render || jobId.startsWith("import-"));
   const flag = job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
     : job.state.kind === "cancelled" ? <WorkbenchStatus>已取消</WorkbenchStatus>
     : job.state.kind === "failed" ? <WorkbenchStatus tone="danger">执行失败</WorkbenchStatus>
     : !running ? <WorkbenchStatus>状态未同步</WorkbenchStatus>
-    : cancelRequested ? <WorkbenchStatus tone="info">已请求取消</WorkbenchStatus>
+    : phase === "accepted" ? <WorkbenchStatus tone="info">等待取消</WorkbenchStatus>
+    : phase === "requesting" ? <WorkbenchStatus tone="info">正在请求取消</WorkbenchStatus>
     : <WorkbenchStatus tone="info">正在执行</WorkbenchStatus>;
   return (
-    <div className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-card px-2.5 py-2 text-sm">
+    <div ref={group} tabIndex={-1} role="group" aria-label={job.title}
+      className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-card px-2.5 py-2 text-sm focus:ring-2 focus:ring-ring">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {running ? <LoaderCircle className="size-4 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
           : <Image className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
         <span className="min-w-0 flex-1 text-xs font-medium wrap-anywhere">{job.title}</span>
-        {flag}
+        <span role="status">{flag}</span>
         {canCancel && (
-          <Button size="icon-xs" variant="ghost" aria-label={`取消${job.title}`} disabled={busy} onClick={async () => {
-            if (busy) return;
-            setBusy(true);
-            try {
-              if (await ctx.run(() => jobId.startsWith("render-") ? cancelRender(jobId) : cancelImport(jobId))) setCancelRequested(true);
-            } finally {
-              setBusy(false);
-            }
-          }}><Square /></Button>
+          <Button size="icon-xs" variant="ghost" aria-label={`取消${job.title}`} aria-disabled={pending || ctx.stopping}
+            onFocus={() => { cancelFocused.current = true; }}
+            onBlur={(event) => { if (event.relatedTarget) cancelFocused.current = false; }}
+            onClick={() => { if (!ctx.stopping) void request(() => render ? cancelRender(jobId) : cancelImport(jobId)); }}>
+            <Square />
+          </Button>
         )}
       </div>
       {running && percent !== undefined && <div className="flex items-center gap-2 pl-6">
         <Progress value={percent} aria-label={job.title} className="min-w-0 flex-1" />
         <span className="text-xs text-muted-foreground tabular-nums">{job.done} / {job.total}</span>
       </div>}
-      {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">{job.state.message}</p>}
+      {phase === "rejected" && <p className="pl-6 text-xs text-destructive wrap-anywhere" role="alert">未收到取消请求确认。请核对作业状态后再试。</p>}
+      {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">
+        {render ? "未确认出图结果。请先核对工序页，再决定是否重试。" : "无法确认作业结果。请先核对资料。"}
+      </p>}
     </div>
   );
 }
@@ -374,7 +388,7 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   if (!ask) return null;
   const answer = ask.answer;
   const done = answer !== undefined;
-  const canAnswer = ctx.feedAvailable && ctx.state.running !== undefined && ask.turnId === ctx.state.running.id;
+  const canAnswer = ctx.feedAvailable && !ctx.stopping && ctx.state.running !== undefined && ask.turnId === ctx.state.running.id;
   const waiting = !done && canAnswer;
   const chosen = answer?.kind === "choice" ? answer.index : done ? undefined : picked;
 
@@ -485,31 +499,66 @@ function Stall({ block, ctx }: { block: Extract<Block, { kind: "stall" }>; ctx: 
       <p className="min-w-0 flex-1">{block.open ? text : `${text}已处理。`}</p>
       {block.open && cid && (
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
-          <Button size="sm" variant="ghost" onClick={() => void ctx.run(() => stopTurn(cid))}>停止</Button>
+          <Button size="sm" variant="outline" disabled={!ctx.feedAvailable || ctx.stopping}
+            onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
+          <Button size="sm" variant="ghost" aria-disabled={!ctx.feedAvailable || ctx.stopping}
+            onClick={() => { if (ctx.feedAvailable && !ctx.stopping) ctx.onStop(); }}>停止</Button>
         </div>
       )}
     </div>
   );
 }
 
-function ErrorCard({ block, ctx, turn }: { block: Extract<Block, { kind: "error" }>; ctx: ThreadContext; turn?: TurnView }) {
+function ErrorNotice({ provider, ctx }: { provider: boolean; ctx: ThreadContext }) {
   return (
-    <div role="alert" className="flex flex-wrap items-start gap-2 rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-sm">
-      <Unplug className="mt-0.5 size-4 shrink-0 text-destructive" />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p className="font-medium text-destructive">{block.provider ? `${block.provider} 出错` : "出错了"}</p>
-        <code className="font-mono text-xs break-all text-foreground">{block.message}</code>
-      </div>
-      <div className="flex gap-2">
-        {turn && !ctx.state.running && (
-          <Button size="sm" variant="outline" className="bg-background" onClick={() => ctx.resend(turn.message)}>
-            <RotateCcw />重试
-          </Button>
-        )}
-        <Button size="sm" variant="ghost" onClick={() => ctx.onNavigate({ page: "settings" })}>去设置</Button>
-      </div>
+    <div role="alert" className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-sm">
+      <p className="flex min-w-0 items-center gap-1.5 font-medium text-destructive">
+        <Unplug className="size-4 shrink-0" aria-hidden="true" />
+        {provider ? "模型服务报告错误" : "运行报告错误"}
+      </p>
+      {provider && <Button size="sm" variant="outline" onClick={() => ctx.onNavigate({ page: "settings" })}>检查模型设置</Button>}
     </div>
+  );
+}
+
+function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
+  const failed = turn.outcome?.kind === "failed";
+  const providerFailed = failed && turn.parts.some((block) => block.kind === "error" && Boolean(block.provider));
+  const { ws } = ctx;
+  const verified = ws && ctx.cid && ctx.conversationProject === ws.projectId
+    ? turn.parts.flatMap((block) => {
+      if (block.kind !== "artifact" || block.conversationId !== ctx.cid
+        || (block.artifact.kind === "panel" && block.artifact.write.turnId !== turn.id)) return [];
+      const item = describeArtifact(block.artifact, ws);
+      return item?.target ? [{ title: item.title, route: item.target }] : [];
+    }).at(-1)
+    : undefined;
+  return (
+    <section aria-label="本轮结果与恢复" className={cn("grid min-w-0 gap-2 rounded-lg border px-3 py-2.5",
+      failed ? "border-destructive/25 bg-destructive-soft/35" : "bg-muted/35")}>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {failed ? <OctagonX className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+          : <CircleMinus className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
+        <h3 className={cn("min-w-0 text-sm font-semibold", failed && "text-destructive")}>{failed ? "本轮失败" : "本轮已停止"}</h3>
+      </div>
+      {(failed || verified) && <p className="text-xs text-muted-foreground wrap-anywhere">
+        {verified ? "本轮已产生的可核验产物仍可查看。"
+          : providerFailed ? "请检查模型服务设置后再决定是否重新提交。" : "未完成的操作不会自动重试。"}
+      </p>}
+      {(verified || ctx.canRecover || providerFailed) && <div className="flex flex-wrap items-center gap-1.5">
+        {verified && <Button size="sm" variant="outline" aria-label={`查看本轮产物：${verified.title}`}
+          onClick={() => ctx.onNavigate(verified.route)}>
+          查看本轮产物<ArrowUpRight data-icon="inline-end" />
+        </Button>}
+        {ctx.canRecover && turn.message.text.trim() && <Button size="sm" variant={verified ? "ghost" : "outline"}
+          onClick={() => ctx.restoreRequest(turn.message)}>
+          <PenLine data-icon="inline-start" />编辑原请求
+        </Button>}
+        {providerFailed && <Button size="sm" variant="ghost" onClick={() => ctx.onNavigate({ page: "settings" })}>
+          检查模型设置
+        </Button>}
+      </div>}
+    </section>
   );
 }
 

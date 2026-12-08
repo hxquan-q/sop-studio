@@ -1,0 +1,180 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { App } from "../App";
+import type { ChatEvent } from "../model/ChatEvent";
+import type { EventBody } from "../model/EventBody";
+import type { UserMessage } from "../model/UserMessage";
+
+const now = "2026-12-08T03:20:00Z";
+const model = { providerId: "demo", model: "demo-model" };
+const project = { id: "p", name: "工序验证", model: "", revision: "", route: [], book: [], views: [], datums: [], substitutions: [] };
+const request: UserMessage = {
+  text: "原请求：检查工序图和归档",
+  mentions: [{ kind: "operation", operationId: "archived" }],
+  attachments: [{ id: "first", name: "旧附件.xlsx", bytes: 100, mediaType: "application/octet-stream" }],
+};
+const start: EventBody = { kind: "turnStarted", message: request, model, mode: "dispatch" };
+const failed: EventBody = { kind: "turnFinished", outcome: { kind: "failed", message: "private-runtime-marker" }, pages: [], cells: 0 };
+const stopped: EventBody = { kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 };
+const runningJob: EventBody = { kind: "job", title: "工序出图", jobId: "render-123", done: 0, total: 1, state: { kind: "running" } };
+const validReceipt = { projectId: "p", revision: 2, sha256: "b".repeat(64) };
+const call: EventBody = { kind: "toolCall", callId: "gen", tool: "generate", title: "生成修订", input: "{}" };
+const result: EventBody = { kind: "toolResult", callId: "gen", outcome: { kind: "ok" }, pages: [], output: "", workbook: validReceipt };
+const otherTurn = (turnId: string, body: EventBody) => ({ turnId, body });
+
+function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], owner = "p") {
+  localStorage.setItem("sop-studio.conversation", "c1");
+  localStorage.setItem("sop-studio.workbench-mode", "agent");
+  const convo = { id: "c1", projectId: owner, title: "停止与恢复", mode: "dispatch", model, createdAt: now, updatedAt: now };
+  let send!: (body: EventBody | { turnId: string; body: EventBody }) => void;
+  let sequence = 0;
+  let finishStop: (response: Response) => void = () => {};
+  let finishCancel: (response: Response) => void = () => {};
+  const mock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations/c1/stop" && init?.method === "POST") return new Promise<Response>((resolve) => { finishStop = resolve; });
+    if (url === "/api/renders/render-123" && init?.method === "DELETE") return new Promise<Response>((resolve) => { finishCancel = resolve; });
+    if (url === "/api/conversations/c1/messages" && init?.method === "POST") return Response.json({ id: "new" });
+    if (url === "/api/projects") return Response.json([project]);
+    if (url === "/api/projects/p") return Response.json(project);
+    if (url === "/api/projects/p/review") return Response.json({ history: {
+      subject: "", revisions: [{ number: 2, createdAt: now, origin: { kind:"generated" }, file: { path:"r/2.xlsx", sha256: validReceipt.sha256, size:12 } }],
+      audits: [], diffs: [], confirmations: [], signatures: [],
+    }, gates: [] });
+    if (["pages", "comments", "proposals"].some((part) => url === `/api/projects/p/${part}`)) return Response.json([]);
+    if (url === "/api/render?projectId=p") return Response.json({ available: false });
+    if (url === "/api/conversations") return Response.json([convo]);
+    if (url === "/api/conversations/c1") return Response.json({ conversation: convo, turns: [], tasks: [] });
+    if (url === "/api/chat/settings") return Response.json({
+      providers: [{ id: "demo", name: "合成服务", baseUrl: "", keySet: true, models: [{ id: model.model, vision: false, contextWindow: 8000, maxOutputTokens: 1000 }] }],
+      subAgents: 1, limits: {},
+    });
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", mock);
+  vi.stubGlobal("EventSource", class {
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      send = (part) => {
+        const event: ChatEvent = { seq: ++sequence, conversationId: "c1", at: now, actor: {kind:"agent",model},
+          turnId: "turnId" in part ? part.turnId : "t1", body: "body" in part ? part.body : part };
+        this.onmessage?.({ data: JSON.stringify(event) });
+      };
+      queueMicrotask(() => initial.forEach(send));
+    }
+    close() {}
+  });
+  render(<App />);
+  return {
+    writes(path?: string) {
+      return mock.mock.calls.filter(([url, init]) => (!path || url === path) && ["POST", "DELETE"].includes(init?.method ?? ""));
+    },
+    emit(part: EventBody | { turnId: string; body: EventBody }) { act(() => send(part)); },
+    stop(response = Response.json(null)) { finishStop(response); },
+    cancel(response = Response.json(null)) { finishCancel(response); },
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  window.history.replaceState(null, "", "/");
+});
+
+const message = () => screen.getByLabelText("消息");
+
+it("失败轮无原始错误也有恢复入口，只编辑文本，不覆盖草稿或自动发送", async () => {
+  const f = fixture([start, { kind: "error", provider: "private-provider", message: "private-event-marker" }, failed]);
+  const card = await screen.findByRole("region", { name: "本轮结果与恢复" });
+  expect(card).toHaveTextContent("本轮失败");
+  expect(screen.queryByText(/private-.+marker|private-provider/)).not.toBeInTheDocument();
+  const edit = within(card).getByRole("button", { name: "编辑原请求" });
+  fireEvent.change(message(), { target: { value: "正在编辑的新草稿" } });
+  fireEvent.click(edit);
+  expect(await screen.findByText(/保留现有内容/)).toBeVisible();
+  expect(message()).toHaveValue("正在编辑的新草稿");
+  expect(f.writes()).toHaveLength(0);
+
+  fireEvent.change(message(), { target: { value: "" } });
+  fireEvent.click(edit);
+  expect(message()).toHaveValue(request.text);
+  expect(message()).toHaveFocus();
+  expect(f.writes()).toHaveLength(0);
+  fireEvent.keyDown(message(), { key: "Enter" });
+  const sendPath = "/api/conversations/c1/messages";
+  await waitFor(() => expect(f.writes(sendPath)).toHaveLength(1));
+  const sent = JSON.parse(f.writes(sendPath)[0]?.[1]?.body as string);
+  expect(sent.message).toEqual({ text: request.text, attachments: [], mentions: [] });
+});
+
+it("同一停止请求只发送一次，受理不是终态，停止以后草稿仍在且焦点回输入框", async () => {
+  const f = fixture([start]);
+  const stopButton = await screen.findByRole("button", { name: "停止本轮" });
+  fireEvent.change(message(), { target: { value: "不要清掉我的草稿" } });
+  stopButton.focus();
+  fireEvent.click(stopButton);
+  fireEvent.click(stopButton);
+  const path = "/api/conversations/c1/stop";
+  expect(f.writes(path)).toHaveLength(1);
+  expect(await screen.findByText("正在请求停止本轮")).toBeVisible();
+  expect(screen.getByRole("button", { name: "排队发送" })).toHaveAttribute("aria-disabled", "true");
+  await act(async () => f.stop());
+  expect(await screen.findByText("停止请求已受理，等待本轮结束")).toBeVisible();
+  expect(screen.queryByText("本轮已停止")).not.toBeInTheDocument();
+  fireEvent.click(stopButton);
+  expect(f.writes(path)).toHaveLength(1);
+  f.emit(stopped);
+  expect(await screen.findByText("本轮已停止")).toBeVisible();
+  expect(screen.queryByText(/停止请求已受理/)).not.toBeInTheDocument();
+  expect(message()).toHaveValue("不要清掉我的草稿");
+  expect(message()).toHaveFocus();
+});
+
+it("取消状态只根据该作业事件进入终态，不显示服务器原始错误", async () => {
+  const f = fixture([start, runningJob]);
+  const job = await screen.findByRole("group", { name: "工序出图" });
+  const cancel = within(job).getByRole("button", { name: "取消工序出图" });
+  cancel.focus();
+  fireEvent.click(cancel);
+  fireEvent.click(cancel);
+  expect(f.writes("/api/renders/render-123")).toHaveLength(1);
+  expect(within(job).getByText("正在请求取消")).toBeVisible();
+  await act(async () => f.cancel(Response.json({ error: "private-path-marker" }, { status: 503 })));
+  expect(await within(job).findByText(/未收到取消请求确认/)).toBeVisible();
+  expect(screen.queryByText("private-path-marker")).not.toBeInTheDocument();
+  fireEvent.click(cancel);
+  await act(async () => f.cancel());
+  expect(await within(job).findByText("等待取消")).toBeVisible();
+  expect(within(job).queryByText("已取消")).not.toBeInTheDocument();
+  f.emit({ ...runningJob, state: { kind: "cancelled" } });
+  expect(await within(job).findByText("已取消")).toBeVisible();
+  expect(job).toHaveFocus();
+  expect(f.writes("/api/renders/render-123")).toHaveLength(2);
+});
+
+it("恢复只引用当前轮次已核验的工作簿；不借用同项目上一轮产物", async () => {
+  fixture([start, call, result, stopped, otherTurn("next", start), otherTurn("next", failed)]);
+  const [first, second] = await screen.findAllByRole("region", { name: "本轮结果与恢复" });
+  expect(within(first!).getByRole("button", { name: /查看本轮产物：SOP 工作簿 · R2/ })).toBeVisible();
+  expect(within(second!).queryByRole("button", { name: /查看本轮产物/ })).not.toBeInTheDocument();
+});
+
+it("跨项目回放不提供取回请求或查看产物", async () => {
+  fixture([start, call, result, failed], "other-project");
+  const card = await screen.findByRole("region", { name: "本轮结果与恢复" });
+  expect(within(card).queryByRole("button", { name: /编辑原请求|查看本轮产物/ })).not.toBeInTheDocument();
+});
+
+it("停止请求失败只出现通用提示，必须由工程师再次选择停止", async () => {
+  const f = fixture([start]);
+  fireEvent.click(await screen.findByRole("button", { name: "停止本轮" }));
+  const path = "/api/conversations/c1/stop";
+  await act(async () => f.stop(Response.json({ error: "private-stop-error" }, { status: 503 })));
+  expect(await screen.findByText("未收到停止请求确认。请核对本轮状态。")).toBeVisible();
+  expect(screen.queryByText("private-stop-error")).not.toBeInTheDocument();
+  expect(f.writes(path)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "再尝试停止" }));
+  expect(f.writes(path)).toHaveLength(2);
+  await act(async () => f.stop());
+  expect(await screen.findByText("停止请求已受理，等待本轮结束")).toBeVisible();
+});
