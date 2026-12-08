@@ -115,6 +115,49 @@ it("shows both located claims, hides the digest by default, and only posts expli
   expect(screen.queryByRole("region", { name: "工艺变体核对" })).not.toBeInTheDocument();
 });
 
+it("withholds both import actions until the current review read confirms there is no pending item", async () => {
+  let finish!: (response: Response) => void;
+  const { reads, posted } = serve({ read: () => new Promise((complete) => { finish = complete; }) });
+  render(<App />);
+  const source = within(await screen.findByRole("region", { name: "受控原件" }));
+  expect((await source.findByText("正在读取来源核对状态…")).closest("[role=status]")).not.toBeNull();
+  expect(source.getByText(/读完后再显示适用的导入操作/)).toBeVisible();
+  expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  expect(source.queryByRole("button", { name: "重新读取核对事项" })).not.toBeInTheDocument();
+  expect(source.queryByRole("button", { name: "核对并选择下一步" })).not.toBeInTheDocument();
+  await waitFor(() => expect(reads).toEqual([base.id]));
+  const add = source.getByRole("button", { name: "添加原件" });
+  add.focus();
+  finish(Response.json({ error: "没有待核对的参考工作簿" }, { status: 404 }));
+  expect(await source.findByRole("button", { name: "重新导入" })).toBeEnabled();
+  expect(source.getByText("导入已暂停，请核对工艺变体")).toBeVisible();
+  expect(add).toHaveFocus();
+  expect(posted).toEqual([]);
+});
+
+it("keeps generic retry hidden when a failed read is retried or current originals do not match the record", async () => {
+  let count = 0;
+  let finish!: (response: Response) => void;
+  const { posted } = serve({ read: () => count++ ? new Promise((complete) => { finish = complete; })
+    : Promise.resolve(Response.json({ error: "暂不可达" }, { status: 503 })) });
+  render(<App />);
+  const source = within(await screen.findByRole("region", { name: "受控原件" }));
+  const read = await source.findByRole("button", { name: "重新读取核对事项" });
+  expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  read.focus();
+  fireEvent.click(read);
+  expect(read).toHaveFocus();
+  expect(read).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(read);
+  expect(count).toBe(2);
+  finish(Response.json({ ...first, reference: { ...first.reference, path: "已改名的参考文件.xlsx" } }));
+  expect(await source.findByText(/核对记录与当前原件不一致/)).toBeVisible();
+  expect(read).toHaveFocus();
+  expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  expect(source.queryByRole("button", { name: "核对并选择下一步" })).not.toBeInTheDocument();
+  expect(posted).toEqual([]);
+});
+
 it("handles 404 and forbidden reads without fabricating a current confirmable review", async () => {
   let status = 404;
   const { reads, posted } = serve({ read: async () => Response.json({ error: "synthetic" }, { status }) });
@@ -193,7 +236,7 @@ it("keeps focus through a delayed read and announces when no new review exists",
   const reload = await screen.findByRole("button", { name: "重新读取核对事项" });
   reload.focus();
   fireEvent.click(reload);
-  expect(await screen.findByText("正在读取最新的核对事项…")).toHaveAttribute("role", "status");
+  expect((await screen.findByText("正在读取最新的核对事项…")).closest("[role=status]")).not.toBeNull();
   expect(reload).toHaveAttribute("aria-disabled", "true");
   expect(reload).toHaveFocus();
   fireEvent.click(reload);
