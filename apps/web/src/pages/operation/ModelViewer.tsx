@@ -25,7 +25,7 @@ import { ApiError, errorText, projectFileUrl } from "../../lib/api";
 import { getViewer, getViewerJob, pickInstance, prepareViewer } from "../../lib/viewer";
 import type { PickHit } from "../../model/PickHit";
 import type { ViewerStatus } from "../../model/ViewerStatus";
-import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, type TreeNode, type Vec3 } from "./modelFrame";
+import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, viewDirection, type TreeNode, type Vec3 } from "./modelFrame";
 import "./viewer.css";
 
 /** 和出图默认视角一致。 */
@@ -103,14 +103,24 @@ function useViewerStatus(projectId: string) {
   return { status, error, running: Boolean(running), busy, prepare, reload };
 }
 
-/** 载入 GLB 并接管画布：转动缩放、悬停高亮网格、点击时交出 SolidCraft 坐标下的视线。 */
-function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, marker: Vec3 | undefined) {
+/**
+ * 载入 GLB 并接管画布：转动缩放、悬停高亮网格、点击时交出 SolidCraft 坐标下的视线。
+ * 模型载入后经 `onView` 交出读取当前观察方向的函数，卸载时交出 `undefined`。
+ */
+function useModelScene(
+  url: string | undefined,
+  onClick: (ray: Ray) => void,
+  marker: Vec3 | undefined,
+  onView: ((read: (() => Vec3) | undefined) => void) | undefined,
+) {
   const host = useRef<HTMLDivElement>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const click = useRef(onClick);
   click.current = onClick;
+  const view = useRef(onView);
+  view.current = onView;
   const scene = useRef<{ marker: Mesh; render: () => void }>(undefined);
 
   useEffect(() => {
@@ -196,6 +206,7 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
         setTree(assemblyTree(gltf.scene));
         setLoading(false);
         resize();
+        view.current?.(() => viewDirection(camera));
       },
       undefined,
       (failure) => {
@@ -260,6 +271,7 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
       renderer.forceContextLoss();
       canvas.remove();
       scene.current = undefined;
+      view.current?.(undefined);
       setTree([]);
     };
   }, [url]);
@@ -287,12 +299,13 @@ function Tree({ nodes }: { nodes: TreeNode[] }) {
 
 /**
  * 工序配图旁的三维模型。悬停高亮只按显示网格；点击把视线交给 SolidCraft 拾取，
- * 选中哪个实例只认拾取结果，再由 `focusFor` 换成出图表单的焦点选项。
+ * 选中哪个实例只认拾取结果，再由 `focusFor` 换成出图表单的焦点选项。`onView` 见 `useModelScene`。
  */
-export function ModelViewer({ projectId, focusFor, onFill }: {
+export function ModelViewer({ projectId, focusFor, onFill, onView }: {
   projectId: string;
   focusFor: (occurrence: string) => string | undefined;
   onFill: (option: string) => void;
+  onView?: (read: (() => Vec3) | undefined) => void;
 }) {
   const { status, error, running, busy, prepare, reload } = useViewerStatus(projectId);
   // 命中结果记着拾取时的 STEP 摘要，模型换过就不再显示，免得把旧模型的实例填进表单。
@@ -320,7 +333,7 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
     }
   }
 
-  const view = useModelScene(url, (ray) => void pick(ray), hit?.point);
+  const view = useModelScene(url, (ray) => void pick(ray), hit?.point, onView);
   const job = status?.job;
   const option = hit ? focusFor(hit.occurrence) : undefined;
   const ready = Boolean(status?.model && pickable);

@@ -25,6 +25,7 @@ import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
 import { ModelViewer } from "./ModelViewer";
+import type { Vec3 } from "./modelFrame";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
@@ -129,6 +130,7 @@ function PageWorkspace({
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
   const [fill, setFill] = useState<FocusFill>();
+  const [currentView, setCurrentView] = useState<() => Vec3>();
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -183,7 +185,8 @@ function PageWorkspace({
         {editing === "render" && authoring && render && (
           <ModelViewer projectId={project.id}
             focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
-            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))} />
+            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
+            onView={(read) => setCurrentView(() => read)} />
         )}
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
@@ -194,7 +197,8 @@ function PageWorkspace({
             close={() => setEditing(undefined)} />
         ) : editing === "render" && authoring && render ? (
           <RenderForm page={page} ingest={authoring.ingest} slots={slots}
-            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} fill={fill} />
+            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} fill={fill}
+            currentView={currentView} />
         ) : (
           <>
             {pageActions}

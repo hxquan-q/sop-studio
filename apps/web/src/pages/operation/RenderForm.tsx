@@ -34,17 +34,24 @@ export function pickedFocus(groups: ReturnType<typeof focusGroups>, occurrence: 
 /** 三维视图送来的焦点选项；`seq` 每次填入加一，同一选项也能再填。 */
 export type FocusFill = { option: string; seq: number };
 
-export function RenderForm({ page, ingest, slots, start, close, fill }: {
+/**
+ * `currentView` 在三维预览载入模型后给出，读当前视角的观察方向；用当前视角时只出正面图。
+ */
+export function RenderForm({ page, ingest, slots, start, close, fill, currentView }: {
   page: Page;
   ingest: IngestRecord;
   slots: string[];
   start: (order: ViewOrder) => Promise<void>;
   close: () => void;
   fill?: FocusFill;
+  currentView?: () => [number, number, number];
 }) {
   const groups = focusGroups(page, ingest);
   const [purpose, setPurpose] = useState<ViewPurpose>(groups.length ? "localAssembly" : "overview");
-  const [side, setSide] = useState<Side>("front");
+  const [chosenSide, setSide] = useState<Side>("front");
+  const [viewChecked, setViewChecked] = useState(false);
+  const viewing = viewChecked && currentView !== undefined;
+  const side: Side = viewing ? "front" : chosenSide;
   const [rows, setRows] = useState<number[]>([0]);
   const [nextId, setNextId] = useState(1);
   const [chosen, setChosen] = useState<Record<number, string>>({});
@@ -93,7 +100,10 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
     setSubmitting(true);
     setError("");
     try {
-      await start({ purpose, side, slot: Number(field("slot")), intent: field("intent"), focus });
+      await start({
+        purpose, side, slot: Number(field("slot")), intent: field("intent"), focus,
+        viewDirection: viewing ? currentView() : undefined,
+      });
       close();
     } catch (failure) {
       setError(errorText(failure));
@@ -110,12 +120,15 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
           {Object.entries(viewPurposeLabels).map(([value, label]) => <option key={value} value={value}
             disabled={value !== "overview" && !groups.length}>{label}</option>)}
         </select></label>
-        <label>观察方向<select name="side" value={side} onChange={(event) => setSide(event.target.value as Side)}>
+        <label>观察方向<select name="side" value={side} disabled={viewing}
+          onChange={(event) => setSide(event.target.value as Side)}>
           <option value="front">正面</option>
           <option value="back">背面</option>
           <option value="both" disabled={slots.length < 2}>正反两面</option>
         </select></label>
       </div>
+      {currentView && <label className="flow-check"><input type="checkbox" checked={viewChecked}
+        onChange={(event) => setViewChecked(event.target.checked)} />用当前视角</label>}
       <label>工作表图位<select key={side} name="slot" defaultValue={Math.max(0, freeSlot)}>
         {slotOptions.map((slot, index) => <option key={slot} value={index}>
           {slotLabel(index)}{side === "both" ? ` / ${slotLabel(index + 1)}` : ""}
