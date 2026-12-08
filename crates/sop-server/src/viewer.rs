@@ -405,6 +405,7 @@ while ($true) {
                 path: &step,
             }],
             Some(0),
+            None,
         )?;
         Ok(store)
     }
