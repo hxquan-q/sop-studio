@@ -43,7 +43,8 @@ function Shell({ project, actions, chat, children }: {
   children: (route: Route) => ReactNode;
 }) {
   const route = useRoute();
-  const [canvasOpen, setCanvasOpen] = useState(() => localStorage.getItem(CANVAS_OPEN_KEY) === "1");
+  const [canvasOpen, setCanvasOpen] = useState(() =>
+    (route.page === "operation" && Boolean(route.pageId)) || localStorage.getItem(CANVAS_OPEN_KEY) === "1");
   const hasChat = Boolean(chat);
   const onSettings = hasChat && route.page === "settings";
   const layoutDraft = hasChat && route.page === "layout" ? route.draftId : undefined;
@@ -63,7 +64,8 @@ function Shell({ project, actions, chat, children }: {
     prevRoute.current = route;
     if (!hasChat) return;
     const changed = prev.page !== route.page
-      || (route.page === "operation" && prev.page === "operation" && prev.operationId !== route.operationId)
+      || (route.page === "operation" && prev.page === "operation"
+        && (prev.operationId !== route.operationId || prev.pageId !== route.pageId))
       || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision)
       || (route.page === "layout" && prev.page === "layout" && prev.draftId !== route.draftId);
     if (changed && (route.page === "operation" || route.page === "review" || route.page === "settings" || route.page === "layout")) {
@@ -83,16 +85,16 @@ function Shell({ project, actions, chat, children }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [hasChat]);
 
-  const lastOperation = useRef<string | undefined>(undefined);
+  const lastOperation = useRef<Extract<Route, { page: "operation" }>>({ page: "operation" });
   const lastRevision = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (route.page === "operation" && route.operationId) lastOperation.current = route.operationId;
+    if (route.page === "operation" && route.operationId) lastOperation.current = route;
     if (route.page === "review" && route.revision !== undefined) lastRevision.current = route.revision;
   }, [route]);
 
   const go = (page: string) => {
     const next: Route = page === "operation"
-      ? { page, operationId: lastOperation.current }
+      ? lastOperation.current
       : page === "review"
         ? { page, revision: lastRevision.current }
         : { page: "project" };
@@ -235,7 +237,7 @@ function Demo() {
         if (!project) return <EmptyState className="sop-empty" icon={<FileSearch size={28} />} heading="未读取到项目数据" />;
         if (route.page === "operation") return <OperationPage
           project={project} library={fixtures.library} review={fixtures.review?.history ?? null} pages={fixtures.pages}
-          operationId={route.operationId} assetUrl={fixtureUrl}
+          operationId={route.operationId} pageId={route.pageId} assetUrl={fixtureUrl}
         />;
         if (route.page === "review") {
           return fixtures.review
@@ -336,7 +338,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
             <div className="live-page">
               {route.page === "operation" ? (
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
-                  operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
+                  operationId={route.operationId} pageId={route.pageId} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
                   drafts={{ projectId, refresh }} comments={comments} hideList
                 />

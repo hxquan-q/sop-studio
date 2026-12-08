@@ -94,7 +94,7 @@ export function ProjectComments({ projectId, comments, pages }: { projectId: str
         {shown.map((comment) => {
           const page = pages.find((item) => item.id === comment.pageId);
           const where = page
-            ? <a href={routeHref({ page: "operation", operationId: page.operationId })}>{page.sheetName}</a>
+            ? <a href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>{page.sheetName}</a>
             : <>{comment.pageId}<span className="op-comment-gone">页已删除</span></>;
           return <CommentCard key={comment.id} projectId={projectId} comment={comment} draft={draft} where={where} />;
         })}

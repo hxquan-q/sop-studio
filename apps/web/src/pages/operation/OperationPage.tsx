@@ -37,6 +37,7 @@ type OperationPageProps = {
   review: ReviewHistory | null;
   pages: Page[];
   operationId?: string;
+  pageId?: string;
   assetUrl?: (path: string) => string;
   render?: ReturnType<typeof useRenderJob>;
   authoring?: {
@@ -229,7 +230,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, comments = [],
+export function OperationPage({ project, library, review, pages, operationId, pageId, assetUrl, authoring, render, drafts, comments = [],
   hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
@@ -237,15 +238,17 @@ export function OperationPage({ project, library, review, pages, operationId, as
     return map;
   }, [pages]);
   const operation = shownOperation(project, pages, operationId);
-  const [pageIndex, setPageIndex] = useState(0);
-  useEffect(() => setPageIndex(0), [operation?.id]);
   const operationPages = (operation && pagesByOperation.get(operation.id)) ?? [];
-  const page = operationPages[pageIndex] ?? operationPages[0];
+  const page = pageId ? operationPages.find((item) => item.id === pageId && item.operationId === operationId) : operationPages[0];
   const pageDrafts = usePageDrafts(drafts, page?.id);
   const [compare, setCompare] = useState(false);
 
   if (!operation) {
     return <EmptyState className="sop-empty" icon={<FileText size={28} />} heading="没有工序" />;
+  }
+  if (pageId && !page) {
+    return <EmptyState className="sop-empty" icon={<FileText size={28} />} heading="找不到这张工序页"
+      primaryAction={<Button onClick={() => navigate({ page: "operation", operationId: operation.id })}>查看工序</Button>} />;
   }
   const sheets = project.book.filter((sheet) => sheet.operationId === operation.id);
   const summary = stateSummary(operation.state);
@@ -281,10 +284,11 @@ export function OperationPage({ project, library, review, pages, operationId, as
           {pageDrafts.error && <span className="op-summary flow-error" role="alert">{pageDrafts.error}</span>}
           <span className="op-toolbar-spacer" />
           {operationPages.length > 1 ? (
-            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))} variant="segmented" size="small">
+            <Tabs value={page?.id} onValueChange={(value) => navigate({ page: "operation", operationId: operation.id, pageId: String(value) })}
+              variant="segmented" size="small">
               <Tabs.List>
-                {operationPages.map((item, index) => (
-                  <Tabs.Tab key={item.id} value={String(index)}>
+                {operationPages.map((item) => (
+                  <Tabs.Tab key={item.id} value={item.id}>
                     {item.sheetName}
                     <CommentCount count={openCount(comments, [item.id])} />
                   </Tabs.Tab>
