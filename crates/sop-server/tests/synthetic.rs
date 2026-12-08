@@ -1304,6 +1304,10 @@ async fn agent_replies_to_comments_and_open_ones_block_signing() -> TestResult {
             json!({"commentId": id, "text": "已按 BOM 第 3 行改为 5", "pages": ["OP2"]}),
         )
         .await?;
+    let open_on_page =
+        |project: &Value| project["operations"]["items"][0]["pages"][0]["openComments"].clone();
+    let overview = chat.main.ok("project", json!({})).await?;
+    assert_eq!(open_on_page(&overview), 1);
 
     let rev: Revision = serde_json::from_slice(
         &send(
@@ -1323,6 +1327,13 @@ async fn agent_replies_to_comments_and_open_ones_block_signing() -> TestResult {
             .is_some_and(|e| e.contains("1 条未解决的评论") && e.contains("OP2")),
         "{}",
         String::from_utf8_lossy(&held.body)
+    );
+    let review = chat.main.ok("review", json!({})).await?;
+    assert_eq!(review["gate"], "openComments");
+    let again = chat.main.ok("generate", json!({})).await?;
+    assert_eq!(
+        (again["revision"].clone(), again["gate"].clone()),
+        (json!(rev.number), json!("openComments"))
     );
 
     let resolved = send(
@@ -1346,6 +1357,10 @@ async fn agent_replies_to_comments_and_open_ones_block_signing() -> TestResult {
         )
         .await?;
     assert!(late.contains("已解决"), "{late}");
+    let review = chat.main.ok("review", json!({})).await?;
+    assert_eq!(review["gate"], "ready");
+    let overview = chat.main.ok("project", json!({})).await?;
+    assert_eq!(open_on_page(&overview), 0);
 
     let signed = send(&app, post_json(&sign_uri, &sign)?).await?;
     assert_eq!(signed.status, StatusCode::OK);
