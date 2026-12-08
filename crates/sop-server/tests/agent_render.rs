@@ -183,6 +183,93 @@ struct Studio {
     dir: TempDir,
 }
 
+async fn check_revision_receipt(
+    studio: &Studio,
+    n: u64,
+    xlsx: &[u8],
+    image: &[u8],
+) -> Result<Vec<u8>> {
+    let path = format!("/api/projects/{PROJECT}/revisions/{n}/receipt");
+    let file = format!("/api/projects/{PROJECT}/revisions/{n}/file");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(&path)
+        .header(header::HOST, "127.0.0.1")
+        .body(Body::empty())?;
+    let response = studio.app.clone().oneshot(req).await?;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "修订应有单独可下载的回执"
+    );
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        format!("attachment; filename=\"revision-{n}-receipt.json\"").as_str()
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+    let receipt: Value = serde_json::from_slice(&body)?;
+    assert_eq!(receipt["schemaVersion"], 1);
+    assert_eq!(receipt["projectId"], PROJECT);
+    assert_eq!(receipt["revision"], n);
+    assert_eq!(receipt["xlsxSha256"], sop_store::sha256_hex(xlsx));
+    assert_eq!(receipt["size"], xlsx.len());
+    assert_eq!(receipt["sourceBinding"], "notRecorded");
+    assert_eq!(receipt["workbook"]["kind"], "observed");
+    assert_eq!(receipt["workbook"]["sheetNames"], json!([OTHER, TARGET]));
+    let pictures = receipt["workbook"]["embeddedPictures"]
+        .as_array()
+        .ok_or("图片锚点")?;
+    let picture = pictures
+        .iter()
+        .find(|p| p["drawingName"] == PANEL)
+        .ok_or("准确图位")?;
+    assert_eq!(picture["sheetName"], TARGET);
+    assert_eq!(picture["sha256"], sop_store::sha256_hex(image));
+    let target_sheet = BookView::open(xlsx)?.sheet(TARGET)?;
+    let shape = target_sheet.shape(PANEL).ok_or("归档绘图")?;
+    let a1 = |m: sop_writer::grid::Marker| {
+        sop_writer::CellRef {
+            row: m.row + 1,
+            col: m.col,
+        }
+        .to_string()
+    };
+    assert_eq!(picture["fromCell"], a1(shape.from.ok_or("图片起点")?));
+    assert_eq!(picture["toCell"], a1(shape.to.ok_or("图片终点")?));
+    assert!(
+        pictures
+            .iter()
+            .all(|p| p["sheetName"] != OTHER || p["drawingName"] != PANEL)
+    );
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let revision = store.revision(PROJECT, u32::try_from(n)?)?;
+    let archive = store.project_file(PROJECT, &revision.file.path)?;
+    let read = || studio.request(Method::GET, &path, None, false);
+    fs::remove_file(&archive)?;
+    let (status, _) = read().await?;
+    assert_eq!(
+        status,
+        studio.request(Method::GET, &file, None, false).await?.0
+    );
+    assert_ne!(status, StatusCode::OK);
+    assert!(!archive.exists(), "读取不得重建归档");
+    fs::write(&archive, &xlsx[..xlsx.len() / 2])?;
+    let (status, _) = read().await?;
+    assert_eq!(
+        status,
+        studio.request(Method::GET, &file, None, false).await?.0
+    );
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(fs::read(&archive)?, &xlsx[..xlsx.len() / 2]);
+    fs::write(&archive, xlsx)?;
+    assert_eq!(read().await?, (StatusCode::OK, body.to_vec()));
+    assert_eq!(studio.download(&json!(n)).await?, xlsx);
+    assert_eq!(store.revision(PROJECT, u32::try_from(n)?)?, revision);
+    Ok(body.to_vec())
+}
+
 impl Studio {
     fn new(native: Option<(&Path, &Path)>, strong: bool) -> Result<Self> {
         let dir = TempDir::new()?;
@@ -1099,6 +1186,7 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
     let n = rev["number"].as_u64().ok_or("revision")?;
     let xlsx = studio.download(&rev["number"]).await?;
     assert_workbook(&xlsx, &image, slot, true)?;
+    let receipt = check_revision_receipt(&studio, n, &xlsx, &image).await?;
     let review = studio
         .tool("review", json!({"operationId":TARGET}), true)
         .await?;
@@ -1165,6 +1253,18 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
             .ok_or("views")?
             .iter()
             .any(|v| v["id"] == PANEL)
+    );
+    // 当前页面的视图已撤回，回执仍只认归档 XLSX 中的图。
+    assert_eq!(
+        studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}/revisions/{n}/receipt"),
+                None,
+                false
+            )
+            .await?,
+        (StatusCode::OK, receipt)
     );
     // 旧修订不可变：撤回页面草稿不改动工程师已经下载的 XLSX。
     assert_eq!(studio.download(&rev["number"]).await?, xlsx);

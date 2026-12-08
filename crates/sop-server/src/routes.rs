@@ -153,6 +153,10 @@ impl AppState {
                 post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .route("/projects/{id}/revisions/{n}/file", get(revision_file))
+            .route(
+                "/projects/{id}/revisions/{n}/receipt",
+                get(revision_receipt),
+            )
             .route("/projects/{id}/revisions/{n}/confirm", post(confirm))
             .route("/projects/{id}/revisions/{n}/sign", post(sign))
             .route(
@@ -376,6 +380,26 @@ async fn revision_file(
         bytes,
     )
         .into_response())
+}
+
+async fn revision_receipt(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+) -> Response {
+    let result = async {
+        let receipt = with_store(&state, move |s| s.revision_receipt(&id, n)).await?;
+        let disposition = HeaderValue::from_str(&format!(
+            "attachment; filename=\"revision-{n}-receipt.json\""
+        ))
+        .map_err(|_| ApiError::internal("无法设置修订凭证的下载名称"))?;
+        Ok::<_, ApiError>(([(header::CONTENT_DISPOSITION, disposition)], Json(receipt)))
+    }
+    .await;
+    let mut response = result.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// 下载文件名：项目编号、版本和修订号，Excel 回收的修订沿用工程师上传时的文件名。

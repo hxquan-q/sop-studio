@@ -130,6 +130,60 @@ pub struct StoredFile {
     pub size: u32,
 }
 
+/// 只读归档凭证，不是签署，不从当前项目补写历史来源。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RevisionReceipt {
+    pub schema_version: u8,
+    pub project_id: String,
+    pub revision: u32,
+    pub xlsx_sha256: String,
+    pub size: u32,
+    pub created_at: String,
+    pub workbook: ReceiptWorkbook,
+    pub source_binding: ReceiptSourceBinding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ReceiptSourceBinding {
+    /// 此修订没有冻结 BOM 来源版本、CAD 实例或工序图位绑定。
+    NotRecorded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ReceiptWorkbook {
+    /// 归档本身可证实的工作表和 DrawingML 内嵌图片；不是工序或物料绑定。
+    Observed {
+        sheet_names: Vec<String>,
+        embedded_pictures: Vec<ReceiptPicture>,
+    },
+    /// 不支持读取结构或超出凭证读取范围；文件摘要仍已校验。
+    NotInspected,
+}
+
+/// 归档图片的工作表与形状名；有单元格锚点时按 A1 展示，不是项目的当前图位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ReceiptPicture {
+    pub sheet_name: String,
+    pub drawing_name: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_cell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_cell: Option<String>,
+}
+
 /// 两个修订之间的差异。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
