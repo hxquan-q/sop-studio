@@ -41,7 +41,7 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 const WORKBOOK = /\.xlsx$/i;
 
 export function Composer({
-  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
+  ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
   attachmentsDisabled = false, stillActive = () => true,
 }: {
@@ -56,6 +56,8 @@ export function Composer({
   onMode: (mode: ChatMode) => void;
   onModel: (model: ModelRef) => void;
   running: boolean;
+  /** 公开事件确认仍在进行的这一轮；不跨连接或轮次沿用插话意图。 */
+  interruptTarget?: string;
   /** 没有可用的模型服务。 */
   disabled: boolean;
   value: string;
@@ -67,7 +69,7 @@ export function Composer({
   alert?: ReactNode;
   ensureConversation: () => Promise<string>;
   /** 交一条消息，成功后清空输入框。 */
-  onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
+  onSend: (message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) => Promise<boolean>;
   onStop: () => void;
   stopPhase?: ControlPhase;
   restoreRef?: RefObject<((text: string) => boolean) | null>;
@@ -80,6 +82,7 @@ export function Composer({
   const [files, setFiles] = useState<DraftFile[]>([]);
   const [fileAction, setFileAction] = useState<{ id: number; action: FileAction }>();
   const [sending, setSending] = useState(false);
+  const [deliveryNotice, setDeliveryNotice] = useState("");
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const sequence = useRef(0);
@@ -98,6 +101,13 @@ export function Composer({
   const stopFocused = useRef(false);
   // 停止已在执行的轮次时，不让刚完成上传的跟进消息自动排队。
   const stopEpoch = useRef(0);
+  const interruptScope = useRef({ target: interruptTarget, epoch: 0 });
+  useLayoutEffect(() => {
+    const previous = interruptScope.current;
+    if (previous.target !== interruptTarget) {
+      interruptScope.current = { target: interruptTarget, epoch: previous.epoch + 1 };
+    }
+  }, [interruptTarget]);
   useLayoutEffect(() => {
     if (running || !stopFocused.current) return;
     stopFocused.current = false;
@@ -152,8 +162,18 @@ export function Composer({
 
   async function submit(interrupt: boolean) {
     if (actionDisabled || sendingNow.current || fileBusy.current || !inScope()) return;
+    const interruptAt = interruptScope.current;
+    if (interrupt && !interruptAt.target) return;
     const epoch = stopEpoch.current;
-    const allowDelivery = () => inScope() && stopEpoch.current === epoch;
+    const allowDelivery = () => {
+      if (!inScope() || stopEpoch.current !== epoch) return false;
+      if (interrupt && interruptScope.current.epoch !== interruptAt.epoch) {
+        setDeliveryNotice("当前轮次或连接已变化，未立即插话。草稿和附件已保留。");
+        return false;
+      }
+      return true;
+    };
+    setDeliveryNotice("");
     sendingNow.current = true;
     setSending(true);
     let active: DraftFile | undefined;
@@ -180,12 +200,13 @@ export function Composer({
         active = undefined;
       }
       if (!allowDelivery() || (files.length > 0 && !ownsFiles())) return;
-      const sent = await onSend({
+      const message: UserMessage = {
         text: value.trim(),
         mentions: mentionReferences(mentions.filter((entry) => byValue.has(entry))),
         focus: focusOn,
         attachments,
-      }, interrupt);
+      };
+      const sent = interrupt ? await onSend(message, true, allowDelivery) : await onSend(message, false);
       if (!sent || !inScope()) return;
       if (latestValue.current === value) {
         onValue("");
@@ -289,6 +310,10 @@ export function Composer({
     <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
       {ledger}
       {alert}
+      {deliveryNotice && <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/35 px-2.5 py-1.5">
+        <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
+        <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
+      </div>}
       <p role="status" className="sr-only">{fileAction ? fileAction.action === "check" ? "正在检查 XLSX" : fileAction.action === "upload" ? "正在上传附件" : "正在处理工作簿" : ""}</p>
       <InputGroup className="rounded-lg bg-background">
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
@@ -404,7 +429,7 @@ export function Composer({
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon-sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled}
+                  <Button size="icon-sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled || !interruptTarget}
                     className="aria-disabled:opacity-50" onClick={() => void submit(true)}><Zap /></Button>
                 </TooltipTrigger>
                 <TooltipContent>立即插话 · Ctrl+Enter</TooltipContent>

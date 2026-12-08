@@ -28,18 +28,22 @@ function renderComposer(props: Partial<ComponentProps<typeof Composer>> = {}) {
   const ensure = vi.fn(async () => "c1");
   const onValue = vi.fn();
   const onStop = vi.fn();
-  const view = render(
+  const inputRef = { current: null };
+  const element = (extra: Partial<ComponentProps<typeof Composer>> = {}) => (
     <TooltipProvider><Composer mode="dispatch" onMode={() => {}} onModel={() => {}} running={false} disabled={false}
-      value="复核工序" onValue={onValue} inputRef={{ current: null }} ensureConversation={ensure}
-      onSend={onSend} onStop={onStop} {...props} /></TooltipProvider>,
+      interruptTarget={props.running ? "t1" : undefined}
+      value="复核工序" onValue={onValue} inputRef={inputRef} ensureConversation={ensure}
+      onSend={onSend} onStop={onStop} {...props} {...extra} /></TooltipProvider>
   );
+  const view = render(element());
   const drop = (...files: File[]) => {
     const dataTransfer = { types: ["Files"], files };
     const target = view.container.querySelector("[data-slot=composer]")!;
     fireEvent.dragEnter(target, { dataTransfer });
     fireEvent.drop(target, { dataTransfer });
   };
-  return { ...view, drop, ensure, onSend, onValue, onStop };
+  return { ...view, drop, ensure, onSend, onValue, onStop,
+    update: (extra: Partial<ComponentProps<typeof Composer>>) => view.rerender(element(extra)) };
 }
 
 afterEach(cleanup);
@@ -129,7 +133,7 @@ it("IME、自动重复和 Shift+Enter 不提交；排队、插话和停止仍各
   const interrupt = screen.getByRole("button", { name: "立即插话" });
   await waitFor(() => expect(interrupt).toHaveAttribute("aria-disabled", "false"));
   fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), true));
+  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), true, expect.any(Function)));
   fireEvent.click(screen.getByRole("button", { name: "停止本轮" }));
   expect(onStop).toHaveBeenCalledOnce();
 });
@@ -178,4 +182,27 @@ it("停止本轮会截断尚未提交的附件消息，已上传回执仍可手�
     attachments: [receipt(step, "step"), receipt(bom, "bom")],
   }), false));
   expect(uploadAttachment).toHaveBeenCalledTimes(2);
+});
+
+it.each(["下一轮", "连接短暂中断"] as const)("等待上传时%s使原插话意图失效，保留草稿并允许重新选择", async (change) => {
+  const { drop, onSend, onValue, onStop, update } = renderComposer({ running: true });
+  let finish!: (result: Attachment) => void;
+  vi.mocked(uploadAttachment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  drop(step);
+  fireEvent.click(screen.getByRole("button", { name: "立即插话" }));
+  await waitFor(() => expect(uploadAttachment).toHaveBeenCalledOnce());
+  update({ interruptTarget: change === "下一轮" ? "t2" : undefined });
+  if (change === "连接短暂中断") update({ interruptTarget: "t1" });
+  await act(async () => { finish(receipt(step, "retained")); });
+  expect(await screen.findByText(/未立即插话。草稿和附件已保留/)).toBeVisible();
+  expect(screen.getByLabelText("消息")).toHaveValue("复核工序");
+  expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(onValue).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "排队发送" }));
+  await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "复核工序", attachments: [receipt(step, "retained")],
+  }), false));
+  expect(uploadAttachment).toHaveBeenCalledOnce();
 });

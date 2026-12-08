@@ -160,13 +160,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     return creating.current;
   }
 
-  function send(message: UserMessage, interrupt: boolean) {
+  function send(message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) {
     let sent = false;
     return run(async () => {
-      if (!stillActive()) return;
+      if (!stillActive() || stillAllowed?.() === false) return;
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
-      if (!stillActive()) return;
+      if (!stillActive() || stillAllowed?.() === false) return;
       await sendMessage(id, message, mode, model, interrupt);
       sent = true;
     }).then((ok) => ok && sent);
@@ -188,7 +188,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const feedAvailable = !error && transport === "connected";
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
-  const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
+  const runningKey = cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined;
+  const stop = useControlRequest(runningKey);
   const stopping = controlPending(stop.phase);
   const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
@@ -360,7 +361,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <Composer key={session} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
