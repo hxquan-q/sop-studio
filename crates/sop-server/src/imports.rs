@@ -77,10 +77,12 @@ pub(crate) struct NewProject {
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
+    /// 新页面用的版式；公司库只有一个版式时可不填。
+    pub(crate) layout_id: Option<String>,
 }
 
-/// `POST /api/projects/new`。表单字段：`meta`（项目信息 JSON）、可选 `aliases`（别名 JSON），
-/// 文件 `route`、`bom`，以及 `step` 与 `assembly`（SolidCraft 实例清单 JSON）二选一。
+/// `POST /api/projects/new`。表单字段：`meta`（项目信息 JSON）、可选 `aliases`（别名 JSON）、
+/// 可选 `layoutId`，文件 `route`、`bom`，以及 `step` 与 `assembly`（SolidCraft 实例清单 JSON）二选一。
 pub(crate) async fn new_project(
     State(state): State<AppState>,
     multipart: Multipart,
@@ -114,8 +116,13 @@ pub(crate) async fn start(
     let project_id = new.meta.id.clone();
     let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
     let id = project_id.clone();
+    let layout_id = new.layout_id.clone();
     let cache = with_store(state, move |s| {
-        s.check_new_project(&id, &names.each_ref().map(String::as_str))?;
+        s.check_new_project(
+            &id,
+            &names.each_ref().map(String::as_str),
+            layout_id.as_deref(),
+        )?;
         Ok(s.solidcraft_cache())
     })
     .await?;
@@ -257,7 +264,7 @@ fn run(
         return Err("已手动取消".into());
     }
     store
-        .create_project(draft, &sources, step_index)
+        .create_project(draft, &sources, step_index, form.layout_id.as_deref())
         .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
         entry.job.state = ImportState::Done;
@@ -276,12 +283,17 @@ impl Geometry {
 async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<NewProject> {
     let mut meta = None;
     let mut aliases = Vec::new();
+    let mut layout_id = None;
     let mut files: HashMap<String, Upload> = HashMap::new();
     while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
         let name = field.name().unwrap_or_default().to_owned();
         match name.as_str() {
             "meta" => meta = Some(json_field::<ProjectMeta>(field, "项目信息").await?),
             "aliases" => aliases = json_field(field, "别名表").await?,
+            "layoutId" => {
+                let text = field.text().await.map_err(bad_form)?;
+                layout_id = Some(text.trim().to_owned()).filter(|t| !t.is_empty());
+            }
             "route" | "bom" | "step" | "assembly" => {
                 if files.contains_key(&name) {
                     return Err(ApiError::bad_request(format!(
@@ -312,6 +324,7 @@ async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<NewProje
         bom: required("bom")?,
         step: files.remove("step"),
         assembly: files.remove("assembly"),
+        layout_id,
     })
 }
 
@@ -396,129 +409,6 @@ pub(crate) async fn import_library(
     let library = library.ok_or_else(|| ApiError::bad_request("目录内缺少 library.json"))?;
     with_store(&state, move |store| {
         store.import_library(library, templates)
-    })
-    .await
-    .map(Json)
-}
-
-/// `POST /api/library/inspect-workbook`：列出上传成品 SOP `.xlsx` 的工作表名称。
-pub(crate) async fn inspect_workbook(
-    mut multipart: Multipart,
-) -> ApiResult<Json<serde_json::Value>> {
-    let mut bytes = None;
-    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
-        if field.name() == Some("file") {
-            bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec());
-        }
-    }
-    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
-    let book = sop_writer::SourceBook::open(&bytes)
-        .map_err(|e| ApiError::bad_request(format!("工作簿无法打开：{e}")))?;
-    let sheets: Vec<String> = book.sheets().iter().map(|s| s.name.clone()).collect();
-    Ok(Json(serde_json::json!({ "sheets": sheets })))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ShapeCandidateResponse {
-    id: u32,
-    name: String,
-    cell: Option<String>,
-    solid_fill: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TemplateShapeReportResponse {
-    required: Vec<String>,
-    missing: Vec<String>,
-    candidates: Vec<ShapeCandidateResponse>,
-}
-
-/// `POST /api/library/inspect-template-shapes`：检查指定工作表候选形状与版式勾选框登记匹配情况。
-pub(crate) async fn inspect_template_shapes(
-    State(state): State<AppState>,
-    mut multipart: Multipart,
-) -> ApiResult<Json<TemplateShapeReportResponse>> {
-    let mut bytes = None;
-    let mut sheet = String::new();
-    let mut layout_id = String::new();
-    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
-        match field.name() {
-            Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
-            Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
-            Some("layoutId") => layout_id = field.text().await.map_err(bad_form)?.trim().to_owned(),
-            _ => {}
-        }
-    }
-    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
-    if sheet.trim().is_empty() {
-        return Err(ApiError::bad_request("请选择要检查的工作表"));
-    }
-    if layout_id.is_empty() {
-        return Err(ApiError::bad_request("请选择目标版式"));
-    }
-    let report = with_store(&state, move |store| {
-        store.inspect_layout_template_shapes(&layout_id, &sheet, &bytes)
-    })
-    .await?;
-    Ok(Json(TemplateShapeReportResponse {
-        required: report.required,
-        missing: report.missing,
-        candidates: report
-            .candidates
-            .into_iter()
-            .map(|c| ShapeCandidateResponse {
-                id: c.id,
-                name: c.name,
-                cell: c.cell,
-                solid_fill: c.solid_fill,
-            })
-            .collect(),
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ShapeMappingItem {
-    id: u32,
-    target: String,
-}
-
-/// `POST /api/library/extract-template`：从成品 SOP 工作簿抽取母版并写入公司库。
-pub(crate) async fn extract_template(
-    State(state): State<AppState>,
-    mut multipart: Multipart,
-) -> ApiResult<Json<CompanyLibrary>> {
-    let mut bytes = None;
-    let mut sheet = String::new();
-    let mut layout_id = String::new();
-    let mut mapping: Vec<(u32, String)> = Vec::new();
-    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
-        match field.name() {
-            Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
-            Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
-            Some("layoutId") => layout_id = field.text().await.map_err(bad_form)?.trim().to_owned(),
-            Some("mapping") => {
-                let raw = field.text().await.map_err(bad_form)?;
-                if !raw.trim().is_empty() {
-                    let parsed: Vec<ShapeMappingItem> = serde_json::from_str(&raw)
-                        .map_err(|e| ApiError::bad_request(format!("形状映射格式无效：{e}")))?;
-                    mapping = parsed.into_iter().map(|m| (m.id, m.target)).collect();
-                }
-            }
-            _ => {}
-        }
-    }
-    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
-    if sheet.trim().is_empty() {
-        return Err(ApiError::bad_request("请选择要抽取的工作表"));
-    }
-    if layout_id.is_empty() {
-        return Err(ApiError::bad_request("请选择目标版式"));
-    }
-    with_store(&state, move |store| {
-        store.extract_layout_template(&layout_id, &sheet, &bytes, &mapping)
     })
     .await
     .map(Json)

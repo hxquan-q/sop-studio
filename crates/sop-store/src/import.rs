@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rusqlite::params;
@@ -16,10 +15,10 @@ use sop_model::{
     AuditResult, CompanyLibrary, Confirmation, FileDiff, Page, Project, ReviewHistory, Revision,
     Signature, WorkState,
 };
-use tempfile::NamedTempFile;
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError, io_at};
+use crate::layout_draft::{TEMPLATE_SHEET, template_rel};
 use crate::review::{role_key, role_label};
 use crate::store::{
     Store, check_id, safe_rel, save_library, save_pages, save_project, sha256_hex, to_json,
@@ -64,7 +63,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .map_err(|e| StoreError::Invalid(format!("{} 格式有误：{e}", path.display())))
 }
 
-fn empty_library() -> CompanyLibrary {
+pub(crate) fn empty_library() -> CompanyLibrary {
     CompanyLibrary {
         layouts: Vec::new(),
         standards: Vec::new(),
@@ -335,7 +334,8 @@ impl Store {
             .map_err(|e| StoreError::Invalid(format!("检查模板形状失败：{e}")))
     }
 
-    /// 从受控成品 SOP 工作簿的指定工作表抽取母版，并更新公司库对应版式的母版文件。
+    /// 从受控成品 SOP 工作簿的指定工作表抽取母版，存成新的母版文件并改到公司库对应版式上；
+    /// 旧母版文件不动。压到放图区域、又不是勾选框的图片和形状一并去掉。
     /// 只供工程师在界面调用，不向 Agent 暴露。
     pub fn extract_layout_template(
         &mut self,
@@ -344,32 +344,50 @@ impl Store {
         workbook_bytes: &[u8],
         mapping: &[(u32, String)],
     ) -> Result<CompanyLibrary> {
-        let library = self.library()?;
+        let mut library = self.library()?;
         let layout = library
             .layouts
-            .iter()
+            .iter_mut()
             .find(|l| l.id == layout_id)
             .ok_or_else(|| StoreError::NotFound(format!("版式 {layout_id}")))?;
         let book = sop_writer::SourceBook::open(workbook_bytes)
             .map_err(|e| StoreError::Invalid(format!("工作簿无法打开：{e}")))?;
+        let width = layout.map.grid.max_digit_width_px;
+        let preview = sop_writer::sheet_preview(
+            &book,
+            sheet_name,
+            (width > 0).then_some(width),
+            Some(layout.map.print_area.as_str()),
+        )
+        .map_err(|e| StoreError::Invalid(format!("读取工作表失败：{e}")))?;
+        let keep: Vec<u32> = preview
+            .shapes
+            .iter()
+            .filter(|s| {
+                mapping.iter().any(|(id, _)| *id == s.id)
+                    || layout.map.checkboxes.iter().any(|c| c.shape == s.name)
+            })
+            .map(|s| s.id)
+            .collect();
+        let removed = sop_writer::panel_shapes(layout, &keep, &preview);
         let template =
-            sop_writer::extract_template_with_mapping(&book, sheet_name, layout, mapping)
+            sop_writer::extract_template_removing(&book, sheet_name, layout, mapping, &removed)
                 .map_err(|e| StoreError::Invalid(format!("抽取母版失败：{e}")))?;
         let bytes = template
-            .to_package("模板", layout)
+            .to_package(TEMPLATE_SHEET, layout)
             .and_then(|pkg| pkg.to_bytes())
             .map_err(|e| StoreError::Invalid(format!("母版打包失败：{e}")))?;
         sop_writer::Template::open(&bytes)
             .map_err(|e| StoreError::Invalid(format!("母版校验失败：{e}")))?;
+        layout.template_file = template_rel(&layout.id, &bytes);
         let path = self.library_file(&layout.template_file)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
+        let created = self.put_library_file(&layout.template_file, &bytes)?;
+        if let Err(e) = save_library(&self.db, &library) {
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(e);
         }
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
-        tmp.write_all(&bytes).map_err(io_at(tmp.path()))?;
-        tmp.as_file().sync_all().map_err(io_at(tmp.path()))?;
-        tmp.persist(&path).map_err(|e| io_at(&path)(e.error))?;
         Ok(library)
     }
 

@@ -4,6 +4,9 @@ import type { ConfirmRequest } from "../model/ConfirmRequest";
 import type { ErrorBody } from "../model/ErrorBody";
 import type { ImportJob } from "../model/ImportJob";
 import type { IngestRecord } from "../model/IngestRecord";
+import type { LayoutCheck } from "../model/LayoutCheck";
+import type { LayoutDraft } from "../model/LayoutDraft";
+import type { LayoutDraftUpdate } from "../model/LayoutDraftUpdate";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { ProjectMeta } from "../model/ProjectMeta";
@@ -12,9 +15,13 @@ import type { RenderJob } from "../model/RenderJob";
 import type { RenderStatus } from "../model/RenderStatus";
 import type { Revision } from "../model/Revision";
 import type { ReviewState } from "../model/ReviewState";
+import type { SheetPreview } from "../model/SheetPreview";
 import type { Signature } from "../model/Signature";
 import type { SignRequest } from "../model/SignRequest";
+import type { TemplateReplace } from "../model/TemplateReplace";
+import type { TemplateShapes } from "../model/TemplateShapes";
 import type { ViewOrder } from "../model/ViewOrder";
+import type { WorkbookRecognition } from "../model/WorkbookRecognition";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -79,10 +86,11 @@ export async function loadProject(projectId: string, signal?: AbortSignal) {
   return { project, pages, review, ingest, canRender: render.available };
 }
 
-export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }) {
+export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }, layoutId?: string) {
   const body = new FormData();
   body.set("meta", JSON.stringify(meta));
   for (const [field, file] of Object.entries(files)) body.set(field, file);
+  if (layoutId) body.set("layoutId", layoutId);
   return request<ImportJob>("/projects/new", { method: "POST", body });
 }
 
@@ -151,45 +159,63 @@ export function projectFileUrl(projectId: string, path: string) {
   return `/api${projectPath(projectId)}/files/${path.split(/[\\/]/).map(encodeURIComponent).join("/")}`;
 }
 
-export type ShapeCandidate = {
-  id: number;
-  name: string;
-  cell?: string | null;
-  solidFill: boolean;
-};
-
-export type TemplateShapeReport = {
-  required: string[];
-  missing: string[];
-  candidates: ShapeCandidate[];
-};
-
-export function inspectWorkbookSheets(file: File) {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  return request<{ sheets: string[] }>("/library/inspect-workbook", { method: "POST", body: form });
+function workbookForm(file: File) {
+  const body = new FormData();
+  body.set("file", file);
+  return body;
 }
 
-export function inspectTemplateShapes(file: File, sheet: string, layoutId: string) {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  form.append("sheet", sheet);
-  form.append("layoutId", layoutId);
-  return request<TemplateShapeReport>("/library/inspect-template-shapes", { method: "POST", body: form });
+function draftPath(id: string) {
+  return `/library/drafts/${encodeURIComponent(id)}`;
 }
 
-export function extractLibraryTemplate(
-  file: File,
-  sheet: string,
-  layoutId: string,
-  mapping?: { id: number; target: string }[],
-) {
-  const form = new FormData();
-  form.append("file", file, file.name);
-  form.append("sheet", sheet);
-  form.append("layoutId", layoutId);
-  if (mapping && mapping.length > 0) form.append("mapping", JSON.stringify(mapping));
-  return request<CompanyLibrary>("/library/extract-template", { method: "POST", body: form });
+export function recognizeWorkbook(file: File) {
+  return request<WorkbookRecognition>("/library/recognize", { method: "POST", body: workbookForm(file) });
+}
+
+export function createLayoutDraft(file: File) {
+  return request<LayoutDraft>("/library/drafts", { method: "POST", body: workbookForm(file) });
+}
+
+export function getLayoutDraft(id: string, signal?: AbortSignal) {
+  return request<LayoutDraft>(draftPath(id), { signal });
+}
+
+export function saveLayoutDraft(id: string, update: LayoutDraftUpdate) {
+  return request<LayoutDraft>(draftPath(id), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(update),
+  });
+}
+
+export function layoutDraftPreview(id: string, signal?: AbortSignal) {
+  return request<SheetPreview>(`${draftPath(id)}/preview`, { signal });
+}
+
+export function checkLayoutDraft(id: string) {
+  return request<LayoutCheck>(`${draftPath(id)}/check`, { method: "POST" });
+}
+
+export function commitLayoutDraft(id: string, by: string) {
+  return request<CompanyLibrary>(`${draftPath(id)}/commit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ by }),
+  });
+}
+
+export function draftTemplateShapes(id: string, layoutId: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ layoutId });
+  return request<TemplateShapes>(`${draftPath(id)}/template-shapes?${query}`, { signal });
+}
+
+export function replaceTemplate(id: string, replace: TemplateReplace) {
+  return request<CompanyLibrary>(`${draftPath(id)}/replace-template`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(replace),
+  });
 }
 
 export function errorText(error: unknown) {

@@ -72,6 +72,9 @@ enum Command {
         /// 已由 SolidCraft 读出的实例清单 JSON，代替 --step
         #[arg(long, conflicts_with = "step")]
         assembly: Option<PathBuf>,
+        /// 新页面用的版式编号；公司库只有一个版式时可省略
+        #[arg(long)]
+        layout: Option<String>,
     },
     /// 从导出目录导入公司库、项目、工序页、配图和已有修订
     Import {
@@ -255,6 +258,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             step,
             solidcraft,
             assembly,
+            layout,
         } => {
             let mut store = store.open()?;
             let geometry = step
@@ -266,7 +270,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .map(file_name)
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?;
-            store.check_new_project(&id, &names)?;
+            store.check_new_project(&id, &names, layout.as_deref())?;
             let aliases: Vec<Alias> = match aliases {
                 Some(path) => read_json(&path)?,
                 None => Vec::new(),
@@ -291,7 +295,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
                 .map(|(name, path)| SourceFile { name, path })
                 .collect();
             let step_index = step.is_some().then_some(sources.len() - 1);
-            let project = store.create_project(draft, &sources, step_index)?;
+            let project = store.create_project(draft, &sources, step_index, layout.as_deref())?;
             let record = store.ingest_record(&id)?;
             let pending = project
                 .route

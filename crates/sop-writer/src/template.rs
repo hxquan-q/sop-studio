@@ -59,6 +59,8 @@ pub struct SheetEntry {
 pub struct SourceBook {
     pkg: Package,
     sheets: Vec<SheetEntry>,
+    /// 工作表名到打印区域（如 `A1:AD47`）。
+    print_areas: BTreeMap<String, String>,
     shared_raw: Vec<String>,
     shared_text: Vec<String>,
     styles: Vec<u8>,
@@ -102,6 +104,7 @@ impl SourceBook {
             let hidden = el.attr("state").is_some_and(|s| s != "visible");
             sheets.push(SheetEntry { name, part, hidden });
         }
+        let print_areas = print_areas(&wb, &sheets)?;
 
         let (shared_raw, shared_text) = match by_kind("sharedStrings") {
             Some(p) => shared_strings(&pkg.text(&p)?)?,
@@ -114,6 +117,7 @@ impl SourceBook {
         Ok(Self {
             pkg,
             sheets,
+            print_areas,
             shared_raw,
             shared_text,
             styles,
@@ -127,6 +131,21 @@ impl SourceBook {
 
     pub fn sheets(&self) -> &[SheetEntry] {
         &self.sheets
+    }
+
+    /// 工作簿给这张表登记的打印区域，只取第一段，如 `A1:AD47`。
+    pub fn print_area(&self, sheet: &str) -> Option<&str> {
+        self.print_areas.get(sheet).map(String::as_str)
+    }
+
+    /// 样式表原文。
+    pub(crate) fn styles_xml(&self) -> &[u8] {
+        &self.styles
+    }
+
+    /// 工作表部件原文。
+    pub(crate) fn sheet_text(&self, name: &str) -> Result<String> {
+        self.pkg.text(&self.entry(name)?.part)
     }
 
     /// 共享字符串表（已解出的文字）。
@@ -411,15 +430,18 @@ pub fn inspect_template_shapes(
 }
 
 pub fn extract_template(book: &SourceBook, sheet_name: &str, layout: &Layout) -> Result<Template> {
-    extract_template_with_mapping(book, sheet_name, layout, &[])
+    extract_template_removing(book, sheet_name, layout, &[], &[])
 }
 
-/// 从工作表抽取母版；允许工程师显式指定 `(形状ID, 版式登记勾选框名)` 映射，但仍强制执行全部勾选框与纯色填充校验。
-pub fn extract_template_with_mapping(
+/// 同 [`extract_template`]，另外按工程师指定的 `(形状编号, 版式登记的勾选框名)` 给形状改名，
+/// 并删掉编号在 `remove` 里的形状：成品 SOP 的工序图和标注不带 `Panel_`、`Callout_` 前缀时由此去掉。
+/// 勾选框仍要各恰好一个且有纯色填充。
+pub fn extract_template_removing(
     book: &SourceBook,
     sheet_name: &str,
     layout: &Layout,
     mapping: &[(u32, String)],
+    remove: &[u32],
 ) -> Result<Template> {
     let mut t = book.template(sheet_name)?;
     let cells = managed_cells(&layout.map)?;
@@ -440,7 +462,9 @@ pub fn extract_template_with_mapping(
     match t.drawing.as_mut() {
         Some(d) => {
             d.drawing.remove_where(|a| {
-                a.name.starts_with(PANEL_PREFIX) || a.name.starts_with(CALLOUT_PREFIX)
+                a.name.starts_with(PANEL_PREFIX)
+                    || a.name.starts_with(CALLOUT_PREFIX)
+                    || remove.contains(&a.id)
             })?;
             if !mapping.is_empty() {
                 let mut used_ids = BTreeSet::new();
@@ -773,6 +797,46 @@ fn part_bytes(pkg: &Package, name: &str) -> Result<Vec<u8>> {
     pkg.get(name)
         .map(<[u8]>::to_vec)
         .ok_or_else(|| WriteError::MissingPart(name.to_owned()))
+}
+
+/// 工作簿 `definedNames` 里各表的 `_xlnm.Print_Area`，按 `localSheetId` 对到表名。
+fn print_areas(wb: &str, sheets: &[SheetEntry]) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let root = xml::root(wb)?;
+    let Some(inner) = root.inner else {
+        return Ok(out);
+    };
+    let Some(names) = xml::child(wb, inner, "definedNames")? else {
+        return Ok(out);
+    };
+    for el in xml::children(wb, names.inner.clone().unwrap_or(0..0))? {
+        if el.attr("name").as_deref() != Some("_xlnm.Print_Area") {
+            continue;
+        }
+        let Some(sheet) = el
+            .attr("localSheetId")
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|i| sheets.get(i))
+        else {
+            continue;
+        };
+        let raw = xml::unescape(xml::inner_text(wb, &el))?;
+        if let Some(area) = first_area(&raw) {
+            out.insert(sheet.name.clone(), area);
+        }
+    }
+    Ok(out)
+}
+
+/// `'表 1'!$A$1:$AD$47` 或多段 `表!$A$1:$H$12,表!$A$20:$H$30` 的第一段区域。
+fn first_area(raw: &str) -> Option<String> {
+    let rest = match raw.strip_prefix('\'') {
+        Some(quoted) => quoted.find("'!").and_then(|i| quoted.get(i + 2..))?,
+        None => raw.split_once('!').map_or(raw, |(_, r)| r),
+    };
+    let area = rest.split(',').next()?.replace('$', "");
+    cellref::parse_range(&area).ok()?;
+    Some(area)
 }
 
 /// 读出共享字符串表：每个 `si` 的内容原文和文字。

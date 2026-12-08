@@ -1,8 +1,10 @@
-import { Menu, PromptInput, Spinner, type PromptInputActions, type PromptInputMessage, type PromptInputStatus } from "@raystack/apsara";
+import { Button, IconButton, Menu, PromptInput, Spinner, type PromptInputActions, type PromptInputMessage, type PromptInputStatus } from "@raystack/apsara";
 import { ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
-import { uploadAttachment } from "../lib/chat";
+import { createLayoutDraft, recognizeWorkbook, uploadRevision } from "../lib/api";
+import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
+import { navigate } from "../lib/route";
 import type { Attachment } from "../model/Attachment";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
@@ -23,16 +25,20 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
   ask: "问点什么，@ 引用工序、零件或页面",
 };
 
+const WORKBOOK = /\.xlsx$/i;
+
 /** 能用的模型：已保存密钥的服务下的模型。 */
 export function usableModels(settings: ChatSettings | undefined) {
   return (settings?.providers ?? []).filter((p) => p.keySet && p.models.length > 0);
 }
 
 export function Composer({
-  ws, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, ledger, alert,
-  ensureConversation, onSend, onStop, run,
+  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, pickRef, ledger,
+  alert, ensureConversation, onSend, onStop, run,
 }: {
   ws?: Workspace;
+  /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
+  projectId?: string;
   /** 编审页当前打开的对象，发出时随消息交给 Agent，可以去掉。 */
   focus?: Reference;
   settings?: ChatSettings;
@@ -46,6 +52,8 @@ export function Composer({
   value: string;
   onValue: (markup: string) => void;
   actionsRef: RefObject<PromptInputActions | null>;
+  /** 挂上打开文件选择框的函数。 */
+  pickRef?: RefObject<(() => void) | null>;
   ledger?: ReactNode;
   alert?: ReactNode;
   ensureConversation: () => Promise<string>;
@@ -60,6 +68,9 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [dismissed, setDismissed] = useState("");
+  const [workbooks, setWorkbooks] = useState<File[]>([]);
+  const [recognizing, setRecognizing] = useState(0);
+  const [acting, setActing] = useState(false);
   const interrupt = useRef(false);
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -70,6 +81,14 @@ export function Composer({
       mounted.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!pickRef) return;
+    pickRef.current = () => fileInput.current?.click();
+    return () => {
+      pickRef.current = null;
+    };
+  }, [pickRef]);
 
   const focusKey = focus ? JSON.stringify(focus) : "";
   const focusOn = focus && dismissed !== focusKey ? focus : undefined;
@@ -113,9 +132,32 @@ export function Composer({
     setUploading(0);
   }
 
+  /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出（含打不开）的工作簿和其他文件照旧上传。 */
+  async function receive(files: File[]) {
+    const books = files.filter((file) => WORKBOOK.test(file.name));
+    const plain = files.filter((file) => !WORKBOOK.test(file.name));
+    setRecognizing((n) => n + books.length);
+    for (const file of books) {
+      const sop = await recognizeWorkbook(file).then(({ sheets }) => sheets.some((sheet) => sheet.sop), () => false);
+      if (sop) setWorkbooks((list) => [...list, file]);
+      else plain.push(file);
+    }
+    setRecognizing((n) => n - books.length);
+    await upload(plain);
+  }
+
+  const dismiss = (file: File) => setWorkbooks((list) => list.filter((item) => item !== file));
+
+  async function act(file: File, action: () => Promise<void>) {
+    setActing(true);
+    const done = await run(action);
+    setActing(false);
+    if (done) dismiss(file);
+  }
+
   const dragHandlers = {
     onDragEnter: (e: DragEvent) => {
-      if (disabled || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       dragDepth.current += 1;
       setDragging(true);
@@ -132,16 +174,40 @@ export function Composer({
       e.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
-      void upload([...e.dataTransfer.files]);
+      void receive([...e.dataTransfer.files]);
     },
   };
 
-  const header = focusOn || attachments.length > 0 || uploading > 0;
+  const header = focusOn || attachments.length > 0 || uploading > 0 || recognizing > 0;
 
   return (
     <div className="chat-composer-stack" {...dragHandlers}>
       {ledger}
       {alert}
+      {workbooks.map((file, index) => (
+        <div className="chat-banner" role="status" key={`${index}:${file.name}`}>
+          <FileSpreadsheet size={14} strokeWidth={2} />
+          <span>{file.name}</span>
+          <Button size="small" variant="outline" color="neutral" disabled={acting} onClick={() => void act(file, async () => {
+            const draft = await createLayoutDraft(file);
+            navigate({ page: "layout", draftId: draft.id });
+          })}>抽取版式</Button>
+          {projectId !== undefined && (
+            <Button size="small" variant="outline" color="neutral" disabled={acting} onClick={() => void act(file, async () => {
+              const revision = await uploadRevision(projectId, file);
+              announceWrites([]);
+              navigate({ page: "review", revision: revision.number });
+            })}>回传复审</Button>
+          )}
+          <Button size="small" variant="outline" color="neutral" disabled={acting || disabled} onClick={() => {
+            dismiss(file);
+            void upload([file]);
+          }}>作为附件</Button>
+          <IconButton size={1} aria-label={`关闭 ${file.name}`} onClick={() => dismiss(file)}>
+            <X size={12} strokeWidth={2} />
+          </IconButton>
+        </div>
+      ))}
       <div onKeyDownCapture={(e) => {
         if (e.key === "Enter") interrupt.current = running && (e.ctrlKey || e.metaKey);
         else if (e.key === "Escape" && running && !menuOpen) onStop();
@@ -172,6 +238,12 @@ export function Composer({
                   <span className="chat-file-text"><b>{`正在上传 ${uploading} 个文件`}</b></span>
                 </span>
               )}
+              {recognizing > 0 && (
+                <span className="chat-file" data-state="uploading">
+                  <span className="chat-file-icon"><Spinner size={2} aria-hidden="true" /></span>
+                  <span className="chat-file-text"><b>{`正在识别 ${recognizing} 个工作簿`}</b></span>
+                </span>
+              )}
             </PromptInput.Header>
           )}
           <PromptInput.Editor placeholder={placeholder} aria-label="消息" />
@@ -185,7 +257,7 @@ export function Composer({
             <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
               const files = [...(e.currentTarget.files ?? [])];
               e.currentTarget.value = "";
-              void upload(files);
+              void receive(files);
             }} />
             <Menu>
               <Menu.Trigger className="chat-mode" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>

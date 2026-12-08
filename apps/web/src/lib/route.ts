@@ -4,12 +4,14 @@ export type Route =
   | { page: "project" }
   | { page: "operation"; operationId?: string }
   | { page: "review"; revision?: number }
-  | { page: "settings" };
+  | { page: "settings" }
+  | { page: "layout"; draftId: string };
 
 export function parseRoute(hash: string): Route {
   const [page, param] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (page === "operation") return { page: "operation", operationId: param || undefined };
   if (page === "settings") return { page: "settings" };
+  if (page === "layout" && param) return { page: "layout", draftId: param };
   if (page === "review") {
     const revision = Number(param);
     return { page: "review", revision: param && Number.isFinite(revision) ? revision : undefined };
@@ -27,6 +29,8 @@ export function routeHref(route: Route): string {
       return route.revision === undefined ? "#/review" : `#/review/${route.revision}`;
     case "settings":
       return "#/settings";
+    case "layout":
+      return `#/layout/${encodeURIComponent(route.draftId)}`;
   }
 }
 
