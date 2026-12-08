@@ -172,7 +172,10 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
               aria-pressed={attentionOnly} onClick={() => { setAttentionOnly(!attentionOnly); setLimit(PAGE_SIZE); }}>
               只看待核对
             </Button>}
-            <span className="ml-auto text-xs text-muted-foreground">{matches.length} / {files.length} 个文件</span>
+            <span role="status" aria-atomic="true" className="ml-auto text-xs text-muted-foreground">
+              <span aria-hidden="true">{matches.length} / {files.length} 个文件</span>
+              <span className="sr-only">匹配 {matches.length} 个文件，共 {files.length} 个。已显示 {Math.min(matches.length, limit)} 个。</span>
+            </span>
           </div>}
           {matches.length ? (
             <Table aria-label="项目文件">
