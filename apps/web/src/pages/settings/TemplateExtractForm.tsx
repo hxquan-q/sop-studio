@@ -19,6 +19,7 @@ export function TemplateExtractForm({ initialFile }: { initialFile?: File }) {
   const [sheet, setSheet] = useState("");
   const [shapeReport, setShapeReport] = useState<TemplateShapeReport>();
   const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [inspectingShapes, setInspectingShapes] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState("");
@@ -41,23 +42,25 @@ export function TemplateExtractForm({ initialFile }: { initialFile?: File }) {
   }, [initialFile]);
 
   useEffect(() => {
+    setShapeReport(undefined);
+    setMapping({});
     if (!file || !sheet || !layoutId) {
-      setShapeReport(undefined);
-      setMapping({});
+      setInspectingShapes(false);
       return;
     }
     let cancelled = false;
+    setInspectingShapes(true);
     setError("");
     inspectTemplateShapes(file, sheet, layoutId).then(
       (report) => {
         if (cancelled) return;
         setShapeReport(report);
-        setMapping({});
+        setInspectingShapes(false);
       },
       (failure) => {
         if (cancelled) return;
-        setShapeReport(undefined);
         setError(errorText(failure));
+        setInspectingShapes(false);
       },
     );
     return () => {
@@ -161,7 +164,7 @@ export function TemplateExtractForm({ initialFile }: { initialFile?: File }) {
       {error && <p className="flow-error" role="alert">{error}</p>}
       {done && <p className="settings-ok" role="status">{done}</p>}
       <div className="flow-actions">
-        <Button type="submit" size="small" disabled={busy || !file || !sheet || !layoutId || (missing.length > 0 && missingUnmapped)}>
+        <Button type="submit" size="small" disabled={busy || inspectingShapes || !file || !sheet || !layoutId || (missing.length > 0 && missingUnmapped)}>
           {busy && <Spinner size={1} />}{busy ? "正在处理…" : "抽取并更新母版"}
         </Button>
       </div>
