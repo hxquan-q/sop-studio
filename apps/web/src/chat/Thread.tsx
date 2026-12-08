@@ -29,9 +29,10 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, describeArtifact } from "./ArtifactCard";
-import { changedPages, type Block, type Part, type Replay, type TurnView } from "./replay";
+import { changedPages, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { controlPending, useControlRequest } from "./useControlRequest";
+import { blockAnchorId, turnGroups, userMessageId } from "./turnNavigation";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -68,24 +69,15 @@ export function Thread({ ctx }: { ctx: ThreadContext }) {
   );
 }
 
-type Group = { kind: "agent"; key: string; blocks: Block[] } | Extract<Part, { kind: "steer" | "compacted" }>;
-
 function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const live = ctx.feedAvailable && ctx.state.running?.id === turn.id && !ctx.state.stalled;
-  const groups: Group[] = [];
-  for (const part of turn.parts) {
-    const last = groups.at(-1);
-    if (part.kind === "steer" || part.kind === "compacted") groups.push(part);
-    else if (last?.kind === "agent") last.blocks.push(part);
-    else groups.push({ kind: "agent", key: part.key, blocks: [part] });
-  }
-  if (groups.at(-1)?.kind !== "agent") groups.push({ kind: "agent", key: `${turn.id}-tail`, blocks: [] });
+  const groups = turnGroups(turn);
   const tail = groups.length - 1;
   const firstAgent = groups.findIndex((group) => group.kind === "agent");
 
   return (
     <>
-      <UserItem id={`${turn.id}-user`} message={turn.message} ws={ctx.ws} />
+      <UserItem id={userMessageId(turn.id)} message={turn.message} ws={ctx.ws} />
       {groups.map((group, i) => {
         if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ws={ctx.ws} />;
         if (group.kind === "compacted") {
@@ -139,7 +131,7 @@ function turnFooter(turn: TurnView) {
 
 function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: Workspace }) {
   return (
-    <MessageScrollerItem messageId={id} scrollAnchor>
+    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <Message align="end">
         <MessageContent className="items-end">
           {message.focus && (
@@ -180,6 +172,18 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
     else groups.push({ key: block.key, kind, blocks: [block] });
   }
 
+  function renderBlock(block: Block) {
+    const last = isTail && blocks.at(-1) === block;
+    const anchor = blockAnchorId(turn.id, block.key);
+    if (block.kind === "ask") return <BlockView key={block.key} block={block} ctx={ctx} live={live} last={last} turn={turn} />;
+    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} live={live} anchor={anchor} />;
+    return (
+      <div key={block.key} id={anchor} tabIndex={-1} className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
+        <BlockView block={block} ctx={ctx} live={live} last={last} turn={turn} />
+      </div>
+    );
+  }
+
   return groups.map((group) => {
     if (group.kind === "process") {
       return (
@@ -187,7 +191,7 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
           <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-muted-foreground">
             <Activity aria-hidden="true" className="size-3.5 shrink-0" />执行记录
           </div>
-          {group.blocks.map((block) => <BlockView key={block.key} block={block} ctx={ctx} live={live} last={blocks.at(-1) === block} turn={turn} />)}
+          {group.blocks.map(renderBlock)}
         </section>
       );
     }
@@ -198,12 +202,12 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
           <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
             <FileSpreadsheet aria-hidden="true" className="size-3.5" />本轮产物
           </div>
-          {group.blocks.map((block) => <BlockView key={block.key} block={block} ctx={ctx} live={live} last={false} turn={turn} />)}
+          {group.blocks.map(renderBlock)}
         </section>
       );
     }
     const [block] = group.blocks;
-    return block && <BlockView key={block.key} block={block} ctx={ctx} live={live} last={isTail && blocks.at(-1) === block} turn={turn} />;
+    return block && renderBlock(block);
   });
 }
 

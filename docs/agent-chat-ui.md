@@ -183,3 +183,9 @@
 - 已停止/失败的轮次把结果与恢复放在末尾。只提供当前项目与该轮能核验的配图或 Excel 入口；不会拿其他轮次或已撤回的产物当成功结果。
 - 「编辑原请求」只把原文填回同项目的空输入框，不发送、不复制旧附件或结构化引用、不覆盖现有草稿。
 - 本地客户端不从模型、原始错误或工具载荷推测恢复动作。沿用 [shadcn/ui Radix Trace](https://ui.shadcn.com/docs/components/radix/trace) 的执行层和 [Alert](https://ui.shadcn.com/docs/components/radix/alert) 的就地反馈模式，仅组合项目已有部件，不加依赖。
+
+### 长对话目录
+
+「对话目录」搜索本段对话的工程师请求和有事件凭证的位置，优先列出主轮待处理问题、执行中的工具或后台作业与可核验产物。产物必须与当前项目的归档修订摘要或工序图位吻合；从目录先定位对话卡片，而不是绕过现有的打开或下载入口。暂不索引子 Agent 折叠详情。
+
+继续用 [shadcn/ui Message Scroller](https://ui.shadcn.com/docs/components/radix/message-scroller) 的滚动和 [Command](https://ui.shadcn.com/docs/components/radix/command) 的快捷导航，不用自定义 scrollTop 算法。新轮次和插话不抢正在读的历史；在最新消息时仍跟随流式更新。目录或待答快捷入口按精确事件将焦点交回对话；「回到最新」主动恢复跟随，不刷新请求、草稿和附件。

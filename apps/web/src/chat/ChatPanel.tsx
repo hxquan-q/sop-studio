@@ -1,4 +1,4 @@
-import { FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { ArrowDown, FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -25,6 +25,8 @@ import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { waitingQuestion } from "./replay";
+import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator";
+import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
@@ -53,6 +55,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
+  const jump = useRef<TranscriptJump | null>(null);
   const restore = useRef<((text: string) => boolean) | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState("");
   const creating = useRef<Promise<string> | undefined>(undefined);
@@ -213,6 +216,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
           <span className="font-medium text-warning">本轮等待你的答复</span>
           <Button size="xs" variant="outline" onClick={() => {
+            const target = questionDestination(state, questionId);
+            if (target && jump.current?.(target)) return;
             const card = document.getElementById(`ask-${questionId}`);
             card?.scrollIntoView?.({ block: "nearest" });
             card?.focus({ preventScroll: true });
@@ -281,21 +286,22 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     );
   } else {
     body = (
-      <MessageScrollerProvider key={cid} autoScroll>
-        <MessageScroller className="min-h-0 flex-1">
+      <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport aria-label="对话记录">
             <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-3 pt-4 pb-7 @min-[28rem]/agent:px-4">
               <Thread ctx={ctx} />
             </MessageScrollerContent>
           </MessageScrollerViewport>
-          <MessageScrollerButton aria-label="滚到最新" />
+          <MessageScrollerButton aria-label="滚到最新" size="sm" variant="outline" behavior="instant" className="rounded-full shadow-sm">
+            <ArrowDown data-icon="inline-start" />回到最新
+          </MessageScrollerButton>
         </MessageScroller>
-      </MessageScrollerProvider>
     );
   }
 
   return (
     <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
+      <MessageScrollerProvider key={cid} autoScroll>
       <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
         <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
@@ -310,6 +316,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
             : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} />}
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
@@ -328,6 +335,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         </div>
       </header>
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
+      </MessageScrollerProvider>
       {enabled && (
         <div className="shrink-0 border-t bg-card px-3 py-2.5 @min-[28rem]/agent:px-4">
           <div className="mx-auto w-full max-w-3xl">

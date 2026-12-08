@@ -6,6 +6,7 @@ import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { cn } from "@/lib/utils";
 import { formatDuration } from "./labels";
 import type { ToolCall } from "./replay";
+import { toolAnchorId } from "./turnNavigation";
 
 type ToolState = "done" | "running" | "blocked" | "failed" | "unknown";
 const STATES: Record<ToolState, { label: string; tone: WorkbenchTone; icon: LucideIcon }> = {
@@ -25,16 +26,16 @@ function stateOf(call: ToolCall, live: boolean): ToolState {
   return call.outcome.kind === "ok" ? "done" : call.outcome.kind;
 }
 
-export function ToolTrace({ calls, live }: { calls: ToolCall[]; live: boolean }) {
+export function ToolTrace({ calls, live, anchor }: { calls: ToolCall[]; live: boolean; anchor?: string }) {
   if (!calls.length) return null;
   return (
     <Trace className="gap-1">
-      {calls.map((call, index) => <Tool key={`${call.callId}:${index}`} call={call} live={live} />)}
+      {calls.map((call, index) => <Tool key={`${call.callId}:${index}`} call={call} live={live} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
     </Trace>
   );
 }
 
-function Tool({ call, live }: { call: ToolCall; live: boolean }) {
+function Tool({ call, live, id }: { call: ToolCall; live: boolean; id?: string }) {
   const state = stateOf(call, live);
   const { label, tone, icon: StatusIcon } = STATES[state];
   const Icon = state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
@@ -42,7 +43,7 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
     : state === "failed" ? "工具没有完成。不会自动重试。" : undefined;
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
   return (
-    <TraceCollapsible data-state-kind={state}>
+    <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <TraceCollapsibleTrigger className="min-h-7 hover:bg-muted/45">
         <TraceLine status={state === "failed" ? "error" : undefined} className="min-w-0 flex-wrap gap-x-1.5 gap-y-0.5">
           <TraceIcon><Icon className={cn(state === "running" && "text-primary motion-safe:animate-spin")} /></TraceIcon>
