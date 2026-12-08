@@ -41,10 +41,16 @@ const PRIVATE_DIAGNOSTIC: &str = "/private/local-project/engine-stderr sentinel-
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
 
-fn repeated_assembly() -> Value {
+fn repeated_assembly(count: u32) -> Value {
+    let placements: Vec<_> = (0..count)
+        .map(|i| {
+            json!({
+                "id": i + 2, "component":80, "name":format!("Group:{}", i + 1)
+            })
+        })
+        .collect();
     json!([{"components":[
-        {"id":0,"parent":null,"name":"Root","bodies":[],"children":[
-            {"id":2,"component":80,"name":"Group:1"},{"id":3,"component":80,"name":"Group:2"}]},
+        {"id":0,"parent":null,"name":"Root","bodies":[],"children":placements},
         {"id":80,"parent":0,"name":"Group","bodies":[],"children":[
             {"id":6,"component":90,"name":"BR-1200:1"}]},
         {"id":90,"parent":80,"name":"BR-1200","bodies":["Bracket"],"children":[]}
@@ -202,6 +208,10 @@ struct Studio {
 
 impl Studio {
     fn new(native: Option<(&Path, &Path)>, strong: bool) -> Result<Self> {
+        Self::with_repetitions(native, strong, 2)
+    }
+
+    fn with_repetitions(native: Option<(&Path, &Path)>, strong: bool, count: u32) -> Result<Self> {
         let dir = TempDir::new()?;
         let step = dir.path().join("controlled.step");
         let (exe, drawing, tree) = if let Some((exe, source)) = native {
@@ -214,7 +224,7 @@ impl Studio {
             (
                 peer_launcher(dir.path())?,
                 "BR-1200",
-                serde_json::to_vec(&repeated_assembly())?,
+                serde_json::to_vec(&repeated_assembly(count))?,
             )
         };
         let route = dir.path().join("route.csv");
@@ -226,6 +236,7 @@ impl Studio {
         let mut pkg = Package::from_bytes(&sample::bom_xlsx()?)?;
         let part = "xl/worksheets/sheet1.xml";
         let mut sheet = SheetXml::parse(&pkg.text(part)?)?;
+        sheet.set_text(CellRef::parse("E2")?, None, &count.to_string());
         if strong {
             sheet.set_text(CellRef::parse("G1")?, None, "图号");
             sheet.set_text(CellRef::parse("G2")?, None, drawing);
@@ -985,6 +996,77 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
         DraftEnd::ConfirmAfterRestart,
     )
     .await
+}
+
+#[tokio::test]
+async fn one_verified_occurrence_can_render_from_a_large_bom_row() -> Result {
+    let studio = Studio::with_repetitions(None, true, 80)?;
+    studio.recipe(TARGET, 80).await?;
+    let targets = studio.targets(TARGET).await?;
+    let mut detail = order(TARGET, &targets["version"], json!([2]));
+    let rejected = studio.tool("render", detail.clone(), false).await?;
+    assert!(rejected.to_string().contains("40"), "{rejected}");
+    detail["order"]["detailOccurrence"] = json!("81/6");
+    let receipt = studio.tool("render", detail, true).await?;
+    assert_eq!(
+        studio.finish(&receipt["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let targets = studio.targets(TARGET).await?;
+    let entry = &targets["materials"]["items"][0];
+    assert_eq!(entry["status"], "blocked");
+    assert_eq!(entry["detailAvailable"], true);
+    let page = studio
+        .tool(
+            "render_targets",
+            json!({"pageId":TARGET,"detailBomRow":2}),
+            true,
+        )
+        .await?;
+    assert_eq!(page["partNo"], "PART-1");
+    assert_eq!(page["version"], targets["version"]);
+    assert_eq!(page["detail"]["total"], 80);
+    let offset = page["detail"]["nextOffset"]
+        .as_u64()
+        .ok_or("detail query must return a bounded page")?;
+    let second = studio
+        .tool(
+            "render_targets",
+            json!({"pageId":TARGET,"detailBomRow":2,"offset":offset}),
+            true,
+        )
+        .await?;
+    assert_eq!(second["detail"]["offset"], offset);
+    assert_ne!(second["detail"]["items"][0], page["detail"]["items"][0]);
+    let mut wrong = order(TARGET, &targets["version"], json!([2]));
+    wrong["order"]["detailOccurrence"] = json!("999/6");
+    let rejected = studio.tool("render", wrong, false).await?;
+    assert!(rejected.to_string().contains("已核对实例"), "{rejected}");
+    let no_allocation = studio
+        .tool(
+            "render_targets",
+            json!({"pageId":OTHER,"detailBomRow":2}),
+            false,
+        )
+        .await?;
+    assert!(
+        no_allocation.to_string().contains("分料"),
+        "{no_allocation}"
+    );
+    let (_, project) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}"),
+            None,
+            false,
+        )
+        .await?;
+    let project: Value = serde_json::from_slice(&project)?;
+    assert_eq!(
+        project["views"][0]["source"]["recipe"]["selectors"],
+        json!([{"occurrencePath":"81/6","role":"focus"}])
+    );
+    Ok(())
 }
 
 #[tokio::test]

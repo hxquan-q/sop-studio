@@ -78,6 +78,7 @@ pub(crate) struct MaterialTarget<'a> {
     part_no: &'a str,
     name: &'a str,
     status: &'static str,
+    detail_available: bool,
     occurrences: Vec<FocusTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -216,24 +217,56 @@ impl<'a> Targets<'a> {
             .iter()
             .filter(|line| self.quantity(line).is_some())
             .map(|line| {
-                let (occurrences, reason) = match self.candidates(line) {
+                let (occurrences, reason, detail_available) = match self.candidates(line) {
                     Ok(candidates) if candidates.len() <= MAX_FOCUS => (
                         candidates.into_iter().map(|c| target(c, line)).collect(),
                         None,
+                        true,
                     ),
-                    Ok(_) => (Vec::new(), Some("焦点过多，请按工艺意图缩小范围".into())),
-                    Err(error) => (Vec::new(), Some(error.to_string())),
+                    Ok(_) => (Vec::new(), Some("整行焦点超过上限，用 render_targets 的 detailBomRow 查看已核对实例，再指定 detailOccurrence".into()), true),
+                    Err(error) => (Vec::new(), Some(error.to_string()), false),
                 };
                 MaterialTarget {
                     bom_row: line.row,
                     part_no: &line.part_no,
                     name: &line.name,
                     status: if reason.is_none() { "ready" } else { "blocked" },
+                    detail_available,
                     occurrences,
                     reason,
                 }
             })
             .collect()
+    }
+
+    fn bom_line(&self, row: u32) -> Result<&BomLine> {
+        self.record
+            .bom
+            .iter()
+            .find(|line| line.row == row)
+            .ok_or_else(|| StoreError::NotFound(format!("生产 BOM 第 {row} 行")))
+    }
+
+    pub fn detail_targets(&self, row: u32) -> Result<(&BomLine, Vec<FocusTarget>)> {
+        let line = self.bom_line(row)?;
+        let targets = self
+            .candidates(line)?
+            .into_iter()
+            .map(|c| target(c, line))
+            .collect();
+        Ok((line, targets))
+    }
+
+    pub fn for_detail(&self, row: u32, path: &str) -> Result<(FocusTarget, Source)> {
+        let line = self.bom_line(row)?;
+        let candidate = self
+            .candidates(line)?
+            .into_iter()
+            .find(|c| c.occurrence_id == path)
+            .ok_or_else(|| {
+                StoreError::Invalid(format!("实例 {path} 不在本页该 BOM 行的已核对实例中"))
+            })?;
+        Ok((target(candidate, line), line.source.clone()))
     }
 
     pub fn for_rows(&self, rows: &[u32]) -> Result<(Vec<FocusTarget>, Vec<Source>)> {
@@ -244,12 +277,7 @@ impl<'a> Targets<'a> {
             if !seen.insert(*row) {
                 return Err(StoreError::Invalid(format!("BOM 第 {row} 行重复")));
             }
-            let line = self
-                .record
-                .bom
-                .iter()
-                .find(|line| line.row == *row)
-                .ok_or_else(|| StoreError::NotFound(format!("生产 BOM 第 {row} 行")))?;
+            let line = self.bom_line(*row)?;
             for candidate in self.candidates(line)? {
                 if focus.len() == MAX_FOCUS {
                     return Err(StoreError::Invalid(format!(

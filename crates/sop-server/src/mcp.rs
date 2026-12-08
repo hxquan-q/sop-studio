@@ -394,7 +394,8 @@ fn input_schema(name: &str) -> Value {
             &["commentId", "text"],
         ),
         "render_targets" => object(
-            json!({"pageId": text("工序页编号"), "offset": offset, "slotOffset": offset}),
+            json!({"pageId": text("工序页编号"), "offset": offset, "slotOffset": offset,
+                "detailBomRow": {"type":"integer", "minimum":1, "description":"只翻看本页这条 BOM 行的已核对实例；offset 是实例偏移"}}),
             &["pageId"],
         ),
         "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
@@ -1065,6 +1066,7 @@ struct AgentViewOrder {
 #[serde(rename_all = "camelCase")]
 struct RenderTargetsArgs {
     page_id: String,
+    detail_bom_row: Option<u32>,
     #[serde(default)]
     offset: usize,
     #[serde(default)]
@@ -1311,15 +1313,13 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         let mut sources = if bom_rows.is_empty() {
             targets.for_paths(&order.focus)?
         } else {
-            let (mut focus, sources) = targets.for_rows(&bom_rows)?;
-            if let Some(path) = &detail_occurrence {
-                focus.retain(|target| target.occurrence == *path);
-                if focus.is_empty() {
-                    return Err(StoreError::Invalid(format!(
-                        "实例 {path} 不在本页该 BOM 行的已核对实例中"
-                    )));
-                }
-            }
+            let (focus, sources) =
+                if let (Some(path), [row]) = (&detail_occurrence, bom_rows.as_slice()) {
+                    let (focus, source) = targets.for_detail(*row, path)?;
+                    (vec![focus], vec![source])
+                } else {
+                    targets.for_rows(&bom_rows)?
+                };
             order.focus = focus;
             sources
         };
@@ -1830,21 +1830,39 @@ fn run(
             let pid = ctx.project()?;
             let current = store.versioned_page(pid, &a.page_id)?;
             let page = &current.page;
-            let slots = render_targets::slots(store, page)?
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()?;
             let record = require_ingest(store, pid)?;
-            let materials = Targets::new(page, &record)
-                .list()
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()?;
+            let targets = Targets::new(page, &record);
             let step_available = match store.step_source(pid) {
                 Ok(_) => true,
                 Err(StoreError::NotFound(_)) => false,
                 Err(e) => return Err(e),
             };
+            if let Some(row) = a.detail_bom_row {
+                let (line, detail) = targets.detail_targets(row)?;
+                let items = detail
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<_, _>>()?;
+                return Ok(Output::json(json!({
+                    "pageId": page.id,
+                    "operationId": page.operation_id,
+                    "version": current.version,
+                    "stepAvailable": step_available,
+                    "bomRow": line.row,
+                    "partNo": line.part_no,
+                    "name": line.name,
+                    "detail": chunk_with_budget(items, a.offset, 800),
+                })));
+            }
+            let slots = render_targets::slots(store, page)?
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            let materials = targets
+                .list()
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
             Ok(Output::json(json!({
                 "pageId": page.id,
                 "operationId": page.operation_id,
