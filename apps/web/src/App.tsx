@@ -219,11 +219,11 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} projectName={project.name} comments={comments}
-                  onSign={workLocked ? undefined : (number, role) => {
+                  onSign={workLocked ? undefined : (number, role, invoker) => {
                     const revision = review.history.revisions.find((item) => item.number === number);
-                    if (revision) setDecision({ kind: "sign", revision, role });
+                    if (revision) setDecision({ kind: "sign", revision, role, invoker });
                   }}
-                  onConfirm={workLocked ? undefined : (revision) => setDecision({ kind: "confirm", revision })}
+                  onConfirm={workLocked ? undefined : (revision, invoker) => setDecision({ kind: "confirm", revision, invoker })}
                   fileUrl={(item) => revisionUrl(projectId, item.number)}
                   updateActions={viewedRevision === latest && review.history.audits.some((a) =>
                     a.revision === latest && a.findings.some(isDraftFinding)) && (

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
@@ -9,9 +9,12 @@ import { signRoleLabels } from "../lib/labels";
 import type { Revision } from "../model/Revision";
 import type { SignRole } from "../model/SignRole";
 
-export type RevisionAction =
+export type DecisionInvoker = () => HTMLButtonElement | null;
+
+export type RevisionAction = (
   | { kind: "confirm"; revision: Revision }
-  | { kind: "sign"; revision: Revision; role: SignRole };
+  | { kind: "sign"; revision: Revision; role: SignRole }
+) & { invoker?: DecisionInvoker };
 
 export function RevisionDecision({ projectId, action, close, onSaved }: {
   projectId: string;
@@ -25,10 +28,14 @@ export function RevisionDecision({ projectId, action, close, onSaved }: {
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
+  const submitting = useRef(false);
+  const submitButton = useRef<HTMLButtonElement>(null);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !name.trim()) return;
+    if (submitting.current || !name.trim()) return;
+    submitting.current = true;
+    submitButton.current?.focus();
     setBusy(true);
     setError("");
     try {
@@ -42,12 +49,21 @@ export function RevisionDecision({ projectId, action, close, onSaved }: {
     } catch (failure) {
       setError(errorText(failure));
       setBusy(false);
+    } finally {
+      submitting.current = false;
     }
   }
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
-      <DialogContent showCloseButton={false} aria-describedby={undefined}>
+    <Dialog open onOpenChange={(open) => { if (!open && !submitting.current) close(); }}>
+      <DialogContent showCloseButton={false} aria-describedby={undefined}
+        onCloseAutoFocus={(event) => {
+          const target = action.invoker?.();
+          if (!target?.isConnected || target.disabled || target.closest("[inert]")) return;
+          if (document.activeElement !== document.body && document.activeElement !== target) return;
+          event.preventDefault();
+          target.focus();
+        }}>
         <DialogHeader>
           <DialogTitle>修订 {revision.number} · {isConfirmation ? "确认改动" : `${signRoleLabels[action.role]}署名`}</DialogTitle>
         </DialogHeader>
@@ -66,7 +82,7 @@ export function RevisionDecision({ projectId, action, close, onSaved }: {
             {error && <p className="text-destructive wrap-anywhere" role="alert">{error}</p>}
           </FieldSet>
           <DialogFooter>
-            <Button type="submit" disabled={busy || !name.trim()}>
+            <Button ref={submitButton} type="submit" disabled={!name.trim()} aria-disabled={busy || undefined}>
               {busy ? "正在提交…" : isConfirmation ? "确认此修订" : "确认署名"}
             </Button>
             <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>

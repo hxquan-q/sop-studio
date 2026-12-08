@@ -10,7 +10,7 @@ import { fixtureUrl } from "../data/fixtures";
 import { routeHref } from "../lib/route";
 import { ProjectComments } from "./operation/CommentSection";
 import { isDraftFinding } from "./operation/drafts";
-import { ReviewDetails, type SignHandler } from "./review/ReviewDetails";
+import { ReviewDetails, type ConfirmHandler, type SignHandler } from "./review/ReviewDetails";
 import { WorkbookRevision } from "./review/WorkbookRevision";
 
 type ReviewPageProps = {
@@ -18,7 +18,7 @@ type ReviewPageProps = {
   pages: Page[];
   revision?: number;
   onSign?: SignHandler;
-  onConfirm?: (revision: Revision) => void;
+  onConfirm?: ConfirmHandler;
   fileUrl?: (revision: Revision) => string;
   actions?: ReactNode;
   emptyAction?: ReactNode;
