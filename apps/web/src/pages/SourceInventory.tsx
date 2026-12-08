@@ -1,11 +1,12 @@
-import { Box, Check, ChevronDown, File, ListOrdered, Search, Table2 } from "lucide-react";
+import { Box, ChevronDown, File, ListOrdered, Search, Table2 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel,
+  DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { fileRole, isOutput, requiredSources, roleLabels, sourceStatus, type SourceStatus } from "@/lib/folder";
@@ -26,34 +27,60 @@ const SOURCE_STATUS: Record<SourceStatus, [string, "success" | "warning" | "info
   unlisted: ["未列出", "neutral"],
 };
 
-function FileRoleMenu({ file, disabled, assign }: { file: FolderFile; disabled: boolean; assign: FolderView["assign"] }) {
+function FileRoleMenu({ file, disabled, assign, restoreListFocus }: {
+  file: FolderFile;
+  disabled: boolean;
+  assign: (path: string, role: FileRole | null, origin: HTMLButtonElement | null) => void;
+  restoreListFocus: () => void;
+}) {
+  const description = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
   const role = fileRole(file);
   const ambiguous = !file.assigned && file.recognized.length > 1;
+  const label = ambiguous ? "待指认" : role ? roleLabels[role] : "未识别";
+  const origin = file.assigned ? "（手动指认）" : role ? "（内容识别）" : "";
+
+  useLayoutEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
+
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="outline" disabled={disabled} aria-label={`指定 ${file.path} 的用途`}>
-          {ambiguous ? "待指认" : role ? roleLabels[role] : "未识别"}
-          <ChevronDown data-icon="inline-end" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-40">
-        <DropdownMenuLabel>用作</DropdownMenuLabel>
-        <DropdownMenuGroup>
-          {ASSIGNABLE.map((candidate) => (
-            <DropdownMenuItem key={candidate} onSelect={() => assign(file.path, candidate)}>
-              {roleLabels[candidate]}{role === candidate && <Check className="ml-auto" />}
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuGroup>
-        {file.assigned && <>
-          <DropdownMenuSeparator />
-          <DropdownMenuGroup>
-            <DropdownMenuItem onSelect={() => assign(file.path, null)}>按内容识别</DropdownMenuItem>
-          </DropdownMenuGroup>
-        </>}
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <>
+      <span id={description} className="sr-only">当前用途：{label}{origin}</span>
+      <DropdownMenu open={open && !disabled} onOpenChange={(next) => { if (!next || !disabled) setOpen(next); }}>
+        <DropdownMenuTrigger asChild>
+          <Button ref={trigger} size="sm" variant="outline" aria-disabled={disabled || undefined} className="aria-disabled:opacity-50"
+            aria-label={`指定 ${file.path} 的用途`} aria-describedby={description}>
+            {label}<ChevronDown data-icon="inline-end" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-40" onCloseAutoFocus={(event) => {
+          if (!trigger.current?.isConnected && document.activeElement === document.body) {
+            event.preventDefault();
+            restoreListFocus();
+          }
+        }}>
+          <DropdownMenuLabel>用作</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={role ?? ""} aria-label="文件用途">
+            {ASSIGNABLE.map((candidate) => (
+              <DropdownMenuRadioItem key={candidate} value={candidate}
+                onSelect={() => { if (!disabled) assign(file.path, candidate, trigger.current); }}>
+                {roleLabels[candidate]}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+          {file.assigned && <>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuItem onSelect={() => { if (!disabled) assign(file.path, null, trigger.current); }}>
+                清除手动指认
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </>}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
   );
 }
 
@@ -69,6 +96,7 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
   const searchInput = useRef<HTMLInputElement>(null);
   const disclosure = useRef<HTMLButtonElement>(null);
   const focusSearch = useRef(false);
+  const lastRoleTrigger = useRef<HTMLButtonElement | null>(null);
   const files = state.files.filter((file) => !isOutput(state, file));
   const waiting = state.import.kind === "waiting" ? state.import : undefined;
   const [open, setOpen] = useState(Boolean(waiting?.duplicated.length || waiting?.ambiguous.length));
@@ -98,6 +126,13 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
     if (!focusSearch.current) return;
     focusSearch.current = false;
     focusFilter();
+  });
+
+  useLayoutEffect(() => {
+    if (!lastRoleTrigger.current || lastRoleTrigger.current.isConnected) return;
+    lastRoleTrigger.current = null;
+    // 保存后文件可能不再符合当前类别。只修复焦点落到页面主体，不抢走主动移走的焦点。
+    if (document.activeElement === document.body) focusFilter();
   });
 
   useLayoutEffect(() => {
@@ -202,7 +237,11 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
                         {waiting?.duplicated.some((role) => fileRole(file) === role) && <WorkbenchStatus tone="warning">用途重复</WorkbenchStatus>}
                       </div>
                     </TableCell>
-                    <TableCell><FileRoleMenu file={file} assign={folder.assign} disabled={locked} /></TableCell>
+                    <TableCell><FileRoleMenu file={file} disabled={locked} restoreListFocus={focusFilter}
+                      assign={(path, role, origin) => {
+                        lastRoleTrigger.current = origin;
+                        folder.assign(path, role);
+                      }} /></TableCell>
                   </TableRow>
                 ))}
               </TableBody>
