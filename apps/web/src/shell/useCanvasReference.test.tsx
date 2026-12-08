@@ -7,8 +7,8 @@ const destination = { page: "operation", operationId: "op", pageId: "second" } a
 const route = { page: "project" } as const;
 const href = "/?project=one#/operation/op/second";
 
-function Harness({ shown = route, visible = true, projectId = "one", stillCurrent = () => true, withTarget = true }: {
-  shown?: Route; visible?: boolean; projectId?: string; stillCurrent?: () => boolean; withTarget?: boolean;
+function Harness({ shown = route, visible = true, projectId = "one", stillCurrent = () => true, withTarget = true, paperHidden = false }: {
+  shown?: Route; visible?: boolean; projectId?: string; stillCurrent?: () => boolean; withTarget?: boolean; paperHidden?: boolean;
 }) {
   const { canvas, requestReference } = useCanvasReference(shown, projectId, visible);
   return <>
@@ -20,7 +20,12 @@ function Harness({ shown = route, visible = true, projectId = "one", stillCurren
     <button>留在对话</button>
     <section ref={canvas} hidden={!visible}>
       <article tabIndex={-1} aria-label="同名首页" data-canvas-focus="page:first" />
-      {withTarget && <article tabIndex={-1} aria-label="确切续页" data-canvas-focus="page:second" />}
+      {withTarget && <>
+        <nav data-slot="sheet-navigation" aria-label="工作表">
+          <a href={href} aria-current="page" data-canvas-focus="sheet:second">续页</a>
+        </nav>
+        <article hidden={paperHidden} tabIndex={-1} aria-label="确切续页" data-canvas-focus="page:second" />
+      </>}
     </section>
   </>;
 }
@@ -77,4 +82,20 @@ it("没有显式引用，或所指续页不再存在，均不跳到相似对象"
   fireEvent.click(origin);
   rerender(<Harness shown={destination} />);
   expect(origin).toHaveFocus();
+});
+
+it("纸面被检查器遮住时只聚焦确切当前页，并仅横向滚动工作表条", () => {
+  const { rerender } = render(<Harness paperHidden />);
+  const origin = screen.getByRole("link", { name: "打开引用" });
+  const strip = screen.getByRole("navigation", { name: "工作表" });
+  const sheet = screen.getByRole("link", { name: "续页" });
+  const scrolled = vi.fn();
+  Object.defineProperty(strip, "scrollBy", { value: scrolled });
+  vi.spyOn(strip, "getBoundingClientRect").mockReturnValue({ left: 20, right: 300, width: 280 } as DOMRect);
+  vi.spyOn(sheet, "getBoundingClientRect").mockReturnValue({ left: 420, right: 500, width: 80 } as DOMRect);
+  origin.focus();
+  fireEvent.click(origin);
+  rerender(<Harness shown={destination} paperHidden />);
+  expect(sheet).toHaveFocus();
+  expect(scrolled).toHaveBeenCalledExactlyOnceWith({ left: 200, behavior: "instant" });
 });

@@ -4,6 +4,16 @@ import { routeHref, selectedProjectId, type Route } from "../lib/route";
 
 type Request = SentReferenceVisit & { stillCurrent: () => boolean; href: string };
 
+function showCurrentSheet(tab: HTMLElement) {
+  const strip = tab.closest<HTMLElement>('[data-slot="sheet-navigation"]');
+  if (!strip) return;
+  const item = tab.getBoundingClientRect();
+  const area = strip.getBoundingClientRect();
+  const left = item.width >= area.width || item.left < area.left ? item.left - area.left
+    : item.right > area.right ? item.right - area.right : 0;
+  if (left) strip.scrollBy?.({ left, behavior: "instant" });
+}
+
 export function useCanvasReference(route: Route, projectId: string | undefined, visible: boolean) {
   const canvas = useRef<HTMLElement>(null);
   const pending = useRef<Request | null>(null);
@@ -48,12 +58,21 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
     }
     if (!visible || projectId !== request.projectId || routeHref(route) !== request.href) return;
     const { pageId, operationId } = request.destination;
-    const key = pageId === undefined ? `operation:${operationId}` : `page:${pageId}`;
-    const element = Array.from(canvas.current?.querySelectorAll<HTMLElement>("[data-canvas-focus]") ?? [])
-      .find((target) => target.dataset.canvasFocus === key);
+    const anchors = Array.from(canvas.current?.querySelectorAll<HTMLElement>("[data-canvas-focus]") ?? []);
+    const locate = (key: string) => anchors.find((target) => target.dataset.canvasFocus === key);
+    const paper = locate(pageId === undefined ? `operation:${operationId}` : `page:${pageId}`);
+    const sheetTab = pageId === undefined ? undefined : locate(`sheet:${pageId}`);
     pending.current = null;
-    element?.focus({ preventScroll: true });
-    if (element && document.activeElement === element) element.scrollIntoView?.({ block: "start", inline: "nearest" });
+    if (sheetTab) showCurrentSheet(sheetTab);
+    if (paper && !paper.closest("[hidden]") && paper.checkVisibility?.() !== false) {
+      paper.focus({ preventScroll: true });
+      if (document.activeElement === paper) {
+        paper.scrollIntoView?.({ block: "start", inline: "nearest" });
+        return;
+      }
+    }
+    // 窄画布里的检查器可遮住纸面，但同一张表的入口仍在。不关闭任何编辑器。
+    sheetTab?.focus({ preventScroll: true });
   }, [route, visible, projectId, serial]);
 
   return { canvas, requestReference };
