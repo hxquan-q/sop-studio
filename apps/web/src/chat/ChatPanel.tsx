@@ -192,7 +192,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
     canRecover,
     stopping,
     onStop,

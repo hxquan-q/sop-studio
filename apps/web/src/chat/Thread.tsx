@@ -32,6 +32,8 @@ import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, ty
 import { ArtifactCard, describeArtifact } from "./ArtifactCard";
 import { changedPages, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
+import { SentReferences } from "./SentReferences";
+import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { blockAnchorId, turnGroups, userMessageId } from "./turnNavigation";
 
@@ -40,6 +42,8 @@ export type ThreadContext = {
   ws?: Workspace;
   cid?: string;
   conversationProject?: string;
+  conversationLoaded?: boolean;
+  activeProjectId?: string;
   state: Replay;
   feedAvailable: boolean;
   turns: Turn[];
@@ -81,9 +85,9 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
 
   return (
     <>
-      <UserItem id={userMessageId(turn.id)} message={turn.message} ws={ctx.ws} />
+      <UserItem id={userMessageId(turn.id)} message={turn.message} ctx={ctx} />
       {groups.map((group, i) => {
-        if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ws={ctx.ws} />;
+        if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ctx={ctx} />;
         if (group.kind === "compacted") {
           return (
             <MessageScrollerItem key={group.key} messageId={group.key}>
@@ -137,14 +141,16 @@ function turnFooter(turn: TurnView) {
   return parts.join(" · ");
 }
 
-function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: Workspace }) {
+function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx: ThreadContext }) {
+  const references = sentReferenceEvidence(message.mentions ?? [], { workspace: ctx.ws, owner: ctx.conversationProject, activeProjectId: ctx.activeProjectId,
+    conversationLoaded: Boolean(ctx.conversationLoaded && ctx.cid) });
   return (
     <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <Message align="end">
         <MessageContent className="items-end">
           {message.focus && (
             <MessageHeader className="gap-1 px-0 font-normal">
-              <FileText className="size-3" />{focusLabel(ws, message.focus)}
+              <FileText className="size-3" />{focusLabel(ctx.ws, message.focus)}
             </MessageHeader>
           )}
           {message.attachments.map((file) => (
@@ -159,6 +165,7 @@ function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: 
           <Bubble variant="muted" align="end">
             <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>
+          <SentReferences entries={references} navigate={ctx.onNavigate} />
         </MessageContent>
       </Message>
     </MessageScrollerItem>
