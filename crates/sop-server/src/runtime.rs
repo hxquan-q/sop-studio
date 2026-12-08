@@ -1619,6 +1619,9 @@ mod tests {
             Driver::clean_error_message(raw),
             "prompt executor failed: connection refused"
         );
-        assert_eq!(Driver::clean_error_message("  single error  "), "single error");
+        assert_eq!(
+            Driver::clean_error_message("  single error  "),
+            "single error"
+        );
     }
 }

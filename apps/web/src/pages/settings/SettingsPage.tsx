@@ -169,7 +169,7 @@ function Settings({ initial }: { initial: ChatSettings }) {
   );
 }
 
-function TemplateExtractSection() {
+export function TemplateExtractSection() {
   const [library, setLibrary] = useState<CompanyLibrary>();
   const [layoutId, setLayoutId] = useState("");
   const [file, setFile] = useState<File>();
@@ -296,7 +296,10 @@ function TemplateExtractSection() {
                   {target}
                   <select
                     value={mapping[target] ?? ""}
-                    onChange={(e) => setMapping((prev) => ({ ...prev, [target]: e.currentTarget.value }))}
+                    onChange={(e) => {
+                      const id = e.currentTarget.value;
+                      setMapping((prev) => ({ ...prev, [target]: id }));
+                    }}
                   >
                     <option value="">选择候选形状…</option>
                     {candidates.map((c) => (

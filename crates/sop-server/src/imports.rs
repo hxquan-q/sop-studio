@@ -447,9 +447,7 @@ pub(crate) async fn inspect_template_shapes(
         match field.name() {
             Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
             Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
-            Some("layoutId") => {
-                layout_id = field.text().await.map_err(bad_form)?.trim().to_owned()
-            }
+            Some("layoutId") => layout_id = field.text().await.map_err(bad_form)?.trim().to_owned(),
             _ => {}
         }
     }
@@ -500,9 +498,7 @@ pub(crate) async fn extract_template(
         match field.name() {
             Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
             Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
-            Some("layoutId") => {
-                layout_id = field.text().await.map_err(bad_form)?.trim().to_owned()
-            }
+            Some("layoutId") => layout_id = field.text().await.map_err(bad_form)?.trim().to_owned(),
             Some("mapping") => {
                 let raw = field.text().await.map_err(bad_form)?;
                 if !raw.trim().is_empty() {
@@ -626,7 +622,8 @@ mod tests {
         }
 
         // 1. Cancel running -> Cancelled
-        let (cancelled, token) = cancel_in_map(&jobs, "import-1").expect("running job should cancel");
+        let (cancelled, token) =
+            cancel_in_map(&jobs, "import-1").expect("running job should cancel");
         assert_eq!(cancelled.state, ImportState::Cancelled);
         token.cancel();
         assert!(token.is_cancelled());

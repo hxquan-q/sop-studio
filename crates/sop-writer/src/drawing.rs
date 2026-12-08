@@ -366,13 +366,10 @@ fn first_name(text: &str, anchor: &Element) -> Option<String> {
 
 fn extract_tag_u32(xml_slice: &str, local: &str) -> Option<u32> {
     let open = format!(":{local}>");
-    let start = xml_slice
-        .find(&open)
-        .map(|i| i + open.len())
-        .or_else(|| {
-            let plain = format!("<{local}>");
-            xml_slice.find(&plain).map(|i| i + plain.len())
-        })?;
+    let start = xml_slice.find(&open).map(|i| i + open.len()).or_else(|| {
+        let plain = format!("<{local}>");
+        xml_slice.find(&plain).map(|i| i + plain.len())
+    })?;
     let rest = &xml_slice[start..];
     let end = rest.find('<')?;
     rest[..end].trim().parse().ok()

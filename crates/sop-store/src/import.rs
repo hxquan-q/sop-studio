@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rusqlite::params;
@@ -15,6 +16,7 @@ use sop_model::{
     AuditResult, CompanyLibrary, Confirmation, FileDiff, Page, Project, ReviewHistory, Revision,
     Signature, WorkState,
 };
+use tempfile::NamedTempFile;
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError, io_at};
@@ -363,7 +365,11 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_at(parent))?;
         }
-        fs::write(&path, &bytes).map_err(io_at(&path))?;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+        tmp.write_all(&bytes).map_err(io_at(tmp.path()))?;
+        tmp.as_file().sync_all().map_err(io_at(tmp.path()))?;
+        tmp.persist(&path).map_err(|e| io_at(&path)(e.error))?;
         Ok(library)
     }
 

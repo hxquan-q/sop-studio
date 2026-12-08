@@ -1116,7 +1116,9 @@ impl Store {
         let old_materials = page.materials.clone();
         if let Some(true) = draft.no_new_material {
             if draft.materials.as_ref().is_some_and(|m| !m.is_empty()) {
-                return Err(StoreError::Invalid("无新增投料工序不能再分配直接用料".into()));
+                return Err(StoreError::Invalid(
+                    "无新增投料工序不能再分配直接用料".into(),
+                ));
             }
             project.route[op_index].no_new_material = true;
             page.materials.clear();

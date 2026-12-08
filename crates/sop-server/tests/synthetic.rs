@@ -459,7 +459,11 @@ async fn new_project_runs_as_job() -> TestResult {
             .body(Body::empty())?,
     )
     .await?;
-    assert_eq!(cancel_done.status, StatusCode::CONFLICT, "已完成导入不能取消");
+    assert_eq!(
+        cancel_done.status,
+        StatusCode::CONFLICT,
+        "已完成导入不能取消"
+    );
     let cancel_missing = send(
         &app,
         Request::builder()
@@ -548,7 +552,11 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     };
 
     // 1. 启动慢速 STEP 导入并等待 SolidCraft 子进程真正运行起来。
-    let accepted = send(&app, form(NEW, &step_parts("cancel-slow-1", b"ISO-10303-21;SLOW")?)?).await?;
+    let accepted = send(
+        &app,
+        form(NEW, &step_parts("cancel-slow-1", b"ISO-10303-21;SLOW")?)?,
+    )
+    .await?;
     assert_eq!(accepted.status, StatusCode::ACCEPTED);
     let slow_job = accepted.json()?["id"]
         .as_str()
@@ -614,7 +622,11 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     );
 
     // 5. 后续新导入仍可正常完成。
-    let next = send(&app, form(NEW, &step_parts("after-cancel-2", b"ISO-10303-21;FAST")?)?).await?;
+    let next = send(
+        &app,
+        form(NEW, &step_parts("after-cancel-2", b"ISO-10303-21;FAST")?)?,
+    )
+    .await?;
     assert_eq!(next.status, StatusCode::ACCEPTED);
     let fast_job = next.json()?["id"].as_str().ok_or("没有作业号")?.to_owned();
     let mut state = Value::Null;
@@ -630,7 +642,9 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     }
     assert_eq!(state["kind"], "done", "{state}");
     assert_eq!(
-        send(&app, get("/api/projects/after-cancel-2")?).await?.status,
+        send(&app, get("/api/projects/after-cancel-2")?)
+            .await?
+            .status,
         StatusCode::OK
     );
     Ok(())
@@ -892,7 +906,10 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         "generate",
         "ask",
     ] {
-        assert!(!names.iter().any(|n| n == forbidden), "复核子 Agent 不应可见 {forbidden}");
+        assert!(
+            !names.iter().any(|n| n == forbidden),
+            "复核子 Agent 不应可见 {forbidden}"
+        );
         let refused = reviewer.blocked(forbidden, json!({})).await?;
         assert!(refused.contains("没有工具"), "{forbidden}: {refused}");
     }

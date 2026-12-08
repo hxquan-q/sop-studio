@@ -24,12 +24,7 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const WHITE_MODEL: &str = "#ECEFF3";
 /// 焦点件调色板：同类零件同色，多类零件自动区分颜色，便于工位按图号辨认。
 const FOCUS_PALETTE: &[&str] = &[
-    "#E8590C",
-    "#D97706",
-    "#16A34A",
-    "#2563EB",
-    "#9333EA",
-    "#DC2626",
+    "#E8590C", "#D97706", "#16A34A", "#2563EB", "#9333EA", "#DC2626",
 ];
 /// 局部视图的默认视角：偏高俯角便于看清腔内安装位。
 const DEFAULT_YAW: f64 = 0.52;
