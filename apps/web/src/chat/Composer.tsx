@@ -62,7 +62,7 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [dismissed, setDismissed] = useState("");
-  const [pendingWorkbook, setPendingWorkbook] = useState<File>();
+  const [pendingWorkbooks, setPendingWorkbooks] = useState<File[]>([]);
   const interrupt = useRef(false);
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -119,7 +119,7 @@ export function Composer({
   function receive(files: File[]) {
     const only = files[0];
     if (files.length === 1 && only && onTemplateFile && only.name.toLowerCase().endsWith(".xlsx")) {
-      setPendingWorkbook(only);
+      setPendingWorkbooks((list) => [...list, only]);
       return;
     }
     void upload(files);
@@ -149,6 +149,7 @@ export function Composer({
   };
 
   const header = focusOn || attachments.length > 0 || uploading > 0;
+  const pendingWorkbook = pendingWorkbooks[0];
 
   return (
     <div className="chat-composer-stack" {...dragHandlers}>
@@ -158,15 +159,15 @@ export function Composer({
           <span>{pendingWorkbook.name}</span>
           <button type="button" onClick={() => {
             const file = pendingWorkbook;
-            setPendingWorkbook(undefined);
+            setPendingWorkbooks((list) => list.slice(1));
             onTemplateFile?.(file);
           }}>抽取母版</button>
           <button type="button" disabled={disabled} onClick={() => {
             const file = pendingWorkbook;
-            setPendingWorkbook(undefined);
+            setPendingWorkbooks((list) => list.slice(1));
             void upload([file]);
           }}>作为附件</button>
-          <button type="button" aria-label="取消" onClick={() => setPendingWorkbook(undefined)}><X size={12} strokeWidth={2} /></button>
+          <button type="button" aria-label="取消" onClick={() => setPendingWorkbooks((list) => list.slice(1))}><X size={12} strokeWidth={2} /></button>
         </div>
       )}
       {ledger}
