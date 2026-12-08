@@ -145,7 +145,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "project",
         access: Access::All,
-        description: "读取项目概况和工艺路线：每道工序的状态、所在页和页面版本、最新修订号、有没有导入记录。",
+        description: "读取项目概况和工艺路线：每道工序的状态、所在页、页面版本和页上未解决的评论数、最新修订号、有没有导入记录。",
     },
     ToolDef {
         name: "bom",
@@ -1364,12 +1364,19 @@ fn tagged<T: serde::Serialize>(kind: &str, list: &[T]) -> sop_store::Result<Vec<
 fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Result<Output> {
     let project = store.project(pid)?;
     let pages = store.pages(pid)?;
+    let open = store.comments(pid, None, Some(CommentState::Open))?;
     let mut items = Vec::new();
     for op in &project.route {
         let mut op_pages = Vec::new();
         for p in pages.iter().filter(|p| p.operation_id == op.id) {
             let version = store.versioned_page(pid, &p.id)?.version;
-            op_pages.push(json!({"pageId": p.id, "sheet": p.sheet_name, "version": version}));
+            let comments = open.iter().filter(|c| c.page_id == p.id).count();
+            op_pages.push(json!({
+                "pageId": p.id,
+                "sheet": p.sheet_name,
+                "version": version,
+                "openComments": comments,
+            }));
         }
         items.push(json!({
             "id": op.id,
