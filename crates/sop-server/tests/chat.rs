@@ -24,8 +24,8 @@ use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_model::{
-    ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page,
-    Project, SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
+    ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, JobState,
+    ModelRef, Page, Project, SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig};
 use sop_store::{NewTask, Store};
@@ -721,6 +721,85 @@ fn restart_fails_unfinished_turns() -> TestResult {
         side.turn(&turn.id)?.outcome,
         Some(TurnOutcome::Failed { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_reconciles_render_events_without_claiming_an_outcome() -> TestResult {
+    let dir = TempDir::new()?;
+    let data = dir.path().join("studio");
+    let mut store = Store::open(&data)?;
+    let cid = store
+        .create_conversation("出图", None, ChatMode::Dispatch, model("m"))?
+        .id;
+    let turn = store.start_turn(&cid, message("出图"), ChatMode::Dispatch, model("m"))?;
+    let did_finish = "render-valid-1";
+    let did_cancel = "render-cancelled-2";
+    let uncertain = "render-lost-3";
+    let another = "import-pending-4";
+    let record = |id: &str, state, done| {
+        store.append_event(
+            &cid,
+            Some(&turn.id),
+            &Actor::Studio,
+            EventBody::Job {
+                job_id: id.into(),
+                title: "工序出图".into(),
+                done,
+                total: 2,
+                state,
+            },
+        )
+    };
+    record(did_finish, JobState::Running, 0)?;
+    record(did_finish, JobState::Completed, 2)?;
+    record(did_cancel, JobState::Running, 0)?;
+    record(did_cancel, JobState::Cancelled, 0)?;
+    record(uncertain, JobState::Running, 0)?;
+    record(uncertain, JobState::Running, 1)?;
+    record(another, JobState::Running, 0)?;
+    // 停止后的内核作业可能还没上报终态；不能只检查仍在运行的轮次。
+    store.finish_turn(&turn.id, TurnOutcome::Stopped)?;
+    let next = store.start_turn(&cid, message("等进度"), ChatMode::Dispatch, model("m"))?;
+    let seen = store.events(&cid, 0)?.last().ok_or("events")?.seq;
+    drop(store);
+
+    let app = AppState::new(Store::open(&data)?, None, None)?.router();
+    let side = Store::open(&data)?;
+    let new_events = side.events(&cid, seen)?;
+    assert_eq!(new_events.len(), 2, "{new_events:?}");
+    let recovery = &new_events[0];
+    assert_eq!(recovery.turn_id.as_deref(), Some(turn.id.as_str()));
+    let EventBody::Job {
+        job_id,
+        state,
+        done,
+        total,
+        ..
+    } = &recovery.body
+    else {
+        return Err(format!("先补齐出图状态：{recovery:?}").into());
+    };
+    assert_eq!(job_id, uncertain);
+    assert_eq!((*done, *total), (1, 2));
+    let JobState::Failed { message } = state else {
+        return Err(format!("未确认的出图不能成功：{state:?}").into());
+    };
+    assert!(message.contains("无法确认出图结果"), "{message}");
+    assert_eq!(new_events[1].turn_id.as_deref(), Some(next.id.as_str()));
+    assert_eq!(side.turn(&turn.id)?.outcome, Some(TurnOutcome::Stopped));
+    let feed = format!("/api/conversations/{cid}/events");
+    let replay = stream(&app, &feed, Some(seen), "turnFinished").await?;
+    assert_eq!(ids(&replay), [seen + 1, seen + 2]);
+    assert!(replay.contains(message), "{replay}");
+    assert!(replay.contains(uncertain), "{replay}");
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _) = call(&app, method, &format!("/api/renders/{uncertain}"), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    drop(app);
+    AppState::new(Store::open(&data)?, None, None)?;
+    assert_eq!(side.events(&cid, seen)?.len(), 2, "再次启动不能重复补记");
     Ok(())
 }
 

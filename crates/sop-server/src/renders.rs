@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{
-    FieldRef, Finding, JobState, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource,
+    FieldRef, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, Side, ViewDirection,
+    ViewPurpose, ViewSource,
 };
 use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -138,6 +139,7 @@ pub(crate) fn safe_job_failure(message: &str) -> &str {
     known
         .into_iter()
         .map(Code::reason)
+        .chain([RENDER_RESTART_UNCONFIRMED])
         .find(|reason| *reason == message)
         .unwrap_or("后台出图未完成，请检查工序状态后重试")
 }

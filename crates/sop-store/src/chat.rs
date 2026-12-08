@@ -9,9 +9,9 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, OperationKind, PageWrite,
-    Revision, Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, Turn,
-    TurnOutcome, UserMessage, WriteState,
+    FieldRef, Finding, FlowStep, JobState, LedgerTask, MaterialAttr, ModelRef, OperationKind,
+    PageWrite, RENDER_RESTART_UNCONFIRMED, Revision, Severity, Source, SourceKind, SubAgentInfo,
+    SubAgentState, TaskState, Turn, TurnOutcome, UserMessage, WriteState,
 };
 
 use crate::author::{RecipeMaterial, build_materials, check_kind_change};
@@ -517,6 +517,39 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(turn)
+    }
+
+    /// 启动时只补齐失联的对话状态，不重跑内存作业，也不猜测图片是否已发布。
+    pub fn reconcile_render_events_after_restart(&mut self) -> Result<()> {
+        let tx = self.db.savepoint()?;
+        let abandoned: Vec<ChatEvent> = list(
+            &tx,
+            "SELECT e.body FROM (
+                SELECT conversation_id, MAX(seq) AS seq FROM events
+                WHERE turn_id IS NOT NULL AND json_extract(body, '$.body.kind') = 'job'
+                  AND json_extract(body, '$.body.jobId') GLOB 'render-*'
+                GROUP BY conversation_id, turn_id, json_extract(body, '$.body.jobId')
+            ) latest JOIN events e USING (conversation_id, seq)
+            WHERE json_extract(e.body, '$.body.state.kind') = 'running'
+            ORDER BY e.conversation_id, e.seq",
+            [],
+        )?;
+        for mut event in abandoned {
+            if let EventBody::Job { state, .. } = &mut event.body {
+                *state = JobState::Failed {
+                    message: RENDER_RESTART_UNCONFIRMED.into(),
+                };
+                push_event(
+                    &tx,
+                    &event.conversation_id,
+                    event.turn_id.as_deref(),
+                    &Actor::Studio,
+                    event.body,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 应用启动时把上次没跑完的对话轮次记为中断，其中还在运行的子 Agent 一并记为失败，

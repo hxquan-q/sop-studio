@@ -74,12 +74,13 @@ pub fn router(
 }
 
 impl AppState {
-    /// 参数同 [`router`]。上次退出时没跑完的对话轮次在这里记为失败。
+    /// 参数同 [`router`]。启动时收尾上次未确认的出图状态和未结束的轮次。
     pub fn new(
         mut store: Store,
         assets: Option<Arc<dyn WebAssets>>,
         solidcraft: Option<PathBuf>,
     ) -> sop_store::Result<Self> {
+        store.reconcile_render_events_after_restart()?;
         store.fail_running_chat_turns()?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),

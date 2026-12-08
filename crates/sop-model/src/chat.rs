@@ -352,6 +352,9 @@ pub enum JobState {
     Failed { message: String },
 }
 
+/// 重启丢失了运行状态，但不代表已经落盘的工序图不存在。
+pub const RENDER_RESTART_UNCONFIRMED: &str = "应用重启后无法确认出图结果，请先核对工序页再重试";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
