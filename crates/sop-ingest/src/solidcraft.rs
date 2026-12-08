@@ -354,6 +354,9 @@ impl SolidCraft {
             .arg("--quiet")
             .arg("--json-out")
             .arg(json_out)
+            // 0.58 起不带它时 run 会再量一遍整份设计，有实体量不出就返回 1；这里只要实例树，
+            // 脚本步骤的失败仍写在结果文件里。放在最后，假 CLI 按位置取前面的参数。
+            .arg("--allow-errors")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -545,5 +548,39 @@ mod tests {
             let leftovers: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
             assert!(leftovers.is_empty(), "leftover cache files: {leftovers:?}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod run_args {
+    use super::*;
+
+    /// 假 CLI 照 0.58 的样子：结果文件照写，有实体量不出时不带 `--allow-errors` 就返回 1。
+    #[test]
+    fn unmeasured_bodies_do_not_fail_the_import() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let step = dir.path().join("part.step");
+        fs::write(&step, b"ISO-10303-21;")?;
+        let tree = dir.path().join("tree.json");
+        fs::write(
+            &tree,
+            r#"[{"components":[
+                {"id":0,"name":"root","parent":null,"bodies":[],"children":[{"id":2,"component":1,"name":"P:1"}]},
+                {"id":1,"name":"P","parent":0,"bodies":["B"],"children":[]}]}]"#,
+        )?;
+        let cmd = dir.path().join("fake_sc.cmd");
+        fs::write(
+            &cmd,
+            format!(
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft-cli 0.58.1-test\r\n  exit /b 0\r\n)\r\nmore >nul\r\ncopy /y \"{}\" \"%~8\" >nul\r\nif not \"%~9\"==\"--allow-errors\" exit /b 1\r\n",
+                tree.display()
+            ),
+        )?;
+
+        let bytes = SolidCraft::new(&cmd).assembly(&step, &dir.path().join("cache"))?;
+        let occurrences = crate::read_occurrences(&bytes)?;
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].occurrence_id, "2");
+        Ok(())
     }
 }
