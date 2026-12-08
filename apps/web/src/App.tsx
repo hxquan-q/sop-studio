@@ -124,7 +124,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const { result, retry, refresh } = useResource(loader);
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const loaded = result.status === "ready" ? result.data.project : undefined;
-  const folder = useFolder(projectId, Boolean(loaded?.folder), refresh);
+  const folder = useFolder(projectId, loaded?.folder, refresh);
   const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
@@ -281,11 +281,11 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
             title={loaded.folder ? "重新定位项目文件夹" : "绑定项目文件夹"} action={loaded.folder ? "定位" : "绑定"} initialPath={loaded.folder}
             onSubmit={async (path) => {
-              await updateProject(projectId, { folder: path });
+              const updated = await updateProject(projectId, { folder: path });
               setDialog(undefined);
               refresh();
               refreshCatalog();
-              if (loaded.folder) folder.reload();
+              if (updated.folder === loaded.folder) folder.reload();
             }} />
           {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {

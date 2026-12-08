@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { Comment } from "./model/Comment";
@@ -190,6 +190,55 @@ it("扫描失败可以重读；批次移除、切画布和重试不产生额外�
   for (const [, init] of posts()) {
     expect((init?.body as FormData).getAll("file").map((part) => (part as File).name)).toEqual(["bom.xlsx", "路线.xlsx"]);
   }
+});
+
+it("重新定位后立即读取新目录，忽略仍在路上的旧扫描", async () => {
+  const fetch = serve({ initiallyImported: false });
+  const fallback = fetch.getMockImplementation()!;
+  const moved = "D:/项目/已定位";
+  let currentFolder = project.folder!;
+  let reads = 0;
+  let finishOld!: (result: Response) => void;
+  const oldScan = new Promise<Response>((resolve) => { finishOld = resolve; });
+  fetch.mockImplementation(async (url, init) => {
+    if (url === "/api/projects/project") {
+      if (init?.method === "PATCH") currentFolder = moved;
+      return Response.json({ ...project, route: [], folder: currentFolder });
+    }
+    if (url === "/api/projects/project/folder") {
+      reads += 1;
+      if (reads === 1) return Response.json({ ...folderSnapshot(false), files: [], missing: true });
+      if (reads === 2) return Response.json({ error: "旧目录暂时不可读" }, { status: 503 });
+      if (reads === 3) return oldScan;
+      return Response.json({
+        ...folderSnapshot(false), folder: currentFolder, files: [file("新目录.step", ["step"])],
+      });
+    }
+    return fallback(url, init);
+  });
+
+  render(<App />);
+  const sources = await screen.findByRole("region", { name: "受控原件" });
+  await within(sources).findByRole("button", { name: "重新定位" });
+  fireEvent(window, new Event("focus"));
+  const retry = await within(sources).findByRole("button", { name: "重新读取" });
+  fireEvent.click(retry);
+  await waitFor(() => expect(reads).toBe(3));
+
+  fireEvent.click(within(sources).getByRole("button", { name: "重新定位" }));
+  const dialog = await screen.findByRole("dialog", { name: "重新定位项目文件夹" });
+  fireEvent.change(within(dialog).getByLabelText("文件夹"), { target: { value: moved } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "定位" }));
+
+  expect(await within(sources).findByText("新目录.step")).toBeVisible();
+  await act(async () => {
+    finishOld(Response.json({
+      ...folderSnapshot(true), files: [file("旧目录.step", ["step"])],
+    }));
+  });
+  expect(within(sources).getByText("新目录.step")).toBeVisible();
+  expect(within(sources).queryByText("旧目录.step")).not.toBeInTheDocument();
+  expect(within(sources).queryByText("已导入")).not.toBeInTheDocument();
 });
 
 it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", { timeout: 12_000 }, async () => {
