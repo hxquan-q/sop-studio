@@ -1940,3 +1940,195 @@ async fn comment_replies_are_held_by_mode_plan_and_scope() -> TestResult {
         .await?;
     Ok(())
 }
+
+type BookFixture = (TempDir, Project, Vec<Page>, Vec<Vec<u8>>);
+
+fn bound_book_fixture() -> Result<BookFixture, Box<dyn Error>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (dir, mut store) = seeded()?;
+    let png = [
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")?,
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgWMAAAAFEAKH5ZOq+AAAAAElFTkSuQmCC")?,
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgCLgEAAF2ASPVFieRAAAAAElFTkSuQmCC")?,
+    ];
+    let mut project = project()?;
+    let repair_op = serde_json::from_value(json!({
+        "id":"R01","code":"R01","name":"例件维修","kind":"repair",
+        "keyStation":false,"noNewMaterial":false,"state":{"kind":"draft"}
+    }))?;
+    project.route.push(repair_op);
+    project.book = serde_json::from_value(json!([
+        {"sheetName":"reference-index","kind":"contents","hidden":false},
+        {"sheetName":"reference-production-flow","kind":"flowChart","hidden":false},
+        {"sheetName":"assembly","kind":"operation","operationId":"OP2","hidden":false},
+        {"sheetName":"assembly-annex","kind":"continuation","operationId":"OP2","hidden":false},
+        {"sheetName":"reference-repair-flow","kind":"repairFlow","hidden":false},
+        {"sheetName":"repair","kind":"operation","operationId":"R01","hidden":false}
+    ]))?;
+    let mut production = page("OP2", "assembly", 1, tools())?;
+    let mut repair = page("R01", "repair", 3, tools())?;
+    let mut annex = page("OP2-EXT", "assembly-annex", 2, json!([]))?;
+    annex.header.operation_code = "OP2".into();
+    annex.operation_id = "OP2".into();
+    annex.steps.clear();
+    annex.parameters.clear();
+    annex.materials.clear();
+    annex.continuation = Some(serde_json::from_value(json!({
+        "parentPage":"OP2", "imageOnly":true,
+        "basis":{"kind":"engineer","reference":"验收工程师明确确认图页归到装配工序"}
+    }))?);
+    for (p, part) in [(&mut production, "PART-P"), (&mut repair, "PART-R")] {
+        let mut material = p.materials[1].clone();
+        material.seq = 1;
+        material.part_no = part.into();
+        p.materials = vec![material];
+    }
+    for (i, p) in [&mut production, &mut annex, &mut repair]
+        .into_iter()
+        .enumerate()
+    {
+        p.document.pages = 3;
+        let asset = format!("media/operation-{i}.png");
+        p.panels[0].image = asset.clone();
+        fs::write(store.project_file(ID, &asset)?, &png[i])?;
+    }
+    // SQLite 的插入次序不是已核对的装订顺序。
+    let pages = vec![repair, annex, production];
+    store.put_project(&project, &pages)?;
+    Ok((dir, project, pages, png.to_vec()))
+}
+
+#[tokio::test]
+async fn generated_workbook_follows_declared_pages_with_correct_bom_and_images() -> TestResult {
+    let (dir, project, _, png) = bound_book_fixture()?;
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let generate = format!("/api/projects/{ID}/generate");
+    let created = send(&app, post_json(&generate, &json!({}))?).await?;
+    assert_eq!(created.status, StatusCode::OK);
+    let revision: Revision = serde_json::from_slice(&created.body)?;
+    let output = format!("/api/projects/{ID}/revisions/{}/file", revision.number);
+    let download = send(&app, get(&output)?).await?;
+    assert_eq!(download.status, StatusCode::OK);
+    let view = sop_writer::BookView::open(&download.body)?;
+    assert_eq!(view.sheet_names(), ["assembly", "assembly-annex", "repair"]);
+    let source = sop_writer::SourceBook::open(&download.body)?;
+    let follow = |part: &str, kind: &str, id: Option<&str>| -> Result<String, Box<dyn Error>> {
+        let path = sop_writer::package::rels_path(part);
+        let item = sop_writer::package::parse_rels(&source.package().text(&path)?)?
+            .into_iter()
+            .find(|r| !r.external && r.kind() == kind && id.is_none_or(|id| r.id == id))
+            .ok_or("workbook relation")?;
+        Ok(sop_writer::package::resolve_target(part, &item.target))
+    };
+    for (i, (sheet, pane, material)) in [
+        ("assembly", "Panel_OP2_0", Some("PART-P")),
+        ("assembly-annex", "Panel_OP2-EXT_0", None),
+        ("repair", "Panel_R01_0", Some("PART-R")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table = view.sheet(sheet)?;
+        assert_eq!(table.text("A5")?.as_deref(), material);
+        assert_eq!(
+            table.text("G12")?.as_deref(),
+            Some(format!("第{}页 共3页", i + 1).as_str())
+        );
+        let part = &source
+            .sheets()
+            .iter()
+            .find(|s| s.name == sheet)
+            .ok_or("sheet")?
+            .part;
+        let drawing_part = follow(part, "drawing", None)?;
+        let drawing = sop_writer::drawing::Drawing::parse(&source.package().text(&drawing_part)?)?;
+        let anchors = drawing.anchors()?;
+        let anchor = anchors
+            .iter()
+            .find(|a| a.name == pane)
+            .ok_or("panel anchor")?;
+        assert_eq!(anchor.embeds.len(), 1);
+        let image = follow(
+            &drawing_part,
+            "image",
+            anchor.embeds.first().map(String::as_str),
+        )?;
+        assert_eq!(source.package().get(&image), Some(png[i].as_slice()));
+        assert_eq!(
+            anchors
+                .iter()
+                .filter(|a| a.name.starts_with("Panel_"))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(
+        send(&app, get(&format!("/api/projects/{ID}/review"))?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(send(&app, get(&output)?).await?.body, download.body);
+    let current: Project =
+        serde_json::from_slice(&send(&app, get(&format!("/api/projects/{ID}"))?).await?.body)?;
+    assert_eq!(
+        current.book, project.book,
+        "只读复审不改索引、流程与工序归属"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_rejects_cross_operation_or_unverified_continuation_without_new_revision()
+-> TestResult {
+    let (dir, project, valid, _) = bound_book_fixture()?;
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let generate = format!("/api/projects/{ID}/generate");
+    let previous = send(&app, post_json(&generate, &json!({}))?).await?;
+    assert_eq!(previous.status, StatusCode::OK);
+    let revision: Revision = serde_json::from_slice(&previous.body)?;
+    let archive = format!("/api/projects/{ID}/revisions/{}/file", revision.number);
+    let original = send(&app, get(&archive)?).await?.body;
+    for invalid in [
+        "wrong-parent",
+        "no-confirmed-source",
+        "material-on-image-only-page",
+        "reference-index-as-page",
+        "reference-repair-flow-as-page",
+        "missing-binding",
+    ] {
+        let mut bad = valid.clone();
+        let production_materials = bad
+            .iter()
+            .find(|p| p.sheet_name == "assembly")
+            .ok_or("production page")?
+            .materials
+            .clone();
+        let annex = bad
+            .iter_mut()
+            .find(|p| p.sheet_name == "assembly-annex")
+            .ok_or("continuation")?;
+        let link = annex.continuation.as_mut().ok_or("binding")?;
+        match invalid {
+            "wrong-parent" => link.parent_page = "R01".into(),
+            "no-confirmed-source" => link.basis.kind = sop_model::SourceKind::Cad,
+            "material-on-image-only-page" => annex.materials = production_materials,
+            "reference-index-as-page" => annex.sheet_name = "reference-index".into(),
+            "reference-repair-flow-as-page" => annex.sheet_name = "reference-repair-flow".into(),
+            _ => annex.continuation = None,
+        }
+        store.put_project(&project, &bad)?;
+        let blocked = send(&app, post_json(&generate, &json!({}))?).await?;
+        assert_eq!(
+            blocked.status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&blocked.body)
+        );
+        assert!(String::from_utf8_lossy(&blocked.body).contains("续页"));
+        assert_eq!(store.revisions(ID)?.len(), 1);
+        assert_eq!(send(&app, get(&archive)?).await?.body, original);
+    }
+    Ok(())
+}
