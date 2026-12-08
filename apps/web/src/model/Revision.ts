@@ -13,4 +13,9 @@ createdAt: string,
 /**
  * 上一个修订号。
  */
-parent?: number, };
+parent?: number, 
+/**
+ * 文件夹项目的修订没有复制进项目文件夹 `输出/` 的原因：文件夹不在原位置、同名文件已在
+ * 或写入失败。修订本身照常生成；只出现在生成修订的结果里，不随修订保存。
+ */
+outputSkipped?: string, };

@@ -25,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
     Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
-    FlowStep, FolderState, OperationKind, ProjectPatch, Severity, Source, SubAgentInfo,
-    SubAgentScope, TaskState, ToolOutcome, WorkState,
+    FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
+    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -34,7 +34,7 @@ use sop_store::{
 };
 
 use crate::error::ApiError;
-use crate::folders;
+use crate::folders::{self, Trigger};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -47,6 +47,10 @@ const RESULT_TOKENS: usize = 6000;
 const CHUNK_TOKENS: usize = 4500;
 /// 能交给模型看的图片大小上限。
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// 文件夹状态里认不准的文件列到多少 token 为止，其余只给总数。
+const AMBIGUOUS_TOKENS: usize = 400;
+/// 导入失败原因最多留多少 token。
+const REASON_TOKENS: usize = 300;
 
 /// 一条 MCP 通道属于谁。
 #[derive(Debug, Clone)]
@@ -139,12 +143,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "open_folder",
         access: Access::Main,
-        description: "打开工程师给的项目文件夹（绝对路径），没有就新建；一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
+        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能来自工程师，没给就先用 ask 问，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
     },
     ToolDef {
         name: "files",
         access: Access::All,
-        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，读取会触发自动导入。",
+        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
     },
     ToolDef {
         name: "set_file_role",
@@ -742,6 +746,11 @@ impl Ctx {
     }
 }
 
+/// 对话正在进行的一轮里主 Agent 能不能写：问答模式和计划还没确认时不能。
+pub(crate) fn main_may_write(store: &Store, cid: &str) -> bool {
+    Ctx::resolve(store, cid, SeatRole::Main).is_ok_and(|ctx| ctx.may_write().is_ok())
+}
+
 /// 计划确认情况：最近交的计划是否已确认，以及历次确认过的计划里的任务。
 /// 确认针对它之前最近交的那份计划。
 fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
@@ -1239,7 +1248,7 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
             .await
             .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
     }
-    let folder = folders::folder_state(state, &project.id, false).await?;
+    let folder = folders::folder_state(state, &project.id, Trigger::Auto).await?;
     let mut out = folder_json(&folder, 0)?;
     out["project"] = json!({
         "id": project.id,
@@ -1255,21 +1264,39 @@ async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let pid = ctx.project()?.to_owned();
     let open = ctx.clone();
     with_store(state, move |s| open.still_open(s)).await?;
-    let folder = folders::folder_state(state, &pid, false).await?;
-    Ok(Output::json(folder_json(&folder, a.offset)?))
+    // 自动导入会写项目：只读的轮次和子 Agent 读取时不排。
+    let trigger = if matches!(ctx.role, SeatRole::Main) && ctx.may_write().is_ok() {
+        Trigger::Auto
+    } else {
+        Trigger::Never
+    };
+    let folder = folders::folder_state(state, &pid, trigger).await?;
+    let mut out = folder_json(&folder, a.offset)?;
+    if trigger == Trigger::Never
+        && !folder.truncated
+        && matches!(&folder.import, FolderImport::Waiting { missing, duplicated, ambiguous }
+            if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty())
+    {
+        out["note"] =
+            json!("资料已齐，还没有开始导入：只有派活模式或计划已确认的主 Agent 读取时才导入");
+    }
+    Ok(Output::json(out))
 }
 
 async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: RoleArgs = parse(args)?;
     ctx.may_write()?;
     let pid = ctx.project()?.to_owned();
+    if a.role.is_some() {
+        folders::require_listed(state, &pid, &a.path).await?;
+    }
     let (open, id) = (ctx.clone(), pid.clone());
     with_store(state, move |s| {
         open.still_open(s)?;
-        s.assign_file_role(&id, &a.path, a.role)
+        s.assign_file_role(&id, &open.actor, &a.path, a.role)
     })
     .await?;
-    let folder = folders::folder_state(state, &pid, false).await?;
+    let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
     Ok(Output::json(folder_json(&folder, 0)?))
 }
 
@@ -1285,9 +1312,35 @@ fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> 
         "folder": folder.folder,
         "missing": folder.missing,
         "truncated": folder.truncated,
-        "import": folder.import,
+        "import": import_json(&folder.import)?,
         "files": chunk(files, offset),
     }))
+}
+
+/// 导入状态里认不准的文件只列前面一部分并给总数，失败原因截短，整份结果才不会被从中间截断。
+fn import_json(import: &FolderImport) -> sop_store::Result<Value> {
+    let mut value = serde_json::to_value(import)?;
+    match import {
+        FolderImport::Waiting { ambiguous, .. } => {
+            let mut used = 0;
+            let shown: Vec<&String> = ambiguous
+                .iter()
+                .take_while(|path| {
+                    used += tokens(path) + 2;
+                    used <= AMBIGUOUS_TOKENS
+                })
+                .collect();
+            if shown.len() < ambiguous.len() {
+                value["ambiguous"] = json!(shown);
+                value["ambiguousTotal"] = json!(ambiguous.len());
+            }
+        }
+        FolderImport::Failed { reason } => {
+            value["reason"] = json!(clip(reason, REASON_TOKENS, "…（原因过长已截断）"));
+        }
+        FolderImport::Imported { .. } | FolderImport::Running { .. } => {}
+    }
+    Ok(value)
 }
 
 /// 本对话的一份附件：文件名和位置。
@@ -1480,6 +1533,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             ctx.may_write()?;
             let project = store.update_project_meta(
                 ctx.project()?,
+                Some(&ctx.turn_id),
+                &ctx.actor,
                 ProjectPatch {
                     name: a.name,
                     model: a.model,
@@ -1941,7 +1996,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let count = |s: Severity| {
                 audit.map_or(0, |x| x.findings.iter().filter(|f| f.severity == s).count())
             };
-            Ok(Output::json(json!({
+            let mut out = json!({
                 "revision": rev.number,
                 "verdict": audit.map(|x| x.verdict),
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
@@ -1949,7 +2004,11 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "review": count(Severity::Review),
                 "verified": verified,
                 "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
-            })))
+            });
+            if let Some(reason) = rev.output_skipped {
+                out["outputSkipped"] = json!(reason);
+            }
+            Ok(Output::json(out))
         }
         "add_task" => {
             let a: TaskArgs = parse(args)?;
@@ -2131,6 +2190,51 @@ mod tests {
         assert!(tokens(&out) <= RESULT_TOKENS);
         assert!(out.ends_with("请缩小范围再查）"));
         assert_eq!(cap("短"), "短");
+    }
+
+    #[test]
+    fn folder_state_fits_one_result() -> Result<(), Box<dyn std::error::Error>> {
+        let path = |n: usize| format!("资料/第{n}批/认不准的工作簿-{n:04}.xlsx");
+        let state = |import| FolderState {
+            project_id: "p1".into(),
+            folder: "D:/项目/新产品".into(),
+            missing: false,
+            files: Vec::new(),
+            truncated: false,
+            import,
+        };
+        let waiting = folder_json(
+            &state(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: (0..500).map(path).collect(),
+            }),
+            0,
+        )?;
+        assert!(tokens(&waiting.to_string()) <= RESULT_TOKENS);
+        assert_eq!(waiting["import"]["ambiguousTotal"], 500);
+        assert_eq!(waiting["import"]["ambiguous"][0], path(0));
+
+        let failed = folder_json(
+            &state(FolderImport::Failed {
+                reason: "读取 STEP 失败：".repeat(2000),
+            }),
+            0,
+        )?;
+        assert!(tokens(&failed.to_string()) <= RESULT_TOKENS);
+        let reason = failed["import"]["reason"].as_str().unwrap_or_default();
+        assert!(reason.ends_with("已截断）"), "{reason}");
+
+        let few = folder_json(
+            &state(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: vec![path(1)],
+            }),
+            0,
+        )?;
+        assert!(few["import"].get("ambiguousTotal").is_none());
+        Ok(())
     }
 
     #[test]

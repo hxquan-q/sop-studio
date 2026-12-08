@@ -8,14 +8,28 @@ use axum::Json;
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use sop_ingest::ProjectMeta;
-use sop_model::{FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment};
+use sop_model::{
+    Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
+};
 use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan_folder};
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
-use crate::imports::{self, ImportState, NewProject, Target, Upload, bad_form, job_number};
+use crate::imports::{self, ImportInputs, ImportState, Upload, bad_form, job_number};
+use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
+
+/// 读文件夹状态时，资料齐了、还没导入的项目要不要排上导入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// 只报现状。
+    Never,
+    /// 这组原件上次没有失败时排上。
+    Auto,
+    /// 工程师显式要求：不看上次失败，已导入或资料不齐时报冲突。
+    Explicit,
+}
 
 /// `POST /api/folders/open`：打开文件夹项目，没有就新建。
 pub(crate) async fn open(
@@ -32,7 +46,7 @@ pub(crate) async fn folder(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FolderState>> {
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
 /// `POST /api/projects/{id}/folder/import`：不看上次失败，再导入一次。
@@ -40,7 +54,7 @@ pub(crate) async fn import(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FolderState>> {
-    folder_state(&state, &id, true).await.map(Json)
+    folder_state(&state, &id, Trigger::Explicit).await.map(Json)
 }
 
 /// `PUT /api/projects/{id}/folder/roles`。
@@ -49,12 +63,26 @@ pub(crate) async fn roles(
     Path(id): Path<String>,
     Json(body): Json<RoleAssignment>,
 ) -> ApiResult<Json<FolderState>> {
+    if body.role.is_some() {
+        require_listed(&state, &id, &body.path).await?;
+    }
     let pid = id.clone();
     with_store(&state, move |s| {
-        s.assign_file_role(&pid, &body.path, body.role)
+        s.assign_file_role(&pid, &Actor::Engineer { name: None }, &body.path, body.role)
     })
     .await?;
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
+}
+
+/// 指认前核对路径是扫描列出的写法；列目录不占用存储。
+pub(crate) async fn require_listed(state: &AppState, id: &str, path: &str) -> ApiResult<()> {
+    let pid = id.to_owned();
+    let folder = with_store(state, move |s| s.project_folder(&pid)).await?;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || sop_store::require_listed(&folder, &path))
+        .await
+        .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
+        .map_err(ApiError::from)
 }
 
 /// `PATCH /api/projects/{id}`。
@@ -63,9 +91,11 @@ pub(crate) async fn update(
     Path(id): Path<String>,
     Json(patch): Json<ProjectPatch>,
 ) -> ApiResult<Json<Project>> {
-    with_store(&state, move |s| s.update_project_meta(&id, patch))
-        .await
-        .map(Json)
+    with_store(&state, move |s| {
+        s.update_project_meta(&id, None, &Actor::Engineer { name: None }, patch)
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/projects/{id}/folder/files`：表单里一个或多个 `file`，可选 `dir`（相对项目文件夹的
@@ -131,16 +161,16 @@ pub(crate) async fn upload(
     })
     .await
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
-/// 项目文件夹的现状，按需排上自动导入。`explicit` 是工程师显式要求导入：不看上次失败，
-/// 已导入或资料不齐时报冲突。
+/// 项目文件夹的现状，按 `trigger` 排上导入。
 pub(crate) async fn folder_state(
     state: &AppState,
     id: &str,
-    explicit: bool,
+    trigger: Trigger,
 ) -> ApiResult<FolderState> {
+    let explicit = trigger == Trigger::Explicit;
     // 导入可能恰好在取快照和排作业之间完成，这时重读一次。
     for _ in 0..2 {
         let pid = id.to_owned();
@@ -166,13 +196,18 @@ pub(crate) async fn folder_state(
                 match running(state, id) {
                     Some(running) => running,
                     None if explicit => {
-                        return Err(ApiError::new(StatusCode::CONFLICT, "资料还不齐，不能导入"));
+                        let reason = if truncated {
+                            "项目文件夹没有列全，不能导入"
+                        } else {
+                            "资料还不齐，不能导入"
+                        };
+                        return Err(ApiError::new(StatusCode::CONFLICT, reason));
                     }
                     None => waiting,
                 }
             }
             ScanOutcome::Settled(settled) => settled,
-            ScanOutcome::Ready(plan) => match auto_import(state, &project, plan, explicit).await? {
+            ScanOutcome::Ready(plan) => match auto_import(state, &project, plan, trigger).await? {
                 Some(import) => import,
                 None => continue,
             },
@@ -201,14 +236,16 @@ fn running(state: &AppState, id: &str) -> Option<FolderImport> {
     })
 }
 
-/// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；否则排上导入，
-/// 结束时通知归到这个项目、正在进行一轮的对话。返回 `None` 表示导入刚完成，要重读。
+/// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；`trigger` 允许时
+/// 排上导入，结束时通知归到这个项目、正在进行一轮且能写的对话，不允许时报三项都空的等待。
+/// 返回 `None` 表示导入刚完成，要重读。
 async fn auto_import(
     state: &AppState,
     project: &Project,
     plan: ImportPlan,
-    explicit: bool,
+    trigger: Trigger,
 ) -> ApiResult<Option<FolderImport>> {
+    let explicit = trigger == Trigger::Explicit;
     {
         let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = jobs
@@ -216,7 +253,7 @@ async fn auto_import(
             .filter(|e| e.job.project_id == project.id)
             .max_by_key(|e| job_number(&e.job.id));
         if let Some(entry) = latest {
-            let same = !explicit && entry.stamp.as_ref() == Some(&plan.stamp);
+            let same = !explicit && entry.stamp == plan.stamp;
             match &entry.job.state {
                 ImportState::Running { .. } | ImportState::Done => {
                     return Ok(job_import(&entry.job.id, &entry.job.state));
@@ -227,6 +264,13 @@ async fn auto_import(
                 ImportState::Failed { .. } | ImportState::Cancelled => {}
             }
         }
+    }
+    if trigger == Trigger::Never {
+        return Ok(Some(FolderImport::Waiting {
+            missing: Vec::new(),
+            duplicated: Vec::new(),
+            ambiguous: Vec::new(),
+        }));
     }
     let watches = watch_bound(state, &project.id).await?;
     let ImportPlan {
@@ -246,14 +290,13 @@ async fn auto_import(
     } else {
         (None, Some(geometry))
     };
-    let new = NewProject {
+    let new = ImportInputs {
         meta: ProjectMeta {
             id: project.id.clone(),
             name: project.name.clone(),
             model: project.model.clone(),
             revision: project.revision.clone(),
         },
-        aliases: Vec::new(),
         route: Upload {
             name: route.rel,
             path: route.path,
@@ -264,7 +307,8 @@ async fn auto_import(
         },
         step,
         assembly,
-        target: Target::Folder { sop, stamp },
+        sop,
+        stamp,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {
@@ -301,7 +345,8 @@ fn job_import(job_id: &str, state: &ImportState) -> Option<FolderImport> {
     }
 }
 
-/// 归到这个项目、正在进行一轮的对话：这一轮等导入结束，结束后告诉主 Agent。
+/// 归到这个项目、正在进行一轮且能写的对话：这一轮等导入结束，结束后告诉主 Agent。问答模式和
+/// 计划还没确认的轮次不等，免得只读的一轮被十几分钟的导入挂住。
 async fn watch_bound(state: &AppState, pid: &str) -> ApiResult<Vec<JobWatch>> {
     let Some(chat) = state.chat.clone() else {
         return Ok(Vec::new());
@@ -315,6 +360,7 @@ async fn watch_bound(state: &AppState, pid: &str) -> ApiResult<Vec<JobWatch>> {
             }
             if let Some(turn) = s.turns(&conversation.id)?.pop()
                 && turn.outcome.is_none()
+                && mcp::main_may_write(s, &conversation.id)
             {
                 turns.push((conversation.id, turn.id));
             }

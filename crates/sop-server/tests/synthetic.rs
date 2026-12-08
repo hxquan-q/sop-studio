@@ -1,4 +1,4 @@
-//! 不依赖真实资料的接口检查：只放行本机 Host 和 Origin、错误码映射、新建项目作业、文件夹项目、
+//! 不依赖真实资料的接口检查：只放行本机 Host 和 Origin、错误码映射、导入作业、文件夹项目、
 //! 生成→Excel 回收→署名的主路径、界面文件托管，以及内置 Agent 的 MCP 通道。
 //!
 //! 运行：`cargo test -p sop-server --test synthetic`
@@ -13,6 +13,7 @@ mod support;
 
 use std::error::Error;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,11 +24,11 @@ use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_model::{
     Actor, ChatMode, CommentTarget, CompanyLibrary, EventBody, FieldRef, LayoutDraft,
-    LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, Quantity, Revision,
-    SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
+    LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, ProjectPatch, Quantity,
+    Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
-use sop_store::{Store, StoreError};
+use sop_store::{ConversationUpdate, Store, StoreError};
 use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -37,8 +38,6 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const ID: &str = "demo";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-/// 新建项目的上传地址。
-const NEW: &str = "/api/projects/new";
 
 fn library() -> Result<CompanyLibrary, Box<dyn Error>> {
     let mut lib: CompanyLibrary = serde_json::from_value(json!({
@@ -105,6 +104,37 @@ fn edited_file(project_dir: &std::path::Path, page: &Page) -> Result<Vec<u8>, Bo
         &DirMedia(project_dir.to_path_buf()),
     )?;
     Ok(pkg.to_bytes()?)
+}
+
+/// 在 `dir` 下放好路线、BOM 和实例清单的项目文件夹 `name`。
+fn stocked(dir: &Path, name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let folder = dir.join(name);
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(folder.join("bom.xlsx"), bom_xlsx()?)?;
+    fs::write(folder.join("实例.json"), serde_json::to_vec(&assembly())?)?;
+    Ok(folder)
+}
+
+/// 打开文件夹项目、读文件夹状态排上导入并等它结束，返回项目编号和最后读到的文件夹状态。
+async fn open_and_import(app: &Router, folder: &Path) -> Result<(String, Value), Box<dyn Error>> {
+    let opened = send(
+        app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?.to_owned();
+    let uri = format!("/api/projects/{id}/folder");
+    let mut state = send(app, get(&uri)?).await?.json()?;
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = send(app, get(&uri)?).await?.json()?;
+    }
+    Ok((id, state))
 }
 
 struct Reply {
@@ -408,42 +438,36 @@ async fn web_assets_fall_back_to_index() -> TestResult {
 }
 
 #[tokio::test]
-async fn new_project_runs_as_job() -> TestResult {
+async fn folder_import_runs_as_a_job() -> TestResult {
     let (dir, app) = app()?;
-    let meta = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1"});
-    let parts = |geometry: (&'static str, &'static str, Vec<u8>)| -> Result<_, Box<dyn Error>> {
-        Ok(vec![
-            ("meta", None, serde_json::to_vec(&meta)?),
-            ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
-            ("bom", Some("bom.xlsx"), bom_xlsx()?),
-            (geometry.0, Some(geometry.1), geometry.2),
-        ])
-    };
-
-    let no_cad = send(
+    let folder = stocked(dir.path(), "新产品")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    fs::write(
+        folder.join("整机.step"),
+        "ISO-10303-21;\nHEADER;\nENDSEC;\n",
+    )?;
+    let opened = send(
         &app,
-        form(
-            NEW,
-            &parts(("step", "整机.step", b"ISO-10303-21;".to_vec()))?,
-        )?,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
     )
-    .await?;
-    assert_eq!(
-        no_cad.status,
-        StatusCode::BAD_REQUEST,
-        "未配置 SolidCraft 时不收 STEP"
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?.to_owned();
+    let base = format!("/api/projects/{id}/folder");
+    let no_cad = send(&app, get(&base)?).await?.json()?;
+    assert_eq!(no_cad["import"]["kind"], "failed", "{no_cad}");
+    assert!(
+        no_cad["import"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("SolidCraft")),
+        "未配置 SolidCraft 时不读 STEP：{no_cad}"
     );
 
-    // 几何角色由上传字段决定，实例清单即使叫 .step 也不是三维原件。
-    let assembly_parts = parts(("assembly", "实例.step", serde_json::to_vec(&assembly())?))?;
-    let accepted = send(&app, form(NEW, &assembly_parts)?).await?;
-    assert_eq!(
-        accepted.status,
-        StatusCode::ACCEPTED,
-        "{}",
-        String::from_utf8_lossy(&accepted.body)
-    );
-    let job = accepted.json()?["id"]
+    // 用处按内容认，实例清单即使叫 .step 也不是三维原件。
+    fs::remove_file(folder.join("整机.step"))?;
+    fs::write(folder.join("实例.step"), serde_json::to_vec(&assembly())?)?;
+    let started = send(&app, get(&base)?).await?.json()?;
+    let job = started["import"]["jobId"]
         .as_str()
         .ok_or("没有作业号")?
         .to_owned();
@@ -485,9 +509,11 @@ async fn new_project_runs_as_job() -> TestResult {
     .await?;
     assert_eq!(cancel_missing.status, StatusCode::NOT_FOUND);
 
-    let project = send(&app, get("/api/projects/new-1")?).await?.json()?;
+    let project = send(&app, get(&format!("/api/projects/{id}"))?)
+        .await?
+        .json()?;
     assert_eq!(project["route"].as_array().map(Vec::len), Some(2));
-    let record = send(&app, get("/api/projects/new-1/ingest")?)
+    let record = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
         .await?
         .json()?;
     assert_eq!(record["bom"].as_array().map(Vec::len), Some(1));
@@ -496,11 +522,11 @@ async fn new_project_runs_as_job() -> TestResult {
     assert!(record.get("geometry").is_none());
     let store = Store::open(dir.path().join("data"))?;
     assert!(matches!(
-        store.step_source("new-1"),
+        store.step_source(&id),
         Err(StoreError::NotFound(_))
     ));
     assert!(record["allocations"].as_array().is_some_and(Vec::is_empty));
-    let pages = send(&app, get("/api/projects/new-1/pages")?)
+    let pages = send(&app, get(&format!("/api/projects/{id}/pages"))?)
         .await?
         .json()?;
     assert!(
@@ -509,9 +535,6 @@ async fn new_project_runs_as_job() -> TestResult {
                 .all(|page| page["materials"].as_array().is_some_and(Vec::is_empty))),
         "候选不应写进页面物料"
     );
-
-    let again = send(&app, form(NEW, &assembly_parts)?).await?;
-    assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
     let list = send(&app, get("/api/imports")?).await?.json()?;
     assert_eq!(list.as_array().map(Vec::len), Some(1));
     Ok(())
@@ -638,8 +661,10 @@ async fn folder_project_imports_once_its_files_are_in() -> TestResult {
         (&route["assigned"], &route["source"]),
         (&json!("route"), &json!("current"))
     );
-    let absent = send(&app, role("没有.csv", json!("route"))?).await?;
-    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    for absent in ["没有.csv", "资料/./清单.xlsx", "资料/清单.XLSX"] {
+        let reply = send(&app, role(absent, json!("bom"))?).await?;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{absent}");
+    }
 
     let patch = Request::builder()
         .method("PATCH")
@@ -658,7 +683,7 @@ async fn folder_project_imports_once_its_files_are_in() -> TestResult {
 }
 
 #[tokio::test]
-async fn finished_sop_becomes_a_layout_and_new_projects_choose_one() -> TestResult {
+async fn finished_sop_becomes_a_layout() -> TestResult {
     let (_dir, app) = app()?;
     let workbook = [("file", Some("成品.xlsx"), finished::book()?)];
     let recognized = send(&app, form("/api/library/recognize", &workbook)?)
@@ -708,53 +733,58 @@ async fn finished_sop_becomes_a_layout_and_new_projects_choose_one() -> TestResu
     let again = send(&app, post_json(&commit, &json!({"by": "工程师"}))?).await?;
     assert_eq!(again.status, StatusCode::CONFLICT);
 
-    // 公司库有两个版式后，新建项目要指定版式。
-    let meta = json!({"id": "new-2", "name": "新产品", "model": "N-2", "revision": "V1"});
-    let mut parts = vec![
-        ("meta", None, serde_json::to_vec(&meta)?),
-        ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
-        ("bom", Some("bom.xlsx"), bom_xlsx()?),
-        (
-            "assembly",
-            Some("实例.json"),
-            serde_json::to_vec(&assembly())?,
-        ),
-    ];
-    let unchosen = send(&app, form(NEW, &parts)?).await?;
-    assert_eq!(unchosen.status, StatusCode::BAD_REQUEST);
-    parts.push(("layoutId", None, b"new-a3".to_vec()));
-    let accepted = send(&app, form(NEW, &parts)?).await?;
-    assert_eq!(
-        accepted.status,
-        StatusCode::ACCEPTED,
-        "{}",
-        String::from_utf8_lossy(&accepted.body)
-    );
-    let job = accepted.json()?["id"]
-        .as_str()
-        .ok_or("没有作业号")?
-        .to_owned();
-    let mut state = Value::Null;
-    for _ in 0..500 {
-        state = send(&app, get(&format!("/api/imports/{job}"))?)
-            .await?
-            .json()?["state"]
-            .clone();
-        if state["kind"] != "running" {
-            break;
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult {
+    const BUILTIN: &str = "a3-landscape";
+    let dir = TempDir::new()?;
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let mut side = Store::open(dir.path().join("data"))?;
+    let layout_of = |pages: Value| pages[0]["layoutId"].clone();
+    let pages = |id: String| {
+        let app = app.clone();
+        async move {
+            send(&app, get(&format!("/api/projects/{id}/pages"))?)
+                .await?
+                .json()
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(state["kind"], "done", "{state}");
-    let pages = send(&app, get("/api/projects/new-2/pages")?)
-        .await?
-        .json()?;
-    assert!(
-        pages
-            .as_array()
-            .is_some_and(|p| !p.is_empty() && p.iter().all(|page| page["layoutId"] == "new-a3")),
-        "{pages}"
-    );
+    };
+
+    // 公司库还空着：用内置版式并写进公司库。
+    let (first, state) = open_and_import(&app, &stocked(dir.path(), "一")?).await?;
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(layout_of(pages(first).await?), BUILTIN);
+
+    let bytes = finished::book()?;
+    let draft = side.create_layout_draft("成品.xlsx", &bytes)?;
+    let mut layout = draft.layout.clone();
+    finished::assign(&mut layout);
+    layout.id = "from-sop".into();
+    side.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: draft.sheet.clone(),
+            layout,
+            checkboxes: finished::checkboxes(),
+        },
+    )?;
+    side.commit_layout_draft(&draft.id, "工程师")?;
+    assert_eq!(side.library()?.layouts.len(), 2);
+
+    // 文件夹里恰好一份成品 SOP，且对上公司库里恰好一个版式：用它。
+    let folder = stocked(dir.path(), "二")?;
+    fs::write(folder.join("成品.xlsx"), &bytes)?;
+    let (second, state) = open_and_import(&app, &folder).await?;
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(layout_of(pages(second).await?), "from-sop");
+
+    // 没有成品 SOP、公司库有好几个版式时用内置版式，不再要求选择。
+    let (third, state) = open_and_import(&app, &stocked(dir.path(), "三")?).await?;
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(layout_of(pages(third).await?), BUILTIN);
+    assert_eq!(side.library()?.layouts.len(), 2, "内置版式不重复写入");
     Ok(())
 }
 
@@ -791,25 +821,21 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
         ),
     )?;
     let app = router(store, None, Some(cmd))?;
-
-    let step_parts = |id: &str, step_bytes: &[u8]| -> Result<_, Box<dyn Error>> {
-        let meta = json!({"id": id, "name": "取消测试", "model": "T-1", "revision": "V1.0"});
-        Ok(vec![
-            ("meta", None, serde_json::to_vec(&meta)?),
-            ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
-            ("bom", Some("bom.xlsx"), bom_xlsx()?),
-            ("step", Some("model.step"), step_bytes.to_vec()),
-        ])
-    };
+    let folder = stocked(dir.path(), "取消测试")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    fs::write(folder.join("model.step"), "ISO-10303-21;SLOW")?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?.to_owned();
+    let base = format!("/api/projects/{id}/folder");
 
     // 1. 启动慢速 STEP 导入并等待 SolidCraft 子进程真正运行起来。
-    let accepted = send(
-        &app,
-        form(NEW, &step_parts("cancel-slow-1", b"ISO-10303-21;SLOW")?)?,
-    )
-    .await?;
-    assert_eq!(accepted.status, StatusCode::ACCEPTED);
-    let slow_job = accepted.json()?["id"]
+    let started = send(&app, get(&base)?).await?.json()?;
+    let slow_job = started["import"]["jobId"]
         .as_str()
         .ok_or("没有作业号")?
         .to_owned();
@@ -865,39 +891,28 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
         .json()?;
     assert_eq!(job_after["state"]["kind"], "cancelled");
 
-    let project_after = send(&app, get("/api/projects/cancel-slow-1")?).await?;
+    let project_after = send(&app, get(&format!("/api/projects/{id}"))?)
+        .await?
+        .json()?;
     assert_eq!(
-        project_after.status,
-        StatusCode::NOT_FOUND,
+        project_after["route"],
+        json!([]),
         "取消的导入不得落库半成品项目"
     );
+    let after = send(&app, get(&base)?).await?.json()?;
+    assert_eq!(after["import"]["kind"], "failed", "同一组原件不自动重试");
 
-    // 5. 后续新导入仍可正常完成。
-    let next = send(
-        &app,
-        form(NEW, &step_parts("after-cancel-2", b"ISO-10303-21;FAST")?)?,
-    )
-    .await?;
-    assert_eq!(next.status, StatusCode::ACCEPTED);
-    let fast_job = next.json()?["id"].as_str().ok_or("没有作业号")?.to_owned();
-    let mut state = Value::Null;
+    // 5. 原件换了之后的导入仍可正常完成。
+    fs::write(folder.join("model.step"), "ISO-10303-21;FAST")?;
+    let mut state = send(&app, get(&base)?).await?.json()?;
     for _ in 0..300 {
-        state = send(&app, get(&format!("/api/imports/{fast_job}"))?)
-            .await?
-            .json()?["state"]
-            .clone();
-        if state["kind"] != "running" {
+        if state["import"]["kind"] != "running" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+        state = send(&app, get(&base)?).await?.json()?;
     }
-    assert_eq!(state["kind"], "done", "{state}");
-    assert_eq!(
-        send(&app, get("/api/projects/after-cancel-2")?)
-            .await?
-            .status,
-        StatusCode::OK
-    );
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
     Ok(())
 }
 
@@ -1296,6 +1311,49 @@ async fn mcp_plan_mode_waits_for_approval() -> TestResult {
 }
 
 #[tokio::test]
+async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> TestResult {
+    let mut chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let folder = chat._dir.path().join("示例产品");
+    fs::create_dir_all(&folder)?;
+    // 「输出」被一份普通文件占着，修订复制不进去。
+    fs::write(folder.join("输出"), "不是文件夹")?;
+    chat.side.update_project_meta(
+        ID,
+        None,
+        &Actor::Engineer { name: None },
+        ProjectPatch {
+            folder: Some(folder.to_string_lossy().into_owned()),
+            ..ProjectPatch::default()
+        },
+    )?;
+    let task = json!({"title": "补齐用量", "doneWhen": "用量与 BOM 一致", "step": "draft", "operationIds": ["OP2"]});
+    let task = chat.main.ok("add_task", task).await?;
+    let task = task["id"].as_str().ok_or("任务没有编号")?.to_owned();
+    chat.main.ok("start_task", json!({"taskId": task})).await?;
+    let early = chat.main.ok("submit_task", json!({"taskId": task})).await?;
+    assert_eq!(early["task"]["state"], json!({"kind": "verifying"}));
+
+    let generated = chat.main.ok("generate", json!({})).await?;
+    assert_eq!(generated["revision"], 1);
+    assert!(
+        generated["outputSkipped"]
+            .as_str()
+            .is_some_and(|r| r.contains("失败")),
+        "{generated}"
+    );
+    assert_eq!(generated["verified"][0]["task"], task.as_str());
+    let state = chat
+        .side
+        .tasks(&chat.cid)?
+        .into_iter()
+        .find(|t| t.id == task)
+        .map(|t| t.state)
+        .ok_or("账本里没有这一项")?;
+    assert!(!matches!(state, TaskState::Verifying), "{state:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_ledger_and_questions() -> TestResult {
     let chat = chat(ChatMode::Dispatch, Some(ID))?;
     let add = |title: &str| json!({"title": title, "doneWhen": "用量与 BOM 一致", "step": "draft", "operationIds": ["OP2"]});
@@ -1451,6 +1509,65 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_in_chunks() -> TestResult 
         .await?;
     assert_eq!(updated["model"], "N-2");
     assert_eq!(chat.side.project(pid)?.model, "N-2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_files_imports_only_for_a_main_agent_that_may_write() -> TestResult {
+    let mut chat = chat(ChatMode::Plan, None)?;
+    let folder = stocked(chat._dir.path(), "新产品")?;
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid.clone()),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let idle = json!({"kind": "waiting", "missing": [], "duplicated": [], "ambiguous": []});
+
+    let unapproved = chat.main.ok("files", json!({})).await?;
+    assert_eq!(unapproved["import"], idle, "计划没确认时不导入");
+    assert!(unapproved["note"].is_string(), "{unapproved}");
+
+    let task = json!({"title": "导入资料", "doneWhen": "有导入记录", "step": "import"});
+    let task = chat.main.ok("add_task", task).await?;
+    let task = task["id"].as_str().ok_or("任务没有编号")?.to_owned();
+    chat.main
+        .ok("propose_plan", json!({"taskIds": [task]}))
+        .await?;
+    chat.side.append_event(
+        &chat.cid,
+        Some(&chat.turn),
+        &Actor::Engineer { name: None },
+        EventBody::PlanApproved,
+    )?;
+    let reviewer = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Review {
+            operation_ids: vec!["A01".into()],
+        }),
+    )?;
+    assert_eq!(
+        reviewer.ok("files", json!({})).await?["import"],
+        idle,
+        "子 Agent 读取不导入"
+    );
+    let jobs = send(&chat.main.app, get("/api/imports")?).await?.json()?;
+    assert_eq!(jobs, json!([]));
+    assert!(chat.side.project(&pid)?.route.is_empty());
+
+    let mut approved = chat.main.ok("files", json!({})).await?;
+    assert_eq!(approved["import"]["kind"], "running", "{approved}");
+    assert!(approved.get("note").is_none());
+    for _ in 0..500 {
+        if approved["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        approved = chat.main.ok("files", json!({})).await?;
+    }
+    assert_eq!(approved["import"]["kind"], "imported", "{approved}");
     Ok(())
 }
 

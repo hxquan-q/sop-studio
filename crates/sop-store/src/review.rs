@@ -15,6 +15,7 @@ use sop_writer::{BookSheetInput, DirMedia, Template};
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
+use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
 /// 每个修订能否署名，顺序与修订一致。
@@ -349,6 +350,7 @@ impl Store {
             file,
             created_at: now()?,
             parent: latest.map(|l| l.number),
+            output_skipped: None,
         };
         update_states(&mut project, &pages, &audit.findings);
 
@@ -372,7 +374,8 @@ impl Store {
         Ok(rev)
     }
 
-    /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹。
+    /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
+    /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
         let bytes = self.book_bytes(id)?;
         let origin = if self.latest_revision(id)?.is_some() {
@@ -380,8 +383,9 @@ impl Store {
         } else {
             RevisionOrigin::Generated
         };
-        let rev = self.add_revision(id, origin, &bytes)?;
-        self.write_output(id, &rev, &bytes)?;
+        let project = self.project(id)?;
+        let mut rev = self.add_revision(id, origin, &bytes)?;
+        rev.output_skipped = write_output(&project, &rev, &bytes);
         Ok(rev)
     }
 

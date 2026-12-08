@@ -27,7 +27,7 @@ use crate::api::{
 use crate::error::ApiError;
 use crate::imports::{bad_form, write_field};
 use crate::mcp::random_hex;
-use crate::routes::{ApiResult, AppState, NEW_PROJECT_LIMIT, with_store};
+use crate::routes::{ApiResult, AppState, SOURCE_LIMIT, with_store};
 use crate::runtime::{DEFAULT_TITLE, Record};
 
 /// 事件流没有新事件时隔这么久再查，与 Agent 回复片段的攒批间隔一致。
@@ -50,7 +50,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}/messages", post(send))
         .route(
             "/conversations/{cid}/attachments",
-            post(attach).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+            post(attach).layer(DefaultBodyLimit::max(SOURCE_LIMIT)),
         )
         .route("/conversations/{cid}/stop", post(stop))
         .route("/conversations/{cid}/resume", post(resume))

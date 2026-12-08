@@ -1,6 +1,5 @@
-//! 导入产品资料：收下工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、整理后写进
-//! 项目。读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。新建表单和文件夹项目
-//! 的自动导入共用 [`start`]。
+//! 导入文件夹项目的资料：工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、整理后
+//! 写进项目。读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。
 
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
@@ -8,11 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::extract::multipart::{Field, MultipartError};
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sop_ingest::{Alias, CancelToken, ProjectMeta, SolidCraft, import_project};
+use sop_ingest::{CancelToken, ProjectMeta, SolidCraft, import_project};
 use sop_store::{IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
@@ -52,15 +50,14 @@ pub enum ImportState {
 pub(crate) struct ImportEntry {
     pub(crate) job: ImportJob,
     pub(crate) cancel: CancelToken,
-    /// 文件夹项目导入的那组原件。
-    pub(crate) stamp: Option<Stamp>,
+    /// 这件导入用的那组原件。
+    pub(crate) stamp: Stamp,
 }
 
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
 
-/// 一份原件：存档用的名字（新建表单是原文件名，文件夹项目是在文件夹里的相对路径），
-/// 以及本机位置。
+/// 一份原件：在项目文件夹里的相对路径（也是存档用的名字）和本机位置。
 pub(crate) struct Upload {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
@@ -71,46 +68,23 @@ enum Geometry {
     Assembly(Upload),
 }
 
-/// 一次导入要的全部输入：STEP 和实例清单二选一。
-pub(crate) struct NewProject {
+/// 一次导入要的全部输入：STEP 和实例清单二选一。写进已有、还没导入过的文件夹项目；`sop` 是
+/// 文件夹里唯一的成品 SOP，用来认版式；`stamp` 记下这组原件。
+pub(crate) struct ImportInputs {
     pub(crate) meta: ProjectMeta,
-    pub(crate) aliases: Vec<Alias>,
     pub(crate) route: Upload,
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
-    pub(crate) target: Target,
-}
-
-/// 导入结果写到哪里。
-#[derive(Clone)]
-pub(crate) enum Target {
-    /// 新建项目；`layout_id` 是新页面用的版式，公司库只有一个版式时可不填。
-    New { layout_id: Option<String> },
-    /// 写进已有、还没导入过的文件夹项目。`sop` 是文件夹里唯一的成品 SOP，用来认版式；
-    /// `stamp` 记下这组原件。同一项目已有进行中的导入时不再另起一件。
-    Folder { sop: Option<PathBuf>, stamp: Stamp },
-}
-
-/// `POST /api/projects/new`。表单字段：`meta`（项目信息 JSON）、可选 `aliases`（别名 JSON）、
-/// 可选 `layoutId`，文件 `route`、`bom`，以及 `step` 与 `assembly`（SolidCraft 实例清单 JSON）二选一。
-pub(crate) async fn new_project(
-    State(state): State<AppState>,
-    multipart: Multipart,
-) -> ApiResult<(StatusCode, Json<ImportJob>)> {
-    let temp =
-        tempfile::tempdir().map_err(|e| ApiError::internal(format!("建暂存目录失败：{e}")))?;
-    let new = read_form(multipart, temp.path()).await?;
-    // 暂存目录留到作业结束。
-    let job = start(&state, new, move |_, _| drop(temp)).await?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    pub(crate) sop: Option<PathBuf>,
+    pub(crate) stamp: Stamp,
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
-/// （失败时是原因）；没排上，或文件夹项目已有进行中的导入而直接返回那件时，`then` 随之丢弃。
+/// （失败时是原因）；没排上，或项目已有进行中的导入而直接返回那件时，`then` 随之丢弃。
 pub(crate) async fn start(
     state: &AppState,
-    mut new: NewProject,
+    mut new: ImportInputs,
     then: impl FnOnce(&Mutex<Store>, &Result<(), String>) + Send + 'static,
 ) -> ApiResult<ImportJob> {
     let geometry = match (new.step.take(), new.assembly.take()) {
@@ -125,31 +99,20 @@ pub(crate) async fn start(
     };
 
     let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
-    let (id, target, jobs) = (
+    let (id, stamp, jobs) = (
         new.meta.id.clone(),
-        new.target.clone(),
+        new.stamp.clone(),
         Arc::clone(&state.imports),
     );
     let cancel = CancelToken::new();
     let token = cancel.clone();
-    // 检查和登记作业在同一把存储锁内，同一文件夹项目不会同时起两件导入。
+    // 检查和登记作业在同一把存储锁内，同一项目不会同时起两件导入。
     let (job, cache, fresh) = with_store(state, move |s| {
-        let names = names.each_ref().map(String::as_str);
-        let stamp = match &target {
-            Target::New { layout_id } => {
-                s.check_new_project(&id, &names, layout_id.as_deref())?;
-                None
-            }
-            Target::Folder { stamp, .. } => {
-                s.check_import(&id, &names)?;
-                Some(stamp.clone())
-            }
-        };
+        s.check_import(&id, &names.each_ref().map(String::as_str))?;
         let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if stamp.is_some()
-            && let Some(running) = jobs.values().find(|e| {
-                e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. })
-            })
+        if let Some(running) = jobs
+            .values()
+            .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
         {
             return Ok((running.job.clone(), s.solidcraft_cache(), false));
         }
@@ -233,8 +196,8 @@ pub(crate) async fn start(
 /// 读装配、整理路线和 BOM、写进项目。读装配和认版式期间不占用存储。
 #[allow(clippy::too_many_arguments)]
 fn run(
-    form: NewProject,
-    geometry: Geometry,
+    mut form: ImportInputs,
+    mut geometry: Geometry,
     cache: &FsPath,
     store: &Mutex<Store>,
     jobs: &Jobs,
@@ -251,12 +214,28 @@ fn run(
             .lock()
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())
     };
+    // 读装配要十几分钟，期间文件夹里的原件可能被换掉：先复制一份，解析和归档都用副本，
+    // 归档才和读出的数据对得上。
+    stage("复制原件");
+    let staged = tempfile::Builder::new()
+        .prefix("sop-import-")
+        .tempdir()
+        .map_err(|e| format!("建暂存目录失败：{e}"))?;
+    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
+        stage_copy(upload, staged.path())?;
+    }
+    // 出错说明里的副本位置换回原件在项目文件夹里的相对路径。
+    let prefix = format!("{}{}", staged.path().display(), std::path::MAIN_SEPARATOR);
+    let reason = |e: &dyn std::fmt::Display| e.to_string().replace(&prefix, "");
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
             stage("读取 STEP 装配");
             solidcraft
                 .assembly_cancellable(&step.path, cache, cancel)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| reason(&e))?
         }
         Geometry::Assembly(file) => {
             std::fs::read(&file.path).map_err(|e| format!("读取实例清单失败：{e}"))?
@@ -267,24 +246,17 @@ fn run(
     }
     stage("整理工艺路线与 BOM");
     let id = form.meta.id.clone();
-    let draft = import_project(
-        form.meta,
-        &form.route.path,
-        &form.bom.path,
-        &assembly,
-        &form.aliases,
-    )
-    .map_err(|e| e.to_string())?;
-    let layout_id = match &form.target {
-        Target::New { layout_id } => layout_id.clone(),
-        Target::Folder { sop: Some(sop), .. } => {
+    let draft = import_project(form.meta, &form.route.path, &form.bom.path, &assembly, &[])
+        .map_err(|e| reason(&e))?;
+    let layout_id = match &form.sop {
+        Some(sop) => {
             let layouts = locked()?
                 .library_or_empty()
                 .map_err(|e| e.to_string())?
                 .layouts;
             finished_sop_layout(sop, &layouts)
         }
-        Target::Folder { sop: None, .. } => None,
+        None => None,
     };
     if is_cancelled() {
         return Err("已手动取消".into());
@@ -306,15 +278,9 @@ fn run(
     {
         return Err("已手动取消".into());
     }
-    match &form.target {
-        Target::New { .. } => {
-            store.create_project(draft, &sources, step_index, layout_id.as_deref())
-        }
-        Target::Folder { .. } => {
-            store.import_into(&id, draft, &sources, step_index, layout_id.as_deref())
-        }
-    }
-    .map_err(|e| e.to_string())?;
+    store
+        .import_into(&id, draft, &sources, step_index, layout_id.as_deref())
+        .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
         entry.job.state = ImportState::Done;
     }
@@ -327,86 +293,25 @@ impl Geometry {
             Self::Step(upload, _) | Self::Assembly(upload) => upload,
         }
     }
-}
 
-async fn read_form(mut multipart: Multipart, dir: &FsPath) -> ApiResult<NewProject> {
-    let mut meta = None;
-    let mut aliases = Vec::new();
-    let mut layout_id = None;
-    let mut files: HashMap<String, Upload> = HashMap::new();
-    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
-        let name = field.name().unwrap_or_default().to_owned();
-        match name.as_str() {
-            "meta" => meta = Some(json_field::<ProjectMeta>(field, "项目信息").await?),
-            "aliases" => aliases = json_field(field, "别名表").await?,
-            "layoutId" => {
-                let text = field.text().await.map_err(bad_form)?;
-                layout_id = Some(text.trim().to_owned()).filter(|t| !t.is_empty());
-            }
-            "route" | "bom" | "step" | "assembly" => {
-                if files.contains_key(&name) {
-                    return Err(ApiError::bad_request(format!(
-                        "{}只能上传一份",
-                        label(&name)
-                    )));
-                }
-                let upload = save(field, dir, &name).await?;
-                files.insert(name, upload);
-            }
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "不认识的表单字段「{other}」"
-                )));
-            }
+    fn upload_mut(&mut self) -> &mut Upload {
+        match self {
+            Self::Step(upload, _) | Self::Assembly(upload) => upload,
         }
     }
-    let meta = meta.ok_or_else(|| ApiError::bad_request("缺少项目信息"))?;
-    let mut required = |kind: &str| {
-        files
-            .remove(kind)
-            .ok_or_else(|| ApiError::bad_request(format!("缺少{}", label(kind))))
-    };
-    Ok(NewProject {
-        meta,
-        aliases,
-        route: required("route")?,
-        bom: required("bom")?,
-        step: files.remove("step"),
-        assembly: files.remove("assembly"),
-        target: Target::New { layout_id },
-    })
 }
 
-fn label(kind: &str) -> &'static str {
-    match kind {
-        "route" => "工艺路线",
-        "bom" => "BOM",
-        "step" => "STEP 装配",
-        _ => "实例清单",
+/// 把原件按它在项目文件夹里的相对路径复制到 `dir` 下，之后改用副本。保留文件名：读表格时
+/// 按扩展名选格式。相对路径在登记作业前已检查过。
+fn stage_copy(upload: &mut Upload, dir: &FsPath) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("复制原件 {} 失败：{e}", upload.name);
+    let copy = dir.join(&upload.name);
+    if let Some(parent) = copy.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
     }
-}
-
-async fn json_field<T: DeserializeOwned>(field: Field<'_>, what: &str) -> ApiResult<T> {
-    let text = field.text().await.map_err(bad_form)?;
-    serde_json::from_str(&text).map_err(|e| ApiError::bad_request(format!("{what}格式不对：{e}")))
-}
-
-/// 边收边写到暂存目录。文件名在建项目前由存储统一检查。
-async fn save(mut field: Field<'_>, dir: &FsPath, kind: &str) -> ApiResult<Upload> {
-    let name = field
-        .file_name()
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| ApiError::bad_request(format!("{}没有文件名", label(kind))))?;
-    let ext = FsPath::new(&name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-    let path = dir.join(format!("{kind}{ext}"));
-    write_field(&mut field, &path, label(kind)).await?;
-    Ok(Upload { name, path })
+    std::fs::copy(&upload.path, &copy).map_err(failed)?;
+    upload.path = copy;
+    Ok(())
 }
 
 /// 把表单里的一份文件边收边写到 `path`，返回字节数。`what` 用在出错说明里。
@@ -512,7 +417,7 @@ mod tests {
                         },
                     },
                     cancel: CancelToken::new(),
-                    stamp: None,
+                    stamp: Vec::new(),
                 },
             );
             map.insert(
@@ -524,7 +429,7 @@ mod tests {
                         state: ImportState::Done,
                     },
                     cancel: CancelToken::new(),
-                    stamp: None,
+                    stamp: Vec::new(),
                 },
             );
         }
