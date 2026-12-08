@@ -1,5 +1,7 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
+pub(crate) mod viewer;
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

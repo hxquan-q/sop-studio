@@ -1,0 +1,86 @@
+/* 工序配图旁的三维模型 */
+
+.model-viewer {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.model-viewer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.model-viewer-bar .flow-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-viewer-spacer {
+  flex: 1;
+}
+
+.model-viewer-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  height: min(56vh, 520px);
+  overflow: hidden;
+  border: 1px solid var(--sop-line);
+  border-radius: 8px;
+  background: var(--sop-surface);
+}
+
+.model-viewer-stage {
+  min-width: 0;
+  min-height: 0;
+}
+
+.model-viewer-stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.model-viewer-stage[data-pickable="true"] canvas {
+  cursor: crosshair;
+}
+
+.model-viewer-tree {
+  width: 220px;
+  overflow: auto;
+  padding: 8px;
+  border-left: 1px solid var(--sop-line);
+  font-size: 12px;
+}
+
+.model-viewer-tree ul {
+  margin: 0;
+  padding-left: 12px;
+  list-style: none;
+}
+
+.model-viewer-tree > ul {
+  padding-left: 0;
+}
+
+.model-viewer-tree summary {
+  cursor: default;
+}
+
+.model-viewer-hit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.model-viewer-hit code {
+  color: var(--sop-muted);
+}

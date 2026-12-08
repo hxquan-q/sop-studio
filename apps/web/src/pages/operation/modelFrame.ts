@@ -1,0 +1,61 @@
+import { Matrix4, Raycaster, Vector2, Vector3, type Camera, type Object3D } from "three";
+
+export type Vec3 = [number, number, number];
+
+/*
+ * 源码已核：SolidCraft crates/io/src/glb.rs（应用固定的两版逐字相同）。顶点和实例节点矩阵都用毫米、
+ * Z 轴朝上；根节点加 rotation [-√½, 0, 0, √½]（绕 X 轴 −90°）和 scale [0.001, 0.001, 0.001]
+ * （glb.rs:730-734）。按根节点加载后场景是米、Y 轴朝上，(x, y, z) 映射为 0.001·(x, z, −y)。
+ */
+
+/** 导出的 GLB 已换成 Y 轴朝上。源码已核，出处见上。 */
+export const GLB_Y_UP = true;
+
+/** GLB 的一个长度单位合 1000 毫米（根节点 scale 0.001）。源码已核，出处见上。 */
+export const GLB_UNIT_MM = 1000;
+
+/**
+ * GLB 场景坐标到 SolidCraft 模型坐标（毫米，Z 轴朝上）的变换。挂在模型根节点上，
+ * 之后场景的世界坐标就是 SolidCraft 坐标，相机算出的视线可以直接交给 `view.pick`。
+ */
+export function glbToSolidCraft(yUp = GLB_Y_UP, unitMm = GLB_UNIT_MM): Matrix4 {
+  const matrix = new Matrix4().makeScale(unitMm, unitMm, unitMm);
+  // glTF 的 (x, y, z) 对应 SolidCraft 的 (x, −z, y)，即绕 X 轴转 +90°。
+  if (yUp) matrix.premultiply(new Matrix4().makeRotationX(Math.PI / 2));
+  return matrix;
+}
+
+export function toSolidCraft(point: Vec3, matrix = glbToSolidCraft()): Vec3 {
+  return new Vector3(...point).applyMatrix4(matrix).toArray() as Vec3;
+}
+
+/** 画布上一点换成标准化设备坐标：x、y 在 −1…1，y 向上。 */
+export function toNdc(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }) {
+  return {
+    x: ((clientX - rect.left) / rect.width) * 2 - 1,
+    y: -((clientY - rect.top) / rect.height) * 2 + 1,
+  };
+}
+
+/** 过画布上一点的视线，用场景世界坐标，也就是 SolidCraft 坐标。方向为单位向量。 */
+export function solidCraftRay(camera: Camera, ndc: { x: number; y: number }): { origin: Vec3; direction: Vec3 } {
+  const raycaster = new Raycaster();
+  raycaster.setFromCamera(new Vector2(ndc.x, ndc.y), camera);
+  return {
+    origin: raycaster.ray.origin.toArray() as Vec3,
+    direction: raycaster.ray.direction.toArray() as Vec3,
+  };
+}
+
+export type TreeNode = { id: number; name: string; children: TreeNode[] };
+
+/**
+ * GLB 里带名字的节点组成的树；没有名字的节点不单列，子节点上提一级。
+ * 节点名就是实例名 `{组件名}:{k}`，整机内唯一，但节点不带实例 ID；要换回 ID 得拿名字路径去对
+ * `component.list`，本版只显示不换算。
+ */
+export function assemblyTree(object: Object3D): TreeNode[] {
+  const children = object.children.flatMap(assemblyTree);
+  const name: unknown = object.userData.name;
+  return typeof name === "string" && name ? [{ id: object.id, name, children }] : children;
+}

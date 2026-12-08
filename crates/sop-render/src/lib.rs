@@ -17,6 +17,7 @@ use thiserror::Error;
 use ts_rs::TS;
 
 pub use renderer::Renderer;
+pub use renderer::viewer::PickHit;
 
 /// 需要突出显示并加标注的装配实例。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

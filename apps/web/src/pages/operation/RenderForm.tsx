@@ -9,7 +9,7 @@ import type { Side } from "../../model/Side";
 import type { ViewOrder } from "../../model/ViewOrder";
 import type { ViewPurpose } from "../../model/ViewPurpose";
 
-function focusGroups(page: Page, ingest: IngestRecord) {
+export function focusGroups(page: Page, ingest: IngestRecord) {
   return page.materials.flatMap((material) => {
     const row = ingest.bom.find((line) => line.partNo === material.partNo &&
       material.sources.some((source) => source.kind === "bom" && source.reference === line.source.reference));
@@ -18,20 +18,53 @@ function focusGroups(page: Page, ingest: IngestRecord) {
   });
 }
 
-export function RenderForm({ page, ingest, slots, start, close }: {
+/** 拾取到的实例对应的焦点选项：实例本身是候选就用它，否则用包含它的最深一级候选；都不是时为空。 */
+export function pickedFocus(groups: ReturnType<typeof focusGroups>, occurrence: string) {
+  let best: { option: string; depth: number } | undefined;
+  for (const { row, candidates } of groups) {
+    for (const { occurrenceId } of candidates) {
+      if (occurrence !== occurrenceId && !occurrence.startsWith(`${occurrenceId}/`)) continue;
+      const depth = occurrenceId.split("/").length;
+      if (!best || depth > best.depth) best = { option: `${row}:${occurrenceId}`, depth };
+    }
+  }
+  return best?.option;
+}
+
+/** 三维视图送来的焦点选项；`seq` 每次填入加一，同一选项也能再填。 */
+export type FocusFill = { option: string; seq: number };
+
+export function RenderForm({ page, ingest, slots, start, close, fill }: {
   page: Page;
   ingest: IngestRecord;
   slots: string[];
   start: (order: ViewOrder) => Promise<void>;
   close: () => void;
+  fill?: FocusFill;
 }) {
   const groups = focusGroups(page, ingest);
   const [purpose, setPurpose] = useState<ViewPurpose>(groups.length ? "localAssembly" : "overview");
   const [side, setSide] = useState<Side>("front");
   const [rows, setRows] = useState<number[]>([0]);
   const [nextId, setNextId] = useState(1);
+  const [chosen, setChosen] = useState<Record<number, string>>({});
+  const [filled, setFilled] = useState(fill?.seq);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  if (fill && fill.seq !== filled) {
+    setFilled(fill.seq);
+    if (purpose === "overview") setPurpose("localAssembly");
+    if (!rows.some((row) => chosen[row] === fill.option)) {
+      const empty = rows.find((row) => !chosen[row]);
+      if (empty !== undefined) {
+        setChosen({ ...chosen, [empty]: fill.option });
+      } else {
+        setRows([...rows, nextId]);
+        setChosen({ ...chosen, [nextId]: fill.option });
+        setNextId(nextId + 1);
+      }
+    }
+  }
   const slotOptions = side === "both" ? slots.slice(0, -1) : slots;
   const occupied = (slot: number) => page.panels.some((panel) => panel.id === `Panel_${page.id}_${slot}`);
   const freeSlot = slotOptions.findIndex((_, slot) => !occupied(slot) && (side !== "both" || !occupied(slot + 1)));
@@ -99,7 +132,8 @@ export function RenderForm({ page, ingest, slots, start, close }: {
           {rows.length > 1 && <IconButton type="button" size={2} aria-label={`移除零件 ${index + 1}`}
             onClick={() => setRows(rows.filter((value) => value !== row))}><Trash2 size={15} /></IconButton>}
         </header>
-        <label>装配实例<select name={`focus-${row}`} required defaultValue="">
+        <label>装配实例<select name={`focus-${row}`} required value={chosen[row] ?? ""}
+          onChange={(event) => setChosen({ ...chosen, [row]: event.target.value })}>
           <option value="">选择实例</option>
           {groups.map(({ row: bomRow, material, candidates }) => <optgroup key={bomRow} label={`${material.name} · ${material.partNo}`}>
             {candidates.map((candidate) => <option key={candidate.occurrenceId} value={`${bomRow}:${candidate.occurrenceId}`}>
