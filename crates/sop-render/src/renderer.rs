@@ -1627,10 +1627,13 @@ mod tests {
         Ok(recipe.camera.clone())
     }
 
+    /// 出图结果，以及假会话收到的命令和拾取射线。
+    type Rendered = (RenderedView, Vec<String>, Vec<Value>);
+
     fn render_with(
         pick: fn(&Value) -> Value,
         request: &ViewRequest,
-    ) -> Result<(RenderedView, Vec<String>, Vec<Value>), Box<dyn std::error::Error>> {
+    ) -> Result<Rendered, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let world = World::locked();
         let mut renderer = Fake::new(&world, png(true)?, pick).renderer(dir.path());
