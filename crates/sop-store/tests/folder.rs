@@ -260,6 +260,45 @@ fn opening_a_folder_twice_gives_the_same_project() -> TestResult {
 }
 
 #[test]
+fn drive_roots_and_the_store_are_not_project_folders() -> TestResult {
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    let mut store = Store::open(&data)?;
+    let drive = dir.path().ancestors().last().ok_or("临时目录没有根")?;
+    for refused in [
+        drive.to_path_buf(),
+        data.clone(),
+        data.join("projects").join("新产品"),
+    ] {
+        assert!(
+            matches!(
+                store.open_folder(path_str(&refused)?),
+                Err(StoreError::Invalid(_))
+            ),
+            "{}",
+            refused.display()
+        );
+    }
+    assert!(!data.join("projects").join("新产品").exists());
+    assert!(store.projects()?.is_empty());
+
+    let id = store.open_folder(path_str(&dir.path().join("新产品"))?)?.id;
+    assert!(matches!(
+        store.update_project_meta(
+            &id,
+            None,
+            &ENGINEER,
+            ProjectPatch {
+                folder: Some(path_str(&data)?.to_owned()),
+                ..ProjectPatch::default()
+            }
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn files_are_recognized_by_content() -> TestResult {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;

@@ -41,8 +41,10 @@ pub struct Incoming {
 impl Store {
     /// 打开一个文件夹项目。已有项目绑定这个文件夹就返回它；否则文件夹不存在时新建，
     /// 再建一个空项目：编号取 `p1`、`p2`……中没用过的，名称取文件夹名，型号和版本留空。
+    /// 盘符根目录和 Studio 自己的数据目录（含其中的子文件夹）不能做项目文件夹。
     pub fn open_folder(&mut self, path: &str) -> Result<Project> {
         let folder = folder_path(path)?;
+        self.check_folder(&folder)?;
         if let Some(id) = self.folder_owner(&folder, None)? {
             return self.project(&id);
         }
@@ -65,6 +67,23 @@ impl Store {
         };
         self.put_project(&project, &[])?;
         Ok(project)
+    }
+
+    fn check_folder(&self, folder: &str) -> Result<()> {
+        let path = Path::new(folder);
+        if path.parent().is_none() {
+            return Err(StoreError::Invalid(format!(
+                "{folder} 是盘符根目录，不能做项目文件夹"
+            )));
+        }
+        let store = normalized(&self.root)?;
+        let key = |p: &Path| PathBuf::from(folder_key(&p.to_string_lossy()));
+        if key(path).starts_with(key(&store)) {
+            return Err(StoreError::Invalid(format!(
+                "{folder} 在 Studio 的数据目录里，不能做项目文件夹"
+            )));
+        }
+        Ok(())
     }
 
     /// 绑定这个文件夹的项目编号；不新建。
@@ -97,7 +116,7 @@ impl Store {
 
     /// 改项目的名称、型号、版本或文件夹。名称或型号变了时，各工序页页眉的产品栏跟着改，
     /// 按普通保存页面写入，页面版本加一，写入者记为 `by`（对话里的改动带上轮次 `turn`）。
-    /// 新文件夹要存在，且不能是别的项目的文件夹。
+    /// 新文件夹要存在，且不能是别的项目的文件夹，也不能是盘符根目录或 Studio 的数据目录。
     pub fn update_project_meta(
         &mut self,
         id: &str,
@@ -122,6 +141,7 @@ impl Store {
         }
         if let Some(folder) = patch.folder {
             let folder = folder_path(&folder)?;
+            self.check_folder(&folder)?;
             if !Path::new(&folder).is_dir() {
                 return Err(StoreError::NotFound(format!("文件夹 {folder}")));
             }
@@ -344,13 +364,16 @@ fn folder_path(raw: &str) -> Result<String> {
             "项目文件夹要给绝对路径，收到的是「{raw}」"
         )));
     }
-    let absolute = std::path::absolute(path).map_err(io_at(path))?;
-    absolute
-        .components()
-        .collect::<PathBuf>()
+    normalized(path)?
         .into_os_string()
         .into_string()
         .map_err(|_| StoreError::Invalid(format!("路径「{raw}」含无法识别的字符")))
+}
+
+/// 绝对路径，去掉 `.`、`..` 和末尾的分隔符。
+fn normalized(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(io_at(path))?;
+    Ok(absolute.components().collect())
 }
 
 /// 相对项目文件夹的路径，以 `/` 分隔，不能跳出文件夹。
