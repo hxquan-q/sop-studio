@@ -270,6 +270,7 @@ fn usage_over_bom_total_is_blocked() -> TestResult {
     Ok(())
 }
 
+/// 同料号的用量按 BOM 行序先分给前面的行，缺口记在第一条没分足的行上。
 #[test]
 fn usage_short_of_bom_total_needs_review() -> TestResult {
     let mut bom = bom();
@@ -278,11 +279,40 @@ fn usage_short_of_bom_total_needs_review() -> TestResult {
     assert_eq!(
         summary(&result),
         [
-            ("bom:6:allocation", Severity::Review, Some("8"), Some("4")),
+            ("bom:9:allocation", Severity::Review, Some("8"), Some("4")),
             ("bom:11:allocation", Severity::Review, Some("2"), Some("0")),
         ]
     );
     assert_eq!(result.verdict, Verdict::NeedsReview);
+    Ok(())
+}
+
+/// 数量格写成“4个”的行只记位置，不计入加总。
+#[test]
+fn quantity_cell_that_is_not_an_integer_is_not_counted() -> TestResult {
+    let mut pages = pages(Some(4))?;
+    for m in &mut pages[1].materials {
+        if m.part_no == "M-002" {
+            m.qty_page = Quantity::Measured {
+                value: 4.0,
+                unit: "个".into(),
+            };
+        }
+    }
+    let result = audit(&pages, &bom())?;
+    assert_eq!(
+        summary(&result),
+        [("bom:9:allocation", Severity::Review, Some("8"), Some("4"))]
+    );
+    assert_eq!(
+        result.findings[0].sources,
+        [
+            bom_source(6),
+            bom_source(9),
+            sheet_cell("工序一!C5"),
+            sheet_cell("工序二!C6"),
+        ]
+    );
     Ok(())
 }
 
@@ -331,6 +361,68 @@ fn assembly_prefabricated_from_its_children_is_covered() -> TestResult {
             ("bom:12:allocation", Severity::Review, Some("2"), Some("0")),
             ("bom:13:allocation", Severity::Review, Some("4"), Some("3")),
         ]
+    );
+    Ok(())
+}
+
+/// 螺钉 S-300 一份在组件第 12 行之下（4 件），另一份是独立的第 14 行（2 件）。
+fn shared_screw(assembly: &'static str) -> Vec<Line> {
+    let mut bom = bom();
+    bom.extend([
+        line(12, "6", None, assembly, Some(1)),
+        line(13, "6.1", Some("6"), "S-300", Some(4)),
+        line(14, "7", None, "S-300", Some(2)),
+    ]);
+    bom
+}
+
+/// 外购组件整件装入后，组件里的螺钉不计入应分用量；独立行多分即重复分料。
+#[test]
+fn shared_part_under_a_purchased_assembly_counts_only_the_standalone_row() -> TestResult {
+    let bom = shared_screw("A-100");
+    let installed = |screws| {
+        with_part(
+            with_part(pages(Some(4))?, 1, "A-100", 1)?,
+            0,
+            "S-300",
+            screws,
+        )
+    };
+
+    let result = audit(&installed(2)?, &bom)?;
+    assert!(result.findings.is_empty(), "{:#?}", result.findings);
+    assert_eq!(result.verdict, Verdict::Pass);
+
+    let result = audit(&installed(5)?, &bom)?;
+    assert_eq!(
+        summary(&result),
+        [(
+            "bom:14:allocation",
+            Severity::Blocking,
+            Some("2"),
+            Some("5")
+        )]
+    );
+    let excluded = Source {
+        note: Some("随第12行整件装入，不计入应分用量".into()),
+        ..bom_source(13)
+    };
+    assert_eq!(
+        result.findings[0].sources,
+        [excluded, bom_source(14), sheet_cell("工序一!G5")]
+    );
+    assert_eq!(result.verdict, Verdict::Blocked);
+    Ok(())
+}
+
+/// 自制组件的螺钉在预制工序分足，组件以预制件带入；独立行缺的 2 件记在第 14 行。
+#[test]
+fn shared_part_under_a_prefabricated_assembly_reports_the_missing_standalone_row() -> TestResult {
+    let bom = shared_screw("P-200");
+    let result = audit(&with_part(pages(Some(4))?, 0, "S-300", 4)?, &bom)?;
+    assert_eq!(
+        summary(&result),
+        [("bom:14:allocation", Severity::Review, Some("6"), Some("4"))]
     );
     Ok(())
 }
