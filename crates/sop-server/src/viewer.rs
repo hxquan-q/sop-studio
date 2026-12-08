@@ -30,10 +30,22 @@ pub struct ViewerStatus {
     pub step: String,
     /// 当前 STEP 和 SolidCraft 版本对应的 GLB，路径相对项目目录；还没导出时为空。
     pub model: Option<String>,
-    /// SolidCraft 会话开着这个模型且空闲，可以拾取。
-    pub pickable: bool,
+    pub session: ViewerSession,
     /// 本项目最近一次三维预览作业。
     pub job: Option<ViewerJob>,
+}
+
+/// 共用的 SolidCraft 会话此刻能否为这个模型拾取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewerSession {
+    /// 开着这个模型且空闲，可以拾取。
+    Ready,
+    /// 正在出图或打开模型，结束后再查。
+    Busy,
+    /// 没开着这个模型或已中断，拾取前要先打开。
+    Closed,
 }
 
 /// 一次三维预览作业：必要时打开模型，GLB 还没导出就导出。
@@ -128,10 +140,15 @@ async fn locate(state: &AppState, project_id: &str) -> ApiResult<Model> {
     .await
 }
 
-/// 会话开着这个模型且没有中断。
-fn holds(slot: &Option<Session>, sha256: &str) -> bool {
-    slot.as_ref()
-        .is_some_and(|open| open.sha256 == sha256 && !open.renderer.is_broken())
+fn readiness(slot: &Option<Session>, sha256: &str) -> ViewerSession {
+    let holds = slot
+        .as_ref()
+        .is_some_and(|open| open.sha256 == sha256 && !open.renderer.is_broken());
+    if holds {
+        ViewerSession::Ready
+    } else {
+        ViewerSession::Closed
+    }
 }
 
 /// `GET /api/projects/{id}/viewer`。
@@ -140,10 +157,10 @@ pub(crate) async fn status(
     Path(project_id): Path<String>,
 ) -> ApiResult<Json<ViewerStatus>> {
     let model = locate(&state, &project_id).await?;
-    let pickable = match state.render_session.session.try_lock() {
-        Ok(slot) => holds(&slot, &model.sha256),
-        Err(TryLockError::Poisoned(poisoned)) => holds(&poisoned.into_inner(), &model.sha256),
-        Err(TryLockError::WouldBlock) => false,
+    let session = match state.render_session.session.try_lock() {
+        Ok(slot) => readiness(&slot, &model.sha256),
+        Err(TryLockError::Poisoned(poisoned)) => readiness(&poisoned.into_inner(), &model.sha256),
+        Err(TryLockError::WouldBlock) => ViewerSession::Busy,
     };
     let job = {
         let jobs = state
@@ -159,7 +176,7 @@ pub(crate) async fn status(
     Ok(Json(ViewerStatus {
         step: model.sha256,
         model: model.exists.then_some(model.rel),
-        pickable,
+        session,
         job,
     }))
 }
@@ -430,12 +447,13 @@ while ($true) {
     async fn export_then_pick_on_shared_session() -> TestResult {
         let dir = tempfile::TempDir::new()?;
         let exe = fake_solidcraft(dir.path())?;
-        let app = AppState::new(store(dir.path())?, None, Some(exe))?.router();
+        let state = AppState::new(store(dir.path())?, None, Some(exe))?;
+        let app = state.router();
 
         let (status, before) = json(&app, "GET", "/api/projects/demo/viewer", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(before["model"], Value::Null);
-        assert_eq!(before["pickable"], false);
+        assert_eq!(before["session"], "closed");
         let step = before["step"].as_str().ok_or("没有 STEP 摘要")?.to_owned();
         let ray = json!({ "step": step, "origin": [0, 0, 100], "direction": [0, 0, -1] });
 
@@ -448,27 +466,50 @@ while ($true) {
         .await?;
         assert_eq!(status, StatusCode::CONFLICT, "会话没开时不在请求里打开模型");
 
+        // 另一个线程占着会话，相当于正在出图。
+        let shared = Arc::clone(&state.render_session);
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _slot = shared.session.lock();
+            let _ = locked.send(());
+            let _ = wait_release.recv();
+        });
+        wait_locked.recv()?;
+        let (_, busy) = json(&app, "GET", "/api/projects/demo/viewer", None).await?;
+        assert_eq!(busy["session"], "busy");
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/projects/demo/viewer/pick",
+            Some(ray.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "会话正忙时不排队等");
+        release.send(())?;
+        holder.join().map_err(|_| "占用会话的线程出错")?;
+
         let (status, job) = json(&app, "POST", "/api/projects/demo/viewer", None).await?;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(job["state"]["kind"], "running");
         let id = job["id"].as_str().ok_or("没有作业号")?.to_owned();
-        let mut state = Value::Null;
+        let mut job_state = Value::Null;
         for _ in 0..300 {
-            state = json(&app, "GET", &format!("/api/viewer-jobs/{id}"), None)
+            job_state = json(&app, "GET", &format!("/api/viewer-jobs/{id}"), None)
                 .await?
                 .1["state"]
                 .clone();
-            if state["kind"] != "running" {
+            if job_state["kind"] != "running" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(state, json!({ "kind": "done" }));
+        assert_eq!(job_state, json!({ "kind": "done" }));
 
         let (_, after) = json(&app, "GET", "/api/projects/demo/viewer", None).await?;
         let model = after["model"].as_str().ok_or("导出后应有 GLB")?;
         assert_eq!(model, format!("viewer/0.53.0-test/{step}.glb"));
-        assert_eq!(after["pickable"], true);
+        assert_eq!(after["session"], "ready");
         assert_eq!(after["job"]["id"], id.as_str());
         let (status, glb) = call(
             &app,

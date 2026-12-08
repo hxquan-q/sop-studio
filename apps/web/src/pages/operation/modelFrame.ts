@@ -2,10 +2,16 @@ import { Matrix4, Raycaster, Vector2, Vector3, type Camera, type Object3D } from
 
 export type Vec3 = [number, number, number];
 
-/** SolidCraft 导出 GLB 时是否已按 glTF 规范把 Z 朝上换成 Y 朝上。待实测。 */
+/*
+ * 源码已核：SolidCraft crates/io/src/glb.rs（应用固定的两版逐字相同）。顶点和实例节点矩阵都用毫米、
+ * Z 轴朝上；根节点加 rotation [-√½, 0, 0, √½]（绕 X 轴 −90°）和 scale [0.001, 0.001, 0.001]
+ * （glb.rs:730-734）。按根节点加载后场景是米、Y 轴朝上，(x, y, z) 映射为 0.001·(x, z, −y)。
+ */
+
+/** 导出的 GLB 已换成 Y 轴朝上。源码已核，出处见上。 */
 export const GLB_Y_UP = true;
 
-/** GLB 的一个长度单位合多少毫米：按 glTF 规范用米时为 1000，原样沿用毫米时为 1。待实测。 */
+/** GLB 的一个长度单位合 1000 毫米（根节点 scale 0.001）。源码已核，出处见上。 */
 export const GLB_UNIT_MM = 1000;
 
 /**
@@ -43,7 +49,11 @@ export function solidCraftRay(camera: Camera, ndc: { x: number; y: number }): { 
 
 export type TreeNode = { id: number; name: string; children: TreeNode[] };
 
-/** GLB 里带名字的节点组成的树；没有名字的节点不单列，子节点上提一级。 */
+/**
+ * GLB 里带名字的节点组成的树；没有名字的节点不单列，子节点上提一级。
+ * 节点名就是实例名 `{组件名}:{k}`，整机内唯一，但节点不带实例 ID；要换回 ID 得拿名字路径去对
+ * `component.list`，本版只显示不换算。
+ */
 export function assemblyTree(object: Object3D): TreeNode[] {
   const children = object.children.flatMap(assemblyTree);
   const name: unknown = object.userData.name;

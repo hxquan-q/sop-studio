@@ -77,6 +77,14 @@ function useViewerStatus(projectId: string) {
     };
   }, [running]);
 
+  // 会话被出图占着时隔一会儿再查，出图结束后自动变为可拾取或待打开。
+  const busy = !running && status?.session === "busy";
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => setVersion((value) => value + 1), 3000);
+    return () => clearTimeout(timer);
+  }, [busy, version]);
+
   async function prepare() {
     setError("");
     try {
@@ -92,7 +100,7 @@ function useViewerStatus(projectId: string) {
     setVersion((value) => value + 1);
   }
 
-  return { status, error, running: Boolean(running), prepare, reload };
+  return { status, error, running: Boolean(running), busy, prepare, reload };
 }
 
 /** 载入 GLB 并接管画布：转动缩放、悬停高亮网格、点击时交出 SolidCraft 坐标下的视线。 */
@@ -164,6 +172,7 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
     observer.observe(element);
 
     let disposed = false;
+    // 整个 GLB 一次读入；整机 GLB 的体积待实测。
     new GLTFLoader().load(
       url,
       (gltf) => {
@@ -200,6 +209,7 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
     const pointer = new Vector2();
     let hovered: { mesh: Mesh; material: Material | Material[] } | undefined;
     let hoverFrame = 0;
+    // 悬停在显示网格上逐帧做射线检测，没有加速结构；整机网格上是否卡顿待实测。
     const hover = () => {
       hoverFrame = 0;
       raycaster.setFromCamera(pointer, camera);
@@ -247,6 +257,7 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
         for (const material of [object.material].flat()) material.dispose();
       });
       renderer.dispose();
+      renderer.forceContextLoss();
       canvas.remove();
       scene.current = undefined;
       setTree([]);
@@ -283,21 +294,27 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
   focusFor: (occurrence: string) => string | undefined;
   onFill: (option: string) => void;
 }) {
-  const { status, error, running, prepare, reload } = useViewerStatus(projectId);
-  const [hit, setHit] = useState<PickHit | null>();
+  const { status, error, running, busy, prepare, reload } = useViewerStatus(projectId);
+  // 命中结果记着拾取时的 STEP 摘要，模型换过就不再显示，免得把旧模型的实例填进表单。
+  const [picked, setPicked] = useState<{ step: string; hit: PickHit | null }>();
   const [picking, setPicking] = useState(false);
   const [pickError, setPickError] = useState("");
   const url = status?.model ? projectFileUrl(projectId, status.model) : undefined;
+  const pickable = status?.session === "ready";
+  const hit = picked && picked.step === status?.step ? picked.hit : undefined;
 
   async function pick(ray: Ray) {
-    if (!status?.pickable || picking) return;
+    if (!status || !pickable || picking) return;
     setPicking(true);
     setPickError("");
     try {
-      setHit(await pickInstance(projectId, { step: status.step, ...ray }));
+      setPicked({ step: status.step, hit: await pickInstance(projectId, { step: status.step, ...ray }) });
     } catch (failure) {
       setPickError(errorText(failure));
-      if (failure instanceof ApiError && failure.status === 409) reload();
+      if (failure instanceof ApiError && failure.status === 409) {
+        setPicked(undefined);
+        reload();
+      }
     } finally {
       setPicking(false);
     }
@@ -306,20 +323,21 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
   const view = useModelScene(url, (ray) => void pick(ray), hit?.point);
   const job = status?.job;
   const option = hit ? focusFor(hit.occurrence) : undefined;
-  const ready = Boolean(status?.model && status.pickable);
+  const ready = Boolean(status?.model && pickable);
 
   return <section className="model-viewer" aria-label="三维模型">
     <div className="model-viewer-bar">
       {running && job?.state.kind === "running" && <span className="flow-status" role="status"><Spinner size={2} />{job.state.stage}</span>}
       {!running && job?.state.kind === "failed" && <span className="flow-error" role="alert">{job.state.reason}</span>}
+      {busy && <span className="flow-status" role="status"><Spinner size={2} />SolidCraft 正忙</span>}
       {view.loading && <span className="flow-status" role="status"><Spinner size={2} />载入模型</span>}
       {picking && <span className="flow-status" role="status"><Spinner size={2} />拾取中</span>}
       {(error || view.error || pickError) && <span className="flow-error" role="alert">{error || view.error || pickError}</span>}
       <span className="model-viewer-spacer" />
-      {status && !running && !ready && <Button type="button" size="small" variant="outline" onClick={() => void prepare()}>打开三维模型</Button>}
+      {status && !running && !busy && !ready && <Button type="button" size="small" variant="outline" onClick={() => void prepare()}>打开三维模型</Button>}
     </div>
     {url && <div className="model-viewer-body">
-      <div className="model-viewer-stage" ref={view.host} data-pickable={status?.pickable ? "true" : undefined} />
+      <div className="model-viewer-stage" ref={view.host} data-pickable={pickable ? "true" : undefined} />
       {view.tree.length > 0 && <nav className="model-viewer-tree" aria-label="装配树"><Tree nodes={view.tree} /></nav>}
     </div>}
     {hit === null && <p className="model-viewer-hit" role="status">未命中</p>}

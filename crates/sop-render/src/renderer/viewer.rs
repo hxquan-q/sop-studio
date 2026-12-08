@@ -16,6 +16,8 @@ use crate::camera::{Vec3, dot, scale};
 use crate::session::Session;
 
 const GLB_MAGIC: [u8; 4] = *b"glTF";
+/// 整机导出超时会杀掉会话，几十分钟的打开就白费了，所以比单步命令放宽。
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// 一条视线最先命中的装配实例。坐标用 SolidCraft 模型坐标：毫米，Z 轴朝上。
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -94,7 +96,7 @@ fn export(mcp: &mut impl Mcp, temp: &Path, out: &Path) -> Result<(), RenderError
         .tool(
             "export",
             json!({ "path": temp_text, "format": "glb" }),
-            STEP_TIMEOUT,
+            EXPORT_TIMEOUT,
         )
         .and_then(|_| {
             let mut head = [0u8; 4];
@@ -133,7 +135,8 @@ fn pick(mcp: &mut impl Mcp, origin: Vec3, direction: Vec3) -> Result<Option<Pick
     nearest(entry)
 }
 
-/// `all: true` 时一条射线的命中按远近排列，取第一个。
+/// `all: true` 时一条射线的命中按远近排列，取第一个。除 `point`、`occurrence` 外，
+/// 整机上实际返回哪些字段待实测，缺了就留空。
 fn nearest(entry: &Value) -> Result<Option<PickHit>, RenderError> {
     let item = match entry {
         Value::Null => return Ok(None),

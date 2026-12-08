@@ -45,8 +45,26 @@ function sample() {
   }, new Uint8Array(positions.buffer));
 }
 
-async function mounted() {
-  const gltf = await new GLTFLoader().parseAsync(sample(), "");
+/** 照 SolidCraft glb.rs 的结构：顶点用毫米、Z 朝上，根节点绕 X 轴转 −90° 并缩放 0.001。 */
+function solidCraftLike() {
+  const positions = new Float32Array([10, 20, 30, 110, 20, 30, 10, 20, 130]);
+  return glb({
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [
+      { rotation: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2], scale: [0.001, 0.001, 0.001], children: [1] },
+      { name: "壳体:1", mesh: 0 },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [10, 20, 30], max: [110, 20, 130] }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: positions.byteLength }],
+    buffers: [{ byteLength: positions.byteLength }],
+  }, new Uint8Array(positions.buffer));
+}
+
+async function mounted(buffer = sample()) {
+  const gltf = await new GLTFLoader().parseAsync(buffer, "");
   const root = new Group();
   root.applyMatrix4(glbToSolidCraft());
   root.add(gltf.scene);
@@ -80,6 +98,13 @@ describe("GLB 到 SolidCraft 坐标", () => {
     const box = new Box3().setFromObject(named!);
     expectClose(box.min.toArray() as Vec3, [0, -10, 0]);
     expectClose(box.max.toArray() as Vec3, [100, -10, 100]);
+  });
+
+  it("按 SolidCraft 导出结构加载后，换回的就是原来的毫米 Z 朝上坐标", async () => {
+    const { named } = await mounted(solidCraftLike());
+    const box = new Box3().setFromObject(named!);
+    expectClose(box.min.toArray() as Vec3, [10, 20, 30]);
+    expectClose(box.max.toArray() as Vec3, [110, 20, 130]);
   });
 });
 
