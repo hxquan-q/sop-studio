@@ -13,7 +13,7 @@ use sop_model::{
     Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
 };
 use sop_store::{
-    FolderScan, ImportPlan, Incoming, ScanOutcome, StoreError, place_files, scan_folder,
+    FolderScan, ImportPlan, Incoming, ScanOutcome, Store, StoreError, place_files, scan_folder,
 };
 
 use crate::chat_api::attachment_name;
@@ -164,17 +164,36 @@ pub(crate) async fn upload(
     // 请求体已经收完。目标校验和放置用同一把存储锁，期间另一窗口不能重绑。
     with_store(&state, move |store| {
         let _staging = staging;
-        if store.project_folder(&pid)? != folder {
-            return Err(StoreError::Conflict(
-                "项目文件夹已更换，请核对当前目录后重新上传".into(),
-            ));
-        }
-        place_files(&folder, &incoming, true)
+        place_staged_files(store, &pid, &folder, &incoming)
     })
     .await?;
-    folder_state_in(&state, &id, Trigger::Auto, Some(&expected))
+    folder_state_after_files(&state, &id, &expected)
         .await
         .map(Json)
+}
+
+/// 持存储锁核对目标并放置已暂存的文件。上传和会话附件共用，期间不能从另一个窗口重绑项目。
+pub(crate) fn place_staged_files(
+    store: &Store,
+    id: &str,
+    folder: &FsPath,
+    incoming: &[Incoming],
+) -> sop_store::Result<()> {
+    if store.project_folder(id)? != folder {
+        return Err(StoreError::Conflict(
+            "项目文件夹已更换，请核对当前目录后重试".into(),
+        ));
+    }
+    place_files(folder, incoming, true)
+}
+
+/// 只在放置附件的同一个目录报告结果并尝试导入。
+pub(crate) async fn folder_state_after_files(
+    state: &AppState,
+    id: &str,
+    folder: &FsPath,
+) -> ApiResult<FolderState> {
+    folder_state_in(state, id, Trigger::Auto, Some(folder)).await
 }
 
 /// 项目文件夹的现状，按 `trigger` 排上导入。
@@ -190,17 +209,17 @@ async fn folder_state_in(
     state: &AppState,
     id: &str,
     trigger: Trigger,
-    uploaded_to: Option<&FsPath>,
+    placed_in: Option<&FsPath>,
 ) -> ApiResult<FolderState> {
     let explicit = trigger == Trigger::Explicit;
     // 导入可能恰好在取快照和排作业之间完成，这时重读一次。
     for _ in 0..2 {
         let pid = id.to_owned();
         let snapshot = with_store(state, move |s| s.folder_snapshot(&pid)).await?;
-        if uploaded_to.is_some_and(|folder| folder != snapshot.folder.as_path()) {
+        if placed_in.is_some_and(|folder| folder != snapshot.folder.as_path()) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "文件已保存在上传时的目录，之后项目文件夹已更换；请先核对两处文件夹",
+                "文件已保存在原目录，之后项目文件夹已更换；请先核对两处文件夹",
             ));
         }
         let project = snapshot.project.clone();
