@@ -224,6 +224,9 @@ fn run(
     for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
         stage_copy(upload, staged.path())?;
     }
+    // 出错说明里的副本位置换回原件在项目文件夹里的相对路径。
+    let prefix = format!("{}{}", staged.path().display(), std::path::MAIN_SEPARATOR);
+    let reason = |e: &dyn std::fmt::Display| e.to_string().replace(&prefix, "");
     if is_cancelled() {
         return Err("已手动取消".into());
     }
@@ -232,7 +235,7 @@ fn run(
             stage("读取 STEP 装配");
             solidcraft
                 .assembly_cancellable(&step.path, cache, cancel)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| reason(&e))?
         }
         Geometry::Assembly(file) => {
             std::fs::read(&file.path).map_err(|e| format!("读取实例清单失败：{e}"))?
@@ -244,7 +247,7 @@ fn run(
     stage("整理工艺路线与 BOM");
     let id = form.meta.id.clone();
     let draft = import_project(form.meta, &form.route.path, &form.bom.path, &assembly, &[])
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| reason(&e))?;
     let layout_id = match &form.sop {
         Some(sop) => {
             let layouts = locked()?
