@@ -7,3 +7,11 @@ BOM 和参考 SOP 的身份是不同的来源。项目设置里的修订不是�
 只有双方都有唯一的工艺变体声明才比较。不同文本是来源声明有分歧，不自动认定两种实体工艺如何对应；相同文本也不是兼容、确认、签署或放行。至少一边缺少这些证据为「未知」，不从相同修订号补猜。
 
 `cargo test --locked -p sop-ingest --test synthetic variant` 使用新建的合成工作簿验证同修订不同变体、原始单元格定位与未知状态。
+
+## 本机核对与继续导入
+
+当文件夹里恰好选中一份参考 SOP、双方明确声明不同变体，导入在读取装配前停止。工程师可以通过 `GET /api/projects/{id}/folder/reference-review` 读取双方的证据和当前作业号。工程师选择「排除此参考后导入」时，向同一路径 `POST {"jobId":"…","reviewId":"…","bomSha256":"…","referenceSha256":"…"}`。这是针对该项目当前暂缓事项的选择，不是工艺批准。普通重试或 Agent 工具不能代替选择。后台重新暂存输入后核对两份文件的字节；如果换过原件，旧选择不生效。
+
+归档的 `referenceAssessment` 保存对照双方及具体决定：`layoutOnly` 只采用已识别的版式，`omittedByEngineer` 不采用参考版式，`notUsed` 没有使用参考版式。原件声明未知时保持已有的版式识别，不把未知说成兼容。受控工艺步骤、签署与放行都不由该接口决定。
+
+`cargo test --locked -p sop-server --test synthetic different_workbook_variants_need_explicit_reference_omission` 验证不同的显式声明、其他项目拒绝、替换原件失效、明确排除后只用内置版式、保留原件与摘要。

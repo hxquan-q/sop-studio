@@ -80,3 +80,56 @@ impl WorkbookDeclarations {
         }
     }
 }
+
+/// 工作簿的项目内相对路径、精确原件身份和可核对声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportWorkbookEvidence {
+    pub path: String,
+    pub sha256: String,
+    pub declarations: WorkbookDeclarations,
+}
+
+/// 导入时如何对待参考文件。没有任何值允许复制参考文件的工艺或自动签署。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ReferenceImportDecision {
+    NotUsed,
+    LayoutOnly,
+    OmittedByEngineer,
+}
+
+/// 导入所核对的两份原件及参考文件用途。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReferenceAssessment {
+    pub bom: ImportWorkbookEvidence,
+    pub reference: ImportWorkbookEvidence,
+    pub comparison: DeclaredVariantComparison,
+    pub decision: ReferenceImportDecision,
+}
+
+/// 本机工程师可核对的导入暂缓事项，不提供给 MCP。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReferenceReview {
+    pub job_id: String,
+    pub review_id: String,
+    #[serde(flatten)]
+    pub assessment: ReferenceAssessment,
+}
+
+/// 明确选择排除这一组参考文件，重新导入，不代表认可参考工艺或版式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct OmitReference {
+    pub job_id: String,
+    pub review_id: String,
+    pub bom_sha256: String,
+    pub reference_sha256: String,
+}

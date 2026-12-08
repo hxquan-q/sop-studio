@@ -10,8 +10,13 @@ use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use sop_ingest::{CancelToken, ProjectMeta, SolidCraft, import_project};
-use sop_model::FileRole;
+use sop_ingest::{
+    CancelToken, ProjectMeta, SolidCraft, file_sha256, import_project, read_workbook_declarations,
+};
+use sop_model::{
+    DeclaredVariantComparison, FileRole, ImportWorkbookEvidence, ReferenceAssessment,
+    ReferenceImportDecision, ReferenceReview,
+};
 use sop_store::{FolderSnapshot, IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
@@ -49,6 +54,8 @@ pub enum ImportState {
 }
 
 const STALE_SELECTION: &str = "项目目录或原件用途已变更，请重新扫描再导入";
+pub(crate) const STALE_REFERENCE_REVIEW: &str = "来源原件或核对事项已变更，请重新核对";
+const REFERENCE_REVIEW: &str = "BOM 与参考作业指导书声明的工艺变体不同，请先核对并明确排除参考文件";
 
 /// 扫描时工程师绑定的目录与文件用途。存储锁内核对，不重新扫描或读 STEP。
 #[derive(Clone, PartialEq, Eq)]
@@ -77,10 +84,30 @@ pub(crate) struct ImportEntry {
     /// 这件导入用的那组原件。
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
+    reference_review: Option<ReferenceReview>,
 }
 
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
+
+fn latest_reference_review(
+    jobs: &HashMap<String, ImportEntry>,
+    project_id: &str,
+) -> Option<ReferenceReview> {
+    let entry = jobs
+        .values()
+        .filter(|entry| entry.job.project_id == project_id)
+        .max_by_key(|entry| job_number(&entry.job.id))?;
+    if !matches!(entry.job.state, ImportState::Failed { .. }) {
+        return None;
+    }
+    entry.reference_review.clone()
+}
+
+pub(crate) fn reference_review(state: &AppState, project_id: &str) -> Option<ReferenceReview> {
+    let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
+    latest_reference_review(&jobs, project_id)
+}
 
 /// 一份原件：在项目文件夹里的相对路径（也是存档用的名字）和本机位置。
 pub(crate) struct Upload {
@@ -101,9 +128,10 @@ pub(crate) struct ImportInputs {
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
-    pub(crate) sop: Option<PathBuf>,
+    pub(crate) sop: Option<Upload>,
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
+    pub(crate) omit_reference: Option<ReferenceReview>,
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
@@ -124,7 +152,11 @@ pub(crate) async fn start(
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),
     };
 
-    let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
+    let names: Vec<String> = [&new.route, &new.bom, geometry.upload()]
+        .into_iter()
+        .chain(new.sop.as_ref())
+        .map(|u| u.name.clone())
+        .collect();
     let (id, stamp, jobs) = (
         new.meta.id.clone(),
         new.stamp.clone(),
@@ -133,13 +165,24 @@ pub(crate) async fn start(
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let selection = new.selection.clone();
+    let omit_reference = new.omit_reference.clone();
     // 检查和登记作业在同一把存储锁内，同一项目不会同时起两件导入。
     let (job, cache, fresh) = with_store(state, move |s| {
-        s.check_import(&id, &names.each_ref().map(String::as_str))?;
+        s.check_import(&id, &names.iter().map(String::as_str).collect::<Vec<_>>())?;
         if !selection.is_current(s, &id)? {
             return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
         }
         let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(review) = &omit_reference
+            && (latest_reference_review(&jobs, &id).as_ref() != Some(review)
+                || jobs
+                    .get(&review.job_id)
+                    .is_none_or(|job| job.selection != selection))
+        {
+            return Err(sop_store::StoreError::Conflict(
+                STALE_REFERENCE_REVIEW.into(),
+            ));
+        }
         if let Some(running) = jobs
             .values()
             .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
@@ -160,6 +203,7 @@ pub(crate) async fn start(
                 cancel: token,
                 stamp,
                 selection,
+                reference_review: None,
             },
         );
         Ok((job, s.solidcraft_cache(), true))
@@ -252,12 +296,20 @@ fn run(
         .prefix("sop-import-")
         .tempdir()
         .map_err(|e| format!("建暂存目录失败：{e}"))?;
-    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
+    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()]
+        .into_iter()
+        .chain(form.sop.as_mut())
+    {
         stage_copy(upload, staged.path())?;
     }
     // 出错说明里的副本位置换回原件在项目文件夹里的相对路径。
     let prefix = format!("{}{}", staged.path().display(), std::path::MAIN_SEPARATOR);
     let reason = |e: &dyn std::fmt::Display| e.to_string().replace(&prefix, "");
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
+    stage("核对工作簿来源");
+    let (mut source_assessment, omit_reference) = assess_reference(&form, jobs, job_id)?;
     if is_cancelled() {
         return Err("已手动取消".into());
     }
@@ -280,24 +332,38 @@ fn run(
     let draft = import_project(form.meta, &form.route.path, &form.bom.path, &assembly, &[])
         .map_err(|e| reason(&e))?;
     let layout_id = match &form.sop {
-        Some(sop) => {
+        Some(sop) if !omit_reference => {
             let layouts = locked()?
                 .library_or_empty()
                 .map_err(|e| e.to_string())?
                 .layouts;
-            finished_sop_layout(sop, &layouts)
+            finished_sop_layout(&sop.path, &layouts)
         }
-        None => None,
+        _ => None,
     };
+    if let Some(assessment) = &mut source_assessment {
+        assessment.decision = if omit_reference {
+            ReferenceImportDecision::OmittedByEngineer
+        } else if layout_id.is_some() {
+            ReferenceImportDecision::LayoutOnly
+        } else {
+            ReferenceImportDecision::NotUsed
+        };
+    }
     if is_cancelled() {
         return Err("已手动取消".into());
     }
     stage("建立项目");
-    let sources = [&form.route, &form.bom, geometry.upload()].map(|u| SourceFile {
-        name: &u.name,
-        path: &u.path,
-    });
-    let step_index = matches!(geometry, Geometry::Step(..)).then_some(sources.len() - 1);
+    let primary = [&form.route, &form.bom, geometry.upload()];
+    let step_index = matches!(geometry, Geometry::Step(..)).then_some(primary.len() - 1);
+    let sources: Vec<_> = primary
+        .into_iter()
+        .chain(form.sop.as_ref())
+        .map(|u| SourceFile {
+            name: &u.name,
+            path: &u.path,
+        })
+        .collect();
     let mut store = locked()?;
     if !form
         .selection
@@ -317,12 +383,76 @@ fn run(
         return Err("已手动取消".into());
     }
     store
-        .import_into(&id, draft, &sources, step_index, layout_id.as_deref())
+        .import_into_with_reference(
+            &id,
+            draft,
+            &sources,
+            step_index,
+            layout_id.as_deref(),
+            source_assessment,
+        )
         .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
         entry.job.state = ImportState::Done;
     }
     Ok(())
+}
+
+fn assess_reference(
+    form: &ImportInputs,
+    jobs: &Jobs,
+    job_id: &str,
+) -> Result<(Option<ReferenceAssessment>, bool), String> {
+    let Some(sop) = &form.sop else {
+        return if form.omit_reference.is_some() {
+            Err(STALE_REFERENCE_REVIEW.into())
+        } else {
+            Ok((None, false))
+        };
+    };
+    let read = |input: &Upload| -> Result<ImportWorkbookEvidence, String> {
+        Ok(ImportWorkbookEvidence {
+            path: input.name.clone(),
+            sha256: file_sha256(&input.path).map_err(|_| "无法核对工作簿原件摘要".to_owned())?,
+            declarations: read_workbook_declarations(&input.path).unwrap_or_default(),
+        })
+    };
+    let bom = read(&form.bom)?;
+    let reference = read(sop)?;
+    let comparison = bom.declarations.compare_variant(&reference.declarations);
+    let assessment = ReferenceAssessment {
+        bom,
+        reference,
+        comparison,
+        decision: ReferenceImportDecision::NotUsed,
+    };
+    let requires_review = comparison == DeclaredVariantComparison::Different;
+    let omission_matches = form
+        .omit_reference
+        .as_ref()
+        .is_some_and(|review| requires_review && review.assessment == assessment);
+    if omission_matches {
+        return Ok((Some(assessment), true));
+    }
+    if requires_review
+        && let Some(entry) = jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(job_id)
+    {
+        entry.reference_review = Some(ReferenceReview {
+            job_id: job_id.to_owned(),
+            review_id: crate::mcp::random_hex(16).map_err(|_| "无法登记来源核对事项".to_owned())?,
+            assessment: assessment.clone(),
+        });
+    }
+    if form.omit_reference.is_some() {
+        return Err(STALE_REFERENCE_REVIEW.into());
+    }
+    if requires_review {
+        return Err(REFERENCE_REVIEW.into());
+    }
+    Ok((Some(assessment), false))
 }
 
 impl Geometry {
@@ -461,6 +591,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     stamp: Vec::new(),
                     selection: selection.clone(),
+                    reference_review: None,
                 },
             );
             map.insert(
@@ -474,6 +605,7 @@ mod tests {
                     cancel: CancelToken::new(),
                     stamp: Vec::new(),
                     selection,
+                    reference_review: None,
                 },
             );
         }
