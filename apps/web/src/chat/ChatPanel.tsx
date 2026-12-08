@@ -29,7 +29,7 @@ import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator"
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
-import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
+import { configuredModelSpec, defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 
@@ -47,6 +47,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   onNavigate: (route: Route) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
+  const latestSettings = useRef(ready);
+  latestSettings.current = ready;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
   const { view, state, error, transport, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
@@ -89,6 +91,9 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const mode = own.mode ?? view?.conversation.mode ?? "dispatch";
   const model = own.model ?? view?.conversation.model ?? defaultModel(ready);
   const usable = usableModels(ready).length > 0;
+  const selectionUnavailable = usable && !configuredModelSpec(ready, model);
+  const setupTitle = ready?.providers.length ? "没有可用模型" : "先添加模型服务";
+  const openModelSettings = () => onNavigate({ page: "settings" });
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
     const at = sessionRef.current;
@@ -161,9 +166,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     let sent = false;
     return run(async () => {
       if (!stillActive()) return;
-      if (!model) throw new Error("先在设置里添加模型服务");
+      if (!model || !configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
       const id = await ensure();
       if (!stillActive()) return;
+      if (!configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
       await sendMessage(id, message, mode, model, interrupt);
       sent = true;
     }).then((ok) => ok && sent);
@@ -206,6 +212,12 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const alert = (
     <>
+      {(selectionUnavailable || (ready && !usable && state.items.length > 0)) && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-2">
+          <p role="status" className="text-xs font-medium text-warning">{selectionUnavailable ? "当前模型不可用" : setupTitle}</p>
+          <Button size="xs" variant="outline" onClick={openModelSettings}>打开模型设置</Button>
+        </div>
+      )}
       {owner && owner !== ws?.projectId && (
         <div role="status" className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
           <FolderOpen className="size-4 text-muted-foreground" />
@@ -277,8 +289,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     );
   } else if (!state.items.length && !usable) {
     body = (
-      <Notice icon={<Plug />} title="先添加模型服务">
-        <Button size="sm" onClick={() => onNavigate({ page: "settings" })}>去设置</Button>
+      <Notice icon={<Plug />} title={setupTitle}>
+        <Button size="sm" onClick={openModelSettings}>打开模型设置</Button>
       </Notice>
     );
   } else if (!state.items.length) {
@@ -349,7 +361,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <Composer key={session} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
