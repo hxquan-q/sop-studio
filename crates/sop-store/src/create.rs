@@ -67,6 +67,7 @@ impl Store {
         draft: ProductDraft,
         sources: &[SourceFile<'_>],
         step_index: Option<usize>,
+        layout_id: Option<&str>,
     ) -> Result<Project> {
         let geometry = match step_index {
             Some(index) if index < sources.len() => ArchivedGeometry::Step { index },
@@ -81,7 +82,7 @@ impl Store {
             findings,
         } = draft;
         let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
-        let layout = self.check_new_project(&project.id, &names)?;
+        let layout = self.check_new_project(&project.id, &names, layout_id)?;
         let dir = self.project_dir(&project.id)?;
 
         let pages: Vec<Page> = project
@@ -130,8 +131,14 @@ impl Store {
     }
 
     /// 新建前的检查：编号未被占用、公司库有版式、原件文件名合法且不重复。
-    /// 读装配要十几分钟，界面在开始前先调用一次，避免白等。返回新页面要用的版式。
-    pub fn check_new_project(&self, id: &str, source_names: &[&str]) -> Result<Layout> {
+    /// 读装配要十几分钟，界面在开始前先调用一次，避免白等。返回新页面要用的版式：
+    /// 指定了就用指定的；没指定时公司库只能有一个版式。
+    pub fn check_new_project(
+        &self,
+        id: &str,
+        source_names: &[&str],
+        layout_id: Option<&str>,
+    ) -> Result<Layout> {
         let dir = self.project_dir(id)?;
         match self.project(id) {
             Err(StoreError::NotFound(_)) if !dir.exists() => {}
@@ -149,11 +156,19 @@ impl Store {
                 return Err(StoreError::Invalid(format!("原件文件名「{name}」重复")));
             }
         }
-        self.library()?
-            .layouts
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::Invalid("公司库还没有版式，请先导入版式模板".into()))
+        let mut layouts = self.library()?.layouts;
+        match layout_id {
+            Some(wanted) => layouts
+                .into_iter()
+                .find(|l| l.id == wanted)
+                .ok_or_else(|| StoreError::Invalid(format!("公司库里没有版式「{wanted}」"))),
+            None if layouts.len() > 1 => Err(StoreError::Invalid(
+                "公司库有多个版式，请选择新项目用哪一个".into(),
+            )),
+            None => layouts
+                .pop()
+                .ok_or_else(|| StoreError::Invalid("公司库还没有版式，请先导入版式模板".into())),
+        }
     }
 
     /// 新建项目时保存的导入记录。

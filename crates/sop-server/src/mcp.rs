@@ -139,7 +139,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "create_project",
         access: Access::Main,
-        description: "用工程师给的工艺路线、BOM 和 STEP（或 SolidCraft 实例清单）新建项目。导入在后台进行，完成后本对话自动归到新项目，Studio 会发通知。route、bom、step、assembly 各填本对话附件的编号或本机文件的绝对路径；step 与 assembly 二选一，读 STEP 要本机配有 SolidCraft。id、name、model、revision 必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已归属项目的对话不能再新建。",
+        description: "用工程师给的工艺路线、BOM 和 STEP（或 SolidCraft 实例清单）新建项目。导入在后台进行，完成后本对话自动归到新项目，Studio 会发通知。route、bom、step、assembly 各填本对话附件的编号或本机文件的绝对路径；step 与 assembly 二选一，读 STEP 要本机配有 SolidCraft。公司库有多个版式时 layoutId 必填，用 library 查版式、请工程师选。id、name、model、revision 必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已归属项目的对话不能再新建。",
     },
     ToolDef {
         name: "project",
@@ -302,6 +302,7 @@ fn input_schema(name: &str) -> Value {
                     "bom": file("BOM"),
                     "step": file("STEP 装配"),
                     "assembly": file("SolidCraft 实例清单 JSON，与 step 二选一"),
+                    "layoutId": text("新页面用的版式编号，由工程师选"),
                 }),
                 &["id", "name", "model", "revision", "route", "bom"],
             )
@@ -840,6 +841,8 @@ struct CreateProjectArgs {
     bom: String,
     step: Option<String>,
     assembly: Option<String>,
+    #[serde(rename = "layoutId")]
+    layout_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1134,6 +1137,7 @@ async fn create_project(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<O
         bom: source_file(&dir, &a.bom, "bom").await?,
         step,
         assembly,
+        layout_id: a.layout_id.filter(|l| !l.trim().is_empty()),
     };
     let open = ctx.clone();
     with_store(state, move |store| open.still_open(store)).await?;

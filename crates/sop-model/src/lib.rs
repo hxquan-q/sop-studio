@@ -4,6 +4,7 @@
 //! `#[ts(export)]` 的类型写成 TypeScript，输出目录由 `.cargo/config.toml` 指定。
 
 mod chat;
+mod layout_draft;
 mod library;
 mod page;
 mod project;
@@ -14,6 +15,7 @@ mod state;
 mod view;
 
 pub use chat::*;
+pub use layout_draft::*;
 pub use library::*;
 pub use page::*;
 pub use project::*;

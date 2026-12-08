@@ -20,7 +20,7 @@ use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
 use crate::runtime::{self, ChatConfig};
-use crate::{chat_api, imports, mcp, renders};
+use crate::{chat_api, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -105,16 +105,27 @@ impl AppState {
                 post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .route(
-                "/library/inspect-workbook",
-                post(imports::inspect_workbook).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                "/library/recognize",
+                post(layouts::recognize).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .route(
-                "/library/inspect-template-shapes",
-                post(imports::inspect_template_shapes).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                "/library/drafts",
+                post(layouts::create).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
             .route(
-                "/library/extract-template",
-                post(imports::extract_template).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+                "/library/drafts/{id}",
+                get(layouts::draft).put(layouts::save),
+            )
+            .route("/library/drafts/{id}/preview", get(layouts::preview))
+            .route("/library/drafts/{id}/check", post(layouts::check))
+            .route("/library/drafts/{id}/commit", post(layouts::commit))
+            .route(
+                "/library/drafts/{id}/template-shapes",
+                get(layouts::template_shapes),
+            )
+            .route(
+                "/library/drafts/{id}/replace-template",
+                post(layouts::replace_template),
             )
             .route("/import", post(import))
             .route("/projects", get(projects))

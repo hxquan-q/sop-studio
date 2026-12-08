@@ -108,6 +108,11 @@ CREATE TABLE IF NOT EXISTS page_writes (
 );
 CREATE INDEX IF NOT EXISTS page_writes_turn ON page_writes (turn_id);
 CREATE INDEX IF NOT EXISTS page_writes_page ON page_writes (project_id, page_id);
+CREATE TABLE IF NOT EXISTS layout_drafts (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 ";
 
 /// v4 给页面加版本号和最后写入者，对话写入靠它发现并发修改。

@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use sop_model::ShapeKind;
+
 use crate::cellref::CellRef;
 use crate::error::Result;
 use crate::grid::Marker;
@@ -77,18 +79,38 @@ impl SheetView {
 pub struct ShapeView {
     pub name: String,
     pub id: u32,
+    pub kind: ShapeKind,
     pub from: Option<Marker>,
     pub to: Option<Marker>,
     pub off: Option<(i64, i64)>,
     pub ext: Option<(i64, i64)>,
+    /// 预设几何名，如 `wedgeRoundRectCallout`。
+    pub preset: Option<String>,
     /// 形状调整值（如标注的 `adj1`、`adj2`）。
     pub adj: Vec<(String, i64)>,
     pub fill: Option<String>,
+    /// 线条的纯色，RRGGBB。
+    pub line: Option<String>,
+    /// 线宽，EMU。
+    pub line_width: Option<i64>,
     /// 文字，段落之间用 `\n` 连接。
     pub text: String,
+    /// 第一段文字的字形。
+    pub run: Option<RunStyle>,
 }
 
-fn read_shapes(text: &str) -> Result<Vec<ShapeView>> {
+/// 一段文字的字形。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStyle {
+    /// 字号，百分之一磅。
+    pub size: Option<u32>,
+    pub bold: bool,
+    pub color: Option<String>,
+    pub east_asian: Option<String>,
+    pub latin: Option<String>,
+}
+
+pub(crate) fn read_shapes(text: &str) -> Result<Vec<ShapeView>> {
     let root = xml::root(text)?;
     let Some(inner) = root.inner else {
         return Ok(Vec::new());
@@ -139,13 +161,23 @@ fn read_shape(
             .and_then(|e| e.attr("id"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
+        kind: match shape.local() {
+            "pic" => ShapeKind::Picture,
+            "sp" => ShapeKind::Shape,
+            "grpSp" => ShapeKind::Group,
+            _ => ShapeKind::Other,
+        },
         from,
         to,
         off: None,
         ext: None,
+        preset: None,
         adj: Vec::new(),
         fill: None,
+        line: None,
+        line_width: None,
         text: String::new(),
+        run: None,
     };
     if let Some(sp_pr) = xml::child(text, inner.clone(), "spPr")? {
         let sp_inner = sp_pr.inner.clone().unwrap_or(0..0);
@@ -154,34 +186,65 @@ fn read_shape(
             view.off = pair(text, x_inner.clone(), "off", "x", "y")?;
             view.ext = pair(text, x_inner, "ext", "cx", "cy")?;
         }
-        if let Some(geom) = xml::child(text, sp_inner.clone(), "prstGeom")?
-            && let Some(av) = xml::child(text, geom.inner.unwrap_or(0..0), "avLst")?
-        {
-            for gd in xml::children(text, av.inner.unwrap_or(0..0))? {
-                let value = gd
-                    .attr("fmla")
-                    .and_then(|f| f.strip_prefix("val ").and_then(|v| v.trim().parse().ok()));
-                if let (Some(name), Some(value)) = (gd.attr("name"), value) {
-                    view.adj.push((name, value));
+        if let Some(geom) = xml::child(text, sp_inner.clone(), "prstGeom")? {
+            view.preset = geom.attr("prst");
+            if let Some(av) = xml::child(text, geom.inner.unwrap_or(0..0), "avLst")? {
+                for gd in xml::children(text, av.inner.unwrap_or(0..0))? {
+                    let value = gd
+                        .attr("fmla")
+                        .and_then(|f| f.strip_prefix("val ").and_then(|v| v.trim().parse().ok()));
+                    if let (Some(name), Some(value)) = (gd.attr("name"), value) {
+                        view.adj.push((name, value));
+                    }
                 }
             }
         }
-        if let Some(fill) = xml::child(text, sp_inner, "solidFill")?
-            && let Some(clr) = xml::child(text, fill.inner.unwrap_or(0..0), "srgbClr")?
-        {
-            view.fill = clr.attr("val");
+        view.fill = solid_color(text, sp_inner.clone())?;
+        if let Some(ln) = xml::child(text, sp_inner, "ln")? {
+            view.line_width = ln.attr("w").and_then(|w| w.parse().ok());
+            view.line = solid_color(text, ln.inner.unwrap_or(0..0))?;
         }
     }
     if let Some(body) = xml::child(text, inner, "txBody")? {
         let mut lines = Vec::new();
         for p in xml::children(text, body.inner.unwrap_or(0..0))? {
-            if p.local() == "p" {
-                lines.push(xml::rich_text(text, p.inner.unwrap_or(0..0))?);
+            if p.local() != "p" {
+                continue;
             }
+            let p_inner = p.inner.unwrap_or(0..0);
+            if view.run.is_none()
+                && let Some(r) = xml::child(text, p_inner.clone(), "r")?
+                && let Some(r_pr) = xml::child(text, r.inner.unwrap_or(0..0), "rPr")?
+            {
+                view.run = Some(run_style(text, &r_pr)?);
+            }
+            lines.push(xml::rich_text(text, p_inner)?);
         }
         view.text = lines.join("\n");
     }
     Ok(view)
+}
+
+/// 区间内 `solidFill/srgbClr` 的颜色。
+fn solid_color(text: &str, range: Range<usize>) -> Result<Option<String>> {
+    let Some(fill) = xml::child(text, range, "solidFill")? else {
+        return Ok(None);
+    };
+    Ok(xml::child(text, fill.inner.unwrap_or(0..0), "srgbClr")?.and_then(|c| c.attr("val")))
+}
+
+fn run_style(text: &str, r_pr: &Element) -> Result<RunStyle> {
+    let inner = r_pr.inner.clone().unwrap_or(0..0);
+    let typeface = |local: &str| -> Result<Option<String>> {
+        Ok(xml::child(text, inner.clone(), local)?.and_then(|e| e.attr("typeface")))
+    };
+    Ok(RunStyle {
+        size: r_pr.attr("sz").and_then(|v| v.parse().ok()),
+        bold: r_pr.attr("b").is_some_and(|b| b == "1" || b == "true"),
+        color: solid_color(text, inner.clone())?,
+        east_asian: typeface("ea")?,
+        latin: typeface("latin")?,
+    })
 }
 
 fn marker(text: &str, e: &Element) -> Result<Marker> {

@@ -215,6 +215,7 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
         },
         &[],
         None,
+        None,
     )?;
 
     let rev = store.generate(IMPORTED)?;
@@ -521,6 +522,7 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
             },
         ],
         Some(1),
+        None,
     )?;
     let original_page = store.page(IMPORTED, "OP2")?;
     let archived = store.project_file(IMPORTED, "ingest.json")?;
@@ -1155,6 +1157,7 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
             findings: vec![finding],
         },
         &[],
+        None,
         None,
     )?;
     let conversation =

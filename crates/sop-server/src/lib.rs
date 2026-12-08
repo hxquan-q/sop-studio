@@ -7,6 +7,7 @@ mod assets;
 mod chat_api;
 mod error;
 mod imports;
+mod layouts;
 mod mcp;
 mod renders;
 mod routes;

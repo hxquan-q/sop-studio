@@ -3,6 +3,9 @@
 //!
 //! 运行：`cargo test -p sop-server --test synthetic`
 
+#[path = "../../sop-writer/tests/finished/mod.rs"]
+#[allow(dead_code, reason = "共用样本里的列宽常量这里用不到")]
+mod finished;
 mod sample;
 #[path = "../../sop-writer/tests/support/mod.rs"]
 #[allow(dead_code, reason = "共用辅助里的 FixedMedia、source_book 这里用不到")]
@@ -19,9 +22,9 @@ use axum::http::{Request, StatusCode, header};
 use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_model::{
-    Actor, ChatMode, CompanyLibrary, EventBody, FieldRef, MaterialAttr, ModelRef, Page, Project,
-    Quantity, Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome,
-    UserMessage,
+    Actor, ChatMode, CompanyLibrary, EventBody, FieldRef, LayoutDraft, LayoutDraftUpdate,
+    MaterialAttr, ModelRef, Page, Project, Quantity, Revision, SubAgentInfo, SubAgentScope,
+    SubAgentState, TaskState, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
 use sop_store::{Store, StoreError};
@@ -136,6 +139,13 @@ fn get(uri: &str) -> Result<Request<Body>, Box<dyn Error>> {
 
 fn post_json(uri: &str, body: &Value) -> Result<Request<Body>, Box<dyn Error>> {
     Ok(Request::post(uri)
+        .header(header::HOST, "localhost:5180")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body)?))?)
+}
+
+fn put_json(uri: &str, body: &Value) -> Result<Request<Body>, Box<dyn Error>> {
+    Ok(Request::put(uri)
         .header(header::HOST, "localhost:5180")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(body)?))?)
@@ -504,6 +514,107 @@ async fn new_project_runs_as_job() -> TestResult {
     assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
     let list = send(&app, get("/api/imports")?).await?.json()?;
     assert_eq!(list.as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finished_sop_becomes_a_layout_and_new_projects_choose_one() -> TestResult {
+    let (_dir, app) = app()?;
+    let workbook = [("file", Some("成品.xlsx"), finished::book()?)];
+    let recognized = send(&app, form("/api/library/recognize", &workbook)?)
+        .await?
+        .json()?;
+    assert_eq!(recognized["sheets"][1]["name"], finished::SHEET);
+    assert_eq!(recognized["sheets"][1]["sop"], true);
+
+    let created = send(&app, form("/api/library/drafts", &workbook)?).await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let draft: LayoutDraft = serde_json::from_slice(&created.body)?;
+    assert_eq!(draft.file_name, "成品.xlsx");
+    let path = format!("/api/library/drafts/{}", draft.id);
+    let preview = send(&app, get(&format!("{path}/preview"))?).await?.json()?;
+    assert_eq!(preview["printArea"], "A1:H12");
+
+    let mut layout = draft.layout.clone();
+    finished::assign(&mut layout);
+    let update = LayoutDraftUpdate {
+        sheet: draft.sheet.clone(),
+        layout,
+        checkboxes: finished::checkboxes(),
+    };
+    let saved = send(&app, put_json(&path, &serde_json::to_value(&update)?)?).await?;
+    assert_eq!(
+        saved.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&saved.body)
+    );
+    let check = send(&app, post_json(&format!("{path}/check"), &json!({}))?)
+        .await?
+        .json()?;
+    assert_eq!(check["issues"], json!([]));
+
+    let commit = format!("{path}/commit");
+    let unsigned = send(&app, post_json(&commit, &json!({"by": ""}))?).await?;
+    assert_eq!(unsigned.status, StatusCode::BAD_REQUEST);
+    let library = send(&app, post_json(&commit, &json!({"by": "工程师"}))?).await?;
+    assert_eq!(
+        library.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&library.body)
+    );
+    assert_eq!(library.json()?["layouts"][1]["id"], "new-a3");
+    let again = send(&app, post_json(&commit, &json!({"by": "工程师"}))?).await?;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+
+    // 公司库有两个版式后，新建项目要指定版式。
+    let meta = json!({"id": "new-2", "name": "新产品", "model": "N-2", "revision": "V1"});
+    let mut parts = vec![
+        ("meta", None, serde_json::to_vec(&meta)?),
+        ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
+        ("bom", Some("bom.xlsx"), bom_xlsx()?),
+        (
+            "assembly",
+            Some("实例.json"),
+            serde_json::to_vec(&assembly())?,
+        ),
+    ];
+    let unchosen = send(&app, form(NEW, &parts)?).await?;
+    assert_eq!(unchosen.status, StatusCode::BAD_REQUEST);
+    parts.push(("layoutId", None, b"new-a3".to_vec()));
+    let accepted = send(&app, form(NEW, &parts)?).await?;
+    assert_eq!(
+        accepted.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&accepted.body)
+    );
+    let job = accepted.json()?["id"]
+        .as_str()
+        .ok_or("没有作业号")?
+        .to_owned();
+    let mut state = Value::Null;
+    for _ in 0..500 {
+        state = send(&app, get(&format!("/api/imports/{job}"))?)
+            .await?
+            .json()?["state"]
+            .clone();
+        if state["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state["kind"], "done", "{state}");
+    let pages = send(&app, get("/api/projects/new-2/pages")?)
+        .await?
+        .json()?;
+    assert!(
+        pages
+            .as_array()
+            .is_some_and(|p| !p.is_empty() && p.iter().all(|page| page["layoutId"] == "new-a3")),
+        "{pages}"
+    );
     Ok(())
 }
 

@@ -1,0 +1,137 @@
+//! 从成品 SOP 新建版式，以及用成品 SOP 给已有版式换母版。只供工程师在界面调用，不向 Agent 暴露。
+
+use axum::Json;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use sop_model::{
+    CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, SheetPreview, TemplateReplace,
+    TemplateShapes, WorkbookRecognition,
+};
+
+use crate::api::ByRequest;
+use crate::error::ApiError;
+use crate::imports::bad_form;
+use crate::routes::{ApiResult, AppState, with_store};
+
+/// 表单里唯一的 `file` 字段：文件名和字节。
+async fn workbook(mut multipart: Multipart) -> ApiResult<(String, Vec<u8>)> {
+    let mut found = None;
+    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
+        if field.name() != Some("file") {
+            return Err(ApiError::bad_request("只接收一个工作簿文件"));
+        }
+        if found.is_some() {
+            return Err(ApiError::bad_request("一次只能上传一个工作簿"));
+        }
+        let name = field.file_name().unwrap_or_default().to_owned();
+        let bytes = field.bytes().await.map_err(bad_form)?.to_vec();
+        found = Some((name, bytes));
+    }
+    found.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))
+}
+
+/// `POST /api/library/recognize`：逐张工作表判断像不像作业指导书、合哪个已有版式。
+pub(crate) async fn recognize(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> ApiResult<Json<WorkbookRecognition>> {
+    let (_, bytes) = workbook(multipart).await?;
+    with_store(&state, move |s| s.recognize_workbook(&bytes))
+        .await
+        .map(Json)
+}
+
+/// `POST /api/library/drafts`：由上传的成品 SOP 建版式草稿。
+pub(crate) async fn create(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<LayoutDraft>)> {
+    let (name, bytes) = workbook(multipart).await?;
+    let draft = with_store(&state, move |s| s.create_layout_draft(&name, &bytes)).await?;
+    Ok((StatusCode::CREATED, Json(draft)))
+}
+
+/// `GET /api/library/drafts/{id}`。
+pub(crate) async fn draft(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<LayoutDraft>> {
+    with_store(&state, move |s| s.layout_draft(&id))
+        .await
+        .map(Json)
+}
+
+/// `PUT /api/library/drafts/{id}`：保存工程师的指认。
+pub(crate) async fn save(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(update): Json<LayoutDraftUpdate>,
+) -> ApiResult<Json<LayoutDraft>> {
+    with_store(&state, move |s| s.update_layout_draft(&id, update))
+        .await
+        .map(Json)
+}
+
+/// `GET /api/library/drafts/{id}/preview`：草稿所选工作表的网格、文字和形状。
+pub(crate) async fn preview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SheetPreview>> {
+    with_store(&state, move |s| s.layout_draft_preview(&id))
+        .await
+        .map(Json)
+}
+
+/// `POST /api/library/drafts/{id}/check`：检查能否写入公司库，通过时附空白母版预览。
+pub(crate) async fn check(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<LayoutCheck>> {
+    with_store(&state, move |s| s.check_layout_draft(&id))
+        .await
+        .map(Json)
+}
+
+/// `POST /api/library/drafts/{id}/commit`：写入公司库，记下写入的工程师。
+pub(crate) async fn commit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ByRequest>,
+) -> ApiResult<Json<CompanyLibrary>> {
+    with_store(&state, move |s| s.commit_layout_draft(&id, &body.by))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LayoutQuery {
+    #[serde(rename = "layoutId")]
+    layout_id: String,
+}
+
+/// `GET /api/library/drafts/{id}/template-shapes?layoutId=`：换母版前核对已有版式的勾选框。
+pub(crate) async fn template_shapes(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<LayoutQuery>,
+) -> ApiResult<Json<TemplateShapes>> {
+    with_store(&state, move |s| {
+        s.draft_template_shapes(&id, &query.layout_id)
+    })
+    .await
+    .map(Json)
+}
+
+/// `POST /api/library/drafts/{id}/replace-template`：用草稿原件给已有版式换母版。
+pub(crate) async fn replace_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(replace): Json<TemplateReplace>,
+) -> ApiResult<Json<CompanyLibrary>> {
+    with_store(&state, move |s| {
+        s.replace_template_from_draft(&id, &replace)
+    })
+    .await
+    .map(Json)
+}
