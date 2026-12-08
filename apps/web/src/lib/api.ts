@@ -3,14 +3,15 @@ import type { CompanyLibrary } from "../model/CompanyLibrary";
 import type { Confirmation } from "../model/Confirmation";
 import type { ConfirmRequest } from "../model/ConfirmRequest";
 import type { ErrorBody } from "../model/ErrorBody";
-import type { ImportJob } from "../model/ImportJob";
+import type { FileRole } from "../model/FileRole";
+import type { FolderState } from "../model/FolderState";
 import type { IngestRecord } from "../model/IngestRecord";
 import type { LayoutCheck } from "../model/LayoutCheck";
 import type { LayoutDraft } from "../model/LayoutDraft";
 import type { LayoutDraftUpdate } from "../model/LayoutDraftUpdate";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
-import type { ProjectMeta } from "../model/ProjectMeta";
+import type { ProjectPatch } from "../model/ProjectPatch";
 import type { RecipeUpdate } from "../model/RecipeUpdate";
 import type { RenderJob } from "../model/RenderJob";
 import type { RenderStatus } from "../model/RenderStatus";
@@ -76,16 +77,42 @@ export async function loadProject(projectId: string, signal?: AbortSignal) {
   return { project, pages, review, ingest, canRender: render.available, comments };
 }
 
-export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }, layoutId?: string) {
-  const body = new FormData();
-  body.set("meta", JSON.stringify(meta));
-  for (const [field, file] of Object.entries(files)) body.set(field, file);
-  if (layoutId) body.set("layoutId", layoutId);
-  return request<ImportJob>("/projects/new", { method: "POST", body });
+export function openFolder(path: string) {
+  return request<Project>("/folders/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
 }
 
-export function getImport(id: string, signal: AbortSignal) {
-  return request<ImportJob>(`/imports/${encodeURIComponent(id)}`, { signal });
+export function updateProject(projectId: string, patch: ProjectPatch) {
+  return request<Project>(projectPath(projectId), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+}
+
+export function getFolder(projectId: string, signal?: AbortSignal) {
+  return request<FolderState>(`${projectPath(projectId)}/folder`, { signal });
+}
+
+export function uploadToFolder(projectId: string, files: readonly File[]) {
+  const body = new FormData();
+  for (const file of files) body.append("file", file);
+  return request<FolderState>(`${projectPath(projectId)}/folder/files`, { method: "POST", body });
+}
+
+export function assignFileRole(projectId: string, path: string, role: FileRole | null) {
+  return request<FolderState>(`${projectPath(projectId)}/folder/roles`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, role }),
+  });
+}
+
+export function importFolder(projectId: string) {
+  return request<FolderState>(`${projectPath(projectId)}/folder/import`, { method: "POST" });
 }
 
 export function saveRecipe(projectId: string, pageId: string, recipe: RecipeUpdate) {

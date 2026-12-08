@@ -1,4 +1,4 @@
-import { FileSearch, Maximize2, Minimize2, Plus, Upload, X } from "lucide-react";
+import { FileSearch, FolderOpen, Maximize2, Minimize2, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { Badge } from "@/components/ui/badge";
@@ -15,7 +15,7 @@ import { ChatPanel } from "./chat/ChatPanel";
 import type { Workspace } from "./chat/labels";
 import { useChatSettings } from "./chat/useChatSettings";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
-import { errorText, generate, getLibrary, listProjects, loadProject, projectFileUrl, revisionUrl, saveRecipe, uploadRevision } from "./lib/api";
+import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
 import { navigate, useRoute, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
@@ -23,7 +23,6 @@ import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
 import type { Revision } from "./model/Revision";
 import { LayoutPage } from "./pages/layout/LayoutPage";
-import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
 import { OperationPage, shownOperation } from "./pages/operation/OperationPage";
 import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
@@ -31,7 +30,10 @@ import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
 import { SettingsPage } from "./pages/settings/SettingsPage";
+import { FolderDialog } from "./shell/FolderDialog";
+import { ProjectInfoDialog } from "./shell/ProjectInfoDialog";
 import { ProjectSidebar } from "./shell/ProjectSidebar";
+import { useFolder, type FolderView } from "./shell/useFolder";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
@@ -46,10 +48,12 @@ type ChatSlot = {
   projects?: readonly Project[];
   revisions?: readonly Revision[];
   currentProjectId?: string;
+  folder?: FolderView;
   onSelectProject?: (projectId: string) => void;
-  onNewProject?: () => void;
+  onOpenFolder: () => void;
+  onRelocate?: () => void;
+  onEditProject?: () => void;
   onOpenProject: (projectId: string) => void;
-  forceCanvas?: boolean;
 };
 
 type ShellProps = {
@@ -115,7 +119,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   const onSettings = route.page === "settings";
   const layoutDraft = route.page === "layout" ? route.draftId : undefined;
   const pinned = onSettings || layoutDraft !== undefined;
-  const showCanvas = canvasOpen || pinned || Boolean(chat.forceCanvas);
+  const showCanvas = canvasOpen || pinned;
   const layout = useDefaultLayout({ id: "sop-workbench", panelIds: showCanvas ? ["chat", "canvas"] : ["chat"], storage: localStorage });
   // 编审页正开着的工序，作为发消息时 Agent 的焦点。
   const ws = chat.workspace;
@@ -228,13 +232,14 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
     <SidebarProvider open={railOpen} onOpenChange={setRailOpen} className="h-svh min-h-0 overflow-hidden">
       <ProjectSidebar
         ws={ws}
+        project={project}
         projects={chat.projects}
         currentProjectId={chat.currentProjectId}
         onSelectProject={chat.onSelectProject}
-        onNewProject={chat.onNewProject && (() => {
-          chat.onNewProject?.();
-          setCanvasOpen(true);
-        })}
+        onOpenFolder={chat.onOpenFolder}
+        onEditProject={chat.onEditProject}
+        folder={chat.folder}
+        onRelocate={() => chat.onRelocate?.()}
         currentOperation={shown}
         onSelectOperation={(operationId) => navigate({ page: "operation", operationId })}
         revisions={chat.revisions}
@@ -347,15 +352,19 @@ type ProjectSelector = {
   selectProject: (id: string) => void;
 };
 
-function LiveProject({ projectId, library, onNew, projects, selectProject, openProject }: ProjectSelector & {
+function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog }: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
-  onNew: () => void;
+  onOpenFolder: () => void;
   openProject: (id: string) => void;
+  refreshCatalog: () => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
   const { result, retry, refresh } = useResource(loader);
   useEffect(() => onWrites(() => refresh()), [refresh]);
+  const loaded = result.status === "ready" ? result.data.project : undefined;
+  const folder = useFolder(projectId, Boolean(loaded?.folder), refresh);
+  const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [generateError, setGenerateError] = useState("");
@@ -404,75 +413,97 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
   }
 
   return (
-    <Shell
-      project={data?.project}
-      chat={{
-        workspace: data && { projectId, project: data.project, pages: data.pages },
-        projects,
-        revisions: data?.review.history.revisions,
-        currentProjectId: projectId,
-        onSelectProject: selectProject,
-        onNewProject: onNew,
-        onOpenProject: openProject,
-      }}
-      actions={
-        <Button size="sm" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
-          {mutation === "generate" && <Spinner />}
-          {mutation === "generate" ? "正在生成…" : "生成 SOP"}
-        </Button>
-      }
-    >
-      {(route) => {
-        if (result.status === "loading") return <Loading />;
-        if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
-        const { project, pages, review, ingest, canRender, comments } = result.data;
-        const latest = review.history.revisions.at(-1)?.number;
-        return (
-          <div className="flex min-h-full flex-col">
-            {generateError && (
-              <p role="alert" className="mx-4 mt-4 rounded-md bg-destructive-soft px-3 py-2 text-sm break-all text-destructive">
-                {generateError}
-              </p>
-            )}
-            <div className="min-h-0 flex-1">
-              {route.page === "operation" ? (
-                <OperationPage project={project} library={library} review={review.history} pages={pages}
-                  operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
-                  authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
-                  drafts={{ projectId, refresh }} comments={comments} hideList
-                />
-              ) : route.page === "review" ? (
-                <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} comments={comments}
-                  onSign={mutation ? undefined : (number, role) => {
-                    const revision = review.history.revisions.find((item) => item.number === number);
-                    if (revision) setDecision({ kind: "sign", revision, role });
-                  }}
-                  onConfirm={mutation ? undefined : (revision) => setDecision({ kind: "confirm", revision })}
-                  fileUrl={(item) => revisionUrl(projectId, item.number)}
-                  actions={review.history.revisions.length > 0 && <div className="flex items-center gap-2">
-                    {review.history.audits.some((a) => a.revision === latest && a.findings.some(isDraftFinding)) && (
-                      <BatchConfirmDrafts projectId={projectId} disabled={Boolean(mutation)} done={retry} />
-                    )}
-                    <input ref={revisionInput} type="file" accept=".xlsx" aria-label="回传工作簿" hidden
-                      onChange={(event) => {
-                        const file = event.currentTarget.files?.[0];
-                        event.currentTarget.value = "";
-                        if (file) void returnWorkbook(file);
-                      }} />
-                    <Button variant="outline" disabled={Boolean(mutation)} onClick={() => revisionInput.current?.click()}>
-                      {mutation === "return" ? <Spinner /> : <Upload />}{mutation === "return" ? "正在复审…" : "回传 XLSX"}
-                    </Button>
-                  </div>} />
-              ) : (
-                <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments} />
+    <>
+      <Shell
+        project={data?.project}
+        chat={{
+          workspace: data && { projectId, project: data.project, pages: data.pages },
+          projects,
+          revisions: data?.review.history.revisions,
+          currentProjectId: projectId,
+          folder: loaded?.folder ? folder : undefined,
+          onSelectProject: selectProject,
+          onOpenFolder,
+          onRelocate: () => setDialog("relocate"),
+          onEditProject: loaded && (() => setDialog("info")),
+          onOpenProject: openProject,
+        }}
+        actions={
+          <Button size="sm" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
+            {mutation === "generate" && <Spinner />}
+            {mutation === "generate" ? "正在生成…" : "生成 SOP"}
+          </Button>
+        }
+      >
+        {(route) => {
+          if (result.status === "loading") return <Loading />;
+          if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
+          const { project, pages, review, ingest, canRender, comments } = result.data;
+          const latest = review.history.revisions.at(-1)?.number;
+          return (
+            <div className="flex min-h-full flex-col">
+              {generateError && (
+                <p role="alert" className="mx-4 mt-4 rounded-md bg-destructive-soft px-3 py-2 text-sm break-all text-destructive">
+                  {generateError}
+                </p>
               )}
+              <div className="min-h-0 flex-1">
+                {route.page === "operation" ? (
+                  <OperationPage project={project} library={library} review={review.history} pages={pages}
+                    operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
+                    authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
+                    drafts={{ projectId, refresh }} comments={comments} hideList
+                  />
+                ) : route.page === "review" ? (
+                  <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} comments={comments}
+                    onSign={mutation ? undefined : (number, role) => {
+                      const revision = review.history.revisions.find((item) => item.number === number);
+                      if (revision) setDecision({ kind: "sign", revision, role });
+                    }}
+                    onConfirm={mutation ? undefined : (revision) => setDecision({ kind: "confirm", revision })}
+                    fileUrl={(item) => revisionUrl(projectId, item.number)}
+                    actions={review.history.revisions.length > 0 && <div className="flex items-center gap-2">
+                      {review.history.audits.some((a) => a.revision === latest && a.findings.some(isDraftFinding)) && (
+                        <BatchConfirmDrafts projectId={projectId} disabled={Boolean(mutation)} done={retry} />
+                      )}
+                      <input ref={revisionInput} type="file" accept=".xlsx" aria-label="回传工作簿" hidden
+                        onChange={(event) => {
+                          const file = event.currentTarget.files?.[0];
+                          event.currentTarget.value = "";
+                          if (file) void returnWorkbook(file);
+                        }} />
+                      <Button variant="outline" disabled={Boolean(mutation)} onClick={() => revisionInput.current?.click()}>
+                        {mutation === "return" ? <Spinner /> : <Upload />}{mutation === "return" ? "正在复审…" : "回传 XLSX"}
+                      </Button>
+                    </div>} />
+                ) : (
+                  <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments} />
+                )}
+              </div>
+              {decision && <RevisionDecision projectId={projectId} action={decision}
+                close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); retry(); }} />}
             </div>
-            {decision && <RevisionDecision projectId={projectId} action={decision}
-              close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); retry(); }} />}
-          </div>
-        );
-      }}
-    </Shell>
+          );
+        }}
+      </Shell>
+      {loaded && (
+        <>
+          <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
+            title="重新定位项目文件夹" action="定位" initialPath={loaded.folder}
+            onSubmit={async (path) => {
+              await updateProject(projectId, { folder: path });
+              setDialog(undefined);
+              refresh();
+              folder.reload();
+            }} />
+          {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
+            onSaved={() => {
+              refresh();
+              refreshCatalog();
+            }} />}
+        </>
+      )}
+    </>
   );
 }
 
@@ -485,7 +516,7 @@ function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
-  const [creating, setCreating] = useState(false);
+  const [opening, setOpening] = useState(false);
 
   const selectProject = useCallback((id: string) => {
     const url = new URL(window.location.href);
@@ -495,41 +526,44 @@ function Live() {
     navigate({ page: "project" });
   }, []);
 
-  const created = useCallback((id: string) => {
+  // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。
+  const opened = useCallback((id: string) => {
     selectProject(id);
-    setCreating(false);
+    setOpening(false);
     retry();
   }, [selectProject, retry]);
 
-  // 对话里建好项目后从面板打开它，和表单新建走同一条路。
+  const dialog = (
+    <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开"
+      onSubmit={async (path) => opened((await openFolder(path)).id)} />
+  );
   const chat = {
     projects: result.status === "ready" ? result.data.projects : undefined,
-    onNewProject: () => setCreating(true),
-    onOpenProject: created,
+    onOpenFolder: () => setOpening(true),
+    onOpenProject: opened,
   };
-  if (result.status === "loading") return <Shell chat={chat}>{() => <Loading />}</Shell>;
-  if (result.status === "error") return <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
-  const { projects, library } = result.data;
-
-  if (creating) return (
-    <Shell chat={{ ...chat, forceCanvas: true }}>
-      {() => <NewProjectForm layouts={library?.layouts ?? []} onCancel={() => setCreating(false)} onCreated={created} />}
-    </Shell>
-  );
-
-  const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
-  return projectId ? (
-    <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-      selectProject={selectProject} onNew={() => setCreating(true)} openProject={created} />
-  ) : (
-    <Shell chat={chat}>
-      {() => (
-        <EmptyCanvas title="还没有项目">
-          <Button onClick={() => setCreating(true)}><Plus />新建项目</Button>
-        </EmptyCanvas>
-      )}
-    </Shell>
-  );
+  let body: ReactNode;
+  if (result.status === "loading") {
+    body = <Shell chat={chat}>{() => <Loading />}</Shell>;
+  } else if (result.status === "error") {
+    body = <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
+  } else {
+    const { projects, library } = result.data;
+    const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
+    body = projectId ? (
+      <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
+        selectProject={selectProject} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
+    ) : (
+      <Shell chat={chat}>
+        {() => (
+          <EmptyCanvas title="还没有项目">
+            <Button onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
+          </EmptyCanvas>
+        )}
+      </Shell>
+    );
+  }
+  return <>{body}{dialog}</>;
 }
 
 export function App() {
