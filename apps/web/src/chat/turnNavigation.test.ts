@@ -55,3 +55,33 @@ it("目录只索引当前待处理、真实执行中和同项目可核验的产�
   expect(readDirectory({ ...ctx, feedAvailable: false }).filter((entry) => entry.group === "active" || entry.group === "decision")).toEqual([]);
   expect(readDirectory({ ...ctx, conversationProject: "any-other" }).filter((entry) => entry.group === "artifact")).toEqual([]);
 });
+
+const attachment = (name: string, id = name) => ({ id, name, bytes: 1, mediaType: "application/octet-stream" });
+const withFiles = (text: string, ...names: string[]) => ({
+  text, mentions: [], attachments: names.map((name) => attachment(name)),
+});
+
+it("搜索同对话已发送的首轮和补充附件；同名目标保持各自精确的消息 ID", () => {
+  const first: EventBody = { ...start, message: withFiles("", "路线表.csv", "装配清单.xlsx") };
+  const supplement: EventBody = { kind: "steer", message: withFiles("", "路线表.csv", "补充证据.stp") };
+  const later: EventBody = { ...start, message: withFiles("核对回传", "最终文件.xlsx") };
+  const state = replayOf([first, "first"], [supplement, "first"], [complete, "first"], [later, "later"]);
+  const ctx = { state, feedAvailable: true, stopping: false, cid: "c", conversationLoaded: true, conversationProject: "p", activeProjectId: "p" };
+  const rows = readDirectory(ctx);
+  expect(rows.map(({ title, focusId, messageId, search }) => ({ title, focusId, messageId, search }))).toEqual([
+    { title: "核对回传", focusId: "turn:later:user", messageId: "turn:later:user", search: "核对回传 最终文件.xlsx" },
+    { title: "路线表.csv", focusId: "turn:first:user", messageId: "turn:first:user", search: " 路线表.csv 装配清单.xlsx" },
+    { title: "路线表.csv", focusId: "2", messageId: "2", search: " 路线表.csv 补充证据.stp" },
+  ]);
+});
+
+it("未核实会话或项目不匹配时，不索引附件；只接受安全文件名", () => {
+  const state = replayOf([{ ...start, message: withFiles("", "..", "../私有目录.stp", "C:\\路径.csv", "名称\u202E.txt", "同轮附件.csv") }, "t"]);
+  const ctx = { state, feedAvailable: false, stopping: false, cid: "c", conversationLoaded: true, conversationProject: "p", activeProjectId: "p" };
+  const visible = readDirectory(ctx);
+  expect(visible).toEqual([expect.objectContaining({ title: "同轮附件.csv", search: " 同轮附件.csv" })]);
+  for (const blocked of [{ conversationLoaded: false }, { cid: undefined }, { activeProjectId: "another" }, { activeProjectId: undefined }]) {
+    expect(readDirectory({ ...ctx, ...blocked })).toEqual([expect.objectContaining({ title: "附件请求", search: "" })]);
+  }
+  expect(readDirectory({ ...ctx, conversationProject: undefined, activeProjectId: undefined })).toEqual(visible);
+});

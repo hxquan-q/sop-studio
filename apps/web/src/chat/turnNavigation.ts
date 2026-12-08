@@ -1,3 +1,4 @@
+import type { UserMessage } from "../model/UserMessage";
 import { describeArtifact } from "./ArtifactCard";
 import type { Workspace } from "./labels";
 import type { Block, Part, Replay, TurnView } from "./replay";
@@ -36,8 +37,25 @@ type DirectoryContext = {
   stopping: boolean;
   cid?: string;
   conversationProject?: string;
+  conversationLoaded?: boolean;
+  activeProjectId?: string;
   ws?: Workspace;
 };
+
+function sentAttachmentNames(message: UserMessage) {
+  return message.attachments.flatMap(({ name }) => {
+    const file = name.trim();
+    // Accept labels only. Path-like or hidden control text is never copied into directory metadata.
+    return file && file !== "." && file !== ".." && !/[\\/<>:"|?*\p{Cc}\p{Bidi_Control}]/u.test(file) ? [file] : [];
+  });
+}
+
+function requestEntry(message: UserMessage, messageId: string, detail: string, filenames: readonly string[]): DirectoryEntry {
+  const text = message.text.replace(/\s+/g, " ").trim();
+  return { id: messageId, messageId, focusId: messageId, group: "turn",
+    title: text.length > 110 ? `${text.slice(0, 110)}…` : text || filenames[0] || "附件请求",
+    search: [message.text, ...filenames].join(" "), detail };
+}
 
 export function questionDestination(state: Replay, questionId: string): TranscriptDestination | undefined {
   if (!state.running) return undefined;
@@ -50,23 +68,27 @@ export function questionDestination(state: Replay, questionId: string): Transcri
   return undefined;
 }
 
-export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, ws }: DirectoryContext) {
+export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, conversationLoaded, activeProjectId, ws }: DirectoryContext) {
   const results: DirectoryEntry[] = [];
   const openQuestion = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
   const turns = state.items.filter((item) => item.kind === "turn").map((item) => item.turn);
   const workspace = cid && ws && conversationProject === ws.projectId ? ws : undefined;
   const available = feedAvailable && !stopping;
+  // Replay comes from the selected conversation's server event stream, not the composer or upload receipts.
+  const includeAttachments = Boolean(cid && conversationLoaded && conversationProject === activeProjectId);
   let planFound = false;
 
   for (let index = turns.length - 1; index >= 0; index--) {
     const turn = turns[index]!;
     const userId = userMessageId(turn.id);
     const active = available && state.running?.id === turn.id && !state.stalled;
-    const text = turn.message.text.replace(/\s+/g, " ").trim();
     const detail = `第 ${index + 1} 轮`;
-    results.push({ id: userId, messageId: userId, focusId: userId, group: "turn",
-      title: text.length > 110 ? `${text.slice(0, 110)}…` : text || "附件请求", search: turn.message.text, detail });
+    results.push(requestEntry(turn.message, userId, detail, includeAttachments ? sentAttachmentNames(turn.message) : []));
     for (const group of turnGroups(turn).reverse()) {
+      if (group.kind === "steer" && includeAttachments) {
+        const names = sentAttachmentNames(group.message);
+        if (names.length) results.push(requestEntry(group.message, group.key, `${detail} · 补充`, names));
+      }
       if (group.kind !== "agent") continue;
       for (let i = group.blocks.length - 1; i >= 0; i--) {
         const block = group.blocks[i]!;

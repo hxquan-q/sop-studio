@@ -71,7 +71,7 @@ export function TranscriptNavigator({ ctx, jumpRef }: {
 
 function DirectoryList({ ctx, searchRef, onChoose }: { ctx: ThreadContext; searchRef: RefObject<HTMLInputElement | null>; onChoose: (item: TranscriptDestination) => void }) {
   const [query, setQuery] = useState("");
-  const entries = useMemo(() => readDirectory(ctx), [ctx.state, ctx.feedAvailable, ctx.stopping, ctx.cid, ctx.conversationProject, ctx.ws]);
+  const entries = useMemo(() => readDirectory(ctx), [ctx.state, ctx.feedAvailable, ctx.stopping, ctx.cid, ctx.conversationProject, ctx.conversationLoaded, ctx.activeProjectId, ctx.ws]);
   const normalized = query.trim().normalize("NFKC").toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const matches = entries.filter(({ title, detail, search }) =>
     normalized.every((term) => `${title} ${detail} ${search ?? ""}`.normalize("NFKC").toLocaleLowerCase().includes(term)));
