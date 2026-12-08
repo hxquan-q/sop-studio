@@ -3,4 +3,4 @@
 /**
  * 出错时的响应体。
  */
-export type ErrorBody = { error: string, };
+export type ErrorBody = { error: string, code?: string, };
