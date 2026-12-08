@@ -77,7 +77,7 @@ pub struct FolderState {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub enum FolderImport {
     /// 已导入。`changed` 是导入后内容变了或不见了的原件路径；只标出，不重新导入。
     Imported { changed: Vec<String> },
@@ -92,7 +92,43 @@ pub enum FolderImport {
     /// 正在后台导入；`stage` 是正在做的一步，可直接显示。
     Running { job_id: String, stage: String },
     /// 这组原件导入失败或被取消；原件变了或显式请求导入时再试。
-    Failed { reason: String },
+    Failed {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<StepImportDiagnostic>,
+    },
+}
+
+/// STEP 装配读入失败时可公开的观测事实；不包含原生输出或本机路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct StepImportDiagnostic {
+    pub stage: StepImportStage,
+    pub code: StepImportCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub next_action: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum StepImportStage {
+    ReadStepAssembly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum StepImportCode {
+    EngineUnavailable,
+    EngineExited,
+    RequestRejected,
+    MissingResult,
+    InvalidResult,
+    InvalidCache,
+    LocalIo,
 }
 
 /// `POST /api/folders/open` 的请求体。

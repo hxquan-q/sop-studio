@@ -387,7 +387,10 @@ async fn auto_import(
         Err(e) if confirmed => Err(e),
         // 检查时可能已导入，或工程师刚改了绑定、用途：重读。
         Err(e) if e.status == StatusCode::CONFLICT => Ok(None),
-        Err(e) => Ok(Some(FolderImport::Failed { reason: e.message })),
+        Err(e) => Ok(Some(FolderImport::Failed {
+            reason: e.message,
+            diagnostic: None,
+        })),
     }
 }
 
@@ -397,11 +400,13 @@ fn job_import(job_id: &str, state: &ImportState) -> Option<FolderImport> {
             job_id: job_id.to_owned(),
             stage: stage.clone(),
         }),
-        ImportState::Failed { reason } => Some(FolderImport::Failed {
+        ImportState::Failed { reason, diagnostic } => Some(FolderImport::Failed {
             reason: reason.clone(),
+            diagnostic: diagnostic.clone(),
         }),
         ImportState::Cancelled => Some(FolderImport::Failed {
             reason: "已手动取消".into(),
+            diagnostic: None,
         }),
         ImportState::Done => None,
     }

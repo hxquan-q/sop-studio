@@ -1528,7 +1528,7 @@ fn import_json(import: &FolderImport) -> sop_store::Result<Value> {
                 value["ambiguousTotal"] = json!(ambiguous.len());
             }
         }
-        FolderImport::Failed { reason } => {
+        FolderImport::Failed { reason, .. } => {
             value["reason"] = json!(clip(reason, REASON_TOKENS, "…（原因过长已截断）"));
         }
         FolderImport::Imported { .. } | FolderImport::Running { .. } => {}
@@ -2460,6 +2460,7 @@ mod tests {
         let failed = folder_json(
             &state(FolderImport::Failed {
                 reason: "读取 STEP 失败：".repeat(2000),
+                diagnostic: None,
             }),
             0,
         )?;
