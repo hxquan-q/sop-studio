@@ -15,7 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
 import { Separator } from "@/components/ui/separator";
-import { MessageScrollerItem } from "@/components/ui/message-scroller";
+import { MessageScrollerItem, useMessageScroller } from "@/components/ui/message-scroller";
 import { Progress } from "@/components/ui/progress";
 import { Trace, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -142,6 +142,7 @@ function turnFooter(turn: TurnView) {
 }
 
 function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx: ThreadContext }) {
+  const { scrollToMessage } = useMessageScroller();
   const references = sentReferenceEvidence(message.mentions ?? [], { workspace: ctx.ws, owner: ctx.conversationProject, activeProjectId: ctx.activeProjectId,
     conversationLoaded: Boolean(ctx.conversationLoaded && ctx.cid) });
   return (
@@ -165,7 +166,8 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
           <Bubble variant="muted" align="end">
             <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>
-          <SentReferences entries={references} navigate={ctx.onNavigate} />
+          <SentReferences entries={references} navigate={ctx.onNavigate}
+            onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
         </MessageContent>
       </Message>
     </MessageScrollerItem>

@@ -65,3 +65,30 @@ it("所属项目未确认、孤立历史、其他项目以及多页同料号都�
     owner: p.id, conversationLoaded: true,
   })).toEqual([{ key: '["part","part-1"]', kind: "零件", label: "part-1", unavailable: "出现于 2 张工序页，未记录具体页" }]);
 });
+
+it("长引用默认展示前两项，展开状态按消息独立，Esc 回到原展开按钮", () => {
+  const items = Array.from({ length: 12 }, (_, i) => ({
+    key: `p-${i}`, kind: "页面" as const, label: `工作表 ${i + 1}`, projectId: p.id,
+    destination: { page: "operation" as const, operationId: "op", pageId: `p-${i}` },
+  }));
+  const go = vi.fn();
+  const inspect = vi.fn();
+  render(<><div aria-label="第一条" role="group"><SentReferences entries={items} navigate={go} onInspect={inspect} /></div>
+    <div aria-label="第二条" role="group"><SentReferences entries={items} navigate={go} /></div></>);
+  const first = within(screen.getByRole("group", { name: "第一条" }));
+  const second = within(screen.getByRole("group", { name: "第二条" }));
+  expect(first.getAllByRole("link")).toHaveLength(2);
+  const opener = first.getByRole("button", { name: "查看全部 12 个引用" });
+  expect(opener).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(opener);
+  expect(first.getAllByRole("link")).toHaveLength(12);
+  expect(second.getAllByRole("link")).toHaveLength(2);
+  const last = first.getByRole("link", { name: "定位页面 工作表 12" });
+  last.focus();
+  fireEvent.keyDown(last, { key: "Escape" });
+  expect(opener).toHaveFocus();
+  expect(inspect).toHaveBeenCalledOnce();
+  expect(opener).toHaveAttribute("aria-expanded", "false");
+  expect(first.getAllByRole("link")).toHaveLength(2);
+  expect(go).not.toHaveBeenCalled();
+});
