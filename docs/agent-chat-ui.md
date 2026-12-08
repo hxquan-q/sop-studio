@@ -127,75 +127,28 @@
 
 ## 实现对照
 
-### 直接用 Apsara 组件
+界面只用现成组件，颜色、字号和控件尺寸以仓库根的 DESIGN.md 为准。
 
-Badge、Button、Callout、IconButton、Input、Kbd、NumberField、Switch、EmptyState、Reasoning、Tabs，以及：
-
-- `Chat`（Messages、Composer、Item、Separator）
-- `Message`（Header、Bubble、Content、Footer），用户消息用 `align="end"`
-- `PromptInput`（Header、Textarea、Footer、Submit），`status` 为 `idle` 或 `streaming`
-
-### 自有部件
-
-部件在 `design/agent-chat/src/parts.tsx` 里，实现时按同名拆成组件。
+- 工作台：shadcn/ui 的 Sidebar、Resizable、Tabs、Dialog、AlertDialog、DropdownMenu、Popover、Collapsible、Tooltip、Table、Empty、Sonner。
+- 对话：shadcn/ui 的 AI 组件 Message、Bubble、MessageScroller、Trace、Attachment、InputGroup；回复正文用 Streamdown（带中日韩排版插件）；@ 引用用 Dice UI 的 Mention。
+- 自有部件按用途组合上面的组件，放在 `apps/web/src/chat/`：
 
 | 部件 | 用途 | 无障碍语义 |
 | --- | --- | --- |
 | `StateBadge` | 页面状态：生成中、失败、冲突、待确认、待审、已签、草稿 | — |
-| `Tool`、`ToolGroup` | 工具调用（完成、运行中、被挡下）和折叠组 | — |
 | `Agents` | 子 Agent 列表 | `list` / `listitem` |
-| `Job` | 长任务进度 | `progressbar`，带 `aria-valuenow` / `aria-valuemax` |
+| `Job` | 长任务进度 | Progress（`progressbar`，带当前值） |
 | `Ask` | 提问卡 | `group`，选项用 `aria-pressed` |
-| `Ledger` | 任务账本 | `<details>` |
-| `Changes` | 本轮改动卡和撤回确认 | 撤回确认用 `alertdialog` |
+| `Ledger` | 任务账本 | Collapsible |
+| `Changes` | 本轮改动卡和撤回确认 | 撤回确认用 AlertDialog |
 | `Plan` | 计划清单 | 有序列表 |
 | `Stall` | 没有进展的暂停提示 | `status` |
 | `ErrorCard` | 连接或运行错误 | `alert` |
-| `MentionMenu` | @ 引用菜单 | `listbox` / `option`，选中项 `aria-selected` |
-| `Threads` | 导航里的对话列表 | `nav`，当前项 `aria-current` |
+| `History` | 对话 header 里的历史对话 | `nav`，当前项 `aria-current` |
 | `Composer` | 输入框，组合模式、模型、焦点标签、排队插话和账本 | — |
 
-其余是小件：`QueueChip`、`FocusChip`、`Attachment`、`Drop`、`Empty`、`Starters`、`Think`、`Prose`、`Ref`、`UserMsg`、`AgentMsg`、`ChatBody`。所有图标按钮都带 `aria-label`。
+所有图标按钮都带 `aria-label` 和 Tooltip。
 
-### chat.css 里的覆盖和原因
+## 样稿
 
-- `.op-layout` 设为容器 `opmain`，`.canvas-body` 和 Demo 模式的 `.sop-main` 设为容器 `canvas`。容器宽度按各自的阈值降级（1180px 收检查器图标栏，880px 收各页侧栏），布局按容器宽度而不是窗口宽度判断。
-- 消息条目设 `content-visibility: visible`。Apsara 默认用 `content-visibility: auto` 加 `contain-intrinsic-size: auto 10rem`，屏外消息按 10rem 估高占位，载入后滚到底部和流式自动滚动的位置都会偏。
-- 消息列表内容设 `min-width: 0`、间距 20px，长代码和引用不撑破消息列。
-- 用户气泡不另加最大宽度。Apsara 已用 `fit-content(85%)`，再叠一层百分比会把短句折行。
-- 被挡下的工具行用 warning 色，与故障的 danger 色区分。
-- 账本列表最高 240px，内部滚动。
-- `.chat-plan ol` 恢复 `list-style: decimal`，因为 `styles.css` 全局把 `ol` 设成了 `list-style: none`。
-- 输入框内边距 `0 16px 12px`，图标按钮用 size 2；`textarea` 继承字体。
-- `.chat-file` 加 `max-width: 100%; box-sizing: border-box`，长文件名不溢出。
-- 设置页步进框固定 112px，内部 `input` 设 `min-width: 0`。不设时会被撑到 143px。
-- 编审页冲突提示设 `width: fit-content`。Apsara Callout 默认宽 400px，会把一句话折成两行。
-- `prefers-reduced-motion` 下关闭光标闪烁、图标旋转和展开动画。
-- 正文小字统一不小于 12px；图标栏计数角标和等宽字体保留原尺寸。
-
-### 两处全局令牌修正，实现时搬进 styles.css
-
-样稿暂时写在 `chat.css` 第 7 行，实现阶段改到 `apps/web/src/styles.css`：
-
-- `--sop-muted` 从 `#86868b` 改为 `#68686d`。原值在白底和浅蓝底上的对比度只有 3.1–3.6:1；新值在白底上是 5.54:1，在 `#e6eef6` 上是 4.73:1。
-- `--rs-danger-9` 改为 `var(--sop-danger)`（`#b42318`），`--rs-danger-10` 改为 `#912018`。原来白字配 `#e5484d` 只有 3.9:1，撤回这类按钮读不清。
-
-同一行还把 Apsara 的正文字体和等宽字体映射到 Studio 自己的字体。
-
-## 修改样稿
-
-在 `sop-studio` 根目录执行过 `pnpm install` 后运行：
-
-```powershell
-node docs/design/agent-chat/src/run.mjs docs/design/agent-chat/src/build.tsx
-```
-
-会重新生成 `design/agent-chat/` 下的五个 HTML。`src/` 里各文件的分工：
-
-- `build.tsx`：组装五个画面，读入底稿，把部件渲染进去，裁掉用不到的 CSS，输出自包含的 HTML。
-- `parts.tsx`：对话部件，与上文“自有部件”一一对应。
-- `chat.css`：对 Apsara 和编审页样式的覆盖。
-- `operation.html`：从编审页导出的底稿，项目数据已换成示例值。
-- `run.mjs`：用 `apps/web` 里 Vite 自带的 esbuild 打包并运行 `build.tsx`，运行完删除中间文件。
-
-改了画面后按文件名里的尺寸重新截图（1920×1080 或 1440×900，状态清单截全页）。底稿和截图里只放示例值，真实项目的文件号、料号和人名不进仓库。
+`design/agent-chat/` 下的 HTML 和截图是改版前的对话部件样稿，留作对照；生成它们的脚本依赖已移除的组件库，已删除。新画面以本文和 DESIGN.md 为准，截图只放示例值，真实项目的文件号、料号和人名不进仓库。
