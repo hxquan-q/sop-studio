@@ -1,4 +1,4 @@
-import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, PenLine } from "lucide-react";
+import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -21,6 +21,7 @@ import type { SignGate } from "../../model/SignGate";
 import type { SignRole } from "../../model/SignRole";
 import { ProjectComments } from "../operation/CommentSection";
 import { isDraftFinding } from "../operation/drafts";
+import { worksheetOrderEvidence } from "./worksheetOrderEvidence";
 
 const signOrder: readonly SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
 const muted = "text-xs text-muted-foreground";
@@ -55,8 +56,53 @@ function GateReason({ gate, comments }: { gate?: SignGate; comments: readonly Co
   );
 }
 
-function WorkbookChange({ change, pages }: { change: FileChange; pages: Page[] }) {
+type ReviewEvidenceStatus = "confirmed" | "unchecked" | "unknown";
+
+function ReviewEvidenceBadge({ status }: { status: ReviewEvidenceStatus }) {
+  return <WorkbenchStatus tone={status === "confirmed" ? "success" : status === "unchecked" ? "warning" : "neutral"}>
+    {status === "confirmed" ? "此修订已有人工确认" : status === "unchecked" ? "待人工核对" : "暂无核对状态"}
+  </WorkbenchStatus>;
+}
+
+function WorkbookChange({ change, pages, status }: { change: FileChange; pages: Page[]; status: ReviewEvidenceStatus }) {
   const location = change.pageId ? pageLocation(change.pageId, pages) : undefined;
+  const order = worksheetOrderEvidence(change);
+  if (change.kind === "fileOnly" && order) return (
+    <li className="grid min-w-0 gap-2 px-4 py-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <ListOrdered aria-hidden="true" className="size-4 shrink-0 text-primary" />
+        <h3 className="text-sm font-semibold">工作表装订顺序调整</h3>
+        <WorkbenchStatus>工作簿级</WorkbenchStatus>
+        <span className="sm:ml-auto"><ReviewEvidenceBadge status={status} /></span>
+      </div>
+      {order.kind === "firstDifference" ? (
+        <>
+          <p className={muted}>只显示共同工作表的第一处次序差异，不是完整工作表清单。</p>
+          <div role="group" aria-label="工作表顺序对照" className="@container/compare min-w-0">
+            <dl className="grid min-w-0 overflow-hidden rounded-md border @min-[21rem]/compare:grid-cols-2">
+              <div className="min-w-0 bg-muted/40 px-2.5 py-2">
+                <dt className={muted}>上一修订 · 共同表第 {order.position} 位</dt>
+                <dd className="min-w-0 text-sm font-medium wrap-anywhere">{order.before}</dd>
+              </div>
+              <div className="min-w-0 border-t px-2.5 py-2 @min-[21rem]/compare:border-t-0 @min-[21rem]/compare:border-l">
+                <dt className={muted}>本次回传 · 共同表第 {order.position} 位</dt>
+                <dd className="min-w-0 text-sm font-medium wrap-anywhere">{order.after}</dd>
+              </div>
+            </dl>
+          </div>
+          <details className="text-xs text-muted-foreground">
+            <summary className="w-fit cursor-pointer">查看审计原文</summary>
+            <p className="mt-1 wrap-anywhere">{change.description}</p>
+          </details>
+        </>
+      ) : (
+        <>
+          <p className={muted}>暂无可分列的前后顺序记录。</p>
+          <p className="text-sm wrap-anywhere">{change.description}</p>
+        </>
+      )}
+    </li>
+  );
   return (
     <li className="flex min-w-0 flex-col gap-2 px-4 py-3 first:border-t-0">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
@@ -90,11 +136,16 @@ function WorkbookChange({ change, pages }: { change: FileChange; pages: Page[] }
   );
 }
 
-function ReviewFindings({ audit, pages, isLatest }: { audit?: AuditResult; pages: Page[]; isLatest: boolean }) {
+function ReviewFindings({ audit, pages, isLatest, hasOrderChange }: {
+  audit?: AuditResult; pages: Page[]; isLatest: boolean; hasOrderChange: boolean;
+}) {
   const linkedPages = isLatest ? pages.filter((page) => audit?.findings.some((finding) => finding.pageId === page.id)) : [];
   return (
     <WorkbenchSection title="独立复审" meta={audit && `发现 ${audit.findings.length} 项`} bodyClassName="mt-0">
       {audit ? <FindingList findings={audit.findings} variant="inset" /> : <p className={muted}>未审计</p>}
+      {audit?.findings.length === 0 && hasOrderChange && (
+        <p className="mt-1 text-xs text-muted-foreground">独立复审无发现，不代表文件级次序变动已被人工确认。</p>
+      )}
       {linkedPages.length > 0 && <>
         <Separator className="my-3" />
         <nav aria-label="复审发现所在工序页" className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-1">
@@ -111,15 +162,24 @@ function ReviewFindings({ audit, pages, isLatest }: { audit?: AuditResult; pages
   );
 }
 
-function ReviewChanges({ revision, diff, pages }: { revision: Revision; diff?: FileDiff; pages: Page[] }) {
+function ReviewChanges({ revision, diff, pages, gate, confirmations }: {
+  revision: Revision; diff?: FileDiff; pages: Page[]; gate?: RevisionGate; confirmations: readonly Confirmation[];
+}) {
   const parent = revision.parent;
   const hasChanges = Boolean(diff?.changes.length);
+  const confirmed = confirmations.some((entry) => entry.revision === revision.number && entry.sha256 === revision.file.sha256);
+  const evidenceStatus = (change: FileChange): ReviewEvidenceStatus => {
+    if (confirmed) return "confirmed";
+    if (change.kind === "fileOnly" && gate?.unchecked.some((item) => item.kind === "fileOnly" &&
+      item.pageId === change.pageId && item.description === change.description)) return "unchecked";
+    return "unknown";
+  };
   return (
     <WorkbenchSection title="文件差异" meta={parent !== undefined && <code className="text-xs">R{parent} → R{revision.number}</code>}
       bodyClassName={hasChanges ? "-mx-4 -mb-4 border-t" : undefined}>
       {parent === undefined ? <p className={muted}>初始修订</p> : !diff ? <p className={muted}>无对比记录</p>
         : !diff.changes.length ? <p className={muted}>与上一修订无差异</p>
-        : <ul className="divide-y">{diff.changes.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} />)}</ul>}
+        : <ul className="divide-y">{diff.changes.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} status={evidenceStatus(change)} />)}</ul>}
     </WorkbenchSection>
   );
 }
@@ -219,8 +279,8 @@ export function ReviewDetails({ revision, diff, audit, gate, pages, signatures, 
   return (
     <div className="grid min-w-0 items-start gap-4 @min-[51rem]/canvas:grid-cols-[minmax(0,1.55fr)_minmax(16.5rem,1fr)]">
       <div className="grid min-w-0 gap-4">
-        <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} />
-        <ReviewChanges revision={revision} diff={diff} pages={pages} />
+        <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />
+        <ReviewChanges revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} />
       </div>
       <div className="grid min-w-0 gap-4 [&>[data-slot=section]]:rounded-lg [&>[data-slot=section]]:border [&>[data-slot=section]]:bg-card [&>[data-slot=section]]:p-4">
         <SigningLedger revision={revision} gate={gate} audit={audit} signatures={signatures} confirmations={confirmations}
