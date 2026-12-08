@@ -1,5 +1,5 @@
 import { FileSearch, FileSpreadsheet, FolderOpen, Upload } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -131,6 +131,12 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const [workbookError, setWorkbookError] = useState("");
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const ownsWorkspace = () => active.current && (selectedProjectId() ?? projectId) === projectId;
   const data = result.status === "ready" ? result.data : undefined;
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
@@ -142,6 +148,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     setWorkbookError("");
     try {
       const revision = await generate(projectId);
+      if (!ownsWorkspace()) return;
       setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
       navigate({ page: "review", revision: revision.number });
       retry();
@@ -168,6 +175,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     setWorkbookError("");
     try {
       const revision = await uploadRevision(projectId, file);
+      if (!ownsWorkspace()) return;
       navigate({ page: "review", revision: revision.number });
       retry();
     } catch (error) {
@@ -292,19 +300,33 @@ async function loadCatalog(signal: AbortSignal) {
   return { projects, library };
 }
 
+function selectedProjectId() {
+  return new URLSearchParams(window.location.search).get("project");
+}
+
 function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
-  const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
+  const [selected, setSelected] = useState(selectedProjectId);
+  useEffect(() => {
+    const restore = () => setSelected(selectedProjectId());
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   const [opening, setOpening] = useState(false);
 
   const selectProject = useCallback((id: string) => {
-    const url = new URL(window.location.href);
+    const previous = window.location.href;
+    const url = new URL(previous);
     url.searchParams.set("project", id);
-    window.history.replaceState(null, "", url);
+    url.hash = routeHref({ page: "project" });
     prepareProjectWorkspace(localStorage);
+    if (url.href !== previous) {
+      window.history.pushState(null, "", url);
+      // pushState 不触发 hashchange；重新选择当前项目也要同步画布位置。
+      window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: url.href }));
+    }
     setSelected(id);
-    navigate({ page: "project" });
   }, []);
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。
@@ -330,15 +352,17 @@ function Live() {
     body = <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
   } else {
     const { projects, library } = result.data;
-    const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
+    const firstProject = projects[0];
+    const projectId = selected === null ? firstProject?.id : projects.find((project) => project.id === selected)?.id;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
         selectProject={selectProject} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
     ) : (
       <Shell chat={chat}>
         {() => (
-          <EmptyCanvas title="还没有项目">
-            <Button onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
+          <EmptyCanvas title={selected === null ? "还没有项目" : "找不到指定项目"}>
+            {firstProject && <Button onClick={() => selectProject(firstProject.id)}>打开{firstProject.name}</Button>}
+            <Button variant={projects.length ? "outline" : "default"} onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
           </EmptyCanvas>
         )}
       </Shell>
