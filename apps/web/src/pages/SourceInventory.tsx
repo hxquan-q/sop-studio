@@ -76,6 +76,8 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
   const [search, setSearch] = useState("");
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [limit, setLimit] = useState(PAGE_SIZE);
+  const [focusRevealedPath, setFocusRevealedPath] = useState<string>();
+  const revealedRow = useRef<HTMLTableRowElement>(null);
   const attention = new Set(waiting?.ambiguous);
   for (const file of files) {
     const role = fileRole(file);
@@ -97,6 +99,13 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
     focusSearch.current = false;
     focusFilter();
   });
+
+  useLayoutEffect(() => {
+    if (focusRevealedPath === undefined) return;
+    if (revealedRow.current) revealedRow.current.focus();
+    else focusFilter();
+    setFocusRevealedPath(undefined);
+  }, [focusRevealedPath]);
 
   function reveal(group: SourceGroup) {
     setScope(group);
@@ -181,7 +190,9 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
               </TableRow></TableHeader>
               <TableBody>
                 {matches.slice(0, limit).map((file) => (
-                  <TableRow key={file.path}>
+                  <TableRow key={file.path} tabIndex={-1}
+                    ref={file.path === focusRevealedPath ? revealedRow : undefined}
+                    className="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
                     <TableCell className="w-full max-w-0 whitespace-normal">
                       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                         <File aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
@@ -200,7 +211,11 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
             <WorkbenchState kind="empty" title={files.length ? "没有匹配的文件" : "没有源文件"}
               actions={files.length > 0 && <Button size="sm" variant="outline" onClick={clearFilters}>清除文件筛选</Button>} />
           )}
-          {matches.length > limit && <Button variant="ghost" size="sm" className="mx-4 mb-2" onClick={() => setLimit(limit + PAGE_SIZE)}>
+          {matches.length > limit && <Button variant="ghost" size="sm" className="mx-4 mb-2"
+            onClick={(event) => {
+              if (document.activeElement === event.currentTarget) setFocusRevealedPath(matches[limit]?.path);
+              setLimit(limit + PAGE_SIZE);
+            }}>
             显示更多文件（{limit} / {matches.length}）
           </Button>}
         </CollapsibleContent>
