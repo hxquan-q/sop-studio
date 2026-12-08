@@ -2,9 +2,13 @@
 
 /* ── Agent-First Harness Workbench Layout ──────────────────────────────────── */
 .sop-harness{display:flex;flex-direction:column;height:100vh;overflow:hidden;background:var(--sop-bg)}
-.harness-shell{display:flex;flex:1;min-height:0;width:100%;min-width:0;overflow:hidden}
+.harness-shell{position:relative;display:flex;flex:1;min-height:0;width:100%;min-width:0;overflow:hidden;container:shell / inline-size}
 .harness-primary{display:flex;flex:1;min-width:360px;height:100%;overflow:hidden}
 .harness-shell.is-split .harness-primary{flex:1 1 46%}
+/* 放不下侧栏、对话和画布三栏时，画布改为覆盖整个工作区，收起后回到对话 */
+@container shell (max-width:1128px){
+  .harness-shell.is-split .harness-canvas{position:absolute;inset:0;z-index:20;min-width:0;border-left:0}
+}
 
 /* 左侧导航栏（项目 + 新对话 + 对话历史 + 工序快切） */
 .harness-rail{
@@ -21,13 +25,6 @@
   font-size:13.5px;font-weight:650;letter-spacing:-0.01em;color:var(--sop-ink);
 }
 .rail-brand-title svg{color:var(--sop-accent)}
-.rail-project{
-  display:flex;align-items:center;gap:6px;padding:0 10px 8px;flex:none;
-}
-.rail-project .project-selector{
-  flex:1;min-width:0;height:32px;font-size:12.5px;
-  background:var(--sop-surface);border:1px solid var(--sop-line);border-radius:8px;
-}
 .rail-new-chat{padding:0 10px 10px;flex:none}
 .rail-new-btn{width:100%;justify-content:space-between;background:var(--sop-surface)!important}
 .rail-scroll{flex:1;min-height:0;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:14px}
@@ -168,23 +165,14 @@
 .canvas-title{font-size:13.5px;font-weight:600;color:var(--sop-ink)}
 .canvas-meta{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sop-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .canvas-meta code{padding:1px 6px;border-radius:5px;background:var(--sop-subtle);color:var(--sop-ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
-.canvas-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column}
-.canvas-body>.live-body,.canvas-body>.settings-page{flex:1;min-height:0}
+.canvas-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;container:canvas / inline-size}
+.canvas-body>.live-body,.canvas-body>.settings{flex:1;min-height:0}
 
 /* 布局：Demo 模式主区 */
 .sop-body{display:flex;min-height:0}
 .sop-body>.sop-main{flex:1;min-width:0}
-.sop-actions-sep{width:1px;height:20px;background:var(--sop-line);margin:0 4px}
-.sop-chat-toggle[aria-pressed=true]{background:var(--sop-accent-soft);color:var(--sop-accent)}
-.sop-chat-toggle kbd{margin-left:2px}
-.sop-icon-btn{width:32px;height:32px}
-.sop-icon-btn.sop-icon-pressed{background:var(--sop-accent-soft);color:var(--sop-accent)}
-.sop-nav.is-idle [data-slot=tabs-indicator]{display:none}
 
 /* 面板 */
-[data-slot=chat-panel]{--chat-panel-docked-width:420px;border-left:1px solid var(--sop-line);background:var(--sop-surface);position:relative}
-[data-slot=chat-panel-header]{min-height:48px;padding:0 10px 0 16px;border-bottom:1px solid var(--sop-line)}
-[data-slot=chat-panel-title]{font-size:13px;font-weight:600;color:var(--sop-ink)}
 [data-slot=chat-messages-content]{gap:20px;padding:16px 16px 12px;min-width:0!important}
 [data-slot=chat-item]{content-visibility:visible}
 [data-slot=chat-separator]{font-size:12px;color:var(--sop-muted)}
@@ -366,22 +354,9 @@ details[open]>summary .chat-chev{transform:rotate(90deg)}
 .chat-template-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
 .chat-template-head h2{margin:0;font-size:16px;font-weight:650;color:var(--sop-ink)}
 .chat-empty{flex:1;display:grid;place-items:center}
-.chat-new{flex:1;display:flex;flex-direction:column;justify-content:flex-start;padding-top:8px}
-.chat-starters{display:grid;gap:2px}
-.chat-starter{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border:0;border-radius:8px;background:none;font:inherit;font-size:13px;color:var(--sop-ink-2);text-align:left;cursor:pointer}
-.chat-starter:hover{background:var(--sop-subtle);color:var(--sop-ink)}
-.chat-starter .chat-chev{margin-left:auto}
 
 /* 放大：对话占满主区，左侧是对话列表 */
-.sop-body.is-focus>.sop-main{display:none}
-.sop-body.is-focus>[data-slot=chat-panel]{flex:1;width:auto;border-left:0}
-.chat-focus{display:flex;flex:1;min-height:0}
-.chat-focus>[data-slot=chat]{flex:1;min-width:0}
-.chat-focus [data-slot=chat-messages-content],.chat-focus [data-slot=chat-composer]{box-sizing:border-box;width:100%;max-width:760px;margin:0 auto}
 .chat-threads{flex:none;width:240px;padding:8px;overflow:auto;border-right:1px solid var(--sop-line);background:var(--sop-sidebar)}
-.chat-threads-top{display:grid;gap:8px;padding:4px 4px 8px}
-.chat-threads-top>button{justify-content:flex-start}
-.chat-threads-top>button kbd{margin-left:auto}
 .chat-threads-group{margin-top:12px}
 .chat-threads-group h3{margin:0;padding:0 8px 4px;font-size:12px;font-weight:500;color:var(--sop-muted)}
 .chat-threads ul{margin:0;padding:0;list-style:none}

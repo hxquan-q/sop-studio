@@ -311,3 +311,33 @@
   color: var(--sop-muted);
   overflow-wrap: anywhere;
 }
+
+/* 画布变窄时，左侧分节导航改为顶部分节条 */
+@container canvas (max-width: 880px) {
+  .settings {
+    flex-direction: column;
+  }
+
+  .settings-nav {
+    display: flex;
+    width: auto;
+    padding: 8px 12px;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--sop-line);
+  }
+
+  .settings-nav button {
+    flex: none;
+    height: 28px;
+    white-space: nowrap;
+  }
+
+  .settings-main {
+    padding: 20px 16px 40px;
+  }
+
+  .settings-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

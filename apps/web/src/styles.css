@@ -219,6 +219,7 @@ code,
 .sop-main {
   min-height: 0;
   overflow: hidden;
+  container: canvas / inline-size;
 }
 
 .sop-loading {
@@ -390,6 +391,20 @@ button.sop-finding-main:hover .sop-finding-message {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 380px;
   height: 100%;
+}
+
+/* 画布变窄（对话工作台分栏、小窗口）时，侧栏收到底部 */
+@container canvas (max-width: 880px) {
+  .project-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .project-side {
+    max-height: 45vh;
+    border-top: 1px solid var(--sop-line);
+    border-left: 0;
+  }
 }
 
 .project-main {
@@ -894,8 +909,7 @@ button.sop-finding-main:hover .sop-finding-message {
 
 .flow-fields input:not([type="checkbox"]),
 .flow-fields textarea,
-.flow-fields select,
-.flow-control {
+.flow-fields select {
   width: 100%;
   min-width: 0;
   min-height: 34px;
@@ -951,10 +965,6 @@ button.sop-finding-main:hover .sop-finding-message {
 .live-error {
   padding: 8px 20px;
   background: var(--sop-danger-soft);
-}
-
-.project-selector {
-  width: min(26vw, 280px);
 }
 
 .recipe-entry {
@@ -1519,6 +1529,13 @@ button.sop-finding-main:hover .sop-finding-message {
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
   align-items: start;
   gap: 16px;
+}
+
+/* 画布变窄时，详情两栏改为上下排列 */
+@container canvas (max-width: 880px) {
+  .review-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .review-detail-side {
