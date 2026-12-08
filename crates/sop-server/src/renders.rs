@@ -2,7 +2,7 @@
 //! 全局只开一个模型会话，出图串行；整机首次打开很慢，只有换模型时才重开。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
@@ -21,6 +21,7 @@ use crate::error::ApiError;
 use crate::imports::job_number;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
+use crate::viewer;
 
 /// 一次出图委托：工程师选定的焦点实例、图的用途，以及放在版式的哪个图位。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -83,14 +84,54 @@ pub struct RenderStatus {
 
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, RenderJob>>>;
-/// 常驻的模型会话；同一时刻只有一张图在出。
-pub(crate) type SessionSlot = Arc<Mutex<Option<Session>>>;
+/// 常驻的模型会话，以及排在它上面的作业。
+pub(crate) type SessionSlot = Arc<Shared>;
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    /// 同一时刻只有一个作业在用会话。
+    pub(crate) session: Mutex<Option<Session>>,
+    /// 三维预览作业和出图共用这个会话，作业表跟着会话放。
+    pub(crate) viewer: viewer::Jobs,
+}
 
 /// 打开着的模型。字段按声明顺序析构：先结束 SolidCraft，再删 STEP 临时副本。
 pub(crate) struct Session {
-    renderer: Renderer,
-    sha256: String,
+    pub(crate) renderer: Renderer,
+    pub(crate) sha256: String,
     _step: SolidCraftStep,
+}
+
+/// 会话的工作目录：截图和导出先写在这里，SolidCraft 只被允许写这里。
+pub(crate) fn work_dir(store: &Store) -> PathBuf {
+    store.solidcraft_cache().join("render")
+}
+
+/// 模型相同且会话未中断就沿用，否则先关掉旧模型再打开，整机模型占用内存很大。
+pub(crate) fn acquire<'a>(
+    slot: &'a mut Option<Session>,
+    exe: &FsPath,
+    step: &FsPath,
+    sha256: &str,
+    work_dir: &FsPath,
+    stage: &dyn Fn(&str),
+) -> Result<&'a mut Session, String> {
+    let open = match slot.take() {
+        Some(open) if open.sha256 == sha256 && !open.renderer.is_broken() => open,
+        previous => {
+            drop(previous);
+            stage("打开三维模型（首次可能需要 20–40 分钟）");
+            let step = SolidCraftStep::prepare(step).map_err(|e| e.to_string())?;
+            let renderer =
+                Renderer::open(exe, step.as_path(), work_dir).map_err(|e| e.to_string())?;
+            Session {
+                renderer,
+                sha256: sha256.to_owned(),
+                _step: step,
+            }
+        }
+    };
+    Ok(slot.insert(open))
 }
 
 /// 排队后交给后台的出图任务。
@@ -180,7 +221,7 @@ pub(crate) async fn queue(
     };
     let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
     let (id, page) = (project_id.clone(), page_id.clone());
-    let (step, sha256, rects, cache) = with_store(state, move |store| {
+    let (step, sha256, rects, work_dir) = with_store(state, move |store| {
         let layout_id = store.page(&id, &page)?.layout_id;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
@@ -206,7 +247,7 @@ pub(crate) async fn queue(
                 Ok(grid.area(range)?)
             })
             .collect::<sop_store::Result<Vec<_>>>()?;
-        Ok((step, file.sha256, rects, store.solidcraft_cache()))
+        Ok((step, file.sha256, rects, work_dir(store)))
     })
     .await?;
 
@@ -261,7 +302,7 @@ pub(crate) async fn queue(
         exe,
         step,
         sha256,
-        work_dir: cache.join("render"),
+        work_dir,
         project_id,
         page_id,
         requests,
@@ -293,11 +334,17 @@ pub(crate) async fn queue(
                 job.state = next;
             }
         };
-        let outcome = run(work, &store, &session, &cancelled_reason, &|stage| {
-            set(RenderJobState::Running {
-                stage: stage.into(),
-            });
-        });
+        let outcome = run(
+            work,
+            &store,
+            &session.session,
+            &cancelled_reason,
+            &|stage| {
+                set(RenderJobState::Running {
+                    stage: stage.into(),
+                });
+            },
+        );
         let note = match &outcome {
             Ok(findings) if findings.is_empty() => format!("- 出图 {job_id}（页 {page}）已完成。"),
             Ok(findings) => format!(
@@ -329,23 +376,14 @@ fn run(
     if let Some(reason) = cancelled_reason() {
         return Err(reason);
     }
-    let open = match slot.take() {
-        Some(open) if open.sha256 == work.sha256 && !open.renderer.is_broken() => open,
-        previous => {
-            // 先关掉旧模型再打开新的，整机模型占用内存很大。
-            drop(previous);
-            stage("打开三维模型（首次可能需要 20–40 分钟）");
-            let step = SolidCraftStep::prepare(&work.step).map_err(|e| e.to_string())?;
-            let renderer = Renderer::open(&work.exe, step.as_path(), &work.work_dir)
-                .map_err(|e| e.to_string())?;
-            Session {
-                renderer,
-                sha256: work.sha256.clone(),
-                _step: step,
-            }
-        }
-    };
-    let open = slot.insert(open);
+    let open = acquire(
+        &mut slot,
+        &work.exe,
+        &work.step,
+        &work.sha256,
+        &work.work_dir,
+        stage,
+    )?;
 
     let mut findings = Vec::new();
     for request in &work.requests {

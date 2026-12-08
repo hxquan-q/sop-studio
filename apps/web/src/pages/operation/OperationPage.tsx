@@ -24,7 +24,8 @@ import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
-import { RenderForm } from "./RenderForm";
+import { ModelViewer } from "./ModelViewer";
+import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
 import "./drafts.css";
@@ -127,6 +128,7 @@ function PageWorkspace({
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
+  const [fill, setFill] = useState<FocusFill>();
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -178,6 +180,11 @@ function PageWorkspace({
   return (
     <PreviewProvider value={{ selected, select: setSelected, flagged, drafts: cells, compare }}>
       <div className="op-canvas">
+        {editing === "render" && authoring && render && (
+          <ModelViewer projectId={project.id}
+            focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
+            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))} />
+        )}
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
       <aside className="op-side">
@@ -187,7 +194,7 @@ function PageWorkspace({
             close={() => setEditing(undefined)} />
         ) : editing === "render" && authoring && render ? (
           <RenderForm page={page} ingest={authoring.ingest} slots={slots}
-            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} />
+            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} fill={fill} />
         ) : (
           <>
             {pageActions}
