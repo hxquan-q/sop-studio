@@ -1,11 +1,12 @@
 import { ArrowUpRight, Download, FileImage, FileSpreadsheet } from "lucide-react";
+import type { ComponentProps, ReactNode } from "react";
 import {
   Attachment, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
 } from "@/components/ui/attachment";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
 import { projectFileUrl, revisionUrl } from "../lib/api";
-import type { Route } from "../lib/route";
+import { projectRouteHref, selectedProjectId, type Route } from "../lib/route";
 import { formatBytes } from "../lib/labels";
 import type { Workspace } from "./labels";
 import type { ChatArtifact } from "./replay";
@@ -48,8 +49,25 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
   return { title, detail, action, target, preview, download };
 }
 
+export type ArtifactNavigation = (route: Route, projectId: string) => void;
+
+export function ArtifactLink({ projectId, route, label, onNavigate, children, size = "xs", variant = "ghost" }: {
+  projectId: string; route: Route; label: string; onNavigate: ArtifactNavigation; children: ReactNode;
+} & Pick<ComponentProps<typeof Button>, "size" | "variant">) {
+  return <Button asChild size={size} variant={variant}>
+    <a href={projectRouteHref(projectId, route)} aria-label={label} onClick={(event) => {
+      if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      onNavigate(route, projectId);
+    }}>
+      {children}<ArrowUpRight data-icon="inline-end" />
+    </a>
+  </Button>;
+}
+
 export function ArtifactCard({ artifact, ws, onNavigate }: {
-  artifact: ChatArtifact; ws: Workspace; onNavigate: (route: Route) => void;
+  artifact: ChatArtifact; ws: Workspace; onNavigate: ArtifactNavigation;
 }) {
   const item = describeArtifact(artifact, ws);
   if (!item) return null;
@@ -65,9 +83,9 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
       {route && artifact.kind === "panel" && artifact.write.state.kind === "draft" && <WorkbenchStatus tone="warning" className="mt-1">图位草稿</WorkbenchStatus>}
     </AttachmentContent>
     {route && action && <AttachmentActions className="ml-auto min-w-0 flex-wrap gap-1">
-      <Button type="button" size="xs" variant="ghost" aria-label={action} onClick={() => onNavigate(route)}>
-        {artifact.kind === "workbook" ? "查看修订" : "查看配图"}<ArrowUpRight data-icon="inline-end" />
-      </Button>
+      <ArtifactLink projectId={ws.projectId} route={route} label={action} onNavigate={onNavigate}>
+        {artifact.kind === "workbook" ? "查看修订" : "查看配图"}
+      </ArtifactLink>
       {download && <Button asChild size="xs" variant="outline">
         <a href={download}><Download data-icon="inline-start" />下载 XLSX</a>
       </Button>}

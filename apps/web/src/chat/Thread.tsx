@@ -1,6 +1,6 @@
 import {
   Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
-  ArrowUpRight, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
+  LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
@@ -29,7 +29,7 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { measuredProgress, renderEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
-import { ArtifactCard, describeArtifact } from "./ArtifactCard";
+import { ArtifactCard, ArtifactLink, describeArtifact } from "./ArtifactCard";
 import { changedPages, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
@@ -55,7 +55,7 @@ export type ThreadContext = {
   onStop: () => void;
   restoreRequest: (message: UserMessage) => void;
   editPlan: () => void;
-  onNavigate: (route: Route) => void;
+  onNavigate: (route: Route, projectId?: string) => void;
   onNavigateReference?: (request: SentReferenceVisit) => void;
 };
 
@@ -554,7 +554,7 @@ function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       if (block.kind !== "artifact" || block.conversationId !== ctx.cid
         || (block.artifact.kind === "panel" && block.artifact.write.turnId !== turn.id)) return [];
       const item = describeArtifact(block.artifact, ws);
-      return item?.target ? [{ title: item.title, route: item.target }] : [];
+      return item?.target ? [{ title: item.title, route: item.target, projectId: ws.projectId }] : [];
     }).at(-1)
     : undefined;
   return (
@@ -570,10 +570,8 @@ function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
           : providerFailed ? "请检查模型服务设置后再决定是否重新提交。" : "未完成的操作不会自动重试。"}
       </p>}
       {(verified || ctx.canRecover || providerFailed) && <div className="flex flex-wrap items-center gap-1.5">
-        {verified && <Button size="sm" variant="outline" aria-label={`查看本轮产物：${verified.title}`}
-          onClick={() => ctx.onNavigate(verified.route)}>
-          查看本轮产物<ArrowUpRight data-icon="inline-end" />
-        </Button>}
+        {verified && <ArtifactLink size="sm" variant="outline" projectId={verified.projectId} route={verified.route}
+          label={`查看本轮产物：${verified.title}`} onNavigate={ctx.onNavigate}>查看本轮产物</ArtifactLink>}
         {ctx.canRecover && turn.message.text.trim() && <Button size="sm" variant={verified ? "ghost" : "outline"}
           onClick={() => ctx.restoreRequest(turn.message)}>
           <PenLine data-icon="inline-start" />编辑原请求

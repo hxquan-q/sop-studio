@@ -112,9 +112,15 @@ export function WorkbenchShell({ project, chat, children }: {
     }
   }
 
-  function openRoute(target: Route) {
+  function inCurrentProject(id: string) {
+    return ws?.projectId === id && ws.project.id === id && (selectedProjectId() ?? ws.projectId) === id;
+  }
+
+  function openRoute(target: Route, projectId?: string) {
+    if (projectId !== undefined && !inCurrentProject(projectId)) return;
     if (isCanvasRoute(target)) revealWorkspace();
-    navigate(target);
+    if (projectId !== undefined) navigateProjectRoute(projectId, target);
+    else navigate(target);
   }
 
   function openView(view: CanvasView) {
@@ -156,11 +162,9 @@ export function WorkbenchShell({ project, chat, children }: {
                   settings={settings} projectNames={names} visible={showAgent}
                   onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
                   onNavigateReference={(request, current) => {
-                    if (!ws || ws.projectId !== request.projectId ||
-                        (selectedProjectId() ?? ws.projectId) !== request.projectId) return;
+                    if (!inCurrentProject(request.projectId)) return;
                     requestReference(request, current);
-                    revealWorkspace();
-                    navigateProjectRoute(request.projectId, request.destination);
+                    openRoute(request.destination, request.projectId);
                   }} />
               </div>
             </ResizablePanel>

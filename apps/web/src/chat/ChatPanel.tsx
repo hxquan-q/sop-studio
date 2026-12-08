@@ -45,7 +45,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
-  onNavigate: (route: Route) => void;
+  onNavigate: (route: Route, projectId?: string) => void;
   onNavigateReference?: (request: SentReferenceVisit, stillCurrent: () => boolean) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
