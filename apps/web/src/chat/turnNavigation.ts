@@ -29,7 +29,10 @@ export function turnGroups(turn: TurnView): Group[] {
 
 export type TranscriptDestination = { messageId: string; focusId: string };
 export type DirectoryKind = "decision" | "active" | "artifact" | "turn";
-export type DirectoryEntry = TranscriptDestination & { id: string; group: DirectoryKind; title: string; detail: string; search?: string };
+export type DirectoryEntry = TranscriptDestination & {
+  id: string; group: DirectoryKind; title: string; detail: string; search?: string;
+  attachments?: { names: readonly string[]; only: boolean; source: "opening" | "follow-up" };
+};
 
 type DirectoryContext = {
   state: Replay;
@@ -50,11 +53,15 @@ function sentAttachmentNames(message: UserMessage) {
   });
 }
 
-function requestEntry(message: UserMessage, messageId: string, detail: string, filenames: readonly string[]): DirectoryEntry {
+function requestEntry(message: UserMessage, messageId: string, detail: string, filenames: readonly string[],
+  source: "opening" | "follow-up" = "opening"): DirectoryEntry {
   const text = message.text.replace(/\s+/g, " ").trim();
+  const firstName = filenames[0];
   return { id: messageId, messageId, focusId: messageId, group: "turn",
-    title: text.length > 110 ? `${text.slice(0, 110)}…` : text || filenames[0] || "附件请求",
-    search: [message.text, ...filenames].join(" "), detail };
+    title: text.length > 110 ? `${text.slice(0, 110)}…` : text || firstName || "附件请求",
+    search: [message.text, ...filenames].join(" "), detail,
+    ...(firstName ? { attachments: { names: filenames, only: !text, source } } : {}),
+  };
 }
 
 export function questionDestination(state: Replay, questionId: string): TranscriptDestination | undefined {
@@ -87,7 +94,7 @@ export function readDirectory({ state, feedAvailable, stopping, cid, conversatio
     for (const group of turnGroups(turn).reverse()) {
       if (group.kind === "steer" && includeAttachments) {
         const names = sentAttachmentNames(group.message);
-        if (names.length) results.push(requestEntry(group.message, group.key, `${detail} · 补充`, names));
+        if (names.length) results.push(requestEntry(group.message, group.key, detail, names, "follow-up"));
       }
       if (group.kind !== "agent") continue;
       for (let i = group.blocks.length - 1; i >= 0; i--) {

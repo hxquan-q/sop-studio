@@ -85,3 +85,15 @@ it("未核实会话或项目不匹配时，不索引附件；只接受安全文�
   }
   expect(readDirectory({ ...ctx, conversationProject: undefined, activeProjectId: undefined })).toEqual(visible);
 });
+
+it("目录附注只公开其它安全文件的数量和真实消息来源", () => {
+  const first: EventBody = { ...start, message: withFiles("核对本轮", "首件路线.csv", "次要文件.txt", "C:\\不应展示.stp") };
+  const follow: EventBody = { kind: "steer", message: withFiles("", "补充文件.xlsx") };
+  const state = replayOf([first, "t"], [follow, "t"]);
+  const ctx = { state, feedAvailable: true, stopping: false, cid: "c", conversationLoaded: true, conversationProject: "p", activeProjectId: "p" };
+  expect(readDirectory(ctx).map(({ attachments }) => attachments)).toEqual([
+    { names: ["首件路线.csv", "次要文件.txt"], only: false, source: "opening" },
+    { names: ["补充文件.xlsx"], only: true, source: "follow-up" },
+  ]);
+  expect(readDirectory({ ...ctx, activeProjectId: "another" }).map(({ attachments }) => attachments)).toEqual([undefined]);
+});
