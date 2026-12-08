@@ -29,3 +29,9 @@ cargo test --locked -p sop-server --test step_import explicit_retry_rebuilds_inv
 如实读取 `GET /api/imports/{id}`、作业列表、资料目录或 MCP `files` 时，正在运行的作业保留原有 `stage`，并可提供 `progress`：应用阶段 `phase`、本次作业登记后的整秒 `elapsedSeconds`、当前阶段经过的整秒 `phaseElapsedSeconds`。这是本次应用运行中的采样值，不是 SolidCraft 心跳、百分比、预计完成时间或超时判断。没有改变作业取消、重试和签审行为。
 
 复用合成读取器在 app 已进入 STEP 读取后等外部测试标记，轮询多个入口应看到同一个作业和增长的耗时，此时仍没有导入记录。解除测试等待后，读取器正常退出但未交回实例树，才显示 `missingResult` 并移除进行中信息。对照的固定版本 SolidCraft 与公开双圆柱 STEP 仍应在显式重试后读取并归档一次。
+
+## 使用的生产 BOM 来源
+
+不带参考作业指导书的文件夹导入，也可在本机 `GET /api/projects/{id}/ingest` 查 `bomSource`：实际归档 BOM 的项目文件夹相对路径、SHA-256 和可定位的明确工作簿声明。报表不会从文件名、BOM 料号或项目修订推断来源版本；若没有明确值，声明项留空。既有归档不会重新扫描，也不把 BOM 声明写成 Excel 修订或自动放行。
+
+用公开双圆柱 STEP 和合成含修订的 BOM，先失败再显式重试，检查失败时不生成导入报告，成功后证明报告、归档哈希与原件一致。工作文件夹换成新 BOM 时，文件夹现状标出变化，历史来源证据不跟着改变。

@@ -6,6 +6,7 @@ mod sample;
 
 use std::error::Error;
 use std::fs;
+use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -166,6 +167,46 @@ impl Rig {
     }
 }
 
+fn bom_with_revision(revision: &str) -> Result<Vec<u8>> {
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let mut input = ZipArchive::new(Cursor::new(sample::bom_xlsx()?))?;
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    for index in 0..input.len() {
+        let mut entry = input.by_index(index)?;
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml)?;
+        let name = entry.name()?;
+        let (end, addition) = match name.as_ref() {
+            "[Content_Types].xml" => (
+                "</Types>",
+                r#"<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#,
+            ),
+            "xl/workbook.xml" => (
+                "</sheets>",
+                r#"<sheet name="封面" sheetId="2" r:id="rId2"/>"#,
+            ),
+            "xl/_rels/workbook.xml.rels" => (
+                "</Relationships>",
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>"#,
+            ),
+            _ => ("", ""),
+        };
+        if let Some(pos) = xml.rfind(end) {
+            xml.insert_str(pos, addition);
+        }
+        output.start_file(name, options)?;
+        output.write_all(xml.as_bytes())?;
+    }
+    output.start_file("xl/worksheets/sheet2.xml", options)?;
+    write!(
+        output,
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>修订号</t></is></c><c r="B1" t="inlineStr"><is><t>{revision}</t></is></c></row></sheetData></worksheet>"#
+    )?;
+    Ok(output.finish()?.into_inner())
+}
+
 const STUB_STEP: &[u8] = b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;\n";
 const SENTINEL: &str = "fixture-stderr-private-token";
 
@@ -265,6 +306,11 @@ exit 7
     let cache = cache.join(format!("{fingerprint}.json"));
     fs::write(&cache, b"{}")?;
     let input = dir.path().join("project");
+    let bom = input.join("bom.xlsx");
+    fs::write(&bom, bom_with_revision("BOM-R7")?)?;
+    let bom_hash = sop_ingest::file_sha256(&bom)?;
+    let ingest = format!("/api/projects/{}/ingest", rig.id);
+    let read_ingest = || request(&rig.app, Method::GET, &ingest, None, None);
     let original = || -> Result<Vec<(String, String)>> {
         ["assembly.step", "bom.xlsx", "route.csv"]
             .into_iter()
@@ -305,6 +351,7 @@ exit 7
     assert!(store.project(&rig.id)?.route.is_empty());
     assert!(store.pages(&rig.id)?.is_empty());
     assert!(store.ingest_record(&rig.id).is_err(), "不能把失败当已导入");
+    assert_eq!(read_ingest().await?.0, StatusCode::NOT_FOUND);
 
     fs::write(dir.path().join("engine-recovered"), [])?;
     let (status, started) = retry().await?;
@@ -325,11 +372,38 @@ exit 7
         .collect();
     parts.sort_unstable();
     assert_eq!(parts, ["2/4", "2/5"]);
-    assert_eq!(store.ingest_record(&rig.id)?.sources.len(), 3);
+    let (status, report) = read_ingest().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        report["bomSource"],
+        json!({
+            "path": "bom.xlsx",
+            "sha256": bom_hash,
+            "declarations": { "revision": { "value": "BOM-R7", "sheet": "封面", "cell": "B1" } }
+        })
+    );
+    assert!(report.get("referenceAssessment").is_none());
+    assert_ne!(store.project(&rig.id)?.revision, "BOM-R7");
+    let archived = store.ingest_record(&rig.id)?;
+    assert_eq!(archived.sources.len(), 3);
+    let archived_bom = archived
+        .sources
+        .iter()
+        .find(|source| source.path == "sources/bom.xlsx")
+        .ok_or("归档 BOM")?;
+    assert_eq!(archived_bom.sha256, bom_hash);
+    let path = store.project_file(&rig.id, &archived_bom.path)?;
+    assert_eq!(fs::read(path)?, fs::read(&bom)?);
     assert_eq!(store.pages(&rig.id)?.len(), 2);
     let (archived_path, source) = store.step_source(&rig.id)?;
     assert_eq!(source.sha256, fingerprint);
     assert_eq!(fs::read(archived_path)?, fs::read(step)?);
+    fs::write(&bom, bom_with_revision("BOM-R8")?)?;
+    assert_eq!(
+        rig.folder().await?["import"]["changed"],
+        json!(["bom.xlsx"])
+    );
+    assert_eq!(read_ingest().await?.1["bomSource"], report["bomSource"]);
     assert_eq!(retry().await?.0, StatusCode::CONFLICT);
     assert_eq!(attempts(), 2);
     Ok(())
@@ -428,5 +502,52 @@ exit 0
     assert_eq!(end["state"]["diagnostic"]["code"], "missingResult");
     assert!(end["state"].get("progress").is_none());
     assert_eq!(fs::read_to_string(dir.path().join("invocations"))?, "run\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn archived_bom_must_match_reported_source_digest() -> Result {
+    let dir = TempDir::new()?;
+    let rig = Rig::open(&dir, "#!/bin/sh\nexit 1\n", STUB_STEP).await?;
+    let input = dir.path().join("project");
+    let route = input.join("route.csv");
+    let bom = input.join("bom.xlsx");
+    let assembly = serde_json::to_vec(&sample::assembly())?;
+    let draft = sop_ingest::import_project(
+        sop_ingest::ProjectMeta {
+            id: rig.id.clone(),
+            name: "合成装配".into(),
+            model: String::new(),
+            revision: String::new(),
+        },
+        &route,
+        &bom,
+        &assembly,
+        &[],
+    )?;
+    let mut store = Store::open(dir.path().join("db"))?;
+    let wrong_bom = sop_model::ImportWorkbookEvidence {
+        path: "bom.xlsx".into(),
+        sha256: sop_ingest::file_sha256(&route)?,
+        declarations: sop_model::WorkbookDeclarations::default(),
+    };
+    let result = store.import_into_with_workbook_evidence(
+        &rig.id,
+        draft,
+        &[sop_store::SourceFile {
+            name: "bom.xlsx",
+            path: &bom,
+        }],
+        None,
+        None,
+        sop_store::WorkbookImportEvidence {
+            bom_source: Some(wrong_bom),
+            reference_assessment: None,
+        },
+    );
+    assert!(matches!(result, Err(sop_store::StoreError::Integrity(_))));
+    assert!(!store.project_file(&rig.id, "sources/bom.xlsx")?.exists());
+    assert!(store.ingest_record(&rig.id).is_err());
+    assert!(store.pages(&rig.id)?.is_empty());
     Ok(())
 }
