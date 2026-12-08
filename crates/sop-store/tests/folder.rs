@@ -408,6 +408,24 @@ fn files_are_recognized_by_content() -> TestResult {
 }
 
 #[test]
+fn a_long_route_is_recognized_from_its_head() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("长路线");
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let mut route = String::from("工序号,工序名称\n");
+    for n in 0..40_000 {
+        route.push_str(&format!("B{n:05},装配第{n}步\n"));
+    }
+    assert!(route.len() > 512 * 1024);
+    fs::write(folder.join("路线.csv"), route)?;
+
+    let scanned = scan(&store, &FolderCache::default(), &id)?;
+    assert_eq!(roles(&scanned, "路线.csv"), Some(&[FileRole::Route][..]));
+    Ok(())
+}
+
+#[test]
 fn listing_stops_at_four_levels() -> TestResult {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;

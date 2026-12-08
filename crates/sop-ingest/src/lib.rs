@@ -17,7 +17,7 @@ use ts_rs::TS;
 pub use assembly::{Occurrence, read_occurrences};
 pub use bom::{BomLine, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
-pub use route::{RouteDraft, read_route};
+pub use route::{RouteDraft, read_route, read_route_csv};
 pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
 pub use table::is_workbook;
 

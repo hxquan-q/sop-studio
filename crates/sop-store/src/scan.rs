@@ -21,6 +21,8 @@ use crate::folder::{FolderSnapshot, digest, ingest_error};
 const MAX_DEPTH: usize = 4;
 /// 最多列多少个条目（文件和子文件夹）。
 const MAX_ENTRIES: usize = 2000;
+/// 认路线 CSV 时最多读文件开头多少字节。
+const ROUTE_HEAD: usize = 256 * 1024;
 
 /// 识别结果和摘要的缓存，跨请求共用。
 #[derive(Default)]
@@ -246,11 +248,14 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
     let mut seen = 0usize;
     let mut truncated = false;
     let mut queue = VecDeque::from([(String::new(), 1usize)]);
+    // 列出后被删、没有权限的子文件夹和条目跳过，不让整次扫描失败。
     'walk: while let Some((rel, depth)) = queue.pop_front() {
         let dir = root.join(&rel);
-        let mut entries = fs::read_dir(&dir)
-            .and_then(|it| it.collect::<io::Result<Vec<_>>>())
-            .map_err(io_at(&dir))?;
+        let mut entries: Vec<fs::DirEntry> = match fs::read_dir(&dir) {
+            Ok(it) => it.filter_map(io::Result::ok).collect(),
+            Err(_) if !rel.is_empty() => continue,
+            Err(e) => return Err(io_at(&dir)(e)),
+        };
         entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             // 不是合法 Unicode 的文件名无法用 `/` 路径指认，不列。
@@ -260,8 +265,9 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
             if name.starts_with('.') || name.starts_with("~$") {
                 continue;
             }
-            let path = entry.path();
-            let kind = entry.file_type().map_err(io_at(&path))?;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_symlink() {
                 continue;
             }
@@ -281,12 +287,13 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
                 } else {
                     truncated = true;
                 }
-            } else if kind.is_file() {
-                let meta = entry.metadata().map_err(io_at(&path))?;
-                let modified = meta.modified().map_err(io_at(&path))?;
+            } else if kind.is_file()
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+            {
                 out.push(Entry {
                     rel: child,
-                    path,
+                    path: entry.path(),
                     size: meta.len(),
                     modified,
                 });
@@ -326,10 +333,27 @@ fn recognize(path: &Path) -> Result<Recognition> {
         if fs::read(path).is_ok_and(|bytes| sop_ingest::read_occurrences(&bytes).is_ok()) {
             roles.push(FileRole::Assembly);
         }
-    } else if sop_ingest::read_route(path).is_ok() {
+    } else if route_head(path)? {
         roles.push(FileRole::Route);
     }
     Ok(Recognition { roles, zip })
+}
+
+/// 只读开头一段认路线 CSV，任意大的文本文件也不整份读进内存。读不完时截到最后一个换行，
+/// 免得半行被当成坏行。
+fn route_head(path: &Path) -> Result<bool> {
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(ROUTE_HEAD as u64 + 1).read_to_end(&mut head))
+        .map_err(io_at(path))?;
+    if head.len() > ROUTE_HEAD {
+        head.truncate(ROUTE_HEAD);
+        let Some(end) = head.iter().rposition(|&b| b == b'\n') else {
+            return Ok(false);
+        };
+        head.truncate(end + 1);
+    }
+    Ok(sop_ingest::read_route_csv(&head).is_ok())
 }
 
 fn json_like(head: &[u8]) -> bool {
