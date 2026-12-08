@@ -63,12 +63,26 @@ pub(crate) async fn roles(
     Path(id): Path<String>,
     Json(body): Json<RoleAssignment>,
 ) -> ApiResult<Json<FolderState>> {
+    if body.role.is_some() {
+        require_listed(&state, &id, &body.path).await?;
+    }
     let pid = id.clone();
     with_store(&state, move |s| {
         s.assign_file_role(&pid, &Actor::Engineer { name: None }, &body.path, body.role)
     })
     .await?;
     folder_state(&state, &id, Trigger::Auto).await.map(Json)
+}
+
+/// 指认前核对路径是扫描列出的写法；列目录不占用存储。
+pub(crate) async fn require_listed(state: &AppState, id: &str, path: &str) -> ApiResult<()> {
+    let pid = id.to_owned();
+    let folder = with_store(state, move |s| s.project_folder(&pid)).await?;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || sop_store::require_listed(&folder, &path))
+        .await
+        .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
+        .map_err(ApiError::from)
 }
 
 /// `PATCH /api/projects/{id}`。

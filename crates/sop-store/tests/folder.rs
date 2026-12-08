@@ -12,7 +12,8 @@ use serde_json::json;
 use sop_ingest::{ProductDraft, ProjectMeta, import_project};
 use sop_model::{Actor, FileRole, FolderImport, ProjectPatch, SourceState};
 use sop_store::{
-    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError, scan_folder,
+    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError,
+    require_listed, scan_folder,
 };
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -410,6 +411,7 @@ fn files_are_recognized_by_content() -> TestResult {
     // 只认扫描列出的写法。
     fs::create_dir(folder.join("子"))?;
     fs::write(folder.join("子").join("附注.txt"), "随资料附的说明")?;
+    require_listed(&folder, "子/附注.txt")?;
     for unlisted in [
         "子/./附注.txt",
         "子//附注.txt",
@@ -418,7 +420,7 @@ fn files_are_recognized_by_content() -> TestResult {
     ] {
         assert!(
             matches!(
-                store.assign_file_role(&id, &ENGINEER, unlisted, Some(FileRole::Route)),
+                require_listed(&folder, unlisted),
                 Err(StoreError::NotFound(_))
             ),
             "{unlisted}"

@@ -1287,6 +1287,9 @@ async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Ou
     let a: RoleArgs = parse(args)?;
     ctx.may_write()?;
     let pid = ctx.project()?.to_owned();
+    if a.role.is_some() {
+        folders::require_listed(state, &pid, &a.path).await?;
+    }
     let (open, id) = (ctx.clone(), pid.clone());
     with_store(state, move |s| {
         open.still_open(s)?;

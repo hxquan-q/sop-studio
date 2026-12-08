@@ -11,7 +11,6 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::create::{product_label, source_path};
 use crate::error::{Result, StoreError, io_at};
-use crate::scan::listed;
 use crate::store::{Store, folder_key, from_json, safe_rel, save_page, save_project, to_json};
 
 /// Studio 写出修订工作簿的子文件夹。
@@ -170,7 +169,8 @@ impl Store {
         Ok(project)
     }
 
-    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时路径要和扫描列出的一字不差。
+    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在；路径是不是扫描列出的
+    /// 写法，调用方先在存储锁外用 [`crate::require_listed`] 核对。
     pub fn assign_file_role(
         &mut self,
         id: &str,
@@ -179,12 +179,10 @@ impl Store {
         role: Option<FileRole>,
     ) -> Result<()> {
         let folder = self.project_folder(id)?;
-        folder_rel(path)?;
+        let rel = folder_rel(path)?;
         match role {
             Some(role) => {
-                // 别的写法（大小写不同、`a/./b`）在 Windows 上也指到这份文件，但扫描按列出的
-                // 路径对指认，那样的指认永远不生效。
-                if !folder.is_dir() || !listed(&folder, path)? {
+                if !folder.join(rel).is_file() {
                     return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
                 }
                 self.db.execute(

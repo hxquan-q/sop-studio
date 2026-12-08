@@ -245,9 +245,14 @@ pub fn finished_sop_layout(path: &Path, layouts: &[Layout]) -> Option<String> {
     }
 }
 
-/// 扫描会不会列出 `rel` 这个路径。
-pub(crate) fn listed(root: &Path, rel: &str) -> Result<bool> {
-    Ok(list(root)?.0.iter().any(|e| e.rel == rel))
+/// 指认前核对 `rel` 是扫描列出的写法：大小写不同、`a/./b` 这类写法在 Windows 上也指到同一份
+/// 文件，但扫描按列出的路径对指认，那样的指认永远不生效。要列目录，在存储锁外调用。
+pub fn require_listed(root: &Path, rel: &str) -> Result<()> {
+    if root.is_dir() && list(root)?.0.iter().any(|e| e.rel == rel) {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound(format!("项目文件夹里的 {rel}")))
+    }
 }
 
 /// 广度优先列出文件，浅层的先列，超出层数或条目数时停下并标出没列全。

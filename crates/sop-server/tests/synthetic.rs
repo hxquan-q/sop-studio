@@ -661,8 +661,10 @@ async fn folder_project_imports_once_its_files_are_in() -> TestResult {
         (&route["assigned"], &route["source"]),
         (&json!("route"), &json!("current"))
     );
-    let absent = send(&app, role("没有.csv", json!("route"))?).await?;
-    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    for absent in ["没有.csv", "资料/./清单.xlsx", "资料/清单.XLSX"] {
+        let reply = send(&app, role(absent, json!("bom"))?).await?;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{absent}");
+    }
 
     let patch = Request::builder()
         .method("PATCH")
