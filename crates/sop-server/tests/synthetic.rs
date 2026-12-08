@@ -1255,3 +1255,99 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
     assert_eq!(image["result"]["content"][0]["mimeType"], "image/png");
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_replies_to_comments_and_open_ones_block_signing() -> TestResult {
+    let chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let app = chat.state.router();
+    let pinned = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{ID}/comments"),
+            &json!({
+                "pageId": "OP2",
+                "target": {"kind": "field", "field": qty_target()?},
+                "text": "M-002 用量按 BOM 改",
+                "by": "工程师",
+            }),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        pinned.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&pinned.body)
+    );
+    let id = pinned.json()?["id"]
+        .as_str()
+        .ok_or("评论没有编号")?
+        .to_owned();
+
+    let listed = chat.main.ok("comments", json!({"pageId": "OP2"})).await?;
+    assert_eq!(listed["comments"]["items"][0]["id"], id.as_str());
+    assert_eq!(listed["comments"]["items"][0]["operationId"], "OP2");
+
+    let outsider = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Draft {
+            operation_ids: vec!["OP9".into()],
+        }),
+    )?;
+    let refused = outsider
+        .blocked("reply_comment", json!({"commentId": id, "text": "已改"}))
+        .await?;
+    assert!(refused.contains("OP9"), "{refused}");
+    chat.main
+        .ok(
+            "reply_comment",
+            json!({"commentId": id, "text": "已按 BOM 第 3 行改为 5", "pages": ["OP2"]}),
+        )
+        .await?;
+
+    let rev: Revision = serde_json::from_slice(
+        &send(
+            &app,
+            post_json(&format!("/api/projects/{ID}/generate"), &json!({}))?,
+        )
+        .await?
+        .body,
+    )?;
+    let sign = json!({"sha256": rev.file.sha256, "name": "编制人", "role": "drafter"});
+    let sign_uri = format!("/api/projects/{ID}/revisions/{}/sign", rev.number);
+    let held = send(&app, post_json(&sign_uri, &sign)?).await?;
+    assert_eq!(held.status, StatusCode::CONFLICT);
+    assert!(
+        held.json()?["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("1 条未解决的评论") && e.contains("OP2")),
+        "{}",
+        String::from_utf8_lossy(&held.body)
+    );
+
+    let resolved = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{ID}/comments/{id}/resolve"),
+            &json!({"by": "工程师"}),
+        )?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(resolved["state"], "resolved");
+    assert_eq!(resolved["thread"][1]["actor"]["kind"], "agent");
+    assert_eq!(resolved["thread"][1]["turnId"], chat.turn.as_str());
+    assert_eq!(resolved["thread"][1]["body"]["pages"], json!(["OP2"]));
+    let late = chat
+        .main
+        .blocked(
+            "reply_comment",
+            json!({"commentId": id, "text": "再补一句"}),
+        )
+        .await?;
+    assert!(late.contains("已解决"), "{late}");
+
+    let signed = send(&app, post_json(&sign_uri, &sign)?).await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    Ok(())
+}

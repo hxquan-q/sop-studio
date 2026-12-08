@@ -7,7 +7,7 @@
 //! 补齐或提问。每次调用在对话里记一张工具卡片（调用与结果），Agent 运行时不必再记 Studio 工具。
 //! 单次结果控制在 6000 token 以内，列表按 `offset` 分片。
 //!
-//! 没有确认草稿、署名、放行、删除和写公司库的工具。
+//! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
 use std::collections::HashMap;
 use std::path::Path as FsPath;
@@ -25,8 +25,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, EventBody, FieldRef, Finding, FlowStep, OperationKind,
-    Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, Finding, FlowStep,
+    OperationKind, Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome,
+    WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, IngestRecord, NewTask, OperationDraft, RecipeMaterial, Store,
@@ -182,6 +183,11 @@ const TOOLS: &[ToolDef] = &[
         description: "读取最新修订的复审结论：判定、能否签署、修订是否与当前页面一致，以及发现和与上一修订的差异，可按工序过滤。",
     },
     ToolDef {
+        name: "comments",
+        access: Access::All,
+        description: "读取工程师钉在工序页上的评论和评论串，默认只看未解决的，可按页过滤。target 是钉的位置：整页（page）、某一格（field，同 page 返回的 target）或版式图位（slot，从 0 起）。",
+    },
+    ToolDef {
         name: "tasks",
         access: Access::All,
         description: "读取本对话的任务账本。",
@@ -210,6 +216,11 @@ const TOOLS: &[ToolDef] = &[
         name: "render",
         access: Access::Drafter,
         description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
+    },
+    ToolDef {
+        name: "reply_comment",
+        access: Access::Drafter,
+        description: "在一条未解决的评论下回复：照评论改了什么、pages 填改过的页；没改的写明原因或要工程师定什么。评论只有工程师能标为已解决。改数量或工艺参数仍要有出处，没有出处就别照评论填。",
     },
     ToolDef {
         name: "generate",
@@ -333,6 +344,22 @@ fn input_schema(name: &str) -> Value {
         "review" => object(
             json!({"operationId": text("只看这道工序"), "offset": offset}),
             &[],
+        ),
+        "comments" => object(
+            json!({
+                "pageId": text("只看这一页"),
+                "state": {"type": "string", "enum": ["open", "resolved", "all"], "description": "省略时只看未解决的"},
+                "offset": offset,
+            }),
+            &[],
+        ),
+        "reply_comment" => object(
+            json!({
+                "commentId": text("评论编号，照抄 comments 返回的 id"),
+                "text": text("回复：改了什么，或为什么没改"),
+                "pages": ids("这次照评论改过的页编号"),
+            }),
+            &["commentId", "text"],
         ),
         "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
         "view_image" => object(
@@ -460,6 +487,11 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         },
         "page" => format!("读取 {}", s("pageId")),
         "review" => "读取复审结论".into(),
+        "comments" => match s("pageId") {
+            "" => "查评论".into(),
+            p => format!("查 {p} 的评论"),
+        },
+        "reply_comment" => format!("回复评论 {}", s("commentId")),
         "tasks" => "读取任务账本".into(),
         "render_status" => format!("查出图作业 {}", s("jobId")),
         "view_image" => format!("看图 {}", s("path")),
@@ -857,6 +889,34 @@ struct PageArgs {
 #[serde(rename_all = "camelCase")]
 struct JobArgs {
     job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentsArgs {
+    page_id: Option<String>,
+    #[serde(default)]
+    state: CommentFilter,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+enum CommentFilter {
+    #[default]
+    Open,
+    Resolved,
+    All,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyArgs {
+    comment_id: String,
+    text: String,
+    #[serde(default)]
+    pages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1640,6 +1700,59 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "items": chunk(items, a.offset),
             })))
         }
+        "comments" => {
+            let a: CommentsArgs = parse(args)?;
+            let pid = ctx.project()?;
+            let state = match a.state {
+                CommentFilter::Open => Some(CommentState::Open),
+                CommentFilter::Resolved => Some(CommentState::Resolved),
+                CommentFilter::All => None,
+            };
+            let pages = store.pages(pid)?;
+            let items = store
+                .comments(pid, a.page_id.as_deref(), state)?
+                .into_iter()
+                .map(|c| {
+                    let operation = pages
+                        .iter()
+                        .find(|p| p.id == c.page_id)
+                        .map(|p| p.operation_id.as_str());
+                    json!({
+                        "id": c.id,
+                        "pageId": c.page_id,
+                        "operationId": operation,
+                        "pageVersion": c.page_version,
+                        "target": c.target,
+                        "state": c.state,
+                        "thread": c.thread,
+                    })
+                })
+                .collect();
+            Ok(Output::json(json!({"comments": chunk(items, a.offset)})))
+        }
+        "reply_comment" => {
+            let a: ReplyArgs = parse(args)?;
+            ctx.may_write()?;
+            let pid = ctx.project()?;
+            let comment = store.comment(pid, &a.comment_id)?;
+            ctx.may_touch(&store.page(pid, &comment.page_id)?.operation_id)?;
+            for page_id in &a.pages {
+                ctx.may_touch(&store.page(pid, page_id)?.operation_id)?;
+            }
+            let comment = store.reply_comment(
+                pid,
+                &a.comment_id,
+                &ctx.actor,
+                Some(&ctx.turn_id),
+                &a.text,
+                a.pages,
+            )?;
+            Ok(Output::json(json!({
+                "commentId": comment.id,
+                "state": comment.state,
+                "note": "已回复，等工程师判定是否解决",
+            })))
+        }
         "tasks" => {
             let a: Listing = parse(args)?;
             let items = store
@@ -1987,12 +2100,15 @@ mod tests {
         }));
         assert!(drafter.contains(&"write_page") && drafter.contains(&"submit_task"));
         assert!(drafter.contains(&"draft_operation") && drafter.contains(&"start_task"));
+        assert!(drafter.contains(&"comments") && drafter.contains(&"reply_comment"));
+        assert!(reviewer.contains(&"comments"));
         for forbidden_for_reviewer in [
             "write_page",
             "draft_operation",
             "render",
             "start_task",
             "submit_task",
+            "reply_comment",
         ] {
             assert!(
                 !reviewer.contains(&forbidden_for_reviewer),
@@ -2023,6 +2139,8 @@ mod tests {
                 "delete",
                 "remove",
                 "put_library",
+                "resolve",
+                "close",
             ] {
                 assert!(!t.name.contains(word), "{} 不该开放", t.name);
             }
