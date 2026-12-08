@@ -365,14 +365,14 @@ impl SolidCraft {
             return Err(IngestError::Cancelled);
         }
         let _guard = PidGuard { token: cancel, pid };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(SCRIPT) {
-                if cancel.is_cancelled() {
-                    let _ = child.wait_with_output();
-                    return Err(IngestError::Cancelled);
-                }
-                return Err(self.failed(format!("写入脚本失败：{e}")));
+        if let Some(mut stdin) = child.stdin.take()
+            && let Err(e) = stdin.write_all(SCRIPT)
+        {
+            if cancel.is_cancelled() {
+                let _ = child.wait_with_output();
+                return Err(IngestError::Cancelled);
             }
+            return Err(self.failed(format!("写入脚本失败：{e}")));
         }
         let out = child
             .wait_with_output()
