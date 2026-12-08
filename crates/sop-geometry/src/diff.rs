@@ -1,5 +1,11 @@
 //! 受控 STEP 换版的实例级差异：先按路径配对两版实例，配不上的再按指纹配对并标为疑似。
 //! 纯函数，输入是实例树与逐实例属性测量，不读取或启动 SolidCraft。
+//!
+//! 装配实例（有子实例的）只看 placement 姿态，不比较外形：`total` 按 `descendants: true`
+//! 汇总了子件，装配自己直属几何体的变化检测不到，本版不处理。
+//!
+//! 快照要求两版出自同一引擎版本。SolidCraft 升级后旧 STEP 必须用新引擎重新测量，不能直接
+//! 拿旧快照比较；重新测量由接入层负责。
 
 use std::collections::{HashMap, HashSet};
 
@@ -77,9 +83,10 @@ pub enum ChangeKind {
     Added,
     /// 旧版独有。
     Removed,
-    /// 同一路径，包围盒中心或质心的平移、朝向变化超出容差。
+    /// 同一路径，实例在世界坐标里换了位置或朝向，超出容差：有 placement 时按它的平移与转角判断，
+    /// 没有 placement 的叶子实例才退回包围盒中心、质心与边长排列。
     Moved,
-    /// 同一路径，零件名、包围盒尺寸或体积超出容差；与移位同时发生时记为外形变化。
+    /// 同一路径，零件名、外形或镜像关系变了，或放置没变而质心偏了；与移位同时发生时记为外形变化。
     ShapeChanged,
     /// 路径对不上，但同名且包围盒尺寸、体积一致，疑似改名或换了实例编号。
     Suspected,
@@ -173,7 +180,7 @@ pub fn read_occurrence_properties(json: &[u8]) -> Result<Vec<OccurrencePropertie
 /// 比较两版快照，返回按路径升序的变化列表：配对的条目取旧版路径，新增项取新版路径。
 ///
 /// 先按路径配对；路径对不上的旧/新实例再按零件名、包围盒尺寸与体积配对，同一指纹的候选全部
-/// 列出，按 (包围盒中心距离, 旧路径, 新路径) 全局由近到远贪心配对，配上的记为疑似。
+/// 列出，按 (质心距离, 旧路径, 新路径) 全局由近到远贪心配对，配上的记为疑似。
 ///
 /// 两版必须出自同一引擎版本：跨版本测量的包围盒与体积口径可能不同，差异没有意义。
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<Change>, GeometryError> {
@@ -193,7 +200,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<Change>, GeometryError
     for item in &old.instances {
         match new_by_path.get(item.path.as_str()) {
             Some(matched) => {
-                if let Some(kind) = kind_of(item, matched) {
+                if let Some(kind) = kind_of(item, matched)? {
                     changes.push(change(kind, Some(item), Some(matched), old, new));
                 }
             }
@@ -212,8 +219,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<Change>, GeometryError
     let mut candidates: Vec<(f64, &InstanceFacts, &InstanceFacts)> = Vec::new();
     for gone in &removed {
         for arrived in &added {
-            if same_fingerprint(gone, arrived) {
-                candidates.push((center_distance(gone, arrived), gone, arrived));
+            if same_fingerprint(gone, arrived)? {
+                candidates.push((centroid_distance(gone, arrived), gone, arrived));
             }
         }
     }
@@ -281,44 +288,98 @@ fn reference_path(change: &Change) -> &str {
         .map_or("", |i| i.path.as_str())
 }
 
+/// 同一个实例在两版快照里是否有可用的 placement（平移与旋转同时存在）。
+fn placed(facts: &InstanceFacts) -> bool {
+    facts.translation.is_some() && facts.rotation.is_some()
+}
+
 /// 同一路径的实例发生了什么变化。
-fn kind_of(old: &InstanceFacts, new: &InstanceFacts) -> Option<ChangeKind> {
-    if old.component_name != new.component_name || shape_changed(old, new) {
-        Some(ChangeKind::ShapeChanged)
-    } else if moved(old, new) {
-        Some(ChangeKind::Moved)
+///
+/// 两侧 placement 必须同时有或同时没有；同一引擎版本下正常不会出现不一致，出现即视为测量错误。
+fn kind_of(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind>, GeometryError> {
+    if old.translation.is_some() != new.translation.is_some()
+        || old.rotation.is_some() != new.rotation.is_some()
+    {
+        return Err(GeometryError::Invalid(format!(
+            "实例 {} 的 placement 两侧不一致：一侧有、一侧没有",
+            old.path
+        )));
+    }
+    if mirror_sign(old)? != mirror_sign(new)? {
+        return Ok(Some(ChangeKind::ShapeChanged));
+    }
+    if old.has_children || new.has_children {
+        // 装配实例的汇总量随子件变化，只看自己的 placement 姿态。
+        return Ok(pose_changed(old, new)?.then_some(ChangeKind::Moved));
+    }
+    leaf_kind(old, new)
+}
+
+/// 叶子实例的判定，按顺序命中一条即停。镜像已在 [`kind_of`] 里判过。
+fn leaf_kind(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind>, GeometryError> {
+    if old.component_name != new.component_name || volume_changed(old, new) {
+        return Ok(Some(ChangeKind::ShapeChanged));
+    }
+    let posed = pose_changed(old, new)?;
+    // 两侧都有旋转矩阵时夹角就是转动迹象；没有姿态时才看边长是否按 90° 整数倍互换。
+    let turning = if old.rotation.is_some() && new.rotation.is_some() {
+        rotation_exceeds_tolerance(old, new)?
     } else {
-        None
-    }
-}
-
-/// 移位或转向。带 placement 时以实例自己的位姿平移为准；装配实例的汇总量随子件变化，
-/// 没有 placement 就没有可判的位姿，一律不算移位。叶子实例才退回包围盒中心与质心。
-fn moved(old: &InstanceFacts, new: &InstanceFacts) -> bool {
-    let shifted = match (old.translation, new.translation) {
-        (Some(a), Some(b)) => (a - b).norm() > POSITION_TOL,
-        _ if old.has_children || new.has_children => false,
-        _ => {
-            let centroid = match (old.centroid, new.centroid) {
-                (Some(a), Some(b)) => (a - b).norm() > POSITION_TOL,
-                _ => false,
-            };
-            let box_center = match (old.bbox, new.bbox) {
-                (Some(a), Some(b)) => (a.center() - b.center()).norm() > POSITION_TOL,
-                _ => false,
-            };
-            centroid || box_center
-        }
+        dims_swapped(old, new)
     };
-    shifted || rotated(old, new)
+    if !posed && !turning && dims_differ(old, new) {
+        return Ok(Some(ChangeKind::ShapeChanged));
+    }
+    // 放置没变而质心偏了：零件内部几何变了，比如孔挪了位置。
+    if placed(old) && !posed && centroid_moved(old, new) {
+        return Ok(Some(ChangeKind::ShapeChanged));
+    }
+    if posed {
+        return Ok(Some(ChangeKind::Moved));
+    }
+    if !placed(old) && (centroid_moved(old, new) || box_center_moved(old, new) || dims_swapped(old, new))
+    {
+        return Ok(Some(ChangeKind::Moved));
+    }
+    Ok(None)
 }
 
-/// 朝向变化。两版都有世界姿态时比较旋转夹角；否则退回包围盒边长排列互换这一迹象，
-/// 它只能认出绕世界轴转 90° 的整数倍，绕零件自身轴的转动看不出来。
-fn rotated(old: &InstanceFacts, new: &InstanceFacts) -> bool {
-    if let (Some(a), Some(b)) = (old.rotation, new.rotation) {
-        return rotation_angle(a, b) > ROTATION_TOL;
+/// 姿态变化：转角超过 `ROTATION_TOL`，或 placement 平移超过 `POSITION_TOL`。
+/// 两侧都有 placement 时才判断。
+fn pose_changed(old: &InstanceFacts, new: &InstanceFacts) -> Result<bool, GeometryError> {
+    let (Some(old_t), Some(new_t), Some(old_r), Some(new_r)) = (
+        old.translation,
+        new.translation,
+        old.rotation,
+        new.rotation,
+    ) else {
+        return Ok(false);
+    };
+    if (old_t - new_t).norm() > POSITION_TOL {
+        return Ok(true);
     }
+    Ok(rotation_angle(old_r, new_r)? > ROTATION_TOL)
+}
+
+/// 体积相对差超过 `VOLUME_REL_TOL`；缺一侧的体积时不算变化。
+fn volume_changed(old: &InstanceFacts, new: &InstanceFacts) -> bool {
+    match (old.volume, new.volume) {
+        (Some(a), Some(b)) => (a - b).abs() > VOLUME_REL_TOL * a.abs().max(b.abs()),
+        _ => false,
+    }
+}
+
+/// 排序后的包围盒边长不同；一侧有包围盒、另一侧没有也算不同。
+fn dims_differ(old: &InstanceFacts, new: &InstanceFacts) -> bool {
+    match (old.bbox, new.bbox) {
+        (Some(a), Some(b)) => !same_sorted_dims(a.extents(), b.extents()),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// 包围盒边长按 90° 的整数倍互换：边长变了但排序后一致。
+fn dims_swapped(old: &InstanceFacts, new: &InstanceFacts) -> bool {
     let (Some(a), Some(b)) = (old.bbox, new.bbox) else {
         return false;
     };
@@ -326,93 +387,109 @@ fn rotated(old: &InstanceFacts, new: &InstanceFacts) -> bool {
     (ea - eb).norm() > SIZE_TOL && same_sorted_dims(ea, eb)
 }
 
+fn centroid_moved(old: &InstanceFacts, new: &InstanceFacts) -> bool {
+    match (old.centroid, new.centroid) {
+        (Some(a), Some(b)) => (a - b).norm() > POSITION_TOL,
+        _ => false,
+    }
+}
+
+fn box_center_moved(old: &InstanceFacts, new: &InstanceFacts) -> bool {
+    match (old.bbox, new.bbox) {
+        (Some(a), Some(b)) => (a.center() - b.center()).norm() > POSITION_TOL,
+        _ => false,
+    }
+}
+
+/// 两版都有旋转且转角大于容差。
+fn rotation_exceeds_tolerance(
+    old: &InstanceFacts,
+    new: &InstanceFacts,
+) -> Result<bool, GeometryError> {
+    match (old.rotation, new.rotation) {
+        (Some(a), Some(b)) => Ok(rotation_angle(a, b)? > ROTATION_TOL),
+        _ => Ok(false),
+    }
+}
+
 /// 两个旋转之间的夹角，弧度。
 ///
 /// 矩阵可能带缩放或镜像，先按列归一化再比；用单位旋转的 Frobenius 距离
 /// `‖A − B‖_F = 2√2·sin(θ/2)` 求角，两矩阵相同时差值恰为 0，不用反余弦在 1 附近放大误差。
-fn rotation_angle(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> f64 {
-    let (Some(a), Some(b)) = (normalized_columns(a), normalized_columns(b)) else {
-        return 0.0;
-    };
+fn rotation_angle(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Result<f64, GeometryError> {
+    let (a, b) = (normalized_columns(a)?, normalized_columns(b)?);
     let norm: f64 = a
         .iter()
         .zip(b.iter())
         .map(|(row_a, row_b)| row_a.iter().zip(row_b).map(|(x, y)| (x - y).powi(2)).sum::<f64>())
         .sum::<f64>()
         .sqrt();
-    2.0 * (norm / (2.0 * std::f64::consts::SQRT_2)).min(1.0).asin()
+    Ok(2.0 * (norm / (2.0 * std::f64::consts::SQRT_2)).min(1.0).asin())
 }
 
-/// 把方阵按列归一成旋转矩阵；任一行全零（无方向信息）时返回 `None`。
-fn normalized_columns(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+/// 把方阵按列归一成旋转矩阵；任一列全零（无方向信息）时返回错误。
+fn normalized_columns(m: [[f64; 3]; 3]) -> Result<[[f64; 3]; 3], GeometryError> {
     let mut out = [[0.0f64; 3]; 3];
     for col in 0..3 {
-        let v = Vec3::new(m[0][col], m[1][col], m[2][col]).unit()?;
+        let v = Vec3::new(m[0][col], m[1][col], m[2][col])
+            .unit()
+            .ok_or_else(|| GeometryError::Invalid("世界姿态矩阵有零列".into()))?;
         out[0][col] = v.x;
         out[1][col] = v.y;
         out[2][col] = v.z;
     }
-    Some(out)
+    Ok(out)
 }
 
-/// 两件实例包围盒中心的距离；指纹配对已保证两版都有包围盒。
-fn center_distance(a: &InstanceFacts, b: &InstanceFacts) -> f64 {
-    match (a.bbox, b.bbox) {
-        (Some(x), Some(y)) => (x.center() - y.center()).norm(),
+/// 行列式。
+fn determinant(m: [[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// 3×3 的行列式符号：为负表示带镜像。先按列归一，去掉缩放的影响；没有姿态时为空。
+fn mirror_sign(facts: &InstanceFacts) -> Result<Option<bool>, GeometryError> {
+    match facts.rotation {
+        Some(m) => Ok(Some(determinant(normalized_columns(m)?) < 0.0)),
+        None => Ok(None),
+    }
+}
+
+/// 两件实例质心的距离；指纹配对已保证两版都有包围盒与体积，质心缺失时排到最后。
+fn centroid_distance(a: &InstanceFacts, b: &InstanceFacts) -> f64 {
+    match (a.centroid, b.centroid) {
+        (Some(x), Some(y)) => (x - y).norm(),
         _ => f64::INFINITY,
     }
 }
 
-/// 外形：零件名、包围盒尺寸或体积超出容差。装配实例（`has_children`）不拿汇总量判外形，
-/// 子件一动整个包围盒与体积都会变；它们的实际变化由子实例自己报。
-fn shape_changed(old: &InstanceFacts, new: &InstanceFacts) -> bool {
-    if old.has_children || new.has_children {
-        return false;
+/// 零件名与形状一致，可视为同一件换了路径。只对叶子实例做：两版都要有包围盒、体积大于 0，
+/// 镜像符号相同。有非 90° 整数倍的转向时边长会变，只比零件名与体积，与 [`leaf_kind`] 的口径一致。
+fn same_fingerprint(old: &InstanceFacts, new: &InstanceFacts) -> Result<bool, GeometryError> {
+    if old.has_children || new.has_children || old.component_name != new.component_name {
+        return Ok(false);
     }
-    // 非 90° 整数倍的转向会改变世界包围盒的边长，此时边长不能说明外形变了，只比体积。
-    if !rotation_exceeds_tolerance(old, new) {
-        match (old.bbox, new.bbox) {
-            (Some(a), Some(b)) => {
-                if !same_sorted_dims(a.extents(), b.extents()) {
-                    return true;
-                }
-            }
-            (None, None) => {}
-            _ => return true,
-        }
-    }
-    match (old.volume, new.volume) {
-        (Some(a), Some(b)) => (a - b).abs() > VOLUME_REL_TOL * a.abs().max(b.abs()),
-        _ => false,
-    }
-}
-
-/// 两版都有世界姿态且转角大于容差时，世界包围盒的边长会随朝向改变，不能拿它判外形。
-fn rotation_exceeds_tolerance(old: &InstanceFacts, new: &InstanceFacts) -> bool {
-    match (old.rotation, new.rotation) {
-        (Some(a), Some(b)) => rotation_angle(a, b) > ROTATION_TOL,
-        _ => false,
-    }
-}
-
-/// 零件名与形状一致，可视为同一件换了路径。两版都缺包围盒时不算指纹命中。
-/// 有非 90° 整数倍的转向时只比零件名与体积，与 [`shape_changed`] 的口径保持一致。
-fn same_fingerprint(old: &InstanceFacts, new: &InstanceFacts) -> bool {
-    if old.component_name != new.component_name {
-        return false;
-    }
-    if rotation_exceeds_tolerance(old, new) {
-        return match (old.volume, new.volume) {
-            (Some(x), Some(y)) => (x - y).abs() <= VOLUME_REL_TOL * x.abs().max(y.abs()),
-            _ => false,
-        };
+    if !positive_volume(old) || !positive_volume(new) {
+        return Ok(false);
     }
     let (Some(a), Some(b)) = (old.bbox, new.bbox) else {
-        return false;
+        return Ok(false);
     };
-    if !same_sorted_dims(a.extents(), b.extents()) {
-        return false;
+    if mirror_sign(old)? != mirror_sign(new)? {
+        return Ok(false);
     }
+    if rotation_exceeds_tolerance(old, new)? {
+        return Ok(same_volume(old, new));
+    }
+    Ok(same_sorted_dims(a.extents(), b.extents()) && same_volume(old, new))
+}
+
+fn positive_volume(facts: &InstanceFacts) -> bool {
+    facts.volume.is_some_and(|v| v > 0.0)
+}
+
+fn same_volume(old: &InstanceFacts, new: &InstanceFacts) -> bool {
     match (old.volume, new.volume) {
         (Some(x), Some(y)) => (x - y).abs() <= VOLUME_REL_TOL * x.abs().max(y.abs()),
         _ => true,

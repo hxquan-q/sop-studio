@@ -32,6 +32,10 @@ struct Part {
     min: [f64; 3],
     max: [f64; 3],
     volume: Option<f64>,
+    /// 没有几何体时测量不给包围盒。
+    has_bbox: bool,
+    /// 覆盖按包围盒中心推出的质心；`None` 表示用包围盒中心。
+    centroid: Option<Vec3>,
     translation: Option<Vec3>,
     rotation: Option<[[f64; 3]; 3]>,
 }
@@ -50,9 +54,25 @@ impl Part {
             min,
             max,
             volume: Some(volume),
+            has_bbox: true,
+            centroid: None,
             translation: None,
             rotation: None,
         }
+    }
+
+    /// 没有几何体：体积为 0，不给包围盒。
+    fn empty(path: &'static str, component: &'static str) -> Self {
+        let mut part = Self::new(path, component, [0.0; 3], [0.0; 3], 0.0);
+        part.volume = Some(0.0);
+        part.has_bbox = false;
+        part
+    }
+
+    /// 质心与包围盒中心不同：零件内部几何变了而外形包围盒没变。
+    fn centroid_at(mut self, centroid: [f64; 3]) -> Self {
+        self.centroid = Some(vec3(centroid));
+        self
     }
 
     fn rotated(mut self, rotation: [[f64; 3]; 3]) -> Self {
@@ -60,11 +80,15 @@ impl Part {
         self
     }
 
+    /// 有 placement。真实输出里平移与旋转同时给出，这里没指定旋转时补单位阵。
     fn placed(mut self, translation: [f64; 3]) -> Self {
         self.translation = Some(vec3(translation));
+        self.rotation.get_or_insert(IDENTITY);
         self
     }
 }
+
+const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 /// 从零件列表组装一版快照：实例树按同一路径生成，测量按包围盒与中心生成。
 fn snapshot(digest: &str, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error::Error>> {
@@ -87,11 +111,11 @@ fn snapshot_with(
     let measured: Vec<OccurrenceProperties> = parts
         .iter()
         .map(|p| {
-            let bbox = Aabb::new(vec3(p.min), vec3(p.max));
+            let bbox = p.has_bbox.then(|| Aabb::new(vec3(p.min), vec3(p.max)));
             OccurrenceProperties {
                 path: p.path.into(),
-                bbox: Some(bbox),
-                centroid: Some(bbox.center()),
+                bbox,
+                centroid: p.centroid.or_else(|| bbox.map(|b| b.center())),
                 volume: p.volume,
                 translation: p.translation,
                 rotation: p.rotation,
@@ -255,19 +279,21 @@ fn ninety_degree_rotation_is_moved_not_reshaped() -> Result<(), Box<dyn std::err
 #[test]
 fn rotation_about_the_part_axis_is_moved() -> Result<(), Box<dyn std::error::Error>> {
     // 圆柱绕自身轴转 90°：包围盒与质心完全不变，只有世界姿态能看出来。
-    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let turn = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
     let mut parts = base();
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0).rotated(identity),
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 34.0, 15.0]),
     );
     let old = snapshot("sha256:old", &parts)?;
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0).rotated(turn),
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 34.0, 15.0])
+            .rotated(turn),
     );
     let new = snapshot("sha256:new", &parts)?;
 
@@ -421,7 +447,7 @@ fn assembly_children_moving_do_not_shape_change_the_ancestors()
 
 #[test]
 fn placement_translation_is_used_for_movement() -> Result<(), Box<dyn std::error::Error>> {
-    // 包围盒中心按 descendants 汇总会随子件移动，实例自己的位姿平移没有变就不算移位。
+    // 板自己不动，但它的 placement 平移变了：只报移位，不报外形变化。
     let mut parts = base();
     replace(
         &mut parts,
@@ -429,15 +455,186 @@ fn placement_translation_is_used_for_movement() -> Result<(), Box<dyn std::error
         Part::new("1/10", "板", [0.0; 3], [100.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
     );
     let old = snapshot("sha256:old", &parts)?;
+    // 包围盒跟着平移，形状没变。
     replace(
         &mut parts,
         "1/10",
-        Part::new("1/10", "板", [0.0; 3], [110.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
+        Part::new("1/10", "板", [30.0, 0.0, 0.0], [130.0, 60.0, 20.0], 1000.0)
+            .placed([30.0, 0.0, 0.0]),
     );
     let new = snapshot("sha256:new", &parts)?;
-    // 板的形状（体积）变了，仍报外形变化；但位姿平移相同，不报移位。
+
     let changes = diff(&old, &new)?;
-    assert!(changes.iter().all(|c| c.kind != ChangeKind::Moved));
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Moved);
+    assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1/10");
+    Ok(())
+}
+
+#[test]
+fn child_moving_is_reported_only_on_the_child() -> Result<(), Box<dyn std::error::Error>> {
+    // 螺钉挪了位置，父装配 1 的汇总量随之变化。父装配没有 placement，只报螺钉一条；
+    // 父装配若误报，装配分支就会在汇总量上误判。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/20",
+        Part::new("1/20", "螺钉", [5.0, 5.0, 0.0], [15.0, 15.0, 25.0], 50.0).placed([5.0, 5.0, 0.0]),
+    );
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 20.0], 1000.0),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1/20",
+        Part::new("1/20", "螺钉", [30.0, 5.0, 0.0], [40.0, 15.0, 25.0], 50.0)
+            .placed([30.0, 5.0, 0.0]),
+    );
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 25.0], 1000.0),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Moved);
+    assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1/20");
+    Ok(())
+}
+
+#[test]
+fn assembly_placement_translation_is_moved() -> Result<(), Box<dyn std::error::Error>> {
+    // 装配实例的 placement 平移变了：只看姿态，报移位。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 20.0], 1000.0).placed([50.0, 0.0, 0.0]),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Moved);
+    assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1");
+    Ok(())
+}
+
+#[test]
+fn leaf_placement_unchanged_with_shifted_centroid_is_shape_changed()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 放置没变，包围盒也没变，但质心偏了：零件内部几何动了，比如孔挪了位置。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])
+            .centroid_at([54.0, 34.0, 15.0]),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])
+            .centroid_at([52.0, 36.0, 15.0]),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::ShapeChanged);
+    Ok(())
+}
+
+/// 沿 z 镜像：第三列取反，行列式为负。
+fn mirrored() -> [[f64; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]
+}
+
+#[test]
+fn mirroring_on_one_side_is_shape_changed_and_never_fingerprinted()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 同一个路径上，新版镜像了：外形变化。同一对还要在换编号时不被指纹配上。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).placed([50.0, 30.0, 0.0]),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])
+            .rotated(mirrored()),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::ShapeChanged);
+
+    // 换编号：镜像符号不同，不能按指纹配成疑似，只能一删一增。
+    let old = snapshot(
+        "sha256:old",
+        &[Part::new("1/20", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])],
+    )?;
+    let new = snapshot(
+        "sha256:new",
+        &[Part::new("1/40", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])
+            .rotated(mirrored())],
+    )?;
+    assert_eq!(
+        diff(&old, &new)?
+            .iter()
+            .map(|c| c.kind)
+            .collect::<Vec<_>>(),
+        vec![ChangeKind::Removed, ChangeKind::Added]
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_instances_do_not_fingerprint_pair() -> Result<(), Box<dyn std::error::Error>> {
+    // 两个没有几何体的实例（体积 0、没有包围盒）不能靠指纹互相配对。
+    let old = snapshot("sha256:old", &[Part::empty("1/20", "占位")])?;
+    let new = snapshot("sha256:new", &[Part::empty("1/40", "占位")])?;
+    assert_eq!(
+        diff(&old, &new)?
+            .iter()
+            .map(|c| c.kind)
+            .collect::<Vec<_>>(),
+        vec![ChangeKind::Removed, ChangeKind::Added]
+    );
+    Ok(())
+}
+
+#[test]
+fn placement_on_one_side_only_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let old = snapshot("sha256:old", &base())?;
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).placed([50.0, 30.0, 0.0]),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+    assert!(diff(&old, &new).is_err());
     Ok(())
 }
 
