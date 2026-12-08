@@ -1,4 +1,5 @@
-//! 跨工序 BOM 用量对账：各工序页文件里的本工序用量按料号加总，对照受控 BOM 的整机用量。
+//! 跨工序 BOM 用量对账：各工序页文件里的本工序用量按料号加总，对照受控 BOM 的整机用量；
+//! 分层 BOM 里被整件装入的组件之下、或由子件预制的组件本身不报缺料。
 
 #[path = "../../sop-writer/tests/support/mod.rs"]
 mod support;
@@ -15,7 +16,32 @@ use sop_writer::{BookSheetInput, write_book};
 use support::{FixedMedia, layout, page, template, tools};
 
 type TestResult = Result<(), Box<dyn Error>>;
-type Line = (u32, &'static str, Option<Quantity>, Source);
+
+struct Line {
+    row: u32,
+    sequence: &'static str,
+    parent: Option<&'static str>,
+    part_no: &'static str,
+    qty: Option<Quantity>,
+    source: Source,
+}
+
+fn line(
+    row: u32,
+    sequence: &'static str,
+    parent: Option<&'static str>,
+    part_no: &'static str,
+    qty: Option<u32>,
+) -> Line {
+    Line {
+        row,
+        sequence,
+        parent,
+        part_no,
+        qty: qty.map(|value| Quantity::Count { value }),
+        source: bom_source(row),
+    }
+}
 
 fn library() -> Result<CompanyLibrary, Box<dyn Error>> {
     let mut lib: CompanyLibrary = serde_json::from_value(json!({
@@ -103,6 +129,29 @@ fn pages(op2_m002: Option<u32>) -> Result<Vec<Page>, Box<dyn Error>> {
     ])
 }
 
+/// 在第 `index` 页末尾加一行直接用料。
+fn with_part(
+    mut pages: Vec<Page>,
+    index: usize,
+    part_no: &str,
+    qty: u32,
+) -> Result<Vec<Page>, Box<dyn Error>> {
+    let seq = pages[index]
+        .materials
+        .iter()
+        .map(|m| m.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    pages[index].materials.push(serde_json::from_value(material(
+        seq,
+        part_no,
+        count(qty),
+        direct(),
+    ))?);
+    Ok(pages)
+}
+
 fn bom_source(row: u32) -> Source {
     Source {
         kind: SourceKind::Bom,
@@ -113,22 +162,18 @@ fn bom_source(row: u32) -> Source {
 
 /// M-002 分在两行共 8 件；胶按克计量，M-010 未定额，都不对账。
 fn bom() -> Vec<Line> {
-    [
-        (6, "M-002", Some(Quantity::Count { value: 4 })),
-        (
-            7,
-            "C-003",
-            Some(Quantity::Measured {
+    vec![
+        line(6, "1", None, "M-002", Some(4)),
+        Line {
+            qty: Some(Quantity::Measured {
                 value: 1.0,
                 unit: "g".into(),
             }),
-        ),
-        (9, "M-002", Some(Quantity::Count { value: 4 })),
-        (10, "M-010", None),
+            ..line(7, "2", None, "C-003", None)
+        },
+        line(9, "3", None, "M-002", Some(4)),
+        line(10, "4", None, "M-010", None),
     ]
-    .into_iter()
-    .map(|(row, part, qty)| (row, part, qty, bom_source(row)))
-    .collect()
 }
 
 fn audit(pages: &[Page], bom: &[Line]) -> Result<AuditResult, Box<dyn Error>> {
@@ -143,11 +188,13 @@ fn audit(pages: &[Page], bom: &[Line]) -> Result<AuditResult, Box<dyn Error>> {
     let bytes = write_book(&template(&layout)?, &layout, &sheets, &FixedMedia)?.to_bytes()?;
     let rows: Vec<BomRow<'_>> = bom
         .iter()
-        .map(|(row, part_no, qty, source)| BomRow {
-            row: *row,
-            part_no,
-            qty_product: qty.as_ref(),
-            source,
+        .map(|l| BomRow {
+            row: l.row,
+            sequence: l.sequence,
+            parent_sequence: l.parent,
+            part_no: l.part_no,
+            qty_product: l.qty.as_ref(),
+            source: &l.source,
         })
         .collect();
     Ok(sop_audit::audit_ingested(
@@ -159,6 +206,21 @@ fn audit(pages: &[Page], bom: &[Line]) -> Result<AuditResult, Box<dyn Error>> {
         1,
         &bytes,
     )?)
+}
+
+fn summary(result: &AuditResult) -> Vec<(&str, Severity, Option<&str>, Option<&str>)> {
+    result
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.id.as_str(),
+                f.severity,
+                f.expected.as_deref(),
+                f.actual.as_deref(),
+            )
+        })
+        .collect()
 }
 
 fn sheet_cell(at: &str) -> Source {
@@ -211,32 +273,64 @@ fn usage_over_bom_total_is_blocked() -> TestResult {
 #[test]
 fn usage_short_of_bom_total_needs_review() -> TestResult {
     let mut bom = bom();
-    bom.push((
-        11,
-        "M-011",
-        Some(Quantity::Count { value: 2 }),
-        bom_source(11),
-    ));
+    bom.push(line(11, "5", None, "M-011", Some(2)));
     let result = audit(&pages(None)?, &bom)?;
-    let got: Vec<_> = result
-        .findings
-        .iter()
-        .map(|f| {
-            (
-                f.id.as_str(),
-                f.severity,
-                f.expected.as_deref(),
-                f.actual.as_deref(),
-            )
-        })
-        .collect();
     assert_eq!(
-        got,
+        summary(&result),
         [
             ("bom:6:allocation", Severity::Review, Some("8"), Some("4")),
             ("bom:11:allocation", Severity::Review, Some("2"), Some("0")),
         ]
     );
     assert_eq!(result.verdict, Verdict::NeedsReview);
+    Ok(())
+}
+
+/// 外购组件 A-100 在 OP2 整件装入，它下面两层子件都不再单独分料。
+#[test]
+fn parts_inside_a_purchased_assembly_installed_whole_are_covered() -> TestResult {
+    let mut bom = bom();
+    bom.extend([
+        line(12, "6", None, "A-100", Some(1)),
+        line(13, "6.1", Some("6"), "A-101", Some(2)),
+        line(14, "6.1.1", Some("6.1"), "A-102", Some(2)),
+    ]);
+    let result = audit(&with_part(pages(Some(4))?, 1, "A-100", 1)?, &bom)?;
+    assert!(result.findings.is_empty(), "{:#?}", result.findings);
+    assert_eq!(result.verdict, Verdict::Pass);
+
+    let result = audit(&pages(Some(4))?, &bom)?;
+    assert_eq!(
+        summary(&result),
+        [
+            ("bom:12:allocation", Severity::Review, Some("1"), Some("0")),
+            ("bom:13:allocation", Severity::Review, Some("2"), Some("0")),
+            ("bom:14:allocation", Severity::Review, Some("2"), Some("0")),
+        ]
+    );
+    Ok(())
+}
+
+/// 自制组件 P-200 由预制工序 OP1 用子件装成，OP2 以预制件带入；未定额的子行不影响判断。
+#[test]
+fn assembly_prefabricated_from_its_children_is_covered() -> TestResult {
+    let mut bom = bom();
+    bom.extend([
+        line(12, "6", None, "P-200", Some(2)),
+        line(13, "6.1", Some("6"), "P-201", Some(4)),
+        line(14, "6.2", Some("6"), "P-202", None),
+    ]);
+    let result = audit(&with_part(pages(Some(4))?, 0, "P-201", 4)?, &bom)?;
+    assert!(result.findings.is_empty(), "{:#?}", result.findings);
+    assert_eq!(result.verdict, Verdict::Pass);
+
+    let result = audit(&with_part(pages(Some(4))?, 0, "P-201", 3)?, &bom)?;
+    assert_eq!(
+        summary(&result),
+        [
+            ("bom:12:allocation", Severity::Review, Some("2"), Some("0")),
+            ("bom:13:allocation", Severity::Review, Some("4"), Some("3")),
+        ]
+    );
     Ok(())
 }

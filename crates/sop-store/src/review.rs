@@ -232,6 +232,8 @@ fn audit_bom(bom: &[BomLine]) -> Vec<sop_audit::BomRow<'_>> {
     bom.iter()
         .map(|l| sop_audit::BomRow {
             row: l.row,
+            sequence: &l.sequence,
+            parent_sequence: l.parent_sequence.as_deref(),
             part_no: &l.part_no,
             qty_product: l.qty_product.as_ref(),
             source: &l.source,
