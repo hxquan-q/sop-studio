@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sop_model::{
     Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
     FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source, SourceKind,
-    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, ViewPurpose, WorkState,
+    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, ViewPurpose, WorkState, WorkbookArtifact,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -792,6 +792,7 @@ fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
 struct Output {
     text: String,
     image: Option<(&'static str, String)>,
+    workbook: Option<WorkbookArtifact>,
     /// 这次调用写过的页。
     pages: Vec<String>,
 }
@@ -801,6 +802,7 @@ impl Output {
         Self {
             text: cap(&value.to_string()),
             image: None,
+            workbook: None,
             pages: Vec::new(),
         }
     }
@@ -1150,13 +1152,14 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                 Output {
                     text: e.message,
                     image: None,
+                    workbook: None,
                     pages: Vec::new(),
                 },
             )
         }
     };
     let is_error = outcome != ToolOutcome::Ok;
-    let (text, pages) = (output.text.clone(), output.pages.clone());
+    let (text, pages, workbook) = (output.text.clone(), output.pages.clone(), output.workbook);
     let recorded = with_store(state, move |store| {
         store.append_event(
             &ctx.cid,
@@ -1167,6 +1170,7 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                 outcome,
                 output: text,
                 pages,
+                workbook,
             },
         )
     })
@@ -2065,6 +2069,7 @@ fn run(
             Ok(Output {
                 text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
                 image: Some((mime, STANDARD.encode(bytes))),
+                workbook: None,
                 pages: Vec::new(),
             })
         }
@@ -2169,7 +2174,14 @@ fn run(
             if let Some(reason) = rev.output_skipped {
                 out["outputSkipped"] = json!(reason);
             }
-            Ok(Output::json(out))
+            Ok(Output {
+                workbook: Some(WorkbookArtifact {
+                    project_id: pid.to_owned(),
+                    revision: rev.number,
+                    sha256: rev.file.sha256,
+                }),
+                ..Output::json(out)
+            })
         }
         "add_task" => {
             let a: TaskArgs = parse(args)?;

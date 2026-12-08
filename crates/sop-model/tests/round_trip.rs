@@ -458,6 +458,7 @@ fn chat_events_round_trip() -> TestResult {
                     reason: "问答模式只读".into(),
                 },
                 output: String::new(),
+                workbook: None,
                 pages: vec![],
             },
         ),
@@ -549,5 +550,20 @@ fn chat_events_round_trip() -> TestResult {
     );
     assert_eq!(written["baseVersion"], 3);
     assert_eq!(written["state"], json!({ "kind": "draft" }));
+    Ok(())
+}
+
+#[test]
+fn replaying_legacy_model_output_does_not_invent_a_workbook() -> TestResult {
+    let old = json!({
+        "kind": "toolResult", "callId": "old", "outcome": {"kind": "ok"},
+        "output": r#"{"revision":1,"sha256":"example"}"#, "pages": []
+    });
+    let replay: EventBody = serde_json::from_value(old.clone())?;
+    assert!(matches!(
+        replay,
+        EventBody::ToolResult { workbook: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(replay)?, old);
     Ok(())
 }

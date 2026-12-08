@@ -12,6 +12,7 @@ import type { SubAgentInfo } from "./SubAgentInfo";
 import type { ToolOutcome } from "./ToolOutcome";
 import type { TurnOutcome } from "./TurnOutcome";
 import type { UserMessage } from "./UserMessage";
+import type { WorkbookArtifact } from "./WorkbookArtifact";
 
 export type EventBody = { "kind": "turnStarted", message: UserMessage, mode: ChatMode, model: ModelRef, } | { "kind": "reply", text: string, } | { "kind": "thought", text: string, } | { "kind": "toolCall", callId: string, 
 /**
@@ -33,7 +34,7 @@ output: string,
 /**
  * 这次调用写过的页面。
  */
-pages: Array<string>, } | { "kind": "job", jobId: string, title: string, done: number, total: number, state: JobState, } | { "kind": "task", task: LedgerTask, } | { "kind": "plan", taskIds: Array<string>, } | { "kind": "planApproved" } | { "kind": "ask", questionId: string, prompt: string, 
+pages: Array<string>, workbook?: WorkbookArtifact, } | { "kind": "job", jobId: string, title: string, done: number, total: number, state: JobState, } | { "kind": "task", task: LedgerTask, } | { "kind": "plan", taskIds: Array<string>, } | { "kind": "planApproved" } | { "kind": "ask", questionId: string, prompt: string, 
 /**
  * 界面另给“其他”和“先跳过”。
  */

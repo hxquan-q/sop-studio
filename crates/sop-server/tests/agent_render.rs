@@ -16,7 +16,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
-use sop_model::{ChatMode, DRAFT_LABEL, ModelRef, UserMessage};
+use sop_model::{ChatEvent, ChatMode, DRAFT_LABEL, EventBody, ModelRef, ToolOutcome, UserMessage};
 use sop_server::{AppState, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
 use sop_writer::{
@@ -401,6 +401,10 @@ impl Studio {
             .await
     }
 
+    fn events(&self) -> Result<Vec<ChatEvent>> {
+        Ok(Store::open(self.dir.path().join("studio"))?.events(&self.conversation, 0)?)
+    }
+
     async fn download(&self, revision: &Value) -> Result<Vec<u8>> {
         let path = &format!("/api/projects/{PROJECT}/revisions/{revision}/file");
         let (status, workbook) = self.request(Method::GET, path, None, false).await?;
@@ -476,6 +480,21 @@ async fn engineer_edit_while_rendering_does_not_publish_an_outdated_view() -> Re
         refused.as_str().unwrap_or_default().contains("出图"),
         "{refused}"
     );
+    assert!(studio.events()?.iter().any(|e| matches!(
+        &e.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked { .. },
+            workbook: None,
+            ..
+        }
+    )));
+    assert!(!studio.events()?.iter().any(|e| matches!(
+        &e.body,
+        EventBody::ToolResult {
+            workbook: Some(_),
+            ..
+        }
+    )));
     let (status, body) = studio
         .request(
             Method::POST,
@@ -665,6 +684,12 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
     let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
     assert_eq!(drafts.as_array().ok_or("drafts")?.len(), 1);
     let write = &drafts[0];
+    assert!(studio.events()?.iter().any(|e| {
+        e.turn_id.as_deref() == Some(&studio.turn)
+            && matches!(&e.body, EventBody::Write { write: w }
+            if w.project_id == PROJECT && w.page_id == TARGET && w.after == panel["image"] &&
+               serde_json::to_value(&w.target).ok().as_ref() == Some(&write["target"]))
+    }));
     assert_eq!(write["target"], json!({"kind":"panel","id":PANEL}));
     assert_eq!(write["turnId"], studio.turn);
     assert_eq!(write["actor"]["kind"], "agent");
@@ -833,6 +858,31 @@ async fn confirm_after_restart(
     assert_eq!(repeat["revision"], accepted["number"]);
     assert_eq!(repeat["verdict"], "pass", "{repeat}");
     assert_eq!(repeat["gate"], "openComments", "{repeat}");
+    let events = studio.events()?;
+    let (call, archived) = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::ToolResult {
+                call_id,
+                outcome: ToolOutcome::Ok,
+                workbook: Some(w),
+                ..
+            } if e.turn_id.as_deref() == Some(&studio.turn) => Some((call_id, w)),
+            _ => None,
+        })
+        .ok_or("missing workbook artifact")?;
+    assert!(events.iter().any(|e| matches!(&e.body,
+        EventBody::ToolCall { call_id, tool, .. } if call_id == call && tool == "generate")));
+    assert_eq!(archived.project_id, PROJECT);
+    assert_eq!(
+        archived.revision,
+        u32::try_from(accepted["number"].as_u64().ok_or("revision")?)?
+    );
+    let output = studio.dir.path().join("downloaded.xlsx");
+    fs::write(&output, &accepted_bytes)?;
+    assert_eq!(archived.sha256, sop_ingest::file_sha256(&output)?);
+
     let sign = json!({"sha256":accepted["file"]["sha256"],"name":"测试工程师","role":"drafter"});
     let sign_path = format!("revisions/{}/sign", accepted["number"]);
     let (status, body) = studio

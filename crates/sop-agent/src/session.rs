@@ -676,6 +676,7 @@ impl Reader {
                         call_id: call_id.to_owned(),
                         outcome,
                         output: tool_output(update),
+                        workbook: None,
                         pages: Vec::new(),
                     }),
                 });
