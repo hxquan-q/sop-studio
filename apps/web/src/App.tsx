@@ -35,9 +35,8 @@ type ChatSlot = {
   forceCanvas?: boolean;
 };
 
-function Shell({ project, catalog, actions, chat, children }: {
+function Shell({ project, actions, chat, children }: {
   project?: Project;
-  catalog?: ReactNode;
   actions?: ReactNode;
   chat?: ChatSlot;
   children: (route: Route) => ReactNode;
@@ -182,7 +181,7 @@ function Shell({ project, catalog, actions, chat, children }: {
     <Theme value={{ appearance: "light" }} className="sop-app">
       <header className="sop-topbar">
         <div className="sop-brand">
-          {catalog ?? <span className="sop-brand-name">{project?.name ?? "SOP Studio"}</span>}
+          <span className="sop-brand-name">{project?.name ?? "SOP Studio"}</span>
           {project && (
             <span className="sop-brand-meta"><code>{project.model}</code>{project.revision}</span>
           )}
@@ -243,19 +242,6 @@ type ProjectSelector = {
   projects: Project[];
   selectProject: (id: string) => void;
 };
-
-function ProjectSelector({ projects, selectProject, projectId, disabled }: ProjectSelector & {
-  projectId: string;
-  disabled: boolean;
-}) {
-  return (
-    <select className="flow-control project-selector" aria-label="当前项目" value={projectId}
-      disabled={disabled} onChange={(event) => selectProject(event.target.value)}>
-      {!projects.some((project) => project.id === projectId) && <option value={projectId}>{projectId}</option>}
-      {projects.map((project) => <option value={project.id} key={project.id}>{project.name} · {project.id}</option>)}
-    </select>
-  );
-}
 
 function LiveProject({ projectId, library, onNew, projects, selectProject, openProject }: ProjectSelector & {
   projectId: string;
@@ -324,7 +310,6 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
         onNewProject: onNew,
         onOpenProject: openProject,
       }}
-      catalog={<ProjectSelector projects={projects} selectProject={selectProject} projectId={projectId} disabled={Boolean(mutation)} />}
       actions={
         <Button type="button" size="small" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
           {mutation === "generate" ? "正在生成…" : "生成 SOP"}
