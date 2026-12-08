@@ -46,6 +46,20 @@ struct Recognition {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Stamp(Vec<(String, FileVersion)>);
 
+impl Stamp {
+    /// 核对即将复制的句柄，不再按文件名查元数据，避免重新打开时换成另一份原件。
+    pub fn matches_file(&self, rel: &str, source: &File) -> io::Result<bool> {
+        let Some((_, expected)) = self.0.iter().find(|(name, _)| name == rel) else {
+            return Ok(false);
+        };
+        let actual = source.metadata()?;
+        Ok(
+            actual.is_file()
+                && FileVersion::from_metadata(&actual, actual.modified()?) == *expected,
+        )
+    }
+}
+
 /// 扫描结果。
 pub struct FolderScan {
     pub files: Vec<FolderFile>,
