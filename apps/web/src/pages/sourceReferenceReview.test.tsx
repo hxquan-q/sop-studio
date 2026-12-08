@@ -136,11 +136,16 @@ it("invalidates a 409 result and requires a new click to send the newly read ide
   fireEvent.click((await openReview()).getByRole("button", { name: "排除参考并继续" }));
   expect(await screen.findByText(/原件或核对记录已变更/)).toBeVisible();
   expect(screen.queryByRole("region", { name: "工艺变体核对" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "重新读取核对事项" }));
+  const reload = screen.getByRole("button", { name: "重新读取核对事项" });
+  reload.focus();
+  fireEvent.click(reload);
   expect(await screen.findByText(/这项核对已失效/)).toBeVisible();
+  expect(reload).toHaveFocus();
   record = second;
-  fireEvent.click(screen.getByRole("button", { name: "重新读取核对事项" }));
-  expect((await displayed()).getByText("装配丙")).toBeVisible();
+  fireEvent.click(reload);
+  const card = await displayed();
+  expect(card.getByText("装配丙")).toBeVisible();
+  expect(card.getByRole("button", { name: "核对并选择下一步" })).toHaveFocus();
   expect(posted).toEqual([{ id: base.id, body: approval(first) }]);
   fireEvent.click((await openReview()).getByRole("button", { name: "排除参考并继续" }));
   await waitFor(() => expect(posted).toEqual([
@@ -174,5 +179,28 @@ it("withdraws a previously opened decision when a new folder snapshot no longer 
   await waitFor(() => expect(reads.length).toBeGreaterThan(1));
   await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   expect(screen.queryByRole("region", { name: "工艺变体核对" })).not.toBeInTheDocument();
+  expect(posted).toEqual([]);
+});
+
+it("keeps focus through a delayed read and announces when no new review exists", async () => {
+  let nextRead: (response: Response) => void = () => {};
+  let reads = 0;
+  const { posted } = serve({ read: () => {
+    if (reads++ === 0) return Promise.resolve(Response.json({ error: "暂时不可读" }, { status: 503 }));
+    return new Promise((complete) => { nextRead = complete; });
+  } });
+  render(<App />);
+  const reload = await screen.findByRole("button", { name: "重新读取核对事项" });
+  reload.focus();
+  fireEvent.click(reload);
+  expect(await screen.findByText("正在读取最新的核对事项…")).toHaveAttribute("role", "status");
+  expect(reload).toHaveAttribute("aria-disabled", "true");
+  expect(reload).toHaveFocus();
+  fireEvent.click(reload);
+  expect(reads).toBe(2);
+  nextRead(Response.json({ error: "没有待核对的参考工作簿" }, { status: 404 }));
+  const done = await screen.findByText("当前没有待核对的参考工作簿。");
+  expect(done).toHaveFocus();
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   expect(posted).toEqual([]);
 });

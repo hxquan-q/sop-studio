@@ -1,5 +1,5 @@
 import { ArrowRight, ChevronDown, FileWarning, RotateCcw } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -22,6 +22,7 @@ type Read = {
 };
 
 type Block = { snapshot: FolderState; message: string };
+type Recovery = { reading: boolean; absentAt?: FolderState };
 export type ReferencePanelMode = "idle" | "review" | "unavailable";
 
 function located({ value, sheet, cell }: WorkbookDeclaration) {
@@ -61,8 +62,12 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
   const [block, setBlock] = useState<Block>();
   const [selected, setSelected] = useState<ReferenceReview>();
   const [pending, setPending] = useState(false);
+  const [recovery, setRecovery] = useState<Recovery>();
   const sending = useRef(false);
   const retryButton = useRef<HTMLButtonElement>(null);
+  const reviewTrigger = useRef<HTMLButtonElement>(null);
+  const recoveryStatus = useRef<HTMLParagraphElement>(null);
+  const recoverFocus = useRef(false);
   const expired = useRef<string | undefined>(undefined);
   const latestScope = useRef(snapshot);
   latestScope.current = snapshot;
@@ -95,16 +100,32 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
   const blocked = snapshot && block?.snapshot === snapshot ? block.message : undefined;
   const unavailable = observed && "unavailable" in observed ? observed.unavailable : undefined;
   const problem = blocked || unavailable || (stale ? "这项核对已失效，请重新扫描原件，等待新的核对事项。" : undefined);
-  const review = !problem ? candidate : null;
+  const checking = !!recovery?.reading && !!snapshot && (!observed || locked);
+  const noReview = !!snapshot && !checking && !problem && (
+    recovery?.absentAt === snapshot || (!!recovery?.reading && !!observed && "review" in observed && !observed.review)
+  );
+  const review = !problem && !checking ? candidate : null;
   const open = !!review && selected === review;
   const active = !!snapshot && !locked && !pending;
 
+  useLayoutEffect(() => {
+    if (!recovery?.reading || checking) return;
+    setRecovery({ reading: false, absentAt: noReview ? snapshot : undefined });
+    if (!recoverFocus.current) return;
+    recoverFocus.current = false;
+    if (document.activeElement !== document.body && document.activeElement !== retryButton.current) return;
+    (reviewTrigger.current ?? retryButton.current ?? recoveryStatus.current)?.focus();
+  }, [checking, noReview, recovery, snapshot]);
+
   function reload() {
-    if (pending || locked) return;
+    if (!active || checking) return;
+    recoverFocus.current = document.activeElement === retryButton.current;
+    const nextAttempt = attempt + 1;
+    setRecovery({ reading: true });
     setSelected(undefined);
     setBlock(undefined);
     if (expired.current) reScan();
-    setAttempt((value) => value + 1);
+    setAttempt(nextAttempt);
   }
 
   async function submit() {
@@ -135,11 +156,16 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
 
   const panel = (
     <>
-      {problem && (
+      {(problem || checking || noReview) && (
         <div className="grid gap-2 border-t px-4 py-3">
-          <p role="alert" className="text-sm text-destructive wrap-anywhere">{problem}</p>
-          <Button ref={retryButton} type="button" size="sm" variant="outline" className="justify-self-start" disabled={!active}
-            onClick={reload}><RotateCcw data-icon="inline-start" />重新读取核对事项</Button>
+          {checking ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Spinner aria-hidden="true" />正在读取最新的核对事项…
+          </p> : problem ? <p role="alert" className="text-sm text-destructive wrap-anywhere">{problem}</p>
+            : <p ref={recoveryStatus} tabIndex={-1} role="status"
+              className="text-sm text-muted-foreground">当前没有待核对的参考工作簿。</p>}
+          {(problem || checking) && <Button ref={retryButton} type="button" size="sm" variant="outline"
+            className="justify-self-start aria-disabled:opacity-50" aria-disabled={!active || checking || undefined}
+            onClick={reload}><RotateCcw data-icon="inline-start" />重新读取核对事项</Button>}
         </div>
       )}
       {review && (
@@ -158,7 +184,7 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
                 <p className="text-sm text-muted-foreground">这里比较的是原件的明确声明，不代表已确认工艺或兼容性。</p>
               </div>
               <AlertDialogTrigger asChild>
-                <Button type="button" size="sm" disabled={!active}>
+                <Button ref={reviewTrigger} type="button" size="sm" disabled={!active}>
                   核对并选择下一步 <ArrowRight data-icon="inline-end" />
                 </Button>
               </AlertDialogTrigger>
@@ -207,5 +233,5 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
       )}
     </>
   );
-  return renderPanel(review ? "review" : problem ? "unavailable" : "idle", panel);
+  return renderPanel(review ? "review" : problem || checking ? "unavailable" : "idle", panel);
 }
