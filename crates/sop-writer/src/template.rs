@@ -62,6 +62,7 @@ pub struct SourceBook {
     /// 工作表名到打印区域（如 `A1:AD47`）。
     print_areas: BTreeMap<String, String>,
     reference_roles: BTreeMap<String, ReferenceSheetClassification>,
+    reviewed_roles: BTreeMap<String, Option<SheetKind>>,
     shared_raw: Vec<String>,
     shared_text: Vec<String>,
     styles: Vec<u8>,
@@ -121,6 +122,7 @@ impl SourceBook {
             sheets,
             print_areas,
             reference_roles,
+            reviewed_roles: BTreeMap::new(),
             shared_raw,
             shared_text,
             styles,
@@ -148,17 +150,35 @@ impl SourceBook {
             .unwrap_or(ReferenceSheetClassification::NotDeclared)
     }
 
+    /// 单独附上本机对同一已核验原件的用途决定，不改原文件或本书自身声明。
+    pub fn with_reviewed_reference_roles(
+        mut self,
+        roles: BTreeMap<String, Option<SheetKind>>,
+    ) -> Self {
+        self.reviewed_roles = roles;
+        self
+    }
+
     /// 受控混合工作簿只允许由明确的可见工序表抽母版；完全没有角色的旧书保持原判读。
     pub fn allows_operation_template(&self, sheet: &str) -> bool {
         self.entry(sheet).is_ok_and(|entry| {
-            self.reference_roles.is_empty()
-                || (!entry.hidden
-                    && matches!(
-                        self.reference_classification(sheet),
+            if self.reference_roles.is_empty() && self.reviewed_roles.is_empty() {
+                return true;
+            }
+            let human = self.reviewed_roles.get(sheet).copied().flatten();
+            !entry.hidden
+                && matches!(
+                    (self.reference_classification(sheet), human),
+                    (
                         ReferenceSheetClassification::Declared {
-                            sheet_kind: SheetKind::Operation
-                        }
-                    ))
+                            sheet_kind: SheetKind::Operation,
+                        },
+                        Some(SheetKind::Operation) | None
+                    ) | (
+                        ReferenceSheetClassification::NotDeclared,
+                        Some(SheetKind::Operation)
+                    )
+                )
         })
     }
 
@@ -166,14 +186,12 @@ impl SourceBook {
     pub fn operation_template_candidate(&self, sheet: &RecognizedSheet) -> bool {
         self.entry(&sheet.name).is_ok_and(|entry| !entry.hidden)
             && self.allows_operation_template(&sheet.name)
-            && if self.reference_roles.is_empty() {
+            && if self.reference_roles.is_empty() && self.reviewed_roles.is_empty() {
                 sheet.sop
             } else {
-                matches!(
+                !matches!(
                     sheet.classification,
-                    Some(ReferenceSheetClassification::Declared {
-                        sheet_kind: SheetKind::Operation
-                    })
+                    Some(ReferenceSheetClassification::UnreadableSheet)
                 )
             }
     }

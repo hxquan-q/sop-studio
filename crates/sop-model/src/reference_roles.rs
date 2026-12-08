@@ -34,8 +34,37 @@ pub struct ReferenceRoleDecision {
     pub identity: WorkbookSheetIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_kind: Option<SheetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_sheet: Option<WorkbookSheetIdentity>,
     pub by: String,
     pub at: String,
+}
+
+/// 以调用方看到的最近决定号为准，追加更正或撤销。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct EditReferenceRole {
+    pub identity: WorkbookSheetIdentity,
+    pub expected_decision_id: u32,
+    pub change: ReferenceRoleChange,
+    pub by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export, optional_fields)]
+pub enum ReferenceRoleChange {
+    Set {
+        sheet_kind: SheetKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_sheet: Option<WorkbookSheetIdentity>,
+    },
+    Revoke,
 }
 
 /// 并列显示原件声明与人的独立登记，不用后者覆盖原件事实。

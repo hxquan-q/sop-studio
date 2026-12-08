@@ -2226,3 +2226,188 @@ async fn registers_legacy_reference_role_for_exact_previewed_workbook_and_sheet(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reference_role_correction_and_revocation_retain_evidence_and_guard_parent_binding()
+-> TestResult {
+    let (_dir, app) = app()?;
+    let parts = [(
+        "file",
+        Some("legacy.xlsx"),
+        finished::mixed_reference(&[
+            ("legacy-flow", None),
+            ("legacy-annex", None),
+            ("legacy-operation", None),
+        ])?,
+    )];
+    let draft: LayoutDraft =
+        serde_json::from_slice(&send(&app, form("/api/library/drafts", &parts)?).await?.body)?;
+    let base = format!("/api/library/drafts/{}", draft.id);
+    let registry = format!("{base}/reference-roles");
+    let mut configured = draft.layout.clone();
+    finished::assign(&mut configured);
+    let update = serde_json::to_value(LayoutDraftUpdate {
+        sheet: draft.sheet.clone(),
+        layout: configured,
+        checkboxes: finished::checkboxes(),
+    })?;
+    assert_eq!(
+        send(&app, put_json(&base, &update)?).await?.status,
+        StatusCode::OK
+    );
+    let members = send(&app, get(&registry)?).await?.json()?;
+    let key = |n: usize| members["sheets"][n]["identity"].clone();
+    let chosen =
+        |n: usize, role: &str| json!({"identity":key(n), "sheetKind":role, "by":"工程师甲"});
+    let promote = |n: usize, id: &Value, role: &str, parent: Option<Value>| {
+        let mut change = json!({"kind":"set", "sheetKind":role});
+        if let Some(parent) = parent {
+            change["parentSheet"] = parent;
+        }
+        json!({"identity":key(n), "expectedDecisionId":id, "change":change, "by":"工程师乙"})
+    };
+    let revoke = |n: usize, id: &Value| {
+        json!({"identity":key(n), "expectedDecisionId":id,
+        "change":{"kind":"revoke"}, "by":"工程师乙"})
+    };
+    let request = |body: &Value| {
+        Ok::<_, Box<dyn Error>>(
+            Request::builder()
+                .method("PATCH")
+                .uri(&registry)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(body)?))?,
+        )
+    };
+    let first = send(&app, post_json(&registry, &chosen(0, "flowChart"))?)
+        .await?
+        .json()?;
+    let child = send(&app, post_json(&registry, &chosen(1, "continuation"))?)
+        .await?
+        .json()?;
+    let main = send(&app, post_json(&registry, &chosen(2, "operation"))?)
+        .await?
+        .json()?;
+    assert!(child["parentSheet"].is_null());
+    let denied = send(&app, post_json(&format!("{base}/check"), &json!({}))?)
+        .await?
+        .json()?;
+    assert!(
+        denied["issues"][0]["message"]
+            .as_str()
+            .ok_or("issue")?
+            .contains("不能作为工序母版")
+    );
+    let choose_operation = serde_json::to_value(LayoutDraftUpdate {
+        sheet: "legacy-operation".into(),
+        layout: draft.layout.clone(),
+        checkboxes: Vec::new(),
+    })?;
+    let selected = send(&app, put_json(&base, &choose_operation)?).await?;
+    assert_eq!(selected.status, StatusCode::OK);
+    let mut work = serde_json::from_slice::<LayoutDraft>(&selected.body)?.layout;
+    finished::assign(&mut work);
+    let choose_operation = serde_json::to_value(LayoutDraftUpdate {
+        sheet: "legacy-operation".into(),
+        layout: work,
+        checkboxes: finished::checkboxes(),
+    })?;
+    assert_eq!(
+        send(&app, put_json(&base, &choose_operation)?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    let usable = send(&app, post_json(&format!("{base}/check"), &json!({}))?)
+        .await?
+        .json()?;
+    assert_eq!(usable["issues"], json!([]));
+    assert!(usable["template"].is_object());
+
+    let invalid = promote(1, &child["decisionId"], "continuation", Some(key(0)));
+    assert_eq!(
+        send(&app, request(&invalid)?).await?.status,
+        StatusCode::BAD_REQUEST
+    );
+    let mut foreign_parent = key(2);
+    foreign_parent["workbookSha256"] = json!("a".repeat(64));
+    let foreign = promote(
+        1,
+        &child["decisionId"],
+        "continuation",
+        Some(foreign_parent),
+    );
+    assert_eq!(
+        send(&app, request(&foreign)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    let set_flow = promote(0, &first["decisionId"], "repairFlow", None);
+    let correct = send(&app, request(&set_flow)?).await?;
+    assert_eq!(correct.status, StatusCode::OK);
+    let correct = correct.json()?;
+    assert_eq!(correct["sheetKind"], "repairFlow");
+    assert_eq!(
+        send(&app, request(&set_flow)?).await?.status,
+        StatusCode::CONFLICT
+    );
+
+    let checked_child = send(
+        &app,
+        request(&promote(
+            1,
+            &child["decisionId"],
+            "continuation",
+            Some(key(2)),
+        ))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(checked_child["parentSheet"], key(2));
+    assert_eq!(
+        send(&app, request(&revoke(2, &main["decisionId"]))?)
+            .await?
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(&app, request(&revoke(1, &checked_child["decisionId"]))?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, request(&revoke(2, &main["decisionId"]))?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    let undone = send(&app, request(&revoke(0, &correct["decisionId"]))?)
+        .await?
+        .json()?;
+    assert!(undone["sheetKind"].is_null());
+    let history = send(&app, get(&format!("{registry}/history?sheetIndex=0"))?)
+        .await?
+        .json()?;
+    assert_eq!(history, json!([first, correct, undone]));
+    let current = send(&app, get(&registry)?).await?.json()?;
+    assert_eq!(
+        current["sheets"][0]["sourceClassification"]["basis"],
+        "notDeclared"
+    );
+    assert!(current["sheets"][0]["decision"]["sheetKind"].is_null());
+    let unavailable = send(&app, post_json(&format!("{base}/check"), &json!({}))?)
+        .await?
+        .json()?;
+    assert!(
+        unavailable["issues"][0]["message"]
+            .as_str()
+            .ok_or("review after revocation")?
+            .contains("不能作为工序母版")
+    );
+    assert_eq!(
+        send(&app, get(&format!("{base}/reference"))?).await?.body,
+        parts[0].2
+    );
+    Ok(())
+}

@@ -6,9 +6,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sop_model::{
-    CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, ReferenceRoleCatalog,
-    ReferenceRoleDecision, RegisterReferenceRole, SheetPreview, TemplateReplace, TemplateShapes,
-    WorkbookRecognition,
+    CompanyLibrary, EditReferenceRole, LayoutCheck, LayoutDraft, LayoutDraftUpdate,
+    ReferenceRoleCatalog, ReferenceRoleDecision, RegisterReferenceRole, SheetPreview,
+    TemplateReplace, TemplateShapes, WorkbookRecognition,
 };
 
 use crate::api::ByRequest;
@@ -139,6 +139,34 @@ pub(crate) async fn register_reference_role(
 ) -> ApiResult<(StatusCode, Json<ReferenceRoleDecision>)> {
     let decision = with_store(&state, move |s| s.register_reference_role(&id, input)).await?;
     Ok((StatusCode::CREATED, Json(decision)))
+}
+
+pub(crate) async fn edit_reference_role(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<EditReferenceRole>,
+) -> ApiResult<Json<ReferenceRoleDecision>> {
+    with_store(&state, move |s| s.edit_reference_role(&id, input))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReferenceRoleHistoryQuery {
+    sheet_index: u32,
+}
+
+pub(crate) async fn reference_role_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReferenceRoleHistoryQuery>,
+) -> ApiResult<Json<Vec<ReferenceRoleDecision>>> {
+    with_store(&state, move |s| {
+        s.reference_role_history(&id, query.sheet_index)
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/library/drafts/{id}/check`：检查能否写入公司库，通过时附空白母版预览。

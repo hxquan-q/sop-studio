@@ -148,6 +148,11 @@ CREATE TABLE IF NOT EXISTS reference_sheet_roles (
 );
 CREATE INDEX IF NOT EXISTS reference_sheet_roles_scope
     ON reference_sheet_roles (draft_id, workbook_sha256, sheet_index, id);
+CREATE TABLE IF NOT EXISTS reference_sheet_role_parents (
+    decision_id INTEGER PRIMARY KEY REFERENCES reference_sheet_roles(id) ON DELETE CASCADE,
+    sheet_index INTEGER NOT NULL,
+    sheet_name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS comments (
     project_id TEXT NOT NULL REFERENCES projects(id),
     id TEXT NOT NULL,

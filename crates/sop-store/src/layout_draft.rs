@@ -329,7 +329,7 @@ impl Store {
     /// 检查草稿能不能写入公司库；没有问题时附上抽出的空白母版。
     pub fn check_layout_draft(&self, id: &str) -> Result<LayoutCheck> {
         let draft = self.layout_draft(id)?;
-        let book = open_book(&self.draft_source(&draft)?)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let library = self.library_or_empty()?;
         Ok(check(&book, &draft, &library)?.0)
     }
@@ -344,7 +344,7 @@ impl Store {
         if draft.committed.is_some() {
             return Err(StoreError::Conflict("草稿已写入公司库".into()));
         }
-        let book = open_book(&self.draft_source(&draft)?)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let mut library = self.library_or_empty()?;
         let layout_id = draft.layout.id.trim();
         if library.layouts.iter().any(|l| l.id == layout_id) {
@@ -427,12 +427,12 @@ impl Store {
         replace: &TemplateReplace,
     ) -> Result<CompanyLibrary> {
         let draft = self.layout_draft(id)?;
-        let bytes = self.draft_source(&draft)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let mapping: Vec<(u32, String)> = replace
             .mapping
             .iter()
             .map(|m| (m.id, m.target.clone()))
             .collect();
-        self.extract_layout_template(&replace.layout_id, &draft.sheet, &bytes, &mapping)
+        self.extract_layout_template_from_book(&replace.layout_id, &draft.sheet, &book, &mapping)
     }
 }

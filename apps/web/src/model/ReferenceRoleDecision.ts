@@ -5,4 +5,4 @@ import type { WorkbookSheetIdentity } from "./WorkbookSheetIdentity";
 /**
  * 对原件工作表的一次本地决定，时间由服务登记。
  */
-export type ReferenceRoleDecision = { decisionId: number, identity: WorkbookSheetIdentity, sheetKind?: SheetKind, by: string, at: string, };
+export type ReferenceRoleDecision = { decisionId: number, identity: WorkbookSheetIdentity, sheetKind?: SheetKind, parentSheet?: WorkbookSheetIdentity, by: string, at: string, };
