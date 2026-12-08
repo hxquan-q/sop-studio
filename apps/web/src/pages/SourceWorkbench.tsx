@@ -9,6 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
+import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { FolderView } from "../shell/useFolder";
 import { SourceInventory } from "./SourceInventory";
 import { SourceReferenceReview, type ReferencePanelMode } from "./SourceReferenceReview";
@@ -69,8 +70,8 @@ function FolderFeedback({ folder, locked, managedFailure }: {
   );
 }
 
-export function SourceWorkbench({ folder, project, archived, onRelocate, disabled }: {
-  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; onRelocate: () => void; disabled: boolean;
+export function SourceWorkbench({ folder, project, archived, referenceDecision, onRelocate, disabled }: {
+  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -139,7 +140,7 @@ export function SourceWorkbench({ folder, project, archived, onRelocate, disable
         {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹" />}
         {reference}
         {available && state && folder ? (
-          <SourceInventory state={state} folder={folder} locked={locked} beforeFiles={
+          <SourceInventory state={state} folder={folder} locked={locked} referenceDecision={referenceDecision} beforeFiles={
             <>
               <FolderFeedback folder={folder} locked={locked} managedFailure={mode !== "idle"} />
               <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker} />

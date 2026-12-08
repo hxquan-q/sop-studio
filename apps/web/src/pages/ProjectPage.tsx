@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { Comment } from "../model/Comment";
 import type { Page } from "../model/Page";
+import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { Project } from "../model/Project";
 import type { View } from "../model/View";
 import { StateBadge, stateIcons, stateSummary } from "../components/StateBadge";
@@ -115,7 +116,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   pages: Page[];
   assetUrl?: (path: string) => string;
   comments?: Comment[];
-  sources?: { folder?: FolderView; archived: boolean; onRelocate: () => void; disabled: boolean };
+  sources?: { folder?: FolderView; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean };
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [query, setQuery] = useState("");
