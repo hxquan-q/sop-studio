@@ -4,6 +4,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { FolderState } from "../model/FolderState";
 import type { Page } from "../model/Page";
 import { ChatPanel } from "./ChatPanel";
+import { ChatStarters } from "./ChatStarters";
 import type { Workspace } from "./labels";
 import type { SettingsState } from "./useChatSettings";
 
@@ -140,4 +141,32 @@ it("未列出该对话的归属项目时不提供打不开的入口", async () =
   expect(await screen.findByText("归属项目暂不可用")).toBeVisible();
   expect(screen.queryByRole("button", { name: "打开所属项目" })).not.toBeInTheDocument();
   expect(owner).not.toHaveBeenCalled();
+});
+
+it("未发送的新对话与已保存的空对话有不同标题，保留明确的项目和首个动作", async () => {
+  const { fetch } = renderChat();
+  expect(await screen.findByRole("heading", { name: "开始新对话" })).toBeVisible();
+  expect(screen.getByText(ws.project.name)).toBeVisible();
+  expect(screen.getByRole("button", { name: "查看受控原件" })).toHaveAttribute("data-variant", "default");
+  expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+
+  cleanup();
+  const onNavigate = vi.fn();
+  render(<ChatStarters workspace={ws} opened canEdit draft="" onCompose={vi.fn()} onFill={vi.fn()} onNavigate={onNavigate} />);
+  expect(screen.getByRole("heading", { name: "还没有消息" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "开始新对话" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "查看受控原件" }));
+  expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ page: "project" });
+});
+
+it("无归属时只聚焦可用的输入框；离线不画不可用的起点动作", () => {
+  const compose = vi.fn();
+  const args = { opened: true, draft: "", onCompose: compose, onFill: vi.fn(), onNavigate: vi.fn() };
+  const mounted = render(<ChatStarters {...args} canEdit />);
+  expect(screen.getByText("未归项目")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /查看项目资料|抽取版式/ })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "撰写消息" }));
+  expect(compose).toHaveBeenCalledTimes(1);
+  mounted.rerender(<ChatStarters {...args} canEdit={false} />);
+  expect(screen.queryByRole("button", { name: "撰写消息" })).not.toBeInTheDocument();
 });

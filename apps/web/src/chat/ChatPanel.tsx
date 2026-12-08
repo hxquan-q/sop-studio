@@ -295,7 +295,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     body = (
       <Centered>
         <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} draft={draft}
-          onNavigate={onNavigate} onPickWorkbook={() => pick.current?.()} onFill={(prompt) => {
+          opened={Boolean(cid)} canEdit={feedAvailable} onCompose={() => input.current?.focus()}
+          onNavigate={onNavigate} onPickWorkbook={feedAvailable ? () => pick.current?.() : undefined} onFill={(prompt) => {
             setDraft((previous) => previous || prompt);
             input.current?.focus();
           }} />
