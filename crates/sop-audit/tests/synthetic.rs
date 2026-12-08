@@ -66,6 +66,29 @@ fn file_written_from_recipe_passes() -> TestResult {
 }
 
 #[test]
+fn file_written_with_builtin_layout_passes() -> TestResult {
+    let (layout, master) = sop_writer::builtin_layout("模板")?;
+    let template = sop_writer::Template::open(&master)?;
+    let mut recipe = recipe()?;
+    recipe.layout_id = layout.id.clone();
+    let pkg = write_book(
+        &template,
+        &layout,
+        &[BookSheetInput {
+            page: &recipe,
+            hidden: false,
+        }],
+        &FixedMedia,
+    )?;
+    let mut library = library()?;
+    library.layouts = vec![layout];
+    let result = sop_audit::audit(&library, std::slice::from_ref(&recipe), 1, &pkg.to_bytes()?)?;
+    assert!(result.findings.is_empty(), "{:#?}", result.findings);
+    assert_eq!(result.verdict, Verdict::Pass);
+    Ok(())
+}
+
+#[test]
 fn changed_quantity_is_blocked_and_shown_in_diff() -> TestResult {
     let recipe = recipe()?;
     let mut edited = recipe.clone();

@@ -52,6 +52,12 @@ impl From<quick_xml::escape::EscapeError> for WriteError {
     }
 }
 
+impl From<rust_xlsxwriter::XlsxError> for WriteError {
+    fn from(e: rust_xlsxwriter::XlsxError) -> Self {
+        Self::Template(format!("内置母版生成失败：{e}"))
+    }
+}
+
 impl From<std::string::FromUtf8Error> for WriteError {
     fn from(e: std::string::FromUtf8Error) -> Self {
         Self::Xml(e.to_string())

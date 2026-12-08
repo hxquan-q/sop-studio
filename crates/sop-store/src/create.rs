@@ -18,7 +18,8 @@ use sop_model::{
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError, io_at};
-use crate::store::{Store, from_json, hex, safe_rel, to_json};
+use crate::layout_draft::{TEMPLATE_SHEET, template_rel};
+use crate::store::{Store, from_json, hex, safe_rel, save_library, to_json};
 
 const RECORD: &str = "ingest.json";
 
@@ -60,7 +61,7 @@ enum ArchivedGeometry {
 }
 
 impl Store {
-    /// 新建项目。项目编号已存在时报冲突，不覆盖已有项目。
+    /// 新建项目。项目编号已存在时报冲突，不覆盖已有项目。用上内置版式时先把它写进公司库。
     /// `step_index` 是 `sources` 中经过 STEP 导入的原件位置；仅有实例清单时为 `None`。
     pub fn create_project(
         &mut self,
@@ -82,7 +83,10 @@ impl Store {
             findings,
         } = draft;
         let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
-        let layout = self.check_new_project(&project.id, &names, layout_id)?;
+        let (layout, builtin) = self.new_project_layout(&project.id, &names, layout_id)?;
+        if let Some(template) = builtin {
+            self.add_builtin_layout(&layout, &template)?;
+        }
         let dir = self.project_dir(&project.id)?;
 
         let pages: Vec<Page> = project
@@ -130,15 +134,26 @@ impl Store {
         Ok(project)
     }
 
-    /// 新建前的检查：编号未被占用、公司库有版式、原件文件名合法且不重复。
+    /// 新建前的检查：编号未被占用、原件文件名合法且不重复、版式定得下来。只读，不落盘。
     /// 读装配要十几分钟，界面在开始前先调用一次，避免白等。返回新页面要用的版式：
-    /// 指定了就用指定的；没指定时公司库只能有一个版式。
+    /// 指定了就用公司库里指定的；没指定时公司库只能有一个版式，一个都没有（或还没有公司库）
+    /// 就用内置的通用版式。
     pub fn check_new_project(
         &self,
         id: &str,
         source_names: &[&str],
         layout_id: Option<&str>,
     ) -> Result<Layout> {
+        Ok(self.new_project_layout(id, source_names, layout_id)?.0)
+    }
+
+    /// [`Store::check_new_project`] 的检查和版式；用内置版式时附上还没写进公司库的母版字节。
+    fn new_project_layout(
+        &self,
+        id: &str,
+        source_names: &[&str],
+        layout_id: Option<&str>,
+    ) -> Result<(Layout, Option<Vec<u8>>)> {
         let dir = self.project_dir(id)?;
         match self.project(id) {
             Err(StoreError::NotFound(_)) if !dir.exists() => {}
@@ -156,19 +171,40 @@ impl Store {
                 return Err(StoreError::Invalid(format!("原件文件名「{name}」重复")));
             }
         }
-        let mut layouts = self.library()?.layouts;
+        let mut layouts = self.library_or_empty()?.layouts;
         match layout_id {
             Some(wanted) => layouts
                 .into_iter()
                 .find(|l| l.id == wanted)
+                .map(|layout| (layout, None))
                 .ok_or_else(|| StoreError::Invalid(format!("公司库里没有版式「{wanted}」"))),
             None if layouts.len() > 1 => Err(StoreError::Invalid(
                 "公司库有多个版式，请选择新项目用哪一个".into(),
             )),
-            None => layouts
-                .pop()
-                .ok_or_else(|| StoreError::Invalid("公司库还没有版式，请先导入版式模板".into())),
+            None => match layouts.pop() {
+                Some(layout) => Ok((layout, None)),
+                None => {
+                    let (mut layout, template) = sop_writer::builtin_layout(TEMPLATE_SHEET)?;
+                    layout.template_file = template_rel(&layout.id, &template);
+                    Ok((layout, Some(template)))
+                }
+            },
         }
+    }
+
+    /// 把内置版式和它的母版写进公司库；还没有公司库时新建。
+    fn add_builtin_layout(&mut self, layout: &Layout, template: &[u8]) -> Result<()> {
+        let mut library = self.library_or_empty()?;
+        library.layouts.push(layout.clone());
+        let path = self.library_file(&layout.template_file)?;
+        let created = self.put_library_file(&layout.template_file, template)?;
+        if let Err(e) = save_library(&self.db, &library) {
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 新建项目时保存的导入记录。
