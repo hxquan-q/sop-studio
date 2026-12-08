@@ -1,7 +1,8 @@
 //! 由 SolidCraft 的实例树与面数据推导世界坐标下的几何事实：孔轴、同轴组与配合。
-//! 只做解析与计算，不启动或连接 SolidCraft。
+//! 不启动或连接 SolidCraft；采集经调用方实现的 [`Engine`] 发出请求。
 //! 验证：`cargo test -p sop-geometry`。
 
+mod collect;
 mod cylinder;
 mod diff;
 mod faces;
@@ -10,6 +11,7 @@ mod math;
 mod query;
 mod tree;
 
+pub use collect::{CLASSIFY_BATCH, CollectError, Collection, Engine, Site, Step, collect};
 pub use cylinder::{BodyCylinders, Convexity, Cylinder, read_cylinders};
 pub use diff::{
     Change, ChangeKind, InstanceFacts, OccurrenceProperties, POSITION_TOL, ROTATION_TOL, SIZE_TOL,
