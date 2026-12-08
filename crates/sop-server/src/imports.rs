@@ -196,8 +196,8 @@ pub(crate) async fn start(
 /// 读装配、整理路线和 BOM、写进项目。读装配和认版式期间不占用存储。
 #[allow(clippy::too_many_arguments)]
 fn run(
-    form: ImportInputs,
-    geometry: Geometry,
+    mut form: ImportInputs,
+    mut geometry: Geometry,
     cache: &FsPath,
     store: &Mutex<Store>,
     jobs: &Jobs,
@@ -214,6 +214,19 @@ fn run(
             .lock()
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())
     };
+    // 读装配要十几分钟，期间文件夹里的原件可能被换掉：先复制一份，解析和归档都用副本，
+    // 归档才和读出的数据对得上。
+    stage("复制原件");
+    let staged = tempfile::Builder::new()
+        .prefix("sop-import-")
+        .tempdir()
+        .map_err(|e| format!("建暂存目录失败：{e}"))?;
+    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
+        stage_copy(upload, staged.path())?;
+    }
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
             stage("读取 STEP 装配");
@@ -277,6 +290,25 @@ impl Geometry {
             Self::Step(upload, _) | Self::Assembly(upload) => upload,
         }
     }
+
+    fn upload_mut(&mut self) -> &mut Upload {
+        match self {
+            Self::Step(upload, _) | Self::Assembly(upload) => upload,
+        }
+    }
+}
+
+/// 把原件按它在项目文件夹里的相对路径复制到 `dir` 下，之后改用副本。保留文件名：读表格时
+/// 按扩展名选格式。相对路径在登记作业前已检查过。
+fn stage_copy(upload: &mut Upload, dir: &FsPath) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("复制原件 {} 失败：{e}", upload.name);
+    let copy = dir.join(&upload.name);
+    if let Some(parent) = copy.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    std::fs::copy(&upload.path, &copy).map_err(failed)?;
+    upload.path = copy;
+    Ok(())
 }
 
 /// 把表单里的一份文件边收边写到 `path`，返回字节数。`what` 用在出错说明里。
