@@ -22,7 +22,8 @@ pub struct Instance {
     pub bodies: Vec<String>,
     /// 同一组件按文档顺序首个放置的实例路径。SolidCraft 世界状态里只有这一份沿用几何体原名，
     /// 其余放置的几何体是改名副本；按原名取到的面数据都在这份放置的世界坐标里。
-    pub first_placement: String,
+    /// `occurrences` 记录缺失或沿所在组件回溯成环时为空；展开本身不依赖它。
+    pub first_placement: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +119,7 @@ pub(crate) fn instances_from(value: serde_json::Value) -> Result<Vec<Instance>, 
 
     let mut instances = Vec::new();
     let mut seen = HashSet::new();
-    let mut first_placements: HashMap<u64, String> = HashMap::new();
+    let mut first_placements: HashMap<u64, Option<String>> = HashMap::new();
     while let Some(Pending {
         placement,
         parent_world,
@@ -150,14 +151,10 @@ pub(crate) fn instances_from(value: serde_json::Value) -> Result<Vec<Instance>, 
                 "SolidCraft 实例路径重复：{occurrence_id}"
             )));
         }
-        let first_placement = match first_placements.get(&definition.id) {
-            Some(path) => path.clone(),
-            None => {
-                let path = first_placement(&definitions, &roots, definition.id)?;
-                first_placements.insert(definition.id, path.clone());
-                path
-            }
-        };
+        let first_placement = first_placements
+            .entry(definition.id)
+            .or_insert_with(|| first_placement(&definitions, &roots, definition.id))
+            .clone();
 
         let world = parent_world.then(&Xf3(placement.transform));
         parent_names.push(
@@ -186,43 +183,28 @@ pub(crate) fn instances_from(value: serde_json::Value) -> Result<Vec<Instance>, 
             first_placement,
         });
     }
-    if let Some(orphan) = instances
-        .iter()
-        .find(|i| !seen.contains(&i.first_placement))
-    {
-        return Err(GeometryError::Invalid(format!(
-            "组件 {} 的首个放置 {} 不在展开的实例里",
-            orphan.component_name, orphan.first_placement
-        )));
-    }
     Ok(instances)
 }
 
 /// 组件按文档顺序的首个放置路径：逐级取所在组件的首个放置，直到根装配。
+/// 某级没有放置记录，或回溯步数超过组件数（成环）时为空。
 fn first_placement(
     definitions: &HashMap<u64, &Component>,
     roots: &HashSet<u64>,
     component: u64,
-) -> Result<String, GeometryError> {
+) -> Option<String> {
     let mut ids = Vec::new();
     let mut current = component;
     while !roots.contains(&current) {
-        let first = definitions
-            .get(&current)
-            .and_then(|c| c.occurrences.first())
-            .ok_or_else(|| {
-                GeometryError::Invalid(format!("SolidCraft 组件 {current} 缺少放置记录"))
-            })?;
         if ids.len() >= definitions.len() {
-            return Err(GeometryError::Invalid(format!(
-                "SolidCraft 组件 {component} 的首个放置链出现循环"
-            )));
+            return None;
         }
+        let first = definitions.get(&current)?.occurrences.first()?;
         ids.push(first.id.to_string());
         current = first.parent;
     }
     ids.reverse();
-    Ok(ids.join("/"))
+    Some(ids.join("/"))
 }
 
 struct Pending<'a> {

@@ -96,6 +96,14 @@ fn snapshot(digest: &str, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error
 }
 
 fn snapshot_with(version: Version, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error::Error>> {
+    scoped_snapshot(version, &[], parts)
+}
+
+fn scoped_snapshot(
+    version: Version,
+    scope: &[&str],
+    parts: &[Part],
+) -> Result<Snapshot, Box<dyn std::error::Error>> {
     let instances: Vec<Instance> = parts
         .iter()
         .map(|p| Instance {
@@ -104,7 +112,7 @@ fn snapshot_with(version: Version, parts: &[Part]) -> Result<Snapshot, Box<dyn s
             component_name: p.component.into(),
             world: sop_geometry::Xf3::IDENTITY,
             bodies: Vec::new(),
-            first_placement: p.path.into(),
+            first_placement: None,
         })
         .collect();
     let measured: Vec<OccurrenceProperties> = parts
@@ -121,7 +129,7 @@ fn snapshot_with(version: Version, parts: &[Part]) -> Result<Snapshot, Box<dyn s
             }
         })
         .collect();
-    Ok(Snapshot::new(version, &instances, &measured)?)
+    Ok(Snapshot::new(version, scope, &instances, &measured)?)
 }
 
 /// 总装下面一块带螺钉和销的板。
@@ -690,6 +698,25 @@ fn half_a_placement_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn different_scopes_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    // 一版全量、一版只量了 1/20：范围差不能当成删除报出来。
+    let whole = snapshot("sha256:old", &base())?;
+    let screw: Vec<Part> = base().into_iter().filter(|p| p.path == "1/20").collect();
+    let partial = scoped_snapshot(version("sha256:new"), &["1/20"], &screw)?;
+    assert!(diff(&whole, &partial).is_err());
+
+    // 同一组前缀换个顺序仍是同一范围。
+    let two: Vec<Part> = base()
+        .into_iter()
+        .filter(|p| p.path == "1/10" || p.path == "1/20")
+        .collect();
+    let old = scoped_snapshot(version("sha256:old"), &["1/10", "1/20"], &two)?;
+    let new = scoped_snapshot(version("sha256:new"), &["1/20", "1/10"], &two)?;
+    assert!(diff(&old, &new)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn different_engine_versions_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let old = snapshot_with(other_engine("sha256:old"), &base())?;
     let new = snapshot_with(version("sha256:new"), &base())?;
@@ -1002,7 +1029,7 @@ fn snapshot_requires_a_measurement_per_instance() -> Result<(), Box<dyn std::err
             component_name: "总装".into(),
             world: sop_geometry::Xf3::IDENTITY,
             bodies: Vec::new(),
-            first_placement: "1".into(),
+            first_placement: None,
         },
         Instance {
             occurrence_id: "1/10".into(),
@@ -1010,7 +1037,7 @@ fn snapshot_requires_a_measurement_per_instance() -> Result<(), Box<dyn std::err
             component_name: "板".into(),
             world: sop_geometry::Xf3::IDENTITY,
             bodies: Vec::new(),
-            first_placement: "1/10".into(),
+            first_placement: None,
         },
     ];
     let measured = vec![OccurrenceProperties {
@@ -1021,6 +1048,6 @@ fn snapshot_requires_a_measurement_per_instance() -> Result<(), Box<dyn std::err
         translation: None,
         rotation: None,
     }];
-    assert!(Snapshot::new(version("sha256:old"), &instances, &measured).is_err());
+    assert!(Snapshot::new(version("sha256:old"), &[], &instances, &measured).is_err());
     Ok(())
 }

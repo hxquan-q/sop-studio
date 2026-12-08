@@ -3,6 +3,8 @@
 //! 几何体按原名只取一次面数据。SolidCraft 世界状态里只有组件的首个放置沿用几何体原名，其余
 //! 放置是改名副本；按原名取到的圆柱在首个放置的世界坐标里，再按两份实例的世界变换搬到各实例。
 //! 这样不必推算副本名，重复件也只算一次。
+//!
+//! 根组件（id 0）直属的几何体不对应任何实例，不会被采集；真实 STEP 是否出现这种情况未实测。
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -42,11 +44,9 @@ pub trait Engine {
     fn tool(&mut self, name: &str, arguments: Value) -> Result<Value, Self::Error>;
 }
 
-/// 一次采集的结果，出自同一份 STEP 与同一引擎版本（见 `snapshot.version`）。
+/// 一次采集的结果，出自同一份 STEP 与同一引擎版本；版本与采集范围记在 `snapshot` 上。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
-    /// 采集范围：实例路径前缀，按 `/` 分段匹配；空表示全部实例。
-    pub scope: Vec<String>,
     /// 范围内实例的圆柱面事实，按 [`sort_features`] 排序。
     pub features: Vec<Feature>,
     /// `features` 上的同轴组。
@@ -192,17 +192,24 @@ pub fn collect<E: Engine>(
     // 几何体原名 → 首个放置世界坐标下、已标凸凹的圆柱。
     let mut measured: HashMap<String, Vec<Cylinder>> = HashMap::new();
     let mut found = Vec::new();
-    for instance in &selected {
+    for instance in selected.iter().filter(|i| !i.bodies.is_empty()) {
         let at = |body: Option<&str>| Site::new(Step::Facts, Some(&instance.occurrence_id), body);
-        let source = by_path
-            .get(instance.first_placement.as_str())
-            .copied()
+        let first = instance
+            .first_placement
+            .as_deref()
             .ok_or_else(|| CollectError::Output {
                 site: at(None),
                 source: GeometryError::Invalid(format!(
-                    "首个放置 {} 不在实例树里",
-                    instance.first_placement
+                    "组件 {} 的放置记录定不出首个放置",
+                    instance.component_name
                 )),
+            })?;
+        let source = by_path
+            .get(first)
+            .copied()
+            .ok_or_else(|| CollectError::Output {
+                site: at(None),
+                source: GeometryError::Invalid(format!("首个放置 {first} 不在实例树里")),
             })?;
         let transform = relocation(source, instance).map_err(at(None).output())?;
         let mut bodies = Vec::with_capacity(instance.bodies.len());
@@ -257,11 +264,10 @@ pub fn collect<E: Engine>(
             .map_err(site().engine())?;
         properties.push(parse_properties(value).map_err(site().output())?);
     }
-    let snapshot = Snapshot::new(version.clone(), &selected, &properties)
+    let snapshot = Snapshot::new(version.clone(), scope, &selected, &properties)
         .map_err(Site::new(Step::Properties, None, None).output())?;
 
     Ok(Collection {
-        scope: scope.iter().map(|s| (*s).to_owned()).collect(),
         features: found,
         groups,
         fits: fit_records,

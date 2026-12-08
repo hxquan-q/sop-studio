@@ -22,7 +22,9 @@ pub struct Provenance {
     pub step_digest: String,
     pub engine_version: String,
     pub occurrence: String,
+    /// 组件定义里的几何体原名，即首个放置那份几何；非首个放置的实例也记原名，不是该实例的副本名。
     pub body: String,
+    /// 原名几何体上的面名，与 `body` 同口径。
     pub faces: Vec<String>,
 }
 

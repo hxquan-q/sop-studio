@@ -8,7 +8,7 @@
 //! 快照要求两版出自同一引擎版本。SolidCraft 升级后旧 STEP 必须用新引擎重新测量，不能直接
 //! 拿旧快照比较；重新测量由接入层负责。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,8 @@ pub struct InstanceFacts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: Version,
+    /// 测量范围：实例路径前缀，按 `/` 分段匹配；空表示全部实例。两版范围必须相同才能比较。
+    pub scope: Vec<String>,
     pub instances: Vec<InstanceFacts>,
 }
 
@@ -119,9 +121,10 @@ pub struct Change {
 }
 
 impl Snapshot {
-    /// 由实例树与逐实例测量构造。树中每个实例都必须有测量；多余的测量忽略。
+    /// 由范围内的实例与逐实例测量构造。每个实例都必须有测量；多余的测量忽略。
     pub fn new(
         version: Version,
+        scope: &[&str],
         instances: &[Instance],
         measured: &[OccurrenceProperties],
     ) -> Result<Self, GeometryError> {
@@ -159,6 +162,7 @@ impl Snapshot {
         }
         Ok(Self {
             version,
+            scope: scope.iter().map(|s| (*s).to_owned()).collect(),
             instances: facts,
         })
     }
@@ -185,11 +189,20 @@ pub fn read_occurrence_properties(json: &[u8]) -> Result<Vec<OccurrencePropertie
 /// 列出，按 (质心距离, 旧路径, 新路径) 全局由近到远贪心配对，配上的记为疑似。
 ///
 /// 两版必须出自同一引擎版本：跨版本测量的包围盒与体积口径可能不同，差异没有意义。
+/// 两版范围也必须相同（前缀顺序不计）：范围不同时，范围差会被误报成新增、删除或疑似。
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<Change>, GeometryError> {
     if old.version.engine_version != new.version.engine_version {
         return Err(GeometryError::Invalid(format!(
             "两版 STEP 的引擎版本不同：{} 与 {}",
             old.version.engine_version, new.version.engine_version
+        )));
+    }
+    let scope = |s: &Snapshot| -> BTreeSet<String> { s.scope.iter().cloned().collect() };
+    if scope(old) != scope(new) {
+        return Err(GeometryError::Invalid(format!(
+            "两版快照的测量范围不同：[{}] 与 [{}]",
+            old.scope.join(", "),
+            new.scope.join(", ")
         )));
     }
     let old_by_path: HashMap<&str, &InstanceFacts> =

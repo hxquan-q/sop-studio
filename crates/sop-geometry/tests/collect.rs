@@ -6,7 +6,7 @@ use std::fmt;
 use serde_json::{Value, json};
 use sop_geometry::{
     AxialCheck, CollectError, Collection, Convexity, Engine, Fit, Site, Step, Vec3, Version,
-    collect,
+    collect, read_instances,
 };
 
 #[derive(Debug, PartialEq)]
@@ -171,39 +171,57 @@ fn turn_z_at(x: f64, y: f64, z: f64) -> [[f64; 4]; 4] {
     ]
 }
 
-/// `component.list` 的真实形态：放置同时出现在父组件的 `children` 与被放置组件的 `occurrences`。
-/// 组件为 (编号, 名称, 几何体)，都放在根装配 0 下；放置为 (编号, 组件, 名称, 变换)。
-fn tree(
-    components: &[(u64, &str, &[&str])],
-    placements: &[(u64, u64, &str, [[f64; 4]; 4])],
-) -> Value {
-    let full = |&(id, component, name, transform): &(u64, u64, &str, [[f64; 4]; 4])| {
+/// 一项放置：被放置的组件放进所在组件 `parent`（0 为根装配）。
+struct Placed {
+    id: u64,
+    component: u64,
+    parent: u64,
+    name: &'static str,
+    transform: [[f64; 4]; 4],
+}
+
+fn placed(
+    id: u64,
+    component: u64,
+    parent: u64,
+    name: &'static str,
+    transform: [[f64; 4]; 4],
+) -> Placed {
+    Placed {
+        id,
+        component,
+        parent,
+        name,
+        transform,
+    }
+}
+
+/// `component.list` 的真实形态：放置同时出现在所在组件的 `children` 与被放置组件的
+/// `occurrences`，两处都按 `placements` 给出的文档顺序。组件为 (编号, 名称, 几何体)。
+fn tree(components: &[(u64, &str, &[&str])], placements: &[Placed]) -> Value {
+    let full = |p: &Placed| {
         json!({
-            "id": id,
-            "component": component,
-            "parent": 0,
-            "name": name,
-            "transform": transform,
+            "id": p.id,
+            "component": p.component,
+            "parent": p.parent,
+            "name": p.name,
+            "transform": p.transform,
             "grounded": false,
         })
     };
-    let mut nodes = vec![json!({
-        "id": 0,
-        "name": "总装",
-        "parent": null,
-        "bodies": [],
-        "occurrences": [],
-        "children": placements.iter().map(full).collect::<Vec<_>>(),
-    })];
-    for &(id, name, bodies) in components {
-        nodes.push(json!({
+    let node = |id: u64, name: &str, parent: Option<u64>, bodies: &[&str]| {
+        json!({
             "id": id,
             "name": name,
-            "parent": 0,
+            "parent": parent,
             "bodies": bodies,
-            "occurrences": placements.iter().filter(|p| p.1 == id).map(full).collect::<Vec<_>>(),
-            "children": [],
-        }));
+            "occurrences": placements.iter().filter(|p| p.component == id).map(full).collect::<Vec<_>>(),
+            "children": placements.iter().filter(|p| p.parent == id).map(full).collect::<Vec<_>>(),
+        })
+    };
+    let mut nodes = vec![node(0, "总装", None, &[])];
+    for &(id, name, bodies) in components {
+        nodes.push(node(id, name, Some(0), bodies));
     }
     json!({ "active": 0, "active_path": [], "components": nodes, "pending_moves": [] })
 }
@@ -216,9 +234,9 @@ fn plate_and_screws() -> Fake {
         tree: tree(
             &[(2, "板", &["板体"]), (3, "螺钉", &["螺钉体"])],
             &[
-                (101, 2, "板:1", place(0.0, 0.0, 0.0)),
-                (201, 3, "螺钉:1", turn_z_at(10.0, 0.0, 0.0)),
-                (202, 3, "螺钉:2", place(40.0, 0.0, 0.0)),
+                placed(101, 2, 0, "板:1", place(0.0, 0.0, 0.0)),
+                placed(201, 3, 0, "螺钉:1", turn_z_at(10.0, 0.0, 0.0)),
+                placed(202, 3, 0, "螺钉:2", place(40.0, 0.0, 0.0)),
             ],
         ),
         ..Fake::default()
@@ -343,7 +361,7 @@ fn classify_points_are_sent_in_batches_of_256() -> Result<(), Box<dyn std::error
     let mut fake = Fake {
         tree: tree(
             &[(2, "多孔板", &["多孔板体"])],
-            &[(101, 2, "多孔板:1", place(0.0, 0.0, 0.0))],
+            &[placed(101, 2, 0, "多孔板:1", place(0.0, 0.0, 0.0))],
         ),
         ..Fake::default()
     };
@@ -454,7 +472,7 @@ fn scope_limits_calls_to_bodies_of_the_selected_instances() -> Result<(), Box<dy
             "command occurrence.properties 202",
         ]
     );
-    assert_eq!(collection.scope, vec!["202".to_string()]);
+    assert_eq!(collection.snapshot.scope, vec!["202".to_string()]);
     assert_eq!(collection.features.len(), 1);
     assert_eq!(collection.features[0].provenance.occurrence, "202");
     assert_eq!(
@@ -480,5 +498,160 @@ fn collection_round_trips_through_json() -> Result<(), Box<dyn std::error::Error
     let text = serde_json::to_string(&collection)?;
     let back: Collection = serde_json::from_str(&text)?;
     assert_eq!(back, collection);
+    Ok(())
+}
+
+/// 只有一个几何体、一根杆的假会话：`origin` 与 `point` 是首个放置下的世界坐标，杆为外圆。
+fn single_body(tree: Value, body: &str, origin: [f64; 3], point: [f64; 3]) -> Fake {
+    let mut fake = Fake {
+        tree,
+        ..Fake::default()
+    };
+    fake.cylinders.insert(
+        body.into(),
+        json!({ "body": body, "cylinders": [
+            { "radius": 2.0, "origin": origin, "axis": [0.0, 0.0, 1.0], "names": ["杆"] },
+        ]}),
+    );
+    fake.faces.insert(
+        body.into(),
+        json!({ "body": body, "edges": [], "faces": [
+            { "name": "杆", "point": point, "surface_type": "cylinder" },
+        ]}),
+    );
+    fake.normals
+        .insert(body.into(), vec![(point, "杆".into(), [1.0, 0.0, 0.0])]);
+    fake
+}
+
+/// 实例路径与它的首个放置。
+type FirstPlacement = (String, Option<String>);
+
+fn first_placements(tree: &Value) -> Result<Vec<FirstPlacement>, Box<dyn std::error::Error>> {
+    Ok(read_instances(tree.to_string().as_bytes())?
+        .into_iter()
+        .map(|i| (i.occurrence_id, i.first_placement))
+        .collect())
+}
+
+fn shafts(collection: &Collection) -> Vec<(&str, Vec3)> {
+    collection
+        .features
+        .iter()
+        .map(|f| (f.provenance.occurrence.as_str(), f.axis.origin))
+        .collect()
+}
+
+#[test]
+fn a_part_inside_a_twice_placed_subassembly_comes_from_the_first_subassembly()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 子装配放两次：10 原位，11 绕 z 转 90° 放在 x=100；里面的销是放置 20，在子装配里平移到 x=5。
+    // 销体的杆在自身坐标系过 (1,0,0)，10/20 的杆在 (6,0,0)，11/20 的杆在 (100,6,0)。
+    let tree = tree(
+        &[(5, "子装配", &[]), (6, "销", &["销体"])],
+        &[
+            placed(10, 5, 0, "子装配:1", place(0.0, 0.0, 0.0)),
+            placed(11, 5, 0, "子装配:2", turn_z_at(100.0, 0.0, 0.0)),
+            placed(20, 6, 5, "销:1", place(5.0, 0.0, 0.0)),
+        ],
+    );
+    let first = |path: &str| (path.to_string(), Some(path.to_string()));
+    assert_eq!(
+        first_placements(&tree)?,
+        vec![
+            first("10"),
+            first("10/20"),
+            ("11".to_string(), Some("10".to_string())),
+            ("11/20".to_string(), Some("10/20".to_string())),
+        ]
+    );
+
+    let mut fake = single_body(tree, "销体", [6.0, 0.0, 0.0], [8.0, 0.0, 5.0]);
+    let collection = collect(&mut fake, &version(), &[])?;
+    assert_eq!(
+        shafts(&collection),
+        vec![
+            ("10/20", Vec3::new(6.0, 0.0, 0.0)),
+            ("11/20", Vec3::new(100.0, 6.0, 0.0))
+        ]
+    );
+    assert_eq!(
+        fake.calls
+            .iter()
+            .filter(|c| c.id == "body_topology")
+            .count(),
+        2,
+        "销体只取一次：cylinders 与 all 各一次"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_first_placement_follows_document_order_not_depth_first()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 文档顺序 [10 子装配 A 在根下, 30 零件 P 在根下, 20 零件 P 在 A 里]。深度优先先遇到 10/20，
+    // 但 P 的首个放置是 30。P 体的杆在自身坐标系过 (1,0,0)：30 平移到 x=50 得 (51,0,0)，
+    // 10/20 平移到 x=5 得 (6,0,0)。
+    let tree = tree(
+        &[(5, "A", &[]), (6, "P", &["P体"])],
+        &[
+            placed(10, 5, 0, "A:1", place(0.0, 0.0, 0.0)),
+            placed(30, 6, 0, "P:1", place(50.0, 0.0, 0.0)),
+            placed(20, 6, 5, "P:2", place(5.0, 0.0, 0.0)),
+        ],
+    );
+    assert_eq!(
+        first_placements(&tree)?,
+        vec![
+            ("10".to_string(), Some("10".to_string())),
+            ("10/20".to_string(), Some("30".to_string())),
+            ("30".to_string(), Some("30".to_string())),
+        ]
+    );
+
+    let mut fake = single_body(tree.clone(), "P体", [51.0, 0.0, 0.0], [53.0, 0.0, 5.0]);
+    let collection = collect(&mut fake, &version(), &[])?;
+    assert_eq!(
+        shafts(&collection),
+        vec![
+            ("10/20", Vec3::new(6.0, 0.0, 0.0)),
+            ("30", Vec3::new(51.0, 0.0, 0.0))
+        ]
+    );
+
+    // 出错时记的也是原名几何体所在的 30。
+    let mut fake = single_body(tree, "P体", [51.0, 0.0, 0.0], [53.0, 0.0, 5.0]);
+    fake.refuse = Some(("inspect.classify_points".into(), "P体".into()));
+    let error = collect(&mut fake, &version(), &[])
+        .err()
+        .ok_or("应当失败")?;
+    assert_eq!(error.site().occurrence.as_deref(), Some("30"));
+    Ok(())
+}
+
+#[test]
+fn missing_placement_records_only_stop_collection() -> Result<(), Box<dyn std::error::Error>> {
+    // 没有 `occurrences` 记录时实例树照常展开，只是定不出首个放置；采集到要搬运的几何体时才报错。
+    let mut tree = tree(
+        &[(6, "P", &["P体"])],
+        &[placed(30, 6, 0, "P:1", place(50.0, 0.0, 0.0))],
+    );
+    if let Some(node) = tree["components"].get_mut(1) {
+        node["occurrences"] = json!([]);
+    }
+    assert_eq!(first_placements(&tree)?, vec![("30".to_string(), None)]);
+
+    let mut fake = single_body(tree, "P体", [51.0, 0.0, 0.0], [53.0, 0.0, 5.0]);
+    let error = collect(&mut fake, &version(), &[])
+        .err()
+        .ok_or("应当失败")?;
+    assert_eq!(
+        error.site(),
+        &Site {
+            step: Step::Facts,
+            occurrence: Some("30".into()),
+            body: None,
+        }
+    );
     Ok(())
 }
