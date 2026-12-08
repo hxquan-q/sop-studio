@@ -16,10 +16,6 @@ function commentPath(projectId: string, commentId: string) {
   return `${projectPath(projectId)}/comments/${encodeURIComponent(commentId)}`;
 }
 
-export function listComments(projectId: string, pageId: string, signal?: AbortSignal) {
-  return request<Comment[]>(`${projectPath(projectId)}/comments?pageId=${encodeURIComponent(pageId)}`, { signal });
-}
-
 export function addComment(projectId: string, comment: NewComment) {
   return post<Comment>(`${projectPath(projectId)}/comments`, comment);
 }

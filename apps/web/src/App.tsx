@@ -329,7 +329,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
       {(route) => {
         if (result.status === "loading") return <Loading />;
         if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
-        const { project, pages, review, ingest, canRender } = result.data;
+        const { project, pages, review, ingest, canRender, comments } = result.data;
         return (
           <div className="live-body">
             {generateError && <p className="flow-error live-error" role="alert">{generateError}</p>}
@@ -338,10 +338,10 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
                   operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
-                  drafts={{ projectId, refresh }} hideList
+                  drafts={{ projectId, refresh }} comments={comments} hideList
                 />
               ) : route.page === "review" ? (
-                <ReviewPage review={review} pages={pages} revision={route.revision}
+                <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} comments={comments}
                   onSign={mutation ? undefined : (number, role) => {
                     const revision = review.history.revisions.find((item) => item.number === number);
                     if (revision) setDecision({ kind: "sign", revision, role });
@@ -363,7 +363,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
                     </Button>
                   </div>} />
               ) : (
-                <ProjectPage project={project} pages={pages} assetUrl={assetUrl} />
+                <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments} />
               )}
             </div>
             {decision && <RevisionDecision projectId={projectId} action={decision}

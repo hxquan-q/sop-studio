@@ -1,6 +1,7 @@
 import { Button, EmptyState, IconButton, Spinner, Tabs } from "@raystack/apsara";
 import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { Comment } from "../../model/Comment";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
@@ -16,7 +17,7 @@ import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
 import { navigate, routeHref } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
-import { CommentSection, usePageComments } from "./CommentSection";
+import { CommentCount, CommentSection, openCount, useCommentDraft } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
 import { ChangeSection, FindingSection, Inspector, PageSection } from "./Inspector";
@@ -45,6 +46,8 @@ type OperationPageProps = {
   };
   /** 在线项目提供，用来读写本页的 Agent 草稿和修改建议；Demo 为空。 */
   drafts?: DraftSource;
+  /** 在线项目全部工序页的评论。 */
+  comments?: Comment[];
   /** 在 Agent Desktop 画布内使用时隐藏重复的内置工序列表，给 A3 卡片全宽。 */
   hideList?: boolean;
 };
@@ -68,7 +71,12 @@ function pageFindings(operation: Operation, page: Page, review: ReviewHistory | 
   });
 }
 
-function OperationList({ route, activeId, pageOps }: { route: Operation[]; activeId: string; pageOps: Set<string> }) {
+function OperationList({ route, activeId, pageOps, openOn }: {
+  route: Operation[];
+  activeId: string;
+  pageOps: Set<string>;
+  openOn: (operationId: string) => number;
+}) {
   const activeRef = useRef<HTMLAnchorElement>(null);
   const mounted = useRef(false);
   useEffect(() => {
@@ -91,6 +99,7 @@ function OperationList({ route, activeId, pageOps }: { route: Operation[]; activ
               <code>{operation.code}</code>
               {operation.keyStation && <Star className="op-star" size={12} aria-label="关键工位" />}
               {pageOps.has(operation.id) && <FileText className="op-has-page" size={12} aria-label="有页面" />}
+              <CommentCount count={openOn(operation.id)} />
               <StateBadge state={operation.state} />
             </span>
             <span className="op-item-name">{operation.name}</span>
@@ -113,6 +122,7 @@ function PageWorkspace({
   drafts,
   cells,
   compare,
+  comments,
 }: {
   operation: Operation;
   page: Page;
@@ -125,6 +135,7 @@ function PageWorkspace({
   drafts?: DraftSource;
   cells: DraftCell[];
   compare: boolean;
+  comments: Comment[];
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
@@ -133,7 +144,7 @@ function PageWorkspace({
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
   const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
   const proposals = usePageProposals(drafts, page.id);
-  const comments = usePageComments(drafts?.projectId, page.id);
+  const commentDraft = useCommentDraft();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setSelected(null);
@@ -175,9 +186,10 @@ function PageWorkspace({
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
     content: <div className="inspector"><FindingSection findings={findings} onSelect={setSelected} /></div> });
   const commentSection = drafts ? <div className="inspector">
-    <CommentSection projectId={drafts.projectId} pageId={page.id} slots={slots} selected={selected} comments={comments} />
+    <CommentSection projectId={drafts.projectId} pageId={page.id} comments={comments} slots={slots} selected={selected}
+      draft={commentDraft} />
   </div> : null;
-  if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: comments.open || undefined,
+  if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: openCount(comments) || undefined,
     content: commentSection });
   rail.push({ label: "页面", icon: Info,
     content: <>{pageActions}<div className="inspector"><PageSection page={page} cells={cells} /></div></> });
@@ -217,7 +229,8 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, hideList }: OperationPageProps) {
+export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, comments = [],
+  hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
@@ -243,7 +256,8 @@ export function OperationPage({ project, library, review, pages, operationId, as
 
   return (
     <div className={hideList ? "op-layout is-canvas" : "op-layout"}>
-      {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())} />}
+      {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
+        openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
       <div className="op-center">
         <div className="op-toolbar">
           {hideList && project.route.length > 1 && (
@@ -272,6 +286,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
                 {operationPages.map((item, index) => (
                   <Tabs.Tab key={item.id} value={String(index)}>
                     {item.sheetName}
+                    <CommentCount count={openCount(comments, [item.id])} />
                   </Tabs.Tab>
                 ))}
               </Tabs.List>
@@ -280,6 +295,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
             page && (
               <span className="op-sheet">
                 {page.sheetName} · {page.document.page}/{page.document.pages}
+                <CommentCount count={openCount(comments, [page.id])} />
               </span>
             )
           )}
@@ -294,7 +310,8 @@ export function OperationPage({ project, library, review, pages, operationId, as
         {page ? (
           <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
             assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts}
-            cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0} />
+            cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
+            comments={comments.filter((comment) => comment.pageId === page.id)} />
         ) : (
           <>
             <div className="op-canvas">

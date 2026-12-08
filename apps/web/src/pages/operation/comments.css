@@ -28,3 +28,24 @@
 .op-comment-by {
   margin-top: 10px;
 }
+
+.op-comment-gone {
+  margin-left: 6px;
+  color: var(--sop-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.op-comment-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  color: var(--sop-danger);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sign-reason--openComments {
+  color: var(--sop-warning);
+}

@@ -126,6 +126,7 @@ export const signGateLabels: Record<SignGate, string> = {
   draft: "草稿",
   blocked: "阻断",
   unaudited: "未审计",
+  openComments: "待解决评论",
 };
 
 /** 不能签署时显示在签署按钮旁。 */
@@ -134,6 +135,7 @@ export const signGateReasons: Record<Exclude<SignGate, "ready">, string> = {
   draft: "补齐工序配方后重新生成",
   blocked: "审计未通过",
   unaudited: "尚未审计",
+  openComments: "还有未解决的评论",
 };
 
 export function originLabel(origin: RevisionOrigin): string {
