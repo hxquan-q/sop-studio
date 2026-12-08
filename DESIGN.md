@@ -1,0 +1,76 @@
+# Design
+
+<!-- impeccable:design-schema 1 -->
+
+界面基于 shadcn/ui（radix-nova）和 Tailwind v4。组件在 `apps/web/src/components/ui`，令牌在 `apps/web/src/globals.css`。有现成组件就用组件，不手写同类控件，不写新的 CSS 文件。
+
+## 气质
+
+工程办公室的白天桌面：浅色、克制、信息密。钢蓝 `primary` 是唯一的品牌色；琥珀 `warning` 只留给等工程师处理的事，绿 `success` 只表示完成。纸面（作业指导书预览）是主角，外围的界面退后。
+
+## 布局
+
+主工作台三栏：左侧项目栏（`Sidebar`）、中间对话、右侧画布（`ResizablePanelGroup`）。画布底色 `bg-canvas`，画布里的卡片和纸面用 `bg-card`。窄屏（< 768px）时项目栏变成抽屉，画布覆盖对话。
+
+## 令牌
+
+| 用途 | 类名 |
+|---|---|
+| 正文 / 次要文字 | `text-foreground` / `text-muted-foreground` |
+| 分隔与描边 | `border`（默认色已是 `border-border`） |
+| 选中、当前项 | `bg-primary-soft text-primary` |
+| 完成 | `bg-success-soft text-success` |
+| 等工程师（待确认、待回答、草稿） | `bg-warning-soft text-warning` |
+| 冲突 | `bg-conflict-soft text-conflict` |
+| 复审、Agent 写入 | `bg-review-soft text-review` |
+| 错误、阻断 | `bg-destructive-soft text-destructive` |
+
+状态徽章统一用 `Badge`，`variant="outline"` 加上表里的色对，不自造颜色。
+
+## 字与密度
+
+- 正文 `text-sm`（14px），注释和元信息 `text-xs`。工作台里最大的字是 `text-base font-semibold`，不用更大的标题。
+- 工序号、料号、单元格地址、文件名用 `font-mono text-xs`。数字列右对齐，全局已开 `tabular-nums`。
+- 控件高度：默认 `h-8`，工具栏和表格里用 `size="sm"`（h-7）。表格行 `h-9`。
+- 间距：组内 `gap-2`，组间 `gap-4`，面板内边距 `p-4`。
+
+## 表面
+
+- 卡片：`rounded-lg border bg-card`，不加阴影。阴影只留给浮层（菜单、弹窗、提示），组件已自带。
+- 不嵌套卡片；卡片里分区用 `Separator` 或 `border-t`。
+- 圆角跟随令牌：控件 `rounded-md`，卡片 `rounded-lg`，徽章用组件默认。
+
+## 组件对照
+
+| 场景 | 用 |
+|---|---|
+| 按钮、图标按钮 | `Button`（`size="icon-sm"` 等）；图标按钮必须有 `aria-label`，并包一层 `Tooltip` |
+| 页签 | `Tabs`；画布顶部用 `<TabsList variant="line">` |
+| 表格 | `Table` |
+| 表单 | `Field` / `Label` / `Input` / `Textarea` / `Select` / `Switch` / `Checkbox` / `RadioGroup` |
+| 确认危险操作 | `AlertDialog`；表单类弹窗用 `Dialog` |
+| 菜单 | `DropdownMenu`；可搜索的选择用 `Popover` + `Command` |
+| 折叠 | `Collapsible` |
+| 空状态 | `Empty`（图标 + 标题，最多一个操作） |
+| 读取中 | `Spinner` 或 `Skeleton` |
+| 进度 | `Progress` |
+| 列表行 | `Item` |
+| 快捷键 | `Kbd` |
+| 一次性通知 | `toast`（sonner）；需要留在原处的错误用行内 `role="alert"` |
+| Agent 回复 | `components/markdown.tsx` |
+
+## 文案
+
+- 界面不加解释性文字：不写说明段落、提示气泡、装饰性编号。状态和错误用语义元素直接表达。
+- 按钮写动作（「回传 XLSX」「确认」），不写「点击这里」。
+- 错误写清是什么错，原文保留后端返回的信息。
+
+## 图标
+
+lucide-react，默认 `size-4`，小按钮里 `size-3.5`，不自定义 `strokeWidth`。图标只配合文字或 `aria-label` 使用，不做装饰。
+
+## 可访问性
+
+- 保留现有的可访问名称和角色（测试按它们查找）。
+- 焦点样式用组件自带的 `focus-visible:ring`，不去掉。
+- 颜色不是唯一的信号：状态同时有图标或文字。
