@@ -166,7 +166,16 @@ fn solidcraft_stdio_peer() -> Result {
                     }
                 }
                 if !trace_path.with_extension("empty").exists() {
-                    fs::write(path, STANDARD.decode(PNG)?)?;
+                    let mut png = STANDARD.decode(PNG)?;
+                    let damage = trace_path.with_extension("damage");
+                    if damage.is_file() {
+                        match fs::read_to_string(damage)?.as_str() {
+                            "truncated" => png.truncate(png.len() - 6),
+                            "crc" => png[42] ^= 1,
+                            other => return Err(format!("unknown damage: {other}").into()),
+                        }
+                    }
+                    fs::write(path, png)?;
                 }
                 json!({})
             }
@@ -836,6 +845,50 @@ async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
         &t["slots"]["items"][SLOT],
         true,
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let args = order(TARGET, &t["version"], json!([2]));
+    let slot = &t["slots"]["items"][SLOT];
+    let page = format!("pages/{TARGET}");
+    let before = studio.api(&page, None).await?;
+    let damage = studio.dir.path().join("rpc.damage");
+    for kind in ["truncated", "crc"] {
+        fs::write(&damage, kind)?;
+        let queued = studio.tool("render", args.clone(), true).await?;
+        let outcome = studio.finish(&queued["jobId"], 10).await?;
+        if kind == "truncated" && outcome["state"]["kind"] == "done" {
+            let bad = STANDARD.decode(PNG)?;
+            let generated = studio.tool("generate", json!({}), true).await?;
+            let xlsx = studio.download(&generated["revision"]).await?;
+            // 基线应能复现真正写入了坏 PNG，而不只是作业标签错误。
+            assert_workbook(&xlsx, &bad[..bad.len() - 6], slot, true)?;
+        }
+        assert_eq!(
+            outcome["state"]["code"], "engineRejected",
+            "{kind}: {outcome}"
+        );
+        assert_eq!(studio.api(&page, None).await?, before);
+        assert_eq!(
+            studio.api(&format!("{page}/drafts"), None).await?,
+            json!([])
+        );
+    }
+    fs::remove_file(damage)?;
+    let queued = studio.tool("render", args, true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let generated = studio.tool("generate", json!({}), true).await?;
+    let workbook = studio.download(&generated["revision"]).await?;
+    assert_workbook(&workbook, &STANDARD.decode(PNG)?, slot, true)?;
+    assert_eq!(generated["gate"], "draft");
     Ok(())
 }
 

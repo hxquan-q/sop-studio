@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 sop-model.workspace = true
+crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

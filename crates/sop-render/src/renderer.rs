@@ -13,6 +13,7 @@ use sop_model::{
 
 use crate::camera::{Bounds, Orbit, Vec3, add, dot, scale, sub};
 use crate::plan::{self, Mark};
+use crate::png;
 use crate::session::Session;
 use crate::{RenderError, RenderedView, ViewRequest};
 
@@ -55,8 +56,6 @@ const DIRECTIONS: [[f64; 2]; 8] = [
     [-1.0, 1.0],
     [-1.0, -1.0],
 ];
-
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// 持有一个已打开模型的 SolidCraft 子进程。
 pub struct Renderer {
@@ -373,9 +372,7 @@ impl Renderer {
             }
             Err(e) => return Err(e.into()),
         };
-        if !png.starts_with(&PNG_SIGNATURE) {
-            return Err(RenderError::Protocol("截图不是 PNG 图片".to_owned()));
-        }
+        png::complete(&png).ok_or_else(|| RenderError::Protocol("截图 PNG 不完整或损坏".into()))?;
         Ok(png)
     }
 

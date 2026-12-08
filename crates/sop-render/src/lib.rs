@@ -5,6 +5,7 @@
 
 mod camera;
 mod plan;
+mod png;
 mod renderer;
 mod session;
 
