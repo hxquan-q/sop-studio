@@ -27,12 +27,8 @@ import { defaultModel, usableModels, type SettingsState } from "./useChatSetting
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 const EXTRACT_STARTER = "从成品 SOP 抽取版式";
-const STARTERS = [
-  "从 STEP、BOM 和工艺路线新建项目",
-  "起草工序分料、正文与白模细节配图",
-  "生成新修订并执行独立复审",
-  EXTRACT_STARTER,
-];
+const BLANK_STARTERS = ["用 STEP、BOM 和工艺路线建项目", EXTRACT_STARTER];
+const PROJECT_STARTERS = ["起草工序分料、正文与白模细节配图", "生成新修订并执行独立复审", EXTRACT_STARTER];
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
@@ -52,7 +48,7 @@ export function ChatPanel({
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const { open: sidebarOpen, isMobile } = useSidebar();
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
-  const { view, state, error, reload } = useConversation(cid);
+  const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState("");
   const [actionError, setActionError] = useState("");
@@ -112,6 +108,11 @@ export function ChatPanel({
   }, []);
 
   const newChat = useCallback(() => open(undefined), [open]);
+
+  // 记着的对话已不在这个存储里，按没有对话处理。
+  useEffect(() => {
+    if (missing) newChat();
+  }, [missing, newChat]);
 
   // 换对话后输入框是新建的，等它挂上再聚焦。
   useEffect(() => {
@@ -199,7 +200,7 @@ export function ChatPanel({
   );
 
   let body: ReactNode;
-  if (settings.status === "loading" || (cid && !view && !error)) {
+  if (settings.status === "loading" || missing || (cid && !view && !error)) {
     body = <Centered><Spinner aria-label="读取中" className="size-5 text-muted-foreground" /></Centered>;
   } else if (settings.status === "off") {
     body = <Notice icon={<Unplug />} title="对话没有启用" />;
@@ -238,7 +239,7 @@ export function ChatPanel({
             )}
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
-            {STARTERS.map((text) => (
+            {(ws ? PROJECT_STARTERS : BLANK_STARTERS).map((text) => (
               <button type="button" key={text} onClick={() => {
                 if (text === EXTRACT_STARTER) {
                   pick.current?.();
@@ -247,7 +248,7 @@ export function ChatPanel({
                 setDraft(text);
                 input.current?.focus();
               }}
-                className="group/starter flex items-center gap-2 rounded-lg border bg-card px-3 py-2.5 text-left text-sm transition-colors outline-none hover:border-primary/40 hover:bg-primary-soft/50 focus-visible:ring-3 focus-visible:ring-ring/50">
+                className="group/starter flex items-center gap-2 rounded-lg border bg-card px-3 py-2.5 text-left text-sm transition-colors outline-none hover:border-primary/40 hover:bg-primary-soft/50 focus-visible:ring-3 focus-visible:ring-ring/50 sm:[&:last-child:nth-child(odd)]:col-span-2">
                 <span className="min-w-0 flex-1">{text}</span>
                 <ArrowRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/starter:translate-x-0.5" />
               </button>
