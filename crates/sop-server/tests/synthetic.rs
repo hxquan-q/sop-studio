@@ -2115,3 +2115,114 @@ async fn comment_replies_are_held_by_mode_plan_and_scope() -> TestResult {
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn registers_legacy_reference_role_for_exact_previewed_workbook_and_sheet() -> TestResult {
+    let (dir, app) = app()?;
+    let parts = [(
+        "file",
+        Some("legacy.xlsx"),
+        finished::mixed_reference(&[
+            ("legacy-chart", None),
+            ("legacy-detail", None),
+            ("legacy-work", None),
+        ])?,
+    )];
+    let draft: LayoutDraft =
+        serde_json::from_slice(&send(&app, form("/api/library/drafts", &parts)?).await?.body)?;
+    let base = format!("/api/library/drafts/{}", draft.id);
+    let registry = format!("{base}/reference-roles");
+    let preview = send(
+        &app,
+        get(&format!("{base}/reference-sheet?sheet=legacy-detail"))?,
+    )
+    .await?;
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(preview.json()?["sheet"], "legacy-detail");
+    let initial = send(&app, get(&registry)?).await?;
+    assert_eq!(initial.status, StatusCode::OK);
+    let initial = initial.json()?;
+    assert_eq!(initial["workbookSha256"], draft.source.sha256);
+    assert_eq!(
+        initial["sheets"][1]["sourceClassification"]["basis"],
+        "notDeclared"
+    );
+    assert!(initial["sheets"][1]["decision"].is_null());
+    let key = initial["sheets"][1]["identity"].clone();
+    assert_eq!(
+        key,
+        json!({"workbookSha256":draft.source.sha256,"sheetIndex":1,"sheetName":"legacy-detail"})
+    );
+
+    let input = json!({"identity":key,"sheetKind":"contents","by":"测试工程师"});
+    let mut wrong = input.clone();
+    wrong["identity"]["sheetIndex"] = json!(2);
+    assert_eq!(
+        send(&app, post_json(&registry, &wrong)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    let registered = send(&app, post_json(&registry, &input)?).await?;
+    assert_eq!(registered.status, StatusCode::CREATED);
+    let recorded = registered.json()?;
+    assert_eq!(recorded["identity"], key);
+    assert_eq!(recorded["sheetKind"], "contents");
+    assert_eq!(recorded["by"], "测试工程师");
+    assert!(recorded["at"].as_str().is_some());
+    assert_eq!(
+        send(&app, post_json(&registry, &input)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        serde_json::from_slice::<LayoutDraft>(&send(&app, get(&base)?).await?.body)?,
+        draft
+    );
+    let reference = send(&app, get(&format!("{base}/reference"))?).await?;
+    assert_eq!(reference.body, parts[0].2);
+
+    let reopened = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let read_back = send(&reopened, get(&registry)?).await?.json()?;
+    assert_eq!(read_back["sheets"][1]["decision"], recorded);
+    assert_eq!(
+        read_back["sheets"][1]["sourceClassification"]["basis"],
+        "notDeclared"
+    );
+    assert!(read_back["sheets"][0]["decision"].is_null());
+    assert!(read_back["sheets"][2]["decision"].is_null());
+
+    let mut changed = sop_writer::Package::from_bytes(&parts[0].2)?;
+    let part = "xl/worksheets/sheet11.xml";
+    changed.set(
+        part,
+        changed
+            .text(part)?
+            .replace("装配", "装配（合成修订）")
+            .into_bytes(),
+    );
+    let changed = [("file", Some("legacy.xlsx"), changed.to_bytes()?)];
+    let new: LayoutDraft = serde_json::from_slice(
+        &send(&reopened, form("/api/library/drafts", &changed)?)
+            .await?
+            .body,
+    )?;
+    assert_ne!(draft.source.sha256, new.source.sha256);
+    let new_registry = format!("/api/library/drafts/{}/reference-roles", new.id);
+    assert_eq!(
+        send(&reopened, post_json(&new_registry, &input)?)
+            .await?
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert!(send(&reopened, get(&new_registry)?).await?.json()?["sheets"][1]["decision"].is_null());
+    let original = dir.path().join("data/library").join(&draft.source.path);
+    fs::write(&original, &changed[0].2)?;
+    assert_eq!(
+        send(&reopened, get(&registry)?).await?.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    fs::write(&original, &parts[0].2)?;
+    assert_eq!(
+        send(&reopened, get(&registry)?).await?.json()?["sheets"][1]["decision"],
+        recorded,
+    );
+    Ok(())
+}

@@ -19,3 +19,9 @@
 版式草稿中，`GET /api/library/drafts/{id}/reference` 下载经过摘要核对的原件；`GET /api/library/drafts/{id}/reference-sheet?sheet=…` 只预览该页，不改变草稿、工序或审阅状态。下载保留目录和各页原有顺序、打印区域和绘图关系，两类流程图不共用图片位。参考页不会自动复制进新 SOP 或绑定为工序续页。
 
 接口验收：`cargo test --locked -p sop-server --test synthetic mixed_reference_preserves_flows_but_only_work_page_can_seed_layout`。同一份合成文件的生产、维修流程拥有各自的版式和可区别的有效 PNG；从下载的 XLSX 沿工作表与绘图关系重新找到图片，并核对原件字节一致。
+
+## 本机首次用途登记
+
+旧版无声明工作簿可以先用只读单页预览核对，再用 `GET /api/library/drafts/{id}/reference-roles` 查看原件声明和本机登记。身份包含原件摘要、从零开始的工作表下标及精确页名。选择用途后，向同一路径 `POST {"identity":{…},"sheetKind":"contents","by":"工程师名称"}` 登记；给出登记人、工作表用途与准确身份即可，不需要填写或复制工艺参数。
+
+用途登记和原件分开保存，不改选中的母版、原始工作簿、工程工序或签审状态。重新打开本地服务后仍可查证，另建草稿或改动原件不会自动继承旧登记。旧身份、错误下标和重复登记会被拒绝。

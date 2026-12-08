@@ -141,7 +141,7 @@ impl SourceBook {
         self.print_areas.get(sheet).map(String::as_str)
     }
 
-    pub(crate) fn reference_classification(&self, sheet: &str) -> ReferenceSheetClassification {
+    pub fn reference_classification(&self, sheet: &str) -> ReferenceSheetClassification {
         self.reference_roles
             .get(sheet)
             .copied()

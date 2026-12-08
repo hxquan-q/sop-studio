@@ -127,6 +127,10 @@ impl AppState {
                 "/library/drafts/{id}/reference-sheet",
                 get(layouts::reference_sheet),
             )
+            .route(
+                "/library/drafts/{id}/reference-roles",
+                get(layouts::reference_roles).post(layouts::register_reference_role),
+            )
             .route("/library/drafts/{id}/check", post(layouts::check))
             .route("/library/drafts/{id}/commit", post(layouts::commit))
             .route(

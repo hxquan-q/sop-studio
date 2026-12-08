@@ -136,6 +136,18 @@ CREATE TABLE IF NOT EXISTS layout_drafts (
     body TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reference_sheet_roles (
+    id INTEGER PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES layout_drafts(id) ON DELETE CASCADE,
+    workbook_sha256 TEXT NOT NULL,
+    sheet_index INTEGER NOT NULL,
+    sheet_name TEXT NOT NULL,
+    sheet_kind TEXT,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reference_sheet_roles_scope
+    ON reference_sheet_roles (draft_id, workbook_sha256, sheet_index, id);
 CREATE TABLE IF NOT EXISTS comments (
     project_id TEXT NOT NULL REFERENCES projects(id),
     id TEXT NOT NULL,

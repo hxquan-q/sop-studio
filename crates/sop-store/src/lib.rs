@@ -14,6 +14,7 @@ mod error;
 mod folder;
 mod import;
 mod layout_draft;
+mod reference_roles;
 mod review;
 mod scan;
 mod schema;

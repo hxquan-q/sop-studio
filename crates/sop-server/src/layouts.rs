@@ -6,8 +6,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sop_model::{
-    CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, SheetPreview, TemplateReplace,
-    TemplateShapes, WorkbookRecognition,
+    CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, ReferenceRoleCatalog,
+    ReferenceRoleDecision, RegisterReferenceRole, SheetPreview, TemplateReplace, TemplateShapes,
+    WorkbookRecognition,
 };
 
 use crate::api::ByRequest;
@@ -119,6 +120,25 @@ pub(crate) async fn reference_sheet(
     with_store(&state, move |s| s.reference_sheet(&id, &query.sheet))
         .await
         .map(Json)
+}
+
+/// 精确列出本草稿参考原件的工作表用途，不写入工序或签审。
+pub(crate) async fn reference_roles(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ReferenceRoleCatalog>> {
+    with_store(&state, move |s| s.reference_role_catalog(&id))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn register_reference_role(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RegisterReferenceRole>,
+) -> ApiResult<(StatusCode, Json<ReferenceRoleDecision>)> {
+    let decision = with_store(&state, move |s| s.register_reference_role(&id, input)).await?;
+    Ok((StatusCode::CREATED, Json(decision)))
 }
 
 /// `POST /api/library/drafts/{id}/check`：检查能否写入公司库，通过时附空白母版预览。

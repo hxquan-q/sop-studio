@@ -175,7 +175,7 @@ impl Store {
     }
 
     /// 草稿原件的字节；读出后重算摘要，与记录不符即报错。
-    fn draft_source(&self, draft: &LayoutDraft) -> Result<Vec<u8>> {
+    pub(crate) fn draft_source(&self, draft: &LayoutDraft) -> Result<Vec<u8>> {
         let path = self.library_file(&draft.source.path)?;
         let bytes = fs::read(&path).map_err(io_at(&path))?;
         if sha256_hex(&bytes) != draft.source.sha256 {
