@@ -89,6 +89,7 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
         },
         &[],
         None,
+        None,
     )?;
     store.save_recipe(
         ID,
