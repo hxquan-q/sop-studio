@@ -70,6 +70,7 @@ fn gate_message(gate: SignGate) -> &'static str {
         SignGate::Draft => "工作簿仍为草稿：请补齐工序配方并提交完整文件，或先确认 Agent 草稿",
         SignGate::Blocked => "复审未通过",
         SignGate::Unaudited => "尚未复审",
+        SignGate::OpenComments => "还有未解决的评论",
     }
 }
 
@@ -632,13 +633,15 @@ impl Store {
         let name = required(name, "署名人姓名")?;
         let rev = self.current(id, number, sha256)?;
         let gate = self.gate(id, number)?.gate;
+        if gate == SignGate::OpenComments {
+            self.no_open_comments(id)?;
+        }
         if gate != SignGate::Ready {
             return Err(StoreError::Conflict(format!(
                 "修订 {number} 不能署名：{}",
                 gate_message(gate)
             )));
         }
-        self.no_open_comments(id)?;
         let taken: Option<i64> = self
             .db
             .query_row(

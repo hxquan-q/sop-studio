@@ -1420,6 +1420,7 @@ fn comment_threads_append_and_open_comments_block_signing() -> TestResult {
 
     let rev = store.generate(ID)?;
     let sha = rev.file.sha256.clone();
+    assert_eq!(store.gate(ID, rev.number)?.gate, SignGate::OpenComments);
     let held = store.sign(ID, rev.number, &sha, "编制人", SignRole::Drafter);
     assert!(
         matches!(&held, Err(StoreError::Conflict(m)) if m.contains("2 条未解决的评论")),
@@ -1469,6 +1470,7 @@ fn comment_threads_append_and_open_comments_block_signing() -> TestResult {
 
     store.resolve_comment(ID, &first.id, "工程师")?;
     store.resolve_comment(ID, &second.id, "工程师")?;
+    assert_eq!(store.gate(ID, rev.number)?.gate, SignGate::Ready);
     store.sign(ID, rev.number, &sha, "编制人", SignRole::Drafter)?;
     Ok(())
 }

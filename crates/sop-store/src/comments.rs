@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use rusqlite::{Connection, params};
 use sop_model::{
     Actor, Comment, CommentBody, CommentEntry, CommentState, CommentTarget, NewComment,
+    RevisionGate, SignGate,
 };
 
 use crate::error::{Result, StoreError};
@@ -177,6 +178,19 @@ impl Store {
             },
         )?;
         self.comment(id, comment_id)
+    }
+
+    /// 最新修订本可签署、但还有未解决的评论时，改记为待解决评论。
+    pub(crate) fn hold_for_comments(&self, id: &str, gates: &mut [RevisionGate]) -> Result<()> {
+        if let Some(latest) = gates.last_mut()
+            && latest.gate == SignGate::Ready
+            && !self
+                .comments(id, None, Some(CommentState::Open))?
+                .is_empty()
+        {
+            latest.gate = SignGate::OpenComments;
+        }
+        Ok(())
     }
 
     /// 还有未解决的评论时不能署名。

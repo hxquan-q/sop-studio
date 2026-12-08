@@ -54,6 +54,8 @@ pub enum SignGate {
     Blocked,
     /// 还没有审计结果。
     Unaudited,
+    /// 本可签署，但还有未解决的工序页评论，工程师解决后才能签。
+    OpenComments,
 }
 
 /// 一个不可变的文件修订。
