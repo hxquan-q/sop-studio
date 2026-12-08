@@ -4,6 +4,7 @@
 #[allow(dead_code, reason = "这里只复用合成 BOM")]
 mod sample;
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -936,6 +937,120 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
         studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
         "done"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reordered_same_name_focus_keeps_callouts_on_each_occurrence() -> Result {
+    check_stable_occurrence_callouts(Studio::new(None, true)?, ["2/6", "3/6"]).await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_occurrences_keep_callouts_when_reordered_or_selected_alone() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_stable_occurrence_callouts(Studio::new(Some((&exe, &step)), true)?, ["2/4", "2/5"]).await
+}
+
+async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, input) = store.step_source(PROJECT)?;
+    let redundant = [a.to_owned(), format!("0{a}")];
+    let mut manual = engineer_order(SLOT);
+    manual["focus"] = json!(
+        redundant
+            .iter()
+            .map(|path| json!({"occurrence":path}))
+            .collect::<Vec<_>>()
+    );
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/pages/{TARGET}/views"),
+            Some(&manual),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("标注一次"));
+    let render = async |focus: &[&str]| -> Result<BTreeMap<String, String>> {
+        let targets = studio.targets(TARGET).await?;
+        let mut request = order(TARGET, &targets["version"], json!([2]));
+        request["order"]
+            .as_object_mut()
+            .ok_or("order")?
+            .remove("bomRows");
+        request["order"]["focus"] = json!(
+            focus
+                .iter()
+                .map(|path| json!({
+                    "occurrence": path, "label": "同名零件"
+                }))
+                .collect::<Vec<_>>()
+        );
+        request["order"]["direction"] = json!("top");
+        let receipt = studio.tool("render", request, true).await?;
+        assert_eq!(
+            studio.finish(&receipt["jobId"], 60).await?["state"]["kind"],
+            "done"
+        );
+        let (status, project) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let project: Value = serde_json::from_slice(&project)?;
+        let anchors = project["views"][0]["anchors"].as_array().ok_or("anchors")?;
+        let got: BTreeMap<String, String> = anchors
+            .iter()
+            .map(|anchor| -> Result<_> {
+                Ok((
+                    anchor["occurrencePath"]
+                        .as_str()
+                        .ok_or("occurrence path")?
+                        .into(),
+                    anchor["id"].as_str().ok_or("anchor ID")?.into(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        let callouts = page["callouts"].as_array().ok_or("callouts")?;
+        assert_eq!(callouts.len(), focus.len());
+        for path in focus {
+            let id = got.get(*path).ok_or("missing exact occurrence")?;
+            assert!(
+                callouts
+                    .iter()
+                    .any(|c| c["id"] == id.as_str() && c["anchorId"] == id.as_str())
+            );
+        }
+        Ok(got)
+    };
+    let first = render(&[a, b]).await?;
+    assert_ne!(first[a], first[b]);
+    assert!(first.values().all(|id| id.contains(&input.sha256[..32])));
+    let reversed = render(&[b, a]).await?;
+    assert_eq!(reversed, first, "输入顺序不能交换同名件的标注身份");
+    let only_b = render(&[b]).await?;
+    assert_eq!(only_b[b], first[b], "子集不能把另一件的标注身份借来");
+    let rev = studio.tool("generate", json!({}), true).await?;
+    let xlsx = studio.download(&rev["revision"]).await?;
+    let book = BookView::open(&xlsx)?;
+    assert!(book.sheet(TARGET)?.shape(&first[b]).is_some());
+    assert!(book.sheet(TARGET)?.shape(&first[a]).is_none());
+    assert!(book.sheet(OTHER)?.shape(&first[b]).is_none());
     Ok(())
 }
 

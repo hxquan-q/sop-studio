@@ -1,11 +1,13 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sop_model::{
     Anchor3d, CadRecipe, FieldRef, Finding, LengthUnit, Rect, RenderStyle, Selector, SelectorRole,
     Severity, Side, Source, SourceKind, View, ViewPurpose, ViewSource,
@@ -493,8 +495,7 @@ impl Renderer {
         let mut findings = Vec::new();
         let mut marks = Vec::with_capacity(focus.len());
         for (index, (part, target)) in focus.iter().zip(&request.focus).enumerate() {
-            let k = index + 1;
-            let id = format!("{}{k}", request.callout_prefix);
+            let id = callout_id(&request.callout_prefix, &part.path);
             let hit = shot.hits.get(index).cloned().flatten();
             let point = hit
                 .as_ref()
@@ -513,10 +514,10 @@ impl Renderer {
                 });
             } else {
                 findings.push(Finding {
-                    id: format!("render:{}:{k}", request.view_id),
+                    id: format!("render:{id}"),
                     severity: Severity::Review,
                     page_id: None,
-                    target: FieldRef::Callout { id },
+                    target: FieldRef::Callout { id: id.clone() },
                     message: "焦点件被遮挡或未命中，请核对标注位置".to_owned(),
                     expected: None,
                     actual: None,
@@ -524,7 +525,7 @@ impl Renderer {
                 });
             }
             marks.push(Mark {
-                k,
+                id,
                 text: target
                     .label
                     .clone()
@@ -533,13 +534,7 @@ impl Renderer {
                 anchored: hit.is_some(),
             });
         }
-        let layout = plan::layout(
-            request.rect,
-            size,
-            &request.view_id,
-            &request.callout_prefix,
-            &marks,
-        );
+        let layout = plan::layout(request.rect, size, &request.view_id, &marks);
         findings.extend(layout.findings);
 
         let selectors = [
@@ -614,13 +609,18 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
             MAX_RAYS / RAYS_PER_FOCUS
         )));
     }
+    let focus = parse_all(
+        request
+            .focus
+            .iter()
+            .map(|target| target.occurrence.as_str()),
+    )?;
+    let mut unique = HashSet::new();
+    if focus.iter().any(|path| !unique.insert(path)) {
+        return Err(RenderError::Invalid("同一装配实例只需标注一次".into()));
+    }
     Ok(Paths {
-        focus: parse_all(
-            request
-                .focus
-                .iter()
-                .map(|target| target.occurrence.as_str()),
-        )?,
+        focus,
         context: parse_all(request.context.iter().map(String::as_str))?,
         hidden: parse_all(request.hidden.iter().map(String::as_str))?,
     })
@@ -644,6 +644,13 @@ fn join(path: &[u64]) -> String {
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// 有界的工作表形状名，不用输入顺序、名称或可能随视角变化的拾取子路径。
+fn callout_id(prefix: &str, path: &[u64]) -> String {
+    let digest = Sha256::digest(join(path).as_bytes());
+    let suffix = u128::from_be_bytes(std::array::from_fn(|i| digest[i]));
+    format!("{prefix}occ_{suffix:032x}")
 }
 
 /// 面板按 96 dpi 的两倍出图，长边不超过 4096 像素。

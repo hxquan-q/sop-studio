@@ -319,6 +319,10 @@ pub(crate) async fn queue(
     })
     .await?;
 
+    let step_tag = sha256
+        .get(..32)
+        .filter(|tag| tag.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| ApiError::bad_request("归档 STEP 摘要不完整，请重新导入"))?;
     let requests: Vec<(usize, ViewRequest)> = sides
         .into_iter()
         .zip(rects)
@@ -327,7 +331,7 @@ pub(crate) async fn queue(
                 slot,
                 ViewRequest {
                     view_id: format!("{PANEL_PREFIX}{page_id}_{slot}"),
-                    callout_prefix: format!("{CALLOUT_PREFIX}{page_id}_{slot}_"),
+                    callout_prefix: format!("{CALLOUT_PREFIX}{page_id}_{slot}_{step_tag}_"),
                     purpose: order.purpose,
                     style: order.style,
                     direction: order.direction,

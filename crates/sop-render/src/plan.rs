@@ -11,8 +11,7 @@ const MARGIN: i32 = EMU_PER_MM;
 /// 一个待标注的焦点。
 #[derive(Debug, Clone)]
 pub(crate) struct Mark {
-    /// 从 1 开始的序号，决定标注编号。
-    pub k: usize,
+    pub id: String,
     pub text: String,
     /// 指针在图片上的像素位置。
     pub tip: [f64; 2],
@@ -26,31 +25,22 @@ pub(crate) struct Layout {
 }
 
 /// 把图片像素上的指针换算到工作表，并在面板两侧排好标注框。
-pub(crate) fn layout(
-    panel: Rect,
-    image: [u32; 2],
-    view_id: &str,
-    prefix: &str,
-    marks: &[Mark],
-) -> Layout {
+pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]) -> Layout {
     let middle = panel.x + panel.cx / 2;
     let mut callouts: Vec<Callout> = marks
         .iter()
-        .map(|mark| {
-            let id = format!("{prefix}{}", mark.k);
-            Callout {
-                rect: Rect {
-                    x: 0,
-                    y: 0,
-                    cx: box_width(&mark.text, panel.cx),
-                    cy: BOX_HEIGHT,
-                },
-                tip: to_sheet(mark.tip, image, panel),
-                anchor_id: mark.anchored.then(|| id.clone()),
-                panel_id: view_id.to_owned(),
-                text: mark.text.clone(),
-                id,
-            }
+        .map(|mark| Callout {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cx: box_width(&mark.text, panel.cx),
+                cy: BOX_HEIGHT,
+            },
+            tip: to_sheet(mark.tip, image, panel),
+            anchor_id: mark.anchored.then(|| mark.id.clone()),
+            panel_id: view_id.to_owned(),
+            text: mark.text.clone(),
+            id: mark.id.clone(),
         })
         .collect();
 
@@ -196,7 +186,7 @@ mod tests {
         tips.iter()
             .enumerate()
             .map(|(i, &tip)| Mark {
-                k: i + 1,
+                id: format!("Callout_A05_0_{}", i + 1),
                 text: format!("零件{}", i + 1),
                 tip,
                 anchored: true,
@@ -219,7 +209,7 @@ mod tests {
             [1000.0, 800.0],
             [1100.0, 100.0],
         ];
-        let result = layout(PANEL, IMAGE, "Panel_A05_0", "Callout_A05_0_", &marks(&tips));
+        let result = layout(PANEL, IMAGE, "Panel_A05_0", &marks(&tips));
         assert!(result.findings.is_empty(), "{:?}", result.findings);
         assert_eq!(result.callouts.len(), 5);
         for (n, a) in result.callouts.iter().enumerate() {
@@ -244,7 +234,7 @@ mod tests {
     #[test]
     fn too_many_marks_are_reported() {
         let tips: Vec<[f64; 2]> = (0..40).map(|i| [100.0, f64::from(i) * 25.0]).collect();
-        let result = layout(PANEL, IMAGE, "Panel_A05_0", "Callout_A05_0_", &marks(&tips));
+        let result = layout(PANEL, IMAGE, "Panel_A05_0", &marks(&tips));
         assert!(
             result
                 .findings

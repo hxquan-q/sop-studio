@@ -1409,6 +1409,7 @@ dependencies = [
  "crc32fast",
  "serde",
  "serde_json",
+ "sha2",
  "sop-model",
  "tempfile",
  "thiserror",
