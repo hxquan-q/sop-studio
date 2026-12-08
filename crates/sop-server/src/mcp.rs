@@ -398,6 +398,7 @@ fn input_schema(name: &str) -> Value {
                         "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米。剖视图的 side 只能为 front"},
                         "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面法向，指向要剖掉的一侧"},
                     }), &["origin", "normal"]),
+                    "viewDirection": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "观察方向：世界坐标（Z 轴朝上）中从相机指向目标的方向。一般不填；填了 side 只能为 front，不能和 section 同时给"},
                 }), &["purpose", "focus", "slot", "intent", "side"]),
             }),
             &["pageId", "order"],

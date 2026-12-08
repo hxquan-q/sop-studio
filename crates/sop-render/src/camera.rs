@@ -28,6 +28,12 @@ impl Orbit {
         [sy * cp, cy * cp, -sp]
     }
 
+    /// 让 [`Orbit::forward`] 沿 `direction` 的偏航角和俯仰角，`forward` 的反算。`direction` 须非零。
+    pub fn angles(direction: Vec3) -> (f64, f64) {
+        let [x, y, z] = scale(direction, 1.0 / norm(direction));
+        (x.atan2(y), (-z).clamp(-1.0, 1.0).asin())
+    }
+
     /// 画面向右的方向。
     pub fn right(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
@@ -260,6 +266,38 @@ mod tests {
             );
         }
         assert!((PROBE.pixels_per_unit(900) - 7.9759).abs() < 1e-4);
+    }
+
+    #[test]
+    fn angles_point_forward_along_the_direction() {
+        let directions = [
+            [1.0, -2.0, -1.0],
+            [0.0, 0.0, -3.0],
+            [0.0, 0.0, 1.0],
+            [-4.0, 0.0, 0.0],
+            PROBE.forward(),
+        ];
+        for direction in directions {
+            let (yaw, pitch) = Orbit::angles(direction);
+            let orbit = Orbit {
+                yaw,
+                pitch,
+                ..PROBE
+            };
+            let unit = scale(direction, 1.0 / norm(direction));
+            let forward = orbit.forward();
+            assert!(
+                (0..3).all(|i| (forward[i] - unit[i]).abs() < 1e-12),
+                "{direction:?} -> {forward:?}"
+            );
+            // 配方里的相机能换回同一方向。
+            let camera = orbit.to_model();
+            let back = sub(camera.target, camera.eye);
+            let back = scale(back, 1.0 / norm(back));
+            assert!((0..3).all(|i| (back[i] - unit[i]).abs() < 1e-9));
+        }
+        let (yaw, pitch) = Orbit::angles(PROBE.forward());
+        assert!(close(yaw, PROBE.yaw) && close(pitch, PROBE.pitch));
     }
 
     #[test]

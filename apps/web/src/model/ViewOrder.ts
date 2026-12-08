@@ -36,4 +36,10 @@ explode?: Explode,
 /**
  * 剖视图：剖开后出图，出图后清除剖切。
  */
-section?: SectionPlane, };
+section?: SectionPlane, 
+/**
+ * 观察方向：世界坐标（毫米，Z 轴朝上）中从相机指向目标的单位向量，如工作台三维预览的当前视角。
+ * 给了就沿它看，取景距离和缩放仍自动决定，roll 为 0；`side` 只能为正面，不能和剖视图同时给。
+ * 实际相机记在视图配方里，按配方可重出。
+ */
+viewDirection?: [number, number, number], };
