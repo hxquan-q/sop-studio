@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use sop_model::{
     CalloutStyle, Layout, Orientation, Paper, PreviewCell, PreviewShape, RecognizedSheet, Rect,
-    ShapeKind, SheetGrid, SheetMap, SheetPreview, TableMap, TextFormats,
+    ReferenceSheetClassification, ShapeKind, SheetGrid, SheetMap, SheetPreview, TableMap,
+    TextFormats,
 };
 
 use crate::cellref::{self, CellRef};
-use crate::error::Result;
+use crate::error::{Result, WriteError};
 use crate::grid::Marker;
 use crate::inspect::{self, ShapeView};
 use crate::sheet::SheetXml;
@@ -470,6 +471,7 @@ pub fn recognize(book: &SourceBook, layouts: &[Layout]) -> Result<Vec<Recognized
                 name: entry.name.clone(),
                 sop: false,
                 matches: Vec::new(),
+                classification: Some(ReferenceSheetClassification::UnreadableSheet),
             })
         })
         .collect())
@@ -477,6 +479,9 @@ pub fn recognize(book: &SourceBook, layouts: &[Layout]) -> Result<Vec<Recognized
 
 fn recognize_sheet(book: &SourceBook, name: &str, layouts: &[Layout]) -> Result<RecognizedSheet> {
     let text = book.sheet_text(name)?;
+    if xml::root(&text)?.local() != "worksheet" {
+        return Err(WriteError::Template("部件不是工作表".into()));
+    }
     let setup = Setup::read(&text)?;
     let pictures = drawing_shapes(book, name)?
         .iter()
@@ -493,6 +498,7 @@ fn recognize_sheet(book: &SourceBook, name: &str, layouts: &[Layout]) -> Result<
         name: name.to_owned(),
         sop: pictures > 0 && !setup.merges.is_empty(),
         matches,
+        classification: Some(book.reference_classification(name)),
     })
 }
 

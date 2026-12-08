@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sop_model::{Layout, SheetMap};
+use sop_model::{Layout, ReferenceSheetClassification, SheetKind, SheetMap};
 
 use crate::cellref::{self, CellRef};
 use crate::drawing::Drawing;
@@ -61,6 +61,7 @@ pub struct SourceBook {
     sheets: Vec<SheetEntry>,
     /// 工作表名到打印区域（如 `A1:AD47`）。
     print_areas: BTreeMap<String, String>,
+    reference_roles: BTreeMap<String, ReferenceSheetClassification>,
     shared_raw: Vec<String>,
     shared_text: Vec<String>,
     styles: Vec<u8>,
@@ -105,6 +106,7 @@ impl SourceBook {
             sheets.push(SheetEntry { name, part, hidden });
         }
         let print_areas = print_areas(&wb, &sheets)?;
+        let reference_roles = reference_roles(&wb, &sheets)?;
 
         let (shared_raw, shared_text) = match by_kind("sharedStrings") {
             Some(p) => shared_strings(&pkg.text(&p)?)?,
@@ -118,6 +120,7 @@ impl SourceBook {
             pkg,
             sheets,
             print_areas,
+            reference_roles,
             shared_raw,
             shared_text,
             styles,
@@ -136,6 +139,13 @@ impl SourceBook {
     /// 工作簿给这张表登记的打印区域，只取第一段，如 `A1:AD47`。
     pub fn print_area(&self, sheet: &str) -> Option<&str> {
         self.print_areas.get(sheet).map(String::as_str)
+    }
+
+    pub(crate) fn reference_classification(&self, sheet: &str) -> ReferenceSheetClassification {
+        self.reference_roles
+            .get(sheet)
+            .copied()
+            .unwrap_or(ReferenceSheetClassification::NotDeclared)
     }
 
     /// 样式表原文。
@@ -824,6 +834,51 @@ fn print_areas(wb: &str, sheets: &[SheetEntry]) -> Result<BTreeMap<String, Strin
         if let Some(area) = first_area(&raw) {
             out.insert(sheet.name.clone(), area);
         }
+    }
+    Ok(out)
+}
+
+/// 只接受表局部的字面命名常量，不求值，也不通过页签或内容猜工艺。
+fn reference_roles(
+    wb: &str,
+    sheets: &[SheetEntry],
+) -> Result<BTreeMap<String, ReferenceSheetClassification>> {
+    use ReferenceSheetClassification::{Declared, InvalidDeclaration};
+    let mut out = BTreeMap::new();
+    let Some(inner) = xml::root(wb)?.inner else {
+        return Ok(out);
+    };
+    let Some(names) = xml::child(wb, inner, "definedNames")? else {
+        return Ok(out);
+    };
+    for name in xml::children(wb, names.inner.unwrap_or(0..0))? {
+        if name.local() != "definedName"
+            || !name
+                .attr("name")
+                .is_some_and(|v| v.eq_ignore_ascii_case("SOP_SheetRole"))
+        {
+            continue;
+        }
+        let Some(sheet) = name
+            .attr("localSheetId")
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|i| sheets.get(i))
+        else {
+            continue;
+        };
+        let raw = xml::unescape(xml::inner_text(wb, &name)).ok();
+        let kind = match raw.as_deref().map(str::trim) {
+            Some("\"cover\"") => Some(SheetKind::Cover),
+            Some("\"contents\"") => Some(SheetKind::Contents),
+            Some("\"productionFlow\"") => Some(SheetKind::FlowChart),
+            Some("\"repairFlow\"") => Some(SheetKind::RepairFlow),
+            Some("\"operation\"") => Some(SheetKind::Operation),
+            Some("\"continuation\"") => Some(SheetKind::Continuation),
+            _ => None,
+        };
+        out.entry(sheet.name.clone())
+            .and_modify(|value| *value = InvalidDeclaration)
+            .or_insert(kind.map_or(InvalidDeclaration, |sheet_kind| Declared { sheet_kind }));
     }
     Ok(out)
 }

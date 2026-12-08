@@ -875,6 +875,41 @@ async fn finished_sop_becomes_a_layout() -> TestResult {
 }
 
 #[tokio::test]
+async fn recognize_reference_workbook_returns_evidenced_sheet_roles() -> TestResult {
+    let (_dir, app) = app()?;
+    let book = finished::mixed_reference(&[
+        ("索引", Some("contents")),
+        ("生产", Some("productionFlow")),
+        ("维修", Some("repairFlow")),
+        ("续页", Some("continuation")),
+        ("作业页", Some("operation")),
+        ("旧版工序", None),
+    ])?;
+    let parts = [("file", Some("reference.xlsx"), book)];
+    let response = send(&app, form("/api/library/recognize", &parts)?).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let result = response.json()?;
+    let sheets = result["sheets"].as_array().ok_or("sheets")?;
+    assert!(sheets.iter().all(|s| s["sop"] == true));
+    let role: Vec<_> = sheets
+        .iter()
+        .map(|sheet| sheet["classification"].clone())
+        .collect();
+    assert_eq!(
+        json!(role),
+        json!([
+            {"basis":"declared","sheetKind":"contents"},
+            {"basis":"declared","sheetKind":"flowChart"},
+            {"basis":"declared","sheetKind":"repairFlow"},
+            {"basis":"declared","sheetKind":"continuation"},
+            {"basis":"declared","sheetKind":"operation"},
+            {"basis":"notDeclared"}
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult {
     const BUILTIN: &str = "a3-landscape";
     let dir = TempDir::new()?;
