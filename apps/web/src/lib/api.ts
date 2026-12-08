@@ -26,7 +26,7 @@ import type { ViewOrder } from "../model/ViewOrder";
 import type { WorkbookRecognition } from "../model/WorkbookRecognition";
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
   }
 }
@@ -41,7 +41,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const problem: ErrorBody | null = await response.json().catch(() => null);
-    throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status);
+    throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status,
+      typeof problem?.code === "string" ? problem.code : undefined);
   }
   return response.json();
 }
