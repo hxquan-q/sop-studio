@@ -4,7 +4,7 @@ import { FolderOpen } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+  Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -12,11 +12,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { errorText } from "../lib/api";
 
 /** 选一个本机文件夹：桌面版可以浏览，网页里填路径。 */
-export function FolderDialog({ open, onOpenChange, title, description, action, initialPath = "", onSubmit }: {
+export function FolderDialog({ open, onOpenChange, title, action, initialPath = "", onSubmit }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
-  description?: string;
   action: string;
   initialPath?: string;
   /** 失败时抛错，错误显示在对话框里。 */
@@ -55,11 +54,10 @@ export function FolderDialog({ open, onOpenChange, title, description, action, i
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" aria-describedby={undefined}>
         <form onSubmit={(e) => void submit(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
-            {description && <DialogDescription>{description}</DialogDescription>}
           </DialogHeader>
           <Field>
             <FieldLabel htmlFor="folder-path">文件夹</FieldLabel>

@@ -3,8 +3,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useRef, useState, type DragEvent } from "react";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -45,10 +46,10 @@ function RoleTag({ file }: { file: FolderFile }) {
   const ambiguous = !file.assigned && file.recognized.length > 1;
   if (!role && !ambiguous) return null;
   return (
-    <span className={cn("ml-auto shrink-0 rounded px-1.5 py-px text-[11px] leading-4",
-      ambiguous ? "bg-warning-soft text-warning" : file.assigned ? "bg-primary-soft text-primary" : "bg-muted text-muted-foreground")}>
+    <Badge variant="outline" className={cn("ml-auto shrink-0",
+      ambiguous ? "bg-warning-soft text-warning" : file.assigned ? "bg-primary-soft text-primary" : "text-muted-foreground")}>
       {ambiguous ? "待指认" : role && roleLabels[role]}
-    </span>
+    </Badge>
   );
 }
 
@@ -79,9 +80,14 @@ function ImportStatus({ state, folder }: { state: FolderState; folder: FolderVie
       return (
         <div role="alert" className="flex items-start gap-1">
           {line(OctagonX, status.reason, "flex-1 text-destructive")}
-          <Button size="icon-xs" variant="ghost" aria-label="重新导入" disabled={folder.busy} onClick={folder.importNow}>
-            <RotateCcw />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="icon-xs" variant="ghost" aria-label="重新导入" disabled={folder.busy} onClick={folder.importNow}>
+                <RotateCcw />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">重新导入</TooltipContent>
+          </Tooltip>
         </div>
       );
     case "imported":
@@ -206,15 +212,15 @@ export function FolderOutputs({ state }: { state?: FolderState }) {
     <SidebarGroup>
       <SidebarGroupLabel>输出</SidebarGroupLabel>
       <SidebarGroupContent>
-        <ul className="flex flex-col gap-0.5">
+        <SidebarMenu>
           {outputs.map((file) => (
-            <li key={file.path} title={file.path}
-              className="flex h-8 items-center gap-2 rounded-md px-2 text-sm text-sidebar-foreground">
-              <FileSpreadsheet className="size-4 shrink-0 text-muted-foreground" />
+            <SidebarMenuItem key={file.path} title={file.path}
+              className="flex h-8 items-center gap-2 px-2 text-sm [&>svg]:size-4 [&>svg]:shrink-0">
+              <FileSpreadsheet className="text-muted-foreground" />
               <span className="truncate">{file.path.slice(OUTPUT_DIR.length)}</span>
-            </li>
+            </SidebarMenuItem>
           ))}
-        </ul>
+        </SidebarMenu>
       </SidebarGroupContent>
     </SidebarGroup>
   );

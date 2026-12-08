@@ -24,16 +24,23 @@ export function useFolder(projectId: string, enabled: boolean, onImported: () =>
   const [state, setState] = useState<FolderState>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  // 读取各取一个序号，只采用最新发出那次的结果：轮询、回到窗口和 Agent 写入可能同时在途，先发的可能后到。
+  const latest = useRef(0);
+  const latestWrite = useRef(0);
 
-  const load = useCallback((signal?: AbortSignal) => getFolder(projectId, signal).then(
-    (next) => {
-      setState(next);
-      setError("");
-    },
-    (e: unknown) => {
-      if (!signal?.aborted) setError(errorText(e));
-    },
-  ), [projectId]);
+  const load = useCallback((signal?: AbortSignal) => {
+    const seq = ++latest.current;
+    return getFolder(projectId, signal).then(
+      (next) => {
+        if (seq !== latest.current) return;
+        setState(next);
+        setError("");
+      },
+      (e: unknown) => {
+        if (seq === latest.current && !signal?.aborted) setError(errorText(e));
+      },
+    );
+  }, [projectId]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -49,27 +56,42 @@ export function useFolder(projectId: string, enabled: boolean, onImported: () =>
     };
   }, [enabled, load]);
 
+  // 上一次读完再排下一次，慢请求不会叠起来。
   const running = state?.import.kind === "running";
   useEffect(() => {
     if (!running) return;
-    const timer = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(timer);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const next = () => {
+      timer = setTimeout(() => void load().finally(() => { if (!stopped) next(); }), POLL_MS);
+    };
+    next();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [running, load]);
 
+  // 导入可能由别的窗口发起，这里只看到从未导入变成已导入，所以不要求中间读到过进行中。
   const previous = useRef(state?.import.kind);
   useEffect(() => {
     const kind = state?.import.kind;
-    if (previous.current === "running" && kind === "imported") onImported();
+    if (previous.current && previous.current !== "imported" && kind === "imported") onImported();
     previous.current = kind;
   }, [state, onImported]);
 
+  // 写操作的结果是写之后的状态：只让位于更晚的写，并作废写完之前发出的读。
   async function act(action: () => Promise<FolderState>) {
+    const seq = ++latestWrite.current;
     setBusy(true);
     setError("");
     try {
-      setState(await action());
+      const next = await action();
+      if (seq !== latestWrite.current) return;
+      latest.current += 1;
+      setState(next);
     } catch (e) {
-      setError(errorText(e));
+      if (seq === latestWrite.current) setError(errorText(e));
     } finally {
       setBusy(false);
     }
