@@ -1519,8 +1519,13 @@ async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> Tes
     assert!(
         generated["outputSkipped"]
             .as_str()
-            .is_some_and(|r| r.contains("失败")),
+            .is_some_and(|r| r.contains("复审页下载")),
         "{generated}"
+    );
+    assert!(
+        !generated
+            .to_string()
+            .contains(folder.to_string_lossy().as_ref())
     );
     assert_eq!(generated["verified"][0]["task"], task.as_str());
     let state = chat
