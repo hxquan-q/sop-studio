@@ -485,7 +485,10 @@ pub fn extract_template_with_mapping(
                     .filter(|a| a.embeds.is_empty())
                     .take(8)
                     .map(|a| {
-                        let cell = d.drawing.anchor_cell(a).unwrap_or_else(|| "未知位置".into());
+                        let cell = d
+                            .drawing
+                            .anchor_cell(a)
+                            .unwrap_or_else(|| "未知位置".into());
                         format!("{}[id={}, {}]", a.name, a.id, cell)
                     })
                     .collect();
