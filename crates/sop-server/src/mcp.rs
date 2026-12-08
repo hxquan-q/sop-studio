@@ -25,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, Finding, FlowStep,
-    OperationKind, Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome,
+    Actor, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody, FieldRef, Finding,
+    FlowStep, OperationKind, Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome,
     WorkState,
 };
 use sop_store::{
@@ -185,7 +185,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "comments",
         access: Access::All,
-        description: "读取工程师钉在工序页上的评论和评论串，默认只看未解决的，可按页过滤。target 是钉的位置：整页（page）、某一格（field，同 page 返回的 target）或版式图位（slot，从 0 起）。",
+        description: "列出工程师的评论，默认只看未解决的，可按页过滤。target 是整页（page）、字段（field）或图位（slot，从 0 起）。长串标为 threadPaged；用 commentId 单查评论串，沿 thread.nextOffset 翻页。同一 entryIndex 的 jsonFragment 顺序拼接即为完整条目。",
     },
     ToolDef {
         name: "tasks",
@@ -347,6 +347,7 @@ fn input_schema(name: &str) -> Value {
         ),
         "comments" => object(
             json!({
+                "commentId": text("按编号读取完整评论串，配合 offset 翻页；不与 pageId、state 同用"),
                 "pageId": text("只看这一页"),
                 "state": {"type": "string", "enum": ["open", "resolved", "all"], "description": "省略时只看未解决的"},
                 "offset": offset,
@@ -487,6 +488,7 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         },
         "page" => format!("读取 {}", s("pageId")),
         "review" => "读取复审结论".into(),
+        "comments" if !s("commentId").is_empty() => format!("读取评论 {}", s("commentId")),
         "comments" => match s("pageId") {
             "" => "查评论".into(),
             p => format!("查 {p} 的评论"),
@@ -894,9 +896,9 @@ struct JobArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommentsArgs {
+    comment_id: Option<String>,
     page_id: Option<String>,
-    #[serde(default)]
-    state: CommentFilter,
+    state: Option<CommentFilter>,
     #[serde(default)]
     offset: usize,
 }
@@ -1399,6 +1401,55 @@ fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Resul
     })))
 }
 
+fn comment_item(comment: &Comment, operation: Option<&str>) -> Value {
+    let mut item = json!({
+        "id": comment.id,
+        "pageId": comment.page_id,
+        "operationId": operation,
+        "pageVersion": comment.page_version,
+        "target": comment.target,
+        "state": comment.state,
+        "thread": comment.thread,
+    });
+    if tokens(&item.to_string()) > CHUNK_TOKENS {
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("thread");
+        }
+        item["threadPaged"] = json!(true);
+        item["entryCount"] = json!(comment.thread.len());
+        // 即使原始锚点本身很长，列表也不能把可继续查询的编号截掉。
+        if tokens(&item.to_string()) > CHUNK_TOKENS {
+            return json!({"id": comment.id, "state": comment.state, "threadPaged": true,
+                          "entryCount": comment.thread.len()});
+        }
+    }
+    item
+}
+
+/// 普通回复整条返回；单条就超预算时切它的 JSON，不丢署名、引用页或长文末尾。
+fn comment_thread(comment: &Comment, offset: usize) -> sop_store::Result<Output> {
+    let mut items = Vec::new();
+    for (index, entry) in comment.thread.iter().enumerate() {
+        let item = json!({"entryIndex": index, "entry": entry});
+        if tokens(&item.to_string()) <= CHUNK_TOKENS {
+            items.push(item);
+        } else {
+            let encoded = serde_json::to_string(entry)?;
+            let mut rest = encoded.as_str();
+            while !rest.is_empty() {
+                // 给 JSON 字符串的二次转义和分页元数据留余量。
+                let (part, tail) = rest.split_at(rest.floor_char_boundary(CHUNK_TOKENS / 2));
+                items.push(json!({"entryIndex": index, "jsonFragment": part}));
+                rest = tail;
+            }
+        }
+    }
+    Ok(Output::json(json!({
+        "commentId": comment.id, "state": comment.state, "entryCount": comment.thread.len(),
+        "thread": chunk(items, offset),
+    })))
+}
+
 /// 一条发现是否属于要看的工序；没指定工序时都要。
 fn in_operation(f: &Finding, pages: &[sop_model::Page], operation_id: Option<&str>) -> bool {
     operation_id.is_none_or(|op| finding_operation(f, pages) == Some(op))
@@ -1710,7 +1761,15 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "comments" => {
             let a: CommentsArgs = parse(args)?;
             let pid = ctx.project()?;
-            let state = match a.state {
+            if let Some(cid) = a.comment_id {
+                if a.page_id.is_some() || a.state.is_some() {
+                    return Err(StoreError::Invalid(
+                        "按评论编号读取时不要同时传页编号或状态".into(),
+                    ));
+                }
+                return comment_thread(&store.comment(pid, &cid)?, a.offset);
+            }
+            let state = match a.state.unwrap_or_default() {
                 CommentFilter::Open => Some(CommentState::Open),
                 CommentFilter::Resolved => Some(CommentState::Resolved),
                 CommentFilter::All => None,
@@ -1724,15 +1783,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         .iter()
                         .find(|p| p.id == c.page_id)
                         .map(|p| p.operation_id.as_str());
-                    json!({
-                        "id": c.id,
-                        "pageId": c.page_id,
-                        "operationId": operation,
-                        "pageVersion": c.page_version,
-                        "target": c.target,
-                        "state": c.state,
-                        "thread": c.thread,
-                    })
+                    comment_item(&c, operation)
                 })
                 .collect();
             Ok(Output::json(json!({"comments": chunk(items, a.offset)})))

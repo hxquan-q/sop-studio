@@ -1382,6 +1382,122 @@ fn pin_comment(store: &mut Store) -> Result<String, Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn comments_page_through_long_threads_without_losing_replies() -> TestResult {
+    let mut chat = chat(ChatMode::Ask, Some(ID))?;
+    let id = pin_comment(&mut chat.side)?;
+    let actor = Actor::Engineer {
+        name: Some("复核人".into()),
+    };
+    let long = "核对🔧 \"A\"\n".repeat(2_000);
+    chat.side
+        .reply_comment(ID, &id, &actor, None, &long, vec!["OP2".into()])?;
+    chat.side
+        .reply_comment(ID, &id, &actor, None, "最后的补充", Vec::new())?;
+    let expected = chat.side.resolve_comment(ID, &id, "复核人")?;
+
+    let list = chat
+        .main
+        .ok("comments", json!({"state": "resolved", "pageId": "OP2"}))
+        .await?;
+    let head = &list["comments"]["items"][0];
+    assert_eq!(head["id"], id.as_str());
+    assert_eq!(head["target"]["kind"], "page");
+    assert_eq!(head["threadPaged"], true);
+    assert_eq!(head["entryCount"], expected.thread.len());
+    assert!(head.get("thread").is_none());
+
+    let mut entries = vec![Value::Null; expected.thread.len()];
+    let mut fragments = String::new();
+    let mut offset = 0u64;
+    loop {
+        let result = chat
+            .main
+            .ok("comments", json!({"commentId": id, "offset": offset}))
+            .await?;
+        assert_eq!(result["commentId"], id.as_str());
+        assert_eq!(result["state"], "resolved");
+        let page = &result["thread"];
+        assert_eq!(page["offset"], offset);
+        let items = page["items"].as_array().ok_or("缺少评论条目")?;
+        assert!(!items.is_empty());
+        for item in items {
+            let index = item["entryIndex"].as_u64().ok_or("缺少条目序号")? as usize;
+            if let Some(part) = item["jsonFragment"].as_str() {
+                assert_eq!(index, 1);
+                fragments.push_str(part);
+            } else {
+                assert!(entries[index].is_null());
+                entries[index] = item["entry"].clone();
+            }
+        }
+        let Some(next) = page["nextOffset"].as_u64() else {
+            break;
+        };
+        assert_eq!(next, offset + items.len() as u64);
+        offset = next;
+    }
+    assert!(offset > 0, "超过单次结果预算的评论不能一次返回");
+    entries[1] = serde_json::from_str(&fragments)?;
+    assert_eq!(
+        Value::Array(entries),
+        serde_json::to_value(expected.thread)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn comments_list_keeps_one_row_per_thread_and_small_replies_structured() -> TestResult {
+    let mut chat = chat(ChatMode::Ask, Some(ID))?;
+    let id = pin_comment(&mut chat.side)?;
+    let actor = Actor::Engineer {
+        name: Some("工程师".into()),
+    };
+    for n in 1..=8 {
+        chat.side.reply_comment(
+            ID,
+            &id,
+            &actor,
+            None,
+            &format!("{n}：{}", "核".repeat(500)),
+            Vec::new(),
+        )?;
+    }
+    let short = pin_comment(&mut chat.side)?;
+    let list = chat.main.ok("comments", json!({})).await?;
+    let rows = list["comments"]["items"].as_array().ok_or("缺少评论列表")?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], id.as_str());
+    assert_eq!(rows[0]["entryCount"], 9);
+    assert_eq!(rows[0]["threadPaged"], true);
+    assert_eq!(rows[1]["id"], short.as_str());
+    assert_eq!(rows[1]["thread"][0]["body"]["text"], "核对用量");
+    assert!(list["comments"]["nextOffset"].is_null());
+
+    let expected = serde_json::to_value(chat.side.comment(ID, &id)?.thread)?;
+    let mut offset = 0u64;
+    let mut entries = Vec::new();
+    loop {
+        let result = chat
+            .main
+            .ok("comments", json!({"commentId": id, "offset": offset}))
+            .await?;
+        let page = &result["thread"];
+        for item in page["items"].as_array().ok_or("缺少评论条目")? {
+            assert_eq!(item["entryIndex"], entries.len());
+            entries.push(item["entry"].clone());
+        }
+        let Some(next) = page["nextOffset"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert!(offset > 0);
+    assert_eq!(Value::Array(entries), expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn comment_replies_are_held_by_mode_plan_and_scope() -> TestResult {
     let mut ask = chat(ChatMode::Ask, Some(ID))?;
     let id = pin_comment(&mut ask.side)?;
