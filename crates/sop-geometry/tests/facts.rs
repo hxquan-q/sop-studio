@@ -252,7 +252,8 @@ fn plate_screws_and_pin() -> Result<(), GeometryError> {
 
 #[test]
 fn instance_world_transform_composes_but_leaves_cylinders_alone() -> Result<(), GeometryError> {
-    // 子装配整体绕 x 转 90° 再平移 (10,0,0)，其内的销在父级 (1,0,0)。
+    // 子装配整体绕 x 转 90° 再平移 (10,0,0)，其内的销在父级 (0,1,0)。
+    // 子级平移取 y 而不是 x：x 是父级旋转轴，沿轴平移在子级先做还是后做结果相同，测不出组合顺序。
     let placements = vec![
         Placement {
             id: 11,
@@ -266,7 +267,7 @@ fn instance_world_transform_composes_but_leaves_cylinders_alone() -> Result<(), 
             component: 3,
             parent: 2,
             name: "销:1".into(),
-            transform: place(1.0, 0.0, 0.0),
+            transform: place(0.0, 1.0, 0.0),
         },
     ];
     let assembly = tree(
@@ -283,13 +284,14 @@ fn instance_world_transform_composes_but_leaves_cylinders_alone() -> Result<(), 
     assert_eq!(pin.path, vec!["子装配:1".to_string(), "销:1".to_string()]);
 
     // 世界变换逐级累积：子级平移先应用，再套子装配的旋转与平移。
+    // 子级 (0,1,0) 绕 x 转 90° 后为 (0,0,1)，再加 (10,0,0) 得 (10,0,1)。
     assert_eq!(
         pin.world.point(Vec3::new(0.0, 0.0, 0.0)),
-        Vec3::new(11.0, 0.0, 0.0)
+        Vec3::new(10.0, 0.0, 1.0)
     );
     assert_eq!(
         pin.world.point(Vec3::new(0.0, 0.0, 1.0)),
-        Vec3::new(11.0, -1.0, 0.0)
+        Vec3::new(10.0, -1.0, 1.0)
     );
     // 整向量核对：绕 x 转 90° 把 z 送到 -y，只查 z 分量会漏掉方向变化。
     assert_eq!(
@@ -305,13 +307,13 @@ fn instance_world_transform_composes_but_leaves_cylinders_alone() -> Result<(), 
     let body = one_cylinder(
         "销",
         2.0,
-        [11.0, 0.0, 0.0],
+        [10.0, 0.0, 1.0],
         [0.0, -1.0, 0.0],
         Convexity::Convex,
     )?;
     let facts = features(pin, &[body], "sha256:bbb", "0.53.0")?;
     assert_eq!(facts.len(), 1);
-    assert_eq!(facts[0].axis.origin, Vec3::new(11.0, 0.0, 0.0));
+    assert_eq!(facts[0].axis.origin, Vec3::new(10.0, 0.0, 1.0));
     assert_eq!(facts[0].axis.direction, Vec3::new(0.0, -1.0, 0.0));
     assert_eq!(facts[0].provenance.occurrence, "11/21");
     Ok(())

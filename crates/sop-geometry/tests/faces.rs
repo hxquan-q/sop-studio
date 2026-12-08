@@ -162,18 +162,32 @@ fn conflicting_samples_make_the_cylinder_unknown() -> Result<(), sop_geometry::G
 
 #[test]
 fn unnormalized_normals_keep_their_direction() -> Result<(), sop_geometry::GeometryError> {
-    // 法向长度不影响判定：余弦按两侧归一后比较。
+    // 解析阶段已把法向归一，走 `read_classification` 到不了 `cylinder_convexity` 的归一化分支；
+    // 这里直接构造未归一的 `Classified`，验证它按两侧归一后比较，法向长度不影响判定。
     let cylinders = read_cylinders(merged().to_string().as_bytes())?.cylinders;
-    let faces = read_face_points(topology().to_string().as_bytes())?;
-    let parsed = read_classification(
-        classification(&[("孔1", [-10.0, 0.0, 0.0]), ("轴1", [3.0, 0.0, 0.0])])
-            .to_string()
-            .as_bytes(),
-    )?;
-    assert_eq!(
-        convexities(&cylinders, &faces, &parsed)?,
-        vec![Convexity::Concave, Convexity::Convex]
-    );
+    let hole = vec![(
+        FacePoint {
+            face: "孔1".into(),
+            point: Vec3::new(3.2, 0.0, 1.0),
+        },
+        Classified::On {
+            face: "孔1".into(),
+            normal: Vec3::new(-10.0, 0.0, 0.0),
+        },
+    )];
+    assert_eq!(cylinder_convexity(&cylinders[0], &hole), Convexity::Concave);
+
+    let shaft = vec![(
+        FacePoint {
+            face: "轴1".into(),
+            point: Vec3::new(13.2, 0.0, 1.0),
+        },
+        Classified::On {
+            face: "轴1".into(),
+            normal: Vec3::new(3.0, 0.0, 0.0),
+        },
+    )];
+    assert_eq!(cylinder_convexity(&cylinders[1], &shaft), Convexity::Convex);
 
     // 法向为零向量时没有任何方向信息，解析阶段就判为非法输入。
     let zero = classification(&[("孔1", [0.0, 0.0, 0.0]), ("轴1", [1.0, 0.0, 0.0])]);

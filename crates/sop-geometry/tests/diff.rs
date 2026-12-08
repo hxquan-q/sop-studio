@@ -13,11 +13,18 @@ fn version(digest: &str) -> Version {
     }
 }
 
+fn other_engine(digest: &str) -> Version {
+    Version {
+        step_digest: digest.into(),
+        engine_version: "0.58.2".into(),
+    }
+}
+
 fn vec3(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// 一个实例的合成测量：路径、零件名、包围盒两角、体积。
+/// 一个实例的合成测量：路径、零件名、包围盒两角、体积、世界姿态。
 #[derive(Clone)]
 struct Part {
     path: &'static str,
@@ -25,6 +32,7 @@ struct Part {
     min: [f64; 3],
     max: [f64; 3],
     volume: Option<f64>,
+    translation: Option<Vec3>,
     rotation: Option<[[f64; 3]; 3]>,
 }
 
@@ -42,6 +50,7 @@ impl Part {
             min,
             max,
             volume: Some(volume),
+            translation: None,
             rotation: None,
         }
     }
@@ -50,10 +59,22 @@ impl Part {
         self.rotation = Some(rotation);
         self
     }
+
+    fn placed(mut self, translation: [f64; 3]) -> Self {
+        self.translation = Some(vec3(translation));
+        self
+    }
 }
 
 /// 从零件列表组装一版快照：实例树按同一路径生成，测量按包围盒与中心生成。
 fn snapshot(digest: &str, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error::Error>> {
+    snapshot_with(version(digest), parts)
+}
+
+fn snapshot_with(
+    version: Version,
+    parts: &[Part],
+) -> Result<Snapshot, Box<dyn std::error::Error>> {
     let instances: Vec<Instance> = parts
         .iter()
         .map(|p| Instance {
@@ -72,11 +93,12 @@ fn snapshot(digest: &str, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error
                 bbox: Some(bbox),
                 centroid: Some(bbox.center()),
                 volume: p.volume,
+                translation: p.translation,
                 rotation: p.rotation,
             }
         })
         .collect();
-    Ok(Snapshot::new(version(digest), &instances, &measured)?)
+    Ok(Snapshot::new(version, &instances, &measured)?)
 }
 
 /// 总装下面一块带螺钉和销的板。
@@ -111,7 +133,7 @@ fn added_and_removed_instances_are_reported_with_both_versions()
     ));
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].kind, ChangeKind::Removed);
     assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1/30");
@@ -136,7 +158,7 @@ fn translation_beyond_tolerance_is_moved() -> Result<(), Box<dyn std::error::Err
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ChangeKind::Moved);
     assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1/20");
@@ -148,7 +170,7 @@ fn translation_beyond_tolerance_is_moved() -> Result<(), Box<dyn std::error::Err
 fn identical_versions_produce_no_changes() -> Result<(), Box<dyn std::error::Error>> {
     let old = snapshot("sha256:old", &base())?;
     let new = snapshot("sha256:new", &base())?;
-    assert!(diff(&old, &new).is_empty());
+    assert!(diff(&old, &new)?.is_empty());
     Ok(())
 }
 
@@ -169,7 +191,7 @@ fn tolerance_hides_submicron_shift() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     let new = snapshot("sha256:new", &parts)?;
-    assert!(diff(&old, &new).is_empty());
+    assert!(diff(&old, &new)?.is_empty());
     Ok(())
 }
 
@@ -184,7 +206,7 @@ fn bbox_size_change_is_shape_changed() -> Result<(), Box<dyn std::error::Error>>
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ChangeKind::ShapeChanged);
     Ok(())
@@ -201,7 +223,7 @@ fn volume_change_at_same_bbox_is_shape_changed() -> Result<(), Box<dyn std::erro
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ChangeKind::ShapeChanged);
     Ok(())
@@ -224,7 +246,7 @@ fn ninety_degree_rotation_is_moved_not_reshaped() -> Result<(), Box<dyn std::err
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ChangeKind::Moved);
     Ok(())
@@ -249,7 +271,7 @@ fn rotation_about_the_part_axis_is_moved() -> Result<(), Box<dyn std::error::Err
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].kind, ChangeKind::Moved);
     Ok(())
@@ -278,7 +300,152 @@ fn rotation_within_tolerance_is_ignored() -> Result<(), Box<dyn std::error::Erro
         Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0).rotated(turn),
     );
     let new = snapshot("sha256:new", &parts)?;
-    assert!(diff(&old, &new).is_empty());
+    assert!(diff(&old, &new)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scaled_identity_rotation_is_not_a_change() -> Result<(), Box<dyn std::error::Error>> {
+    // 带缩放的姿态矩阵：按列归一之后与单位阵相同，夹角必须恰为 0。
+    let scaled = [
+        [0.999, 0.0, 0.0],
+        [0.0, 0.999, 0.0],
+        [0.0, 0.0, 0.999],
+    ];
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).rotated(scaled),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    let new = snapshot("sha256:new", &parts)?;
+    assert!(diff(&old, &new)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn thirty_degree_rotation_reshaping_the_bbox_is_moved() -> Result<(), Box<dyn std::error::Error>> {
+    // 长条绕 z 转 30°：世界包围盒的边长变了，但体积不变，这是转向而不是外形变化。
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let angle: f64 = std::f64::consts::PI / 6.0;
+    let turn = [
+        [angle.cos(), -angle.sin(), 0.0],
+        [angle.sin(), angle.cos(), 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0).rotated(identity),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1/30",
+        Part::new("1/30", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0).rotated(turn),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Moved);
+    Ok(())
+}
+
+#[test]
+fn thirty_degree_rotation_with_new_ids_is_suspected() -> Result<(), Box<dyn std::error::Error>> {
+    // 同样的转向再换了实例编号：包围盒边长对不上也不能否定指纹，体积一致即为疑似。
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let angle: f64 = std::f64::consts::PI / 6.0;
+    let turn = [
+        [angle.cos(), -angle.sin(), 0.0],
+        [angle.sin(), angle.cos(), 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let old = snapshot(
+        "sha256:old",
+        &[Part::new(
+            "1/20",
+            "销",
+            [46.0, 30.0, 0.0],
+            [62.0, 38.0, 30.0],
+            400.0,
+        )
+        .rotated(identity)],
+    )?;
+    let new = snapshot(
+        "sha256:new",
+        &[Part::new(
+            "1/40",
+            "销",
+            [50.0, 29.0, 0.0],
+            [52.0, 51.0, 30.0],
+            400.0,
+        )
+        .rotated(turn)],
+    )?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Suspected);
+    Ok(())
+}
+
+#[test]
+fn assembly_children_moving_do_not_shape_change_the_ancestors()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 父实例的包围盒与体积按 descendants 汇总，子件一动它们就变；父实例只报姿态变化。
+    let old = snapshot("sha256:old", &base())?;
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/20",
+        Part::new("1/20", "螺钉", [30.0, 5.0, 0.0], [40.0, 15.0, 25.0], 50.0),
+    );
+    // 父实例 1 的汇总量随之改变。
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [110.0, 60.0, 25.0], 1050.0),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::Moved);
+    assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1/20");
+    Ok(())
+}
+
+#[test]
+fn placement_translation_is_used_for_movement() -> Result<(), Box<dyn std::error::Error>> {
+    // 包围盒中心按 descendants 汇总会随子件移动，实例自己的位姿平移没有变就不算移位。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1/10",
+        Part::new("1/10", "板", [0.0; 3], [100.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1/10",
+        Part::new("1/10", "板", [0.0; 3], [110.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+    // 板的形状（体积）变了，仍报外形变化；但位姿平移相同，不报移位。
+    let changes = diff(&old, &new)?;
+    assert!(changes.iter().all(|c| c.kind != ChangeKind::Moved));
+    Ok(())
+}
+
+#[test]
+fn different_engine_versions_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let old = snapshot_with(other_engine("sha256:old"), &base())?;
+    let new = snapshot_with(version("sha256:new"), &base())?;
+    assert!(diff(&old, &new).is_err());
     Ok(())
 }
 
@@ -303,7 +470,7 @@ fn same_part_at_the_same_path_swapping_positions_is_moved() -> Result<(), Box<dy
     );
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(
         changes.iter().map(|c| c.kind).collect::<Vec<_>>(),
         vec![ChangeKind::Moved, ChangeKind::Moved]
@@ -312,8 +479,8 @@ fn same_part_at_the_same_path_swapping_positions_is_moved() -> Result<(), Box<dy
 }
 
 #[test]
-fn swapping_identical_parts_under_new_ids_is_suspected() -> Result<(), Box<dyn std::error::Error>> {
-    // 两件同款螺钉互换位置且编号全变，新旧路径无一对应：按位置就近配对，两条都是疑似。
+fn renumbered_parts_staying_in_place_are_suspected() -> Result<(), Box<dyn std::error::Error>> {
+    // 两件同款螺钉原地换了编号，新旧路径无一对应：按位置就近配对，两条都是疑似。
     let part = |path, min: [f64; 3], max: [f64; 3]| Part::new(path, "螺钉", min, max, 50.0);
     let old = snapshot(
         "sha256:old",
@@ -330,7 +497,7 @@ fn swapping_identical_parts_under_new_ids_is_suspected() -> Result<(), Box<dyn s
         ],
     )?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 2);
     assert!(changes.iter().all(|c| c.kind == ChangeKind::Suspected));
     // 就近配对：原地换了编号的那两件配上，1/20 ↔ 1/50，1/30 ↔ 1/40。
@@ -348,27 +515,23 @@ fn swapping_identical_parts_under_new_ids_is_suspected() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn fingerprint_pairs_by_nearest_position_not_by_path_order()
--> Result<(), Box<dyn std::error::Error>> {
-    // 两件同款螺钉编号全变，若按路径顺序会配成 1/20↔1/40（横跨整个零件）。
-    // 按位置贪心配对，1/20 与离它最近的 1/50 配上，1/30 与 1/40 配上。
-    let part = |path, min: [f64; 3], max: [f64; 3]| Part::new(path, "螺钉", min, max, 50.0);
-    let old = snapshot(
-        "sha256:old",
-        &[
-            part("1/20", [0.0, 0.0, 0.0], [10.0, 10.0, 25.0]),
-            part("1/30", [80.0, 0.0, 0.0], [90.0, 10.0, 25.0]),
-        ],
-    )?;
-    let new = snapshot(
-        "sha256:new",
-        &[
-            part("1/40", [82.0, 0.0, 0.0], [92.0, 10.0, 25.0]),
-            part("1/50", [2.0, 0.0, 0.0], [12.0, 10.0, 25.0]),
-        ],
-    )?;
+fn fingerprint_pairs_globally_nearest_first() -> Result<(), Box<dyn std::error::Error>> {
+    // 旧 1/20@x0、1/30@x10；新 1/40@x9、1/50@x-12。
+    // 按旧路径逐条就近，1/20 会先抢走离它最近的 1/40，把 1/30 留给 1/50；
+    // 全局按 (距离, 旧路径, 新路径) 排序则先配 1/30↔1/40（距离 1），再配 1/20↔1/50（距离 12）。
+    let part = |path, x: f64| {
+        Part::new(
+            path,
+            "螺钉",
+            [x, 0.0, 0.0],
+            [x + 10.0, 10.0, 25.0],
+            50.0,
+        )
+    };
+    let old = snapshot("sha256:old", &[part("1/20", 0.0), part("1/30", 10.0)])?;
+    let new = snapshot("sha256:new", &[part("1/40", 9.0), part("1/50", -12.0)])?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 2);
     assert!(changes.iter().all(|c| c.kind == ChangeKind::Suspected));
     assert_eq!(
@@ -385,7 +548,7 @@ fn fingerprint_pairs_by_nearest_position_not_by_path_order()
 }
 
 #[test]
-fn renamed_part_with_the_same_shape_is_suspected() -> Result<(), Box<dyn std::error::Error>> {
+fn renumbered_part_with_the_same_shape_is_suspected() -> Result<(), Box<dyn std::error::Error>> {
     let mut parts = base();
     replace(
         &mut parts,
@@ -395,7 +558,7 @@ fn renamed_part_with_the_same_shape_is_suspected() -> Result<(), Box<dyn std::er
     let old = snapshot("sha256:old", &base())?;
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(changes.len(), 1);
     let change = &changes[0];
     assert_eq!(change.kind, ChangeKind::Suspected);
@@ -427,7 +590,7 @@ fn same_name_different_shape_is_not_a_fingerprint_match() -> Result<(), Box<dyn 
             60.0,
         )],
     )?;
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     assert_eq!(
         changes.iter().map(|c| c.kind).collect::<Vec<_>>(),
         vec![ChangeKind::Removed, ChangeKind::Added]
@@ -454,7 +617,7 @@ fn changes_are_sorted_by_path() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let new = snapshot("sha256:new", &parts)?;
 
-    let changes = diff(&old, &new);
+    let changes = diff(&old, &new)?;
     let ordered: Vec<(ChangeKind, &str)> = changes
         .iter()
         .map(|c| {
@@ -553,20 +716,40 @@ fn read_occurrence_properties_reads_world_rotation() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn read_occurrence_properties_tolerates_missing_fields() -> Result<(), Box<dyn std::error::Error>> {
-    // 0.58 之前的输出没有 volume_mm3；没有几何体时 total.bbox 与质心为 null。
-    let output = json!({
+fn read_occurrence_properties_reads_world_translation() -> Result<(), Box<dyn std::error::Error>> {
+    let output = json!([{
         "occurrence": 20,
         "path": [1, 20],
+        "placement": {
+            "world": {
+                "position": [10.0, 5.0, 0.0],
+                "axis": [0.0, 0.0, 1.0],
+                "angle_deg": 90.0,
+                "matrix": [[0.0, -1.0, 0.0, 10.0], [1.0, 0.0, 0.0, 5.0], [0.0, 0.0, 1.0, 0.0]]
+            }
+        }
+    }]);
+    let parsed = read_occurrence_properties(output.to_string().as_bytes())?;
+    assert_eq!(
+        parsed[0].translation,
+        Some(Vec3::new(10.0, 5.0, 0.0)),
+        "平移取 matrix 最后一列"
+    );
+    Ok(())
+}
+
+#[test]
+fn read_occurrence_properties_requires_a_path() -> Result<(), Box<dyn std::error::Error>> {
+    // 没有几何体时 total 各字段为 null；path 是实例身份，缺失即输出错误，不退化成 occurrence 编号。
+    let output = json!({
+        "occurrence": 20,
         "total": {
+            "volume_mm3": 0.0,
             "center_of_mass": null,
             "bbox": null
         }
     });
-    let parsed = read_occurrence_properties(output.to_string().as_bytes())?;
-    assert_eq!(parsed[0].bbox, None);
-    assert_eq!(parsed[0].centroid, None);
-    assert_eq!(parsed[0].volume, None);
+    assert!(read_occurrence_properties(output.to_string().as_bytes()).is_err());
     Ok(())
 }
 
@@ -591,6 +774,7 @@ fn snapshot_requires_a_measurement_per_instance() -> Result<(), Box<dyn std::err
         bbox: None,
         centroid: None,
         volume: None,
+        translation: None,
         rotation: None,
     }];
     assert!(Snapshot::new(version("sha256:old"), &instances, &measured).is_err());
