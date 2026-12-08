@@ -309,7 +309,11 @@ function Live() {
   useEffect(() => {
     const restore = () => setSelected(selectedProjectId());
     window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
+    window.addEventListener("hashchange", restore);
+    return () => {
+      window.removeEventListener("popstate", restore);
+      window.removeEventListener("hashchange", restore);
+    };
   }, []);
   const [opening, setOpening] = useState(false);
 

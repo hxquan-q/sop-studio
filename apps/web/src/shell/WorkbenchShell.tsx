@@ -6,7 +6,7 @@ import { useIsNarrow } from "@/hooks/use-mobile";
 import { ChatPanel } from "../chat/ChatPanel";
 import type { Workspace } from "../chat/labels";
 import { useChatSettings, usableModels } from "../chat/useChatSettings";
-import { navigate, routeHref, type Route } from "../lib/route";
+import { navigate, navigateProjectRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
@@ -156,8 +156,11 @@ export function WorkbenchShell({ project, chat, children }: {
                   settings={settings} projectNames={names} visible={showAgent}
                   onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
                   onNavigateReference={(request, current) => {
+                    if (!ws || ws.projectId !== request.projectId ||
+                        (selectedProjectId() ?? ws.projectId) !== request.projectId) return;
                     requestReference(request, current);
-                    openRoute(request.destination);
+                    revealWorkspace();
+                    navigateProjectRoute(request.projectId, request.destination);
                   }} />
               </div>
             </ResizablePanel>
