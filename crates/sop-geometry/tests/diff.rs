@@ -314,13 +314,17 @@ fn rotation_within_tolerance_is_ignored() -> Result<(), Box<dyn std::error::Erro
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0).rotated(identity),
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0)
+            .placed([46.0, 30.0, 0.0])
+            .rotated(identity),
     );
     let old = snapshot("sha256:old", &parts)?;
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0).rotated(turn),
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [54.0, 38.0, 30.0], 400.0)
+            .placed([46.0, 30.0, 0.0])
+            .rotated(turn),
     );
     let new = snapshot("sha256:new", &parts)?;
     assert!(diff(&old, &new)?.is_empty());
@@ -335,7 +339,9 @@ fn scaled_identity_rotation_is_not_a_change() -> Result<(), Box<dyn std::error::
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).rotated(scaled),
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0])
+            .rotated(scaled),
     );
     let old = snapshot("sha256:old", &parts)?;
     let new = snapshot("sha256:new", &parts)?;
@@ -357,13 +363,17 @@ fn thirty_degree_rotation_reshaping_the_bbox_is_moved() -> Result<(), Box<dyn st
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0).rotated(identity),
+        Part::new("1/30", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0)
+            .placed([46.0, 30.0, 0.0])
+            .rotated(identity),
     );
     let old = snapshot("sha256:old", &parts)?;
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0).rotated(turn),
+        Part::new("1/30", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0)
+            .placed([46.0, 30.0, 0.0])
+            .rotated(turn),
     );
     let new = snapshot("sha256:new", &parts)?;
 
@@ -385,11 +395,19 @@ fn thirty_degree_rotation_with_new_ids_is_suspected() -> Result<(), Box<dyn std:
     ];
     let old = snapshot(
         "sha256:old",
-        &[Part::new("1/20", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0).rotated(identity)],
+        &[
+            Part::new("1/20", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0)
+                .placed([46.0, 30.0, 0.0])
+                .rotated(identity),
+        ],
     )?;
     let new = snapshot(
         "sha256:new",
-        &[Part::new("1/40", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0).rotated(turn)],
+        &[
+            Part::new("1/40", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0)
+                .placed([46.0, 30.0, 0.0])
+                .rotated(turn),
+        ],
     )?;
 
     let changes = diff(&old, &new)?;
@@ -426,7 +444,7 @@ fn assembly_children_moving_do_not_shape_change_the_ancestors()
 
 #[test]
 fn placement_translation_is_used_for_movement() -> Result<(), Box<dyn std::error::Error>> {
-    // 板自己不动，但它的 placement 平移变了：只报移位，不报外形变化。
+    // 板整体平移 30 mm，placement 平移随之改变：只报移位，不报外形变化。
     let mut parts = base();
     replace(
         &mut parts,
@@ -592,10 +610,46 @@ fn mirroring_on_one_side_is_shape_changed_and_never_fingerprinted()
 }
 
 #[test]
+fn mirroring_an_assembly_is_shape_changed() -> Result<(), Box<dyn std::error::Error>> {
+    // 装配实例只看姿态，镜像例外：翻转后是另一只手的件，报外形变化而不是移位。
+    let mut parts = base();
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 20.0], 1000.0).placed([0.0, 0.0, 0.0]),
+    );
+    let old = snapshot("sha256:old", &parts)?;
+    replace(
+        &mut parts,
+        "1",
+        Part::new("1", "总装", [0.0; 3], [100.0, 60.0, 20.0], 1000.0)
+            .placed([0.0, 0.0, 0.0])
+            .rotated(mirrored()),
+    );
+    let new = snapshot("sha256:new", &parts)?;
+
+    let changes = diff(&old, &new)?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, ChangeKind::ShapeChanged);
+    assert_eq!(changes[0].old.as_ref().ok_or("缺少旧项")?.path, "1");
+    Ok(())
+}
+
+#[test]
 fn empty_instances_do_not_fingerprint_pair() -> Result<(), Box<dyn std::error::Error>> {
-    // 两个没有几何体的实例（体积 0、没有包围盒）不能靠指纹互相配对。
-    let old = snapshot("sha256:old", &[Part::empty("1/20", "占位")])?;
-    let new = snapshot("sha256:new", &[Part::empty("1/40", "占位")])?;
+    // 两个没有几何体的实例（体积 0、没有包围盒）不能靠指纹互相配对；两版转角超过容差时
+    // 指纹只比体积，这里也不能因此配上。
+    let quarter = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let old = snapshot(
+        "sha256:old",
+        &[Part::empty("1/20", "占位").placed([0.0, 0.0, 0.0])],
+    )?;
+    let new = snapshot(
+        "sha256:new",
+        &[Part::empty("1/40", "占位")
+            .placed([0.0, 0.0, 0.0])
+            .rotated(quarter)],
+    )?;
     assert_eq!(
         diff(&old, &new)?.iter().map(|c| c.kind).collect::<Vec<_>>(),
         vec![ChangeKind::Removed, ChangeKind::Added]
@@ -615,6 +669,21 @@ fn placement_on_one_side_only_is_rejected() -> Result<(), Box<dyn std::error::Er
     );
     let new = snapshot("sha256:new", &parts)?;
     assert!(diff(&old, &new).is_err());
+    Ok(())
+}
+
+#[test]
+fn half_a_placement_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    // 平移与旋转出自同一个矩阵，只有其中之一是测量错误，即使两侧缺得一样。
+    let pin = Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0);
+    let only_rotation = pin.clone().rotated(IDENTITY);
+    let mut only_translation = pin;
+    only_translation.translation = Some(vec3([50.0, 30.0, 0.0]));
+    for half in [only_rotation, only_translation] {
+        let old = snapshot("sha256:old", std::slice::from_ref(&half))?;
+        let new = snapshot("sha256:new", std::slice::from_ref(&half))?;
+        assert!(diff(&old, &new).is_err());
+    }
     Ok(())
 }
 

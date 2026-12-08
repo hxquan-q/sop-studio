@@ -2,7 +2,8 @@
 //! 纯函数，输入是实例树与逐实例属性测量，不读取或启动 SolidCraft。
 //!
 //! 装配实例（有子实例的）只看 placement 姿态，不比较外形：`total` 按 `descendants: true`
-//! 汇总了子件，装配自己直属几何体的变化检测不到，本版不处理。
+//! 汇总了子件，装配自己直属几何体的变化检测不到，本版不处理。镜像例外：placement 翻转后
+//! 左右件不同，装配实例同样报外形变化。
 //!
 //! 快照要求两版出自同一引擎版本。SolidCraft 升级后旧 STEP 必须用新引擎重新测量，不能直接
 //! 拿旧快照比较；重新测量由接入层负责。
@@ -16,7 +17,7 @@ use crate::math::{Vec3, finite};
 use crate::query::Aabb;
 use crate::tree::Instance;
 
-/// 位置判定容差：包围盒中心或质心的平移，mm。
+/// 位置判定容差：包围盒中心、质心或 placement 的平移，mm。
 pub const POSITION_TOL: f64 = 1e-3;
 /// 包围盒各轴尺寸的判定容差，mm。
 pub const SIZE_TOL: f64 = 1e-3;
@@ -86,7 +87,8 @@ pub enum ChangeKind {
     /// 同一路径，实例在世界坐标里换了位置或朝向，超出容差：有 placement 时按它的平移与转角判断，
     /// 没有 placement 的叶子实例才退回包围盒中心、质心与边长排列。
     Moved,
-    /// 同一路径，零件名、外形或镜像关系变了，或放置没变而质心偏了；与移位同时发生时记为外形变化。
+    /// 同一路径，零件名、外形或镜像关系变了，或放置没变而质心偏了。零件名、体积或镜像关系的变化
+    /// 与移位同时发生时仍记为外形变化；包围盒尺寸与质心只在没有移位和转向时才用来判外形。
     ShapeChanged,
     /// 路径对不上，但同名且包围盒尺寸、体积一致，疑似改名或换了实例编号。
     Suspected,
@@ -295,11 +297,18 @@ fn placed(facts: &InstanceFacts) -> bool {
 
 /// 同一路径的实例发生了什么变化。
 ///
-/// 两侧 placement 必须同时有或同时没有；同一引擎版本下正常不会出现不一致，出现即视为测量错误。
+/// 平移与旋转出自同一个 `placement.world.matrix`，任一侧只有其中之一即为测量错误；两侧 placement
+/// 也必须同时有或同时没有。同一引擎版本下正常不会出现这两种情况。
 fn kind_of(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind>, GeometryError> {
-    if old.translation.is_some() != new.translation.is_some()
-        || old.rotation.is_some() != new.rotation.is_some()
-    {
+    for side in [old, new] {
+        if side.translation.is_some() != side.rotation.is_some() {
+            return Err(GeometryError::Invalid(format!(
+                "实例 {} 的 placement 只有平移或只有旋转",
+                side.path
+            )));
+        }
+    }
+    if placed(old) != placed(new) {
         return Err(GeometryError::Invalid(format!(
             "实例 {} 的 placement 两侧不一致：一侧有、一侧没有",
             old.path
@@ -309,7 +318,8 @@ fn kind_of(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind
         return Ok(Some(ChangeKind::ShapeChanged));
     }
     if old.has_children || new.has_children {
-        // 装配实例的汇总量随子件变化，只看自己的 placement 姿态。
+        // 装配实例的汇总量随子件变化，只看自己的 placement 姿态。镜像例外：左右件外形不同，
+        // 上面已按外形变化报出。
         return Ok(pose_changed(old, new)?.then_some(ChangeKind::Moved));
     }
     leaf_kind(old, new)
