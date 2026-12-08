@@ -235,6 +235,11 @@ pub fn finished_sop_layout(path: &Path, layouts: &[Layout]) -> Option<String> {
     }
 }
 
+/// 扫描会不会列出 `rel` 这个路径。
+pub(crate) fn listed(root: &Path, rel: &str) -> Result<bool> {
+    Ok(list(root)?.0.iter().any(|e| e.rel == rel))
+}
+
 /// 广度优先列出文件，浅层的先列，超出层数或条目数时停下并标出没列全。
 fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
     let mut out = Vec::new();

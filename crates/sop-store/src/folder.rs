@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 use sop_model::{Actor, FileRole, Project, ProjectPatch, Revision, StoredFile};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::create::{product_label, source_path};
 use crate::error::{Result, StoreError, io_at};
+use crate::scan::listed;
 use crate::store::{Store, folder_key, from_json, safe_rel, save_page, save_project, to_json};
 
 /// Studio 写出修订工作簿的子文件夹。
@@ -149,7 +150,7 @@ impl Store {
         Ok(project)
     }
 
-    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在。
+    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时路径要和扫描列出的一字不差。
     pub fn assign_file_role(
         &mut self,
         id: &str,
@@ -158,10 +159,12 @@ impl Store {
         role: Option<FileRole>,
     ) -> Result<()> {
         let folder = self.project_folder(id)?;
-        let rel = folder_rel(path)?;
+        folder_rel(path)?;
         match role {
             Some(role) => {
-                if !folder.join(rel).is_file() {
+                // 别的写法（大小写不同、`a/./b`）在 Windows 上也指到这份文件，但扫描按列出的
+                // 路径对指认，那样的指认永远不生效。
+                if !folder.is_dir() || !listed(&folder, path)? {
                     return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
                 }
                 self.db.execute(
@@ -287,14 +290,22 @@ pub fn place_files(folder: &Path, files: &[Incoming], take: bool) -> Result<()> 
     for (file, dest) in todo {
         let parent = dest.parent().unwrap_or(folder);
         fs::create_dir_all(parent).map_err(io_at(parent))?;
-        if take {
-            fs::rename(&file.path, &dest).map_err(io_at(&dest))?;
+        // 检查之后才出现的同名文件也不覆盖：Windows 上的改名会覆盖已有文件。
+        let placed = if take {
+            TempPath::try_from_path(&file.path)
+                .and_then(|staged| staged.persist_noclobber(&dest).map_err(|e| e.error))
         } else {
             let tmp = NamedTempFile::new_in(parent).map_err(io_at(parent))?;
             fs::copy(&file.path, tmp.path()).map_err(io_at(&file.path))?;
-            tmp.persist_noclobber(&dest)
-                .map_err(|e| io_at(&dest)(e.error))?;
-        }
+            tmp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
+        };
+        placed.map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                StoreError::Conflict(format!("项目文件夹里已有「{}」", file.rel))
+            } else {
+                io_at(&dest)(e)
+            }
+        })?;
     }
     Ok(())
 }

@@ -375,6 +375,24 @@ fn files_are_recognized_by_content() -> TestResult {
         store.assign_file_role(&id, &ENGINEER, "../外面.csv", Some(FileRole::Route)),
         Err(StoreError::Invalid(_))
     ));
+    // 只认扫描列出的写法。
+    fs::create_dir(folder.join("子"))?;
+    fs::write(folder.join("子").join("附注.txt"), "随资料附的说明")?;
+    for unlisted in [
+        "子/./附注.txt",
+        "子//附注.txt",
+        "子/附注.TXT",
+        "子/附注.txt/",
+    ] {
+        assert!(
+            matches!(
+                store.assign_file_role(&id, &ENGINEER, unlisted, Some(FileRole::Route)),
+                Err(StoreError::NotFound(_))
+            ),
+            "{unlisted}"
+        );
+    }
+    fs::remove_dir_all(folder.join("子"))?;
 
     // 再放一份 BOM：多份的列出来。
     fs::write(
