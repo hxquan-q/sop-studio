@@ -224,3 +224,113 @@ async fn step_failure_has_the_same_sanitized_diagnostic_in_rest_folder_and_mcp()
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "需要固定版本的本机 SolidCraft 和已核对的公开双圆柱 STEP"]
+async fn explicit_retry_rebuilds_invalid_cache_from_existing_public_step() -> Result {
+    use std::path::PathBuf;
+
+    let dir = TempDir::new()?;
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    )
+    .canonicalize()?;
+    let engine = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?)
+        .canonicalize()?;
+    let fingerprint = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
+    assert_eq!(sop_ingest::file_sha256(&step)?, fingerprint);
+    assert_eq!(sop_ingest::SolidCraft::new(&engine).version()?, "0.53.0");
+    fs::write(
+        dir.path().join("actual-executable"),
+        format!("{}\n", engine.display()),
+    )?;
+    let rig = Rig::open(
+        &dir,
+        r#"#!/bin/sh
+set -eu
+here=${0%/*}
+IFS= read -r native < "$here/actual-executable"
+if [ "$1" = --version ]; then exec "$native" "$@"; fi
+printf '%s\n' run >> "$here/invocations"
+if [ -f "$here/engine-recovered" ]; then exec "$native" "$@"; fi
+cat >/dev/null
+exit 7
+"#,
+        &fs::read(&step)?,
+    )
+    .await?;
+    let store = Store::open(dir.path().join("db"))?;
+    let cache = store.solidcraft_cache().join("0.53.0");
+    fs::create_dir_all(&cache)?;
+    let cache = cache.join(format!("{fingerprint}.json"));
+    fs::write(&cache, b"{}")?;
+    let input = dir.path().join("project");
+    let original = || -> Result<Vec<(String, String)>> {
+        ["assembly.step", "bom.xlsx", "route.csv"]
+            .into_iter()
+            .map(|file| Ok((file.to_owned(), sop_ingest::file_sha256(&input.join(file))?)))
+            .collect()
+    };
+    let original_fingerprints = original()?;
+    let attempts = || {
+        fs::read_to_string(dir.path().join("invocations"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let initial = rig.folder().await?;
+    let initial_job = initial["import"]["jobId"].as_str().ok_or("initial job")?;
+    let failed = rig.finish(initial_job).await?;
+    assert_eq!(failed["state"]["diagnostic"]["code"], "invalidCache");
+    assert_eq!(attempts(), 0);
+    assert_eq!(
+        rig.folder().await?["import"]["diagnostic"]["code"],
+        "invalidCache"
+    );
+    assert_eq!(attempts(), 0, "后台读取不应自动修缓存");
+    let folder_import = format!("/api/projects/{}/folder/import", rig.id);
+    let retry = || request(&rig.app, Method::POST, &folder_import, None, None);
+    let (status, started) = retry().await?;
+    assert_eq!(status, StatusCode::OK);
+    let first_retry = started["import"]["jobId"]
+        .as_str()
+        .ok_or("explicit retry job")?;
+    assert_ne!(initial_job, first_retry);
+    assert_eq!(
+        rig.finish(first_retry).await?["state"]["diagnostic"]["code"],
+        "engineExited"
+    );
+    assert_eq!(attempts(), 1);
+    assert_eq!(fs::read(&cache)?, b"{}", "失败不删除旧缓存或写进空结果");
+    assert!(store.project(&rig.id)?.route.is_empty());
+    assert!(store.pages(&rig.id)?.is_empty());
+    assert!(store.ingest_record(&rig.id).is_err(), "不能把失败当已导入");
+
+    fs::write(dir.path().join("engine-recovered"), [])?;
+    let (status, started) = retry().await?;
+    assert_eq!(status, StatusCode::OK);
+    let recovered_job = started["import"]["jobId"].as_str().ok_or("recovered job")?;
+    assert_ne!(first_retry, recovered_job);
+    assert_eq!(rig.finish(recovered_job).await?["state"]["kind"], "done");
+    assert_eq!(rig.folder().await?["import"]["kind"], "imported");
+    assert_eq!(rig.mcp_files().await?["import"]["kind"], "imported");
+    assert_eq!(attempts(), 2, "只运行两次显式重试的装配解析");
+    assert_eq!(original()?, original_fingerprints);
+    let occurrences = sop_ingest::read_occurrences(&fs::read(&cache)?)?;
+    assert_eq!(occurrences.len(), 3, "一层装配与两个子件");
+    let mut parts: Vec<&str> = occurrences
+        .iter()
+        .filter(|part| !part.bodies.is_empty())
+        .map(|part| part.occurrence_id.as_str())
+        .collect();
+    parts.sort_unstable();
+    assert_eq!(parts, ["2/4", "2/5"]);
+    assert_eq!(store.ingest_record(&rig.id)?.sources.len(), 3);
+    assert_eq!(store.pages(&rig.id)?.len(), 2);
+    let (archived_path, source) = store.step_source(&rig.id)?;
+    assert_eq!(source.sha256, fingerprint);
+    assert_eq!(fs::read(archived_path)?, fs::read(step)?);
+    assert_eq!(retry().await?.0, StatusCode::CONFLICT);
+    assert_eq!(attempts(), 2);
+    Ok(())
+}

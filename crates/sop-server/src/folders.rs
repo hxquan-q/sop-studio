@@ -370,6 +370,7 @@ async fn auto_import(
         stamp,
         selection,
         omit_reference: review,
+        retry_invalid_step_cache: explicit,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {

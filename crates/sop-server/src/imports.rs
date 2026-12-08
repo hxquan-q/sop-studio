@@ -112,7 +112,7 @@ impl ImportFailure {
             ),
             InvalidCache => (
                 "读取 STEP 装配时发现本机实例树缓存无法使用。",
-                "先检查本机缓存，再重试当前原件；这不表示 STEP 原件已损坏。",
+                "显式重试可为当前原件重建缓存，无需重新上传。这不表示 STEP 原件已损坏。",
             ),
             LocalIo => (
                 "读取 STEP 装配时无法读取原件、缓存或本机实例树结果。",
@@ -206,6 +206,7 @@ pub(crate) struct ImportInputs {
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
     pub(crate) omit_reference: Option<ReferenceReview>,
+    pub(crate) retry_invalid_step_cache: bool,
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
@@ -395,9 +396,12 @@ fn run(
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
             stage("读取 STEP 装配");
-            solidcraft
-                .assembly_cancellable(&step.path, cache, cancel)
-                .map_err(ImportFailure::step)?
+            let result = if form.retry_invalid_step_cache {
+                solidcraft.retry_assembly_cancellable(&step.path, cache, cancel)
+            } else {
+                solidcraft.assembly_cancellable(&step.path, cache, cancel)
+            };
+            result.map_err(ImportFailure::step)?
         }
         Geometry::Assembly(file) => {
             std::fs::read(&file.path).map_err(|e| format!("读取实例清单失败：{e}"))?

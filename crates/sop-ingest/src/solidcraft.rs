@@ -293,6 +293,26 @@ impl SolidCraft {
         cache_dir: &Path,
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, IngestError> {
+        self.read_assembly(step, cache_dir, cancel, false)
+    }
+
+    /// 工程师明确重试：重新计算同一引擎版本和原件摘要下不可用的缓存。失败不删旧缓存。
+    pub fn retry_assembly_cancellable(
+        &self,
+        step: &Path,
+        cache_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, IngestError> {
+        self.read_assembly(step, cache_dir, cancel, true)
+    }
+
+    fn read_assembly(
+        &self,
+        step: &Path,
+        cache_dir: &Path,
+        cancel: &CancelToken,
+        repair_invalid: bool,
+    ) -> Result<Vec<u8>, IngestError> {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
@@ -307,15 +327,13 @@ impl SolidCraft {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        match fs::read(&cached) {
-            Ok(bytes) => {
-                crate::read_occurrences(&bytes)
-                    .map_err(|_| assembly_error(StepImportCode::InvalidCache))?;
-                return Ok(bytes);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let replacing_invalid = match fs::read(&cached) {
+            Ok(bytes) if crate::read_occurrences(&bytes).is_ok() => return Ok(bytes),
+            Ok(_) if repair_invalid => true,
+            Ok(_) => return Err(assembly_error(StepImportCode::InvalidCache)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(io_err(&cached, e)),
-        }
+        };
         fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(
@@ -341,7 +359,17 @@ impl SolidCraft {
             let _ = fs::remove_file(&tmp);
             return Err(IngestError::Cancelled);
         }
-        fs::rename(&tmp, &cached).map_err(|e| io_err(&cached, e))?;
+        if replacing_invalid
+            && let Ok(already_recovered) = fs::read(&cached)
+            && crate::read_occurrences(&already_recovered).is_ok()
+        {
+            let _ = fs::remove_file(&tmp);
+            return Ok(already_recovered);
+        }
+        if let Err(error) = fs::rename(&tmp, &cached) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(&cached, error));
+        }
         Ok(bytes)
     }
 
