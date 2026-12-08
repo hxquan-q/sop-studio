@@ -101,7 +101,7 @@ pub(crate) struct ImportInputs {
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
-    pub(crate) sop: Option<PathBuf>,
+    pub(crate) sop: Option<Upload>,
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
 }
@@ -124,7 +124,11 @@ pub(crate) async fn start(
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),
     };
 
-    let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
+    let names: Vec<_> = [&new.route, &new.bom, geometry.upload()]
+        .into_iter()
+        .chain(new.sop.as_ref())
+        .map(|u| u.name.clone())
+        .collect();
     let (id, stamp, jobs) = (
         new.meta.id.clone(),
         new.stamp.clone(),
@@ -135,7 +139,8 @@ pub(crate) async fn start(
     let selection = new.selection.clone();
     // 检查和登记作业在同一把存储锁内，同一项目不会同时起两件导入。
     let (job, cache, fresh) = with_store(state, move |s| {
-        s.check_import(&id, &names.each_ref().map(String::as_str))?;
+        let source_names: Vec<_> = names.iter().map(String::as_str).collect();
+        s.check_import(&id, &source_names)?;
         if !selection.is_current(s, &id)? {
             return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
         }
@@ -246,13 +251,16 @@ fn run(
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())
     };
     // 读装配要十几分钟，期间文件夹里的原件可能被换掉：先复制一份，解析和归档都用副本，
-    // 归档才和读出的数据对得上。
+    // 可选成品 SOP 也在此时复制，后面只用这份副本识别版式。
     stage("复制原件");
     let staged = tempfile::Builder::new()
         .prefix("sop-import-")
         .tempdir()
         .map_err(|e| format!("建暂存目录失败：{e}"))?;
-    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
+    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()]
+        .into_iter()
+        .chain(form.sop.as_mut())
+    {
         stage_copy(upload, staged.path())?;
     }
     // 出错说明里的副本位置换回原件在项目文件夹里的相对路径。
@@ -285,7 +293,7 @@ fn run(
                 .library_or_empty()
                 .map_err(|e| e.to_string())?
                 .layouts;
-            finished_sop_layout(sop, &layouts)
+            finished_sop_layout(&sop.path, &layouts)
         }
         None => None,
     };
