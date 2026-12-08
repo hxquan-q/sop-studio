@@ -348,3 +348,49 @@ it("上传放入文件不算归档：查询丢失、导入失败、工程师重�
   expect(posts()).toHaveLength(2);
   expect(await screen.findByRole("link", { name: "进入工序" })).toBeVisible();
 });
+
+
+it("资料工作台可直接停止导入、处理停止失败并用原资料重新导入", async () => {
+  const fetch = serve({ initiallyImported: false });
+  const fallback = fetch.getMockImplementation()!;
+  let status: FolderState["import"] = { kind: "running", jobId: "import-7", stage: "读取 STEP 装配" };
+  let requests = 0;
+  let finishStop!: (result: Response) => void;
+  const stopping = new Promise<Response>((resolve) => { finishStop = resolve; });
+  fetch.mockImplementation(async (url, init) => {
+    if (url === "/api/projects/project/folder") return Response.json({ ...folderSnapshot(false), import: status });
+    if (url === "/api/imports/import-7" && init?.method === "DELETE") {
+      requests += 1;
+      if (requests === 1) return Response.json({ error: "暂时无法停止" }, { status: 503 });
+      return stopping;
+    }
+    if (url === "/api/projects/project/folder/import" && init?.method === "POST") {
+      status = { kind: "running", jobId: "import-8", stage: "重新读取 STEP 装配" };
+      return Response.json({ ...folderSnapshot(false), import: status });
+    }
+    return fallback(url, init);
+  });
+  render(<App />);
+  const sources = await screen.findByRole("region", { name: "受控原件" });
+  const stop = await within(sources).findByRole("button", { name: "停止导入" });
+  fireEvent.click(stop);
+  expect(await within(sources).findByText("暂时无法停止")).toBeVisible();
+  const again = within(sources).getByRole("button", { name: "停止导入" });
+  again.focus();
+  fireEvent.click(again);
+  const pending = within(sources).getByRole("button", { name: "正在停止…" });
+  expect(pending).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(pending);
+  expect(requests).toBe(2);
+
+  status = { kind: "failed", reason: "已手动取消" };
+  finishStop(Response.json({ id: "import-7", projectId: project.id, state: { kind: "cancelled" } }));
+  const cancelled = await within(sources).findByText("导入已取消");
+  expect(cancelled).toBeVisible();
+  expect(cancelled.closest('[tabindex="-1"]')).toHaveFocus();
+  expect(screen.queryByText("导入失败")).not.toBeInTheDocument();
+  fireEvent.click(within(sources).getByRole("button", { name: "重新导入" }));
+  expect(await within(sources).findByText("重新读取 STEP 装配")).toBeVisible();
+  expect(fetch).toHaveBeenCalledWith("/api/projects/project/folder/import", expect.objectContaining({ method: "POST" }));
+  expect(fetch).not.toHaveBeenCalledWith("/api/projects/project/folder/files", expect.anything());
+});

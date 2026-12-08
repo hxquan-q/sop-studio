@@ -1,12 +1,15 @@
-import type { MouseEvent } from "react";
-import { CircleAlert, FileWarning, RotateCcw, ScanSearch } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { CircleAlert, FileWarning, RotateCcw, ScanSearch, Square } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { WorkbenchStatus } from "@/components/workbench";
-import { roleLabels } from "@/lib/folder";
+import { ApiError, errorText } from "@/lib/api";
+import { cancelImport } from "@/lib/chat";
+import { importWasCancelled, roleLabels } from "@/lib/folder";
 import type { FolderView } from "../shell/useFolder";
+
 
 export function FolderStatus({ folder }: { folder: FolderView }) {
   const { state, error } = folder;
@@ -16,6 +19,7 @@ export function FolderStatus({ folder }: { folder: FolderView }) {
   if (state.truncated) return <WorkbenchStatus tone="warning">扫描未列全</WorkbenchStatus>;
   const status = state.import;
   if (status.kind === "running") return <WorkbenchStatus tone="info">正在导入</WorkbenchStatus>;
+  if (importWasCancelled(status)) return <WorkbenchStatus>导入已取消</WorkbenchStatus>;
   if (status.kind === "failed") return <WorkbenchStatus tone="danger">导入失败</WorkbenchStatus>;
   if (status.kind === "imported") return status.changed.length
     ? <WorkbenchStatus tone="warning">原件有改动</WorkbenchStatus>
@@ -28,9 +32,61 @@ export type RequestSourceAction = (
   event: MouseEvent<HTMLButtonElement>, action: () => void,
 ) => void;
 
-export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
+function StopImport({ jobId, disabled, reload, requestAction }: {
+  jobId: string;
+  disabled: boolean;
+  reload: () => void;
+  requestAction: RequestSourceAction;
+}) {
+  const alive = useRef(false);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  const sent = useRef(false);
+  const [phase, setPhase] = useState<"idle" | "pending" | "sent">("idle");
+  const [error, setError] = useState("");
+
+  async function stop() {
+    if (sent.current || disabled) return;
+    sent.current = true;
+    setError("");
+    setPhase("pending");
+    try {
+      await cancelImport(jobId);
+      if (!alive.current) return;
+      setPhase("sent");
+      reload();
+    } catch (cause) {
+      if (!alive.current) return;
+      sent.current = false;
+      setPhase("idle");
+      setError(errorText(cause));
+      if (cause instanceof ApiError && cause.status === 409) reload();
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="sm" aria-disabled={disabled || phase !== "idle"}
+        className="aria-disabled:opacity-50"
+        onClick={(event) => {
+          if (!disabled && !sent.current) requestAction(event, () => void stop());
+        }}>
+        {phase !== "idle"
+          ? <Spinner aria-hidden="true" data-icon="inline-start" />
+          : <Square aria-hidden="true" data-icon="inline-start" />}
+        {phase === "pending" ? "正在停止…" : phase === "sent" ? "正在核对停止结果…" : "停止导入"}
+      </Button>
+      {error && <p role="alert" className="min-w-0 wrap-anywhere text-sm text-destructive">{error}</p>}
+    </div>
+  );
+}
+
+export function FolderFeedback({ folder, locked, allowStop, reviewFiles, requestAction }: {
   folder: FolderView;
   locked: boolean;
+  allowStop?: boolean;
   reviewFiles?: ReviewSourceFiles;
   requestAction: RequestSourceAction;
 }) {
@@ -38,6 +94,7 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
   const status = state?.import;
   const available = state && !state.missing;
   const running = status?.kind === "running";
+  const cancelled = importWasCancelled(status);
   const importing = busy && !intake.pending;
   const blocked = available && status?.kind === "waiting" &&
     (status.duplicated.length > 0 || status.ambiguous.length > 0);
@@ -81,10 +138,12 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
           </Alert>
         ) : showImportFailure ? (
           <div key="import-failure" className="flex min-w-0 flex-col gap-2 @min-[46rem]/canvas:flex-row @min-[46rem]/canvas:items-center">
-            <Alert variant="destructive" className="min-w-0 flex-1">
-              <CircleAlert aria-hidden="true" />
+            <Alert variant={cancelled ? "default" : "destructive"} role={cancelled ? "status" : "alert"} className="min-w-0 flex-1">
+              {cancelled ? <Square aria-hidden="true" /> : <CircleAlert aria-hidden="true" />}
               <AlertTitle>原件未归档</AlertTitle>
-              <AlertDescription className="min-w-0 wrap-anywhere">{status.reason}</AlertDescription>
+              <AlertDescription className="min-w-0 wrap-anywhere">
+                {cancelled ? "原件仍在当前目录，可重新导入。" : status.reason}
+              </AlertDescription>
             </Alert>
             <div className="shrink-0">
               <Button size="sm" variant="outline" aria-disabled={locked} className="aria-disabled:opacity-50"
@@ -114,6 +173,10 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
             <AlertDescription><code className="min-w-0 text-xs wrap-anywhere">{changed.join("、")}</code></AlertDescription>
           </Alert>
         ) : null}
+        {running && available && (
+          <StopImport key={status.jobId} jobId={status.jobId}
+            disabled={!allowStop || Boolean(error)} reload={folder.reload} requestAction={requestAction} />
+        )}
         {actionError && <Alert variant="destructive">
           <CircleAlert aria-hidden="true" />
           <AlertTitle>文件操作未完成</AlertTitle>
