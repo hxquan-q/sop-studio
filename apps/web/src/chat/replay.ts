@@ -11,6 +11,7 @@ import type { RepeatedCall } from "../model/RepeatedCall";
 import type { SubAgentInfo } from "../model/SubAgentInfo";
 import type { ToolOutcome } from "../model/ToolOutcome";
 import type { TurnOutcome } from "../model/TurnOutcome";
+import type { WorkbookArtifact } from "../model/WorkbookArtifact";
 import type { UserMessage } from "../model/UserMessage";
 
 export type ToolCall = {
@@ -23,7 +24,9 @@ export type ToolCall = {
 };
 
 /** 回答里的一段：主 Agent 或子 Agent 说的话、想的过程、用的工具，以及 Studio 插进来的卡片。 */
+export type ChatArtifact = { kind: "panel"; write: PageWrite } | { kind: "workbook"; workbook: WorkbookArtifact };
 export type Block =
+  | { kind: "artifact"; key: string; conversationId: string; artifact: ChatArtifact }
   | { kind: "thought"; key: string; text: string; startedAt: string; endedAt?: string }
   | { kind: "reply"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCall[] }
@@ -87,7 +90,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
   const jobs: Record<string, JobView> = {};
   const asks: Record<string, AskView> = {};
   const tasks = new Map<string, LedgerTask>();
-  const calls = new Map<string, ToolCall>();
+  const calls = new Map<string, { call: ToolCall; actor: Actor["kind"] }>();
+  const panels = new Map<string, Extract<ChatArtifact, { kind: "panel" }>>();
   let lastPlan: Extract<Block, { kind: "plan" }> | undefined;
   let seq = 0;
 
@@ -135,16 +139,20 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       case "toolCall": {
         const call: ToolCall = { callId: body.callId, tool: body.tool, title: body.title, input: body.input };
-        calls.set(body.callId, call);
+        calls.set(JSON.stringify([event.conversationId, event.turnId, body.callId]), { call, actor: actor.kind });
         if (last?.kind === "tools") last.calls.push(call);
         else push({ kind: "tools", key, calls: [call] });
         break;
       }
       case "toolResult": {
-        const call = calls.get(body.callId);
-        if (call) {
+        const source = calls.get(JSON.stringify([event.conversationId, event.turnId, body.callId]));
+        if (source) {
+          const { call } = source;
           call.outcome = body.outcome;
           call.output = body.output;
+          if (turn && source.actor === "agent" && actor.kind === "agent" && call.tool === "generate" && body.outcome.kind === "ok" && body.workbook) {
+            push({ kind: "artifact", key, conversationId: event.conversationId, artifact: { kind: "workbook", workbook: body.workbook } });
+          }
         }
         break;
       }
@@ -188,9 +196,21 @@ export function replay(events: readonly ChatEvent[]): Replay {
         else items.push({ kind: "loose", block: { kind: "agents", key, ids: [body.agent.id] } });
         break;
       }
-      case "write":
-        turns.get(body.write.turnId)?.writes.push(body.write);
+      case "write": {
+        const { write } = body;
+        const owner = turns.get(write.turnId);
+        owner?.writes.push(write);
+        if (write.target.kind !== "panel") break;
+        const id = JSON.stringify([event.conversationId, write.projectId, write.turnId, write.id]);
+        const prior = panels.get(id);
+        if (prior) prior.write = write;
+        else if (owner && turn === owner && write.state.kind === "draft") {
+          const artifact = { kind: "panel", write } as const;
+          panels.set(id, artifact);
+          owner.parts.push({ kind: "artifact", key, conversationId: event.conversationId, artifact });
+        }
         break;
+      }
       case "conflict":
         turn?.conflicts.push({ pageId: body.pageId, by: body.by });
         break;

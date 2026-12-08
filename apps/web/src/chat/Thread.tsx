@@ -29,12 +29,14 @@ import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
+import { ArtifactCard } from "./ArtifactCard";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
   ws?: Workspace;
   cid?: string;
+  conversationProject?: string;
   state: Replay;
   turns: Turn[];
   currentPage?: string;
@@ -181,6 +183,9 @@ function BlockView({ block, ctx, live, last, turn }: {
         </Trace>
       );
     }
+    case "artifact":
+      return ctx.cid && ctx.cid === block.conversationId && ctx.conversationProject === ctx.ws?.projectId && ctx.ws
+        ? <ArtifactCard artifact={block.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} /> : null;
     case "reply":
       return <Markdown streaming={live && last}>{block.text}</Markdown>;
     case "tools":

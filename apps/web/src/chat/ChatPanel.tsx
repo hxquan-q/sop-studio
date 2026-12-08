@@ -168,13 +168,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const groups = groupByProject(conversations.list, projectNames);
 
+  const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
   const ctx: ThreadContext = {
-    ws, cid, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
     resend: (message) => void send(message, false),
     editPlan: () => input.current?.focus(),
   };
 
-  const owner = view?.conversation.projectId;
   const alert = (
     <>
       {owner && owner !== ws?.projectId && (

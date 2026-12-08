@@ -268,9 +268,11 @@ export function Inspector({ page, project, library, findings, selected, isIngest
   if (!inspected) return <div className="p-4"><PageSection page={page} cells={cells} /></div>;
   const hits = findingsFor(selected, findings);
   const change = cellFor(cells, selected);
+  const image = selected.kind === "panel" && !change && page.panels.find((p) => p.id === selected.id)?.image;
   return (
     <div className="grid content-start gap-4 p-4">
       <h3 className="text-sm font-semibold wrap-anywhere">{inspected.title}</h3>
+      {image && assetUrl && <img src={assetUrl(image)} alt="当前工序配图" className="h-40 w-full rounded-md border object-contain" />}
       <FieldList rows={inspected.rows} />
       {change && (
         <Section title="Agent 改动">

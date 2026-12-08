@@ -95,7 +95,7 @@ function Demo() {
         if (!project) return <EmptyCanvas title="未读取到项目数据" />;
         if (route.page === "operation") return <OperationPage
           project={project} library={fixtures.library} review={fixtures.review?.history ?? null} pages={fixtures.pages}
-          operationId={route.operationId} pageId={route.pageId} assetUrl={fixtureUrl}
+          operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} assetUrl={fixtureUrl}
         />;
         if (route.page === "review") {
           return fixtures.review
@@ -182,7 +182,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
       <Shell
         project={data?.project}
         chat={{
-          workspace: data && { projectId, project: data.project, pages: data.pages },
+          workspace: data && { projectId, project: data.project, pages: data.pages, revisions: data.review.history.revisions },
           projects,
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
@@ -203,7 +203,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
             <>
               {route.page === "operation" ? (
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
-                  operationId={route.operationId} pageId={route.pageId} assetUrl={assetUrl} render={canRender ? render : undefined}
+                  operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: authoringLocked } : undefined}
                   drafts={{ projectId, refresh }} comments={comments} hideList
                 />

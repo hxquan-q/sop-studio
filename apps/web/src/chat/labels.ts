@@ -2,10 +2,11 @@ import type { ChatMode } from "../model/ChatMode";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { Reference } from "../model/Reference";
+import type { Revision } from "../model/Revision";
 import type { SubAgentInfo } from "../model/SubAgentInfo";
 
 /** 对话面板看得到的项目：给引用、焦点和改动卡片起名字。 */
-export type Workspace = { projectId: string; project: Project; pages: Page[] };
+export type Workspace = { projectId: string; project: Project; pages: Page[]; revisions?: readonly Revision[] };
 
 export const modeLabels: Record<ChatMode, string> = { dispatch: "派活", plan: "计划", ask: "问答" };
 
