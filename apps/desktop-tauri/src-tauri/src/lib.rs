@@ -59,6 +59,8 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn Error>> {
         .title("SOP Studio")
         .inner_size(1440.0, 900.0)
         .min_inner_size(1024.0, 680.0)
+        // Windows 上默认处理器会拦截 HTML5 拖放事件。
+        .disable_drag_drop_handler()
         .build()?;
     Ok(())
 }
