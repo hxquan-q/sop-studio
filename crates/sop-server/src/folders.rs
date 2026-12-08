@@ -8,7 +8,9 @@ use axum::Json;
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use sop_ingest::ProjectMeta;
-use sop_model::{FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment};
+use sop_model::{
+    Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
+};
 use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan_folder};
 
 use crate::chat_api::attachment_name;
@@ -63,7 +65,7 @@ pub(crate) async fn roles(
 ) -> ApiResult<Json<FolderState>> {
     let pid = id.clone();
     with_store(&state, move |s| {
-        s.assign_file_role(&pid, &body.path, body.role)
+        s.assign_file_role(&pid, &Actor::Engineer { name: None }, &body.path, body.role)
     })
     .await?;
     folder_state(&state, &id, Trigger::Auto).await.map(Json)
@@ -75,9 +77,11 @@ pub(crate) async fn update(
     Path(id): Path<String>,
     Json(patch): Json<ProjectPatch>,
 ) -> ApiResult<Json<Project>> {
-    with_store(&state, move |s| s.update_project_meta(&id, patch))
-        .await
-        .map(Json)
+    with_store(&state, move |s| {
+        s.update_project_meta(&id, None, &Actor::Engineer { name: None }, patch)
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/projects/{id}/folder/files`：表单里一个或多个 `file`，可选 `dir`（相对项目文件夹的

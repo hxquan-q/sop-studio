@@ -1304,6 +1304,8 @@ async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> Tes
     fs::write(folder.join("输出"), "不是文件夹")?;
     chat.side.update_project_meta(
         ID,
+        None,
+        &Actor::Engineer { name: None },
         ProjectPatch {
             folder: Some(folder.to_string_lossy().into_owned()),
             ..ProjectPatch::default()

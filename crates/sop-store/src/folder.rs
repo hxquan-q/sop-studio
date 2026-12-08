@@ -95,8 +95,15 @@ impl Store {
     }
 
     /// 改项目的名称、型号、版本或文件夹。名称或型号变了时，各工序页页眉的产品栏跟着改，
-    /// 按普通保存页面写入，页面版本加一。新文件夹要存在，且不能是别的项目的文件夹。
-    pub fn update_project_meta(&mut self, id: &str, patch: ProjectPatch) -> Result<Project> {
+    /// 按普通保存页面写入，页面版本加一，写入者记为 `by`（对话里的改动带上轮次 `turn`）。
+    /// 新文件夹要存在，且不能是别的项目的文件夹。
+    pub fn update_project_meta(
+        &mut self,
+        id: &str,
+        turn: Option<&str>,
+        by: &Actor,
+        patch: ProjectPatch,
+    ) -> Result<Project> {
         let mut project = self.project(id)?;
         let before = product_label(&project);
         if let Some(name) = patch.name {
@@ -135,15 +142,21 @@ impl Store {
         for mut page in pages {
             if page.header.product != product {
                 page.header.product = product.clone();
-                save_page(&tx, id, &page, &Actor::Studio, None, None)?;
+                save_page(&tx, id, &page, by, turn, None)?;
             }
         }
         tx.commit()?;
         Ok(project)
     }
 
-    /// 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在。
-    pub fn assign_file_role(&mut self, id: &str, path: &str, role: Option<FileRole>) -> Result<()> {
+    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在。
+    pub fn assign_file_role(
+        &mut self,
+        id: &str,
+        by: &Actor,
+        path: &str,
+        role: Option<FileRole>,
+    ) -> Result<()> {
         let folder = self.project_folder(id)?;
         let rel = folder_rel(path)?;
         match role {
@@ -152,9 +165,11 @@ impl Store {
                     return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
                 }
                 self.db.execute(
-                    "INSERT INTO folder_roles (project_id, path, role) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(project_id, path) DO UPDATE SET role = excluded.role",
-                    params![id, path, to_json(&role)?],
+                    "INSERT INTO folder_roles (project_id, path, role, assigned_by)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(project_id, path) DO UPDATE SET
+                         role = excluded.role, assigned_by = excluded.assigned_by",
+                    params![id, path, to_json(&role)?, to_json(by)?],
                 )?;
             }
             None => {

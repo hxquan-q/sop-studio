@@ -1290,7 +1290,7 @@ async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Ou
     let (open, id) = (ctx.clone(), pid.clone());
     with_store(state, move |s| {
         open.still_open(s)?;
-        s.assign_file_role(&id, &a.path, a.role)
+        s.assign_file_role(&id, &open.actor, &a.path, a.role)
     })
     .await?;
     let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
@@ -1530,6 +1530,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             ctx.may_write()?;
             let project = store.update_project_meta(
                 ctx.project()?,
+                Some(&ctx.turn_id),
+                &ctx.actor,
                 ProjectPatch {
                     name: a.name,
                     model: a.model,

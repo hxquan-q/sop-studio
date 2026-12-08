@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS folder_roles (
     project_id TEXT NOT NULL REFERENCES projects(id),
     path TEXT NOT NULL,
     role TEXT NOT NULL,
+    assigned_by TEXT NOT NULL,
     PRIMARY KEY (project_id, path)
 );
 ";

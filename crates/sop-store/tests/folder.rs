@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use sop_ingest::{ProductDraft, ProjectMeta, import_project};
 use sop_model::{
-    FileRole, FolderImport, LayoutDraft, LayoutDraftUpdate, ProjectPatch, SourceState,
+    Actor, FileRole, FolderImport, LayoutDraft, LayoutDraftUpdate, ProjectPatch, SourceState,
 };
 use sop_store::{
     FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError,
@@ -28,6 +28,7 @@ use zip::write::SimpleFileOptions;
 type TestResult = Result<(), Box<dyn Error>>;
 
 const BUILTIN: &str = "a3-landscape";
+const ENGINEER: Actor = Actor::Engineer { name: None };
 
 /// 两道工序的工艺路线 CSV。
 const ROUTE: &str = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\nA02,检验,否\n";
@@ -256,10 +257,10 @@ fn opening_a_folder_twice_gives_the_same_project() -> TestResult {
         })
     };
     assert!(matches!(
-        store.update_project_meta("p1", relocate(&other)?),
+        store.update_project_meta("p1", None, &ENGINEER, relocate(&other)?),
         Err(StoreError::Conflict(_))
     ));
-    let relocated = store.update_project_meta("p1", relocate(&moved)?)?;
+    let relocated = store.update_project_meta("p1", None, &ENGINEER, relocate(&moved)?)?;
     assert_eq!(relocated.folder.as_deref(), Some(path_str(&moved)?));
     assert_eq!(store.open_folder(path_str(&moved)?)?.id, "p1");
     Ok(())
@@ -337,7 +338,7 @@ fn files_are_recognized_by_content() -> TestResult {
     );
 
     // 指认优先于识别；指认成路线后路线有两份。
-    store.assign_file_role(&id, "两用.xlsx", Some(FileRole::Route))?;
+    store.assign_file_role(&id, &ENGINEER, "两用.xlsx", Some(FileRole::Route))?;
     let scanned = scan(&store, &cache, &id)?;
     assert_eq!(
         scanned
@@ -355,7 +356,7 @@ fn files_are_recognized_by_content() -> TestResult {
     assert_eq!(ready(scan(&store, &cache, &id)?)?.route.rel, "两用.xlsx");
 
     // 撤销指认后又认不准，路线跟着缺。
-    store.assign_file_role(&id, "两用.xlsx", None)?;
+    store.assign_file_role(&id, &ENGINEER, "两用.xlsx", None)?;
     let scanned = scan(&store, &cache, &id)?;
     assert!(scanned.files.iter().all(|f| f.assigned.is_none()));
     assert_eq!(
@@ -367,11 +368,11 @@ fn files_are_recognized_by_content() -> TestResult {
         ))
     );
     assert!(matches!(
-        store.assign_file_role(&id, "没有.csv", Some(FileRole::Route)),
+        store.assign_file_role(&id, &ENGINEER, "没有.csv", Some(FileRole::Route)),
         Err(StoreError::NotFound(_))
     ));
     assert!(matches!(
-        store.assign_file_role(&id, "../外面.csv", Some(FileRole::Route)),
+        store.assign_file_role(&id, &ENGINEER, "../外面.csv", Some(FileRole::Route)),
         Err(StoreError::Invalid(_))
     ));
 
@@ -562,6 +563,8 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
 
     let updated = store.update_project_meta(
         &id,
+        None,
+        &ENGINEER,
         ProjectPatch {
             name: Some("新产品/样机".into()),
             model: Some("N-2".into()),
@@ -584,6 +587,8 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     }
     store.update_project_meta(
         &id,
+        None,
+        &ENGINEER,
         ProjectPatch {
             revision: Some("V2".into()),
             ..ProjectPatch::default()
@@ -597,6 +602,8 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     assert!(matches!(
         store.update_project_meta(
             &id,
+            None,
+            &ENGINEER,
             ProjectPatch {
                 name: Some(" ".into()),
                 ..ProjectPatch::default()
@@ -752,7 +759,7 @@ fn a_version_5_store_migrates_to_version_6() -> TestResult {
     let opened = store.open_folder(path_str(&folder)?)?;
     assert_eq!(store.open_folder(path_str(&folder)?)?.id, opened.id);
     fs::write(folder.join("路线.csv"), ROUTE)?;
-    store.assign_file_role(&opened.id, "路线.csv", Some(FileRole::Route))?;
+    store.assign_file_role(&opened.id, &ENGINEER, "路线.csv", Some(FileRole::Route))?;
     drop(store);
     let db = rusqlite::Connection::open(root.join("studio.sqlite"))?;
     let version: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
