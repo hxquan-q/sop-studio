@@ -130,6 +130,27 @@ pub(crate) async fn status(
     Ok(Json(RenderStatus { available }))
 }
 
+/// `DELETE /api/renders/{id}`：取消排队中的出图作业。
+pub(crate) async fn cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RenderJob>> {
+    let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
+    let job = jobs
+        .get_mut(&id)
+        .ok_or_else(|| ApiError::not_found(format!("出图作业 {id}")))?;
+    if !matches!(job.state, RenderJobState::Running { .. }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "该出图作业已结束，不能取消",
+        ));
+    }
+    job.state = RenderJobState::Failed {
+        reason: "已手动取消".into(),
+    };
+    Ok(Json(job.clone()))
+}
+
 /// `POST /api/projects/{id}/pages/{page}/views`：排队出图，完成后挂到该页。
 pub(crate) async fn order(
     State(state): State<AppState>,
@@ -210,8 +231,20 @@ pub(crate) async fn queue(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
+    let view_ids: Vec<String> = requests.iter().map(|r| r.view_id.clone()).collect();
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
+        // 同一页同一图位若已有排队中的旧作业，直接标为被替代，避免串行队列重复空跑。
+        for existing in jobs.values_mut() {
+            if existing.project_id == project_id
+                && existing.page_id == page_id
+                && matches!(&existing.state, RenderJobState::Running { stage } if stage == "等待前一张图完成")
+            {
+                existing.state = RenderJobState::Failed {
+                    reason: "已被同一页的新出图请求替代".into(),
+                };
+            }
+        }
         let job = RenderJob {
             id: format!("render-{}", jobs.len() + 1),
             project_id: project_id.clone(),
@@ -223,6 +256,7 @@ pub(crate) async fn queue(
         jobs.insert(job.id.clone(), job.clone());
         job
     };
+    let _ = view_ids;
     let work = Work {
         exe,
         step,
@@ -240,13 +274,26 @@ pub(crate) async fn queue(
         job.page_id.clone(),
     );
     tokio::task::spawn_blocking(move || {
+        let cancelled_reason = || {
+            let jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            match jobs.get(&job_id).map(|j| &j.state) {
+                Some(RenderJobState::Failed { reason }) => Some(reason.clone()),
+                _ => None,
+            }
+        };
+        if let Some(reason) = cancelled_reason() {
+            if let Some(watch) = watch {
+                watch.finish(format!("- 出图 {job_id}（页 {page}）已结束：{reason}"));
+            }
+            return;
+        }
         let set = |next: RenderJobState| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(job) = jobs.get_mut(&job_id) {
                 job.state = next;
             }
         };
-        let outcome = run(work, &store, &session, &|stage| {
+        let outcome = run(work, &store, &session, &cancelled_reason, &|stage| {
             set(RenderJobState::Running {
                 stage: stage.into(),
             });
@@ -275,9 +322,13 @@ fn run(
     work: Work,
     store: &Mutex<Store>,
     session: &Mutex<Option<Session>>,
+    cancelled_reason: &dyn Fn() -> Option<String>,
     stage: &dyn Fn(&str),
 ) -> Result<Vec<Finding>, String> {
     let mut slot = session.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(reason) = cancelled_reason() {
+        return Err(reason);
+    }
     let open = match slot.take() {
         Some(open) if open.sha256 == work.sha256 && !open.renderer.is_broken() => open,
         previous => {

@@ -886,7 +886,7 @@ impl Driver {
             AgentError::Rejected(_) => self.chat.resolve(&turn.model).ok().map(|(p, _)| p.name),
             _ => None,
         };
-        let message = error.to_string();
+        let message = Self::clean_error_message(&error.to_string());
         self.record(
             Some(&id),
             Actor::Studio,
@@ -921,7 +921,30 @@ impl Driver {
         self.idle_since = Some(Instant::now());
     }
 
-    /// 主 Agent 进程，没有或设置变了就（重新）启动并接回会话。
+    /// 折叠 Rebon 错误链里重复出现的 "prompt executor failed:" 前缀，避免错误卡片冗余。
+    fn clean_error_message(raw: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in raw.split(": ") {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if parts
+                .last()
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            parts.push(trimmed);
+        }
+        if parts.is_empty() {
+            raw.trim().to_owned()
+        } else {
+            parts.join(": ")
+        }
+    }
+
+    /// 给一轮对话建新的模型上下文：主 Agent 进程，没有或设置变了就（重新）启动并接回会话。
     async fn ensure_main(
         &mut self,
         model: &ModelRef,
@@ -1583,4 +1606,19 @@ fn stopped() -> ApiError {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_error_message_deduplicates_repeated_segments() {
+        let raw = "prompt executor failed: prompt executor failed: connection refused";
+        assert_eq!(
+            Driver::clean_error_message(raw),
+            "prompt executor failed: connection refused"
+        );
+        assert_eq!(Driver::clean_error_message("  single error  "), "single error");
+    }
 }

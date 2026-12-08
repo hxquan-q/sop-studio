@@ -12,7 +12,7 @@ use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sop_ingest::{Alias, ProjectMeta, SolidCraft, import_project};
+use sop_ingest::{Alias, CancelToken, ProjectMeta, SolidCraft, import_project};
 use sop_model::CompanyLibrary;
 use sop_store::{IngestRecord, SourceFile, Store};
 use tokio::io::AsyncWriteExt;
@@ -43,14 +43,20 @@ pub enum ImportState {
     Running {
         stage: String,
     },
+    Cancelled,
     Failed {
         reason: String,
     },
     Done,
 }
 
+pub(crate) struct ImportEntry {
+    pub(crate) job: ImportJob,
+    pub(crate) cancel: CancelToken,
+}
+
 /// 本次运行中提交过的作业，按作业号查。
-pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportJob>>>;
+pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
 
 /// 一份原件：原文件名，以及本机位置（保留原扩展名，读路线时按它分辨格式）。
 pub(crate) struct Upload {
@@ -114,6 +120,7 @@ pub(crate) async fn start(
     })
     .await?;
 
+    let cancel = CancelToken::new();
     let job = {
         let mut jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
         let job = ImportJob {
@@ -123,7 +130,13 @@ pub(crate) async fn start(
                 stage: "准备".into(),
             },
         };
-        jobs.insert(job.id.clone(), job.clone());
+        jobs.insert(
+            job.id.clone(),
+            ImportEntry {
+                job: job.clone(),
+                cancel: cancel.clone(),
+            },
+        );
         job
     };
     let (store, jobs, job_id) = (
@@ -132,47 +145,86 @@ pub(crate) async fn start(
         job.id.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        let set = |next: ImportState| {
+        let is_cancelled = || {
+            cancel.is_cancelled()
+                || matches!(
+                    jobs.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&job_id)
+                        .map(|e| &e.job.state),
+                    Some(ImportState::Cancelled)
+                )
+        };
+        let set_stage = |stage: &str| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(job) = jobs.get_mut(&job_id) {
-                job.state = next;
+            if let Some(entry) = jobs.get_mut(&job_id)
+                && matches!(entry.job.state, ImportState::Running { .. })
+            {
+                entry.job.state = ImportState::Running {
+                    stage: stage.into(),
+                };
             }
         };
-        let outcome = run(new, geometry, &cache, &store, &|stage| {
-            set(ImportState::Running {
-                stage: stage.into(),
-            });
-        });
-        set(match &outcome {
-            Ok(()) => ImportState::Done,
-            Err(reason) => ImportState::Failed {
-                reason: reason.clone(),
-            },
-        });
+        let outcome = run(
+            new,
+            geometry,
+            &cache,
+            &store,
+            &jobs,
+            &job_id,
+            &cancel,
+            &is_cancelled,
+            &set_stage,
+        );
+        {
+            let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = jobs.get_mut(&job_id)
+                && matches!(entry.job.state, ImportState::Running { .. })
+            {
+                entry.job.state = match &outcome {
+                    Ok(()) => ImportState::Done,
+                    Err(_) if cancel.is_cancelled() => ImportState::Cancelled,
+                    Err(reason) => ImportState::Failed {
+                        reason: reason.clone(),
+                    },
+                };
+            }
+        }
         then(&store, &outcome);
     });
     Ok(job)
 }
 
 /// 读装配、整理路线和 BOM、建项目。读装配期间不占用存储。
+#[allow(clippy::too_many_arguments)]
 fn run(
     form: NewProject,
     geometry: Geometry,
     cache: &FsPath,
     store: &Mutex<Store>,
+    jobs: &Jobs,
+    job_id: &str,
+    cancel: &CancelToken,
+    is_cancelled: &dyn Fn() -> bool,
     stage: &dyn Fn(&str),
 ) -> Result<(), String> {
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
             stage("读取 STEP 装配");
             solidcraft
-                .assembly(&step.path, cache)
+                .assembly_cancellable(&step.path, cache, cancel)
                 .map_err(|e| e.to_string())?
         }
         Geometry::Assembly(file) => {
             std::fs::read(&file.path).map_err(|e| format!("读取实例清单失败：{e}"))?
         }
     };
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
     stage("整理工艺路线与 BOM");
     let draft = import_project(
         form.meta,
@@ -182,6 +234,9 @@ fn run(
         &form.aliases,
     )
     .map_err(|e| e.to_string())?;
+    if is_cancelled() {
+        return Err("已手动取消".into());
+    }
     stage("建立项目");
     let sources = [&form.route, &form.bom, geometry.upload()].map(|u| SourceFile {
         name: &u.name,
@@ -191,10 +246,23 @@ fn run(
     let mut store = store
         .lock()
         .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
+    // 落库与状态切为 Done 放在同一把作业锁内，杜绝取消与落库竞态产生半成品项目或误写 Done。
+    let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    if cancel.is_cancelled()
+        || !matches!(
+            map.get(job_id).map(|e| &e.job.state),
+            Some(ImportState::Running { .. })
+        )
+    {
+        return Err("已手动取消".into());
+    }
     store
         .create_project(draft, &sources, step_index)
-        .map(drop)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(entry) = map.get_mut(job_id) {
+        entry.job.state = ImportState::Done;
+    }
+    Ok(())
 }
 
 impl Geometry {
@@ -333,10 +401,137 @@ pub(crate) async fn import_library(
     .map(Json)
 }
 
+/// `POST /api/library/inspect-workbook`：列出上传成品 SOP `.xlsx` 的工作表名称。
+pub(crate) async fn inspect_workbook(
+    mut multipart: Multipart,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut bytes = None;
+    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
+        if field.name() == Some("file") {
+            bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec());
+        }
+    }
+    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
+    let book = sop_writer::SourceBook::open(&bytes)
+        .map_err(|e| ApiError::bad_request(format!("工作簿无法打开：{e}")))?;
+    let sheets: Vec<String> = book.sheets().iter().map(|s| s.name.clone()).collect();
+    Ok(Json(serde_json::json!({ "sheets": sheets })))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShapeCandidateResponse {
+    id: u32,
+    name: String,
+    cell: Option<String>,
+    solid_fill: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TemplateShapeReportResponse {
+    required: Vec<String>,
+    missing: Vec<String>,
+    candidates: Vec<ShapeCandidateResponse>,
+}
+
+/// `POST /api/library/inspect-template-shapes`：检查指定工作表候选形状与版式勾选框登记匹配情况。
+pub(crate) async fn inspect_template_shapes(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<TemplateShapeReportResponse>> {
+    let mut bytes = None;
+    let mut sheet = String::new();
+    let mut layout_id = String::new();
+    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
+        match field.name() {
+            Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
+            Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
+            Some("layoutId") => {
+                layout_id = field.text().await.map_err(bad_form)?.trim().to_owned()
+            }
+            _ => {}
+        }
+    }
+    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
+    if sheet.trim().is_empty() {
+        return Err(ApiError::bad_request("请选择要检查的工作表"));
+    }
+    if layout_id.is_empty() {
+        return Err(ApiError::bad_request("请选择目标版式"));
+    }
+    let report = with_store(&state, move |store| {
+        store.inspect_layout_template_shapes(&layout_id, &sheet, &bytes)
+    })
+    .await?;
+    Ok(Json(TemplateShapeReportResponse {
+        required: report.required,
+        missing: report.missing,
+        candidates: report
+            .candidates
+            .into_iter()
+            .map(|c| ShapeCandidateResponse {
+                id: c.id,
+                name: c.name,
+                cell: c.cell,
+                solid_fill: c.solid_fill,
+            })
+            .collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShapeMappingItem {
+    id: u32,
+    target: String,
+}
+
+/// `POST /api/library/extract-template`：从成品 SOP 工作簿抽取母版并写入公司库。
+pub(crate) async fn extract_template(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<CompanyLibrary>> {
+    let mut bytes = None;
+    let mut sheet = String::new();
+    let mut layout_id = String::new();
+    let mut mapping: Vec<(u32, String)> = Vec::new();
+    while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
+        match field.name() {
+            Some("file") => bytes = Some(field.bytes().await.map_err(bad_form)?.to_vec()),
+            Some("sheet") => sheet = field.text().await.map_err(bad_form)?.to_owned(),
+            Some("layoutId") => {
+                layout_id = field.text().await.map_err(bad_form)?.trim().to_owned()
+            }
+            Some("mapping") => {
+                let raw = field.text().await.map_err(bad_form)?;
+                if !raw.trim().is_empty() {
+                    let parsed: Vec<ShapeMappingItem> = serde_json::from_str(&raw)
+                        .map_err(|e| ApiError::bad_request(format!("形状映射格式无效：{e}")))?;
+                    mapping = parsed.into_iter().map(|m| (m.id, m.target)).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    let bytes = bytes.ok_or_else(|| ApiError::bad_request("缺少工作簿文件"))?;
+    if sheet.trim().is_empty() {
+        return Err(ApiError::bad_request("请选择要抽取的工作表"));
+    }
+    if layout_id.is_empty() {
+        return Err(ApiError::bad_request("请选择目标版式"));
+    }
+    with_store(&state, move |store| {
+        store.extract_layout_template(&layout_id, &sheet, &bytes, &mapping)
+    })
+    .await
+    .map(Json)
+}
+
 /// `GET /api/imports`：本次运行中提交过的作业，新的在前。
 pub(crate) async fn jobs(State(state): State<AppState>) -> Json<Vec<ImportJob>> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut list: Vec<ImportJob> = jobs.values().cloned().collect();
+    let mut list: Vec<ImportJob> = jobs.values().map(|e| e.job.clone()).collect();
     list.sort_by_key(|job| std::cmp::Reverse(job_number(&job.id)));
     Json(list)
 }
@@ -355,9 +550,34 @@ pub(crate) async fn job(
 ) -> ApiResult<Json<ImportJob>> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
     jobs.get(&id)
-        .cloned()
+        .map(|e| e.job.clone())
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("没有作业 {id}")))
+}
+
+/// `DELETE /api/imports/{id}`：取消进行中的导入作业，并终止其活跃的 SolidCraft 子进程树。
+pub(crate) async fn cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ImportJob>> {
+    let (job, token) = cancel_in_map(&state.imports, &id)?;
+    let _ = tokio::task::spawn_blocking(move || token.cancel()).await;
+    Ok(Json(job))
+}
+
+fn cancel_in_map(jobs: &Jobs, id: &str) -> ApiResult<(ImportJob, CancelToken)> {
+    let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = jobs
+        .get_mut(id)
+        .ok_or_else(|| ApiError::not_found(format!("导入作业 {id}")))?;
+    if !matches!(entry.job.state, ImportState::Running { .. }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "该导入作业已结束，不能取消",
+        ));
+    }
+    entry.job.state = ImportState::Cancelled;
+    Ok((entry.job.clone(), entry.cancel.clone()))
 }
 
 /// `GET /api/projects/{id}/ingest`：新建时保存的 BOM、实例匹配和发现项。
@@ -368,4 +588,59 @@ pub(crate) async fn ingest_record(
     with_store(&state, move |s| s.ingest_record(&id))
         .await
         .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_import_transitions_and_guards_completed_or_duplicate() {
+        let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = jobs.lock().unwrap();
+            map.insert(
+                "import-1".into(),
+                ImportEntry {
+                    job: ImportJob {
+                        id: "import-1".into(),
+                        project_id: "p1".into(),
+                        state: ImportState::Running {
+                            stage: "读取 STEP 装配".into(),
+                        },
+                    },
+                    cancel: CancelToken::new(),
+                },
+            );
+            map.insert(
+                "import-2".into(),
+                ImportEntry {
+                    job: ImportJob {
+                        id: "import-2".into(),
+                        project_id: "p2".into(),
+                        state: ImportState::Done,
+                    },
+                    cancel: CancelToken::new(),
+                },
+            );
+        }
+
+        // 1. Cancel running -> Cancelled
+        let (cancelled, token) = cancel_in_map(&jobs, "import-1").expect("running job should cancel");
+        assert_eq!(cancelled.state, ImportState::Cancelled);
+        token.cancel();
+        assert!(token.is_cancelled());
+
+        // 2. Duplicate cancel -> 409 Conflict
+        let dup = cancel_in_map(&jobs, "import-1").unwrap_err();
+        assert_eq!(dup.status, StatusCode::CONFLICT);
+
+        // 3. Cancel completed -> 409 Conflict
+        let done = cancel_in_map(&jobs, "import-2").unwrap_err();
+        assert_eq!(done.status, StatusCode::CONFLICT);
+
+        // 4. Cancel unknown -> 404 Not Found
+        let missing = cancel_in_map(&jobs, "import-99").unwrap_err();
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
 }

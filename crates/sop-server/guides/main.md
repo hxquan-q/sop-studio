@@ -11,6 +11,14 @@
   问答模式只查不写。
 - 账本里有没做完的任务时，从那一项接着做，做过的不要重做。
 
+## 内置技能
+
+做对应环节前可调用 `skill` 工具按需读取内置 SOP 编制技能：
+- `bom-allocation`：BOM 待核项汇总与 `draft_operation` 分料规范；
+- `sop-writing`：工序步骤、工具分行、参数出处写作规范；
+- `cad-illustration`：白模与放大细节配图（物料/组件/预制件放大细节白模 vs 腔体定位图、双图位分工与 `view_image` 核图）；
+- `review-rework`：独立复审与返工闭环。
+
 ## 流程
 
 先定项目：新建用 create_project，文件填附件编号或工程师给的本机绝对路径；附件只有名称、类型、
@@ -25,7 +33,11 @@ project 返回的 imported 为 false 时（例如从成品 SOP 建的项目）�
 2. BOM 匹配（bomMatch）：用 import_findings 和 bom 看待核项和每行的 STEP 实例候选，把 `bom:` 开头
    的待核项整理出候选和依据，合进一个 ask 交工程师裁定，待核项编号填进 findings。这些待核项都
    裁定过，这一步才算完成。
-3. 起草（draft）：逐道工序用 page 读、write_page 写草稿，需要配图时用 render 安排出图。
+3. 起草（draft）：逐道工序用 page 读，先用 draft_operation 起草工序类别和 BOM 分料（填进物料表，
+   不能把分料只写在步骤正文里），再用 write_page 写草稿（文字段按 index=0,1,2... 逐条写，不要
+   自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。需要配图时用 render
+   安排出图：装配工序优先用 localAssembly（focus 填本工序装的零件，context 填腔体/基座，系统会
+   自动隐藏盖板并在焦点被遮挡时自动翻到开口侧视角）。
 4. 生成修订（generate）：起草任务都交了核验后，直接调用 generate，它会自动复审，并核验停在核验中
    的任务。起草任务核验通过后，再开始并交这一步的任务。
 5. 复审（review）：整本书记一项，不按工序拆。用 review 读结论。不通过的工序另用 add_task 记一项

@@ -5,7 +5,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useState } from "react";
-import { answerQuestion, approvePlan, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent, stopTurn } from "../lib/chat";
+import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent, stopTurn } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
 import type { Actor } from "../model/Actor";
@@ -309,18 +309,34 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
 
 function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   const job = ctx.state.jobs[jobId];
+  const [busy, setBusy] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   if (!job) return null;
   const percent = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
-  const status = job.state.kind === "completed" ? "完成" : job.state.kind === "cancelled" ? "已取消"
+  const canCancel = job.state.kind === "running" && (jobId.startsWith("render-") || jobId.startsWith("import-")) && !cancelled;
+  const status = cancelled ? "已取消"
+    : job.state.kind === "completed" ? "完成" : job.state.kind === "cancelled" ? "已取消"
     : job.state.kind === "failed" ? job.state.message : `${job.done}/${job.total}`;
   return (
-    <div className="chat-job" data-state={job.state.kind}>
-      {job.state.kind === "running" ? icon(LoaderCircle, 14, "chat-tool-icon chat-spin")
+    <div className="chat-job" data-state={cancelled ? "cancelled" : job.state.kind}>
+      {job.state.kind === "running" && !cancelled ? icon(LoaderCircle, 14, "chat-tool-icon chat-spin")
         : job.state.kind === "completed" ? icon(CircleCheck, 14, "chat-tool-icon") : icon(Image, 14, "chat-tool-icon")}
       <span className="chat-job-name">{job.title}</span>
       <span className="chat-bar" role="progressbar" aria-valuenow={job.done} aria-valuemin={0} aria-valuemax={job.total}
         aria-label={job.title}><span style={{ width: `${percent}%` }} /></span>
       <span className="chat-job-count">{status}</span>
+      {canCancel && (
+        <IconButton size={2} aria-label={`取消${job.title}`} disabled={busy} onClick={async () => {
+          if (busy) return;
+          setBusy(true);
+          try {
+            const ok = await ctx.run(() => jobId.startsWith("render-") ? cancelRender(jobId) : cancelImport(jobId));
+            if (ok) setCancelled(true);
+          } finally {
+            setBusy(false);
+          }
+        }}>{icon(Square, 12)}</IconButton>
+      )}
     </div>
   );
 }
@@ -339,10 +355,13 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
 
   const reply = async (choice: AnswerChoice) => {
     const cid = ctx.cid;
-    if (!cid) return;
+    if (!cid || busy) return;
     setBusy(true);
-    await ctx.run(() => answerQuestion(cid, questionId, choice));
-    setBusy(false);
+    try {
+      await ctx.run(() => answerQuestion(cid, questionId, choice));
+    } finally {
+      setBusy(false);
+    }
   };
   const submit = () => {
     if (other.trim()) void reply({ kind: "other", text: other.trim() });
@@ -389,6 +408,7 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
 // 计划
 
 function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: ThreadContext }) {
+  const [busy, setBusy] = useState(false);
   const titles = block.taskIds.map((id) => ctx.state.tasks.find((t) => t.id === id)?.title ?? id);
   const open = !block.approved && !block.superseded;
   return (
@@ -396,11 +416,17 @@ function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: Th
       <ol>{titles.map((title, i) => <li key={i}>{title}</li>)}</ol>
       {open ? (
         <div className="chat-plan-actions">
-          <Button size="small" disabled={Boolean(ctx.state.running)} onClick={() => {
+          <Button size="small" disabled={busy || Boolean(ctx.state.running)} onClick={async () => {
             const cid = ctx.cid;
-            if (cid) void ctx.run(() => approvePlan(cid));
+            if (!cid || busy) return;
+            setBusy(true);
+            try {
+              await ctx.run(() => approvePlan(cid));
+            } finally {
+              setBusy(false);
+            }
           }}>开始执行</Button>
-          <Button size="small" variant="outline" color="neutral" onClick={ctx.editPlan}>修改计划</Button>
+          <Button size="small" variant="outline" color="neutral" disabled={busy} onClick={ctx.editPlan}>修改计划</Button>
         </div>
       ) : (
         <p className="chat-plan-note">{block.approved ? "已确认，开始执行" : "已有新计划"}</p>

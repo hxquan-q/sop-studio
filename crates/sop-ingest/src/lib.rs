@@ -18,7 +18,7 @@ pub use assembly::{Occurrence, read_occurrences};
 pub use bom::{BomLine, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use route::{RouteDraft, read_route};
-pub use solidcraft::{SolidCraft, SolidCraftStep, file_sha256};
+pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
 
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -87,6 +87,8 @@ pub enum IngestError {
     },
     #[error("{0}")]
     Invalid(String),
+    #[error("已手动取消")]
+    Cancelled,
 }
 
 /// 读取三份独立输入。实例文件由调用方生成（可用 [`SolidCraft::assembly`]）；本函数不启动 SolidCraft。

@@ -9,11 +9,12 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, PageWrite, Revision, Severity,
-    Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
-    WriteState,
+    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, OperationKind, PageWrite,
+    Revision, Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, Turn,
+    TurnOutcome, UserMessage, WriteState,
 };
 
+use crate::author::{RecipeMaterial, build_materials, check_kind_change};
 use crate::edit::{apply_value, editable_fields, field_value};
 use crate::error::{Result, StoreError};
 use crate::review::{mark_operation_edited, required};
@@ -60,6 +61,16 @@ pub enum TaskChange {
     Cancel,
     /// 重新打开已完成、卡住或取消的项，返工轮数清零。
     Reopen,
+}
+
+/// Agent 对工序类别与分料的草稿设定。
+#[derive(Debug, Clone)]
+pub struct OperationDraft {
+    pub kind: Option<OperationKind>,
+    pub no_new_material: Option<bool>,
+    pub materials: Option<Vec<RecipeMaterial>>,
+    pub rationale: String,
+    pub sources: Vec<Source>,
 }
 
 /// Agent 要写的一格。
@@ -375,6 +386,21 @@ impl Store {
         conversation.updated_at = now()?;
         save_conversation(&self.db, &conversation)?;
         Ok(conversation)
+    }
+
+    /// 删除对话及其事件、轮次与任务账本（保留已落库的页面写入追溯记录）。
+    pub fn delete_conversation(&mut self, id: &str) -> Result<()> {
+        self.conversation(id)?;
+        if last_turn(&self.db, id)?.is_some_and(|t| t.outcome.is_none()) {
+            return Err(StoreError::Conflict("对话正在运行，请先停止再删除".into()));
+        }
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM events WHERE conversation_id = ?1", [id])?;
+        tx.execute("DELETE FROM turns WHERE conversation_id = ?1", [id])?;
+        tx.execute("DELETE FROM ledger_tasks WHERE conversation_id = ?1", [id])?;
+        tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 开始新的一轮。上一轮没结束时拒绝，运行中只能插话或停止。
@@ -1001,6 +1027,193 @@ impl Store {
         Ok(writes)
     }
 
+    /// Agent 在运行中的一轮里为工序起草类别与分料，写入为待工程师确认的草稿。
+    pub fn draft_operation(
+        &mut self,
+        id: &str,
+        page_id: &str,
+        turn_id: &str,
+        actor: &Actor,
+        base_version: u64,
+        draft: OperationDraft,
+    ) -> Result<Vec<PageWrite>> {
+        let turn = self.turn(turn_id)?;
+        if turn.outcome.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "第 {} 轮已经结束，不能再写",
+                turn.seq
+            )));
+        }
+        let cid = turn.conversation_id;
+        if self.conversation(&cid)?.project_id.as_deref() != Some(id) {
+            return Err(StoreError::Invalid(format!("对话 {cid} 没有归到项目 {id}")));
+        }
+        let rationale = required(&draft.rationale, "写入理由")?;
+        if draft.kind.is_none() && draft.no_new_material.is_none() && draft.materials.is_none() {
+            return Err(StoreError::Invalid("至少提供工序类别或分料方案".into()));
+        }
+        let current = self.versioned_page(id, page_id)?;
+        if current.version != base_version {
+            let err = page_conflict(&self.db, id, page_id)?;
+            if let StoreError::PageConflict(c) = &err {
+                push_event(
+                    &self.db,
+                    &cid,
+                    Some(turn_id),
+                    &Actor::Studio,
+                    EventBody::Conflict {
+                        page_id: page_id.to_owned(),
+                        by: c.by.clone(),
+                    },
+                )?;
+            }
+            return Err(err);
+        }
+
+        let mut page = current.page;
+        let mut project = self.project(id)?;
+        let op_index = project
+            .route
+            .iter()
+            .position(|op| op.id == page.operation_id)
+            .ok_or_else(|| StoreError::NotFound(format!("工序 {}", page.operation_id)))?;
+        let layout = self
+            .library()?
+            .layouts
+            .into_iter()
+            .find(|l| l.id == page.layout_id)
+            .ok_or_else(|| StoreError::NotFound(format!("版式 {}", page.layout_id)))?;
+        let f = layout.map.formats.clone();
+        let other_pages = self.pages(id)?;
+        let at = now()?;
+        let mut writes = Vec::new();
+
+        if let Some(kind) = draft.kind {
+            let op_code = project.route[op_index].code.clone();
+            check_kind_change(kind, &op_code, &other_pages)?;
+            let before = operation_kind_label(project.route[op_index].kind).to_owned();
+            let after = operation_kind_label(kind).to_owned();
+            project.route[op_index].kind = kind;
+            writes.push(PageWrite {
+                id: String::new(),
+                project_id: id.to_owned(),
+                page_id: page_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                actor: actor.clone(),
+                target: FieldRef::Operation {
+                    operation_id: page.operation_id.clone(),
+                },
+                before,
+                after,
+                rationale: rationale.clone(),
+                sources: draft.sources.clone(),
+                base_version,
+                at: at.clone(),
+                state: WriteState::Draft,
+            });
+        }
+
+        let old_materials = page.materials.clone();
+        if let Some(true) = draft.no_new_material {
+            if draft.materials.as_ref().is_some_and(|m| !m.is_empty()) {
+                return Err(StoreError::Invalid("无新增投料工序不能再分配直接用料".into()));
+            }
+            project.route[op_index].no_new_material = true;
+            page.materials.clear();
+            if writes.is_empty() {
+                writes.push(PageWrite {
+                    id: String::new(),
+                    project_id: id.to_owned(),
+                    page_id: page_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    actor: actor.clone(),
+                    target: FieldRef::Operation {
+                        operation_id: page.operation_id.clone(),
+                    },
+                    before: String::new(),
+                    after: "无新增投料".to_owned(),
+                    rationale: rationale.clone(),
+                    sources: draft.sources.clone(),
+                    base_version,
+                    at: at.clone(),
+                    state: WriteState::Draft,
+                });
+            }
+        } else if let Some(inputs) = draft.materials {
+            let ingest = self.ingest_record(id)?;
+            let capacity = layout.map.materials.rows as usize * layout.map.materials.groups.len();
+            let materials = build_materials(
+                &ingest,
+                &project,
+                op_index,
+                page_id,
+                &other_pages,
+                capacity,
+                false,
+                inputs,
+            )?;
+            project.route[op_index].no_new_material = false;
+            page.materials = materials;
+            for line in &page.materials {
+                let target = FieldRef::Material {
+                    part_no: line.part_no.clone(),
+                    attr: MaterialAttr::QtyPage,
+                };
+                let before = old_materials
+                    .iter()
+                    .find(|m| m.part_no == line.part_no)
+                    .map(|m| sop_audit::expect::quantity(&m.qty_page, &f))
+                    .unwrap_or_default();
+                let after = sop_audit::expect::quantity(&line.qty_page, &f);
+                writes.push(PageWrite {
+                    id: String::new(),
+                    project_id: id.to_owned(),
+                    page_id: page_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    actor: actor.clone(),
+                    target,
+                    before,
+                    after,
+                    rationale: rationale.clone(),
+                    sources: line.sources.clone(),
+                    base_version,
+                    at: at.clone(),
+                    state: WriteState::Draft,
+                });
+            }
+        }
+
+        if writes.is_empty() {
+            return Ok(writes);
+        }
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM page_writes WHERE project_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        mark_operation_edited(&mut project, &page.operation_id);
+        let tx = self.db.savepoint()?;
+        save_page(&tx, id, &page, actor, Some(turn_id), Some(base_version))?;
+        save_project(&tx, &project)?;
+        for (n, w) in (uint(count)? + 1..).zip(writes.iter_mut()) {
+            w.id = format!("W{n}");
+            tx.execute(
+                "INSERT INTO page_writes (project_id, id, page_id, turn_id, state, body)
+                 VALUES (?1, ?2, ?3, ?4, 'draft', ?5)",
+                params![id, w.id, w.page_id, w.turn_id, to_json(w)?],
+            )?;
+            push_event(
+                &tx,
+                &cid,
+                Some(turn_id),
+                actor,
+                EventBody::Write { write: w.clone() },
+            )?;
+        }
+        tx.commit()?;
+        Ok(writes)
+    }
+
     /// 一页上还没确认的草稿，按写入先后。
     pub fn page_drafts(&self, id: &str, page_id: &str) -> Result<Vec<PageWrite>> {
         self.page(id, page_id)?;
@@ -1048,6 +1261,30 @@ impl Store {
         self.revert_writes(id, writes, &by)
     }
 
+    /// 确认项目内所有页面的待确认草稿；每页逐格记一条带确认人的改动依据。
+    /// 只供工程师在签审页批量确认使用，不向 Agent 暴露。
+    pub fn confirm_all_drafts(&mut self, id: &str, by: &str) -> Result<Vec<PageWrite>> {
+        let by = required(by, "确认人姓名")?;
+        let pages: Vec<String> = {
+            let mut stmt = self.db.prepare(
+                "SELECT DISTINCT page_id FROM page_writes
+                 WHERE project_id = ?1 AND state = 'draft'
+                 ORDER BY page_id",
+            )?;
+            let rows = stmt.query_map([id], |row| row.get(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if pages.is_empty() {
+            return Err(StoreError::Conflict("本项目没有待确认的草稿".into()));
+        }
+        let mut all = Vec::new();
+        for page_id in pages {
+            let confirmed = self.confirm_page_drafts(id, &page_id, &by)?;
+            all.extend(confirmed);
+        }
+        Ok(all)
+    }
+
     /// 确认一页上的草稿，每格记一条带确认人的改动依据。确认前那格又被改过的草稿
     /// 不再成立，改记为撤回。
     pub fn confirm_page_drafts(
@@ -1082,8 +1319,10 @@ impl Store {
             let (Some(first), Some(last)) = (group.first(), group.last()) else {
                 continue;
             };
-            let holds =
-                field_value(&page, &last.target, &f).as_deref() == Some(last.after.as_str());
+            let holds = match &last.target {
+                FieldRef::Operation { .. } => !last.after.trim().is_empty(),
+                _ => field_value(&page, &last.target, &f).as_deref() == Some(last.after.as_str()),
+            };
             if holds {
                 let ids: Vec<&str> = group.iter().map(|w| w.id.as_str()).collect();
                 page.overrides.push(FieldOverride {
@@ -1177,9 +1416,34 @@ impl Store {
             let mut changed = false;
             // 倒着撤，同一格写过多次时才能逐次回到最初的值。
             for w in writes.iter().rev().filter(|w| w.page_id == *page_id) {
-                if field_value(&page, &w.target, &f).as_deref() == Some(w.after.as_str()) {
-                    apply_value(&mut page, &w.target, &w.before, &f)?;
-                    changed = true;
+                match &w.target {
+                    FieldRef::Operation { operation_id } => {
+                        if let Some(op) = project.route.iter_mut().find(|o| o.id == *operation_id) {
+                            if let Some(kind) = parse_operation_kind_label(&w.before) {
+                                op.kind = kind;
+                                changed = true;
+                            } else if w.after == "无新增投料" {
+                                op.no_new_material = false;
+                                changed = true;
+                            }
+                        }
+                    }
+                    FieldRef::Material { part_no, .. } if w.before.is_empty() => {
+                        let before_len = page.materials.len();
+                        page.materials.retain(|m| m.part_no != *part_no);
+                        if page.materials.len() != before_len {
+                            for (n, m) in page.materials.iter_mut().enumerate() {
+                                m.seq = u32::try_from(n + 1).unwrap_or(u32::MAX);
+                            }
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if field_value(&page, &w.target, &f).as_deref() == Some(w.after.as_str()) {
+                            apply_value(&mut page, &w.target, &w.before, &f)?;
+                            changed = true;
+                        }
+                    }
                 }
             }
             if changed {
@@ -1228,5 +1492,30 @@ impl Store {
         }
         tx.commit()?;
         Ok(writes)
+    }
+}
+
+fn operation_kind_label(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Prefabrication => "预制",
+        OperationKind::Assembly => "装配",
+        OperationKind::Testing => "调试",
+        OperationKind::Inspection => "检验",
+        OperationKind::Packing => "包装",
+        OperationKind::Repair => "返修",
+        OperationKind::Other => "其他",
+    }
+}
+
+fn parse_operation_kind_label(label: &str) -> Option<OperationKind> {
+    match label.trim() {
+        "预制" => Some(OperationKind::Prefabrication),
+        "装配" => Some(OperationKind::Assembly),
+        "调试" => Some(OperationKind::Testing),
+        "检验" => Some(OperationKind::Inspection),
+        "包装" => Some(OperationKind::Packing),
+        "返修" => Some(OperationKind::Repair),
+        "其他" => Some(OperationKind::Other),
+        _ => None,
     }
 }

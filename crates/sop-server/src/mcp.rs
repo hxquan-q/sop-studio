@@ -25,12 +25,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, EventBody, FieldRef, Finding, FlowStep, Severity,
-    Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+    Actor, AskOption, ChatEvent, ChatMode, EventBody, FieldRef, Finding, FlowStep, OperationKind,
+    Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
 };
 use sop_store::{
-    ConversationUpdate, DraftCell, IngestRecord, NewTask, Store, StoreError, TaskChange,
-    editable_fields, finding_operation,
+    ConversationUpdate, DraftCell, IngestRecord, NewTask, OperationDraft, RecipeMaterial, Store,
+    StoreError, TaskChange, editable_fields, finding_operation,
 };
 
 use crate::error::ApiError;
@@ -167,6 +167,11 @@ const TOOLS: &[ToolDef] = &[
         description: "检索公司库：版式、标准、工具、步骤用语、标准件和辅料。kind 取 layout、standard、tool、stepPhrase、standardPart、consumable 之一，不填则全查。",
     },
     ToolDef {
+        name: "skill",
+        access: Access::All,
+        description: "读取内置 SOP 编制技能（cad-illustration 白模细节配图、bom-allocation 分料、sop-writing 工序写作、review-rework 复审返工）。不传 name 时返回技能清单。",
+    },
+    ToolDef {
         name: "page",
         access: Access::All,
         description: "读取一张工序页：当前版本号、配图，以及可写的每一格（target 和现值）。还没确认的草稿格带 draft，写着改前的值和写入者。",
@@ -194,12 +199,17 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "write_page",
         access: Access::Drafter,
-        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。每格都要写理由；改数量或工艺参数必须附出处（BOM 行、受控 SOP 单元格等），没有出处就别写，改用 ask 问工程师。页面已被别人改过时会被拒绝，重新读取后再写。",
+        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。",
+    },
+    ToolDef {
+        name: "draft_operation",
+        access: Access::Drafter,
+        description: "为一道工序起草工序类别（prefabrication/assembly/inspection/packing）与 BOM 分料（materials 或 noNewMaterial），写入为待工程师确认的草稿。分料会校验 BOM 行号和累计用量，不要用整机用量代替未知的分摊量。",
     },
     ToolDef {
         name: "render",
         access: Access::Drafter,
-        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。order 的 focus 用 STEP 实例路径（occurrenceId），slot 是版式图位序号（从 0 起）。",
+        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
     },
     ToolDef {
         name: "generate",
@@ -213,12 +223,12 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "start_task",
-        access: Access::All,
+        access: Access::Drafter,
         description: "开始做账本里的一项，它依赖的任务须都已完成。",
     },
     ToolDef {
         name: "submit_task",
-        access: Access::All,
+        access: Access::Drafter,
         description: "做完一项后交给 Studio 核验。Studio 按这一步从项目数据判定：通过记为完成，不过就退回返工并给出原因，返工 3 轮仍不过记为卡住。起草和复审对照当前页面的修订，修订落后时停在核验中，等 generate 后自动核验。",
     },
     ToolDef {
@@ -309,6 +319,12 @@ fn input_schema(name: &str) -> Value {
             }),
             &[],
         ),
+        "skill" => object(
+            json!({
+                "name": {"type": "string", "enum": ["cad-illustration", "bom-allocation", "sop-writing", "review-rework"], "description": "技能名；省略则列出全部内置技能"},
+            }),
+            &[],
+        ),
         "page" => object(
             json!({"pageId": text("页编号"), "offset": offset}),
             &["pageId"],
@@ -330,14 +346,30 @@ fn input_schema(name: &str) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "items": object(json!({
-                        "target": {"type": "object", "description": "原样抄 page 返回的 target"},
-                        "value": text("写入后的文字，写法同 page 返回的现值"),
+                        "target": {"type": "object", "description": "原样抄 page 返回的 target；文字段按 index=0,1,2... 逐条写，工具按 seq=1,2,3... 逐行写"},
+                        "value": text("写入后的文字；文字段只写单条正文不带序号，工具写成「名称 × 数量」"),
                         "rationale": text("为什么这样写"),
                         "sources": sources,
                     }), &["target", "value", "rationale"]),
                 },
             }),
             &["pageId", "baseVersion", "cells"],
+        ),
+        "draft_operation" => object(
+            json!({
+                "pageId": text("页编号"),
+                "baseVersion": {"type": "integer", "minimum": 0, "description": "page 读到的版本号"},
+                "kind": {"type": "string", "enum": ["prefabrication", "assembly", "testing", "inspection", "packing", "repair", "other"], "description": "工序类别"},
+                "noNewMaterial": {"type": "boolean", "description": "本工序无新增投料时填 true"},
+                "materials": {
+                    "type": "array",
+                    "description": "本工序物料清单（覆盖本页物料表）；bom 项填 {kind:'bom', bomRow, quantity:{kind:'count',value:N}|{kind:'measured',value:N,unit}|{kind:'asNeeded'}, basis:{kind,reference,note}}，restated 项填 {kind:'restated', operationId, name, count, basis}",
+                    "items": {"type": "object"},
+                },
+                "rationale": text("为什么这样分料或定类"),
+                "sources": sources,
+            }),
+            &["pageId", "baseVersion", "rationale"],
         ),
         "render" => object(
             json!({
@@ -421,12 +453,17 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         "occurrences" => with_query("查 STEP 实例"),
         "import_findings" => "查导入待核项".into(),
         "library" => with_query("查公司库"),
+        "skill" => match s("name") {
+            "" => "查看内置技能".into(),
+            n => format!("读取技能 {n}"),
+        },
         "page" => format!("读取 {}", s("pageId")),
         "review" => "读取复审结论".into(),
         "tasks" => "读取任务账本".into(),
         "render_status" => format!("查出图作业 {}", s("jobId")),
         "view_image" => format!("看图 {}", s("path")),
         "write_page" => format!("写 {} 的草稿", s("pageId")),
+        "draft_operation" => format!("起草 {} 的类别与分料", s("pageId")),
         "render" => format!("给 {} 安排出图", s("pageId")),
         "generate" => "生成修订".into(),
         "add_task" => format!("记任务：{}", s("title")),
@@ -820,6 +857,12 @@ struct JobArgs {
 }
 
 #[derive(Deserialize)]
+struct SkillArgs {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PathArgs {
     path: String,
 }
@@ -830,6 +873,22 @@ struct WriteArgs {
     page_id: String,
     base_version: u64,
     cells: Vec<CellArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftOperationArgs {
+    page_id: String,
+    base_version: u64,
+    #[serde(default)]
+    kind: Option<OperationKind>,
+    #[serde(default)]
+    no_new_material: Option<bool>,
+    #[serde(default)]
+    materials: Option<Vec<RecipeMaterial>>,
+    rationale: String,
+    #[serde(default)]
+    sources: Vec<Source>,
 }
 
 #[derive(Deserialize)]
@@ -1398,6 +1457,50 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .collect::<Result<_, _>>()?;
             Ok(Output::json(json!({"findings": chunk(items, a.offset)})))
         }
+        "skill" => {
+            const SKILLS: &[(&str, &str, &str)] = &[
+                (
+                    "cad-illustration",
+                    "白模与放大细节 CAD 配图规范",
+                    include_str!("../guides/skills/cad-illustration.md"),
+                ),
+                (
+                    "bom-allocation",
+                    "BOM 匹配与工序分料规范",
+                    include_str!("../guides/skills/bom-allocation.md"),
+                ),
+                (
+                    "sop-writing",
+                    "工业 SOP 工序页写作规范",
+                    include_str!("../guides/skills/sop-writing.md"),
+                ),
+                (
+                    "review-rework",
+                    "独立复审与返工闭环规范",
+                    include_str!("../guides/skills/review-rework.md"),
+                ),
+            ];
+            let a: SkillArgs = parse(args)?;
+            match a.name.as_deref() {
+                None | Some("") => Ok(Output::json(json!({
+                    "skills": SKILLS
+                        .iter()
+                        .map(|(name, summary, _)| json!({"name": name, "summary": summary}))
+                        .collect::<Vec<_>>(),
+                }))),
+                Some(name) => {
+                    let (_, summary, content) = SKILLS
+                        .iter()
+                        .find(|(n, _, _)| *n == name)
+                        .ok_or_else(|| StoreError::NotFound(format!("内置技能 {name}")))?;
+                    Ok(Output::json(json!({
+                        "name": name,
+                        "summary": summary,
+                        "content": content,
+                    })))
+                }
+            }
+        }
         "library" => {
             let a: Listing = parse(args)?;
             const KINDS: [&str; 6] = [
@@ -1601,6 +1704,39 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     .map(|w| json!({"id": w.id, "target": w.target, "before": w.before, "after": w.after}))
                     .collect::<Vec<_>>(),
                 "unchanged": asked - writes.len(),
+            }));
+            if !writes.is_empty() {
+                output.pages.push(a.page_id);
+            }
+            Ok(output)
+        }
+        "draft_operation" => {
+            let a: DraftOperationArgs = parse(args)?;
+            ctx.may_write()?;
+            let pid = ctx.project()?;
+            ctx.may_touch(&store.page(pid, &a.page_id)?.operation_id)?;
+            let writes = store.draft_operation(
+                pid,
+                &a.page_id,
+                &ctx.turn_id,
+                &ctx.actor,
+                a.base_version,
+                OperationDraft {
+                    kind: a.kind,
+                    no_new_material: a.no_new_material,
+                    materials: a.materials,
+                    rationale: a.rationale,
+                    sources: a.sources,
+                },
+            )?;
+            let version = store.versioned_page(pid, &a.page_id)?.version;
+            let mut output = Output::json(json!({
+                "pageId": a.page_id,
+                "version": version,
+                "written": writes
+                    .iter()
+                    .map(|w| json!({"id": w.id, "target": w.target, "before": w.before, "after": w.after}))
+                    .collect::<Vec<_>>(),
             }));
             if !writes.is_empty() {
                 output.pages.push(a.page_id);
@@ -1843,7 +1979,19 @@ mod tests {
             operation_ids: vec!["OP2".into()],
         }));
         assert!(drafter.contains(&"write_page") && drafter.contains(&"submit_task"));
-        assert!(!reviewer.contains(&"write_page") && reviewer.contains(&"submit_task"));
+        assert!(drafter.contains(&"draft_operation") && drafter.contains(&"start_task"));
+        for forbidden_for_reviewer in [
+            "write_page",
+            "draft_operation",
+            "render",
+            "start_task",
+            "submit_task",
+        ] {
+            assert!(
+                !reviewer.contains(&forbidden_for_reviewer),
+                "复核子 Agent 不应拥有 {forbidden_for_reviewer}"
+            );
+        }
         for main_only in [
             "generate",
             "add_task",

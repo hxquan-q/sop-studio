@@ -42,7 +42,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/chat/providers/{pid}", delete(remove_provider))
         .route("/chat/providers/{pid}/test", post(test_provider))
         .route("/conversations", get(conversations).post(create))
-        .route("/conversations/{cid}", get(conversation).patch(update))
+        .route(
+            "/conversations/{cid}",
+            get(conversation).patch(update).delete(remove_conversation),
+        )
         .route("/conversations/{cid}/events", get(events))
         .route("/conversations/{cid}/messages", post(send))
         .route(
@@ -57,6 +60,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}/tasks/{tid}/cancel", post(cancel_task))
         .route("/turns/{tid}/writes", get(turn_writes))
         .route("/turns/{tid}/revert", post(revert_turn))
+        .route("/projects/{id}/drafts/confirm", post(confirm_all_drafts))
         .route("/projects/{id}/pages/{page}/drafts", get(page_drafts))
         .route(
             "/projects/{id}/pages/{page}/drafts/confirm",
@@ -257,6 +261,14 @@ struct After {
 }
 
 /// 事件流：先补发序号在 `after` 之后的事件，再随写随推。断线重连时按 `Last-Event-ID` 续接。
+async fn remove_conversation(
+    State(state): State<AppState>,
+    Path(cid): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    with_store(&state, move |s| s.delete_conversation(&cid)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 async fn events(
     State(state): State<AppState>,
     Path(cid): Path<String>,
@@ -558,6 +570,16 @@ async fn page_drafts(
 ) -> ApiResult<Json<Vec<PageWrite>>> {
     Ok(Json(
         with_store(&state, move |s| s.page_drafts(&id, &page)).await?,
+    ))
+}
+
+async fn confirm_all_drafts(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<ByRequest>,
+) -> ApiResult<Json<Vec<PageWrite>>> {
+    Ok(Json(
+        with_store(&state, move |s| s.confirm_all_drafts(&id, &request.by)).await?,
     ))
 }
 

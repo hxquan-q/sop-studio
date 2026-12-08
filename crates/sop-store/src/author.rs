@@ -9,6 +9,7 @@ use sop_model::{
 };
 use ts_rs::TS;
 
+use crate::create::IngestRecord;
 use crate::edit::field_value;
 use crate::error::{Result, StoreError};
 use crate::store::{Store, save_page, save_project};
@@ -115,135 +116,19 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("版式 {}", page.layout_id)))?;
         let table = &layout.map.materials;
         let capacity = table.rows as usize * table.groups.len();
-        if update.materials.len() > capacity {
-            return Err(StoreError::Invalid(format!(
-                "本页版式最多可填写 {capacity} 行物料"
-            )));
-        }
         let other_pages = self.pages(id)?;
         let op_code = &project.route[op_index].code;
-        if update.kind != OperationKind::Prefabrication
-            && other_pages.iter().flat_map(|p| &p.materials).any(|m| {
-                matches!(&m.role, MaterialRole::Restated { from_operation } if from_operation == op_code)
-            })
-        {
-            return Err(StoreError::Invalid(
-                "后序工序引用了本站预制件，须先处理引用才能改变本站类别".into(),
-            ));
-        }
-        let mut materials = Vec::with_capacity(update.materials.len());
-        let mut seen = HashSet::new();
-        for (i, input) in update.materials.into_iter().enumerate() {
-            let seq = i as u32 + 1;
-            let line = match input {
-                RecipeMaterial::Bom {
-                    bom_row,
-                    name,
-                    quantity,
-                    basis,
-                } => {
-                    if update.no_new_material {
-                        return Err(StoreError::Invalid(
-                            "无新增投料工序不能再分配直接用料".into(),
-                        ));
-                    }
-                    check_source(&basis)?;
-                    let bom = ingest
-                        .bom
-                        .iter()
-                        .find(|line| line.row == bom_row)
-                        .ok_or_else(|| StoreError::NotFound(format!("生产 BOM 第 {bom_row} 行")))?;
-                    let qty = amount(&quantity, &bom.unit)?;
-                    if let Some(whole) = bom.qty_product.as_ref().and_then(numeric) {
-                        let qty = qty.ok_or_else(|| {
-                            StoreError::Invalid(format!(
-                                "物料 {} 的整机用量是数值，本工序也须填写数值",
-                                bom.part_no
-                            ))
-                        })?;
-                        let already = other_pages
-                            .iter()
-                            .filter(|other| other.id != page_id)
-                            .flat_map(|other| &other.materials)
-                            .filter(|m| {
-                                m.part_no == bom.part_no
-                                    && m.sources.contains(&bom.source)
-                                    && !matches!(m.role, MaterialRole::Restated { .. })
-                            })
-                            .filter_map(|line| numeric(&line.qty_page))
-                            .sum::<f64>();
-                        // 离散数量为整数；计量用量相加允许一个浮点舍入误差。
-                        if already + qty - whole > f64::EPSILON * (already + qty).max(1.0) {
-                            return Err(StoreError::Invalid(format!(
-                                "物料 {} 的累计分料超过 BOM 整机用量",
-                                bom.part_no
-                            )));
-                        }
-                    }
-                    let name = match name {
-                        Some(name) => required(&name, "物料名称")?.to_owned(),
-                        None => bom.name.clone(),
-                    };
-                    MaterialLine {
-                        seq,
-                        part_no: bom.part_no.clone(),
-                        name,
-                        role: MaterialRole::Direct,
-                        qty_page: quantity,
-                        qty_product: bom.qty_product.clone(),
-                        occurrences: Vec::new(),
-                        sources: vec![bom.source.clone(), basis],
-                    }
-                }
-                RecipeMaterial::Restated {
-                    operation_id,
-                    name,
-                    count,
-                    basis,
-                } => {
-                    check_source(&basis)?;
-                    let prior = project.route[..op_index]
-                        .iter()
-                        .find(|op| op.id == operation_id)
-                        .ok_or_else(|| {
-                            StoreError::Invalid("预制件须引用路线中的前序工序".into())
-                        })?;
-                    // 薄路线未分类时可先登记引用。已有人工裁定的前序须为预制。
-                    let unclassified = prior.kind == OperationKind::Other
-                        && ingest.findings.iter().any(|f| f.id == format!("operation:{}:kind", prior.code))
-                        && !other_pages.iter().filter(|p| p.operation_id == prior.id).any(|p| {
-                            p.overrides.iter().any(|o| {
-                                matches!(&o.field, FieldRef::Operation { operation_id } if *operation_id == prior.id)
-                            })
-                        });
-                    if count == 0 || (prior.kind != OperationKind::Prefabrication && !unclassified)
-                    {
-                        return Err(StoreError::Invalid(
-                            "预制件数量须大于零，且须来自预制或待分类工序".into(),
-                        ));
-                    }
-                    MaterialLine {
-                        seq,
-                        part_no: prior.code.clone(),
-                        name: required(&name, "预制件名称")?.to_owned(),
-                        role: MaterialRole::Restated {
-                            from_operation: prior.code.clone(),
-                        },
-                        qty_page: Quantity::Count { value: count },
-                        qty_product: None,
-                        occurrences: Vec::new(),
-                        sources: vec![basis],
-                    }
-                }
-            };
-            if !seen.insert(line.part_no.clone()) {
-                return Err(StoreError::Invalid(format!(
-                    "物料 {} 重复，请合并用量",
-                    line.part_no
-                )));
-            }
-            materials.push(line);
-        }
+        check_kind_change(update.kind, op_code, &other_pages)?;
+        let materials = build_materials(
+            &ingest,
+            &project,
+            op_index,
+            page_id,
+            &other_pages,
+            capacity,
+            update.no_new_material,
+            update.materials,
+        )?;
 
         let mut parameters = update.parameters;
         let mut names = HashSet::new();
@@ -347,6 +232,153 @@ impl Store {
         }
         Ok((project, page))
     }
+}
+
+pub(crate) fn check_kind_change(
+    kind: OperationKind,
+    op_code: &str,
+    other_pages: &[Page],
+) -> Result<()> {
+    if kind != OperationKind::Prefabrication
+        && other_pages.iter().flat_map(|p| &p.materials).any(|m| {
+            matches!(&m.role, MaterialRole::Restated { from_operation } if from_operation == op_code)
+        })
+    {
+        return Err(StoreError::Invalid(
+            "后序工序引用了本站预制件，须先处理引用才能改变本站类别".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_materials(
+    ingest: &IngestRecord,
+    project: &Project,
+    op_index: usize,
+    page_id: &str,
+    other_pages: &[Page],
+    capacity: usize,
+    no_new_material: bool,
+    inputs: Vec<RecipeMaterial>,
+) -> Result<Vec<MaterialLine>> {
+    if inputs.len() > capacity {
+        return Err(StoreError::Invalid(format!(
+            "本页版式最多可填写 {capacity} 行物料"
+        )));
+    }
+    let mut materials = Vec::with_capacity(inputs.len());
+    let mut seen = HashSet::new();
+    for (i, input) in inputs.into_iter().enumerate() {
+        let seq = i as u32 + 1;
+        let line = match input {
+            RecipeMaterial::Bom {
+                bom_row,
+                name,
+                quantity,
+                basis,
+            } => {
+                if no_new_material {
+                    return Err(StoreError::Invalid(
+                        "无新增投料工序不能再分配直接用料".into(),
+                    ));
+                }
+                check_source(&basis)?;
+                let bom = ingest
+                    .bom
+                    .iter()
+                    .find(|line| line.row == bom_row)
+                    .ok_or_else(|| StoreError::NotFound(format!("生产 BOM 第 {bom_row} 行")))?;
+                let qty = amount(&quantity, &bom.unit)?;
+                if let Some(whole) = bom.qty_product.as_ref().and_then(numeric) {
+                    let qty = qty.ok_or_else(|| {
+                        StoreError::Invalid(format!(
+                            "物料 {} 的整机用量是数值，本工序也须填写数值",
+                            bom.part_no
+                        ))
+                    })?;
+                    let already = other_pages
+                        .iter()
+                        .filter(|other| other.id != page_id)
+                        .flat_map(|other| &other.materials)
+                        .filter(|m| {
+                            m.part_no == bom.part_no
+                                && m.sources.contains(&bom.source)
+                                && !matches!(m.role, MaterialRole::Restated { .. })
+                        })
+                        .filter_map(|line| numeric(&line.qty_page))
+                        .sum::<f64>();
+                    if already + qty - whole > f64::EPSILON * (already + qty).max(1.0) {
+                        return Err(StoreError::Invalid(format!(
+                            "物料 {} 的累计分料超过 BOM 整机用量",
+                            bom.part_no
+                        )));
+                    }
+                }
+                let name = match name {
+                    Some(name) => required(&name, "物料名称")?.to_owned(),
+                    None => bom.name.clone(),
+                };
+                MaterialLine {
+                    seq,
+                    part_no: bom.part_no.clone(),
+                    name,
+                    role: MaterialRole::Direct,
+                    qty_page: quantity,
+                    qty_product: bom.qty_product.clone(),
+                    occurrences: Vec::new(),
+                    sources: vec![bom.source.clone(), basis],
+                }
+            }
+            RecipeMaterial::Restated {
+                operation_id,
+                name,
+                count,
+                basis,
+            } => {
+                check_source(&basis)?;
+                let prior = project.route[..op_index]
+                    .iter()
+                    .find(|op| op.id == operation_id)
+                    .ok_or_else(|| StoreError::Invalid("预制件须引用路线中的前序工序".into()))?;
+                let unclassified = prior.kind == OperationKind::Other
+                    && ingest
+                        .findings
+                        .iter()
+                        .any(|f| f.id == format!("operation:{}:kind", prior.code))
+                    && !other_pages.iter().filter(|p| p.operation_id == prior.id).any(|p| {
+                        p.overrides.iter().any(|o| {
+                            matches!(&o.field, FieldRef::Operation { operation_id } if *operation_id == prior.id)
+                        })
+                    });
+                if count == 0 || (prior.kind != OperationKind::Prefabrication && !unclassified) {
+                    return Err(StoreError::Invalid(
+                        "预制件数量须大于零，且须来自预制或待分类工序".into(),
+                    ));
+                }
+                MaterialLine {
+                    seq,
+                    part_no: prior.code.clone(),
+                    name: required(&name, "预制件名称")?.to_owned(),
+                    role: MaterialRole::Restated {
+                        from_operation: prior.code.clone(),
+                    },
+                    qty_page: Quantity::Count { value: count },
+                    qty_product: None,
+                    occurrences: Vec::new(),
+                    sources: vec![basis],
+                }
+            }
+        };
+        if !seen.insert(line.part_no.clone()) {
+            return Err(StoreError::Invalid(format!(
+                "物料 {} 重复，请合并用量",
+                line.part_no
+            )));
+        }
+        materials.push(line);
+    }
+    Ok(materials)
 }
 
 fn required<'a>(value: &'a str, name: &str) -> Result<&'a str> {

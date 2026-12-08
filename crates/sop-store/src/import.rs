@@ -314,6 +314,59 @@ impl Store {
         Ok(library)
     }
 
+    /// 检查工作表中的候选形状与版式登记勾选框的匹配情况。
+    pub fn inspect_layout_template_shapes(
+        &self,
+        layout_id: &str,
+        sheet_name: &str,
+        workbook_bytes: &[u8],
+    ) -> Result<sop_writer::TemplateShapeReport> {
+        let library = self.library()?;
+        let layout = library
+            .layouts
+            .iter()
+            .find(|l| l.id == layout_id)
+            .ok_or_else(|| StoreError::NotFound(format!("版式 {layout_id}")))?;
+        let book = sop_writer::SourceBook::open(workbook_bytes)
+            .map_err(|e| StoreError::Invalid(format!("工作簿无法打开：{e}")))?;
+        sop_writer::inspect_template_shapes(&book, sheet_name, layout)
+            .map_err(|e| StoreError::Invalid(format!("检查模板形状失败：{e}")))
+    }
+
+    /// 从受控成品 SOP 工作簿的指定工作表抽取母版，并更新公司库对应版式的母版文件。
+    /// 只供工程师在界面调用，不向 Agent 暴露。
+    pub fn extract_layout_template(
+        &mut self,
+        layout_id: &str,
+        sheet_name: &str,
+        workbook_bytes: &[u8],
+        mapping: &[(u32, String)],
+    ) -> Result<CompanyLibrary> {
+        let library = self.library()?;
+        let layout = library
+            .layouts
+            .iter()
+            .find(|l| l.id == layout_id)
+            .ok_or_else(|| StoreError::NotFound(format!("版式 {layout_id}")))?;
+        let book = sop_writer::SourceBook::open(workbook_bytes)
+            .map_err(|e| StoreError::Invalid(format!("工作簿无法打开：{e}")))?;
+        let template =
+            sop_writer::extract_template_with_mapping(&book, sheet_name, layout, mapping)
+                .map_err(|e| StoreError::Invalid(format!("抽取母版失败：{e}")))?;
+        let bytes = template
+            .to_package("模板", layout)
+            .and_then(|pkg| pkg.to_bytes())
+            .map_err(|e| StoreError::Invalid(format!("母版打包失败：{e}")))?;
+        sop_writer::Template::open(&bytes)
+            .map_err(|e| StoreError::Invalid(format!("母版校验失败：{e}")))?;
+        let path = self.library_file(&layout.template_file)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_at(parent))?;
+        }
+        fs::write(&path, &bytes).map_err(io_at(&path))?;
+        Ok(library)
+    }
+
     /// 导入一个项目目录。项目已存在且内容不同时，`replace` 为真才替换配方；
     /// 已有修订只核对不改写，新修订按当前配方重新复审并与上一修订比差异。
     /// 确认和署名只在摘要与所指修订一致时导入，其余记入 `dropped`。

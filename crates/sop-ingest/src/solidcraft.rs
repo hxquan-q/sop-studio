@@ -6,6 +6,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -18,6 +21,161 @@ const SCRIPT: &[u8] = br#"{"commands":[{"command":"component.list","params":{}}]
 /// Windows 下不弹控制台窗口。
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 临时缓存文件递增序号，避免同进程内重跑或并发时覆盖。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 供上层取消正在执行的 SolidCraft 子进程（及整棵子进程树）。
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    active_pid: Mutex<Option<u32>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 标记取消，并先请求优雅终止再强制终止当前活跃子进程树。
+    pub fn cancel(&self) {
+        let pid = {
+            let mut active = self
+                .inner
+                .active_pid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.inner.cancelled.store(true, Ordering::SeqCst);
+            active.take()
+        };
+        if let Some(pid) = pid {
+            terminate_process_tree(pid);
+        }
+    }
+
+    /// 登记刚启动的子进程 PID；若在启动期间已被取消，则立即终止该子进程树并返回 `false`。
+    fn register_pid(&self, pid: u32) -> bool {
+        let mut active = self
+            .inner
+            .active_pid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.inner.cancelled.load(Ordering::SeqCst) {
+            drop(active);
+            terminate_process_tree(pid);
+            return false;
+        }
+        *active = Some(pid);
+        true
+    }
+
+    fn clear_pid(&self, pid: u32) {
+        let mut active = self
+            .inner
+            .active_pid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *active == Some(pid) {
+            *active = None;
+        }
+    }
+}
+
+struct PidGuard<'a> {
+    token: &'a CancelToken,
+    pid: u32,
+}
+
+impl Drop for PidGuard<'_> {
+    fn drop(&mut self) {
+        self.token.clear_pid(self.pid);
+    }
+}
+
+/// 先请求优雅终止整棵子进程树，超时后强制终止，避免孤儿进程残留。
+fn terminate_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid_str = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/PID", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if !process_alive_windows(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let pid_str = pid.to_string();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &pid_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn process_alive_windows(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    let filter = format!("PID eq {pid}");
+    Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.contains(&format!("\"{pid}\""))
+        })
+        .unwrap_or(false)
+}
 
 /// SolidCraft 按扩展名选解析器。临时 .step 副本与使用它的会话共存，原件名不变。
 pub struct SolidCraftStep {
@@ -82,12 +240,33 @@ impl SolidCraft {
 
     /// `--version` 输出的版本号，例如 `0.53.0`。
     pub fn version(&self) -> Result<String, IngestError> {
-        let out = self
+        self.version_cancellable(&CancelToken::new())
+    }
+
+    fn version_cancellable(&self, cancel: &CancelToken) -> Result<String, IngestError> {
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        let child = self
             .command()
             .arg("--version")
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| self.failed(format!("无法启动：{e}")))?;
+        let pid = child.id();
+        if !cancel.register_pid(pid) {
+            let _ = child.wait_with_output();
+            return Err(IngestError::Cancelled);
+        }
+        let _guard = PidGuard { token: cancel, pid };
+        let out = child
+            .wait_with_output()
+            .map_err(|e| self.failed(format!("等待结束失败：{e}")))?;
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         let version = text
             .split_whitespace()
@@ -103,33 +282,67 @@ impl SolidCraft {
 
     /// 读出 `step` 的实例树（`run --results` 的原始 JSON），按版本和摘要缓存在 `cache_dir` 下。
     pub fn assembly(&self, step: &Path, cache_dir: &Path) -> Result<Vec<u8>, IngestError> {
-        let dir = cache_dir.join(self.version()?);
+        self.assembly_cancellable(step, cache_dir, &CancelToken::new())
+    }
+
+    /// 可取消地读出 `step` 的实例树；收到 `cancel` 时终止 SolidCraft 子进程树并清理临时文件，不写入半成品缓存。
+    pub fn assembly_cancellable(
+        &self,
+        step: &Path,
+        cache_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, IngestError> {
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        let dir = cache_dir.join(self.version_cancellable(cancel)?);
         let cached = dir.join(format!("{}.json", file_sha256(step)?));
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         match fs::read(&cached) {
             Ok(bytes) => return Ok(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(&cached, e)),
         }
         fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(
-            ".{}.{}.tmp",
+            ".{}.{}.{}.tmp",
             file_name(&cached),
-            std::process::id()
+            std::process::id(),
+            seq
         ));
-        let bytes = self.run(step, &tmp);
+        let bytes = self.run_cancellable(step, &tmp, cancel);
         let bytes = match bytes {
-            Ok(b) => b,
+            Ok(b) if !cancel.is_cancelled() => b,
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(IngestError::Cancelled);
+            }
             Err(e) => {
                 // 半成品不留作缓存；删除失败时下次会被覆盖。
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
         };
+        if cancel.is_cancelled() {
+            let _ = fs::remove_file(&tmp);
+            return Err(IngestError::Cancelled);
+        }
         fs::rename(&tmp, &cached).map_err(|e| io_err(&cached, e))?;
         Ok(bytes)
     }
 
-    fn run(&self, step: &Path, json_out: &Path) -> Result<Vec<u8>, IngestError> {
+    fn run_cancellable(
+        &self,
+        step: &Path,
+        json_out: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, IngestError> {
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let input = SolidCraftStep::prepare(step)?;
         let mut child = self
             .command()
@@ -146,14 +359,27 @@ impl SolidCraft {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| self.failed(format!("无法启动：{e}")))?;
+        let pid = child.id();
+        if !cancel.register_pid(pid) {
+            let _ = child.wait_with_output();
+            return Err(IngestError::Cancelled);
+        }
+        let _guard = PidGuard { token: cancel, pid };
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(SCRIPT)
-                .map_err(|e| self.failed(format!("写入脚本失败：{e}")))?;
+            if let Err(e) = stdin.write_all(SCRIPT) {
+                if cancel.is_cancelled() {
+                    let _ = child.wait_with_output();
+                    return Err(IngestError::Cancelled);
+                }
+                return Err(self.failed(format!("写入脚本失败：{e}")));
+            }
         }
         let out = child
             .wait_with_output()
             .map_err(|e| self.failed(format!("等待结束失败：{e}")))?;
+        if cancel.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let bytes = fs::read(json_out).unwrap_or_default();
         // 失败的一步会以 {results, error} 写进结果文件，退出码不一定非零。
         let script_error = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -221,4 +447,103 @@ pub fn file_sha256(path: &Path) -> Result<String, IngestError> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_terminates_running_solidcraft_tree_and_cleans_tmp() {
+        let dir = TempDir::new().unwrap();
+        let step = dir.path().join("slow.step");
+        fs::write(&step, b"ISO-10303-21;SLOW").unwrap();
+        let marker = dir.path().join("pids.txt");
+        let cache = dir.path().join("cache");
+
+        // 模拟 SolidCraft：--version 立即返回；run 时派生孙进程并休眠 60 秒，将子/孙 PID 写入标记文件。
+        let ps = dir.path().join("fake_sc.ps1");
+        let ps_body = format!(
+            concat!(
+                "$child = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru\n",
+                "Set-Content -Path '{}' -Value (\"$PID,$($child.Id)\")\n",
+                "Start-Sleep -Seconds 60\n"
+            ),
+            marker.display()
+        );
+        fs::write(&ps, ps_body).unwrap();
+        let cmd = dir.path().join("fake_sc.cmd");
+        fs::write(
+            &cmd,
+            format!(
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
+                ps.display()
+            ),
+        )
+        .unwrap();
+
+        let sc = SolidCraft::new(&cmd);
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let step_bg = step.clone();
+        let cache_bg = cache.clone();
+        let started = Instant::now();
+        let handle =
+            std::thread::spawn(move || sc.assembly_cancellable(&step_bg, &cache_bg, &cancel_bg));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        let mut pids = None;
+        while Instant::now() < wait_deadline {
+            if let Ok(text) = fs::read_to_string(&marker) {
+                let parts: Vec<u32> = text
+                    .trim()
+                    .split(',')
+                    .filter_map(|s| s.trim().parse().ok())
+                    .collect();
+                if parts.len() == 2 {
+                    pids = Some((parts[0], parts[1]));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (child_pid, grandchild_pid) = pids.expect("fake SolidCraft did not start in time");
+        assert!(process_alive_windows(child_pid));
+        assert!(process_alive_windows(grandchild_pid));
+
+        cancel.cancel();
+        let outcome = handle.join().unwrap();
+        assert!(
+            matches!(outcome, Err(IngestError::Cancelled)),
+            "expected Cancelled, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 等待 OS 回收进程句柄，确认子进程和孙进程均已退出，无孤儿残留。
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < exit_deadline
+            && (process_alive_windows(child_pid) || process_alive_windows(grandchild_pid))
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !process_alive_windows(child_pid),
+            "child pid {child_pid} still alive"
+        );
+        assert!(
+            !process_alive_windows(grandchild_pid),
+            "grandchild pid {grandchild_pid} still alive (orphan!)"
+        );
+
+        // 缓存目录下不应残留 .tmp 或半成品 .json。
+        if let Ok(entries) = fs::read_dir(cache.join("0.53.0-test")) {
+            let leftovers: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            assert!(leftovers.is_empty(), "leftover cache files: {leftovers:?}");
+        }
+    }
 }

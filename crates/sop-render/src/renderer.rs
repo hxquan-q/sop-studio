@@ -20,13 +20,24 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// 焦点件着色。
-const HIGHLIGHT: &str = "#E8590C";
-/// 局部视图的默认视角：从正面偏右上方斜看。
-const DEFAULT_YAW: f64 = 0.6;
-const DEFAULT_PITCH: f64 = 0.55;
-/// 局部视图中零件占画面的比例，两侧留给标注。
-const FILL: f64 = 0.6 / 1.1;
+/// 白模基底色（用于背景参照件/腔体与白模细节图），高对比浅灰白，呈现干净工程白模质感。
+const WHITE_MODEL: &str = "#ECEFF3";
+/// 焦点件调色板：同类零件同色，多类零件自动区分颜色，便于工位按图号辨认。
+const FOCUS_PALETTE: &[&str] = &[
+    "#E8590C",
+    "#D97706",
+    "#16A34A",
+    "#2563EB",
+    "#9333EA",
+    "#DC2626",
+];
+/// 局部视图的默认视角：偏高俯角便于看清腔内安装位。
+const DEFAULT_YAW: f64 = 0.52;
+const DEFAULT_PITCH: f64 = 0.78;
+/// 局部装配视图填充比例：模型占满大部分画面，同时保留引线与标注边距。
+const FILL_LOCAL: f64 = 0.76;
+/// 放大细节白模填充比例：单个零件/组件/预制件放大特写。
+const FILL_DETAIL: f64 = 0.84;
 
 /// 96 dpi 下一个像素对应的 EMU；出图按两倍分辨率。
 const EMU_PER_PIXEL: f64 = 9525.0;
@@ -60,6 +71,7 @@ pub struct Renderer {
 }
 
 /// 装配实例的名称和包围盒。
+#[derive(Clone)]
 struct Part {
     path: Vec<u64>,
     name: String,
@@ -202,27 +214,83 @@ impl Renderer {
             changes.hidden.clone_from(&paths.hidden);
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
-        let mut components: Vec<String> = focus.iter().map(|part| part.name.clone()).collect();
-        components.sort();
-        components.dedup();
-        if !components.is_empty() {
-            changes.colored.clone_from(&components);
+        // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
+        // 焦点件按组件基名分组赋高对比色（单组件纯细节图若无参照件则用白模+微暖高亮）。
+        let mut context_components: Vec<String> =
+            context.iter().map(|part| part.name.clone()).collect();
+        context_components.sort();
+        context_components.dedup();
+        if !context_components.is_empty() {
+            changes.colored.extend(context_components.iter().cloned());
             self.session.command(
                 "appearance.assign",
-                json!({ "components": components, "color": HIGHLIGHT }),
+                json!({
+                    "components": context_components,
+                    "color": WHITE_MODEL,
+                    "pbr": { "metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45 }
+                }),
                 STEP_TIMEOUT,
             )?;
         }
 
+        let mut focus_groups: Vec<(String, Vec<String>)> = Vec::new();
+        for part in focus {
+            let key = display_name(&part.name).to_owned();
+            if let Some((_, list)) = focus_groups.iter_mut().find(|(k, _)| k == &key) {
+                if !list.contains(&part.name) {
+                    list.push(part.name.clone());
+                }
+            } else {
+                focus_groups.push((key, vec![part.name.clone()]));
+            }
+        }
+        let is_detail = request.purpose == ViewPurpose::Foolproof
+            || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
+        let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
+        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
+            changes.colored.extend(components.iter().cloned());
+            let color = if pure_white_detail {
+                WHITE_MODEL
+            } else {
+                FOCUS_PALETTE[idx % FOCUS_PALETTE.len()]
+            };
+            self.session.command(
+                "appearance.assign",
+                json!({
+                    "components": components,
+                    "color": color,
+                    "pbr": { "metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45 }
+                }),
+                STEP_TIMEOUT,
+            )?;
+        }
+        changes.colored.sort();
+        changes.colored.dedup();
+
         let aspect = f64::from(size[0]) / f64::from(size[1]);
-        let mut orbit = if isolate {
-            let bounds = focus
-                .iter()
-                .chain(context)
-                .map(|part| part.bounds)
-                .reduce(Bounds::union)
-                .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?;
-            Orbit::framing(bounds, DEFAULT_YAW, DEFAULT_PITCH, aspect, FILL)
+        let fill = if is_detail { FILL_DETAIL } else { FILL_LOCAL };
+        let isolated_bounds = if isolate {
+            let framing_parts: Vec<Bounds> = if is_detail {
+                // 细节放大图只按焦点件包围盒取景，直接拉近放大到安装局部/预制件。
+                focus.iter().map(|part| part.bounds).collect()
+            } else {
+                focus
+                    .iter()
+                    .chain(context)
+                    .map(|part| part.bounds)
+                    .collect()
+            };
+            Some(
+                framing_parts
+                    .into_iter()
+                    .reduce(Bounds::union)
+                    .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?,
+            )
+        } else {
+            None
+        };
+        let mut orbit = if let Some(bounds) = isolated_bounds {
+            Orbit::framing(bounds, DEFAULT_YAW, DEFAULT_PITCH, aspect, fill)
         } else {
             let fit = self.session.command(
                 "render.camera.fit",
@@ -235,8 +303,37 @@ impl Renderer {
             orbit = orbit.flipped();
         }
 
+        let visible_scope = isolate.then_some(&shown[..]);
+        let probe = probe_sample(focus, 6);
+        let probe_slice = if probe.len() < focus.len() {
+            &probe[..]
+        } else {
+            focus
+        };
+        let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope)?;
+        let mut best_hits = initial_probe.iter().filter(|h| h.is_some()).count();
+        let mut winning_probe = Some(initial_probe);
+        if !probe_slice.is_empty() && best_hits < probe_slice.len() {
+            for candidate in fallback_orbits(orbit, isolated_bounds, aspect, fill) {
+                let candidate_hits =
+                    self.pick(candidate, probe_slice, &paths.hidden, visible_scope)?;
+                let count = candidate_hits.iter().filter(|h| h.is_some()).count();
+                if count > best_hits {
+                    orbit = candidate;
+                    winning_probe = Some(candidate_hits);
+                    best_hits = count;
+                    if best_hits == probe_slice.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        let hits = if probe_slice.len() == focus.len() {
+            winning_probe.unwrap_or_default()
+        } else {
+            self.pick(orbit, focus, &paths.hidden, visible_scope)?
+        };
         let png = self.screenshot(orbit, size)?;
-        let hits = self.pick(orbit, focus, &paths.hidden, isolate.then_some(&shown[..]))?;
         Ok(Shot { orbit, png, hits })
     }
 
@@ -597,9 +694,80 @@ fn first_visible(
     Ok(None)
 }
 
+/// 焦点件被遮挡时依次尝试的备选视角：先翻到对面（如腔体开口侧），再试正俯视开口侧，局部视图再补其余方位。
+/// 焦点件较多时按等步长抽取代表子集探测视角，再对胜出视角做全量精确 B-Rep 拾取。
+fn probe_sample(focus: &[Part], max: usize) -> Vec<Part> {
+    if focus.len() <= max || max == 0 {
+        return focus.to_vec();
+    }
+    let last = focus.len() - 1;
+    (0..max)
+        .map(|i| focus[i * last / (max - 1)].clone())
+        .collect()
+}
+
+fn fallback_orbits(
+    orbit: Orbit,
+    isolated_bounds: Option<Bounds>,
+    aspect: f64,
+    fill: f64,
+) -> Vec<Orbit> {
+    let mut out = vec![orbit.flipped()];
+    if let Some(bounds) = isolated_bounds {
+        // 开口侧高俯角（近俯视），减少腔壁遮挡并更贴近工艺图纸视角。
+        let flipped_pitch = if orbit.pitch >= 0.0 { -1.25 } else { 1.25 };
+        out.push(Orbit::framing(
+            bounds,
+            orbit.yaw + std::f64::consts::PI,
+            flipped_pitch,
+            aspect,
+            fill,
+        ));
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        for delta in [half_pi, -half_pi] {
+            out.push(Orbit::framing(
+                bounds,
+                orbit.yaw + delta,
+                -orbit.pitch,
+                aspect,
+                fill,
+            ));
+            out.push(Orbit::framing(
+                bounds,
+                orbit.yaw + delta,
+                orbit.pitch,
+                aspect,
+                fill,
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_orbits_try_flipped_side_first() {
+        let base = Orbit {
+            target: [0.0, 0.0, 0.0],
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            distance: 100.0,
+        };
+        let overview = fallback_orbits(base, None, 1.5, FILL_LOCAL);
+        assert_eq!(overview.len(), 1);
+        assert_eq!(overview[0], base.flipped());
+
+        let bounds = Bounds {
+            min: [-10.0, -10.0, -5.0],
+            max: [10.0, 10.0, 5.0],
+        };
+        let local = fallback_orbits(base, Some(bounds), 1.5, FILL_LOCAL);
+        assert_eq!(local.len(), 6);
+        assert_eq!(local[0], base.flipped());
+    }
 
     #[test]
     fn paths_and_names_are_parsed() {
@@ -644,5 +812,24 @@ mod tests {
         assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 7, 1]));
         assert!(first_visible(&Value::Null, &hidden, None)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn probe_sample_caps_and_spans_endpoints() {
+        let parts: Vec<Part> = (0..20)
+            .map(|i| Part {
+                path: vec![i],
+                name: format!("p{i}"),
+                bounds: Bounds {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 1.0, 1.0],
+                },
+            })
+            .collect();
+        let sampled = probe_sample(&parts, 6);
+        assert_eq!(sampled.len(), 6);
+        assert_eq!(sampled.first().unwrap().path, vec![0]);
+        assert_eq!(sampled.last().unwrap().path, vec![19]);
+        assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
     }
 }

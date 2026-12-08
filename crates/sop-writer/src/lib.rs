@@ -16,4 +16,7 @@ pub use cellref::CellRef;
 pub use error::{Result, WriteError};
 pub use inspect::{BookView, ShapeView, SheetView};
 pub use package::Package;
-pub use template::{SourceBook, Template, extract_template};
+pub use template::{
+    ShapeCandidate, SourceBook, Template, TemplateShapeReport, extract_template,
+    extract_template_with_mapping, inspect_template_shapes,
+};
