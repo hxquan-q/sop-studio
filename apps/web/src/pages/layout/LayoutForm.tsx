@@ -1,6 +1,13 @@
-import { Button, IconButton } from "@raystack/apsara";
 import { Trash2, X } from "lucide-react";
-import type { ChangeEvent, InputHTMLAttributes, ReactNode } from "react";
+import { useId, type ChangeEvent, type InputHTMLAttributes, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableRow } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
 import type { CalloutStyle } from "../../model/CalloutStyle";
 import type { DraftCheckbox } from "../../model/DraftCheckbox";
 import type { HeaderFlag } from "../../model/HeaderFlag";
@@ -12,6 +19,7 @@ import type { SheetMap } from "../../model/SheetMap";
 import type { TableColumn } from "../../model/TableColumn";
 import type { TableMap } from "../../model/TableMap";
 import { groupColumns, withColumn, withField, withTable, type Pending, type Regions } from "./draft";
+import { IconAction } from "./IconAction";
 import {
   columnLabels,
   columnOrder,
@@ -30,6 +38,14 @@ import {
 
 type Control = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 
+/** 选择框的选项值不能为空串，「不用」换成这个值。 */
+const UNUSED = "unused";
+
+const fieldSetClass = "min-w-0 gap-2.5";
+const legendClass = "font-semibold";
+const fieldClass = "gap-1.5";
+const gridClass = "grid grid-cols-2 gap-x-3.5 gap-y-2.5";
+
 /** 事件对象在处理函数返回后就清空了，先取出值再交给状态更新。 */
 function text(apply: (value: string) => void) {
   return (event: ChangeEvent<Control>) => apply(event.currentTarget.value);
@@ -39,7 +55,7 @@ function text(apply: (value: string) => void) {
 function NumberInput({ value, onCommit, ...rest }: { value: number; onCommit: (value: number) => void }
   & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "defaultValue" | "type" | "onBlur">) {
   return (
-    <input {...rest} key={value} type="number" defaultValue={value} onBlur={(event) => {
+    <Input {...rest} key={value} type="number" defaultValue={value} onBlur={(event) => {
       const next = event.currentTarget.valueAsNumber;
       if (Number.isFinite(next) && next !== value) onCommit(next);
       else event.currentTarget.value = String(value);
@@ -47,15 +63,15 @@ function NumberInput({ value, onCommit, ...rest }: { value: number; onCommit: (v
   );
 }
 
-function ColorInput({ label, value, onValue }: { label: string; value: string; onValue: (value: string) => void }) {
+function ColorInput({ id, label, value, onValue }: { id: string; label: string; value: string; onValue: (value: string) => void }) {
   return (
-    <label className="layout-color">
-      {label}
-      <span>
-        <span className="layout-swatch" style={{ background: `#${value}` }} aria-hidden="true" />
-        <input value={value} maxLength={6} spellCheck={false} onChange={text(onValue)} />
-      </span>
-    </label>
+    <Field className={fieldClass}>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <div className="flex items-center gap-1.5">
+        <span className="size-4.5 flex-none rounded-sm border border-input" style={{ background: `#${value}` }} aria-hidden="true" />
+        <Input id={id} value={value} maxLength={6} spellCheck={false} onChange={text(onValue)} />
+      </div>
+    </Field>
   );
 }
 
@@ -66,7 +82,7 @@ function PickButton({ active, label, onClick, children }: {
   children: ReactNode;
 }) {
   return (
-    <Button type="button" size="small" variant={active ? "solid" : "outline"} color={active ? "accent" : "neutral"}
+    <Button type="button" size="sm" variant={active ? "default" : "outline"}
       aria-pressed={active} aria-label={label} onClick={onClick}>{children}</Button>
   );
 }
@@ -90,6 +106,7 @@ export function LayoutForm({
   removeGroup: (table: TableKey, group: number) => void;
   clearTable: (table: TableKey) => void;
 }) {
+  const uid = useId();
   const { map } = layout;
   const editMap = (change: (map: SheetMap) => SheetMap) => editLayout((current) => ({ ...current, map: change(current.map) }));
   const setStyle = (patch: Partial<CalloutStyle>) =>
@@ -100,177 +117,236 @@ export function LayoutForm({
   const pickingSlot = pending?.kind === "slot";
 
   return (
-    <div className="layout-form">
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>基本</legend>
-        <div className="flow-grid">
-          <label>版式编号<input value={layout.id} onChange={text((id) => editLayout((current) => ({ ...current, id })))} /></label>
-          <label>名称<input value={layout.name} onChange={text((name) => editLayout((current) => ({ ...current, name })))} /></label>
-          <label>模板号<input value={layout.templateNo}
-            onChange={text((templateNo) => editLayout((current) => ({ ...current, templateNo })))} /></label>
-          <label>数字宽度（像素）<NumberInput value={map.grid.maxDigitWidthPx} min={1} step="any"
-            onCommit={(maxDigitWidthPx) => editMap((current) => ({ ...current, grid: { ...current.grid, maxDigitWidthPx } }))} /></label>
-          <label>纸张<select value={layout.paper}
-            onChange={text((paper) => editLayout((current) => ({ ...current, paper: paper as Paper })))}>
-            {(Object.keys(paperLabels) as Paper[]).map((paper) => <option key={paper} value={paper}>{paperLabels[paper]}</option>)}
-          </select></label>
-          <label>方向<select value={layout.orientation}
-            onChange={text((orientation) => editLayout((current) => ({ ...current, orientation: orientation as Orientation })))}>
-            {(Object.keys(orientationLabels) as Orientation[]).map((orientation) => (
-              <option key={orientation} value={orientation}>{orientationLabels[orientation]}</option>
-            ))}
-          </select></label>
+    <div className="grid gap-4">
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>基本</FieldLegend>
+        <div className={gridClass}>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-id`}>版式编号</FieldLabel>
+            <Input id={`${uid}-id`} value={layout.id} onChange={text((id) => editLayout((current) => ({ ...current, id })))} />
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-name`}>名称</FieldLabel>
+            <Input id={`${uid}-name`} value={layout.name} onChange={text((name) => editLayout((current) => ({ ...current, name })))} />
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-template-no`}>模板号</FieldLabel>
+            <Input id={`${uid}-template-no`} value={layout.templateNo}
+              onChange={text((templateNo) => editLayout((current) => ({ ...current, templateNo })))} />
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-digit-width`}>数字宽度（像素）</FieldLabel>
+            <NumberInput id={`${uid}-digit-width`} value={map.grid.maxDigitWidthPx} min={1} step="any"
+              onCommit={(maxDigitWidthPx) => editMap((current) => ({ ...current, grid: { ...current.grid, maxDigitWidthPx } }))} />
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-paper`}>纸张</FieldLabel>
+            <Select value={layout.paper} disabled={disabled}
+              onValueChange={(paper) => editLayout((current) => ({ ...current, paper: paper as Paper }))}>
+              <SelectTrigger id={`${uid}-paper`}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {(Object.keys(paperLabels) as Paper[]).map((paper) => <SelectItem key={paper} value={paper}>{paperLabels[paper]}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-orientation`}>方向</FieldLabel>
+            <Select value={layout.orientation} disabled={disabled}
+              onValueChange={(orientation) => editLayout((current) => ({ ...current, orientation: orientation as Orientation }))}>
+              <SelectTrigger id={`${uid}-orientation`}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {(Object.keys(orientationLabels) as Orientation[]).map((orientation) => (
+                  <SelectItem key={orientation} value={orientation}>{orientationLabels[orientation]}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
         </div>
-        <div className="layout-inline">
-          <label>打印区域<input value={map.printArea}
-            onChange={text((printArea) => editMap((current) => ({ ...current, printArea })))} /></label>
-          <Button type="button" size="small" variant="outline" color="neutral" disabled={!selection}
+        <div className="flex items-end gap-2">
+          <Field className={`${fieldClass} flex-1`}>
+            <FieldLabel htmlFor={`${uid}-print-area`}>打印区域</FieldLabel>
+            <Input id={`${uid}-print-area`} value={map.printArea}
+              onChange={text((printArea) => editMap((current) => ({ ...current, printArea })))} />
+          </Field>
+          <Button type="button" size="sm" variant="outline" disabled={!selection}
             onClick={() => {
               if (selection) editMap((current) => ({ ...current, printArea: selection }));
             }}>用当前选区</Button>
         </div>
-      </fieldset>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>字段</legend>
-        <table className="layout-fields">
-          <tbody>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>字段</FieldLegend>
+        <Table>
+          <TableBody>
             {fieldOrder.map((field) => {
               const label = fieldLabels[field];
               const cell = map.fields.find((item) => item.field === field)?.cell;
               const active = pending?.kind === "field" && pending.field === field;
               return (
-                <tr key={field} aria-current={active ? "true" : undefined}>
-                  <th scope="row">{label}</th>
-                  <td><code>{cell}</code></td>
-                  <td className="layout-readback">{cell && texts.get(cell)}</td>
-                  <td>
-                    <div className="layout-row-actions">
+                <TableRow key={field} className="aria-[current=true]:bg-primary-soft" aria-current={active ? "true" : undefined}>
+                  <TableHead scope="row" className="h-auto px-1 py-0.5 font-normal text-muted-foreground">{label}</TableHead>
+                  <TableCell className="px-1 py-0.5"><code className="font-mono text-xs">{cell}</code></TableCell>
+                  <TableCell className="max-w-30 truncate px-1 py-0.5 text-muted-foreground">{cell && texts.get(cell)}</TableCell>
+                  <TableCell className="px-1 py-0.5">
+                    <div className="flex items-center justify-end gap-1">
                       <PickButton active={active} label={`指认 ${label}`}
                         onClick={() => pick(active ? undefined : { kind: "field", field })}>指认</PickButton>
                       {cell && (
-                        <IconButton type="button" size={2} aria-label={`清除 ${label}`}
+                        <IconAction label={`清除 ${label}`}
                           onClick={() => editMap((current) => ({ ...current, fields: withField(current.fields, field) }))}>
-                          <X size={14} />
-                        </IconButton>
+                          <X className="size-3.5" />
+                        </IconAction>
                       )}
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               );
             })}
-          </tbody>
-        </table>
-      </fieldset>
+          </TableBody>
+        </Table>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>表格</legend>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>表格</FieldLegend>
         {tableOrder.map((key) => (
-          <TableEditor key={key} name={key} table={map[key]} regions={regions[key]} pending={pending} pick={pick}
+          <TableEditor key={key} name={key} table={map[key]} regions={regions[key]} pending={pending} disabled={disabled} pick={pick}
             edit={(change) => editMap((current) => withTable(current, key, change(current[key])))}
             removeGroup={(group) => removeGroup(key, group)} clear={() => clearTable(key)} />
         ))}
-      </fieldset>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>勾选框</legend>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>勾选框</FieldLegend>
         {checkboxes.map((box, at) => {
           const shape = shapes.find((item) => item.id === box.shapeId);
           const name = shape ? `${shape.name} · ${shape.id}` : String(box.shapeId);
+          const boxId = `${uid}-box-${box.shapeId}`;
           return (
-            <div className="layout-checkbox" key={box.shapeId}>
-              <div className="layout-checkbox-head">
-                <code>{name}</code>
-                <IconButton type="button" size={2} aria-label={`删除 ${name}`}
-                  onClick={() => editCheckboxes((list) => list.filter((_, index) => index !== at))}>
-                  <Trash2 size={14} />
-                </IconButton>
+            <div className="grid gap-2 rounded-lg border p-3" key={box.shapeId}>
+              <div className="flex items-center justify-between gap-2">
+                <code className="font-mono text-xs">{name}</code>
+                <IconAction label={`删除 ${name}`} onClick={() => editCheckboxes((list) => list.filter((_, index) => index !== at))}>
+                  <Trash2 className="size-3.5" />
+                </IconAction>
               </div>
-              <div className="flow-grid">
-                <label>标志<select value={box.flag} onChange={text((flag) => editBox(at, { flag: flag as HeaderFlag }))}>
-                  {flagOrder.map((flag) => <option key={flag} value={flag}>{flagLabels[flag]}</option>)}
-                </select></label>
-                <label>取值<select value={box.value ? "yes" : "no"} onChange={text((value) => editBox(at, { value: value === "yes" }))}>
-                  <option value="yes">是</option>
-                  <option value="no">否</option>
-                </select></label>
-                <ColorInput label="选中色" value={box.checkedFill} onValue={(checkedFill) => editBox(at, { checkedFill })} />
-                <ColorInput label="未选中色" value={box.uncheckedFill} onValue={(uncheckedFill) => editBox(at, { uncheckedFill })} />
+              <div className={gridClass}>
+                <Field className={fieldClass}>
+                  <FieldLabel htmlFor={`${boxId}-flag`}>标志</FieldLabel>
+                  <Select value={box.flag} disabled={disabled} onValueChange={(flag) => editBox(at, { flag: flag as HeaderFlag })}>
+                    <SelectTrigger id={`${boxId}-flag`}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {flagOrder.map((flag) => <SelectItem key={flag} value={flag}>{flagLabels[flag]}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field className={fieldClass}>
+                  <FieldLabel htmlFor={`${boxId}-value`}>取值</FieldLabel>
+                  <Select value={box.value ? "yes" : "no"} disabled={disabled} onValueChange={(value) => editBox(at, { value: value === "yes" })}>
+                    <SelectTrigger id={`${boxId}-value`}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="yes">是</SelectItem>
+                      <SelectItem value="no">否</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <ColorInput id={`${boxId}-checked`} label="选中色" value={box.checkedFill}
+                  onValue={(checkedFill) => editBox(at, { checkedFill })} />
+                <ColorInput id={`${boxId}-unchecked`} label="未选中色" value={box.uncheckedFill}
+                  onValue={(uncheckedFill) => editBox(at, { uncheckedFill })} />
               </div>
             </div>
           );
         })}
-        <div className="flow-actions">
+        <div className="flex flex-wrap items-center gap-2">
           <PickButton active={pickingBoxes} label="指认勾选框" onClick={() => pick(pickingBoxes ? undefined : { kind: "checkbox" })}>
             指认
           </PickButton>
         </div>
-      </fieldset>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>放图区域</legend>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>放图区域</FieldLegend>
         {map.panelSlots.length > 0 && (
-          <ul className="layout-list">
+          <ul className="grid gap-1">
             {map.panelSlots.map((slot, at) => (
-              <li key={`${at}:${slot}`}>
-                <code>{slot}</code>
-                <IconButton type="button" size={2} aria-label={`删除放图区域 ${slot}`}
+              <li key={`${at}:${slot}`} className="flex items-center justify-between gap-2">
+                <code className="font-mono text-xs">{slot}</code>
+                <IconAction label={`删除放图区域 ${slot}`}
                   onClick={() => editMap((current) => ({ ...current, panelSlots: current.panelSlots.filter((_, index) => index !== at) }))}>
-                  <Trash2 size={14} />
-                </IconButton>
+                  <Trash2 className="size-3.5" />
+                </IconAction>
               </li>
             ))}
           </ul>
         )}
-        <div className="flow-actions">
+        <div className="flex flex-wrap items-center gap-2">
           <PickButton active={pickingSlot} label="框选放图区域" onClick={() => pick(pickingSlot ? undefined : { kind: "slot" })}>
             框选
           </PickButton>
         </div>
-      </fieldset>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>写法</legend>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>写法</FieldLegend>
         {formatOrder.map((key) => (
-          <label key={key}>{formatLabels[key]}<textarea rows={2} value={map.formats[key]}
-            onChange={text((value) => editMap((current) => ({ ...current, formats: { ...current.formats, [key]: value } })))} /></label>
+          <Field key={key} className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-format-${key}`}>{formatLabels[key]}</FieldLabel>
+            <Textarea id={`${uid}-format-${key}`} rows={2} value={map.formats[key]}
+              onChange={text((value) => editMap((current) => ({ ...current, formats: { ...current.formats, [key]: value } })))} />
+          </Field>
         ))}
-      </fieldset>
+      </FieldSet>
 
-      <fieldset className="flow-fields" disabled={disabled}>
-        <legend>标注样式</legend>
-        <div className="flow-grid">
-          <ColorInput label="填充色" value={map.calloutStyle.fill} onValue={(fill) => setStyle({ fill })} />
-          <ColorInput label="线条色" value={map.calloutStyle.line} onValue={(line) => setStyle({ line })} />
-          <label>线宽（EMU）<NumberInput value={map.calloutStyle.lineWidth} min={0}
-            onCommit={(lineWidth) => setStyle({ lineWidth })} /></label>
-          <ColorInput label="文字色" value={map.calloutStyle.textColor} onValue={(textColor) => setStyle({ textColor })} />
-          <label>字号（1/100 磅）<NumberInput value={map.calloutStyle.fontSize} min={1}
-            onCommit={(fontSize) => setStyle({ fontSize })} /></label>
-          <label className="flow-check"><input type="checkbox" checked={map.calloutStyle.bold} onChange={(event) => {
-            const bold = event.currentTarget.checked;
-            setStyle({ bold });
-          }} />加粗</label>
-          <label>东亚字体<input value={map.calloutStyle.eastAsianFont}
-            onChange={text((eastAsianFont) => setStyle({ eastAsianFont }))} /></label>
-          <label>西文字体<input value={map.calloutStyle.latinFont}
-            onChange={text((latinFont) => setStyle({ latinFont }))} /></label>
+      <FieldSet className={fieldSetClass} disabled={disabled}>
+        <FieldLegend variant="label" className={legendClass}>标注样式</FieldLegend>
+        <div className={gridClass}>
+          <ColorInput id={`${uid}-fill`} label="填充色" value={map.calloutStyle.fill} onValue={(fill) => setStyle({ fill })} />
+          <ColorInput id={`${uid}-line`} label="线条色" value={map.calloutStyle.line} onValue={(line) => setStyle({ line })} />
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-line-width`}>线宽（EMU）</FieldLabel>
+            <NumberInput id={`${uid}-line-width`} value={map.calloutStyle.lineWidth} min={0}
+              onCommit={(lineWidth) => setStyle({ lineWidth })} />
+          </Field>
+          <ColorInput id={`${uid}-text-color`} label="文字色" value={map.calloutStyle.textColor}
+            onValue={(textColor) => setStyle({ textColor })} />
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-font-size`}>字号（1/100 磅）</FieldLabel>
+            <NumberInput id={`${uid}-font-size`} value={map.calloutStyle.fontSize} min={1}
+              onCommit={(fontSize) => setStyle({ fontSize })} />
+          </Field>
+          <Field orientation="horizontal" className="self-end">
+            <Checkbox id={`${uid}-bold`} checked={map.calloutStyle.bold} onCheckedChange={(checked) => setStyle({ bold: checked === true })} />
+            <FieldLabel htmlFor={`${uid}-bold`}>加粗</FieldLabel>
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-east-asian-font`}>东亚字体</FieldLabel>
+            <Input id={`${uid}-east-asian-font`} value={map.calloutStyle.eastAsianFont}
+              onChange={text((eastAsianFont) => setStyle({ eastAsianFont }))} />
+          </Field>
+          <Field className={fieldClass}>
+            <FieldLabel htmlFor={`${uid}-latin-font`}>西文字体</FieldLabel>
+            <Input id={`${uid}-latin-font`} value={map.calloutStyle.latinFont}
+              onChange={text((latinFont) => setStyle({ latinFont }))} />
+          </Field>
         </div>
-      </fieldset>
+      </FieldSet>
     </div>
   );
 }
 
-function TableEditor({ name, table, regions, pending, pick, edit, removeGroup, clear }: {
+function TableEditor({ name, table, regions, pending, disabled, pick, edit, removeGroup, clear }: {
   name: TableKey;
   table: TableMap;
   regions: readonly string[][];
   pending?: Pending;
+  disabled: boolean;
   pick: (pending?: Pending) => void;
   edit: (change: (table: TableMap) => TableMap) => void;
   removeGroup: (group: number) => void;
   clear: () => void;
 }) {
+  const uid = useId();
   const label = tableLabels[name];
   const framing = pending?.kind === "table" && pending.table === name ? pending : undefined;
   const framingFirst = framing !== undefined && !framing.addGroup;
@@ -283,47 +359,58 @@ function TableEditor({ name, table, regions, pending, pick, edit, removeGroup, c
   }));
 
   return (
-    <section className="layout-table" aria-label={label}>
-      <header>
-        <h3>{label}</h3>
-        {table.rows > 0 && <code>{`${table.firstRow}–${table.firstRow + table.rows - 1}`}</code>}
-        <div className="layout-table-actions">
+    <section className="grid gap-2 rounded-lg border p-3" aria-label={label}>
+      <header className="flex flex-wrap items-center gap-1.5">
+        <h3 className="text-sm font-semibold">{label}</h3>
+        {table.rows > 0 && <code className="font-mono text-xs text-muted-foreground">{`${table.firstRow}–${table.firstRow + table.rows - 1}`}</code>}
+        <div className="ml-auto flex gap-1">
           <PickButton active={framingFirst} label={`框选${label}`}
             onClick={() => pick(framingFirst ? undefined : { kind: "table", table: name, addGroup: false })}>框选</PickButton>
           {table.groups.length > 0 && <>
             <PickButton active={framingGroup} label={`${label}加一组`}
               onClick={() => pick(framingGroup ? undefined : { kind: "table", table: name, addGroup: true })}>加一组</PickButton>
-            <Button type="button" size="small" variant="ghost" color="danger" aria-label={`清空${label}`} onClick={clear}>清空</Button>
+            <Button type="button" size="sm" variant="ghost" className="text-destructive hover:bg-destructive-soft hover:text-destructive"
+              aria-label={`清空${label}`} onClick={clear}>清空</Button>
           </>}
         </div>
       </header>
       {table.groups.length > 0 && (
-        <label className="flow-check"><input type="checkbox" checked={table.bottomUp} onChange={(event) => {
-          const bottomUp = event.currentTarget.checked;
-          edit((current) => ({ ...current, bottomUp }));
-        }} />自下而上</label>
+        <Field orientation="horizontal">
+          <Checkbox id={`${uid}-bottom-up`} checked={table.bottomUp} onCheckedChange={(checked) => {
+            const bottomUp = checked === true;
+            edit((current) => ({ ...current, bottomUp }));
+          }} />
+          <FieldLabel htmlFor={`${uid}-bottom-up`}>自下而上</FieldLabel>
+        </Field>
       )}
       {table.groups.map((group, at) => {
         const columns = groupColumns(group, regions[at]);
         const span = columns.length ? `${columns[0]}–${columns[columns.length - 1]}` : "";
         return (
-          <div className="layout-group" key={at}>
-            <div className="layout-group-head">
-              <code>{span}</code>
-              <IconButton type="button" size={2} aria-label={`删除${label} ${span} 组`} onClick={() => removeGroup(at)}>
-                <Trash2 size={14} />
-              </IconButton>
+          <div className="grid gap-1.5 border-t border-dashed pt-2" key={at}>
+            <div className="flex items-center justify-between gap-2">
+              <code className="font-mono text-xs">{span}</code>
+              <IconAction label={`删除${label} ${span} 组`} onClick={() => removeGroup(at)}>
+                <Trash2 className="size-3.5" />
+              </IconAction>
             </div>
-            <div className="layout-columns">
-              {columns.map((column) => (
-                <label key={column}><code>{column}</code>
-                  <select value={group.find((item) => item.column === column)?.attr ?? ""}
-                    onChange={text((attr) => setAttr(at, column, attr))}>
-                    <option value="">不用</option>
-                    {columnOrder.map((attr) => <option key={attr} value={attr}>{columnLabels[attr]}</option>)}
-                  </select>
-                </label>
-              ))}
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(112px,1fr))] gap-1.5">
+              {columns.map((column) => {
+                const columnId = `${uid}-${at}-${column}`;
+                return (
+                  <div key={column} className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-1.5">
+                    <Label htmlFor={columnId} className="font-mono text-xs font-normal">{column}</Label>
+                    <Select value={group.find((item) => item.column === column)?.attr ?? UNUSED} disabled={disabled}
+                      onValueChange={(attr) => setAttr(at, column, attr === UNUSED ? "" : attr)}>
+                      <SelectTrigger id={columnId} size="sm" className="w-full"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={UNUSED}>不用</SelectItem>
+                        {columnOrder.map((attr) => <SelectItem key={attr} value={attr}>{columnLabels[attr]}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                );
+              })}
             </div>
           </div>
         );

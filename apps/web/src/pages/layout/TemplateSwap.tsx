@@ -1,5 +1,8 @@
-import { Button, Spinner } from "@raystack/apsara";
-import { useCallback, useState, type FormEvent } from "react";
+import { useCallback, useId, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import { draftTemplateShapes, errorText, replaceTemplate } from "../../lib/api";
 import { announceWrites } from "../../lib/chat";
 import { useResource } from "../../lib/useResource";
@@ -18,6 +21,7 @@ export function TemplateSwap({ draftId, layouts, matches, disabled }: {
   matches: readonly string[];
   disabled: boolean;
 }) {
+  const uid = useId();
   const [layoutId, setLayoutId] = useState(() => matches[0] ?? layouts[0]?.id ?? "");
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -32,6 +36,7 @@ export function TemplateSwap({ draftId, layouts, matches, disabled }: {
   const shapes = result.status === "ready" && result.data.layoutId === layoutId ? result.data.shapes : undefined;
   const loading = result.status === "loading" || (result.status === "ready" && !shapes);
   const complete = shapes !== undefined && shapes.missing.every((target) => mapping[target]);
+  const locked = disabled || busy;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -54,42 +59,50 @@ export function TemplateSwap({ draftId, layouts, matches, disabled }: {
   }
 
   return (
-    <form className="layout-form" onSubmit={submit}>
-      <fieldset className="flow-fields" disabled={disabled || busy}>
-        <legend>换母版</legend>
-        <label>目标版式<select value={layoutId} onChange={(event) => {
-          setLayoutId(event.currentTarget.value);
-          setMapping({});
-          setDone("");
-        }}>
-          {layouts.map((layout) => <option key={layout.id} value={layout.id}>{layout.name} · {layout.id}</option>)}
-        </select></label>
-        {loading && <div className="flow-status" role="status"><Spinner size={2} aria-label="读取中" /></div>}
+    <form className="grid gap-4" onSubmit={submit}>
+      <FieldSet className="min-w-0 gap-2.5" disabled={locked}>
+        <FieldLegend variant="label" className="font-semibold">换母版</FieldLegend>
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor={`${uid}-layout`}>目标版式</FieldLabel>
+          <Select value={layoutId} disabled={locked} onValueChange={(next) => {
+            setLayoutId(next);
+            setMapping({});
+            setDone("");
+          }}>
+            <SelectTrigger id={`${uid}-layout`}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {layouts.map((layout) => <SelectItem key={layout.id} value={layout.id}>{layout.name} · {layout.id}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </Field>
+        {loading && <div className="flex items-center gap-2" role="status"><Spinner aria-label="读取中" /></div>}
         {result.status === "error" && (
-          <div className="flow-actions">
-            <p className="flow-error" role="alert">{result.error}</p>
-            <Button type="button" size="small" variant="outline" color="neutral" onClick={retry}>重试</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-destructive wrap-anywhere" role="alert">{result.error}</p>
+            <Button type="button" size="sm" variant="outline" onClick={retry}>重试</Button>
           </div>
         )}
-        {shapes && shapes.missing.map((target) => (
-          <label key={target}><code>{target}</code>
-            <select required value={mapping[target] ?? ""} onChange={(event) => {
-              const id = event.currentTarget.value;
+        {shapes && shapes.missing.map((target, at) => (
+          <Field key={target} className="gap-1.5">
+            <FieldLabel htmlFor={`${uid}-target-${at}`}><code className="font-mono text-xs">{target}</code></FieldLabel>
+            <Select required value={mapping[target] ?? ""} disabled={locked} onValueChange={(id) => {
               setMapping((current) => ({ ...current, [target]: id }));
             }}>
-              <option value="" disabled>请选择</option>
-              {shapes.candidates.map((choice) => (
-                <option key={choice.id} value={String(choice.id)}>{choiceLabel(choice)}</option>
-              ))}
-            </select>
-          </label>
+              <SelectTrigger id={`${uid}-target-${at}`}><SelectValue placeholder="请选择" /></SelectTrigger>
+              <SelectContent>
+                {shapes.candidates.map((choice) => (
+                  <SelectItem key={choice.id} value={String(choice.id)}>{choiceLabel(choice)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
         ))}
-      </fieldset>
-      {error && <p className="flow-error" role="alert">{error}</p>}
-      {done && <p className="layout-done" role="status">已更新 <code>{done}</code> 的母版</p>}
-      <div className="flow-actions">
+      </FieldSet>
+      {error && <p className="text-destructive wrap-anywhere" role="alert">{error}</p>}
+      {done && <p className="text-success wrap-anywhere" role="status">已更新 <code className="font-mono">{done}</code> 的母版</p>}
+      <div className="flex flex-wrap items-center gap-2">
         <Button type="submit" disabled={disabled || busy || !complete}>
-          {busy && <Spinner size={1} />}{busy ? "正在抽取…" : "抽取并更新母版"}
+          {busy && <Spinner />}{busy ? "正在抽取…" : "抽取并更新母版"}
         </Button>
       </div>
     </form>
