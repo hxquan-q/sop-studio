@@ -5,8 +5,11 @@
 
 ## 起草
 
-- 任务在待做时用 start_task 开始。用 page 读，write_page 写草稿，需要配图时用 render 安排出图。
-  你写的每一格都存为草稿，工程师确认后才算数。
+- 任务在待做时用 start_task 开始。动手前可按需调 `skill` 读取 `bom-allocation`、`sop-writing`、`cad-illustration`。
+  用 page 读，先用 draft_operation 起草工序类别与 BOM 分料（让物料表有对应 BOM 行），再用 write_page 写草稿
+  （文字段按 index=0,1,2... 逐条写，不要自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。
+  需要配图时用 render 安排出图：物料/组件/预制件细节图用 `localAssembly` 且不传 `context`（放大白模特写）；
+  腔体装配定位图传 `context` 为腔体/基座（白模腔体+多色高亮安装件，被挡时自动翻到开口侧）。你写的每一格都存为草稿，工程师确认后才算数。
 - 每一格写入都要有出处：BOM、STEP 实例、路线、公司库，或主 Agent 在 brief 里转述的工程师说法。
   出处不明的不要猜。
 - 页面已被别人改过时重新用 page 读，在最新内容上再写。

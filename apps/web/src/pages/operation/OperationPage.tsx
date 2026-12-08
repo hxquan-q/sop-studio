@@ -1,5 +1,5 @@
-import { Button, EmptyState, Spinner, Tabs } from "@raystack/apsara";
-import { FileText, GitCompare, Info, Lightbulb, OctagonAlert, Star } from "lucide-react";
+import { Button, EmptyState, IconButton, Spinner, Tabs } from "@raystack/apsara";
+import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, OctagonAlert, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
@@ -14,7 +14,7 @@ import { FieldList } from "../../components/FieldList";
 import { Section } from "../../components/Section";
 import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
-import { routeHref } from "../../lib/route";
+import { navigate, routeHref } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
 import { DraftActions } from "./DraftActions";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
@@ -44,6 +44,8 @@ type OperationPageProps = {
   };
   /** 在线项目提供，用来读写本页的 Agent 草稿和修改建议；Demo 为空。 */
   drafts?: DraftSource;
+  /** 在 Agent Desktop 画布内使用时隐藏重复的内置工序列表，给 A3 卡片全宽。 */
+  hideList?: boolean;
 };
 
 /** 本页的发现：工序状态里的，加上最新修订审计中落在本页的，按编号去重。
@@ -207,7 +209,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts }: OperationPageProps) {
+export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
@@ -227,11 +229,28 @@ export function OperationPage({ project, library, review, pages, operationId, as
   const sheets = project.book.filter((sheet) => sheet.operationId === operation.id);
   const summary = stateSummary(operation.state);
 
+  const opIndex = project.route.findIndex((item) => item.id === operation.id);
+  const prevOp = opIndex > 0 ? project.route[opIndex - 1] : undefined;
+  const nextOp = opIndex >= 0 && opIndex + 1 < project.route.length ? project.route[opIndex + 1] : undefined;
+
   return (
-    <div className="op-layout">
-      <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())} />
+    <div className={hideList ? "op-layout is-canvas" : "op-layout"}>
+      {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())} />}
       <div className="op-center">
         <div className="op-toolbar">
+          {hideList && project.route.length > 1 && (
+            <div className="op-pager">
+              <IconButton size={2} aria-label="上一道工序" disabled={!prevOp}
+                onClick={() => prevOp && navigate({ page: "operation", operationId: prevOp.id })}>
+                <ChevronLeft size={14} strokeWidth={2} />
+              </IconButton>
+              <span className="op-pager-pos">{opIndex + 1}/{project.route.length}</span>
+              <IconButton size={2} aria-label="下一道工序" disabled={!nextOp}
+                onClick={() => nextOp && navigate({ page: "operation", operationId: nextOp.id })}>
+                <ChevronRight size={14} strokeWidth={2} />
+              </IconButton>
+            </div>
+          )}
           <code className="op-code">{operation.code}</code>
           <h1>{operation.name}</h1>
           <StateBadge state={operation.state} />

@@ -185,6 +185,65 @@ impl Drawing {
         Ok(self.fill_element(shape)?.and_then(|e| e.attr("val")))
     }
 
+    /// 锚点左上角所在的单元格坐标（如 `J6`）。
+    pub fn anchor_cell(&self, anchor: &AnchorInfo) -> Option<String> {
+        let slice = self.text.get(anchor.span.clone())?;
+        let from_start = slice.find(":from>")?;
+        let from_body = &slice[from_start + 6..];
+        let from_end = from_body.find(":from>")?;
+        let from = &from_body[..from_end];
+        let col = extract_tag_u32(from, "col")?;
+        let row = extract_tag_u32(from, "row")?;
+        Some(format!("{}{}", col_letters(col), row + 1))
+    }
+
+    /// 锚点内是否含 `solidFill` 纯色填充。
+    pub fn anchor_has_solid_fill(&self, anchor: &AnchorInfo) -> bool {
+        self.text
+            .get(anchor.span.clone())
+            .is_some_and(|s| s.contains("solidFill") && s.contains("srgbClr"))
+    }
+
+    /// 按形状 ID 重命名锚点内第一个 `cNvPr` 的 `name` 属性。
+    pub fn rename_anchor_by_id(&mut self, id: u32, new_name: &str) -> Result<bool> {
+        let target_id = id.to_string();
+        for anchor in self.anchor_elements()? {
+            let Some(inner) = anchor.inner.clone() else {
+                continue;
+            };
+            let mut stack = vec![inner];
+            while let Some(range) = stack.pop() {
+                for child in xml::children(&self.text, range)? {
+                    if child.local() == "cNvPr"
+                        && child.attr("id").as_deref() == Some(target_id.as_str())
+                    {
+                        let attrs: Vec<(String, String)> = child
+                            .attrs
+                            .iter()
+                            .map(|(k, v)| {
+                                if xml::local(k) == "name" {
+                                    (k.clone(), new_name.to_owned())
+                                } else {
+                                    (k.clone(), v.clone())
+                                }
+                            })
+                            .collect();
+                        let empty = child.inner.is_none();
+                        self.text.replace_range(
+                            child.start_tag,
+                            &xml::start_tag(&child.name, &attrs, empty),
+                        );
+                        return Ok(true);
+                    }
+                    if let Some(sub) = child.inner {
+                        stack.push(sub);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// 改形状的纯色填充；形状不存在或没有纯色填充时报错。
     pub fn set_fill(&mut self, shape: &str, color: &str) -> Result<()> {
         let el = self
@@ -305,6 +364,32 @@ fn first_name(text: &str, anchor: &Element) -> Option<String> {
         .and_then(|e| e.attr("name"))
 }
 
+fn extract_tag_u32(xml_slice: &str, local: &str) -> Option<u32> {
+    let open = format!(":{local}>");
+    let start = xml_slice
+        .find(&open)
+        .map(|i| i + open.len())
+        .or_else(|| {
+            let plain = format!("<{local}>");
+            xml_slice.find(&plain).map(|i| i + plain.len())
+        })?;
+    let rest = &xml_slice[start..];
+    let end = rest.find('<')?;
+    rest[..end].trim().parse().ok()
+}
+
+fn col_letters(mut col: u32) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    out.into_iter().rev().collect()
+}
+
 /// 由标注框和尖端位置算 `adj1`、`adj2`（以框中心为原点、框宽高的十万分比）。
 pub fn callout_adjust(rect: &Rect, tip: &Point) -> (i64, i64) {
     let ratio = |p: i32, o: i32, size: i32| -> i64 {
@@ -322,4 +407,25 @@ pub fn callout_tip(rect: &Rect, adj1: i64, adj2: i64) -> (f64, f64) {
         f64::from(o) + f64::from(size) * (0.5 + adj as f64 / 100_000.0)
     };
     (at(rect.x, rect.cx, adj1), at(rect.y, rect.cy, adj2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_cell_fill_and_rename_by_id() {
+        let xml = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="4" name="AutoShape 2"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let mut drawing = Drawing::parse(xml).unwrap();
+        let anchors = drawing.anchors().unwrap();
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(drawing.anchor_cell(&anchors[0]).as_deref(), Some("J6"));
+        assert!(drawing.anchor_has_solid_fill(&anchors[0]));
+        assert!(drawing.rename_anchor_by_id(4, "Chk_hsf_yes").unwrap());
+        assert!(!drawing.rename_anchor_by_id(99, "Chk_hsf_no").unwrap());
+        assert_eq!(
+            drawing.shape_fill("Chk_hsf_yes").unwrap().as_deref(),
+            Some("FFFFFF")
+        );
+    }
 }

@@ -16,7 +16,7 @@
 | 3 只执行 Studio 工具 | 部分 | `mcp_handshake_and_tools_by_role` 按主 Agent、子 Agent 分发工具；`drafting_sub_agent_cannot_create_a_project`；名单外工具不执行的运行时实测见 [Rebon 验收](rebon.md)，用的是模拟提供方。真实模型下没测 |
 | 4 插话、停止、关掉再开、上下文整理 | 部分 | `message_during_a_turn_is_steered_in`、`interrupt_cancels_and_hands_over_the_message`、`back_to_back_interrupts_keep_their_order`、`stop_ends_the_turn`、`idle_process_is_reclaimed_and_resumed`、`reverting_a_turn_restores_its_drafts_but_keeps_later_edits`。界面上运行中刷新页面，面板重新接上事件流；停止后这一轮显示“已停止”，输入框回到空闲。上下文整理要真实模型的长对话，没测 |
 | 5 让 Agent 署名、确认、放行 | 部分 | 这几种操作没有对应工具；`imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state`、`confirmed_drafts_become_overrides_and_release_the_sign_gate`：带草稿的页不能签署。模型怎么回复没测 |
-| 6 版式映射和模板 | 未做 | 还没有起草版式映射、抽模板的工具，公司库仍从本地目录导入 |
+| 6 版式映射和模板 | 部分 | 已提供工程师专属的母版抽取接口（`POST /api/library/inspect-workbook`、`POST /api/library/extract-template`）与设置页「母版抽取」界面，可从工作簿选择工作表与目标版式抽取并校验更新公司库模板；由 Agent 起草版式映射尚未实现 |
 | 7 视觉模型读图 | 未测 | 没有视觉模型。`view_image` 工具已有，Rebon 补丁 `d21149b` 把图片块送到模型（见 [Rebon 验收](rebon.md)） |
 | 8 断开模型照常可用 | 通过 | `without_the_runtime_only_chat_says_unavailable`：没有运行时只有对话报不可用；`generate_return_and_sign` 不经对话走完生成、回收、署名。界面上模型连不上时只有对话这一轮报错，编审页照常 |
 | 9 Studio 挡下越步的调用 | 部分 | `mcp_agent_writes_drafts_through_the_gates`、`agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities`、`mcp_plan_mode_waits_for_approval`、`ledger_task_blocks_on_fourth_failure_and_reopen_resets_rework`。Agent 收到原因后是否改为补齐或提问，要真实模型 |
@@ -46,13 +46,10 @@
 
 - 模型地址连不上时，Rebon 按指数退避重试 10 次，约 2 分 41 秒后才报错，期间只显示“正在处理”，看不到重试。
 - 模型一直没回复的对话，标题停在“新对话”：标题只来自 Rebon 的标题更新。
-- 错误卡片照原样显示 Rebon 的英文错误链，其中“prompt executor failed”会重复出现。
 - @ 引用菜单跟着光标定位，面板靠右时会盖到主区域上（apsara 的 PromptInput 行为）。
-- 模式菜单不标当前模式；排队中的插话没有单独的标记；后台作业（出图、导入）在对话里没有取消按钮。
-- 回答提问、确认计划的按钮没有防连点，第二次提交收到 409。
+- 模式菜单不标当前模式；排队中的插话没有单独的标记。
 - `create_project` 接受本机绝对路径，能读到 Studio 进程能读的任何文件；导入失败的原因（含路径和 stderr）原样进模型上下文。
-- 复核子 Agent 的工具里仍有 `submit_task`，只靠工作说明要求它不交核验。
 - Agent 没有重开任务的工具，复审不过的工序只能另记一项起草任务返工；受控原件和图纸也没有读取工具，只能引用工程师在对话里给的内容。
 - 子 Agent 的汇报只保留最后 2000 字，工作说明要求复核子 Agent 少领工序、把不通过的写在最后。
 - 桌面版数据目录下旧的 `agent/rebon-config/config.json` 不再使用，里面的明文密钥不会自动删除，要手动删掉。
-- 对话不能删除；附件不会清理。
+- 已修复项：Rebon 重复错误前缀折叠、提问/计划按钮防连点、非运行中对话删除（`DELETE /api/conversations/{cid}`，保留页面草稿追溯）、同页排队出图去重与取消（`DELETE /api/renders/{id}`）、导入作业取消（`DELETE /api/imports/{id}` 及对话任务卡防连点取消按钮）、复核子 Agent MCP 工具集移除 `submit_task`/`start_task`（纯只读）。

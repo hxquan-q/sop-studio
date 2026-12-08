@@ -104,6 +104,18 @@ impl AppState {
                 "/library/import",
                 post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
             )
+            .route(
+                "/library/inspect-workbook",
+                post(imports::inspect_workbook).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+            )
+            .route(
+                "/library/inspect-template-shapes",
+                post(imports::inspect_template_shapes).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+            )
+            .route(
+                "/library/extract-template",
+                post(imports::extract_template).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+            )
             .route("/import", post(import))
             .route("/projects", get(projects))
             .route(
@@ -111,7 +123,7 @@ impl AppState {
                 post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
             )
             .route("/imports", get(imports::jobs))
-            .route("/imports/{id}", get(imports::job))
+            .route("/imports/{id}", get(imports::job).delete(imports::cancel))
             .route("/projects/{id}", get(project))
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/pages", get(pages))
@@ -135,7 +147,7 @@ impl AppState {
             .route("/projects/{id}/proposals/{pid}/reject", post(reject))
             .route("/render", get(renders::status))
             .route("/renders", get(renders::jobs))
-            .route("/renders/{id}", get(renders::job))
+            .route("/renders/{id}", get(renders::job).delete(renders::cancel))
             .route("/projects/{id}/pages/{page}/views", post(renders::order))
             .merge(chat_api::routes())
             .fallback(|| async { ApiError::not_found("没有这个接口") });

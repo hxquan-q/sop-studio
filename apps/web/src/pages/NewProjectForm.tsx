@@ -1,6 +1,7 @@
 import { Button, Spinner } from "@raystack/apsara";
 import { useEffect, useState, type FormEvent } from "react";
 import { errorText, getImport, newProject } from "../lib/api";
+import { cancelImport } from "../lib/chat";
 import type { ImportJob } from "../model/ImportJob";
 import type { ProjectMeta } from "../model/ProjectMeta";
 
@@ -15,11 +16,26 @@ export function NewProjectForm({ onCancel, onCreated }: {
   onCreated: (id: string) => void;
 }) {
   const [uploading, setUploading] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [job, setJob] = useState<ImportJob>();
   const [error, setError] = useState("");
   const [pollError, setPollError] = useState("");
   const runningId = job?.state.kind === "running" ? job.id : undefined;
   const busy = uploading || Boolean(runningId);
+
+  async function onCancelImport() {
+    if (!runningId || cancelling) return;
+    setCancelling(true);
+    setError("");
+    try {
+      const next = await cancelImport(runningId) as ImportJob;
+      setJob(next);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   useEffect(() => {
     if (!runningId || pollError) return;
@@ -99,14 +115,18 @@ export function NewProjectForm({ onCancel, onCreated }: {
             {uploading ? "正在上传原件…" : job?.state.kind === "running" ? job.state.stage : "正在建项…"}
           </div>
         )}
-        {(error || pollError || job?.state.kind === "failed") && (
+        {(error || pollError || job?.state.kind === "failed" || job?.state.kind === "cancelled") && (
           <p className="flow-error" role="alert">
-            {error || (pollError ? `无法查询导入进度：${pollError}` : job?.state.kind === "failed" ? job.state.reason : "")}
+            {error || (pollError ? `无法查询导入进度：${pollError}` : job?.state.kind === "failed" ? job.state.reason : "导入已取消")}
           </p>
         )}
         <div className="flow-actions">
           {pollError ? (
             <Button type="button" onClick={() => setPollError("")}>继续查询</Button>
+          ) : runningId ? (
+            <Button type="button" variant="outline" disabled={cancelling} onClick={() => void onCancelImport()}>
+              {cancelling ? "正在取消…" : "取消导入"}
+            </Button>
           ) : (
             <Button type="submit" disabled={busy}>开始导入</Button>
           )}

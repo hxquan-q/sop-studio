@@ -336,6 +336,20 @@ fn parse_quantity(value: &str, f: &TextFormats) -> Result<Quantity> {
     }
 }
 
+/// 去掉单条正文开头与条目序号重复的前缀（如 `1、`、`1. `、`1）`），避免渲染成 `1. 1、...`。
+fn strip_leading_item_no(value: &str, expected: usize) -> &str {
+    let prefix = expected.to_string();
+    let Some(rest) = value.strip_prefix(&prefix) else {
+        return value;
+    };
+    for sep in ['、', '.', '．', ')', '）'] {
+        if let Some(body) = rest.strip_prefix(sep) {
+            return body.trim_start();
+        }
+    }
+    value
+}
+
 fn not_found(what: String) -> StoreError {
     StoreError::NotFound(what)
 }
@@ -401,15 +415,16 @@ pub fn apply_value(page: &mut Page, target: &FieldRef, value: &str, f: &TextForm
                 (Some(list), None) => *list = split_items(value, f),
                 (Some(list), Some(i)) => {
                     let i = usize::try_from(*i).map_err(|_| not_found("条目".into()))?;
+                    let cleaned = strip_leading_item_no(value, i + 1);
                     if i < list.len() {
-                        if value.is_empty() {
+                        if cleaned.is_empty() {
                             list.remove(i);
                         } else {
-                            list[i] = value.to_owned();
+                            list[i] = cleaned.to_owned();
                         }
                     } else if i == list.len() {
-                        if !value.is_empty() {
-                            list.push(value.to_owned());
+                        if !cleaned.is_empty() {
+                            list.push(cleaned.to_owned());
                         }
                     } else {
                         return Err(not_found(format!("第 {} 条", i + 1)));
@@ -458,6 +473,11 @@ pub fn apply_value(page: &mut Page, target: &FieldRef, value: &str, f: &TextForm
                 StoreError::Invalid(format!("工具应写成「名称 × 数量」，收到「{value}」"))
             })?;
             let name = name.trim().to_owned();
+            if name.contains(" × ") || name.contains("× ") || name.contains(" ×") {
+                return Err(StoreError::Invalid(
+                    "每件工具单独写一行（seq 从 1 递增），不要把多件工具合并在一格".into(),
+                ));
+            }
             let qty = parse_quantity(qty, f)?;
             match page.tools.get_mut(i) {
                 Some(t) => {

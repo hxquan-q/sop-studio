@@ -347,7 +347,80 @@ pub fn managed_cells(map: &SheetMap) -> Result<Vec<CellRef>> {
 ///
 /// 受管格的样式依次取：本表该格有值时的样式；其他表同一地址有值时最常见的样式；
 /// 本表同列其他有值受管格最常见的样式；该格原样式。
+/// 工作表绘图里可映射为勾选框的候选形状。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeCandidate {
+    pub id: u32,
+    pub name: String,
+    pub cell: Option<String>,
+    pub solid_fill: bool,
+}
+
+/// 模板抽取前的勾选框核对结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateShapeReport {
+    pub required: Vec<String>,
+    pub missing: Vec<String>,
+    pub candidates: Vec<ShapeCandidate>,
+}
+
+/// 检查工作表的绘图形状与版式登记的勾选框匹配情况。
+pub fn inspect_template_shapes(
+    book: &SourceBook,
+    sheet_name: &str,
+    layout: &Layout,
+) -> Result<TemplateShapeReport> {
+    let t = book.template(sheet_name)?;
+    let required: Vec<String> = layout
+        .map
+        .checkboxes
+        .iter()
+        .map(|cb| cb.shape.clone())
+        .collect();
+    let mut missing = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(d) = t.drawing.as_ref() {
+        let anchors = d.drawing.anchors()?;
+        for cb in &layout.map.checkboxes {
+            let n = anchors.iter().filter(|a| a.name == cb.shape).count();
+            if n != 1 || d.drawing.shape_fill(&cb.shape)?.is_none() {
+                missing.push(cb.shape.clone());
+            }
+        }
+        for a in &anchors {
+            if a.embeds.is_empty()
+                && !a.name.starts_with(PANEL_PREFIX)
+                && !a.name.starts_with(CALLOUT_PREFIX)
+            {
+                candidates.push(ShapeCandidate {
+                    id: a.id,
+                    name: a.name.clone(),
+                    cell: d.drawing.anchor_cell(a),
+                    solid_fill: d.drawing.anchor_has_solid_fill(a),
+                });
+            }
+        }
+    } else {
+        missing.extend(required.iter().cloned());
+    }
+    Ok(TemplateShapeReport {
+        required,
+        missing,
+        candidates,
+    })
+}
+
 pub fn extract_template(book: &SourceBook, sheet_name: &str, layout: &Layout) -> Result<Template> {
+    extract_template_with_mapping(book, sheet_name, layout, &[])
+}
+
+/// 从工作表抽取母版；允许工程师显式指定 `(形状ID, 版式登记勾选框名)` 映射，但仍强制执行全部勾选框与纯色填充校验。
+pub fn extract_template_with_mapping(
+    book: &SourceBook,
+    sheet_name: &str,
+    layout: &Layout,
+    mapping: &[(u32, String)],
+) -> Result<Template> {
     let mut t = book.template(sheet_name)?;
     let cells = managed_cells(&layout.map)?;
     let others = book
@@ -369,6 +442,26 @@ pub fn extract_template(book: &SourceBook, sheet_name: &str, layout: &Layout) ->
             d.drawing.remove_where(|a| {
                 a.name.starts_with(PANEL_PREFIX) || a.name.starts_with(CALLOUT_PREFIX)
             })?;
+            if !mapping.is_empty() {
+                let mut used_ids = BTreeSet::new();
+                let mut used_targets = BTreeSet::new();
+                for (id, target) in mapping {
+                    if !layout.map.checkboxes.iter().any(|cb| cb.shape == *target) {
+                        return Err(WriteError::Template(format!(
+                            "映射目标勾选框 {target} 未在版式中登记"
+                        )));
+                    }
+                    if !used_ids.insert(*id) {
+                        return Err(WriteError::Template(format!("形状 ID {id} 重复映射")));
+                    }
+                    if !used_targets.insert(target.as_str()) {
+                        return Err(WriteError::Template(format!("勾选框 {target} 被重复映射")));
+                    }
+                    if !d.drawing.rename_anchor_by_id(*id, target)? {
+                        return Err(WriteError::Template(format!("工作表中找不到形状 ID {id}")));
+                    }
+                }
+            }
             let anchors = d.drawing.anchors()?;
             if let Some(a) = anchors.iter().find(|a| {
                 a.name.starts_with(CHECKBOX_PREFIX)
@@ -379,14 +472,37 @@ pub fn extract_template(book: &SourceBook, sheet_name: &str, layout: &Layout) ->
                     a.name
                 )));
             }
+            let mut missing_names = Vec::new();
             for cb in &layout.map.checkboxes {
                 let n = anchors.iter().filter(|a| a.name == cb.shape).count();
                 if n != 1 {
-                    return Err(WriteError::Template(format!(
-                        "勾选框 {} 在模板中出现 {n} 次，应恰好一次",
-                        cb.shape
-                    )));
+                    missing_names.push(format!("{}（出现 {n} 次）", cb.shape));
                 }
+            }
+            if !missing_names.is_empty() {
+                let candidates: Vec<String> = anchors
+                    .iter()
+                    .filter(|a| a.embeds.is_empty())
+                    .take(8)
+                    .map(|a| {
+                        let cell = d.drawing.anchor_cell(a).unwrap_or_else(|| "未知位置".into());
+                        format!("{}[id={}, {}]", a.name, a.id, cell)
+                    })
+                    .collect();
+                let hint = if candidates.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "；当前工作表候选形状：{}。请在界面完成形状映射，或在 Excel/WPS 选择窗格将对应勾选框重命名为登记名后重试",
+                        candidates.join("、")
+                    )
+                };
+                return Err(WriteError::Template(format!(
+                    "勾选框未满足版式要求（应各恰好一次）：{}{hint}",
+                    missing_names.join("、")
+                )));
+            }
+            for cb in &layout.map.checkboxes {
                 if d.drawing.shape_fill(&cb.shape)?.is_none() {
                     return Err(WriteError::Template(format!(
                         "勾选框 {} 没有纯色填充",

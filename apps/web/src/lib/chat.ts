@@ -86,6 +86,18 @@ export function updateConversation(cid: string, patch: ConversationPatch) {
   return send<Conversation>("PATCH", conversationPath(cid), patch);
 }
 
+export function deleteConversation(cid: string) {
+  return send<null>("DELETE", conversationPath(cid));
+}
+
+export function cancelRender(jobId: string) {
+  return send<unknown>("DELETE", `/renders/${id(jobId)}`);
+}
+
+export function cancelImport(jobId: string) {
+  return send<unknown>("DELETE", `/imports/${id(jobId)}`);
+}
+
 /** 交一条消息：进行中就插进去（`interrupt` 时先停下正在答的一段），否则开始新的一轮。 */
 export function sendMessage(cid: string, message: UserMessage, mode: ChatMode, model: ModelRef, interrupt = false) {
   return send<Turn>("POST", `${conversationPath(cid)}/messages`, { message, mode, model, interrupt });
@@ -149,6 +161,10 @@ export function revertTurn(turnId: string, by: string) {
 /** 这一页还没确认的草稿。 */
 export function pageDrafts(projectId: string, pageId: string, signal?: AbortSignal) {
   return request<PageWrite[]>(`${pagePath(projectId, pageId)}/drafts`, { signal });
+}
+
+export function confirmAllDrafts(projectId: string, by: string) {
+  return send<PageWrite[]>("POST", `/projects/${id(projectId)}/drafts/confirm`, { by });
 }
 
 export function confirmDrafts(projectId: string, pageId: string, by: string) {

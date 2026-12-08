@@ -4,18 +4,18 @@
 [data-theme] {
   color-scheme: light;
 
-  --sop-bg: #f5f5f3;
-  --sop-sidebar: #efefec;
+  --sop-bg: #f6f7f9;
+  --sop-sidebar: #f3f4f6;
   --sop-surface: #ffffff;
-  --sop-subtle: #f8f8f6;
-  --sop-line: #e5e5e2;
-  --sop-line-strong: #d4d4cf;
-  --sop-ink: #1d1d1f;
-  --sop-ink-2: #48484c;
-  --sop-muted: #86868b;
+  --sop-subtle: #f8f9fb;
+  --sop-line: #e5e7eb;
+  --sop-line-strong: #d1d5db;
+  --sop-ink: #111827;
+  --sop-ink-2: #374151;
+  --sop-muted: #6b7280;
   --sop-accent: #1d5c8f;
   --sop-accent-hover: #174c77;
-  --sop-accent-soft: #e6eef6;
+  --sop-accent-soft: #ebf3fa;
   --sop-accent-line: #b9cfe3;
   --sop-success: #248a3d;
   --sop-success-soft: #e8f4ea;
@@ -689,6 +689,27 @@ button.sop-finding-main:hover .sop-finding-message {
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
   height: 100%;
+}
+
+.op-layout.is-canvas {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.op-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 6px;
+  margin-right: 4px;
+  border-right: 1px solid var(--sop-line);
+}
+
+.op-pager-pos {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--sop-muted);
+  min-width: 34px;
+  text-align: center;
 }
 
 .op-list {

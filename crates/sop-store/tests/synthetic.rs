@@ -1302,6 +1302,34 @@ fn confirmed_drafts_become_overrides_and_release_the_sign_gate() -> TestResult {
 }
 
 #[test]
+fn confirm_all_drafts_and_delete_conversation_work() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        1,
+        vec![qty("5"), step("核对间隙")],
+    )?;
+    // 运行中的对话不能删除
+    assert!(store.delete_conversation(&cid).is_err());
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+
+    // 批量确认全部待确认草稿
+    let confirmed = store.confirm_all_drafts(ID, "工艺工程师")?;
+    assert_eq!(confirmed.len(), 2);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+
+    // 结束后允许删除对话，且页面已确认的依据不受影响
+    store.delete_conversation(&cid)?;
+    assert!(store.conversation(&cid).is_err());
+    assert_eq!(store.page(ID, "OP2")?.overrides.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn schema_v4_store_drops_agent_turns() -> TestResult {
     let (dir, store) = store()?;
     drop(store);

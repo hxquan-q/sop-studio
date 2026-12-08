@@ -450,6 +450,27 @@ async fn new_project_runs_as_job() -> TestResult {
     }
     assert_eq!(state["kind"], "done", "{state}");
 
+    let cancel_done = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/imports/{job}"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(cancel_done.status, StatusCode::CONFLICT, "已完成导入不能取消");
+    let cancel_missing = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/imports/import-999")
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(cancel_missing.status, StatusCode::NOT_FOUND);
+
     let project = send(&app, get("/api/projects/new-1")?).await?.json()?;
     assert_eq!(project["route"].as_array().map(Vec::len), Some(2));
     let record = send(&app, get("/api/projects/new-1/ingest")?)
@@ -479,6 +500,139 @@ async fn new_project_runs_as_job() -> TestResult {
     assert_eq!(again.status, StatusCode::CONFLICT, "同一编号不能再建");
     let list = send(&app, get("/api/imports")?).await?.json()?;
     assert_eq!(list.as_array().map(Vec::len), Some(1));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_import() -> TestResult {
+    let (dir, store) = seeded()?;
+    let marker = dir.path().join("slow-pid.txt");
+    let assembly_json = serde_json::to_string(&assembly())?;
+    let assembly_file = dir.path().join("fast-assembly.json");
+    fs::write(&assembly_file, &assembly_json)?;
+    let ps = dir.path().join("fake_solidcraft.ps1");
+    let ps_body = format!(
+        concat!(
+            "param([string]$InPath, [string]$OutPath)\n",
+            "$content = Get-Content -Raw $InPath\n",
+            "if ($content -match 'SLOW') {{\n",
+            "  Set-Content -Path '{}' -Value \"$PID\"\n",
+            "  Start-Sleep -Seconds 60\n",
+            "  exit 0\n",
+            "}}\n",
+            "Copy-Item -Path '{}' -Destination $OutPath -Force\n"
+        ),
+        marker.display(),
+        assembly_file.display()
+    );
+    fs::write(&ps, ps_body)?;
+    let cmd = dir.path().join("fake_solidcraft.cmd");
+    fs::write(
+        &cmd,
+        format!(
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" \"%~4\" \"%~8\"\r\n",
+            ps.display()
+        ),
+    )?;
+    let app = router(store, None, Some(cmd))?;
+
+    let step_parts = |id: &str, step_bytes: &[u8]| -> Result<_, Box<dyn Error>> {
+        let meta = json!({"id": id, "name": "取消测试", "model": "T-1", "revision": "V1.0"});
+        Ok(vec![
+            ("meta", None, serde_json::to_vec(&meta)?),
+            ("route", Some("路线.csv"), ROUTE.as_bytes().to_vec()),
+            ("bom", Some("bom.xlsx"), bom_xlsx()?),
+            ("step", Some("model.step"), step_bytes.to_vec()),
+        ])
+    };
+
+    // 1. 启动慢速 STEP 导入并等待 SolidCraft 子进程真正运行起来。
+    let accepted = send(&app, form(NEW, &step_parts("cancel-slow-1", b"ISO-10303-21;SLOW")?)?).await?;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED);
+    let slow_job = accepted.json()?["id"]
+        .as_str()
+        .ok_or("没有作业号")?
+        .to_owned();
+
+    let mut slow_pid: Option<u32> = None;
+    for _ in 0..200 {
+        if let Ok(text) = fs::read_to_string(&marker)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            slow_pid = Some(pid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let slow_pid = slow_pid.ok_or("慢速 SolidCraft 子进程未按时启动")?;
+
+    // 2. 发起取消：返回 200 且状态为 cancelled；子进程树应退出。
+    let cancelled = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/imports/{slow_job}"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(cancelled.status, StatusCode::OK);
+    assert_eq!(cancelled.json()?["state"]["kind"], "cancelled");
+
+    // 3. 重复取消返回 409。
+    let dup = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/imports/{slow_job}"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(dup.status, StatusCode::CONFLICT);
+
+    // 4. 确认子进程已退出、状态保持 cancelled、未创建半成品项目。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alive = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {slow_pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{slow_pid}\"")))
+        .unwrap_or(false);
+    assert!(!alive, "取消后 SolidCraft 子进程 {slow_pid} 仍存活");
+
+    let job_after = send(&app, get(&format!("/api/imports/{slow_job}"))?)
+        .await?
+        .json()?;
+    assert_eq!(job_after["state"]["kind"], "cancelled");
+
+    let project_after = send(&app, get("/api/projects/cancel-slow-1")?).await?;
+    assert_eq!(
+        project_after.status,
+        StatusCode::NOT_FOUND,
+        "取消的导入不得落库半成品项目"
+    );
+
+    // 5. 后续新导入仍可正常完成。
+    let next = send(&app, form(NEW, &step_parts("after-cancel-2", b"ISO-10303-21;FAST")?)?).await?;
+    assert_eq!(next.status, StatusCode::ACCEPTED);
+    let fast_job = next.json()?["id"].as_str().ok_or("没有作业号")?.to_owned();
+    let mut state = Value::Null;
+    for _ in 0..300 {
+        state = send(&app, get(&format!("/api/imports/{fast_job}"))?)
+            .await?
+            .json()?["state"]
+            .clone();
+        if state["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state["kind"], "done", "{state}");
+    assert_eq!(
+        send(&app, get("/api/projects/after-cancel-2")?).await?.status,
+        StatusCode::OK
+    );
     Ok(())
 }
 
@@ -728,8 +882,22 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         }),
     )?;
     let names = reviewer.tool_names().await?;
-    assert!(!names.iter().any(|n| n == "write_page" || n == "render"));
+    for forbidden in [
+        "write_page",
+        "draft_operation",
+        "render",
+        "start_task",
+        "submit_task",
+        "dispatch",
+        "generate",
+        "ask",
+    ] {
+        assert!(!names.iter().any(|n| n == forbidden), "复核子 Agent 不应可见 {forbidden}");
+        let refused = reviewer.blocked(forbidden, json!({})).await?;
+        assert!(refused.contains("没有工具"), "{forbidden}: {refused}");
+    }
     assert!(names.iter().any(|n| n == "page"));
+    assert!(names.iter().any(|n| n == "review"));
     Ok(())
 }
 

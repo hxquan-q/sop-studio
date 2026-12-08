@@ -465,10 +465,31 @@ impl Store {
                 sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
                     .iter()
                     .filter(in_scope)
+                    .filter(|f| !self.covered_by_agent_draft(id, f))
                     .map(describe),
             );
         }
         Ok(trim_problems(problems))
+    }
+
+    /// 起草核验时，HSF/ESD 与工序类别只要 Agent 已写入草稿即不再打回任务（签署门禁仍由工程师确认把关）。
+    fn covered_by_agent_draft(&self, id: &str, finding: &Finding) -> bool {
+        let Some(page_id) = finding.page_id.as_deref() else {
+            return false;
+        };
+        let is_draftable = matches!(
+            finding.target,
+            sop_model::FieldRef::Header {
+                field: sop_model::HeaderField::Hsf | sop_model::HeaderField::Esd
+            }
+        ) || (matches!(finding.target, sop_model::FieldRef::Operation { .. })
+            && finding.id.ends_with(":kind"));
+        if !is_draftable {
+            return false;
+        }
+        self.page_drafts(id, page_id)
+            .map(|drafts| drafts.iter().any(|w| w.target == finding.target))
+            .unwrap_or(false)
     }
 
     /// 按当前配方从受控模板写出的整本工作簿。

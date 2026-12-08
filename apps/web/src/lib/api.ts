@@ -151,6 +151,47 @@ export function projectFileUrl(projectId: string, path: string) {
   return `/api${projectPath(projectId)}/files/${path.split(/[\\/]/).map(encodeURIComponent).join("/")}`;
 }
 
+export type ShapeCandidate = {
+  id: number;
+  name: string;
+  cell?: string | null;
+  solidFill: boolean;
+};
+
+export type TemplateShapeReport = {
+  required: string[];
+  missing: string[];
+  candidates: ShapeCandidate[];
+};
+
+export function inspectWorkbookSheets(file: File) {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  return request<{ sheets: string[] }>("/library/inspect-workbook", { method: "POST", body: form });
+}
+
+export function inspectTemplateShapes(file: File, sheet: string, layoutId: string) {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  form.append("sheet", sheet);
+  form.append("layoutId", layoutId);
+  return request<TemplateShapeReport>("/library/inspect-template-shapes", { method: "POST", body: form });
+}
+
+export function extractLibraryTemplate(
+  file: File,
+  sheet: string,
+  layoutId: string,
+  mapping?: { id: number; target: string }[],
+) {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  form.append("sheet", sheet);
+  form.append("layoutId", layoutId);
+  if (mapping && mapping.length > 0) form.append("mapping", JSON.stringify(mapping));
+  return request<CompanyLibrary>("/library/extract-template", { method: "POST", body: form });
+}
+
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }

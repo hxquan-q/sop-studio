@@ -1,6 +1,177 @@
 /* 对话面板。从 docs/design/agent-chat/src/chat.css 搬来，色值全部取 styles.css 里的 --sop-* 变量。 */
 
-/* 布局：主区与对话面板并排 */
+/* ── Agent-First Harness Workbench Layout ──────────────────────────────────── */
+.sop-harness{display:flex;flex-direction:column;height:100vh;overflow:hidden;background:var(--sop-bg)}
+.harness-shell{display:flex;flex:1;min-height:0;width:100%;min-width:0;overflow:hidden}
+.harness-primary{display:flex;flex:1;min-width:360px;height:100%;overflow:hidden}
+.harness-shell.is-split .harness-primary{flex:1 1 46%}
+
+/* 左侧导航栏（项目 + 新对话 + 对话历史 + 工序快切） */
+.harness-rail{
+  width:248px;flex:none;display:flex;flex-direction:column;
+  background:var(--sop-sidebar);border-right:1px solid var(--sop-line);
+  min-height:0;overflow:hidden;
+}
+.rail-brand{
+  display:flex;align-items:center;justify-content:space-between;
+  height:48px;padding:0 10px 0 14px;flex:none;
+}
+.rail-brand-title{
+  display:flex;align-items:center;gap:8px;
+  font-size:13.5px;font-weight:650;letter-spacing:-0.01em;color:var(--sop-ink);
+}
+.rail-brand-title svg{color:var(--sop-accent)}
+.rail-project{
+  display:flex;align-items:center;gap:6px;padding:0 10px 8px;flex:none;
+}
+.rail-project .project-selector{
+  flex:1;min-width:0;height:32px;font-size:12.5px;
+  background:var(--sop-surface);border:1px solid var(--sop-line);border-radius:8px;
+}
+.rail-new-chat{padding:0 10px 10px;flex:none}
+.rail-new-btn{width:100%;justify-content:space-between;background:var(--sop-surface)!important}
+.rail-scroll{flex:1;min-height:0;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:14px}
+.rail-scroll .chat-threads{width:auto;border-right:none;background:transparent;padding:0;gap:10px}
+.chat-threads-search{padding:0 2px}
+.rail-section{display:grid;gap:6px}
+.rail-section-head{display:flex;align-items:center;justify-content:space-between;padding:0 6px}
+.rail-section-head h3{font-size:11px;font-weight:600;letter-spacing:0.03em;color:var(--sop-muted);text-transform:uppercase}
+.rail-projects{display:grid;gap:4px}
+.rail-proj-item{border-radius:9px;padding:2px;transition:background 120ms ease}
+.rail-proj-item.is-active{background:var(--sop-surface);box-shadow:0 1px 3px rgba(17,24,39,0.06);border:1px solid var(--sop-line)}
+.rail-proj-btn{
+  display:flex;align-items:center;gap:7px;width:100%;padding:7px 8px;
+  border:none;border-radius:7px;background:transparent;text-align:left;cursor:pointer;
+  font-size:12.5px;font-weight:550;color:var(--sop-ink);
+}
+.rail-proj-item:not(.is-active) .rail-proj-btn:hover{background:rgba(17,24,39,0.05)}
+.rail-proj-icon{flex:none;color:var(--sop-accent)}
+.rail-proj-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail-proj-id{font-size:11px;color:var(--sop-muted);font-weight:500}
+.rail-proj-links{display:flex;align-items:center;gap:4px;padding:0 6px 6px}
+.rail-chip{
+  display:inline-flex;align-items:center;gap:4px;padding:4px 7px;
+  border:1px solid var(--sop-line);border-radius:6px;background:var(--sop-subtle);
+  font-size:11.5px;font-weight:500;color:var(--sop-ink-2);cursor:pointer;
+  transition:background 120ms ease,border-color 120ms ease;
+}
+.rail-chip:hover,.rail-chip.is-open{background:var(--sop-accent-soft);border-color:var(--sop-accent-line);color:var(--sop-accent)}
+.rail-ops-list{display:grid;gap:1px;padding:4px 4px 6px;border-top:1px solid var(--sop-line);max-height:260px;overflow-y:auto}
+.rail-empty-proj{
+  display:flex;align-items:center;justify-content:center;gap:6px;width:100%;padding:8px;
+  border:1px dashed var(--sop-line-strong);border-radius:8px;background:transparent;
+  font-size:12px;color:var(--sop-muted);cursor:pointer;
+}
+.rail-empty-proj:hover{border-color:var(--sop-accent);color:var(--sop-accent)}
+.rail-op{
+  display:flex;align-items:center;gap:7px;width:100%;padding:5px 7px;
+  border:none;border-radius:6px;background:transparent;text-align:left;cursor:pointer;
+  font-size:12px;color:var(--sop-ink-2);transition:background 120ms ease;
+}
+.rail-op:hover{background:rgba(17,24,39,0.05);color:var(--sop-ink)}
+.rail-op.is-current{background:var(--sop-accent-soft);color:var(--sop-accent);font-weight:550}
+.rail-op-icon{flex:none;color:var(--sop-muted)}
+.rail-op-code{flex:none;font-size:11px;font-weight:600;color:inherit}
+.rail-op-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail-op-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--sop-success)}
+.rail-footer{padding:8px 10px;border-top:1px solid var(--sop-line);flex:none}
+.rail-model-btn{
+  display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;
+  border:1px solid transparent;border-radius:8px;background:transparent;cursor:pointer;
+  font-size:12px;color:var(--sop-ink-2);transition:background 120ms ease;
+}
+.rail-model-btn:hover{background:rgba(17,24,39,0.05);color:var(--sop-ink)}
+.rail-model-btn.is-active{background:var(--sop-surface);border-color:var(--sop-line);color:var(--sop-ink)}
+.rail-model-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--sop-warning)}
+.rail-model-dot.is-ok{background:var(--sop-success)}
+.rail-model-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-family:var(--sop-mono);font-size:11.5px}
+.rail-model-gear{flex:none;color:var(--sop-muted)}
+
+/* 中央 Agent 主舞台 */
+.harness-stage{
+  flex:1;min-width:0;display:flex;flex-direction:column;
+  background:var(--sop-surface);height:100%;overflow:hidden;
+}
+.stage-header{
+  height:48px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:0 14px;border-bottom:1px solid var(--sop-line);background:var(--sop-surface);
+}
+.stage-header-left{display:flex;align-items:center;gap:8px;min-width:0}
+.stage-title{
+  font-size:13.5px;font-weight:600;color:var(--sop-ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.stage-live-dot{
+  width:7px;height:7px;border-radius:50%;flex:none;background:var(--sop-accent);
+  animation:stage-pulse 1.4s ease-in-out infinite;
+}
+@keyframes stage-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
+.stage-header-right{display:flex;align-items:center;gap:6px;flex:none}
+.stage-chat{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.stage-chat>[data-slot=chat]{flex:1;min-height:0}
+.stage-chat [data-slot=chat-messages-content]{
+  max-width:780px;width:100%;margin:0 auto;padding:24px 24px 16px;gap:20px;
+}
+.stage-chat [data-slot=chat-composer]{
+  max-width:780px;width:100%;margin:0 auto;padding:0 24px 18px;
+}
+.stage-chat [data-slot=prompt-input]{
+  border-radius:14px;box-shadow:0 2px 12px rgba(17,24,39,0.06);
+  border-color:var(--sop-line-strong);
+}
+
+/* 空对话启动台 */
+.chat-new{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100%;gap:24px;padding:32px 0;
+}
+.chat-hero{display:flex;flex-direction:column;align-items:center;gap:10px}
+.chat-hero-mark{
+  width:40px;height:40px;border-radius:12px;
+  display:grid;place-items:center;
+  background:var(--sop-accent-soft);color:var(--sop-accent);
+}
+.chat-hero h2{font-size:22px;font-weight:650;letter-spacing:-0.02em;color:var(--sop-ink)}
+.chat-hero-project{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;
+  border:1px solid var(--sop-line);border-radius:999px;background:var(--sop-subtle);
+  font-size:12px;color:var(--sop-ink-2);cursor:pointer;transition:border-color 120ms ease,background 120ms ease;
+}
+.chat-hero-project:hover{border-color:var(--sop-accent-line);background:var(--sop-accent-soft);color:var(--sop-accent)}
+.chat-hero-project code{font-size:11px;color:var(--sop-muted)}
+.chat-starters{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;
+  width:100%;max-width:560px;
+}
+.chat-starter{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:12px 14px;border:1px solid var(--sop-line);border-radius:11px;
+  background:var(--sop-surface);font-size:13px;color:var(--sop-ink-2);text-align:left;cursor:pointer;
+  transition:border-color 140ms ease,background 140ms ease,box-shadow 140ms ease;
+}
+.chat-starter:hover{
+  border-color:var(--sop-accent-line);background:var(--sop-subtle);color:var(--sop-ink);
+  box-shadow:0 2px 8px rgba(17,24,39,0.04);
+}
+
+/* 右侧 SOP 产物画布 */
+.harness-canvas{
+  flex:1.15 1 54%;min-width:520px;height:100%;display:flex;flex-direction:column;
+  border-left:1px solid var(--sop-line);background:var(--sop-bg);overflow:hidden;
+}
+.canvas-header{
+  height:48px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:0 12px 0 14px;border-bottom:1px solid var(--sop-line);background:var(--sop-surface);
+}
+.canvas-header-left{display:flex;align-items:center;gap:10px;min-width:0}
+.canvas-header-right{display:flex;align-items:center;gap:8px;flex:none}
+.canvas-title{font-size:13.5px;font-weight:600;color:var(--sop-ink)}
+.canvas-meta{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--sop-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.canvas-meta code{padding:1px 6px;border-radius:5px;background:var(--sop-subtle);color:var(--sop-ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
+.canvas-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column}
+.canvas-body>.live-body,.canvas-body>.settings-page{flex:1;min-height:0}
+
+/* 布局：Demo 模式主区 */
 .sop-body{display:flex;min-height:0}
 .sop-body>.sop-main{flex:1;min-width:0}
 .sop-actions-sep{width:1px;height:20px;background:var(--sop-line);margin:0 4px}
@@ -207,6 +378,11 @@ details[open]>summary .chat-chev{transform:rotate(90deg)}
 .chat-threads li>button{display:flex;width:100%;border:0;background:none;font:inherit;text-align:left;cursor:pointer;align-items:center;gap:8px;height:32px;padding:0 8px;border-radius:6px;font-size:13px;color:var(--sop-ink-2);text-decoration:none}
 .chat-threads li>button:hover{background:rgba(29,29,31,.04)}
 .chat-threads li>button.is-current{background:rgba(29,29,31,.06);color:var(--sop-ink);font-weight:500}
+.chat-threads li.chat-thread-row{position:relative;display:flex;align-items:center}
+.chat-threads li.chat-thread-row>button:first-child{flex:1;min-width:0}
+.chat-threads li.chat-thread-row>.chat-thread-del{position:absolute;right:4px;width:22px;height:22px;padding:0;justify-content:center;border-radius:5px;background:var(--sop-surface);color:var(--sop-muted);opacity:0;transition:opacity .12s,color .12s,background .12s}
+.chat-threads li.chat-thread-row:hover>.chat-thread-del,.chat-threads li.chat-thread-row>.chat-thread-del:focus-visible{opacity:1}
+.chat-threads li.chat-thread-row>.chat-thread-del:hover{color:var(--sop-danger);background:var(--sop-bg)}
 .chat-threads-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chat-threads-when{white-space:nowrap;font-size:12px;font-weight:400;color:var(--sop-muted)}
 

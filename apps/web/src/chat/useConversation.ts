@@ -8,21 +8,29 @@ import { replay } from "./replay";
 /** 事件流一次补发很多条时攒一下再渲染，免得每条都重放一遍整段历史。 */
 const BATCH_MS = 32;
 
-/** 编审页要重读的页：撤回整轮时不确定哪些页，返回空表示全部重读；没有写入时返回 `undefined`。 */
+/** 编审页/工作区要重读的页：撤回、出图、生成修订或轮次边界返回空表示重读项目；没有变更返回 `undefined`。 */
 function writtenPages(batch: readonly ChatEvent[]): string[] | undefined {
   const pages = new Set<string>();
   let touched = false;
   for (const { body } of batch) {
-    if (body.kind === "reverted") return [];
+    if (
+      body.kind === "reverted" ||
+      body.kind === "toolResult" ||
+      body.kind === "turnStarted"
+    ) {
+      return [];
+    }
     if (body.kind === "write") pages.add(body.write.pageId);
-    else if (body.kind === "turnFinished") body.pages.forEach((p) => pages.add(p));
-    else continue;
+    else if (body.kind === "turnFinished") {
+      if (body.pages.length === 0) return [];
+      body.pages.forEach((p) => pages.add(p));
+    } else continue;
     touched = true;
   }
   return touched ? [...pages] : undefined;
 }
 
-/** 打开一个对话：读出对话和轮次，订阅事件流并重放成对话历史。写入、撤回和一轮结束时通知编审页重读。 */
+/** 打开一个对话：读出对话和轮次，订阅事件流并重放成对话历史。写入、撤回和一轮结束时通知工作区重读。 */
 export function useConversation(cid: string | undefined) {
   const [view, setView] = useState<ConversationView>();
   const [events, setEvents] = useState<ChatEvent[]>([]);
@@ -42,6 +50,7 @@ export function useConversation(cid: string | undefined) {
     });
     let pending: ChatEvent[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let hydrated = false;
     const flush = () => {
       timer = undefined;
       const batch = pending;
@@ -51,8 +60,12 @@ export function useConversation(cid: string | undefined) {
         const fresh = batch.filter((e) => e.seq > after);
         return fresh.length ? [...list, ...fresh] : list;
       });
-      const pages = writtenPages(batch);
-      if (pages) announceWrites(pages);
+      if (hydrated) {
+        const pages = writtenPages(batch);
+        if (pages) announceWrites(pages);
+      } else {
+        hydrated = true;
+      }
       // 标题在第一轮里改，轮次的开始和结束也要从对话本身读。
       if (batch.some((e) => e.body.kind === "turnStarted" || e.body.kind === "turnFinished")) {
         getConversation(cid, abort.signal).then(setView, () => undefined);

@@ -2,7 +2,7 @@ import { Button, Dialog, Tabs } from "@raystack/apsara";
 import { CircleCheck, Undo2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { errorText } from "../../lib/api";
-import { confirmDrafts, engineerName, rememberEngineer, revertDrafts } from "../../lib/chat";
+import { confirmAllDrafts, confirmDrafts, engineerName, rememberEngineer, revertDrafts } from "../../lib/chat";
 
 type Action = "confirm" | "revert";
 
@@ -83,6 +83,69 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
               <Dialog.Footer>
                 <Button type="submit" disabled={!name.trim()}>{actionLabels[asking]}</Button>
                 <Button type="button" variant="outline" onClick={() => setAsking(undefined)}>取消</Button>
+              </Dialog.Footer>
+            </form>
+          </Dialog.Content>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+/** 签审页批量确认本项目全部待确认草稿，需工程师显式触发并记下确认人姓名。 */
+export function BatchConfirmDrafts({ projectId, disabled, done }: {
+  projectId: string;
+  disabled?: boolean;
+  done: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(() => engineerName());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const by = name.trim();
+    if (!by) return;
+    rememberEngineer(by);
+    setBusy(true);
+    setError("");
+    try {
+      await confirmAllDrafts(projectId, by);
+      setOpen(false);
+      done();
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <Button type="button" size="small" leadingIcon={<CircleCheck size={14} />}
+        disabled={disabled || busy} onClick={() => { setError(""); setOpen(true); }}>
+        {busy ? "正在确认…" : "确认全部草稿"}
+      </Button>
+      {open && (
+        <Dialog open onOpenChange={(next) => { if (!next && !busy) setOpen(false); }}>
+          <Dialog.Content showCloseButton={false}>
+            <Dialog.Header>
+              <Dialog.Title>确认全部草稿</Dialog.Title>
+            </Dialog.Header>
+            <form onSubmit={submit}>
+              <Dialog.Body>
+                {error && <p className="flow-error" role="alert">{error}</p>}
+                <fieldset className="flow-fields">
+                  <label>
+                    确认人姓名
+                    <input value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
+                  </label>
+                </fieldset>
+              </Dialog.Body>
+              <Dialog.Footer>
+                <Button type="submit" disabled={!name.trim() || busy}>确认全部草稿</Button>
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
               </Dialog.Footer>
             </form>
           </Dialog.Content>

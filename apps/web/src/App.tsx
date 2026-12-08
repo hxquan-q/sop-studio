@@ -1,10 +1,11 @@
-import { Badge, Button, EmptyState, IconButton, Kbd, Spinner, Tabs, Theme } from "@raystack/apsara";
-import { FileSearch, MessagesSquare, Plus, Settings, Upload } from "lucide-react";
+import { Badge, Button, EmptyState, IconButton, Spinner, Tabs, Theme } from "@raystack/apsara";
+import { FileSearch, Plus, Upload, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChatPanel } from "./chat/ChatPanel";
 import type { Workspace } from "./chat/labels";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, projectFileUrl, revisionUrl, saveRecipe, uploadRevision } from "./lib/api";
+import { onWrites } from "./lib/chat";
 import { navigate, useRoute, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
@@ -13,19 +14,25 @@ import { LibraryImport } from "./pages/LibraryImport";
 import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
 import { OperationPage, shownOperation } from "./pages/operation/OperationPage";
+import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
+import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
 import { SettingsPage } from "./pages/settings/SettingsPage";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
-const CHAT_OPEN_KEY = "sop-studio.chat-open";
+const CANVAS_OPEN_KEY = "sop-studio.canvas-open";
 
-/** 在线模式才有对话面板和设置页；Demo 不传。 */
+/** 在线模式才有 Agent 主工作台和设置页；Demo 不传。 */
 type ChatSlot = {
   workspace?: Workspace;
   projects?: readonly Project[];
+  currentProjectId?: string;
+  onSelectProject?: (projectId: string) => void;
+  onNewProject?: () => void;
   onOpenProject: (projectId: string) => void;
+  forceCanvas?: boolean;
 };
 
 function Shell({ project, catalog, actions, chat, children }: {
@@ -36,8 +43,7 @@ function Shell({ project, catalog, actions, chat, children }: {
   children: (route: Route) => ReactNode;
 }) {
   const route = useRoute();
-  const [chatOpen, setChatOpen] = useState(() => localStorage.getItem(CHAT_OPEN_KEY) !== "0");
-  const [expanded, setExpanded] = useState(false);
+  const [canvasOpen, setCanvasOpen] = useState(() => localStorage.getItem(CANVAS_OPEN_KEY) === "1");
   const hasChat = Boolean(chat);
   const onSettings = hasChat && route.page === "settings";
   // 编审页正开着的工序，作为发消息时 Agent 的焦点。
@@ -45,15 +51,29 @@ function Shell({ project, catalog, actions, chat, children }: {
   const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
 
   useEffect(() => {
-    localStorage.setItem(CHAT_OPEN_KEY, chatOpen ? "1" : "0");
-  }, [chatOpen]);
+    localStorage.setItem(CANVAS_OPEN_KEY, canvasOpen ? "1" : "0");
+  }, [canvasOpen]);
+
+  // 点击对话里的改稿卡片或外链跳到具体工序/签审/设置时，自动展开右侧画布。
+  const prevRoute = useRef(route);
+  useEffect(() => {
+    const prev = prevRoute.current;
+    prevRoute.current = route;
+    if (!hasChat) return;
+    const changed = prev.page !== route.page
+      || (route.page === "operation" && prev.page === "operation" && prev.operationId !== route.operationId)
+      || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision);
+    if (changed && (route.page === "operation" || route.page === "review" || route.page === "settings")) {
+      setCanvasOpen(true);
+    }
+  }, [hasChat, route]);
 
   useEffect(() => {
     if (!hasChat) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
-        setChatOpen((open) => !open);
+        setCanvasOpen((open) => !open);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -74,7 +94,89 @@ function Shell({ project, catalog, actions, chat, children }: {
         ? { page, revision: lastRevision.current }
         : { page: "project" };
     navigate(next);
+    setCanvasOpen(true);
   };
+
+  if (chat) {
+    const showCanvas = canvasOpen || onSettings || Boolean(chat.forceCanvas);
+    return (
+      <Theme value={{ appearance: "light" }} className="sop-app sop-harness">
+        <div className={showCanvas ? "harness-shell is-split" : "harness-shell"}>
+          <ChatPanel
+            ws={chat.workspace}
+            projects={chat.projects}
+            currentProjectId={chat.currentProjectId}
+            onSelectProject={chat.onSelectProject}
+            onNewProject={chat.onNewProject ? () => {
+              chat.onNewProject?.();
+              setCanvasOpen(true);
+            } : undefined}
+            onOpenProject={(id) => {
+              chat.onOpenProject(id);
+              setCanvasOpen(true);
+            }}
+            onOpenCanvasView={(view) => {
+              go(view);
+            }}
+            onSelectOperation={(operationId) => {
+              navigate({ page: "operation", operationId });
+              setCanvasOpen(true);
+            }}
+            focus={shown ? { kind: "operation", operationId: shown } : undefined}
+            currentOperation={shown}
+            canvasOpen={showCanvas}
+            onToggleCanvas={() => {
+              if (onSettings) navigate({ page: "project" });
+              setCanvasOpen((open) => !open);
+            }}
+            onSettings={() => {
+              if (onSettings) {
+                navigate({ page: "project" });
+              } else {
+                navigate({ page: "settings" });
+                setCanvasOpen(true);
+              }
+            }}
+            settingsActive={onSettings}
+          />
+          {showCanvas && (
+            <section className="harness-canvas" aria-label="产物画布">
+              <header className="canvas-header">
+                <div className="canvas-header-left">
+                  {onSettings ? (
+                    <span className="canvas-title">模型与设置</span>
+                  ) : project ? (
+                    <>
+                      <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="canvas-nav">
+                        <Tabs.List>
+                          <Tabs.Tab value="operation">工序页</Tabs.Tab>
+                          <Tabs.Tab value="project">项目</Tabs.Tab>
+                          <Tabs.Tab value="review">签审</Tabs.Tab>
+                        </Tabs.List>
+                      </Tabs>
+                      <span className="canvas-meta"><code>{project.model}</code>{project.revision}</span>
+                    </>
+                  ) : (
+                    <span className="canvas-title">工作区</span>
+                  )}
+                </div>
+                <div className="canvas-header-right">
+                  {!onSettings && actions}
+                  <IconButton size={2} aria-label="收起画布" onClick={() => {
+                    if (onSettings) navigate({ page: "project" });
+                    setCanvasOpen(false);
+                  }}>
+                    <X size={15} strokeWidth={2} />
+                  </IconButton>
+                </div>
+              </header>
+              <main className="canvas-body">{onSettings ? <SettingsPage /> : children(route)}</main>
+            </section>
+          )}
+        </div>
+      </Theme>
+    );
+  }
 
   return (
     <Theme value={{ appearance: "light" }} className="sop-app">
@@ -86,8 +188,7 @@ function Shell({ project, catalog, actions, chat, children }: {
           )}
         </div>
         {project && (
-          <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented"
-            className={onSettings ? "sop-nav is-idle" : "sop-nav"}>
+          <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="sop-nav">
             <Tabs.List>
               <Tabs.Tab value="project">项目</Tabs.Tab>
               <Tabs.Tab value="operation">工序编审</Tabs.Tab>
@@ -95,34 +196,10 @@ function Shell({ project, catalog, actions, chat, children }: {
             </Tabs.List>
           </Tabs>
         )}
-        <div className="sop-actions">
-          {actions}
-          {chat && (
-            <>
-              {actions && <span className="sop-actions-sep" aria-hidden="true" />}
-              <Button variant="ghost" color="neutral" className="sop-chat-toggle" aria-pressed={chatOpen}
-                leadingIcon={<MessagesSquare size={15} strokeWidth={2} />} trailingIcon={<Kbd>Ctrl L</Kbd>}
-                onClick={() => setChatOpen((open) => !open)}>对话</Button>
-              <IconButton size={4} className={onSettings ? "sop-icon-btn sop-icon-pressed" : "sop-icon-btn"} aria-label="设置"
-                aria-pressed={onSettings} onClick={() => navigate(onSettings ? { page: "project" } : { page: "settings" })}>
-                <Settings size={16} strokeWidth={2} />
-              </IconButton>
-            </>
-          )}
-        </div>
+        <div className="sop-actions">{actions}</div>
       </header>
-      <div className={chat && chatOpen && expanded ? "sop-body is-focus" : "sop-body"}>
-        <main className="sop-main">{onSettings ? <SettingsPage /> : children(route)}</main>
-        {chat && chatOpen && (
-          <ChatPanel ws={chat.workspace} projects={chat.projects} onOpenProject={chat.onOpenProject}
-            focus={shown ? { kind: "operation", operationId: shown } : undefined}
-            currentOperation={shown}
-            expanded={expanded} onExpand={setExpanded}
-            onClose={() => {
-              setChatOpen(false);
-              setExpanded(false);
-            }} />
-        )}
+      <div className="sop-body">
+        <main className="sop-main">{children(route)}</main>
       </div>
     </Theme>
   );
@@ -188,6 +265,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
   const { result, retry, refresh } = useResource(loader);
+  useEffect(() => onWrites(() => refresh()), [refresh]);
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [generateError, setGenerateError] = useState("");
@@ -241,15 +319,17 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
       chat={{
         workspace: data && { projectId, project: data.project, pages: data.pages },
         projects,
+        currentProjectId: projectId,
+        onSelectProject: selectProject,
+        onNewProject: onNew,
         onOpenProject: openProject,
       }}
       catalog={<ProjectSelector projects={projects} selectProject={selectProject} projectId={projectId} disabled={Boolean(mutation)} />}
-      actions={<>
-        <Button type="button" variant="outline" onClick={onNew} disabled={Boolean(mutation)}><Plus size={15} />新建项目</Button>
-        <Button type="button" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
-          {mutation === "generate" ? "正在生成 SOP…" : "生成 SOP"}
+      actions={
+        <Button type="button" size="small" onClick={generateDraft} disabled={Boolean(mutation) || render.busy || !data?.pages.length}>
+          {mutation === "generate" ? "正在生成…" : "生成 SOP"}
         </Button>
-      </>}
+      }
     >
       {(route) => {
         if (result.status === "loading") return <Loading />;
@@ -263,7 +343,7 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
                   operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
-                  drafts={{ projectId, refresh }}
+                  drafts={{ projectId, refresh }} hideList
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision}
@@ -274,6 +354,9 @@ function LiveProject({ projectId, library, onNew, projects, selectProject, openP
                   onConfirm={mutation ? undefined : (revision) => setDecision({ kind: "confirm", revision })}
                   fileUrl={(item) => revisionUrl(projectId, item.number)}
                   actions={review.history.revisions.length > 0 && <div className="return-action">
+                    {review.history.audits.some((a) => a.revision === review.history.revisions[review.history.revisions.length - 1]?.number && a.findings.some(isDraftFinding)) && (
+                      <BatchConfirmDrafts projectId={projectId} disabled={Boolean(mutation)} done={retry} />
+                    )}
                     <input ref={revisionInput} type="file" accept=".xlsx" aria-label="回传工作簿" hidden
                       onChange={(event) => {
                         const file = event.currentTarget.files?.[0];
@@ -303,7 +386,8 @@ async function loadCatalog(signal: AbortSignal) {
 }
 
 function Live() {
-  const { result, retry } = useResource(loadCatalog);
+  const { result, retry, refresh } = useResource(loadCatalog);
+  useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [creating, setCreating] = useState(false);
 
@@ -327,10 +411,10 @@ function Live() {
   if (result.status === "error") return <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
   const { projects, library } = result.data;
 
-  if (!library?.layouts.length) return <Shell chat={chat}>{() => <LibraryImport onImported={retry} />}</Shell>;
+  if (!library?.layouts.length) return <Shell chat={{ ...chat, forceCanvas: true }}>{() => <LibraryImport onImported={retry} />}</Shell>;
 
   if (creating) return (
-    <Shell chat={chat}>
+    <Shell chat={{ ...chat, forceCanvas: true }}>
       {() => <NewProjectForm onCancel={() => setCreating(false)} onCreated={created} />}
     </Shell>
   );
