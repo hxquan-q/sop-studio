@@ -13,6 +13,7 @@ import { FindingList } from "../../components/FindingList";
 import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { StateBadge } from "../../components/StateBadge";
+import { fixtureUrl } from "../../data/fixtures";
 import { emuToMm } from "../../lib/emu";
 import { findingsFor } from "../../lib/fieldRef";
 import {
@@ -187,7 +188,9 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
-function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: FieldRef) => void }) {
+function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
+  cells: DraftCell[]; onPick?: (target: FieldRef) => void; assetUrl?: (path: string) => string;
+}) {
   return (
     <ul className="flex flex-col gap-2">
       {cells.map((cell, index) => {
@@ -195,10 +198,10 @@ function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: F
           <>
             <span className="text-xs text-muted-foreground">{refLabel(cell.target)}</span>
             <span className="font-semibold group-hover/change:text-primary">{cell.rationale}</span>
-            <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs">
+            {cell.target.kind !== "panel" && <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs wrap-anywhere">
               <span>原 <b className="font-mono text-muted-foreground line-through">{cell.before || "（空）"}</b></span>
               <span>改为 <b className="font-mono text-review">{cell.after || "（空）"}</b></span>
-            </span>
+            </span>}
             <span className="text-xs text-muted-foreground">Agent · 第 {cell.round} 轮</span>
           </>
         );
@@ -210,6 +213,17 @@ function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: F
             ) : (
               <div className="flex flex-col gap-1">{body}</div>
             )}
+            {cell.target.kind === "panel" && <div className="grid grid-cols-2 gap-2">
+              {([{ name: "原图", path: cell.before }, { name: "草稿图", path: cell.after }]).map(({ name, path }) => (
+                <figure key={name} className="flex min-w-0 flex-col gap-1">
+                  <figcaption className="text-xs text-muted-foreground">{name}</figcaption>
+                  <div className="grid h-20 place-items-center rounded-md border bg-muted/30">
+                    {path ? <img src={assetUrl(path)} alt={name} loading="lazy" className="size-full min-h-0 object-contain" />
+                      : <span className="text-xs text-muted-foreground">无图</span>}
+                  </div>
+                </figure>
+              ))}
+            </div>}
             <SourceList sources={cell.sources} />
           </li>
         );
@@ -219,10 +233,12 @@ function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: F
 }
 
 /** 本页 Agent 草稿逐格列出；点一格选中它。 */
-export function ChangeSection({ cells, onSelect }: { cells: DraftCell[]; onSelect: (ref: FieldRef) => void }) {
+export function ChangeSection({ cells, onSelect, assetUrl }: {
+  cells: DraftCell[]; onSelect: (ref: FieldRef) => void; assetUrl?: (path: string) => string;
+}) {
   return (
     <Section title="本页改动" count={cells.length}>
-      <ChangeList cells={cells} onPick={onSelect} />
+      <ChangeList cells={cells} onPick={onSelect} assetUrl={assetUrl} />
     </Section>
   );
 }
@@ -261,16 +277,17 @@ type InspectorProps = {
   onSelect: (ref: FieldRef | null) => void;
   /** 本页 Agent 草稿。 */
   cells: DraftCell[];
+  assetUrl?: (path: string) => string;
   /** 在线项目的修改建议。 */
   proposals?: ReactNode;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals }: InspectorProps) {
+export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals, assetUrl }: InspectorProps) {
   const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
   if (!selected || !inspected) {
     return (
       <div className={inspectorClass}>
-        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} />}
+        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} assetUrl={assetUrl} />}
         {proposals}
         <FindingSection findings={findings} onSelect={onSelect} />
         <PageSection page={page} cells={cells} />
@@ -295,7 +312,7 @@ export function Inspector({ page, project, library, findings, selected, onSelect
       <FieldList rows={inspected.rows} />
       {change && (
         <Section title="Agent 改动">
-          <ChangeList cells={[change]} />
+          <ChangeList cells={[change]} assetUrl={assetUrl} />
         </Section>
       )}
       <Section title="来源" count={inspected.sources?.length ?? 0}>

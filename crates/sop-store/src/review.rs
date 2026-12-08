@@ -533,10 +533,12 @@ impl Store {
         let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
         });
-        let drafts: BTreeSet<&str> = draft_findings
-            .iter()
-            .filter_map(|f| f.page_id.as_deref())
+        let drafts: BTreeSet<String> = draft_findings
+            .into_iter()
+            .chain(crate::chat::draft_findings(&self.db, id)?)
+            .filter_map(|f| f.page_id)
             .collect();
+        let drafts = drafts.iter().map(String::as_str).collect();
         Ok(write_book_with_drafts(
             &template,
             layout,

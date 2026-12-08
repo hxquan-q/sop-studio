@@ -1,0 +1,804 @@
+//! Agent 工具 → SolidCraft JSON-RPC → 可撤回的工序配图 → 下载的 XLSX。
+//! 常规测试只替换 SolidCraft 子进程；真实双实例样本另有明确标记的可选测试。
+
+#[allow(dead_code, reason = "这里只复用合成 BOM")]
+mod sample;
+
+use std::error::Error;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sop_ingest::{ProjectMeta, SolidCraft, import_project};
+use sop_model::{ChatMode, DRAFT_LABEL, ModelRef, UserMessage};
+use sop_server::{AppState, SeatRole, TOKEN_HEADER};
+use sop_store::{SourceFile, Store};
+use sop_writer::{
+    BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
+};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+const PROJECT: &str = "render-demo";
+const TARGET: &str = "A02";
+const OTHER: &str = "A01";
+const SLOT: usize = 1;
+const PANEL: &str = "Panel_A02_1";
+const INTENT: &str = "核对两处支架的安装位置";
+const PEER_LOG: &str = "SOP_TEST_SOLIDCRAFT_PEER_LOG";
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+
+fn repeated_assembly() -> Value {
+    json!([{"components":[
+        {"id":0,"parent":null,"name":"Root","bodies":[],"children":[
+            {"id":2,"component":80,"name":"Group:1"},{"id":3,"component":80,"name":"Group:2"}]},
+        {"id":80,"parent":0,"name":"Group","bodies":[],"children":[
+            {"id":6,"component":90,"name":"BR-1200:1"}]},
+        {"id":90,"parent":80,"name":"BR-1200","bodies":["Bracket"],"children":[]}
+    ]},{"rows":[]}])
+}
+
+/// 复用 Rust 测试二进制收发 JSON，不要求安装 SolidCraft、GPU、Node 或 Python。
+fn peer_launcher(dir: &Path) -> Result<PathBuf> {
+    let test = std::env::current_exe()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+        let launcher = dir.join("solidcraft-test");
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nexport {PEER_LOG}={}\nexec {} --ignored --exact solidcraft_stdio_peer --nocapture --quiet\n",
+                quote(&dir.join("rpc.jsonl")),
+                quote(&test)
+            ),
+        )?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+        Ok(launcher)
+    }
+    #[cfg(windows)]
+    {
+        let launcher = dir.join("solidcraft-test.cmd");
+        fs::write(
+            &launcher,
+            format!(
+                "@echo off\r\nset \"{PEER_LOG}=%~dp0rpc.jsonl\"\r\n\"{}\" --ignored --exact solidcraft_stdio_peer --nocapture --quiet\r\n",
+                test.display()
+            ),
+        )?;
+        Ok(launcher)
+    }
+}
+
+#[test]
+#[ignore = "协议对端，由集成测试作为子进程启动"]
+fn solidcraft_stdio_peer() -> Result {
+    let Some(log) = std::env::var_os(PEER_LOG) else {
+        return Ok(());
+    };
+    let trace_path = PathBuf::from(log);
+    let mut trace = fs::File::create(&trace_path)?;
+    let mut isolated = Vec::new();
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line?)?;
+        let Some(id) = msg.get("id") else { continue };
+        writeln!(trace, "{msg}")?;
+        let args = &msg["params"]["arguments"];
+        let content = match (msg["method"].as_str(), msg["params"]["name"].as_str()) {
+            (Some("initialize"), _) => json!({}),
+            (Some("tools/call"), Some("version")) => json!({"version":"test-protocol-peer"}),
+            (Some("tools/call"), Some("open")) => {
+                assert!(Path::new(args["path"].as_str().ok_or("open path")?).is_file());
+                json!({})
+            }
+            (Some("tools/call"), Some("call_command")) => {
+                let params = &args["params"];
+                match args["id"].as_str() {
+                    Some("occurrence.properties") => {
+                        let x = if params["path"] == json!([2, 6]) {
+                            0
+                        } else {
+                            20
+                        };
+                        json!({"name":"BR-1200","bodies":[{"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]})
+                    }
+                    Some("browser.visibility") => {
+                        if params["isolate"] == true {
+                            isolated = params["paths"].as_array().ok_or("isolate paths")?.clone();
+                        }
+                        json!({})
+                    }
+                    Some("appearance.assign") => json!({}),
+                    Some("view.pick") => {
+                        let count = params["rays"].as_array().ok_or("pick rays")?.len();
+                        assert!(!isolated.is_empty() && count.is_multiple_of(isolated.len()));
+                        let hits: Vec<_> = (0..count)
+                            .map(|i| {
+                                let k = i / (count / isolated.len());
+                                json!([{"point":[20 * k,0,0],"occurrence":isolated[k]}])
+                            })
+                            .collect();
+                        json!({"hits":hits})
+                    }
+                    other => return Err(format!("unexpected CAD command: {other:?}").into()),
+                }
+            }
+            (Some("tools/call"), Some("screenshot")) => {
+                let hold = trace_path.with_extension("hold");
+                if hold.exists() {
+                    fs::write(trace_path.with_extension("entered"), b"")?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while hold.exists() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("test screenshot timed out".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                fs::write(
+                    args["path"].as_str().ok_or("screenshot path")?,
+                    STANDARD.decode(PNG)?,
+                )?;
+                json!({})
+            }
+            other => return Err(format!("unexpected RPC: {other:?}").into()),
+        };
+        writeln!(
+            out,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":content}})
+        )?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+struct Studio {
+    app: Router,
+    token: String,
+    mcp: String,
+    turn: String,
+    dir: TempDir,
+}
+
+impl Studio {
+    fn new(native: Option<(&Path, &Path)>, strong: bool) -> Result<Self> {
+        let dir = TempDir::new()?;
+        let step = dir.path().join("controlled.step");
+        let (exe, drawing, tree) = if let Some((exe, source)) = native {
+            fs::copy(source, &step)?;
+            let tree = SolidCraft::new(exe).assembly(&step, &dir.path().join("cad-cache"))?;
+            (exe.to_owned(), "cylinder_twice", tree)
+        } else {
+            // 协议替身不解析几何；这个原件仅用于走归档、哈希和会话打开。
+            fs::write(&step, b"ISO-10303-21;\nEND-ISO-10303-21;\n")?;
+            (
+                peer_launcher(dir.path())?,
+                "BR-1200",
+                serde_json::to_vec(&repeated_assembly())?,
+            )
+        };
+        let route = dir.path().join("route.csv");
+        let bom = dir.path().join("bom.xlsx");
+        fs::write(
+            &route,
+            "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
+        )?;
+        let mut pkg = Package::from_bytes(&sample::bom_xlsx()?)?;
+        let part = "xl/worksheets/sheet1.xml";
+        let mut sheet = SheetXml::parse(&pkg.text(part)?)?;
+        if strong {
+            sheet.set_text(CellRef::parse("G1")?, None, "图号");
+            sheet.set_text(CellRef::parse("G2")?, None, drawing);
+        } else {
+            // 只有名称相似，不能因此将两个实例分配给 BOM。
+            sheet.set_text(CellRef::parse("D2")?, None, drawing);
+        }
+        pkg.set(part, sheet.to_xml().into_bytes());
+        fs::write(&bom, pkg.to_bytes()?)?;
+        let draft = import_project(
+            ProjectMeta {
+                id: PROJECT.into(),
+                name: "合成装配".into(),
+                model: String::new(),
+                revision: "1".into(),
+            },
+            &route,
+            &bom,
+            &tree,
+            &[],
+        )?;
+        let files = [
+            SourceFile {
+                name: "route.csv",
+                path: &route,
+            },
+            SourceFile {
+                name: "bom.xlsx",
+                path: &bom,
+            },
+            SourceFile {
+                name: "controlled.step",
+                path: &step,
+            },
+        ];
+        let data = dir.path().join("studio");
+        let mut store = Store::open(&data)?;
+        store.create_project(draft, &files, Some(2), None)?;
+        // 同一打印区上下各一处图位，避免误写第一页或第一个图位也能通过。
+        let mut library = store.library()?;
+        library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
+        store.put_library(&library)?;
+        let state = AppState::new(store, None, Some(exe))?;
+        let mut side = Store::open(&data)?;
+        let model = ModelRef {
+            provider_id: "test".into(),
+            model: "test-agent".into(),
+        };
+        let mode = ChatMode::Dispatch;
+        let chat = side.create_conversation("工序配图", Some(PROJECT), mode, model.clone())?;
+        let turn = side.start_turn(
+            &chat.id,
+            UserMessage {
+                text: INTENT.into(),
+                mentions: vec![],
+                focus: None,
+                attachments: vec![],
+            },
+            mode,
+            model,
+        )?;
+        let token = state.open_seat(&chat.id, "main", SeatRole::Main)?;
+        Ok(Self {
+            app: state.router(),
+            token,
+            mcp: format!("/mcp/{}/main", chat.id),
+            turn: turn.id,
+            dir,
+        })
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        token: bool,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1");
+        if token {
+            req = req.header(TOKEN_HEADER, &self.token);
+        }
+        let body = if let Some(v) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(v)?)
+        } else {
+            Body::empty()
+        };
+        let response = self.app.clone().oneshot(req.body(body)?).await?;
+        let status = response.status();
+        Ok((
+            status,
+            to_bytes(response.into_body(), usize::MAX).await?.to_vec(),
+        ))
+    }
+
+    async fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        let uri = format!("/api/projects/{PROJECT}/{path}");
+        let (status, bytes) = self
+            .request(
+                if body.is_some() {
+                    Method::POST
+                } else {
+                    Method::GET
+                },
+                &uri,
+                body,
+                false,
+            )
+            .await?;
+        assert!(
+            status.is_success(),
+            "{path}: {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn tool(&self, name: &str, arguments: Value, ok: bool) -> Result<Value> {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, bytes) = self
+            .request(Method::POST, &self.mcp, Some(&call), true)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&bytes)?;
+        let result = &response["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| format!("{name}: {response}"))?;
+        assert_eq!(result["isError"] == true, !ok, "{name}: {text}");
+        if ok {
+            Ok(serde_json::from_str(text)?)
+        } else {
+            Ok(Value::from(text))
+        }
+    }
+
+    async fn recipe(&self, page: &str, count: u32) -> Result {
+        let materials = if count > 0 {
+            json!([{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":count},
+                "basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}}])
+        } else {
+            json!([])
+        };
+        self.api(&format!("pages/{page}/recipe"), Some(&json!({
+            "by":"测试工程师","basis":"合成工艺路线","kind": if count > 0 {"assembly"} else {"inspection"},
+            "hsf":false,"esd":false,"noNewMaterial":count==0,"steps":["按工艺路线核对"],"materials":materials,"parameters":[]
+        }))).await?;
+        Ok(())
+    }
+
+    async fn finish(&self, job_id: &Value, seconds: u64) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            loop {
+                let job = self
+                    .tool("render_status", json!({"jobId":job_id}), true)
+                    .await?;
+                if job["state"]["kind"] != "running" {
+                    return Result::Ok(job);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?
+    }
+
+    async fn targets(&self, page: &str) -> Result<Value> {
+        self.tool("render_targets", json!({"pageId":page}), true)
+            .await
+    }
+}
+
+fn order(page: &str, version: &Value, rows: Value) -> Value {
+    json!({"pageId":page,"baseVersion":version,"order":{
+        "purpose":"localAssembly","bomRows":rows,"slot":SLOT,"intent":INTENT,"side":"front"
+    }})
+}
+
+#[tokio::test]
+async fn refuses_unallocated_wrong_operation_weak_and_partial_matches_before_kernel() -> Result {
+    for strong in [true, false] {
+        let studio = Studio::new(None, strong)?;
+        let targets = studio.targets(TARGET).await?;
+        studio
+            .tool(
+                "render",
+                order(TARGET, &targets["version"], json!([2])),
+                false,
+            )
+            .await?;
+        studio.recipe(TARGET, if strong { 1 } else { 2 }).await?;
+        let targets = studio.targets(TARGET).await?;
+        let item = &targets["materials"]["items"][0];
+        assert_eq!(item["status"], "blocked", "{targets}");
+        assert!(!item["reason"].as_str().unwrap_or_default().is_empty());
+        studio
+            .tool(
+                "render",
+                order(TARGET, &targets["version"], json!([2])),
+                false,
+            )
+            .await?;
+        let other = studio.targets(OTHER).await?;
+        studio
+            .tool("render", order(OTHER, &other["version"], json!([2])), false)
+            .await?;
+        assert!(
+            !studio.dir.path().join("rpc.jsonl").exists(),
+            "不该调用 SolidCraft"
+        );
+        assert_eq!(
+            studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+            json!([])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn engineer_edit_while_rendering_does_not_publish_an_outdated_view() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+    let queued = studio
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !studio.dir.path().join("rpc.entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let refused = studio.tool("generate", json!({}), false).await?;
+    assert!(
+        refused.as_str().unwrap_or_default().contains("出图"),
+        "{refused}"
+    );
+    studio.recipe(TARGET, 1).await?;
+    let human_edit = studio.api(&format!("pages/{TARGET}"), None).await?;
+    fs::remove_file(hold)?;
+    let job = studio.finish(&queued["jobId"], 10).await?;
+    assert_eq!(job["state"]["kind"], "failed", "{job}");
+    assert!(
+        job["state"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("页"),
+        "{job}"
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        human_edit
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let (status, _) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/revisions/1/file"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
+    check_workflow(Studio::new(None, true)?, &["2/6", "3/6"], false).await
+}
+
+/// v0.53.0 上游 tests/step-conformance/cylinder_twice.step；不读取任意生产模型。
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_workflow(
+        Studio::new(Some((&exe, &step)), true)?,
+        &["2/4", "2/5"],
+        true,
+    )
+    .await
+}
+
+async fn check_workflow(studio: Studio, paths: &[&str], native: bool) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    studio.recipe(OTHER, 0).await?;
+    let original = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
+    let t = studio.targets(TARGET).await?;
+    assert_eq!(
+        (&t["pageId"], &t["operationId"]),
+        (&json!(TARGET), &json!(TARGET))
+    );
+    assert_eq!(t["stepAvailable"], true);
+    let slot = &t["slots"]["items"][SLOT];
+    assert_eq!(slot["slot"], SLOT);
+    assert_eq!(slot["range"], "O15:AD26");
+    let material = &t["materials"]["items"][0];
+    assert_eq!(material["bomRow"], 2);
+    assert_eq!(material["status"], "ready", "{t}");
+    let occurrences: Vec<_> = material["occurrences"]
+        .as_array()
+        .ok_or("occurrences")?
+        .iter()
+        .map(|o| o["occurrence"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(occurrences, paths);
+    // 过期版本、未分配的行和不存在的图位都不能排入后台。
+    let version = &t["version"];
+    let mut bad_slot = order(TARGET, version, json!([2]));
+    bad_slot["order"]["slot"] = json!(usize::MAX);
+    for bad in [
+        bad_slot,
+        order(TARGET, &json!(0), json!([2])),
+        order(TARGET, version, json!([404])),
+    ] {
+        studio.tool("render", bad, false).await?;
+    }
+
+    let queued = studio
+        .tool("render", order(TARGET, version, json!([2])), true)
+        .await?;
+    let job = studio
+        .finish(&queued["jobId"], if native { 120 } else { 15 })
+        .await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    assert_eq!(job["pageId"], TARGET);
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let panel = &page["panels"][0];
+    assert_eq!(panel["id"], PANEL);
+    assert_eq!(panel["rect"], slot["rect"]);
+    assert_eq!(
+        page["callouts"].as_array().ok_or("callouts")?.len(),
+        paths.len()
+    );
+    assert!(
+        page["callouts"]
+            .as_array()
+            .ok_or("callouts")?
+            .iter()
+            .all(|c| c["panelId"] == PANEL)
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+    let project_uri = format!("/api/projects/{PROJECT}");
+    let (status, data) = studio
+        .request(Method::GET, &project_uri, None, false)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let project: Value = serde_json::from_slice(&data)?;
+    let view = project["views"]
+        .as_array()
+        .ok_or("views")?
+        .iter()
+        .find(|v| v["id"] == PANEL)
+        .ok_or("stored view")?;
+    let recipe = &view["source"]["recipe"];
+    assert_eq!(recipe["intent"], INTENT);
+    let selectors: Vec<_> = recipe["selectors"]
+        .as_array()
+        .ok_or("selectors")?
+        .iter()
+        .filter(|s| s["role"] == "focus")
+        .map(|s| s["occurrencePath"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(selectors, paths);
+    for path in paths {
+        assert!(
+            view["anchors"]
+                .as_array()
+                .ok_or("anchors")?
+                .iter()
+                .any(|a| a["occurrencePath"] == *path),
+            "{view}"
+        );
+    }
+
+    let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
+    assert_eq!(drafts.as_array().ok_or("drafts")?.len(), 1);
+    let write = &drafts[0];
+    assert_eq!(write["target"], json!({"kind":"panel","id":PANEL}));
+    assert_eq!(write["turnId"], studio.turn);
+    assert_eq!(write["actor"]["kind"], "agent");
+    assert_eq!(write["state"]["kind"], "draft");
+    assert_eq!(write["baseVersion"], *version);
+    assert_eq!(write["rationale"], INTENT);
+    assert_eq!(write["after"], panel["image"]);
+    let sources = write["sources"].as_array().ok_or("sources")?;
+    for kind in ["bom", "routing", "cad"] {
+        assert!(
+            sources
+                .iter()
+                .any(|s| s["kind"] == kind
+                    && !s["reference"].as_str().unwrap_or_default().is_empty()),
+            "{sources:?}"
+        );
+    }
+    let image_uri = format!(
+        "/api/projects/{PROJECT}/files/{}",
+        panel["image"].as_str().ok_or("panel image")?
+    );
+    let (status, image) = studio.request(Method::GET, &image_uri, None, false).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+    if native {
+        let dim = |start| -> Result<u32> {
+            Ok(u32::from_be_bytes(
+                image.get(start..start + 4).ok_or("PNG IHDR")?.try_into()?,
+            ))
+        };
+        assert_eq!(recipe["resolution"], json!([dim(16)?, dim(20)?]));
+    } else {
+        assert_eq!(image, STANDARD.decode(PNG)?);
+        assert_kernel_trace(&studio.dir.path().join("rpc.jsonl"))?;
+    }
+
+    let rev = studio.api("generate", Some(&json!({}))).await?;
+    let n = rev["number"].as_u64().ok_or("revision")?;
+    let (status, xlsx) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/revisions/{n}/file"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_workbook(&xlsx, &image, slot)?;
+    let review = studio
+        .tool("review", json!({"operationId":TARGET}), true)
+        .await?;
+    assert_eq!(review["gate"], "draft");
+    assert!(
+        review["items"]["items"]
+            .as_array()
+            .ok_or("review items")?
+            .iter()
+            .any(|i| {
+                let f = &i["finding"];
+                f["pageId"] == TARGET
+                    && f["target"] == write["target"]
+                    && f["severity"] == "blocking"
+            }),
+        "{review}"
+    );
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/revisions/{n}/sign"),
+            Some(&json!({"sha256":rev["file"]["sha256"],"name":"测试工程师","role":"drafter"})),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("草稿"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let reverted = studio
+        .api(
+            &format!("pages/{TARGET}/drafts/revert"),
+            Some(&json!({"by":"测试工程师"})),
+        )
+        .await?;
+    assert_eq!(reverted[0]["state"]["kind"], "reverted");
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        original
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+    let (_, bytes) = studio
+        .request(Method::GET, &project_uri, None, false)
+        .await?;
+    let after_undo: Value = serde_json::from_slice(&bytes)?;
+    assert!(
+        !after_undo["views"]
+            .as_array()
+            .ok_or("views")?
+            .iter()
+            .any(|v| v["id"] == PANEL)
+    );
+    // 旧修订不可变：撤回页面草稿不改动工程师已经下载的 XLSX。
+    let (_, preserved) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/revisions/{n}/file"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(preserved, xlsx);
+    Ok(())
+}
+
+fn assert_kernel_trace(file: &Path) -> Result {
+    let calls: Vec<Value> = fs::read_to_string(file)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let commands: Vec<_> = calls
+        .iter()
+        .filter(|m| m["params"]["name"] == "call_command")
+        .map(|m| &m["params"]["arguments"])
+        .collect();
+    let queried: Vec<_> = commands
+        .iter()
+        .filter(|a| a["id"] == "occurrence.properties")
+        .map(|a| &a["params"]["path"])
+        .collect();
+    assert_eq!(queried, [&json!([2, 6]), &json!([3, 6])]);
+    assert!(commands.iter().any(|a| a["id"] == "browser.visibility"
+        && a["params"]["isolate"] == true
+        && a["params"]["paths"] == json!([[2, 6], [3, 6]])));
+    assert!(calls.iter().any(|m| m["params"]["name"] == "screenshot"));
+    Ok(())
+}
+
+fn assert_workbook(xlsx: &[u8], png: &[u8], slot: &Value) -> Result {
+    let view = BookView::open(xlsx)?;
+    assert_eq!(view.sheet_names(), [OTHER, TARGET]);
+    let target = view.sheet(TARGET)?;
+    assert!(
+        target
+            .text("I2")?
+            .ok_or("操作名称")?
+            .starts_with(DRAFT_LABEL)
+    );
+    assert_eq!(target.text("B28")?.as_deref(), Some("PART-1"));
+    let other = view.sheet(OTHER)?;
+    assert!(other.shape(PANEL).is_none());
+    let shape = target.shape(PANEL).ok_or("工序工作表缺少面板")?;
+    let rect = &slot["rect"];
+    assert_eq!(
+        shape.off,
+        Some((
+            rect["x"].as_i64().ok_or("slot x")?,
+            rect["y"].as_i64().ok_or("slot y")?
+        ))
+    );
+    assert_eq!(
+        shape.ext,
+        Some((
+            rect["cx"].as_i64().ok_or("slot width")?,
+            rect["cy"].as_i64().ok_or("slot height")?
+        ))
+    );
+
+    // 沿工作表关系 → 工序绘图 → 该面板的 r:embed → 实际图片。ZIP 里孤立的 PNG 不算。
+    let book = SourceBook::open(xlsx)?;
+    let pkg = book.package();
+    let sheet = book
+        .sheets()
+        .iter()
+        .find(|s| s.name == TARGET)
+        .ok_or("工作表")?;
+    let relations = |part: &str| package::parse_rels(&pkg.text(&package::rels_path(part))?);
+    let drawing = relations(&sheet.part)?
+        .into_iter()
+        .find(|r| r.kind() == "drawing" && !r.external)
+        .ok_or("drawing relationship")?;
+    let drawing = package::resolve_target(&sheet.part, &drawing.target);
+    let anchor = Drawing::parse(&pkg.text(&drawing)?)?
+        .anchors()?
+        .into_iter()
+        .find(|a| a.name == PANEL)
+        .ok_or("image anchor")?;
+    assert_eq!(anchor.embeds.len(), 1);
+    let media = relations(&drawing)?
+        .into_iter()
+        .find(|r| r.id == anchor.embeds[0] && r.kind() == "image" && !r.external)
+        .ok_or("image relationship")?;
+    assert_eq!(
+        pkg.get(&package::resolve_target(&drawing, &media.target)),
+        Some(png)
+    );
+    Ok(())
+}

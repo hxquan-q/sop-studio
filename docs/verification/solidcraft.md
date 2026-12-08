@@ -141,11 +141,24 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 - 随应用分发时附上 `LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`、`THIRD-PARTY-LICENSES.txt`（也可用 `solidcraft-cli licences` 导出）。
 - 名称、logo、图标受 `LICENSE-BRAND` 约束，不在上述授权内：产品不得用 SolidCraft 的名称或 logo 做品牌。
 
+## Linux 合成样件复验
+
+用官方 v0.53.0 Linux x86_64 CLI 在 Debian 13 复验。下载包 SHA-256 为 `7431509bd9d964dd952c09aed3409335933bad82e632e98ae2eccb96ff9a4ec4`；应用发布包仍固定使用上表的 Windows 构件。
+
+- 单零件：用 SolidCraft 生成 `26 × 20 × 12 mm` 的合成方块 STEP。运行 `sop-render` 的 `renders_focus_with_anchored_callout`，正反面 PNG 和可见表面拾取通过。
+- 重复件：用 [SolidCraft v0.53.0 的公开合成 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)，经同一 Renderer 在正反面出图。分别定位装配实例 `2/4`、`2/5`；两件都命中可见表面，产生各自标注，无渲染发现项。
+- 本机 API：用上述 STEP 加合成 BOM、两道工序路线建立文件夹项目；三份资料正确识别并导入。走工程师接口为 `A01` 的第一图位出图，生成 XLSX 后重新读回，`A01` 有一张 PNG、`A02` 没有图片。此项验证的是原生引擎和成品落图，不替代 Agent 草稿、确认及签署门禁测试。
+- Agent MCP：同一个合成模型通关 `render_targets`、按工序 BOM 选件和 `render`。用原生 CLI 命中两件的表面并生成标注，真实 PNG 只写入 `A02` 的第二个图位。带图位草稿的修订不能签署；撤回草稿还原工序页和项目视图，但不修改已生成的 XLSX。
+
+可用 `SOLIDCRAFT_EXE` 指定 CLI 的绝对路径、`SOP_TEST_CYLINDER_TWICE` 指定上面 STEP 的绝对路径，重跑 `cargo test --locked -p sop-server --test agent_render native_repeat_fixture_reaches_downloadable_workbook -- --ignored --exact`。
+
+这组验证只覆盖小型合成件，不代表任意生产 STEP 的耗时、遮挡和视觉质量。
+
 ## 未测
 
 | 项目 | 影响 | 已有线索 |
 |---|---|---|
-| 以嵌套实例为焦点出图 | 子装配里的零件能否单独隔离、取景和打锚点 | 拾取已返回三层路径，应用查属性时传完整 `path`；实际出图只做过第二层实例 |
+| 生产模型的深层嵌套实例出图 | 子装配里的零件能否单独隔离、取景和打锚点 | 两层合成重复件已复验；尚未用受控整机的深层实例复测 |
 | MCP `open` 比 CLI `run` 慢的原因 | 首次出图要等多久 | CLI 解析加网格 280–306 s，MCP `open` 1,416–2,134 s |
 | GLB 导出是否保留实例名和路径 | 以后做三维预览时能否按实例高亮 | 两版都有 `file.export {format:"glb"}`；应用目前不导出 GLB |
 | roll 不为 0 的相机 | 以后需要倾斜构图时的锚点位置 | 应用的相机 roll 恒为 0，投影只验过这种情况 |

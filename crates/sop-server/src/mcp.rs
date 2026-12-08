@@ -9,7 +9,7 @@
 //!
 //! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,16 +25,17 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
     Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
-    FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
-    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+    FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source, SourceKind,
+    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, ViewPurpose, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
-    Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
+    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
 };
 
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
+use crate::render_targets::{self, Targets};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -211,6 +212,11 @@ const TOOLS: &[ToolDef] = &[
         description: "读取本对话的任务账本。",
     },
     ToolDef {
+        name: "render_targets",
+        access: Access::All,
+        description: "读取工序页版本、版式图位和分到本页的 BOM 对应 STEP 实例；status 为 blocked 时按原因核对或问工程师，不选第一个重复件。stepAvailable 为 false 时没有 STEP 原件，不能出图。",
+    },
+    ToolDef {
         name: "render_status",
         access: Access::All,
         description: "查出图作业的进度和结果。",
@@ -233,7 +239,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render",
         access: Access::Drafter,
-        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
+        description: "为工序页的版式图位出图，结果是待确认的草稿。先查 render_targets，按本页分料用 bomRows 选择可确定的焦点，context 可用当前 STEP 的腔体/基座路径；整机全貌才用 overview。返回作业号，用 render_status 查结果。图位从 0 起。",
     },
     ToolDef {
         name: "reply_comment",
@@ -387,6 +393,10 @@ fn input_schema(name: &str) -> Value {
             }),
             &["commentId", "text"],
         ),
+        "render_targets" => object(
+            json!({"pageId": text("工序页编号"), "offset": offset, "slotOffset": offset}),
+            &["pageId"],
+        ),
         "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
         "view_image" => object(
             json!({"path": text("相对项目目录的路径，如 media/A05-0.png")}),
@@ -428,14 +438,16 @@ fn input_schema(name: &str) -> Value {
         "render" => object(
             json!({
                 "pageId": text("页编号"),
+                "baseVersion": {"type": "integer", "minimum": 0, "description": "render_targets 返回的页面版本；使用 bomRows 时必填"},
                 "order": object(json!({
                     "purpose": {
                         "type": "string",
                         "enum": ["overview", "localAssembly", "foolproof", "perHole", "wiring"],
                         "description": "整机概览、局部装配、防错对照、逐孔位或接线",
                     },
+                    "bomRows": {"type": "array", "uniqueItems": true, "minItems": 1, "items": {"type": "integer", "minimum": 1}, "description": "render_targets 中本页可出图的 BOM 行；不和 focus 混用"},
                     "focus": {"type": "array", "items": object(json!({
-                        "occurrence": text("STEP 实例路径"),
+                        "occurrence": text("已有明确依据的当前 STEP 实例路径；有 BOM 匹配时仍须满足本工序分料"),
                         "label": text("标注文字"),
                     }), &["occurrence"])},
                     "context": ids("一起显示、帮助定位的实例路径"),
@@ -443,7 +455,7 @@ fn input_schema(name: &str) -> Value {
                     "slot": {"type": "integer", "minimum": 0},
                     "intent": text("这张图要让操作员看清什么"),
                     "side": {"type": "string", "enum": ["front", "back", "both"]},
-                }), &["purpose", "focus", "slot", "intent", "side"]),
+                }), &["purpose", "slot", "intent", "side"]),
             }),
             &["pageId", "order"],
         ),
@@ -522,6 +534,7 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         },
         "reply_comment" => format!("回复评论 {}", s("commentId")),
         "tasks" => "读取任务账本".into(),
+        "render_targets" => format!("查 {} 的图位与出图依据", s("pageId")),
         "render_status" => format!("查出图作业 {}", s("jobId")),
         "view_image" => format!("看图 {}", s("path")),
         "write_page" => format!("写 {} 的草稿", s("pageId")),
@@ -834,22 +847,25 @@ fn clip(text: &str, budget: usize, note: &str) -> String {
 /// 从 `offset` 起按预算取一段，至少一条。`nextOffset` 为空表示已到末尾。
 /// 单条就超预算时换成截短的文本，保证这一段和翻页号完整交回。
 fn chunk(items: Vec<Value>, offset: usize) -> Value {
+    chunk_with_budget(items, offset, CHUNK_TOKENS)
+}
+
+fn chunk_with_budget(items: Vec<Value>, offset: usize, budget: usize) -> Value {
     let total = items.len();
     let mut used = 0;
     let mut out = Vec::new();
     for item in items.into_iter().skip(offset) {
         let text = item.to_string();
         let mut cost = tokens(&text);
-        let item = if cost > CHUNK_TOKENS {
+        let item = if cost > budget {
             // 截短的 JSON 放进字符串会再转义，只取一半预算。
-            let short =
-                json!({"truncated": clip(&text, CHUNK_TOKENS / 2, "…（这一条过长已截断）")});
+            let short = json!({"truncated": clip(&text, budget / 2, "…（这一条过长已截断）")});
             cost = tokens(&short.to_string());
             short
         } else {
             item
         };
-        if !out.is_empty() && used + cost > CHUNK_TOKENS {
+        if !out.is_empty() && used + cost > budget {
             break;
         }
         used += cost;
@@ -1007,7 +1023,27 @@ struct CellArgs {
 #[serde(rename_all = "camelCase")]
 struct RenderArgs {
     page_id: String,
+    base_version: Option<u64>,
+    order: AgentViewOrder,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentViewOrder {
+    #[serde(default)]
+    bom_rows: Vec<u32>,
+    #[serde(flatten)]
     order: ViewOrder,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderTargetsArgs {
+    page_id: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    slot_offset: usize,
 }
 
 #[derive(Deserialize)]
@@ -1165,7 +1201,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&a.job_id)
-                .cloned()
+                .map(|entry| entry.job.clone())
                 .filter(|job| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
                 .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
             Ok(Output::json(
@@ -1173,9 +1209,18 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             ))
         }
         _ => {
+            let jobs = Arc::clone(&state.renders);
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
+                if name == "generate" {
+                    ctx.may_write()?;
+                    if renders::pending(&jobs, ctx.project()?) {
+                        return Err(StoreError::Conflict(
+                            "本项目还有出图作业未完成，请先用 render_status 核对".into(),
+                        ));
+                    }
+                }
                 run(store, &ctx, &name, args)
             })
             .await
@@ -1185,21 +1230,110 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
 
 async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: RenderArgs = parse(args)?;
+    let AgentViewOrder {
+        bom_rows,
+        mut order,
+    } = a.order;
     ctx.may_write()?;
     let pid = ctx.project()?.to_owned();
     let (id, page_id, open) = (pid.clone(), a.page_id.clone(), ctx.clone());
-    let operation = with_store(state, move |store| {
+    let (order, draft) = with_store(state, move |store| {
         open.still_open(store)?;
-        Ok(store.page(&id, &page_id)?.operation_id)
+        let current = store.versioned_page(&id, &page_id)?;
+        open.may_touch(&current.page.operation_id)?;
+        if a.base_version.is_some_and(|v| v != current.version) {
+            return Err(StoreError::Conflict(
+                "工序页已变更，请重读 render_targets".into(),
+            ));
+        }
+        if !bom_rows.is_empty() && (a.base_version.is_none() || !order.focus.is_empty()) {
+            return Err(StoreError::Invalid(
+                "使用 bomRows 时须提供 baseVersion，且不能混用 focus".into(),
+            ));
+        }
+        if order.intent.trim().is_empty() || order.intent.chars().count() > 500 {
+            return Err(StoreError::Invalid("出图用途须为 1–500 字".into()));
+        }
+        if order.focus.len() > 40 || bom_rows.len() > 40 {
+            return Err(StoreError::Invalid("一张图最多标注 40 个焦点件".into()));
+        }
+        let record = require_ingest(store, &id)?;
+        let (_, step) = store.step_source(&id)?;
+        let targets = Targets::new(&current.page, &record);
+        let mut sources = if bom_rows.is_empty() {
+            targets.for_paths(&order.focus)?
+        } else {
+            let (focus, sources) = targets.for_rows(&bom_rows)?;
+            order.focus = focus;
+            sources
+        };
+        if order.purpose != ViewPurpose::Overview && order.focus.is_empty() {
+            return Err(StoreError::Invalid(
+                "局部图须指定本工序的 BOM 行或明确的 STEP 焦点".into(),
+            ));
+        }
+        let context = order.context.as_deref().unwrap_or_default();
+        let hidden = order.hidden.as_deref().unwrap_or_default();
+        if context.len() > 40 || hidden.len() > 64 {
+            return Err(StoreError::Invalid(
+                "参照或隐藏的实例过多，请缩小范围".into(),
+            ));
+        }
+        targets.check_paths(context.iter().chain(hidden).map(String::as_str))?;
+        let mut seen = HashSet::new();
+        if order
+            .focus
+            .iter()
+            .map(|p| p.occurrence.as_str())
+            .chain(context.iter().chain(hidden).map(String::as_str))
+            .any(|path| !seen.insert(path))
+        {
+            return Err(StoreError::Invalid(
+                "一个 STEP 实例不能重复或兼任两个出图角色".into(),
+            ));
+        }
+        if order.focus.iter().any(|f| {
+            hidden.iter().any(|h| {
+                f.occurrence
+                    .strip_prefix(h)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+        }) {
+            return Err(StoreError::Invalid("不能隐藏焦点所属的装配实例".into()));
+        }
+        sources.push(targets.route_source());
+        let focus = order
+            .focus
+            .iter()
+            .map(|f| f.occurrence.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        sources.push(Source {
+            kind: SourceKind::Cad,
+            reference: step.path,
+            note: Some(if focus.is_empty() {
+                format!("SHA-256 {}", step.sha256)
+            } else {
+                format!("SHA-256 {}；焦点实例 {focus}", step.sha256)
+            }),
+        });
+        let draft = RenderDraft {
+            turn_id: open.turn_id,
+            actor: open.actor,
+            base_version: current.version,
+            rationale: order.intent.trim().to_owned(),
+            sources,
+            step_sha256: step.sha256,
+        };
+        Ok((order, draft))
     })
     .await?;
-    ctx.may_touch(&operation)?;
     // 主 Agent 安排的出图：完成时由对话运行时告诉它，这一轮等它出完再结束。
     let done = match (&ctx.role, &state.chat) {
         (SeatRole::Main, Some(chat)) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
         _ => None,
     };
-    let job = renders::queue(state, pid, a.page_id, a.order, done).await?;
+    let job = renders::queue(state, pid, a.page_id, order, Some(draft), done).await?;
     Ok(Output::json(json!({
         "jobId": job.id,
         "state": job.state,
@@ -1625,6 +1759,36 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .filter(|item| hit(&terms, item))
                 .collect();
             Ok(Output::json(json!({"unmatched": chunk(items, a.offset)})))
+        }
+        "render_targets" => {
+            let a: RenderTargetsArgs = parse(args)?;
+            let pid = ctx.project()?;
+            let current = store.versioned_page(pid, &a.page_id)?;
+            let page = &current.page;
+            let slots = render_targets::slots(store, page)?
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            let record = require_ingest(store, pid)?;
+            let materials = Targets::new(page, &record)
+                .list()
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            let step_available = match store.step_source(pid) {
+                Ok(_) => true,
+                Err(StoreError::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            Ok(Output::json(json!({
+                "pageId": page.id,
+                "operationId": page.operation_id,
+                "layoutId": page.layout_id,
+                "version": current.version,
+                "stepAvailable": step_available,
+                "slots": chunk_with_budget(slots, a.slot_offset, 1300),
+                "materials": chunk_with_budget(materials, a.offset, 3500),
+            })))
         }
         "import_findings" => {
             let a: Listing = parse(args)?;

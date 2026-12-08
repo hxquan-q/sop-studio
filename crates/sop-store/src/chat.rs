@@ -102,7 +102,7 @@ fn list<T: DeserializeOwned, P: Params>(db: &Connection, sql: &str, params: P) -
     Ok(out)
 }
 
-fn push_event(
+pub(crate) fn push_event(
     db: &Connection,
     cid: &str,
     turn_id: Option<&str>,
@@ -1323,6 +1323,9 @@ impl Store {
             };
             let holds = match &last.target {
                 FieldRef::Operation { .. } => !last.after.trim().is_empty(),
+                FieldRef::Panel { .. } => {
+                    self.panel_draft_is_current(last, &self.project(id)?, &page)?
+                }
                 _ => field_value(&page, &last.target, &f).as_deref() == Some(last.after.as_str()),
             };
             if holds {
@@ -1419,6 +1422,9 @@ impl Store {
             // 倒着撤，同一格写过多次时才能逐次回到最初的值。
             for w in writes.iter().rev().filter(|w| w.page_id == *page_id) {
                 match &w.target {
+                    FieldRef::Panel { .. } => {
+                        changed |= self.restore_panel_draft(w, &mut project, &mut page)?;
+                    }
                     FieldRef::Operation { operation_id } => {
                         if let Some(op) = project.route.iter_mut().find(|o| o.id == *operation_id) {
                             if let Some(kind) = parse_operation_kind_label(&w.before) {

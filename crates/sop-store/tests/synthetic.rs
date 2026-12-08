@@ -22,8 +22,8 @@ use sop_model::{
     Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
-    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
-    Store, StoreError, TaskChange, sha256_hex,
+    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft, RenderedPanel,
+    SourceFile, Store, StoreError, TaskChange, sha256_hex,
 };
 use sop_writer::{
     BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
@@ -800,6 +800,91 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
         assert!(sheet.shape("Panel_OP2_1").is_none());
         assert!(sheet.shape(label).is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn agent_panels_commit_together_and_keep_the_previous_illustration_on_revert() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let rect = store.page(ID, "OP2")?.panels[0].rect;
+    let rendered = |id: &str, next: bool| -> Result<RenderedPanel, Box<dyn Error>> {
+        Ok(RenderedPanel {
+            view: serde_json::from_value(json!({
+                "id": id, "purpose": "overview", "anchors": [],
+                "source": {"kind": "cad", "recipe": {
+                    "selectors": [], "camera": {
+                        "eye":[1,1,1], "target":[0,0,0], "up":[0,0,1],
+                        "projection":"orthographic", "scale":1
+                    },
+                    "resolution":[1,1], "units":"millimeter", "intent":"观察装配面", "side":"front", "verified":[]
+                }}
+            }))?,
+            rect,
+            callouts: Vec::new(),
+            png: pixel(next),
+        })
+    };
+    let first = "Panel_OP2_0";
+    let second = "Panel_OP2_1";
+    store.attach_view(ID, "OP2", rendered(first, false)?)?;
+    let before = store.versioned_page(ID, "OP2")?;
+    let views = store.project(ID)?.views;
+    let (_, turn) = running_turn(&mut store)?;
+    let mut draft = RenderDraft {
+        turn_id: turn.clone(),
+        actor: agent(),
+        base_version: before.version,
+        rationale: "观察装配面".into(),
+        sources: vec![Source {
+            kind: SourceKind::Cad,
+            reference: "synthetic.step".into(),
+            note: None,
+        }],
+        step_sha256: "synthetic".into(),
+    };
+    let mut invalid = rendered(second, false)?;
+    invalid.png.clear();
+    assert!(
+        store
+            .attach_views(
+                ID,
+                "OP2",
+                vec![rendered(first, true)?, invalid],
+                Some(&draft)
+            )
+            .is_err()
+    );
+    assert_eq!(store.versioned_page(ID, "OP2")?, before);
+    assert_eq!(store.project(ID)?.views, views);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+
+    store.finish_turn(&turn, TurnOutcome::Stopped)?;
+    assert!(matches!(
+        store.attach_views(ID, "OP2", vec![rendered(first, true)?], Some(&draft)),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.versioned_page(ID, "OP2")?, before);
+
+    let (_, turn) = running_turn(&mut store)?;
+    draft.turn_id.clone_from(&turn);
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+    store.attach_views(
+        ID,
+        "OP2",
+        vec![rendered(first, true)?, rendered(second, false)?],
+        Some(&draft),
+    )?;
+    let pending = store.page_drafts(ID, "OP2")?;
+    assert_eq!(pending.len(), 2);
+    assert!(!pending[0].before.is_empty());
+    assert_ne!(pending[0].before, pending[0].after);
+    assert!(pending[1].before.is_empty());
+    assert_eq!(store.versioned_page(ID, "OP2")?.version, before.version + 1);
+
+    store.revert_page_drafts(ID, "OP2", "工程师")?;
+    assert_eq!(store.page(ID, "OP2")?, before.page);
+    assert_eq!(store.project(ID)?.views, views);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
     Ok(())
 }
 

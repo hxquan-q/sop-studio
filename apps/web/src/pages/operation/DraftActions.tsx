@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { errorText } from "../../lib/api";
 import { confirmAllDrafts, confirmDrafts, engineerName, rememberEngineer, revertDrafts } from "../../lib/chat";
 import { alertClass } from "./form";
@@ -57,14 +57,12 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
 
   return (
     <>
-      {error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{error}</span>}
-      <div className="flex flex-none items-center gap-2">
-        <Tabs value={compare ? "diff" : "after"} onValueChange={(value) => setCompare(value === "diff")}>
-          <TabsList className="group-data-horizontal/tabs:h-7">
-            <TabsTrigger value="after">改后</TabsTrigger>
-            <TabsTrigger value="diff">对比</TabsTrigger>
-          </TabsList>
-        </Tabs>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <ToggleGroup type="single" size="sm" spacing={0} variant="outline" aria-label="文字草稿显示"
+          value={compare ? "diff" : "after"} onValueChange={(value) => { if (value) setCompare(value === "diff"); }}>
+          <ToggleGroupItem value="after">改后</ToggleGroupItem>
+          <ToggleGroupItem value="diff">对比</ToggleGroupItem>
+        </ToggleGroup>
         <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => start("revert")}>
           <Undo2 data-icon="inline-start" />撤回本页
         </Button>
@@ -72,6 +70,7 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
           <CircleCheck data-icon="inline-start" />确认草稿
         </Button>
       </div>
+      {error && <p className="basis-full text-sm wrap-anywhere text-destructive" role="alert">{error}</p>}
       {asking && (
         <Dialog open onOpenChange={(open) => { if (!open) setAsking(undefined); }}>
           <DialogContent showCloseButton={false} aria-describedby={undefined}>

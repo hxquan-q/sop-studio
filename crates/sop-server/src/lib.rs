@@ -11,6 +11,7 @@ mod folders;
 mod imports;
 mod layouts;
 mod mcp;
+mod render_targets;
 mod renders;
 mod routes;
 mod runtime;

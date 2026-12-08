@@ -39,7 +39,7 @@ const looks: Record<Look, Tones> = {
     base: "absolute rounded-none",
     selected: "outline-2 outline-offset-2 outline-primary",
     flagged: "outline-2 outline-destructive/50",
-    changed: "",
+    changed: "outline-2 outline-review/70",
     idle: "hover:outline hover:outline-dashed hover:outline-primary/30",
   },
   callout: {
