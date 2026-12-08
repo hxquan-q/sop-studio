@@ -90,13 +90,42 @@ pub enum FolderImport {
         ambiguous: Vec<String>,
     },
     /// 正在后台导入；`stage` 是正在做的一步，可直接显示。
-    Running { job_id: String, stage: String },
+    Running {
+        job_id: String,
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ImportProgress>,
+    },
     /// 这组原件导入失败或被取消；原件变了或显式请求导入时再试。
     Failed {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostic: Option<StepImportDiagnostic>,
     },
+}
+
+/// 导入正在做的应用阶段。阶段不代表 CAD 子进程的心跳或完成百分比。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ImportPhase {
+    Preparing,
+    CopySources,
+    CheckWorkbookSources,
+    ReadStepAssembly,
+    PrepareRouteAndBom,
+    SaveProject,
+}
+
+/// 此次应用运行内采样的单调耗时，只有进行中的作业提供；不是超时或完成预测。
+/// `elapsed_seconds` 从作业登记起，`phase_elapsed_seconds` 从进入当前阶段起，单位均为整秒。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub elapsed_seconds: u32,
+    pub phase_elapsed_seconds: u32,
 }
 
 /// STEP 装配读入失败时可公开的观测事实；不包含原生输出或本机路径。

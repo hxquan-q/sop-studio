@@ -277,13 +277,11 @@ async fn folder_state_with_review(
 /// 这个项目进行中的导入。
 fn running(state: &AppState, id: &str) -> Option<FolderImport> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-    jobs.values().find_map(|e| match &e.job.state {
-        ImportState::Running { stage } if e.job.project_id == id => Some(FolderImport::Running {
-            job_id: e.job.id.clone(),
-            stage: stage.clone(),
-        }),
-        _ => None,
-    })
+    let entry = jobs
+        .values()
+        .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))?;
+    let view = entry.view();
+    job_import(&view.id, &view.state)
 }
 
 /// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；`trigger` 允许时
@@ -311,7 +309,8 @@ async fn auto_import(
                     if review.is_some() {
                         return Err(reference_changed());
                     }
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
+                    let view = entry.view();
+                    return Ok(job_import(&view.id, &view.state));
                 }
                 ImportState::Failed { .. } | ImportState::Cancelled if same => {
                     return Ok(job_import(&entry.job.id, &entry.job.state));
@@ -397,9 +396,10 @@ async fn auto_import(
 
 fn job_import(job_id: &str, state: &ImportState) -> Option<FolderImport> {
     match state {
-        ImportState::Running { stage } => Some(FolderImport::Running {
+        ImportState::Running { stage, progress } => Some(FolderImport::Running {
             job_id: job_id.to_owned(),
             stage: stage.clone(),
+            progress: *progress,
         }),
         ImportState::Failed { reason, diagnostic } => Some(FolderImport::Failed {
             reason: reason.clone(),

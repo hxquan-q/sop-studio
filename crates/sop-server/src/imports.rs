@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::multipart::{Field, MultipartError};
@@ -15,9 +16,9 @@ use sop_ingest::{
     read_workbook_declarations,
 };
 use sop_model::{
-    DeclaredVariantComparison, FileRole, ImportWorkbookEvidence, ReferenceAssessment,
-    ReferenceImportDecision, ReferenceReview, StepImportCode, StepImportDiagnostic,
-    StepImportStage,
+    DeclaredVariantComparison, FileRole, ImportPhase, ImportProgress, ImportWorkbookEvidence,
+    ReferenceAssessment, ReferenceImportDecision, ReferenceReview, StepImportCode,
+    StepImportDiagnostic, StepImportStage,
 };
 use sop_store::{FolderSnapshot, IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
 use tokio::io::AsyncWriteExt;
@@ -47,6 +48,8 @@ pub enum ImportState {
     /// `stage` 是正在做的一步，可直接显示。
     Running {
         stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ImportProgress>,
     },
     Cancelled,
     Failed {
@@ -159,6 +162,61 @@ pub(crate) struct ImportEntry {
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
     reference_review: Option<ReferenceReview>,
+    timing: ImportTiming,
+}
+
+impl ImportEntry {
+    pub(crate) fn view(&self) -> ImportJob {
+        let mut job = self.job.clone();
+        if let ImportState::Running { progress, .. } = &mut job.state {
+            *progress = Some(self.timing.read(Instant::now()));
+        }
+        job
+    }
+}
+
+struct ImportTiming {
+    phase: ImportPhase,
+    started: Instant,
+    entered_phase: Instant,
+}
+
+impl ImportTiming {
+    fn new(now: Instant) -> Self {
+        Self {
+            phase: ImportPhase::Preparing,
+            started: now,
+            entered_phase: now,
+        }
+    }
+
+    fn enter(&mut self, phase: ImportPhase, now: Instant) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.entered_phase = now;
+        }
+    }
+
+    fn read(&self, now: Instant) -> ImportProgress {
+        let seconds_since =
+            |at| u32::try_from(now.saturating_duration_since(at).as_secs()).unwrap_or(u32::MAX);
+        ImportProgress {
+            phase: self.phase,
+            elapsed_seconds: seconds_since(self.started),
+            phase_elapsed_seconds: seconds_since(self.entered_phase),
+        }
+    }
+}
+
+fn phase_name(phase: ImportPhase) -> &'static str {
+    match phase {
+        ImportPhase::Preparing => "准备",
+        ImportPhase::CopySources => "复制原件",
+        ImportPhase::CheckWorkbookSources => "核对工作簿来源",
+        ImportPhase::ReadStepAssembly => "读取 STEP 装配",
+        ImportPhase::PrepareRouteAndBom => "整理工艺路线与 BOM",
+        ImportPhase::SaveProject => "建立项目",
+    }
 }
 
 /// 本次运行中提交过的作业，按作业号查。
@@ -262,26 +320,26 @@ pub(crate) async fn start(
             .values()
             .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
         {
-            return Ok((running.job.clone(), s.solidcraft_cache(), false));
+            return Ok((running.view(), s.solidcraft_cache(), false));
         }
-        let job = ImportJob {
-            id: format!("import-{}", jobs.len() + 1),
-            project_id: id,
-            state: ImportState::Running {
-                stage: "准备".into(),
+        let entry = ImportEntry {
+            job: ImportJob {
+                id: format!("import-{}", jobs.len() + 1),
+                project_id: id,
+                state: ImportState::Running {
+                    stage: phase_name(ImportPhase::Preparing).into(),
+                    progress: None,
+                },
             },
+            cancel: token,
+            stamp,
+            selection,
+            reference_review: None,
+            timing: ImportTiming::new(Instant::now()),
         };
-        jobs.insert(
-            job.id.clone(),
-            ImportEntry {
-                job: job.clone(),
-                cancel: token,
-                stamp,
-                selection,
-                reference_review: None,
-            },
-        );
-        Ok((job, s.solidcraft_cache(), true))
+        let view = entry.view();
+        jobs.insert(view.id.clone(), entry);
+        Ok((view, s.solidcraft_cache(), true))
     })
     .await?;
     if !fresh {
@@ -303,14 +361,13 @@ pub(crate) async fn start(
                     Some(ImportState::Cancelled)
                 )
         };
-        let set_stage = |stage: &str| {
+        let set_stage = |phase: ImportPhase| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = jobs.get_mut(&job_id)
-                && matches!(entry.job.state, ImportState::Running { .. })
+                && let ImportState::Running { stage, .. } = &mut entry.job.state
             {
-                entry.job.state = ImportState::Running {
-                    stage: stage.into(),
-                };
+                entry.timing.enter(phase, Instant::now());
+                *stage = phase_name(phase).into();
             }
         };
         let outcome = run(
@@ -359,7 +416,7 @@ fn run(
     job_id: &str,
     cancel: &CancelToken,
     is_cancelled: &dyn Fn() -> bool,
-    stage: &dyn Fn(&str),
+    stage: &dyn Fn(ImportPhase),
 ) -> Result<(), ImportFailure> {
     if is_cancelled() {
         return Err("已手动取消".into());
@@ -371,7 +428,7 @@ fn run(
     };
     // 读装配要十几分钟，期间文件夹里的原件可能被换掉：先复制一份，解析和归档都用副本，
     // 归档才和读出的数据对得上。
-    stage("复制原件");
+    stage(ImportPhase::CopySources);
     let staged = tempfile::Builder::new()
         .prefix("sop-import-")
         .tempdir()
@@ -388,14 +445,14 @@ fn run(
     if is_cancelled() {
         return Err("已手动取消".into());
     }
-    stage("核对工作簿来源");
+    stage(ImportPhase::CheckWorkbookSources);
     let (mut source_assessment, omit_reference) = assess_reference(&form, jobs, job_id)?;
     if is_cancelled() {
         return Err("已手动取消".into());
     }
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
-            stage("读取 STEP 装配");
+            stage(ImportPhase::ReadStepAssembly);
             let result = if form.retry_invalid_step_cache {
                 solidcraft.retry_assembly_cancellable(&step.path, cache, cancel)
             } else {
@@ -410,7 +467,7 @@ fn run(
     if is_cancelled() {
         return Err("已手动取消".into());
     }
-    stage("整理工艺路线与 BOM");
+    stage(ImportPhase::PrepareRouteAndBom);
     let id = form.meta.id.clone();
     let draft = import_project(form.meta, &form.route.path, &form.bom.path, &assembly, &[])
         .map_err(|e| reason(&e))?;
@@ -436,7 +493,7 @@ fn run(
     if is_cancelled() {
         return Err("已手动取消".into());
     }
-    stage("建立项目");
+    stage(ImportPhase::SaveProject);
     let primary = [&form.route, &form.bom, geometry.upload()];
     let step_index = matches!(geometry, Geometry::Step(..)).then_some(primary.len() - 1);
     let sources: Vec<_> = primary
@@ -589,7 +646,7 @@ pub(crate) fn bad_form(e: MultipartError) -> ApiError {
 /// `GET /api/imports`：本次运行中提交过的作业，新的在前。
 pub(crate) async fn jobs(State(state): State<AppState>) -> Json<Vec<ImportJob>> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut list: Vec<ImportJob> = jobs.values().map(|e| e.job.clone()).collect();
+    let mut list: Vec<ImportJob> = jobs.values().map(ImportEntry::view).collect();
     list.sort_by_key(|job| std::cmp::Reverse(job_number(&job.id)));
     Json(list)
 }
@@ -608,7 +665,7 @@ pub(crate) async fn job(
 ) -> ApiResult<Json<ImportJob>> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
     jobs.get(&id)
-        .map(|e| e.job.clone())
+        .map(ImportEntry::view)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("没有作业 {id}")))
 }
@@ -653,6 +710,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_measures_each_stage_from_its_own_entry() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut timing = ImportTiming::new(start);
+        assert_eq!(
+            timing.read(at(2)),
+            ImportProgress {
+                phase: ImportPhase::Preparing,
+                elapsed_seconds: 2,
+                phase_elapsed_seconds: 2,
+            }
+        );
+        timing.enter(ImportPhase::ReadStepAssembly, at(3));
+        timing.enter(ImportPhase::ReadStepAssembly, at(4));
+        assert_eq!(
+            timing.read(at(5)),
+            ImportProgress {
+                phase: ImportPhase::ReadStepAssembly,
+                elapsed_seconds: 5,
+                phase_elapsed_seconds: 2,
+            }
+        );
+        timing.enter(ImportPhase::SaveProject, at(8));
+        assert_eq!(
+            timing.read(at(8)),
+            ImportProgress {
+                phase: ImportPhase::SaveProject,
+                elapsed_seconds: 8,
+                phase_elapsed_seconds: 0,
+            }
+        );
+    }
+
+    #[test]
     fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), String> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
         let selection = SourceSelection {
@@ -669,12 +762,14 @@ mod tests {
                         project_id: "p1".into(),
                         state: ImportState::Running {
                             stage: "读取 STEP 装配".into(),
+                            progress: None,
                         },
                     },
                     cancel: CancelToken::new(),
                     stamp: Vec::new(),
                     selection: selection.clone(),
                     reference_review: None,
+                    timing: ImportTiming::new(Instant::now()),
                 },
             );
             map.insert(
@@ -689,6 +784,7 @@ mod tests {
                     stamp: Vec::new(),
                     selection,
                     reference_review: None,
+                    timing: ImportTiming::new(Instant::now()),
                 },
             );
         }

@@ -23,3 +23,9 @@ cargo test --locked -p sop-server --test step_import explicit_retry_rebuilds_inv
 ```
 
 用 `SOLIDCRAFT_EXE` 和 `SOP_TEST_CYLINDER_TWICE` 指定本机路径。先以无效缓存触发失败，再让首次人工重试模拟引擎非零退出且不交付结果，最后由真实 CLI 从同一份公开 STEP 成功重建一层装配和两个带几何的子件实例。核对失败时无工序页、无新原件归档，恢复后只有一组已归档的原件且摘要不变。
+
+## 装配读取尚未返回
+
+如实读取 `GET /api/imports/{id}`、作业列表、资料目录或 MCP `files` 时，正在运行的作业保留原有 `stage`，并可提供 `progress`：应用阶段 `phase`、本次作业登记后的整秒 `elapsedSeconds`、当前阶段经过的整秒 `phaseElapsedSeconds`。这是本次应用运行中的采样值，不是 SolidCraft 心跳、百分比、预计完成时间或超时判断。没有改变作业取消、重试和签审行为。
+
+复用合成读取器在 app 已进入 STEP 读取后等外部测试标记，轮询多个入口应看到同一个作业和增长的耗时，此时仍没有导入记录。解除测试等待后，读取器正常退出但未交回实例树，才显示 `missingResult` 并移除进行中信息。对照的固定版本 SolidCraft 与公开双圆柱 STEP 仍应在显式重试后读取并归档一次。

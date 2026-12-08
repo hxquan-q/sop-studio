@@ -334,3 +334,99 @@ exit 7
     assert_eq!(attempts(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn waiting_step_reports_only_observed_stage_and_elapsed_time() -> Result {
+    let dir = TempDir::new()?;
+    let rig = Rig::open(
+        &dir,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then printf 'solidcraft 0.53.0-fixture\n'; exit 0; fi
+here=${0%/*}
+cat >/dev/null
+printf '%s\n' run >> "$here/invocations"
+touch "$here/engine-reading"
+count=0
+while [ ! -f "$here/engine-release" ] && [ "$count" -lt 120 ]; do
+  sleep 0.05
+  count=$((count+1))
+done
+exit 0
+"#,
+        STUB_STEP,
+    )
+    .await?;
+    let folder = rig.folder().await?;
+    let job = folder["import"]["jobId"].as_str().ok_or("initial job")?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("engine-reading").exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await?;
+    let job_path = format!("/api/imports/{job}");
+    let read_job = || request(&rig.app, Method::GET, &job_path, None, None);
+    let (status, first) = read_job().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["state"]["kind"], "running");
+    assert_eq!(first["state"]["stage"], "读取 STEP 装配");
+    assert_eq!(first["state"]["progress"]["phase"], "readStepAssembly");
+    let first_elapsed = first["state"]["progress"]["phaseElapsedSeconds"]
+        .as_u64()
+        .ok_or("phase elapsed time")?;
+
+    tokio::time::sleep(Duration::from_millis(1120)).await;
+    let (status, after) = read_job().await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, list) = request(&rig.app, Method::GET, "/api/imports", None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().ok_or("job list")?.len(), 1, "{list}");
+    let folder = rig.folder().await?;
+    let agent = rig.mcp_files().await?;
+    for view in [
+        &after["state"],
+        &list[0]["state"],
+        &folder["import"],
+        &agent["import"],
+    ] {
+        assert_eq!(view["kind"], "running", "{view}");
+        assert_eq!(view["stage"], "读取 STEP 装配");
+        let progress = &view["progress"];
+        assert_eq!(progress["phase"], "readStepAssembly");
+        let elapsed = progress["elapsedSeconds"]
+            .as_u64()
+            .ok_or("job elapsed time")?;
+        let phase_elapsed = progress["phaseElapsedSeconds"]
+            .as_u64()
+            .ok_or("phase elapsed time")?;
+        assert!(
+            elapsed >= phase_elapsed && phase_elapsed > first_elapsed,
+            "{view}"
+        );
+        assert_eq!(progress.as_object().ok_or("progress")?.len(), 3);
+        assert!(view.get("diagnostic").is_none());
+    }
+    assert_eq!(folder["import"]["jobId"], job);
+    assert_eq!(agent["import"]["jobId"], job);
+    let (status, revisit) = request(
+        &rig.app,
+        Method::POST,
+        &format!("/api/projects/{}/folder/import", rig.id),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revisit["import"]["jobId"], job, "读取未结果时不能重复排队");
+    let store = Store::open(dir.path().join("db"))?;
+    assert!(store.pages(&rig.id)?.is_empty());
+    assert!(store.ingest_record(&rig.id).is_err());
+    fs::write(dir.path().join("engine-release"), [])?;
+    let end = rig.finish(job).await?;
+    assert_eq!(end["state"]["kind"], "failed");
+    assert_eq!(end["state"]["diagnostic"]["code"], "missingResult");
+    assert!(end["state"].get("progress").is_none());
+    assert_eq!(fs::read_to_string(dir.path().join("invocations"))?, "run\n");
+    Ok(())
+}
