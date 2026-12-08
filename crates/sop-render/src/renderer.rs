@@ -477,7 +477,7 @@ impl Renderer {
             name: "occurrence.move".to_owned(),
             message: format!("焦点件 {} {why}，无法爆炸", join(&part.path)),
         };
-        for part in focus {
+        for part in movable(focus) {
             let reply = self.session.command(
                 "occurrence.move",
                 json!({
@@ -494,7 +494,7 @@ impl Renderer {
                 return Err(refused(part, "被关节固定"));
             }
         }
-        // 全部移完再查：焦点件之间有上下级时，移上级会带着下级一起走。
+        // 全部焦点件都核对，包括随上级移动、没有单独移的下级，预期都是原位置加位移。
         let mut moved = Vec::with_capacity(focus.len());
         for part in focus {
             let now = self.part(&part.path)?;
@@ -948,6 +948,21 @@ fn resolve_explode(
     })
 }
 
+/// 爆炸图要单独移动的焦点件：同一路径只移一次；焦点件里已有它的上级时不移，上级会带着它走。
+/// 路径按段比较，`2/1` 不是 `2/16` 的上级。
+fn movable(focus: &[Part]) -> Vec<&Part> {
+    let mut roots: Vec<&Part> = Vec::new();
+    for part in focus {
+        let under_another = focus
+            .iter()
+            .any(|other| other.path.len() < part.path.len() && part.path.starts_with(&other.path));
+        if !under_another && !roots.iter().any(|root| root.path == part.path) {
+            roots.push(part);
+        }
+    }
+    roots
+}
+
 /// 解析后的爆炸参数对应的平移量。
 fn offset_of(explode: Explode) -> Vec3 {
     scale(
@@ -1266,6 +1281,8 @@ mod tests {
 
         pub const FOCUS: [u64; 2] = [1, 2];
         pub const CONTEXT: [u64; 2] = [1, 3];
+        /// 焦点件下面的子实例。
+        pub const CHILD: [u64; 3] = [1, 2, 5];
 
         #[derive(Default)]
         pub struct World {
@@ -1355,6 +1372,11 @@ mod tests {
                     min: [-5.0, -5.0, 0.0],
                     max: [5.0, 5.0, 10.0],
                 }
+            } else if path == CHILD {
+                Bounds {
+                    min: [-1.0, -1.0, 2.0],
+                    max: [1.0, 1.0, 4.0],
+                }
             } else {
                 Bounds {
                     min: [-50.0, -50.0, -20.0],
@@ -1395,7 +1417,12 @@ mod tests {
                     .unwrap_or_default();
                 Ok(match id.as_str() {
                     "occurrence.properties" => {
-                        let offset = world.offsets.get(&path).copied().unwrap_or([0.0; 3]);
+                        // 移动上级时下面的实例一起平移：累加自身和各级上级的位移。
+                        let offset = world
+                            .offsets
+                            .iter()
+                            .filter(|(moved, _)| path.starts_with(moved))
+                            .fold([0.0; 3], |sum, (_, offset)| add(sum, *offset));
                         let bounds = base(&path).shifted(offset);
                         json!({ "name": "件:1", "bodies": [{ "bbox": { "min": bounds.min, "max": bounds.max } }] })
                     }
@@ -1484,6 +1511,11 @@ mod tests {
             json!([{ "point": [0.0, 0.0, 5.0], "occurrence": FOCUS }])
         }
 
+        /// 每条射线都先碰到焦点件下面的子实例，算作上下两级各自的命中。
+        pub fn child_first(_ray: &Value) -> Value {
+            json!([{ "point": [0.0, 0.0, 4.0], "occurrence": CHILD }])
+        }
+
         /// 参照件在 z 为 8 处挡在焦点件前面，焦点件在 z 为 2 处。
         pub fn context_in_front(_ray: &Value) -> Value {
             json!([
@@ -1543,8 +1575,8 @@ mod tests {
     }
 
     use fake::{
-        CONTEXT, FOCUS, Fake, Quirks, TestResult, World, context_in_front, focus_first, png,
-        request, see,
+        CHILD, CONTEXT, FOCUS, Fake, Quirks, TestResult, World, child_first, context_in_front,
+        focus_first, png, request, see,
     };
 
     const AUTO: Explode = Explode {
@@ -1623,6 +1655,58 @@ mod tests {
 
     fn vec3_of(value: &Value) -> Vec3 {
         std::array::from_fn(|i| value[i].as_f64().unwrap_or_default())
+    }
+
+    fn focus_target(path: &[u64]) -> crate::FocusTarget {
+        crate::FocusTarget {
+            occurrence: join(path),
+            label: None,
+        }
+    }
+
+    #[test]
+    fn explode_moves_only_the_topmost_focus_once() -> TestResult {
+        // 上下级同时作为焦点件，以及同一路径出现两次。
+        let cases: [&[&[u64]]; 2] = [&[&FOCUS, &CHILD], &[&FOCUS, &FOCUS]];
+        for focus in cases {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, child_first).renderer(dir.path());
+            let mut request = request(Some(AUTO), None);
+            request.focus = focus.iter().map(|path| focus_target(path)).collect();
+            let view = renderer.render(&request)?;
+
+            let world = see(&world);
+            assert_eq!(world.moves.len(), 1, "{focus:?}：只移最上级一次");
+            assert!(world.restored(), "{focus:?}：移动和解锁都应撤回");
+            assert!(!renderer.is_broken(), "{focus:?}");
+            assert_eq!(view.view.anchors.len(), 2, "{focus:?}：两个标注都有锚点");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn movable_skips_duplicates_and_parts_under_another_focus() {
+        let part = |path: &[u64]| Part {
+            path: path.to_vec(),
+            name: "件:1".to_owned(),
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+        };
+        let focus = [
+            part(&[2, 16, 22]),
+            part(&[2, 1]),
+            part(&[2, 16]),
+            part(&[2, 16]),
+            part(&[2, 1, 7]),
+        ];
+        let paths: Vec<&[u64]> = movable(&focus)
+            .into_iter()
+            .map(|part| part.path.as_slice())
+            .collect();
+        assert_eq!(paths, [&[2, 1][..], &[2, 16][..]]);
     }
 
     #[test]
