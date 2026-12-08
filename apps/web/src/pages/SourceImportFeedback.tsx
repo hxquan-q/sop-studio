@@ -1,7 +1,8 @@
 import type { MouseEvent } from "react";
-import { CircleAlert, FileWarning, RotateCcw, ScanSearch } from "lucide-react";
+import { ChevronDown, CircleAlert, FileWarning, RotateCcw, ScanSearch } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -38,6 +39,7 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
   const status = state?.import;
   const available = state && !state.missing;
   const running = status?.kind === "running";
+  const longReadError = error.length > 180 || /[\r\n]/.test(error);
   const importing = busy && !intake.pending;
   const blocked = available && status?.kind === "waiting" &&
     (status.duplicated.length > 0 || status.ambiguous.length > 0);
@@ -55,7 +57,9 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
             <Alert variant="destructive">
               <CircleAlert aria-hidden="true" />
               <AlertTitle>{running ? "暂时读不到导入进度" : "读取项目文件失败"}</AlertTitle>
-              <AlertDescription className="min-w-0 wrap-anywhere">{error}</AlertDescription>
+              <AlertDescription className="min-w-0 wrap-anywhere">
+                {longReadError ? "可以先重新查询，再按需查看完整原因。" : error}
+              </AlertDescription>
             </Alert>
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" aria-disabled={scanning} className="aria-disabled:opacity-50"
@@ -65,6 +69,17 @@ export function FolderFeedback({ folder, locked, reviewFiles, requestAction }: {
               </Button>
               {available && <span className="self-center text-xs text-muted-foreground">下方为上次读取的文件</span>}
             </div>
+            {longReadError && <Collapsible className="group/read-error min-w-0">
+              <CollapsibleTrigger asChild>
+                <Button type="button" variant="ghost" size="sm" className="max-w-full justify-start px-2">
+                  <ChevronDown data-icon="inline-start" className="group-data-[state=open]/read-error:rotate-180" />
+                  查看错误详情
+                </Button>
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <p className="mt-1 min-w-0 rounded-md bg-muted px-3 py-2 text-xs whitespace-pre-wrap wrap-anywhere">{error}</p>
+              </CollapsibleContent>
+            </Collapsible>}
           </div>
         ) : scanning ? (
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner aria-hidden="true" />正在扫描项目文件</p>
