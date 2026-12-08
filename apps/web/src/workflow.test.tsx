@@ -174,9 +174,15 @@ it("扫描失败可以重读；批次移除、切画布和重试不产生额外�
   expect(await within(restored).findByRole("alert")).toHaveTextContent("项目文件暂时冲突");
   expect(within(within(restored).getByRole("list", { name: "待上传文件" })).getAllByRole("listitem")).toHaveLength(2);
   expect(posts()).toHaveLength(1);
+  expect(within(restored).getByRole("button", { name: "重试上传" })).toHaveFocus();
+  expect(within(restored).getByText("上传结果未确认 · 待上传文件已保留")).toBeVisible();
+  fireEvent.click(within(restored).getByRole("button", { name: "核对项目文件" }));
+  await waitFor(() => expect(within(restored).getByRole("button", { name: "重试上传" })).toHaveAttribute("aria-disabled", "false"));
+  expect(within(restored).getByRole("textbox", { name: "按文件名或路径查找" })).toHaveFocus();
+  expect(posts()).toHaveLength(1);
 
   const retry = within(restored).getByRole("button", { name: "重试上传" });
-  expect(retry).toHaveFocus();
+  retry.focus();
   fireEvent.click(retry);
   expect(await within(restored).findByText("已放入项目文件夹 2 个原件")).toBeVisible();
   expect(within(restored).getByRole("button", { name: "添加原件" })).toHaveFocus();
@@ -265,4 +271,80 @@ it("失效工作表链接不降级到其他页", async () => {
   expect(screen.queryByText("准备部件")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("link", { name: "查看工序" }));
   expect(await screen.findByText("准备部件")).toBeVisible();
+});
+
+it("上传放入文件不算归档：查询丢失、导入失败、工程师重试并成功后才进入工序", async () => {
+  const base = serve({ initiallyImported: true });
+  const waiting = folderSnapshot(false);
+  const sourceFiles = folderSnapshot(true).files.map(({ source: _, ...rest }) => rest);
+  let snapshot = waiting;
+  let readFailure = false;
+  let importResponse: ((response: Response) => void) | undefined;
+  const calls: string[] = [];
+  const wrap = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    calls.push(`${method} ${url}`);
+    if (url === "/api/projects/project/folder") {
+      return readFailure ? Response.json({ error: "读取暂时中断" }, { status: 503 }) : Response.json(snapshot);
+    }
+    if (url === "/api/projects/project/folder/files" && method === "POST") {
+      snapshot = { ...waiting, files: sourceFiles, import: { kind: "running", stage: "解析 STEP", jobId: "j1" } };
+      readFailure = true;
+      return Response.json(snapshot);
+    }
+    if (url === "/api/projects/project/folder/import" && method === "POST") {
+      return new Promise<Response>((resolve) => { importResponse = resolve; });
+    }
+    if (snapshot.import.kind !== "imported") {
+      if (url === "/api/projects/project") return Response.json({ ...project, route: [] });
+      if (url === "/api/projects/project/pages") return Response.json([]);
+      if (url === "/api/projects/project/ingest") return new Response(null, { status: 404 });
+    }
+    return base(url, init);
+  });
+  vi.stubGlobal("fetch", wrap);
+  render(<App />);
+  const source = within(await screen.findByRole("region", { name: "受控原件" }));
+  await source.findByText("等待导入");
+  fireEvent.change(source.getByLabelText("添加受控原件"), {
+    target: { files: [new File(["route"], "路线.xlsx"), new File(["bom"], "bom.xlsx")] },
+  });
+  fireEvent.click(source.getByRole("button", { name: "上传这批原件" }));
+  expect(await source.findByText("已放入项目文件夹 2 个原件")).toBeVisible();
+  expect(source.getByText("解析 STEP")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "进入工序" })).not.toBeInTheDocument();
+  expect(source.queryByText("已导入")).not.toBeInTheDocument();
+  expect(source.queryByRole("button", { name: "重试上传" })).not.toBeInTheDocument();
+  window.dispatchEvent(new Event("focus"));
+  expect(await source.findByRole("alert")).toHaveTextContent("读取暂时中断");
+  expect(source.getByText("状态未核验")).toBeVisible();
+  expect(screen.getByRole("button", { name: "项目资料 状态未核验" })).toBeVisible();
+  expect(source.queryByText("解析 STEP")).not.toBeInTheDocument();
+  expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  const detail = source.getByRole("button", { name: "继续查询" });
+  readFailure = false;
+  snapshot = { ...snapshot, import: { kind: "failed", reason: "解析 STEP 失败：没有可用几何" } };
+  detail.focus();
+  fireEvent.click(detail);
+  expect(await source.findByText("原件未归档")).toBeVisible();
+  expect(source.getByRole("alert")).toHaveTextContent("没有可用几何");
+  expect(source.getByText("导入失败").closest("[tabindex]")).toHaveFocus();
+  const posts = () => calls.filter((call) => call.startsWith("POST"));
+  expect(posts()).toEqual(["POST /api/projects/project/folder/files"]);
+
+  const retry = source.getByRole("button", { name: "重新导入" });
+  retry.focus();
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  expect(await source.findByText("正在处理文件…")).toBeVisible();
+  expect(posts()).toEqual(["POST /api/projects/project/folder/files", "POST /api/projects/project/folder/import"]);
+  snapshot = { ...snapshot, import: { kind: "running", jobId: "j2", stage: "核对 BOM" } };
+  importResponse!(Response.json(snapshot));
+  expect(await source.findByText("核对 BOM")).toBeVisible();
+  snapshot = folderSnapshot(true);
+  window.dispatchEvent(new Event("focus"));
+  expect(await source.findByText("已导入")).toBeVisible();
+  expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  expect(posts()).toHaveLength(2);
+  expect(await screen.findByRole("link", { name: "进入工序" })).toBeVisible();
 });

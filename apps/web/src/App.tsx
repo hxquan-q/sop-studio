@@ -195,6 +195,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
           folder: loaded?.folder ? folder.state : undefined,
+          folderStatusUnknown: Boolean(loaded?.folder && folder.error),
           onSelectProject: selectProject,
           onOpenFolder,
           onEditProject: loaded && (() => setDialog("info")),
