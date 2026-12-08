@@ -25,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
     Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
-    FlowStep, FolderState, OperationKind, ProjectPatch, Severity, Source, SubAgentInfo,
-    SubAgentScope, TaskState, ToolOutcome, WorkState,
+    FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
+    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -34,7 +34,7 @@ use sop_store::{
 };
 
 use crate::error::ApiError;
-use crate::folders;
+use crate::folders::{self, Trigger};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -144,7 +144,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "files",
         access: Access::All,
-        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，读取会触发自动导入。",
+        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
     },
     ToolDef {
         name: "set_file_role",
@@ -742,6 +742,11 @@ impl Ctx {
     }
 }
 
+/// 对话正在进行的一轮里主 Agent 能不能写：问答模式和计划还没确认时不能。
+pub(crate) fn main_may_write(store: &Store, cid: &str) -> bool {
+    Ctx::resolve(store, cid, SeatRole::Main).is_ok_and(|ctx| ctx.may_write().is_ok())
+}
+
 /// 计划确认情况：最近交的计划是否已确认，以及历次确认过的计划里的任务。
 /// 确认针对它之前最近交的那份计划。
 fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
@@ -1239,7 +1244,7 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
             .await
             .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
     }
-    let folder = folders::folder_state(state, &project.id, false).await?;
+    let folder = folders::folder_state(state, &project.id, Trigger::Auto).await?;
     let mut out = folder_json(&folder, 0)?;
     out["project"] = json!({
         "id": project.id,
@@ -1255,8 +1260,23 @@ async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let pid = ctx.project()?.to_owned();
     let open = ctx.clone();
     with_store(state, move |s| open.still_open(s)).await?;
-    let folder = folders::folder_state(state, &pid, false).await?;
-    Ok(Output::json(folder_json(&folder, a.offset)?))
+    // 自动导入会写项目：只读的轮次和子 Agent 读取时不排。
+    let trigger = if matches!(ctx.role, SeatRole::Main) && ctx.may_write().is_ok() {
+        Trigger::Auto
+    } else {
+        Trigger::Never
+    };
+    let folder = folders::folder_state(state, &pid, trigger).await?;
+    let mut out = folder_json(&folder, a.offset)?;
+    if trigger == Trigger::Never
+        && !folder.truncated
+        && matches!(&folder.import, FolderImport::Waiting { missing, duplicated, ambiguous }
+            if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty())
+    {
+        out["note"] =
+            json!("资料已齐，还没有开始导入：只有派活模式或计划已确认的主 Agent 读取时才导入");
+    }
+    Ok(Output::json(out))
 }
 
 async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
@@ -1269,7 +1289,7 @@ async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Ou
         s.assign_file_role(&id, &a.path, a.role)
     })
     .await?;
-    let folder = folders::folder_state(state, &pid, false).await?;
+    let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
     Ok(Output::json(folder_json(&folder, 0)?))
 }
 

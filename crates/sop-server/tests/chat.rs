@@ -1020,6 +1020,52 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
 }
 
 #[tokio::test]
+async fn a_read_only_turn_neither_imports_nor_waits_for_an_import() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let folder = h.dir.path().join("新产品");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(folder.join("bom.xlsx"), bom_xlsx()?)?;
+    fs::write(folder.join("实例.json"), serde_json::to_vec(&assembly())?)?;
+    let pid = h.side.open_folder(&folder.to_string_lossy())?.id;
+    h.cid = h
+        .side
+        .create_conversation("问", Some(&pid), ChatMode::Ask, model("m"))?
+        .id;
+    let ask = |text: &str| {
+        h.state
+            .send_message(&h.cid, message(text), ChatMode::Ask, model("m"), false)
+    };
+
+    let turn = api(ask("!tool files {}").await)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let (_, jobs) = h.http(Method::GET, "/api/imports", None).await?;
+    assert_eq!(jobs, json!([]), "问答模式读文件夹不导入");
+
+    // 工程师在界面上读文件夹排上导入：问答的这一轮不等它，也不收导入的通知。
+    let turn = api(ask("!sleep 1000\n!say 看完了").await)?;
+    let uri = format!("/api/projects/{pid}/folder");
+    let (_, mut state) = h.http(Method::GET, &uri, None).await?;
+    assert_eq!(state["import"]["kind"], "running", "{state}");
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = h.http(Method::GET, &uri, None).await?.1;
+    }
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    let events: Vec<ChatEvent> = h
+        .events()?
+        .into_iter()
+        .filter(|e| e.turn_id.as_deref() == Some(turn.id.as_str()))
+        .collect();
+    assert_eq!(replies(&events, agent), "看完了");
+    Ok(())
+}
+
+#[tokio::test]
 async fn drafting_sub_agent_cannot_open_a_folder() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     let task = h.task("补齐用量")?;

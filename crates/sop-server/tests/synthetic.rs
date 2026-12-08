@@ -27,7 +27,7 @@ use sop_model::{
     Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
-use sop_store::{Store, StoreError};
+use sop_store::{ConversationUpdate, Store, StoreError};
 use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -1492,6 +1492,69 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_in_chunks() -> TestResult 
         .await?;
     assert_eq!(updated["model"], "N-2");
     assert_eq!(chat.side.project(pid)?.model, "N-2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_files_imports_only_for_a_main_agent_that_may_write() -> TestResult {
+    let mut chat = chat(ChatMode::Plan, None)?;
+    let folder = chat._dir.path().join("新产品");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(folder.join("清单.xlsx"), bom_xlsx()?)?;
+    fs::write(folder.join("实例.json"), serde_json::to_vec(&assembly())?)?;
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid.clone()),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let idle = json!({"kind": "waiting", "missing": [], "duplicated": [], "ambiguous": []});
+
+    let unapproved = chat.main.ok("files", json!({})).await?;
+    assert_eq!(unapproved["import"], idle, "计划没确认时不导入");
+    assert!(unapproved["note"].is_string(), "{unapproved}");
+
+    let task = json!({"title": "导入资料", "doneWhen": "有导入记录", "step": "import"});
+    let task = chat.main.ok("add_task", task).await?;
+    let task = task["id"].as_str().ok_or("任务没有编号")?.to_owned();
+    chat.main
+        .ok("propose_plan", json!({"taskIds": [task]}))
+        .await?;
+    chat.side.append_event(
+        &chat.cid,
+        Some(&chat.turn),
+        &Actor::Engineer { name: None },
+        EventBody::PlanApproved,
+    )?;
+    let reviewer = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Review {
+            operation_ids: vec!["A01".into()],
+        }),
+    )?;
+    assert_eq!(
+        reviewer.ok("files", json!({})).await?["import"],
+        idle,
+        "子 Agent 读取不导入"
+    );
+    let jobs = send(&chat.main.app, get("/api/imports")?).await?.json()?;
+    assert_eq!(jobs, json!([]));
+    assert!(chat.side.project(&pid)?.route.is_empty());
+
+    let mut approved = chat.main.ok("files", json!({})).await?;
+    assert_eq!(approved["import"]["kind"], "running", "{approved}");
+    assert!(approved.get("note").is_none());
+    for _ in 0..500 {
+        if approved["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        approved = chat.main.ok("files", json!({})).await?;
+    }
+    assert_eq!(approved["import"]["kind"], "imported", "{approved}");
     Ok(())
 }
 

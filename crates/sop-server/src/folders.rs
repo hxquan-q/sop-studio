@@ -14,8 +14,20 @@ use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
 use crate::imports::{self, ImportState, NewProject, Target, Upload, bad_form, job_number};
+use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
+
+/// 读文件夹状态时，资料齐了、还没导入的项目要不要排上导入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// 只报现状。
+    Never,
+    /// 这组原件上次没有失败时排上。
+    Auto,
+    /// 工程师显式要求：不看上次失败，已导入或资料不齐时报冲突。
+    Explicit,
+}
 
 /// `POST /api/folders/open`：打开文件夹项目，没有就新建。
 pub(crate) async fn open(
@@ -32,7 +44,7 @@ pub(crate) async fn folder(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FolderState>> {
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
 /// `POST /api/projects/{id}/folder/import`：不看上次失败，再导入一次。
@@ -40,7 +52,7 @@ pub(crate) async fn import(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FolderState>> {
-    folder_state(&state, &id, true).await.map(Json)
+    folder_state(&state, &id, Trigger::Explicit).await.map(Json)
 }
 
 /// `PUT /api/projects/{id}/folder/roles`。
@@ -54,7 +66,7 @@ pub(crate) async fn roles(
         s.assign_file_role(&pid, &body.path, body.role)
     })
     .await?;
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
 /// `PATCH /api/projects/{id}`。
@@ -131,16 +143,16 @@ pub(crate) async fn upload(
     })
     .await
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    folder_state(&state, &id, false).await.map(Json)
+    folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
-/// 项目文件夹的现状，按需排上自动导入。`explicit` 是工程师显式要求导入：不看上次失败，
-/// 已导入或资料不齐时报冲突。
+/// 项目文件夹的现状，按 `trigger` 排上导入。
 pub(crate) async fn folder_state(
     state: &AppState,
     id: &str,
-    explicit: bool,
+    trigger: Trigger,
 ) -> ApiResult<FolderState> {
+    let explicit = trigger == Trigger::Explicit;
     // 导入可能恰好在取快照和排作业之间完成，这时重读一次。
     for _ in 0..2 {
         let pid = id.to_owned();
@@ -172,7 +184,7 @@ pub(crate) async fn folder_state(
                 }
             }
             ScanOutcome::Settled(settled) => settled,
-            ScanOutcome::Ready(plan) => match auto_import(state, &project, plan, explicit).await? {
+            ScanOutcome::Ready(plan) => match auto_import(state, &project, plan, trigger).await? {
                 Some(import) => import,
                 None => continue,
             },
@@ -201,14 +213,16 @@ fn running(state: &AppState, id: &str) -> Option<FolderImport> {
     })
 }
 
-/// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；否则排上导入，
-/// 结束时通知归到这个项目、正在进行一轮的对话。返回 `None` 表示导入刚完成，要重读。
+/// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；`trigger` 允许时
+/// 排上导入，结束时通知归到这个项目、正在进行一轮且能写的对话，不允许时报三项都空的等待。
+/// 返回 `None` 表示导入刚完成，要重读。
 async fn auto_import(
     state: &AppState,
     project: &Project,
     plan: ImportPlan,
-    explicit: bool,
+    trigger: Trigger,
 ) -> ApiResult<Option<FolderImport>> {
+    let explicit = trigger == Trigger::Explicit;
     {
         let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = jobs
@@ -227,6 +241,13 @@ async fn auto_import(
                 ImportState::Failed { .. } | ImportState::Cancelled => {}
             }
         }
+    }
+    if trigger == Trigger::Never {
+        return Ok(Some(FolderImport::Waiting {
+            missing: Vec::new(),
+            duplicated: Vec::new(),
+            ambiguous: Vec::new(),
+        }));
     }
     let watches = watch_bound(state, &project.id).await?;
     let ImportPlan {
@@ -301,7 +322,8 @@ fn job_import(job_id: &str, state: &ImportState) -> Option<FolderImport> {
     }
 }
 
-/// 归到这个项目、正在进行一轮的对话：这一轮等导入结束，结束后告诉主 Agent。
+/// 归到这个项目、正在进行一轮且能写的对话：这一轮等导入结束，结束后告诉主 Agent。问答模式和
+/// 计划还没确认的轮次不等，免得只读的一轮被十几分钟的导入挂住。
 async fn watch_bound(state: &AppState, pid: &str) -> ApiResult<Vec<JobWatch>> {
     let Some(chat) = state.chat.clone() else {
         return Ok(Vec::new());
@@ -315,6 +337,7 @@ async fn watch_bound(state: &AppState, pid: &str) -> ApiResult<Vec<JobWatch>> {
             }
             if let Some(turn) = s.turns(&conversation.id)?.pop()
                 && turn.outcome.is_none()
+                && mcp::main_may_write(s, &conversation.id)
             {
                 turns.push((conversation.id, turn.id));
             }
