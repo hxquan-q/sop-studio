@@ -30,13 +30,14 @@
 ## 字与密度
 
 - 正文 `text-sm`（14px），注释和元信息 `text-xs`。工作台里最大的字是 `text-base font-semibold`，不用更大的标题。
-- 工序号、料号、单元格地址、文件名用 `font-mono text-xs`。数字列右对齐，全局已开 `tabular-nums`。
+- 工序号、料号、单元格地址、文件名用 `font-mono text-xs`。数字列右对齐，全局已开 `tabular-nums`。中英数字混排的文本值可以用 `wrap-anywhere` 断行，避免撑破列宽。
 - 控件高度：默认 `h-8`，工具栏和表格里用 `size="sm"`（h-7）。表格行 `h-9`。
 - 间距：组内 `gap-2`，组间 `gap-4`，面板内边距 `p-4`。
 
 ## 表面
 
-- 卡片：`rounded-lg border bg-card`，不加阴影。阴影只留给浮层（菜单、弹窗、提示），组件已自带。
+- 卡片：`rounded-lg border bg-card`，不加阴影。阴影只留给浮层（菜单、弹窗、提示），组件已自带。纸面（sheet）是画布的主角，可以加极浅的阴影或留白来突出。
+- 纸面和只读表格内部用容器查询（`@container`）按自身宽度调整网格，而不是按视口断点。
 - 不嵌套卡片；卡片里分区用 `Separator` 或 `border-t`。
 - 圆角跟随令牌：控件 `rounded-md`，卡片 `rounded-lg`，徽章用组件默认。
 
