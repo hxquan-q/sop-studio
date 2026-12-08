@@ -627,7 +627,13 @@ fn geometry_facts(
     let ran = samples.iter().any(|s| s["result"]["results"].is_array());
     probe.candidate(
         "inspect.classify_points",
-        if ran { "可用" } else { "不可用" },
+        if ran {
+            "可用"
+        } else if samples.is_empty() {
+            "未跑"
+        } else {
+            "不可用"
+        },
         &summary.join("；"),
         "geom-classify-points.json",
     );
@@ -1019,7 +1025,9 @@ fn move_and_restore(r: &mut Renderer, probe: &mut Probe, focus: &Part) -> Res<()
         .flatten()
         .map(|group| group["component"].clone())
         .collect();
-    if components.is_empty() {
+    if locked.is_none() {
+        probe.candidate("component.unlock", "未跑", "joint.list 失败", "");
+    } else if components.is_empty() {
         probe.candidate("component.unlock", "未跑", "没有刚性组", "");
     } else {
         attempt(
