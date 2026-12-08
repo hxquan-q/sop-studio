@@ -10,7 +10,7 @@ import type { Signature } from "./Signature";
  */
 export type ReviewHistory = { 
 /**
- * 文件号。
+ * 文件号；页面还没有文件号时为空。
  */
 subject: string, revisions: Array<Revision>, diffs: Array<FileDiff>, audits: Array<AuditResult>, 
 /**

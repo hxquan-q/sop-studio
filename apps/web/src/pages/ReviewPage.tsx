@@ -1,8 +1,9 @@
-import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, ClipboardCheck, Download, FileX, PenLine } from "lucide-react";
+import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, ClipboardCheck, Download, FileSpreadsheet, FileX, PenLine } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Comment } from "../model/Comment";
 import type { FileChange } from "../model/FileChange";
@@ -245,73 +246,84 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
   const currentGate = current && review.gates.find((item) => item.revision === current.number);
   return (
     <div className="grid h-full auto-rows-max content-start gap-4 overflow-auto bg-canvas px-6 pt-5 pb-10">
-      <div className="flex items-center justify-between gap-3">
-        <code className="font-mono text-base font-semibold">{history.subject}</code>
-        {actions}
-      </div>
-      <div className="overflow-hidden rounded-lg border bg-card">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>修订</TableHead>
-              <TableHead>来源</TableHead>
-              <TableHead className="text-right">大小</TableHead>
-              <TableHead>SHA-256</TableHead>
-              <TableHead>创建</TableHead>
-              <TableHead>上一修订</TableHead>
-              <TableHead>审计</TableHead>
-              <TableHead>签署</TableHead>
-              <TableHead className="text-right">署名</TableHead>
-              <TableHead className="text-right">文件</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {[...history.revisions]
-              .sort((a, b) => b.number - a.number)
-              .map((item) => {
-                const audit = history.audits.find((entry) => entry.revision === item.number);
-                const gate = review.gates.find((entry) => entry.revision === item.number);
-                const signed = history.signatures.filter((entry) => entry.revision === item.number).length;
-                const selected = item.number === current?.number;
-                return (
-                  <TableRow
-                    key={item.number}
-                    className="cursor-pointer aria-selected:bg-primary-soft"
-                    aria-selected={selected}
-                    onClick={() => navigate({ page: "review", revision: item.number })}
-                  >
-                    <TableCell className="font-semibold">{item.number}</TableCell>
-                    <TableCell>
-                      {originLabel(item.origin)}
-                      {item.origin.kind === "excelReturn" && <span className="text-muted-foreground"> · {item.origin.fileName}</span>}
-                    </TableCell>
-                    <TableCell className="text-right">{formatBytes(item.file.size)}</TableCell>
-                    <TableCell>
-                      <code className="font-mono text-xs" title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
-                    </TableCell>
-                    <TableCell>{formatDateTime(item.createdAt)}</TableCell>
-                    <TableCell className="text-muted-foreground">{item.parent ?? "—"}</TableCell>
-                    <TableCell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="text-muted-foreground">—</span>}</TableCell>
-                    <TableCell>{gate && <GateBadge gate={gate.gate} />}</TableCell>
-                    <TableCell className="text-right">{signed}</TableCell>
-                    <TableCell className="text-right">
-                      <Button asChild variant="link" size="sm" className="h-auto px-0">
-                        <a
-                          href={fileUrl ? fileUrl(item) : fixtureUrl(item.file.path)}
-                          download={fileUrl ? undefined : fileName(item.file.path)}
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          <Download data-icon="inline-start" />
-                          {fileUrl ? "下载 XLSX" : fileName(item.file.path)}
-                        </a>
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-          </TableBody>
-        </Table>
-      </div>
+      {(history.subject || actions) && (
+        <div className="flex items-center justify-between gap-3">
+          <code className="font-mono text-base font-semibold">{history.subject}</code>
+          {actions}
+        </div>
+      )}
+      {history.revisions.length === 0 ? (
+        <Empty className="border bg-card">
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><FileSpreadsheet /></EmptyMedia>
+            <EmptyTitle>还没有修订</EmptyTitle>
+          </EmptyHeader>
+        </Empty>
+      ) : (
+        <div className="overflow-hidden rounded-lg border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>修订</TableHead>
+                <TableHead>来源</TableHead>
+                <TableHead className="text-right">大小</TableHead>
+                <TableHead>SHA-256</TableHead>
+                <TableHead>创建</TableHead>
+                <TableHead>上一修订</TableHead>
+                <TableHead>审计</TableHead>
+                <TableHead>签署</TableHead>
+                <TableHead className="text-right">署名</TableHead>
+                <TableHead className="text-right">文件</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {[...history.revisions]
+                .sort((a, b) => b.number - a.number)
+                .map((item) => {
+                  const audit = history.audits.find((entry) => entry.revision === item.number);
+                  const gate = review.gates.find((entry) => entry.revision === item.number);
+                  const signed = history.signatures.filter((entry) => entry.revision === item.number).length;
+                  const selected = item.number === current?.number;
+                  return (
+                    <TableRow
+                      key={item.number}
+                      className="cursor-pointer aria-selected:bg-primary-soft"
+                      aria-selected={selected}
+                      onClick={() => navigate({ page: "review", revision: item.number })}
+                    >
+                      <TableCell className="font-semibold">{item.number}</TableCell>
+                      <TableCell>
+                        {originLabel(item.origin)}
+                        {item.origin.kind === "excelReturn" && <span className="text-muted-foreground"> · {item.origin.fileName}</span>}
+                      </TableCell>
+                      <TableCell className="text-right">{formatBytes(item.file.size)}</TableCell>
+                      <TableCell>
+                        <code className="font-mono text-xs" title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
+                      </TableCell>
+                      <TableCell>{formatDateTime(item.createdAt)}</TableCell>
+                      <TableCell className="text-muted-foreground">{item.parent ?? "—"}</TableCell>
+                      <TableCell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="text-muted-foreground">—</span>}</TableCell>
+                      <TableCell>{gate && <GateBadge gate={gate.gate} />}</TableCell>
+                      <TableCell className="text-right">{signed}</TableCell>
+                      <TableCell className="text-right">
+                        <Button asChild variant="link" size="sm" className="h-auto px-0">
+                          <a
+                            href={fileUrl ? fileUrl(item) : fixtureUrl(item.file.path)}
+                            download={fileUrl ? undefined : fileName(item.file.path)}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <Download data-icon="inline-start" />
+                            {fileUrl ? "下载 XLSX" : fileName(item.file.path)}
+                          </a>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+            </TableBody>
+          </Table>
+        </div>
+      )}
       {current && currentGate && (
         <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
           isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm}

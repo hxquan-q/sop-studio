@@ -287,13 +287,12 @@ impl Store {
 
     /// 修订、差异、复审、确认和署名的全部记录。
     pub fn review(&self, id: &str) -> Result<ReviewHistory> {
-        let project = self.project(id)?;
+        self.project(id)?;
         let subject = self
             .pages(id)?
             .first()
-            .map(|p| p.document.number.clone())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or(project.id);
+            .map(|p| p.document.number.trim().to_owned())
+            .unwrap_or_default();
         let diffs: Vec<FileDiff> = self.bodies(
             "SELECT body FROM diffs WHERE project_id = ?1 ORDER BY to_rev",
             id,

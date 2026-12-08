@@ -303,8 +303,8 @@ export function OperationPage({ project, library, review, pages, operationId, as
               </Tooltip>
             </div>
           )}
-          <code className="font-mono text-base font-semibold">{operation.code}</code>
-          <h1 className="text-base font-semibold whitespace-nowrap">{operation.name}</h1>
+          <code className="shrink-0 font-mono text-base font-semibold whitespace-nowrap">{operation.code}</code>
+          <h1 className="max-w-[50%] shrink-0 truncate text-base font-semibold">{operation.name}</h1>
           <StateBadge state={operation.state} />
           {page && pageDrafts.cells.length > 0 ? <span className="min-w-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
             : page && summary && <span className="min-w-0 truncate text-sm text-muted-foreground">{summary}</span>}

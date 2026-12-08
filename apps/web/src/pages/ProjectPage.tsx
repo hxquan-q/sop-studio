@@ -69,7 +69,7 @@ function StateOverview({
             />
           ))}
       </div>
-      <div className="mt-3.5 grid grid-cols-8 gap-2">
+      <div className="mt-3.5 grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-1.5">
         <Toggle className={cn(statClass, "data-[state=on]:bg-muted")} pressed={filter === null} onPressedChange={() => onFilter(null)}>
           <span className={statLabelClass}>全部</span>
           <span className={statCountClass}>{total}</span>
@@ -78,7 +78,7 @@ function StateOverview({
           const Icon = stateIcons[kind];
           const tone = stateTones[kind];
           return (
-            <div key={kind} className="grid content-start gap-1.5 data-empty:opacity-45" data-empty={operations.length === 0 || undefined}>
+            <div key={kind} className="grid content-start gap-1.5 data-empty:opacity-45 @max-[560px]/canvas:data-empty:hidden" data-empty={operations.length === 0 || undefined}>
               <Toggle
                 className={cn(statClass, tone.pressed)}
                 pressed={filter === kind}
@@ -111,7 +111,7 @@ function StateOverview({
 function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
   if (views.length === 0) return <p className="text-sm text-muted-foreground">无视图</p>;
   return (
-    <ul className="grid gap-3">
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-3">
       {views.map((view) => {
         const uses = pages.flatMap((page) =>
           page.panels.filter((panel) => panel.viewId === view.id).map((panel) => ({ page, panel })),
@@ -119,7 +119,7 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
         const asset =
           view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
         return (
-          <li key={view.id} className="grid gap-2.5 rounded-lg border p-3">
+          <li key={view.id} className="grid gap-2.5 rounded-lg border bg-card p-3">
             <div className="grid h-35 place-items-center rounded-md bg-muted">
               {asset ? <img className="max-h-35 max-w-full object-contain" src={assetUrl(asset)} alt="" loading="lazy" /> : null}
             </div>
@@ -156,26 +156,34 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   comments?: Comment[];
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
-  const [sideTab, setSideTab] = useState("book");
+  const [tab, setTab] = useState("route");
   const rows = useMemo(
     () => (filter ? project.route.filter((operation) => operation.state.kind === filter) : project.route),
     [project.route, filter],
   );
+  const pickFilter = (kind: StateKind | null) => {
+    setFilter(kind);
+    setTab("route");
+  };
   return (
-    <div className="grid h-full grid-cols-[minmax(0,1fr)_380px] @max-[880px]/canvas:grid-cols-1 @max-[880px]/canvas:grid-rows-[minmax(0,1fr)_auto]">
-      <div className="overflow-auto bg-canvas px-6 pt-5 pb-8">
-        <StateOverview project={project} filter={filter} onFilter={setFilter} />
-        <div className="mt-4 overflow-hidden rounded-lg border bg-card">
+    <div className="flex min-h-full flex-col gap-4 bg-canvas px-6 pt-5 pb-8 @max-[560px]/canvas:px-3">
+      <StateOverview project={project} filter={filter} onFilter={pickFilter} />
+      <Tabs value={tab} onValueChange={setTab} className="gap-3">
+        <TabsList>
+          <TabsTrigger value="route">工序 <span className="tabular-nums">{rows.length}</span></TabsTrigger>
+          <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
+          <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
+        </TabsList>
+        <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>工序号</TableHead>
                 <TableHead>名称</TableHead>
-                <TableHead>类别</TableHead>
-                <TableHead className="w-14 text-center">关键</TableHead>
-                <TableHead className="w-14 text-center">不投料</TableHead>
+                <TableHead className="@max-[720px]/canvas:hidden">类别</TableHead>
+                <TableHead className="w-12 text-center">关键</TableHead>
+                <TableHead className="w-12 text-center">不投料</TableHead>
                 <TableHead>状态</TableHead>
-                <TableHead>详情</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -194,12 +202,19 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                       {operation.code}
                     </a>
                   </TableCell>
-                  <TableCell>{operation.name}</TableCell>
-                  <TableCell className="text-muted-foreground">{operationKindLabels[operation.kind]}</TableCell>
-                  <TableCell className="w-14 text-center">
+                  <TableCell className="max-w-0 w-full whitespace-normal">
+                    <span className="block truncate">{operation.name}</span>
+                    {stateSummary(operation.state) && (
+                      <span className={cn("block truncate text-xs", stateTones[operation.state.kind].detail)}>
+                        {stateSummary(operation.state)}
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground @max-[720px]/canvas:hidden">{operationKindLabels[operation.kind]}</TableCell>
+                  <TableCell className="w-12 text-center">
                     {operation.keyStation && <Star className="inline size-3.5 fill-current text-foreground" aria-label="关键工位" />}
                   </TableCell>
-                  <TableCell className="w-14 text-center">
+                  <TableCell className="w-12 text-center">
                     {operation.noNewMaterial && <span className="inline-block size-1.75 rounded-full bg-foreground/80" aria-label="不投料" />}
                   </TableCell>
                   <TableCell>
@@ -208,56 +223,47 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                       <CommentCount count={openCount(comments, pages.filter((page) => page.operationId === operation.id).map((page) => page.id))} />
                     </div>
                   </TableCell>
-                  <TableCell className={cn("max-w-80 truncate", stateTones[operation.state.kind].detail)}>{stateSummary(operation.state)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
-        </div>
-      </div>
-      <aside className="flex min-h-0 flex-col overflow-auto border-l bg-card p-4 @max-[880px]/canvas:max-h-[45vh] @max-[880px]/canvas:border-t @max-[880px]/canvas:border-l-0">
-        <Tabs value={sideTab} onValueChange={setSideTab} className="gap-3">
-          <TabsList>
-            <TabsTrigger value="book">工作簿 {project.book.length}</TabsTrigger>
-            <TabsTrigger value="views">视图 {project.views.length}</TabsTrigger>
-          </TabsList>
-          <TabsContent value="book">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="h-8 w-10 px-1 text-center text-muted-foreground">#</TableHead>
-                  <TableHead className="h-8 px-1 text-muted-foreground">工作表</TableHead>
-                  <TableHead className="h-8 px-1 text-muted-foreground">类型</TableHead>
-                  <TableHead className="h-8 w-10 px-1 text-center text-muted-foreground">隐藏</TableHead>
+        </TabsContent>
+        <TabsContent value="book" className="overflow-hidden rounded-lg border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-12 text-center">#</TableHead>
+                <TableHead>工作表</TableHead>
+                <TableHead>类型</TableHead>
+                <TableHead className="w-12 text-center">隐藏</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {project.book.map((sheet, index) => (
+                <TableRow key={sheet.sheetName} className={sheet.hidden ? "text-muted-foreground" : undefined}>
+                  <TableCell className="w-12 text-center text-muted-foreground tabular-nums">{index + 1}</TableCell>
+                  <TableCell>
+                    {sheet.operationId ? (
+                      <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: sheet.operationId })}>
+                        {sheet.sheetName}
+                      </a>
+                    ) : (
+                      sheet.sheetName
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{sheetKindLabels[sheet.kind]}</TableCell>
+                  <TableCell className="w-12 text-center text-muted-foreground">
+                    {sheet.hidden && <EyeOff className="inline size-3.5" aria-label="隐藏" />}
+                  </TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {project.book.map((sheet, index) => (
-                  <TableRow key={sheet.sheetName} className={sheet.hidden ? "text-muted-foreground" : undefined}>
-                    <TableCell className="w-10 px-1 py-1.5 text-center text-muted-foreground">{index + 1}</TableCell>
-                    <TableCell className="px-1 py-1.5">
-                      {sheet.operationId ? (
-                        <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: sheet.operationId })}>
-                          {sheet.sheetName}
-                        </a>
-                      ) : (
-                        sheet.sheetName
-                      )}
-                    </TableCell>
-                    <TableCell className="px-1 py-1.5 text-muted-foreground">{sheetKindLabels[sheet.kind]}</TableCell>
-                    <TableCell className="w-10 px-1 py-1.5 text-center text-muted-foreground">
-                      {sheet.hidden && <EyeOff className="inline size-3.5" aria-label="隐藏" />}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </TabsContent>
-          <TabsContent value="views">
-            <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
-          </TabsContent>
-        </Tabs>
-      </aside>
+              ))}
+            </TableBody>
+          </Table>
+        </TabsContent>
+        <TabsContent value="views">
+          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

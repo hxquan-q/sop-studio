@@ -8,7 +8,7 @@ use crate::{FieldRef, Finding, Source};
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ReviewHistory {
-    /// 文件号。
+    /// 文件号；页面还没有文件号时为空。
     pub subject: String,
     pub revisions: Vec<Revision>,
     pub diffs: Vec<FileDiff>,
