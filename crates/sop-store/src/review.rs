@@ -505,11 +505,12 @@ impl Store {
         Ok(rev)
     }
 
-    /// 最新修订与按当前配方写出的工作簿字节相同时返回它。
+    /// 最新修订的归档确实可用，且与按当前配方写出的工作簿字节相同时返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
         let Some(latest) = self.latest_revision(id)? else {
             return Ok(None);
         };
+        self.checked_revision_data(id, &latest)?;
         let sha = sha256_hex(&self.book_input(id)?.bytes()?);
         Ok((latest.file.sha256 == sha).then_some(latest))
     }

@@ -276,7 +276,7 @@ impl Store {
         Ok((rev, bytes))
     }
 
-    fn checked_revision_data(&self, id: &str, rev: &Revision) -> Result<Vec<u8>> {
+    pub(crate) fn checked_revision_data(&self, id: &str, rev: &Revision) -> Result<Vec<u8>> {
         let path = self
             .project_file(id, &rev.file.path)
             .map_err(|_| StoreError::RevisionMismatch(rev.number))?;
