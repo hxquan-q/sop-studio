@@ -292,17 +292,7 @@ async fn project_file(
     Path((id, path)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let mime = mime_for(&path);
-    let bytes = with_store(&state, move |s| {
-        let file = s.project_file(&id, &path)?;
-        std::fs::read(&file).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => sop_store::StoreError::NotFound(format!("文件 {path}")),
-            _ => sop_store::StoreError::Io {
-                path: file.display().to_string(),
-                source: e,
-            },
-        })
-    })
-    .await?;
+    let bytes = with_store(&state, move |s| s.project_download_bytes(&id, &path)).await?;
     Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
 }
 

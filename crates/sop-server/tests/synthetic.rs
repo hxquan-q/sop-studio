@@ -361,6 +361,148 @@ async fn generate_return_and_sign() -> TestResult {
 }
 
 #[tokio::test]
+async fn archived_workbook_download_verifies_both_urls_without_rewriting_history() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (dir, app) = app()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(sop_server::serve(listener, app.clone()));
+    let wire_get = async |uri: &str| -> Result<(String, Vec<u8>), Box<dyn Error>> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
+        let split = raw
+            .windows(4)
+            .position(|end| end == b"\r\n\r\n")
+            .ok_or("HTTP response headers")?;
+        Ok((
+            String::from_utf8(raw[..split].to_vec())?,
+            raw[split + 4..].to_vec(),
+        ))
+    };
+    let project = format!("/api/projects/{ID}");
+    let first = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&first.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256,"name":"编制人","role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json()?);
+    let signature = signed.json()?;
+    let prior_url = format!("{project}/revisions/{}/file", first.number);
+    let prior = send(&app, get(&prior_url)?).await?;
+    assert_eq!(prior.status, StatusCode::OK);
+
+    let root = dir.path().join("data");
+    let side = Store::open(&root)?;
+    let mut edited = recipe()?;
+    edited.materials[1].qty_page = Quantity::Count { value: 5 };
+    let book = edited_file(&side.project_dir(ID)?, &edited)?;
+    let second = send(
+        &app,
+        post_xlsx(
+            &format!("{project}/revisions?fileName=returned.xlsx"),
+            book.clone(),
+        )?,
+    )
+    .await?;
+    assert_eq!(second.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&second.body)?;
+    assert_ne!(first.file.sha256, second.file.sha256);
+    let exact = format!("{project}/revisions/{}/file", second.number);
+    let alias = format!("{project}/files/{}", second.file.path);
+    for uri in [&exact, &alias] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert_eq!(reply.headers[header::CONTENT_TYPE], XLSX);
+        assert_eq!(reply.body, book);
+    }
+
+    let path = side.project_file(ID, &second.file.path)?;
+    let partial = &book[..book.len() / 2];
+    fs::write(&path, partial)?;
+    let (headers, body) = wire_get(&alias).await?;
+    assert!(headers.starts_with("HTTP/1.1 500"), "{headers}");
+    assert!(
+        serde_json::from_slice::<Value>(&body)?["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("校验"))
+    );
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri} served bad bytes"
+        );
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("校验") && error.contains("原件"), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+        assert!(!reply.headers.contains_key(header::CONTENT_DISPOSITION));
+    }
+    assert_eq!(fs::read(&path)?, partial);
+
+    fs::remove_file(&path)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("原件"), "{error}");
+        assert!(!error.contains(root.to_string_lossy().as_ref()), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+    }
+    assert!(!path.exists());
+    assert_eq!(side.revision(ID, second.number)?, second);
+    let historical = send(&app, get(&prior_url)?).await?;
+    assert_eq!(historical.status, StatusCode::OK);
+    assert_eq!(historical.body, prior.body);
+    let (headers, body) = wire_get(&prior_url).await?;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert_eq!(body, prior.body);
+    let history = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert!(
+        history["history"]["signatures"]
+            .as_array()
+            .is_some_and(|items| items.contains(&signature))
+    );
+
+    // 只有工程师从备份放回完全相同的文件，才再次接受下载。
+    fs::write(path, &book)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, book);
+    }
+    let loose = "revisions/unregistered.xlsx";
+    fs::write(side.project_file(ID, loose)?, partial)?;
+    let unregistered = send(&app, get(&format!("{project}/files/{loose}"))?).await?;
+    assert_eq!(unregistered.status, StatusCode::NOT_FOUND);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn proposal_round_trip() -> TestResult {
     let (_dir, app) = app()?;
     let draft = json!({
