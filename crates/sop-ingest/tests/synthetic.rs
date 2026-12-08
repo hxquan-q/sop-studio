@@ -3,8 +3,13 @@
 use std::{error::Error, fs, io::Write, path::Path};
 
 use serde_json::json;
-use sop_ingest::{Alias, MatchBasis, ProjectMeta, import_project, read_occurrences, read_route};
-use sop_model::{FieldRef, OperationKind, Quantity, Source, SourceKind, WorkState};
+use sop_ingest::{
+    Alias, MatchBasis, ProjectMeta, import_project, read_occurrences, read_route,
+    read_workbook_declarations,
+};
+use sop_model::{
+    DeclaredVariantComparison, FieldRef, OperationKind, Quantity, Source, SourceKind, WorkState,
+};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -44,6 +49,86 @@ fn number(cell: &str, value: &str) -> String {
 
 fn row(n: u32, values: &[String]) -> String {
     format!("<row r=\"{n}\">{}</row>", values.concat())
+}
+
+#[test]
+fn equal_revisions_do_not_mask_explicit_workbook_variant_differences() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bom = dir.path().join("bom.xlsx");
+    let reference = dir.path().join("reference.xlsx");
+    let cover = |variant: &str| {
+        [
+            row(3, &[text("A3", "修订号"), text("B3", "R01")]),
+            row(5, &[text("A5", "工艺变体"), text("B5", variant)]),
+        ]
+        .concat()
+    };
+    workbook(&bom, "封面", &cover("表面处理甲"))?;
+    workbook(&reference, "来源信息", &cover("表面处理乙"))?;
+    let bom = read_workbook_declarations(&bom)?;
+    let sop = read_workbook_declarations(&reference)?;
+    assert_eq!(bom.revision.as_ref().ok_or("BOM revision")?.value, "R01");
+    assert_eq!(sop.revision.as_ref().ok_or("SOP revision")?.value, "R01");
+    assert_eq!(
+        bom.compare_variant(&sop),
+        DeclaredVariantComparison::Different
+    );
+    let src = sop.process_variant.as_ref().ok_or("variant evidence")?;
+    assert_eq!(
+        (src.value.as_str(), src.sheet.as_str(), src.cell.as_str()),
+        ("表面处理乙", "来源信息", "B5")
+    );
+    assert_eq!(
+        bom.compare_variant(&bom),
+        DeclaredVariantComparison::SameDeclaration
+    );
+    Ok(())
+}
+
+#[test]
+fn variant_declarations_do_not_guess_from_titles_inline_specs_or_formula_results() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("表面处理甲-R01.xlsx");
+    workbook(
+        &path,
+        "来源信息",
+        &[
+            row(1, &[text("A1", "修订"), text("B1", "R01")]),
+            row(2, &[text("A2", "工艺变体"), text("B2", "表面处理甲")]),
+        ]
+        .concat(),
+    )?;
+    let known = read_workbook_declarations(&path)?;
+    let one_label = |value: String| row(2, &[text("A2", "工艺变体"), value]);
+    let formula = r#"<c r="B2" t="str"><f>"表面处理甲"</f><v>表面处理甲</v></c>"#;
+    for (sheet, sample) in [
+        ("A01", one_label(text("B2", "表面处理甲"))),
+        ("封面", row(2, &[text("A2", "表面处理"), text("B2", "甲")])),
+        ("封面", one_label(text("B2", "N/A"))),
+        ("封面", one_label(number("B2", "2"))),
+        ("封面", one_label(formula.into())),
+        (
+            "封面",
+            [
+                one_label(text("B2", "表面处理甲")),
+                row(3, &[text("A3", "工艺变体"), text("B3", "表面处理乙")]),
+            ]
+            .concat(),
+        ),
+        (
+            "封面",
+            row(35, &[text("A35", "工艺变体"), text("B35", "表面处理甲")]),
+        ),
+    ] {
+        workbook(&path, sheet, &sample)?;
+        let other = read_workbook_declarations(&path)?;
+        assert_eq!(other.process_variant, None, "{sheet}: {sample}");
+        assert_eq!(
+            known.compare_variant(&other),
+            DeclaredVariantComparison::Unknown
+        );
+    }
+    Ok(())
 }
 
 fn bom_fixture(path: &Path) -> TestResult {

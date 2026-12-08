@@ -7,6 +7,7 @@ mod matching;
 mod route;
 mod solidcraft;
 mod table;
+mod workbook_declarations;
 
 use std::path::Path;
 
@@ -20,6 +21,7 @@ pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom}
 pub use route::{RouteDraft, read_route, read_route_csv};
 pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
 pub use table::is_workbook;
+pub use workbook_declarations::read_workbook_declarations;
 
 /// 用户在新建项目时填写的身份，不由文件名或表格标题推断。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
