@@ -152,7 +152,10 @@ export function Composer({
   const undecided = files.some(({ kind }) => kind === "finished");
   const stopping = running && controlPending(stopPhase);
   useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
-  const actionDisabled = empty || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const attachmentsOnly = empty && files.length > 0;
+  const actionDisabled = (empty && !attachmentsOnly) || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const interruptDisabled = actionDisabled || empty || !interruptTarget;
+  const primaryLabel = attachmentsOnly ? (running ? "排队附件" : "发送附件") : (running ? "排队发送" : "发送");
   useImperativeHandle(restoreRef, () => (text: string) => {
     if (value.trim() || mentions.length || files.length || preparing || sendingNow.current || running || disabled) return false;
     onValue(text);
@@ -174,7 +177,7 @@ export function Composer({
   }
 
   async function submit(interrupt: boolean) {
-    if (actionDisabled || sendingNow.current || fileBusy.current || !inScope()) return;
+    if ((interrupt ? interruptDisabled : actionDisabled) || sendingNow.current || fileBusy.current || !inScope()) return;
     const interruptAt = interruptScope.current;
     if (interrupt && !interruptAt.target) return;
     const epoch = stopEpoch.current;
@@ -242,7 +245,8 @@ export function Composer({
     if (mentionOpen || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!e.repeat) void submit(running && (e.ctrlKey || e.metaKey));
+      // A file-only draft is sent from the named button, not from an empty textarea.
+      if (!e.repeat && !empty) void submit(running && (e.ctrlKey || e.metaKey));
     }
   }
 
@@ -327,7 +331,7 @@ export function Composer({
       : disabled ? { label: "暂不可发送", tone: "neutral" }
       : unchecked ? { label: "先检查 XLSX", tone: "warning" }
       : undecided ? { label: "请选工作簿用途", tone: "warning" }
-      : empty && files.length ? { label: "填写消息后发送", tone: "neutral" }
+      : attachmentsOnly ? { label: "仅附件", tone: "neutral" }
       : running ? { label: "本轮进行中", tone: "info" } : undefined;
 
   return (
@@ -459,23 +463,23 @@ export function Composer({
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled || !interruptTarget}
+                  <Button size="sm" variant="outline" aria-label="立即插话" aria-disabled={interruptDisabled}
                     className={SEND_ACTION_CLASS} ref={onRunningActionRef} onClick={() => void submit(true)}>
                     <Zap data-icon="inline-start" />立即插话
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>立即插话 · Ctrl+Enter</TooltipContent>
+                <TooltipContent>{empty ? "插话需要文字" : "立即插话 · Ctrl+Enter"}</TooltipContent>
               </Tooltip>
             </>}
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={running ? "排队发送" : "发送"}
+                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={primaryLabel}
                   aria-disabled={actionDisabled} aria-busy={sending || undefined} onClick={() => void submit(false)}>
                   {sending ? <Spinner aria-hidden="true" /> : <ArrowUp data-icon="inline-start" />}
-                  {running ? "排队发送" : "发送"}
+                  {primaryLabel}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
+              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : attachmentsOnly ? primaryLabel : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
             </Tooltip>
           </div>
         </InputGroupAddon>

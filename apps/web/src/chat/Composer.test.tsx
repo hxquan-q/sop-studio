@@ -250,3 +250,44 @@ it.each(["排队按钮", "主动离焦", "对话已切换"])("本轮结束不会
 
   expect(destination === "排队按钮" ? screen.getByRole("button", { name: "发送" }) : document.body).toHaveFocus();
 });
+
+it.each([false, true])("仅附件需用清楚的主按钮，不能从空编辑框发送或插话（运行中：%s）", async (running) => {
+  const { drop, ensure, onSend, onStop } = renderComposer({ running, value: "  " });
+  const draft = screen.getByRole("combobox", { name: "消息" });
+  drop(bom);
+  vi.mocked(uploadAttachment).mockResolvedValue(receipt(bom, "a1"));
+  const submit = screen.getByRole("button", { name: running ? "排队附件" : "发送附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "false");
+  fireEvent.keyDown(draft, { key: "Enter" });
+  fireEvent.keyDown(draft, { key: "Enter", ctrlKey: true });
+  if (running) {
+    const interrupt = screen.getByRole("button", { name: "立即插话" });
+    expect(interrupt).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(interrupt);
+  }
+  expect(ensure).not.toHaveBeenCalled();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+
+  fireEvent.click(submit);
+  await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith({
+    text: "", attachments: [receipt(bom, "a1")], mentions: [], focus: undefined,
+  }, false));
+});
+
+it("只发 XLSX 仍先检查并选择成品用途，选作为附件也不发送", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  drop(workbook);
+  const submit = screen.getByRole("button", { name: "发送附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(submit);
+  vi.mocked(recognizeWorkbook).mockResolvedValue({ sheets: [{ name: "S1", sop: true, matches: [] }] });
+  fireEvent.click(screen.getByRole("button", { name: "检查 XLSX：sample.xlsx" }));
+  const choice = await screen.findByRole("button", { name: "作为附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(choice);
+  expect(submit).toHaveAttribute("aria-disabled", "false");
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+});

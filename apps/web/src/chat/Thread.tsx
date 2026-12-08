@@ -164,9 +164,9 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
               </AttachmentContent>
             </Attachment>
           ))}
-          <Bubble variant="muted" align="end">
+          {message.text.trim() && <Bubble variant="muted" align="end">
             <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
-          </Bubble>
+          </Bubble>}
           <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
         </MessageContent>

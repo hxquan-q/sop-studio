@@ -238,3 +238,13 @@ it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无�
   expect(within(newTrace!).getByText("调用未同步")).toBeVisible();
   expect(screen.queryByRole("button", { name: "编辑此轮请求" })).toBeNull();
 });
+
+it("仅附件的已发消息保留文件名，不显示空对话气泡或模拟可恢复文字", async () => {
+  const f = fixture([{ ...start, message: { text: "", mentions: [], attachments: request.attachments } }, failed]);
+  const attached = await screen.findByText("旧附件.xlsx");
+  const message = attached.closest("[data-slot='message']");
+  expect(message).not.toBeNull();
+  expect(message?.querySelector("[data-slot='bubble-content']")).toBeNull();
+  expect(screen.queryByRole("button", { name: "编辑原请求" })).not.toBeInTheDocument();
+  expect(f.writes()).toHaveLength(0);
+});
