@@ -32,7 +32,7 @@ import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, ty
 import { ArtifactCard, describeArtifact } from "./ArtifactCard";
 import { changedPages, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
-import { SentReferences } from "./SentReferences";
+import { SentReferences, type SentReferenceVisit } from "./SentReferences";
 import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { blockAnchorId, turnGroups, userMessageId } from "./turnNavigation";
@@ -56,6 +56,7 @@ export type ThreadContext = {
   restoreRequest: (message: UserMessage) => void;
   editPlan: () => void;
   onNavigate: (route: Route) => void;
+  onNavigateReference?: (request: SentReferenceVisit) => void;
 };
 
 export function Thread({ ctx }: { ctx: ThreadContext }) {
@@ -166,7 +167,7 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
           <Bubble variant="muted" align="end">
             <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>
-          <SentReferences entries={references} navigate={ctx.onNavigate}
+          <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
         </MessageContent>
       </Message>

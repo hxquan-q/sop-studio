@@ -16,7 +16,13 @@ function hrefFor(projectId: string, route: Route) {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-function ReferenceRows({ items, navigate }: { items: readonly SentReferenceEvidence[]; navigate: (route: Route) => void }) {
+export type SentReferenceVisit = {
+  projectId: string;
+  destination: NonNullable<SentReferenceEvidence["destination"]>;
+  origin: HTMLAnchorElement;
+};
+
+function ReferenceRows({ items, navigate }: { items: readonly SentReferenceEvidence[]; navigate: (visit: SentReferenceVisit) => void }) {
   return items.map(({ key, kind, label, detail, projectId, destination, unavailable, opensPartPage }) => (
     <li key={key} className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 py-1.5">
       <Badge variant="outline" className="text-muted-foreground">{kind}</Badge>
@@ -32,7 +38,7 @@ function ReferenceRows({ items, navigate }: { items: readonly SentReferenceEvide
             if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }
             if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
-            navigate(destination);
+            navigate({ projectId, destination, origin: event.currentTarget });
           }}>
           {opensPartPage ? "查看所在页" : "定位"}<ArrowUpRight data-icon="inline-end" />
         </a>
@@ -42,7 +48,7 @@ function ReferenceRows({ items, navigate }: { items: readonly SentReferenceEvide
 }
 
 export function SentReferences({ entries, navigate, onInspect }: {
-  entries: readonly SentReferenceEvidence[]; navigate: (route: Route) => void; onInspect?: () => void;
+  entries: readonly SentReferenceEvidence[]; navigate: (visit: SentReferenceVisit) => void; onInspect?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);

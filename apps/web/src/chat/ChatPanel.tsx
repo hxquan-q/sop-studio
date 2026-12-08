@@ -28,13 +28,14 @@ import { waitingQuestion } from "./replay";
 import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator";
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
+import type { SentReferenceVisit } from "./SentReferences";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
-export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate }: {
+export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate, onNavigateReference }: {
   ws?: Workspace;
   folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
@@ -45,6 +46,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
   onNavigate: (route: Route) => void;
+  onNavigateReference?: (request: SentReferenceVisit, stillCurrent: () => boolean) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
@@ -192,6 +194,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
+    onNavigateReference: onNavigateReference && ((request) => {
+      const at = sessionRef.current;
+      onNavigateReference(request, () => sessionRef.current === at);
+    }),
     ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
     canRecover,
     stopping,

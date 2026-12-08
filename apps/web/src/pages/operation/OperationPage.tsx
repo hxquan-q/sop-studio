@@ -306,7 +306,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
     {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
       openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
     <div className="@container/opmain flex min-h-0 min-w-0 flex-col">
-      <WorkbenchPageHeader className="shrink-0 border-b bg-card px-3 py-2.5 @min-[42rem]/opmain:px-4" title={operation.name} meta={<>
+      <WorkbenchPageHeader focusKey={`operation:${operation.id}`} className="shrink-0 border-b bg-card px-3 py-2.5 @min-[42rem]/opmain:px-4" title={operation.name} meta={<>
         <code className="font-mono text-xs">{operation.code}</code>
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />

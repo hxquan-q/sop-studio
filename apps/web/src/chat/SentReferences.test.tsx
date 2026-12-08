@@ -43,7 +43,7 @@ it("定位区分同名工序和工作表，链接固定项目，缺失对象不�
   expect(list.getByText("deleted")).toBeVisible();
   expect(list.getByText("对象已不可定位")).toBeVisible();
   fireEvent.click(page);
-  expect(nav).toHaveBeenCalledExactlyOnceWith({ page: "operation", operationId: "op", pageId: "second" });
+  expect(nav).toHaveBeenCalledExactlyOnceWith({ projectId: p.id, destination: { page: "operation", operationId: "op", pageId: "second" }, origin: page });
   window.history.replaceState(null, "", "/?project=other");
   fireEvent.click(page);
   expect(nav).toHaveBeenCalledOnce();

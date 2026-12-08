@@ -15,6 +15,7 @@ import { shownOperation } from "../pages/operation/OperationPage";
 import { SettingsPage } from "../pages/settings/SettingsPage";
 import { CanvasFrame, isCanvasRoute, useCanvasNav, type CanvasView } from "./CanvasFrame";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar } from "./WorkbenchToolbar";
 import { paneLayout, preferredMode, savedSplit, saveMode, saveSplit, type PaneMode } from "./workbenchLayout";
 
@@ -62,6 +63,7 @@ export function WorkbenchShell({ project, chat, children }: {
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
+  const { canvas, requestReference } = useCanvasReference(route, ws?.projectId, showCanvas);
   const currentRevision = route.page === "review"
     ? route.revision ?? chat.revisions?.reduce<number | undefined>((max, entry) => Math.max(max ?? 0, entry.number), undefined)
     : undefined;
@@ -152,13 +154,17 @@ export function WorkbenchShell({ project, chat, children }: {
                 <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                   currentPage={currentPage}
                   settings={settings} projectNames={names} visible={showAgent}
-                  onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute} />
+                  onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
+                  onNavigateReference={(request, current) => {
+                    requestReference(request, current);
+                    openRoute(request.destination);
+                  }} />
               </div>
             </ResizablePanel>
             <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
               className={mode === "split" ? "hover:bg-primary/60 active:bg-primary" : "hidden"} />
             <ResizablePanel id="canvas" minSize={460} collapsible collapsedSize={0}>
-              <section aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
+              <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
                 <CanvasFrame route={route} tabbed={Boolean(activeProject) && !pinned} onView={openView}
                   title={route.page === "settings" ? "模型与设置" : route.page === "layout" ? "版式" : "工作区"}>
                   {route.page === "settings" ? <SettingsPage />
