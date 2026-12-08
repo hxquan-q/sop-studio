@@ -200,7 +200,15 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
         }
         ScanOutcome::Settled(FolderImport::Imported { changed })
     } else {
-        plan(root, &files)
+        match plan(root, &files) {
+            // 列出的部分各恰好一份，不说明没列出的部分里没有别的。
+            ScanOutcome::Ready(_) if truncated => ScanOutcome::Settled(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: Vec::new(),
+            }),
+            outcome => outcome,
+        }
     };
     Ok(FolderScan {
         files,

@@ -19,6 +19,6 @@ missing: boolean,
  */
 files: Array<FolderFile>, 
 /**
- * 超过 4 层或 2000 个条目，`files` 没有列全。
+ * 超过 4 层或 2000 个条目，`files` 没有列全。没列全时不导入。
  */
 truncated: boolean, import: FolderImport, };

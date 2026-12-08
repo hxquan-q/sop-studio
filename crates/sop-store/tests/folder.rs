@@ -415,6 +415,32 @@ fn listing_stops_at_four_levels() -> TestResult {
 }
 
 #[test]
+fn a_truncated_listing_does_not_import() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    // 第 5 层还有一份 BOM：列出的部分各恰好一份，整个文件夹里却有两份。
+    let deep = folder.join("一").join("二").join("三").join("四");
+    fs::create_dir_all(&deep)?;
+    fs::write(
+        deep.join("清单副本.xlsx"),
+        workbook(&[("生产物料清单", bom_sheet())])?,
+    )?;
+    let cache = FolderCache::default();
+
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(scanned.truncated);
+    assert_eq!(waiting(&scanned), Some((&[][..], &[][..], &[][..])));
+
+    fs::remove_dir_all(folder.join("一"))?;
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(!scanned.truncated);
+    ready(scanned)?;
+    Ok(())
+}
+
+#[test]
 fn imports_into_the_empty_project_and_marks_changed_sources() -> TestResult {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;

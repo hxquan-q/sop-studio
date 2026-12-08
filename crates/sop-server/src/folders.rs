@@ -178,7 +178,12 @@ pub(crate) async fn folder_state(
                 match running(state, id) {
                     Some(running) => running,
                     None if explicit => {
-                        return Err(ApiError::new(StatusCode::CONFLICT, "资料还不齐，不能导入"));
+                        let reason = if truncated {
+                            "项目文件夹没有列全，不能导入"
+                        } else {
+                            "资料还不齐，不能导入"
+                        };
+                        return Err(ApiError::new(StatusCode::CONFLICT, reason));
                     }
                     None => waiting,
                 }
