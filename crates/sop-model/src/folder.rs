@@ -63,7 +63,7 @@ pub struct FolderState {
     pub missing: bool,
     /// 文件夹里的文件，按路径排序。以 `.` 开头的文件和目录、Office 锁文件 `~$*` 和符号链接不列。
     pub files: Vec<FolderFile>,
-    /// 超过 4 层或 2000 个条目，`files` 没有列全。没列全时不导入。
+    /// 超过 4 层或 2000 个条目，或有子文件夹读不了，`files` 没有列全。没列全时不导入。
     pub truncated: bool,
     pub import: FolderImport,
 }

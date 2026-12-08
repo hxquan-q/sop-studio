@@ -166,11 +166,19 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
     let want_digest = !snapshot.revisions.is_empty();
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some((recognition, digest)) =
-            cache.known(&entry.path, entry.size, entry.modified, want_digest)?
-        else {
-            continue;
-        };
+        let (recognition, digest) =
+            match cache.known(&entry.path, entry.size, entry.modified, want_digest) {
+                Ok(Some(known)) => known,
+                Ok(None) => continue,
+                // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
+                Err(_) => (
+                    Recognition {
+                        roles: Vec::new(),
+                        zip: false,
+                    },
+                    None,
+                ),
+            };
         let mut recognized = recognition.roles;
         if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
             recognized.push(FileRole::Revision);
@@ -248,14 +256,24 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
     let mut seen = 0usize;
     let mut truncated = false;
     let mut queue = VecDeque::from([(String::new(), 1usize)]);
-    // 列出后被删、没有权限的子文件夹和条目跳过，不让整次扫描失败。
+    // 出错的子文件夹和条目跳过，不让整次扫描失败；列出后被删的不算，其余算没列全。
     'walk: while let Some((rel, depth)) = queue.pop_front() {
         let dir = root.join(&rel);
-        let mut entries: Vec<fs::DirEntry> = match fs::read_dir(&dir) {
-            Ok(it) => it.filter_map(io::Result::ok).collect(),
-            Err(_) if !rel.is_empty() => continue,
-            Err(e) => return Err(io_at(&dir)(e)),
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) if rel.is_empty() => return Err(io_at(&dir)(e)),
+            Err(e) => {
+                truncated |= e.kind() != io::ErrorKind::NotFound;
+                continue;
+            }
         };
+        let mut entries = Vec::new();
+        for entry in read {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(_) => truncated = true,
+            }
+        }
         entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             // 不是合法 Unicode 的文件名无法用 `/` 路径指认，不列。
