@@ -1,5 +1,5 @@
 //! 扫描项目文件夹：列出文件，按内容认出每份文件的用处，判断资料齐没齐、导入后原件变没变。
-//! 识别结果和摘要按（路径、大小、修改时间）缓存，同一份文件不重读。扫描不占用存储，
+//! 识别结果和摘要按路径和文件元数据缓存，同一份文件不重读。扫描不占用存储，
 //! 调用方先在存储锁内取 [`FolderSnapshot`]。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -30,8 +30,7 @@ pub struct FolderCache(Mutex<HashMap<PathBuf, Known>>);
 
 #[derive(Clone)]
 struct Known {
-    size: u64,
-    modified: SystemTime,
+    version: FileVersion,
     recognition: Option<Recognition>,
     digest: Option<String>,
 }
@@ -79,22 +78,48 @@ pub struct PlanFile {
     pub path: PathBuf,
 }
 
+/// 大小和修改时间可被备份、同步工具保留。复用已经读到的元数据区分文件版本。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity_and_change: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileVersion {
+    fn from_metadata(meta: &fs::Metadata, modified: SystemTime) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            size: meta.len(),
+            modified,
+            #[cfg(unix)]
+            identity_and_change: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            // Stable Rust 在 Windows 没有文件 ID 与 change time；创建时间提供额外线索，不是字节凭证。
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+}
+
 struct Entry {
     rel: String,
     path: PathBuf,
-    size: u64,
-    modified: SystemTime,
+    version: FileVersion,
 }
 
 impl FolderCache {
-    fn get(&self, path: &Path, size: u64, modified: SystemTime) -> Known {
+    fn get(&self, path: &Path, version: FileVersion) -> Known {
         let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         map.get(path)
-            .filter(|k| k.size == size && k.modified == modified)
+            .filter(|k| k.version == version)
             .cloned()
             .unwrap_or(Known {
-                size,
-                modified,
+                version,
                 recognition: None,
                 digest: None,
             })
@@ -109,11 +134,10 @@ impl FolderCache {
     fn known(
         &self,
         path: &Path,
-        size: u64,
-        modified: SystemTime,
+        version: FileVersion,
         want_digest: bool,
     ) -> Result<Option<(Recognition, Option<String>)>> {
-        let mut known = self.get(path, size, modified);
+        let mut known = self.get(path, version);
         let mut fresh = false;
         let recognition = match known.recognition.take() {
             Some(r) => r,
@@ -142,8 +166,8 @@ impl FolderCache {
     }
 
     /// 文件内容的摘要。
-    fn digest(&self, path: &Path, size: u64, modified: SystemTime) -> Result<String> {
-        let mut known = self.get(path, size, modified);
+    fn digest(&self, path: &Path, version: FileVersion) -> Result<String> {
+        let mut known = self.get(path, version);
         if let Some(d) = &known.digest {
             return Ok(d.clone());
         }
@@ -166,19 +190,18 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
     let want_digest = !snapshot.revisions.is_empty();
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (recognition, digest) =
-            match cache.known(&entry.path, entry.size, entry.modified, want_digest) {
-                Ok(Some(known)) => known,
-                Ok(None) => continue,
-                // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
-                Err(_) => (
-                    Recognition {
-                        roles: Vec::new(),
-                        zip: false,
-                    },
-                    None,
-                ),
-            };
+        let (recognition, digest) = match cache.known(&entry.path, entry.version, want_digest) {
+            Ok(Some(known)) => known,
+            Ok(None) => continue,
+            // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
+            Err(_) => (
+                Recognition {
+                    roles: Vec::new(),
+                    zip: false,
+                },
+                None,
+            ),
+        };
         let mut recognized = recognition.roles;
         if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
             recognized.push(FileRole::Revision);
@@ -190,15 +213,15 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             .filter(|(path, _)| {
                 snapshot.role_fingerprints.get(path).is_none_or(|expected| {
                     cache
-                        .digest(&entry.path, entry.size, entry.modified)
+                        .digest(&entry.path, entry.version)
                         .is_ok_and(|actual| actual == *expected)
                 })
             })
             .map(|(_, role)| *role);
         files.push(FolderFile {
             path: entry.rel,
-            size: u32::try_from(entry.size).unwrap_or(u32::MAX),
-            modified: rfc3339(entry.modified)?,
+            size: u32::try_from(entry.version.size).unwrap_or(u32::MAX),
+            modified: rfc3339(entry.version.modified)?,
             recognized,
             assigned,
             source: None,
@@ -332,8 +355,7 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
                 out.push(Entry {
                     rel: child,
                     path: entry.path(),
-                    size: meta.len(),
-                    modified,
+                    version: FileVersion::from_metadata(&meta, modified),
                 });
             }
         }
@@ -425,7 +447,7 @@ fn source_state(
         return Ok(Some(SourceState::Changed));
     }
     let modified = meta.modified().map_err(io_at(&path))?;
-    let same = cache.digest(&path, meta.len(), modified)? == stored.sha256;
+    let same = cache.digest(&path, FileVersion::from_metadata(&meta, modified))? == stored.sha256;
     Ok(Some(if same {
         SourceState::Current
     } else {

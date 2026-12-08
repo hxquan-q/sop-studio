@@ -762,6 +762,124 @@ async fn folder_roles_follow_same_bytes_but_not_a_same_named_replacement() -> Te
     Ok(())
 }
 
+#[cfg(unix)]
+async fn assert_folder_refreshes_after_preserved_mtime(replace: bool) -> TestResult {
+    let (dir, app) = app()?;
+    let folder = dir.path().join("恢复的项目资料");
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let endpoint = format!("/api/projects/{id}/folder");
+    let path = folder.join("route.csv");
+    fs::write(&path, ROUTE)?;
+    let before = fs::metadata(&path)?;
+    let mtime = before.modified()?;
+    let initial = send(
+        &app,
+        put_json(
+            &format!("{endpoint}/roles"),
+            &json!({"path":"route.csv","role":"route"}),
+        )?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(initial["files"][0]["recognized"], json!(["route"]));
+    assert_eq!(initial["files"][0]["assigned"], "route");
+
+    // 同步/恢复工具可能保留修改时间。准备相同字节长度的内容，但已不是工艺路线。
+    let target = if replace {
+        folder.join(".restored-route.csv")
+    } else {
+        path.clone()
+    };
+    let junk = vec![b'x'; ROUTE.len()];
+    // 分开状态更新时间，使原地写测试在分辨率较粗的本地系统上也不会同一时刻发生。
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fs::write(&target, junk)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target)?
+        .set_modified(mtime)?;
+    if replace {
+        fs::rename(target, &path)?;
+    }
+    let restored = fs::metadata(&path)?;
+    assert_eq!(restored.len(), before.len());
+    assert_eq!(restored.modified()?, mtime);
+    let updated = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        updated["files"][0]["recognized"],
+        json!([]),
+        "仍在用旧识别结果：{updated}"
+    );
+    assert!(
+        updated["files"][0].get("assigned").is_none(),
+        "仍在用旧内容摘要：{updated}"
+    );
+    assert_eq!(
+        updated["import"]["missing"],
+        json!(["route", "bom", "step"]),
+        "{updated}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_atomic_replacement_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_in_place_restore_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_reports_archived_source_changed_after_preserved_mtime() -> TestResult {
+    let (dir, app) = app()?;
+    let folder = stocked(dir.path(), "已导入的资料")?;
+    let (id, imported) = open_and_import(&app, &folder).await?;
+    let path = folder.join("路线.csv");
+    let initial = fs::metadata(&path)?;
+    let mtime = initial.modified()?;
+    let file_status = |state: Value| -> Value {
+        state["files"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|file| file["path"] == "路线.csv"))
+            .map(|file| file["source"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(file_status(imported), "current");
+    let replacement = folder.join(".restored-route.csv");
+    fs::write(&replacement, ROUTE.replace("装配支架", "装配底座"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(mtime)?;
+    fs::rename(replacement, &path)?;
+    assert_eq!(fs::metadata(&path)?.len(), initial.len());
+    assert_eq!(fs::metadata(&path)?.modified()?, mtime);
+    let updated = send(&app, get(&format!("/api/projects/{id}/folder"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        updated["import"]["changed"],
+        json!(["路线.csv"]),
+        "{updated}"
+    );
+    assert_eq!(file_status(updated), "changed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn folder_project_imports_once_its_files_are_in() -> TestResult {
     let (dir, app) = app()?;
