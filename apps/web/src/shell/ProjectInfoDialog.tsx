@@ -9,11 +9,12 @@ import { errorText, updateProject } from "../lib/api";
 import type { Project } from "../model/Project";
 
 /** 改项目名称、型号和版本；名称和型号会写进各工序页页眉。打开时才挂上，表单取那一刻的值。 */
-export function ProjectInfoDialog({ project, open, onOpenChange, onSaved }: {
+export function ProjectInfoDialog({ project, open, onOpenChange, onSaved, returnFocusTo }: {
   project: Project;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
+  returnFocusTo?: HTMLButtonElement | null;
 }) {
   const [values, setValues] = useState({ name: project.name, model: project.model, revision: project.revision });
   const [error, setError] = useState("");
@@ -49,7 +50,12 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved }: {
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md" onCloseAutoFocus={(event) => {
+        if (!returnFocusTo?.isConnected || returnFocusTo.closest("[inert]")) return;
+        if (document.activeElement !== document.body && document.activeElement !== returnFocusTo) return;
+        event.preventDefault();
+        returnFocusTo.focus();
+      }}>
         <form onSubmit={(e) => void submit(e)} className="grid gap-4">
           <DialogHeader className="flex-row items-start gap-3 pr-6">
             <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary-soft text-primary">

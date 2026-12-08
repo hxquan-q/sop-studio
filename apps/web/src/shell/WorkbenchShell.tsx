@@ -30,7 +30,7 @@ export type WorkbenchProject = {
   folderStatusUnknown?: boolean;
   onSelectProject?: (projectId: string) => void;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
   onOpenProject: (projectId: string) => void;
 };
 
