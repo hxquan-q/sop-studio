@@ -50,14 +50,14 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved, return
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-md" onCloseAutoFocus={(event) => {
+      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-md" onCloseAutoFocus={(event) => {
         if (!returnFocusTo?.isConnected || returnFocusTo.closest("[inert]")) return;
         if (document.activeElement !== document.body && document.activeElement !== returnFocusTo) return;
         event.preventDefault();
         returnFocusTo.focus();
       }}>
-        <form onSubmit={(e) => void submit(e)} className="grid gap-4">
-          <DialogHeader className="flex-row items-start gap-3 pr-6">
+        <form onSubmit={(e) => void submit(e)} className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col">
+          <DialogHeader className="shrink-0 flex-row items-start gap-3 px-4 pt-4 pr-12 pb-2.5">
             <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary-soft text-primary">
               <FolderKanban aria-hidden="true" className="size-4" />
             </div>
@@ -66,15 +66,20 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved, return
               <DialogDescription>名称与型号会写入工序页页眉。修改项目信息不会移动原件。</DialogDescription>
             </div>
           </DialogHeader>
-          <FieldGroup className="gap-3">
-            {field("name", "名称")}
-            <div className="grid gap-3 min-[360px]:grid-cols-2">
-              {field("model", "型号", true)}
-              {field("revision", "版本", true)}
-            </div>
-          </FieldGroup>
-          {error && <p role="alert" className="text-sm break-all text-destructive">{error}</p>}
-          <DialogFooter className="flex-row justify-end bg-muted/40">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-1 pb-4">
+            {error && <p role="alert" tabIndex={0}
+              className="mb-3 rounded-md bg-destructive-soft p-2.5 text-sm text-destructive wrap-anywhere focus-visible:outline-2 focus-visible:outline-ring">
+              {error}
+            </p>}
+            <FieldGroup className="gap-3">
+              {field("name", "名称")}
+              <div className="grid gap-3 min-[360px]:grid-cols-2">
+                {field("model", "型号", true)}
+                {field("revision", "版本", true)}
+              </div>
+            </FieldGroup>
+          </div>
+          <DialogFooter className="m-0 shrink-0 flex-row justify-end bg-muted/40 px-4 py-3">
             <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button>
             <Button type="submit" disabled={busy || !values.name.trim()}>{busy && <Spinner />}保存</Button>
           </DialogFooter>
