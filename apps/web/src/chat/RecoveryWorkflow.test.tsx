@@ -28,6 +28,7 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
   const convo = { id: "c1", projectId: owner, title: "停止与恢复", mode: "dispatch", model, createdAt: now, updatedAt: now };
   let send!: (body: EventBody | { turnId: string; body: EventBody }) => void;
   let sequence = 0;
+  let disconnect: () => void = () => {};
   let finishStop: (response: Response) => void = () => {};
   let finishCancel: (response: Response) => void = () => {};
   const mock = vi.fn(async (url: string, init?: RequestInit) => {
@@ -52,8 +53,13 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
   });
   vi.stubGlobal("fetch", mock);
   vi.stubGlobal("EventSource", class {
+    static CLOSED = 2;
+    readyState = 1;
+    onerror?: () => void;
+    onopen?: () => void;
     onmessage?: (event: { data: string }) => void;
     constructor() {
+      disconnect = () => { this.readyState = 0; this.onerror?.(); };
       send = (part) => {
         const event: ChatEvent = { seq: ++sequence, conversationId: "c1", at: now, actor: {kind:"agent",model},
           turnId: "turnId" in part ? part.turnId : "t1", body: "body" in part ? part.body : part };
@@ -69,6 +75,7 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
       return mock.mock.calls.filter(([url, init]) => (!path || url === path) && ["POST", "DELETE"].includes(init?.method ?? ""));
     },
     emit(part: EventBody | { turnId: string; body: EventBody }) { act(() => send(part)); },
+    disconnect() { act(disconnect); },
     stop(response = Response.json(null)) { finishStop(response); },
     cancel(response = Response.json(null)) { finishCancel(response); },
   };
@@ -177,4 +184,56 @@ it("停止请求失败只出现通用提示，必须由工程师再次选择停�
   expect(f.writes(path)).toHaveLength(2);
   await act(async () => f.stop());
   expect(await screen.findByText("停止请求已受理，等待本轮结束")).toBeVisible();
+});
+
+const renderCall: EventBody = { kind: "toolCall", callId: "request-image", tool: "render", title: "生成局部图", input: "private-cad-input" };
+const renderReceipt: EventBody & { renderJobId: string } = {
+  kind: "toolResult", callId: "request-image", outcome: { kind: "ok" }, pages: [], output: "private-tool-output", renderJobId: "render-123",
+};
+const completedTurn: EventBody = { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 };
+
+it("出图入队不是完成，失败后只从同一轮把请求取回为草稿", async () => {
+  const f = fixture([start, renderCall, renderReceipt]);
+  const trace = await screen.findByRole("group", { name: "工具调用" });
+  expect(within(trace).getByText("提交出图请求")).toBeVisible();
+  expect(within(trace).getByText("出图结果未返回")).toBeVisible();
+  expect(within(trace).queryByText("出图完成")).toBeNull();
+  f.emit({ ...runningJob, done: 1, total: 3 });
+  expect(await within(trace).findByText("出图中")).toBeVisible();
+  expect(within(trace).getByText("已报告 1/3")).toBeVisible();
+  f.emit({ ...runningJob, done: 2, total: 3, state: { kind: "failed", message: "private-job-path" } });
+  f.emit(completedTurn);
+  expect(await within(trace).findByText("出图失败")).toBeVisible();
+  const retry = await screen.findByRole("button", { name: "编辑此轮请求" });
+  fireEvent.click(retry);
+  expect(message()).toHaveValue(request.text);
+  expect(message()).toHaveFocus();
+  expect(f.writes()).toHaveLength(0);
+  expect(screen.queryByText(/private-cad-input|private-tool-output|private-job-path/)).toBeNull();
+  f.emit(runningJob);
+  expect(within(trace).getByText("出图失败")).toBeVisible();
+});
+
+it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无法证明的进度", async () => {
+  const oldResult: EventBody = { kind: "toolResult", callId: "request-image", outcome: { kind: "ok" }, pages: [], output: '{"jobId":"render-123"}' };
+  const f = fixture([start, renderCall, oldResult, completedTurn, otherTurn("t2", start),
+    otherTurn("t2", { ...runningJob, done: 8, total: 2 }), otherTurn("t2", renderCall),
+    otherTurn("t2", { kind: "toolCall", callId: "reader", tool: "bom", title: "读取用料", input: "" }), otherTurn("t2", renderReceipt)]);
+  const [oldTrace, newTrace] = await screen.findAllByRole("group", { name: "工具调用" });
+  expect(within(oldTrace!).getByText("调用完成")).toBeVisible();
+  expect(within(oldTrace!).queryByText("出图完成")).toBeNull();
+  expect(within(oldTrace!).queryByText("提交出图请求")).toBeNull();
+  expect(within(newTrace!).getByText("出图中")).toBeVisible();
+  expect(within(newTrace!).getByText("工具调用 2 次")).toBeVisible();
+  expect(within(newTrace!).queryByText(/8\/2/)).toBeNull();
+
+  f.emit(otherTurn("wrong-turn", { ...runningJob, done: 2, total: 2, state: { kind: "completed" } }));
+  expect(within(newTrace!).getByText("出图中")).toBeVisible();
+  f.emit(otherTurn("t2", { ...runningJob, done: 1, total: 2 }));
+  expect(await within(newTrace!).findByText("已报告 1/2")).toBeVisible();
+  f.disconnect();
+  expect(await within(newTrace!).findByText("出图状态未同步")).toBeVisible();
+  expect(within(newTrace!).getByText("上次 1/2")).toBeVisible();
+  expect(within(newTrace!).getByText("调用未同步")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "编辑此轮请求" })).toBeNull();
 });

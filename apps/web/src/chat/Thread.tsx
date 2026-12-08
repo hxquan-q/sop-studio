@@ -27,6 +27,7 @@ import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
+import { measuredProgress, renderEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, describeArtifact } from "./ArtifactCard";
 import { changedPages, type Block, type Replay, type TurnView } from "./replay";
@@ -72,6 +73,9 @@ export function Thread({ ctx }: { ctx: ThreadContext }) {
 function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const live = ctx.feedAvailable && ctx.state.running?.id === turn.id && !ctx.state.stalled;
   const groups = turnGroups(turn);
+  const recoverTool = turn.outcome?.kind === "completed" && ctx.canRecover && turn.message.text.trim() && turn.parts.some((block) =>
+    block.kind === "tools" && block.calls.some((call) => !call.outcome || call.outcome.kind !== "ok" ||
+      renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.needsReview));
   const tail = groups.length - 1;
   const firstAgent = groups.findIndex((group) => group.kind === "agent");
 
@@ -110,6 +114,10 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                 </Trace>}
                 {isTail && turn.outcome && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
                 {isTail && turn.outcome && turn.outcome.kind !== "completed" && <TurnRecovery turn={turn} ctx={ctx} />}
+                {isTail && recoverTool && <div role="group" aria-label="未完成的工具操作" className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-2">
+                  <span className="text-xs text-muted-foreground">有工具未完成或结果未确认</span>
+                  <Button type="button" size="xs" variant="outline" onClick={() => ctx.restoreRequest(turn.message)}>编辑此轮请求</Button>
+                </div>}
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap px-0 font-normal wrap-anywhere">{turnFooter(turn)}</MessageFooter>}
               </MessageContent>
             </Message>
@@ -172,11 +180,12 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
     else groups.push({ key: block.key, kind, blocks: [block] });
   }
 
+  const phase: ToolPhase = live ? "live" : ctx.state.running?.id !== turn.id ? "settled" : ctx.feedAvailable ? "paused" : "unsynced";
   function renderBlock(block: Block) {
     const last = isTail && blocks.at(-1) === block;
     const anchor = blockAnchorId(turn.id, block.key);
     if (block.kind === "ask") return <BlockView key={block.key} block={block} ctx={ctx} live={live} last={last} turn={turn} />;
-    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} live={live} anchor={anchor} />;
+    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} phase={phase} jobs={ctx.state.jobs} connected={ctx.feedAvailable} anchor={anchor} />;
     return (
       <div key={block.key} id={anchor} tabIndex={-1} className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
         <BlockView block={block} ctx={ctx} live={live} last={last} turn={turn} />
@@ -211,7 +220,7 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
   });
 }
 
-function BlockView({ block, ctx, live, last, turn }: {
+function BlockView({ block, ctx, live, last, turn, toolPhase }: {
   block: Block;
   ctx: ThreadContext;
   /** 这段所属的一轮或子 Agent 还在跑。 */
@@ -219,6 +228,7 @@ function BlockView({ block, ctx, live, last, turn }: {
   /** 是本轮最后一段，写着的回复带光标。 */
   last: boolean;
   turn?: TurnView;
+  toolPhase?: ToolPhase;
 }) {
   switch (block.kind) {
     case "thought":
@@ -242,7 +252,7 @@ function BlockView({ block, ctx, live, last, turn }: {
     case "reply":
       return <Markdown streaming={live && last}>{block.text}</Markdown>;
     case "tools":
-      return <ToolTrace calls={block.calls} live={live} />;
+      return <ToolTrace calls={block.calls} phase={toolPhase ?? (live ? "live" : "settled")} jobs={ctx.state.jobs} connected={ctx.feedAvailable} />;
     case "agents":
       return <Agents ids={block.ids} ctx={ctx} />;
     case "job":
@@ -314,7 +324,8 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
               <div className="flex flex-col gap-3 border-t px-3 py-3">
                 <p className="text-xs whitespace-pre-wrap text-muted-foreground">{info.brief}</p>
                 {blocks.map((block, i) => (
-                  <BlockView key={block.key} block={block} ctx={ctx} live={running} last={i === blocks.length - 1} />
+                  <BlockView key={block.key} block={block} ctx={ctx} live={running} last={i === blocks.length - 1}
+                    toolPhase={info.state.kind === "running" && !ctx.feedAvailable ? "unsynced" : undefined} />
                 ))}
                 {info.state.kind === "completed" && !hasReply && info.state.summary && <Markdown>{info.state.summary}</Markdown>}
               </div>
@@ -342,8 +353,7 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   }, [job?.state.kind]);
 
   if (!job) return null;
-  const hasCount = Number.isFinite(job.total) && job.total > 0;
-  const percent = hasCount ? Math.min(100, Math.max(0, (job.done / job.total) * 100)) : undefined;
+  const progress = measuredProgress(job);
   const render = jobId.startsWith("render-");
   const canCancel = running && (render || jobId.startsWith("import-"));
   const flag = job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
@@ -370,9 +380,9 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
           </Button>
         )}
       </div>
-      {running && percent !== undefined && <div className="flex items-center gap-2 pl-6">
-        <Progress value={percent} aria-label={job.title} className="min-w-0 flex-1" />
-        <span className="text-xs text-muted-foreground tabular-nums">{job.done} / {job.total}</span>
+      {running && progress && <div className="flex items-center gap-2 pl-6">
+        <Progress value={progress.percent} aria-label={job.title} className="min-w-0 flex-1" />
+        <span className="text-xs text-muted-foreground tabular-nums">{progress.done} / {progress.total}</span>
       </div>}
       {phase === "rejected" && <p className="pl-6 text-xs text-destructive wrap-anywhere" role="alert">未收到取消请求确认。请核对作业状态后再试。</p>}
       {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">

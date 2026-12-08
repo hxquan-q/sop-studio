@@ -16,6 +16,9 @@ import type { UserMessage } from "../model/UserMessage";
 
 export type ToolCall = {
   callId: string;
+  conversationId: string;
+  turnId?: string;
+  renderJobId?: string;
   tool: string;
   title: string;
   startedAt: string;
@@ -63,7 +66,7 @@ export type TurnView = {
 };
 
 export type AgentView = { info: SubAgentInfo; blocks: Block[] };
-export type JobView = { title: string; done: number; total: number; state: JobState };
+export type JobView = { conversationId: string; turnId?: string; title: string; done: number; total: number; state: JobState };
 export type AskView = { prompt: string; options: AskOption[]; turnId?: string; answer?: AnswerChoice };
 
 /** 不属于哪一轮的事件，如应用重启后补记的错误。 */
@@ -89,7 +92,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
   const items: Item[] = [];
   const turns = new Map<string, TurnView>();
   const agents: Record<string, AgentView> = {};
-  const jobs: Record<string, JobView> = {};
+  const jobs: Record<string, JobView> = Object.create(null);
   const asks: Record<string, AskView> = {};
   const tasks = new Map<string, LedgerTask>();
   const calls = new Map<string, ToolCall>();
@@ -150,7 +153,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
         else push({ kind: "reply", key, text: body.text });
         break;
       case "toolCall": {
-        const call: ToolCall = { callId: body.callId, tool: body.tool, title: body.title, startedAt: event.at };
+        const call: ToolCall = { callId: body.callId, conversationId: event.conversationId, turnId: event.turnId,
+          tool: body.tool, title: body.title, startedAt: event.at };
         calls.set(callKey(body.callId, owner), call);
         if (last?.kind === "tools") last.calls.push(call);
         else push({ kind: "tools", key, calls: [call] });
@@ -163,6 +167,11 @@ export function replay(events: readonly ChatEvent[]): Replay {
           call.outcome = body.outcome;
           call.finishedAt = event.at;
           call.pages = body.pages;
+          // 旧服务没有结构化出图回执；不读取 output 来猜作业身份。
+          if (call.tool === "render" && body.outcome.kind === "ok" && "renderJobId" in body &&
+              typeof body.renderJobId === "string" && /^render-[a-zA-Z0-9_-]{1,100}$/.test(body.renderJobId)) {
+            call.renderJobId = body.renderJobId;
+          }
           if (turn && actor.kind === "agent" && call.tool === "generate" && body.outcome.kind === "ok" && body.workbook) {
             push({ kind: "artifact", key, conversationId: event.conversationId, artifact: { kind: "workbook", workbook: body.workbook } });
           }
@@ -170,8 +179,10 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       }
       case "job": {
-        const known = body.jobId in jobs;
-        jobs[body.jobId] = { title: body.title, done: body.done, total: body.total, state: body.state };
+        const known = jobs[body.jobId];
+        if (known && (known.conversationId !== event.conversationId || known.turnId !== event.turnId || known.state.kind !== "running")) break;
+        jobs[body.jobId] = { conversationId: event.conversationId, turnId: event.turnId,
+          title: body.title, done: body.done, total: body.total, state: body.state };
         if (!known) push({ kind: "job", key, jobId: body.jobId });
         break;
       }
