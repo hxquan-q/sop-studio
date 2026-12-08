@@ -95,3 +95,49 @@ it("项目没绑定文件夹时打开资料，不把旧工序页当作导入就�
   fireEvent.click(await screen.findByRole("button", { name: "查看资料并绑定文件夹" }));
   expect(navigate).toHaveBeenCalledWith({ page: "project" });
 });
+
+function renderForeignEmpty(onOpenProject?: (id: string) => void, knownOwner = true) {
+  localStorage.setItem("sop-studio.conversation", "empty-chat");
+  vi.stubGlobal("EventSource", class { close() {} });
+  const fetch = vi.fn(async (url: string, _init?: RequestInit) => url === "/api/conversations/empty-chat"
+    ? Response.json({ conversation: {
+      id: "empty-chat", projectId: "owner", title: "已保存的空对话",
+      mode: "ask", model: { providerId: "local", model: "model" },
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    }, turns: [], tasks: [] })
+    : Response.json([]));
+  vi.stubGlobal("fetch", fetch);
+  const navigate = vi.fn();
+  render(<TooltipProvider>
+    <ChatPanel ws={ws} folder={existingSources} visible settings={settings} projectNames={new Map(knownOwner ? [["owner", "所属工程"]] : [])}
+      onNavigate={navigate} onOpenProject={onOpenProject} />
+  </TooltipProvider>);
+  return { fetch, navigate };
+}
+
+it("另一个项目的空对话只定位它自己的项目，不显示当前画布或不可用附件动作", async () => {
+  const owner = vi.fn();
+  const { fetch, navigate } = renderForeignEmpty(owner);
+  const action = await screen.findByRole("button", { name: "打开所属项目" });
+  expect(screen.getByText("归属项目：所属工程")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /查看项目资料|抽取版式/ })).not.toBeInTheDocument();
+  fireEvent.click(action);
+  expect(owner).toHaveBeenCalledExactlyOnceWith("owner");
+  expect(navigate).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+});
+
+it("没有所属项目导航能力时只标识归属，不画一个无效按钮", async () => {
+  renderForeignEmpty();
+  expect(await screen.findByText("归属项目：所属工程")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "打开所属项目" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /查看项目资料|抽取版式/ })).not.toBeInTheDocument();
+});
+
+it("未列出该对话的归属项目时不提供打不开的入口", async () => {
+  const owner = vi.fn();
+  renderForeignEmpty(owner, false);
+  expect(await screen.findByText("归属项目暂不可用")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "打开所属项目" })).not.toBeInTheDocument();
+  expect(owner).not.toHaveBeenCalled();
+});
