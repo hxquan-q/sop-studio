@@ -1,5 +1,5 @@
 import { Button, EmptyState, IconButton, Spinner, Tabs } from "@raystack/apsara";
-import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, OctagonAlert, Star } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
@@ -16,6 +16,7 @@ import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
 import { navigate, routeHref } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
+import { CommentSection, usePageComments } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
 import { ChangeSection, FindingSection, Inspector, PageSection } from "./Inspector";
@@ -132,6 +133,7 @@ function PageWorkspace({
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
   const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
   const proposals = usePageProposals(drafts, page.id);
+  const comments = usePageComments(drafts?.projectId, page.id);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setSelected(null);
@@ -172,6 +174,11 @@ function PageWorkspace({
     content: <div className="inspector">{proposalSection}</div> });
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
     content: <div className="inspector"><FindingSection findings={findings} onSelect={setSelected} /></div> });
+  const commentSection = drafts ? <div className="inspector">
+    <CommentSection projectId={drafts.projectId} pageId={page.id} slots={slots} selected={selected} comments={comments} />
+  </div> : null;
+  if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: comments.open || undefined,
+    content: commentSection });
   rail.push({ label: "页面", icon: Info,
     content: <>{pageActions}<div className="inspector"><PageSection page={page} cells={cells} /></div></> });
 
@@ -193,6 +200,7 @@ function PageWorkspace({
             {pageActions}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
               onSelect={setSelected} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} />
+            {commentSection}
           </>
         )}
       </aside>

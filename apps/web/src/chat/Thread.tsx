@@ -476,7 +476,7 @@ function ErrorCard({ block, ctx, turn }: { block: Extract<Block, { kind: "error"
 
 // 本轮改动
 
-function actorName(actor: Actor) {
+export function actorName(actor: Actor) {
   switch (actor.kind) {
     case "engineer":
       return actor.name || "工程师";
