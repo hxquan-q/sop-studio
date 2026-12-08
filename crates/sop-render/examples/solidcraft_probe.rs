@@ -1,8 +1,9 @@
 //! SolidCraft 升版实测探针。一次跑完：CLI 读实例树、MCP 打开、拾取、与应用相同的出图和候选命令，
-//! 结果和 summary.md 写进仓库外的 `--out` 目录。
+//! 结果和 summary.md 写进 Git 仓库外的 `--out` 目录。summary.md 和 probe.json 只写结论、错误类别和
+//! 实例 ID，报错原文另存 raw-errors.json。
 //!
 //! cargo run -p sop-render --example solidcraft_probe -- --solidcraft <exe> --step <file.step>
-//!     --out <目录> [--focus 2/6] [--baseline <上一版的实例树 JSON>]
+//!     --out <目录> --baseline <上一版 CLI 读出的实例树 JSON> [--focus 2/6]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sop_ingest::{Occurrence, SolidCraft, SolidCraftStep, file_sha256, read_occurrences};
 use sop_model::{Callout, Rect, Side, ViewPurpose, ViewSource};
-use sop_render::{FocusTarget, RenderedView, Renderer, ViewRequest};
+use sop_render::{FocusTarget, RenderError, RenderedView, Renderer, ViewRequest};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
@@ -58,19 +59,20 @@ const REF_OVERVIEW: &str = "11.8 s（只算截图）";
 
 fn main() -> Res<()> {
     let args = Args::parse()?;
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .ok_or("找不到仓库根目录")?;
     let out = std::path::absolute(&args.out)?;
-    if inside(&out, repo) {
-        return Err("--out 要放在仓库外：结果里有真实零件名".into());
+    if let Some(repo) = git_ancestor(&out)? {
+        return Err(format!(
+            "--out 不能放在 Git 仓库或工作树里（{}）：结果里有真实零件名",
+            repo.display()
+        )
+        .into());
     }
     fs::create_dir_all(&out)?;
     let mut probe = Probe::new(out);
     let result = run(&args, &mut probe);
     if let Err(e) = &result {
-        probe.fact("中止", e.to_string());
+        let reason = probe.error("中止", error_kind(e.as_ref()), e.to_string());
+        probe.fact("中止", reason);
     }
     probe.save()?;
     println!("{}", probe.out.join("summary.md").display());
@@ -82,7 +84,7 @@ struct Args {
     step: PathBuf,
     out: PathBuf,
     focus: Option<String>,
-    baseline: Option<PathBuf>,
+    baseline: PathBuf,
 }
 
 impl Args {
@@ -108,20 +110,24 @@ impl Args {
             step: path("--step")?,
             out: path("--out")?,
             focus: given.get("--focus").cloned(),
-            baseline: given.get("--baseline").map(PathBuf::from),
+            baseline: path("--baseline")?,
         })
     }
 }
 
-/// 一个装配实例：路径、包围盒和世界坐标下的实体名。
+/// 一个装配实例：路径、包围盒和世界坐标下的实体名，以及属性里量不出的实体数和警告数。
 #[derive(Clone)]
 struct Part {
     path: Vec<u64>,
     bounds: Bounds,
     bodies: Vec<String>,
+    unmeasured: usize,
+    warnings: usize,
 }
 
 fn run(args: &Args, probe: &mut Probe) -> Res<()> {
+    // 先读基线，读不了就不必花几十分钟冷读整机。
+    let baseline = read_occurrences(&fs::read(&args.baseline)?)?;
     let size = fs::metadata(&args.step)?.len();
     let sha = file_sha256(&args.step)?;
     probe.fact(
@@ -135,47 +141,42 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
 
     // CLI：应用导入时读实例树的同一条路径，缓存放在新建的空目录里，保证是冷读。
     let cli = SolidCraft::new(&args.exe);
-    probe.fact(
-        "CLI 版本",
-        cli.version().unwrap_or_else(|e| format!("读取失败：{e}")),
-    );
+    let version = match cli.version() {
+        Ok(version) => version,
+        Err(e) => probe.error("CLI 版本", "CLI 调用失败", e.to_string()),
+    };
+    probe.fact("CLI 版本", version);
     let mut occurrences = Vec::new();
     {
         let cache = tempfile::Builder::new()
             .prefix("cli-cache-")
             .tempdir_in(&probe.out)?;
+        let label = "CLI run component.list（含 STEP 摘要）";
         let started = Instant::now();
         match cli.assembly(&args.step, cache.path()) {
             Ok(bytes) => {
-                probe.timing(
-                    "CLI run component.list（含 STEP 摘要）",
-                    REF_CLI,
-                    Ok(secs(started)),
-                    "",
-                );
+                probe.timing(label, REF_CLI, Ok(secs(started)), "");
                 fs::write(probe.out.join("cli-component-list.json"), &bytes)?;
                 match read_occurrences(&bytes) {
                     Ok(list) => occurrences = list,
-                    Err(e) => probe.check("CLI 实例树可读", Some(false), e.to_string()),
+                    Err(e) => {
+                        let reason = probe.error("CLI 实例树可读", "实例树无法解析", e.to_string());
+                        probe.check("CLI 实例树可读", Some(false), reason);
+                    }
                 }
             }
-            Err(e) => probe.timing(
-                "CLI run component.list（含 STEP 摘要）",
-                REF_CLI,
-                Err(e.to_string()),
-                "",
-            ),
+            Err(e) => {
+                let reason = probe.error(label, "CLI 调用失败", e.to_string());
+                probe.timing(label, REF_CLI, Err(reason), "");
+            }
         }
     }
-    if let Some(baseline) = &args.baseline {
-        let old = read_occurrences(&fs::read(baseline)?)?;
-        let (same, detail) = compare(&old, &occurrences);
-        probe.check(
-            "实例树与 --baseline 一致（实例 ID、名称路径、组件名）",
-            Some(same),
-            detail,
-        );
-    }
+    let (same, detail) = compare(&baseline, &occurrences);
+    probe.check(
+        "实例树与 --baseline 一致（实例 ID、名称路径、组件名）",
+        Some(same),
+        detail,
+    );
     probe.save()?;
 
     let prepared = SolidCraftStep::prepare(&args.step)?;
@@ -183,8 +184,9 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
     let mut renderer = match Renderer::open(&args.exe, prepared.as_path(), &probe.out) {
         Ok(renderer) => renderer,
         Err(e) => {
-            probe.timing("MCP open", REF_OPEN, Err(e.to_string()), "");
-            return Err(e.into());
+            let reason = probe.error("MCP open", kind(&e), e.to_string());
+            probe.timing("MCP open", REF_OPEN, Err(reason), "");
+            return Err("MCP 打开模型失败".into());
         }
     };
     let r = &mut renderer;
@@ -213,10 +215,17 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
                     let (same, detail) = compare(&occurrences, &list);
                     probe.check("MCP 实例树与 CLI 一致", Some(same), detail);
                 }
-                Err(e) => probe.check("MCP 实例树与 CLI 一致", Some(false), e.to_string()),
+                Err(e) => {
+                    let reason =
+                        probe.error("MCP 实例树与 CLI 一致", "实例树无法解析", e.to_string());
+                    probe.check("MCP 实例树与 CLI 一致", Some(false), reason);
+                }
             }
         }
-        Err(e) => probe.timing("MCP component.list", "—", Err(e), ""),
+        Err(e) => {
+            let reason = probe.error("MCP component.list", kind(&e), e.to_string());
+            probe.timing("MCP component.list", "—", Err(reason), "");
+        }
     }
     let depth = occurrences.iter().map(depth).max().unwrap_or(0);
     probe.fact("实例", format!("{} 个，最深 {depth} 层", occurrences.len()));
@@ -233,9 +242,11 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
     probe.fact(
         "焦点件",
         format!(
-            "{}（{chosen}），{} 个实体",
+            "{}（{chosen}），{} 个实体；unmeasured_bodies {} 个，warnings {} 条",
             join(&focus.path),
-            focus.bodies.len()
+            focus.bodies.len(),
+            focus.unmeasured,
+            focus.warnings
         ),
     );
 
@@ -248,14 +259,26 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
                 scanned.push((distance(part.bounds.center(), focus.bounds.center()), part));
             }
             Err(e) => {
-                probe.check(
-                    format!("occurrence.properties {}", join(&sibling)),
-                    Some(false),
-                    e.to_string(),
-                );
+                let label = format!("occurrence.properties {}", join(&sibling));
+                let reason = probe.error(&label, error_kind(e.as_ref()), e.to_string());
+                probe.check(label, Some(false), reason);
                 break;
             }
         }
+    }
+    if !scanned.is_empty() {
+        probe.fact(
+            "同级实例的 occurrence.properties",
+            format!(
+                "{} 个实例；unmeasured_bodies 共 {} 个，warnings 共 {} 条",
+                scanned.len(),
+                scanned
+                    .iter()
+                    .map(|(_, part)| part.unmeasured)
+                    .sum::<usize>(),
+                scanned.iter().map(|(_, part)| part.warnings).sum::<usize>()
+            ),
+        );
     }
     scanned.sort_by(|a, b| a.0.total_cmp(&b.0));
     let context: Vec<Part> = scanned
@@ -314,9 +337,13 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
                     );
                 }
             }
-            Err(e) => probe.timing(label, reference, Err(e), ""),
+            Err(e) => {
+                let reason = probe.error(label, kind(&e), e.to_string());
+                probe.timing(label, reference, Err(reason), "");
+            }
         }
     }
+    let label = "render.camera.fit 第一次";
     match command(
         r,
         "render.camera.fit",
@@ -324,10 +351,13 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
         STEP_TIMEOUT,
     ) {
         Ok((value, seconds)) => {
-            probe.timing("render.camera.fit 第一次", REF_FIT, Ok(seconds), "");
+            probe.timing(label, REF_FIT, Ok(seconds), "");
             probe.write("camera-fit.json", &value)?;
         }
-        Err(e) => probe.timing("render.camera.fit 第一次", REF_FIT, Err(e), ""),
+        Err(e) => {
+            let reason = probe.error(label, kind(&e), e.to_string());
+            probe.timing(label, REF_FIT, Err(reason), "");
+        }
     }
     probe.save()?;
 
@@ -363,20 +393,30 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
                     front_camera = camera_json(&view);
                 }
             }
-            Err(e) => probe.timing(format!("出图 {name}"), reference, Err(e.to_string()), ""),
+            Err(e) => {
+                let label = format!("出图 {name}");
+                let reason = probe.error(&label, kind(&e), e.to_string());
+                probe.timing(label, reference, Err(reason), "");
+            }
         }
         probe.save()?;
     }
     probe.check("出图后会话未中断", Some(!r.is_broken()), String::new());
 
     if let Err(e) = repeated_check(r, probe, &occurrences, &focus) {
-        probe.check("重复实例拾取各自命中", Some(false), e.to_string());
+        let label = "重复实例拾取各自命中";
+        let reason = probe.error(label, error_kind(e.as_ref()), e.to_string());
+        probe.check(label, Some(false), reason);
     }
     if let Err(e) = nested_check(r, probe, &occurrences) {
-        probe.check("三层嵌套实例", Some(false), e.to_string());
+        let label = "三层嵌套实例";
+        let reason = probe.error(label, error_kind(e.as_ref()), e.to_string());
+        probe.check(label, Some(false), reason);
     }
     if let Err(e) = geometry_facts(r, probe, &focus, &context, &occurrences) {
-        probe.check("几何事实", Some(false), e.to_string());
+        let label = "几何事实";
+        let reason = probe.error(label, error_kind(e.as_ref()), e.to_string());
+        probe.check(label, Some(false), reason);
     }
     candidates(r, probe, &focus, &context, front_camera, &occurrences)
 }
@@ -489,9 +529,13 @@ fn geometry_facts(
         .and_then(|v| v["faces"].as_array().cloned())
         .unwrap_or_default();
 
+    // 面级输出没有 point 或点落在轴线上的圆柱跳过，换下一个，凑够 CLASSIFIED_CYLINDERS 个样本为止。
     let mut samples = Vec::new();
-    let mut consistent = true;
-    for cylinder in merged.iter().take(CLASSIFIED_CYLINDERS) {
+    let mut skipped = 0;
+    for cylinder in &merged {
+        if samples.len() == CLASSIFIED_CYLINDERS {
+            break;
+        }
         let name = cylinder["names"][0].as_str();
         let face = faces
             .iter()
@@ -502,10 +546,7 @@ fn geometry_facts(
             cylinder["radius"].as_f64(),
             face.and_then(|f| vec3(&f["point"])),
         ) else {
-            samples.push(
-                json!({ "cylinder": cylinder, "skipped": "面级输出里找不到这个圆柱面的 point" }),
-            );
-            consistent = false;
+            skipped += 1;
             continue;
         };
         let offset: [f64; 3] = std::array::from_fn(|i| point[i] - origin[i]);
@@ -513,8 +554,7 @@ fn geometry_facts(
         let radial: [f64; 3] = std::array::from_fn(|i| offset[i] - along * axis[i]);
         let length = distance(radial, [0.0; 3]);
         if length <= 0.0 {
-            samples.push(json!({ "cylinder": cylinder, "skipped": "点落在轴线上" }));
-            consistent = false;
+            skipped += 1;
             continue;
         }
         let radial = radial.map(|v| v / length);
@@ -527,9 +567,11 @@ fn geometry_facts(
         let params = json!({ "body": body, "points": points, "face": name.map_or_else(|| json!(point), |n| json!(n)) });
         let started = Instant::now();
         let reply = command(r, "inspect.classify_points", params.clone(), STEP_TIMEOUT);
-        let result = match &reply {
-            Ok((value, _)) => value.clone(),
-            Err(e) => json!({ "error": e }),
+        let result = match reply {
+            Ok((value, _)) => value,
+            Err(e) => {
+                json!({ "error": probe.error("inspect.classify_points", kind(&e), e.to_string()) })
+            }
         };
         let classes: Vec<&str> = result["results"]
             .as_array()
@@ -548,7 +590,6 @@ fn geometry_facts(
             }
         });
         let agrees = expected.is_some_and(|e| classes == e);
-        consistent &= agrees;
         samples.push(json!({
             "cylinder": cylinder,
             "face": name,
@@ -576,12 +617,12 @@ fn geometry_facts(
                     .collect::<Vec<_>>()
                     .join("/")
             ),
-            None => s
-                .get("skipped")
-                .or_else(|| s["result"].get("error"))
-                .unwrap_or(&Value::Null)
-                .to_string(),
+            None => s["result"]["error"]
+                .as_str()
+                .unwrap_or("没有返回 results")
+                .to_owned(),
         })
+        .chain((skipped > 0).then(|| format!("跳过没有 point 或点在轴线上的圆柱 {skipped} 个")))
         .collect();
     let ran = samples.iter().any(|s| s["result"]["results"].is_array());
     probe.candidate(
@@ -590,10 +631,15 @@ fn geometry_facts(
         &summary.join("；"),
         "geom-classify-points.json",
     );
+    // 至少一个有效样本才判定；有样本时每个都要和法向一致。
+    let verdict = (!samples.is_empty()).then(|| samples.iter().all(|s| s["consistent"] == true));
     probe.check(
-        "classify_points：圆柱面上的点为 on 且带外法向，径向两侧一内一外并与法向一致",
-        Some(ran && consistent),
-        format!("测了 {} 个圆柱", samples.len()),
+        "classify_points：至少一个圆柱面样本，面上的点为 on 且带外法向，径向两侧一内一外并与法向一致",
+        verdict,
+        format!(
+            "有效样本 {} 个，跳过 {skipped} 个（面级输出没有 point 或点在轴线上）",
+            samples.len()
+        ),
     );
     probe.save()
 }
@@ -741,7 +787,10 @@ fn nested_check(r: &mut Renderer, probe: &mut Probe, occurrences: &[Occurrence])
             );
             record_render(probe, "nested-front", &request, &view, &path)?;
         }
-        Err(e) => probe.timing("出图 nested-front", "—", Err(e.to_string()), ""),
+        Err(e) => {
+            let reason = probe.error("出图 nested-front", kind(&e), e.to_string());
+            probe.timing("出图 nested-front", "—", Err(reason), "");
+        }
     }
     probe.save()
 }
@@ -808,13 +857,12 @@ fn candidates(
         STEP_TIMEOUT,
     );
     if let Err(e) = isolated {
-        probe.candidate(
-            "file.export_view_dxf",
-            "未跑",
-            &format!("隔离失败：{e}"),
-            "",
+        let reason = format!(
+            "隔离失败：{}",
+            probe.error("隔离焦点件和上下文件", kind(&e), e.to_string())
         );
-        probe.candidate("inspect.section", "未跑", &format!("隔离失败：{e}"), "");
+        probe.candidate("file.export_view_dxf", "未跑", &reason, "");
+        probe.candidate("inspect.section", "未跑", &reason, "");
     } else {
         let view = camera.clone().map_or_else(
             || json!({ "view": "iso" }),
@@ -838,7 +886,7 @@ fn candidates(
                     |r| command(r, "file.export_view_dxf", params, STEP_TIMEOUT),
                     |v| {
                         let bytes = fs::metadata(&dxf).map(|m| m.len()).unwrap_or(0);
-                        format!("local-front.dxf {bytes} B；stats {}", v["stats"])
+                        format!("local-front.dxf {bytes} B；stats {}", outline(&v["stats"]))
                     },
                 )?;
             }
@@ -858,7 +906,7 @@ fn candidates(
                     STEP_TIMEOUT,
                 )
             },
-            brief,
+            outline,
         )?;
         if section.is_some() {
             let mut shot = view;
@@ -872,10 +920,14 @@ fn candidates(
                     probe.fact("截图渲染器", value["renderer"].to_string());
                     probe.write("section-screenshot.json", &value)?;
                 }
-                Err(e) => probe.fact("剖切截图", format!("失败：{e}")),
+                Err(e) => {
+                    let reason = probe.error("剖切截图", kind(&e), e.to_string());
+                    probe.fact("剖切截图", format!("失败：{reason}"));
+                }
             }
             if let Err(e) = command(r, "inspect.section", json!({ "clear": true }), STEP_TIMEOUT) {
-                probe.fact("清除剖切", format!("失败：{e}"));
+                let reason = probe.error("清除剖切", kind(&e), e.to_string());
+                probe.fact("清除剖切", format!("失败：{reason}"));
             }
         }
         if let Err(e) = command(
@@ -884,69 +936,13 @@ fn candidates(
             json!({ "visible": true, "unisolate": true }),
             STEP_TIMEOUT,
         ) {
-            probe.fact("取消隔离", format!("失败：{e}"));
+            let reason = probe.error("取消隔离", kind(&e), e.to_string());
+            probe.fact("取消隔离", format!("失败：{reason}"));
         }
     }
     probe.save()?;
 
-    let checkpoint = attempt(
-        r,
-        probe,
-        "edit.checkpoint",
-        "cand-checkpoint.json",
-        |r| command(r, "edit.checkpoint", json!({}), STEP_TIMEOUT),
-        brief,
-    )?;
-    if let Some(id) = checkpoint.and_then(|v| v["checkpoint"].as_u64()) {
-        let z = |r: &mut Renderer| part(r, &focus.path).map(|(part, _)| part.bounds.center()[2]);
-        let before = focus.bounds.center()[2];
-        let last = focus.path.last().copied().unwrap_or_default();
-        attempt(
-            r,
-            probe,
-            "occurrence.move",
-            "cand-occurrence-move.json",
-            |r| {
-                command(
-                    r,
-                    "occurrence.move",
-                    json!({
-                        "occurrence": last,
-                        "path": focus.path,
-                        "space": "world",
-                        "translate": [0.0, 0.0, MOVE_MM],
-                        "move_grounded": true,
-                    }),
-                    STEP_TIMEOUT,
-                )
-            },
-            brief,
-        )?;
-        let moved = z(r).map(|z| z - before);
-        attempt(
-            r,
-            probe,
-            "edit.restore_checkpoint",
-            "cand-restore-checkpoint.json",
-            |r| {
-                command(
-                    r,
-                    "edit.restore_checkpoint",
-                    json!({ "checkpoint": id }),
-                    STEP_TIMEOUT,
-                )
-            },
-            brief,
-        )?;
-        let restored = z(r).map(|z| z - before);
-        let passed = matches!((&moved, &restored), (Ok(m), Ok(b)) if (m - MOVE_MM).abs() < 1e-3 && b.abs() < 1e-3);
-        probe.check(
-            format!("occurrence.move 上移 {MOVE_MM} mm 后 edit.restore_checkpoint 复原"),
-            Some(passed),
-            format!("移动后 Δz {moved:?}，复原后 Δz {restored:?}"),
-        );
-    }
-    probe.save()?;
+    move_and_restore(r, probe, focus)?;
 
     let glb = probe.out.join("model.glb");
     // 同一输出目录重跑时，不拿上一次的文件当这次的结果。
@@ -964,7 +960,7 @@ fn candidates(
                 EXPORT_TIMEOUT,
             )
         },
-        brief,
+        outline,
     )?;
     if glb.exists() {
         let summary = glb_summary(&glb_json(&glb)?, occurrences);
@@ -986,13 +982,151 @@ fn candidates(
     probe.save()
 }
 
-/// 跑一个候选命令并记录；会话已中断时不再调用。
+/// 单独移动焦点件再复原。导入的装配由一个刚性组整体固定，内层实例直接移动会被拒，所以在检查点之后
+/// 先解锁刚性组再移动；还原检查点一并撤回解锁和移动，最后核对刚性组和焦点件位置都回到原样。
+fn move_and_restore(r: &mut Renderer, probe: &mut Probe, focus: &Part) -> Res<()> {
+    let checkpoint = attempt(
+        r,
+        probe,
+        "edit.checkpoint",
+        "cand-checkpoint.json",
+        |r| command(r, "edit.checkpoint", json!({}), STEP_TIMEOUT),
+        outline,
+    )?;
+    let Some(id) = checkpoint.and_then(|v| v["checkpoint"].as_u64()) else {
+        return probe.save();
+    };
+    let groups = |r: &mut Renderer| {
+        command(
+            r,
+            "joint.list",
+            json!({ "exclude_rigid_groups": true }),
+            STEP_TIMEOUT,
+        )
+        .map(|(value, seconds)| (value["rigid_groups"].clone(), seconds))
+    };
+    let locked = attempt(
+        r,
+        probe,
+        "joint.list",
+        "cand-joint-list.json",
+        groups,
+        |v| format!("刚性组 {} 个", v.as_array().map_or(0, Vec::len)),
+    )?;
+    let components: Vec<Value> = locked
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .map(|group| group["component"].clone())
+        .collect();
+    if components.is_empty() {
+        probe.candidate("component.unlock", "未跑", "没有刚性组", "");
+    } else {
+        attempt(
+            r,
+            probe,
+            "component.unlock",
+            "cand-component-unlock.json",
+            |r| {
+                let started = Instant::now();
+                let mut replies = Vec::new();
+                for component in &components {
+                    let params = json!({ "component": component });
+                    replies.push(command(r, "component.unlock", params, STEP_TIMEOUT)?.0);
+                }
+                Ok((Value::Array(replies), secs(started)))
+            },
+            |v| {
+                let replies = v.as_array().map_or(&[][..], Vec::as_slice);
+                let removed = replies
+                    .iter()
+                    .filter(|reply| reply["rigid_group"].is_u64())
+                    .count();
+                format!("解锁 {} 个组件，去掉刚性组 {removed} 个", replies.len())
+            },
+        )?;
+    }
+
+    let z = |r: &mut Renderer, probe: &mut Probe, label: &str| match part(r, &focus.path) {
+        Ok((part, _)) => Some(part.bounds.center()[2] - focus.bounds.center()[2]),
+        Err(e) => {
+            probe.error(label, error_kind(e.as_ref()), e.to_string());
+            None
+        }
+    };
+    let last = focus.path.last().copied().unwrap_or_default();
+    attempt(
+        r,
+        probe,
+        "occurrence.move",
+        "cand-occurrence-move.json",
+        |r| {
+            command(
+                r,
+                "occurrence.move",
+                json!({
+                    "occurrence": last,
+                    "path": focus.path,
+                    "space": "world",
+                    "translate": [0.0, 0.0, MOVE_MM],
+                    "move_grounded": true,
+                }),
+                STEP_TIMEOUT,
+            )
+        },
+        outline,
+    )?;
+    let moved = z(r, probe, "移动后查焦点件属性");
+    attempt(
+        r,
+        probe,
+        "edit.restore_checkpoint",
+        "cand-restore-checkpoint.json",
+        |r| {
+            command(
+                r,
+                "edit.restore_checkpoint",
+                json!({ "checkpoint": id }),
+                STEP_TIMEOUT,
+            )
+        },
+        outline,
+    )?;
+    let restored = z(r, probe, "复原后查焦点件属性");
+    let delta =
+        |dz: Option<f64>| dz.map_or_else(|| "未取到".to_owned(), |dz| format!("{dz:.3} mm"));
+    probe.check(
+        format!("解锁刚性组后 occurrence.move 上移 {MOVE_MM} mm，edit.restore_checkpoint 复原位置"),
+        Some(matches!((moved, restored), (Some(m), Some(b)) if (m - MOVE_MM).abs() < 1e-3 && b.abs() < 1e-3)),
+        format!("移动后 Δz {}，复原后 Δz {}", delta(moved), delta(restored)),
+    );
+
+    let label = "还原检查点后刚性组与解锁前相同";
+    match (&locked, groups(r)) {
+        (Some(before), Ok((after, _))) => {
+            let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+            probe.check(
+                label,
+                Some(*before == after),
+                format!("解锁前 {} 个，复原后 {} 个", count(before), count(&after)),
+            );
+        }
+        (None, _) => probe.check(label, None, "解锁前没有读到刚性组".to_owned()),
+        (Some(_), Err(e)) => {
+            let reason = probe.error(label, kind(&e), e.to_string());
+            probe.check(label, Some(false), reason);
+        }
+    }
+    probe.save()
+}
+
+/// 跑一个候选命令并记录；会话已中断时不再调用。说明里只写返回值的轮廓，原文写进 `file`。
 fn attempt(
     r: &mut Renderer,
     probe: &mut Probe,
     label: &str,
     file: &str,
-    call: impl FnOnce(&mut Renderer) -> Result<(Value, f64), String>,
+    call: impl FnOnce(&mut Renderer) -> Result<(Value, f64), RenderError>,
     summarize: impl FnOnce(&Value) -> String,
 ) -> Res<Option<Value>> {
     if r.is_broken() {
@@ -1011,7 +1145,8 @@ fn attempt(
             Some(value)
         }
         Err(e) => {
-            probe.candidate(label, "不可用", &e, "");
+            let reason = probe.error(label, kind(&e), e.to_string());
+            probe.candidate(label, "不可用", &reason, "");
             None
         }
     };
@@ -1235,7 +1370,7 @@ fn command(
     id: &str,
     params: Value,
     timeout: Duration,
-) -> Result<(Value, f64), String> {
+) -> Result<(Value, f64), RenderError> {
     tool(
         r,
         "call_command",
@@ -1249,12 +1384,32 @@ fn tool(
     name: &str,
     arguments: Value,
     timeout: Duration,
-) -> Result<(Value, f64), String> {
+) -> Result<(Value, f64), RenderError> {
     let started = Instant::now();
-    let value = r
-        .tool(name, arguments, timeout)
-        .map_err(|e| e.to_string())?;
+    let value = r.tool(name, arguments, timeout)?;
     Ok((value, secs(started)))
+}
+
+/// 摘要里用的错误类别；原文可能带零件名、实体名或路径，只进 raw-errors.json。
+fn kind(e: &RenderError) -> &'static str {
+    match e {
+        RenderError::Command { message, .. } if message.contains("unknown command") => {
+            "命令不存在（unknown command）"
+        }
+        RenderError::Command { .. } => "命令报错",
+        RenderError::Timeout { .. } => "超时",
+        RenderError::Exited { .. } => "进程已退出",
+        RenderError::Protocol(_) => "返回内容无法识别",
+        RenderError::Spawn(_) => "无法启动",
+        RenderError::Invalid(_) => "参数无效",
+        RenderError::Io(_) => "读写文件失败",
+        RenderError::Restore(_) => "恢复显示失败",
+        RenderError::Broken => "会话已中断",
+    }
+}
+
+fn error_kind(e: &(dyn Error + 'static)) -> &'static str {
+    e.downcast_ref::<RenderError>().map_or("其他错误", kind)
 }
 
 fn part(r: &mut Renderer, path: &[u64]) -> Res<(Part, f64)> {
@@ -1278,6 +1433,8 @@ fn part(r: &mut Renderer, path: &[u64]) -> Res<(Part, f64)> {
             path: path.to_vec(),
             bounds,
             bodies,
+            unmeasured: count(&value, "unmeasured_bodies"),
+            warnings: count(&value, "warnings"),
         },
         seconds,
     ))
@@ -1454,30 +1611,51 @@ fn count(value: &Value, key: &str) -> usize {
     value[key].as_array().map_or(0, Vec::len)
 }
 
-fn brief(value: &Value) -> String {
-    value.to_string().chars().take(200).collect()
+/// 返回值的轮廓：数值和布尔照写，数组只写项数，文本和对象只写有这一项，不带名称和路径。
+fn outline(value: &Value) -> String {
+    let field = |v: &Value| match v {
+        Value::Array(items) => format!("{} 项", items.len()),
+        Value::String(_) => "文本".to_owned(),
+        Value::Object(_) => "{…}".to_owned(),
+        other => other.to_string(),
+    };
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, v)| format!("{key}={}", field(v)))
+            .collect::<Vec<_>>()
+            .join("，"),
+        other => field(other),
+    }
 }
 
 fn secs(started: Instant) -> f64 {
     started.elapsed().as_secs_f64()
 }
 
-fn inside(child: &Path, parent: &Path) -> bool {
-    let parts = |path: &Path| {
-        path.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>()
-    };
-    parts(child).starts_with(&parts(parent))
+/// `path` 或它的上级里第一个含 `.git` 的目录（仓库根或工作树）。除了字面路径，还把已存在的最深一级
+/// 解析成真实路径再查，识别 junction、subst、8.3 短名和 `\\?\` 前缀。
+fn git_ancestor(path: &Path) -> Res<Option<PathBuf>> {
+    let existing = path
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or("输出目录没有已存在的上级")?;
+    let real = fs::canonicalize(existing)?;
+    Ok([path, real.as_path()]
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .find(|p| p.join(".git").exists())
+        .map(Path::to_path_buf))
 }
 
-/// 实测记录：每做完一段就重写 probe.json 和 summary.md，中途出错也留得下已测的部分。
+/// 实测记录：每做完一段就重写 probe.json、summary.md 和 raw-errors.json，中途出错也留得下已测的部分。
 struct Probe {
     out: PathBuf,
     facts: Vec<(String, String)>,
     timings: Vec<Value>,
     checks: Vec<Value>,
     candidates: Vec<Value>,
+    raw: Vec<Value>,
 }
 
 impl Probe {
@@ -1488,11 +1666,19 @@ impl Probe {
             timings: Vec::new(),
             checks: Vec::new(),
             candidates: Vec::new(),
+            raw: Vec::new(),
         }
     }
 
     fn fact(&mut self, key: &str, value: String) {
         self.facts.push((key.to_owned(), value));
+    }
+
+    /// 报错原文记进 raw-errors.json，返回摘要里用的说法：错误类别和原文的序号。
+    fn error(&mut self, label: &str, kind: &str, text: String) -> String {
+        self.raw
+            .push(json!({ "label": label, "kind": kind, "error": text }));
+        format!("{kind}（原文见 raw-errors.json 第 {} 条）", self.raw.len())
     }
 
     fn timing(
@@ -1528,6 +1714,7 @@ impl Probe {
     }
 
     fn save(&self) -> Res<()> {
+        self.write("raw-errors.json", &Value::Array(self.raw.clone()))?;
         let facts: serde_json::Map<String, Value> = self
             .facts
             .iter()
