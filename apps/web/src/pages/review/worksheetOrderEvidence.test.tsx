@@ -11,7 +11,7 @@ const at = "2026-01-01T00:00:00Z";
 const sha = "a".repeat(64);
 const evidence: FileChange = { kind: "fileOnly", description: "调整工作表装订顺序：保留表第 2 位由「长目录ABCDEFGHIJKLMNOP」变为「装配BOM记录」" };
 const unknownEvidence: FileChange = { kind: "fileOnly", description: "调整工作表装订顺序（旧版未附具体页签）" };
-const source = (changes = [evidence], options: { known?: boolean; record?: Confirmation } = {}): ReviewState => ({
+const source = (changes: FileChange[] = [evidence], options: { known?: boolean; record?: Confirmation } = {}): ReviewState => ({
   history: {
     subject: "合成项目",
     revisions: [
@@ -72,4 +72,43 @@ it("preserves old wording and reports unknown instead of attributing a different
   rerender(<TooltipProvider><ReviewPage review={source([evidence], { record: { ...old, sha256: sha } })} pages={[]} /></TooltipProvider>);
   expect(details().getByText("此修订已有人工确认")).toBeVisible();
   expect(details().queryByText("待人工核对")).not.toBeInTheDocument();
+});
+
+it("keeps workbook and sheet evidence legible without sending a confirmation from the summary jump", () => {
+  const mixed: FileChange[] = [
+    { kind: "fileOnly", description: "新增工作表 人工装订目录" }, evidence,
+    { kind: "fileOnly", pageId: "fixture", description: "图片 装配白模幅面.png 已更换" },
+    { kind: "field", pageId: "fixture", field: { kind: "document", field: "number" }, before: "BOM A", after: "BOM B", covered: false },
+  ];
+  const confirm = vi.fn();
+  render(<TooltipProvider><ReviewPage review={source(mixed)} pages={[]} onConfirm={confirm} /></TooltipProvider>);
+  const global = within(screen.getByRole("list", { name: "工作簿级证据" }));
+  const located = within(screen.getByRole("list", { name: "工作表与字段证据" }));
+  expect(global.getByText("新增工作表 人工装订目录")).toBeVisible();
+  expect(global.getByRole("group", { name: "工作表顺序对照" })).toBeVisible();
+  expect(global.queryByText("图片 装配白模幅面.png 已更换")).not.toBeInTheDocument();
+  expect(located.getByText("图片 装配白模幅面.png 已更换")).toBeVisible();
+  expect(located.getByText("BOM A")).toBeVisible();
+  expect(located.getByText("BOM B")).toBeVisible();
+  const differences = screen.getByRole("group", { name: "当前修订的文件证据" });
+  const audit = screen.getByRole("region", { name: "独立复审" });
+  expect(differences.compareDocumentPosition(audit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "查看证据 · 4 项" }));
+  expect(differences).toHaveFocus();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "确认改动" })).toBeEnabled();
+});
+
+it("keeps actual blocking findings before files, without enabling a confirmation", () => {
+  const review = source();
+  review.history.audits = [{ revision: 3, verdict: "blocked", findings: [] }];
+  review.gates = [{ revision: 3, gate: "blocked", unchecked: [evidence] }];
+  const confirm = vi.fn();
+  render(<TooltipProvider><ReviewPage review={review} pages={[]} onConfirm={confirm} /></TooltipProvider>);
+  const differences = screen.getByRole("group", { name: "当前修订的文件证据" });
+  const audit = screen.getByRole("region", { name: "独立复审" });
+  expect(audit.compareDocumentPosition(differences) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const roles = within(screen.getByRole("region", { name: "人工签审" }));
+  expect(roles.getByRole("button", { name: /签署/ })).toBeDisabled();
+  expect(roles.queryByRole("button", { name: "确认改动" })).not.toBeInTheDocument();
 });

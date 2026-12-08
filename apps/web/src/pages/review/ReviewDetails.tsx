@@ -1,5 +1,5 @@
 import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
@@ -162,8 +162,13 @@ function ReviewFindings({ audit, pages, isLatest, hasOrderChange }: {
   );
 }
 
-function ReviewChanges({ revision, diff, pages, gate, confirmations }: {
+function isWorkbookChange(change: FileChange) {
+  return change.kind === "fileOnly" && change.pageId == null;
+}
+
+function ReviewChanges({ revision, diff, pages, gate, confirmations, focusRef }: {
   revision: Revision; diff?: FileDiff; pages: Page[]; gate?: RevisionGate; confirmations: readonly Confirmation[];
+  focusRef?: Ref<HTMLDivElement>;
 }) {
   const parent = revision.parent;
   const hasChanges = Boolean(diff?.changes.length);
@@ -174,13 +179,26 @@ function ReviewChanges({ revision, diff, pages, gate, confirmations }: {
       item.pageId === change.pageId && item.description === change.description)) return "unchecked";
     return "unknown";
   };
+  const changes = diff?.changes ?? [];
+  const groups = [
+    { label: "工作簿级证据", rows: changes.filter(isWorkbookChange) },
+    { label: "工作表与字段证据", rows: changes.filter((change) => !isWorkbookChange(change)) },
+  ].filter(({ rows }) => rows.length > 0);
   return (
-    <WorkbenchSection title="文件差异" meta={parent !== undefined && <code className="text-xs">R{parent} → R{revision.number}</code>}
-      bodyClassName={hasChanges ? "-mx-4 -mb-4 border-t" : undefined}>
-      {parent === undefined ? <p className={muted}>初始修订</p> : !diff ? <p className={muted}>无对比记录</p>
-        : !diff.changes.length ? <p className={muted}>与上一修订无差异</p>
-        : <ul className="divide-y">{diff.changes.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} status={evidenceStatus(change)} />)}</ul>}
-    </WorkbenchSection>
+    <div ref={focusRef} role="group" aria-label="当前修订的文件证据" tabIndex={-1}
+      className="min-w-0 scroll-mt-3 rounded-lg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+      <WorkbenchSection title="文件差异" meta={parent !== undefined && <code className="text-xs">R{parent} → R{revision.number}</code>}
+        bodyClassName={hasChanges ? "-mx-4 -mb-4 divide-y border-t" : undefined}>
+        {parent === undefined ? <p className={muted}>初始修订</p> : !diff ? <p className={muted}>无对比记录</p>
+          : !diff.changes.length ? <p className={muted}>与上一修订无差异</p>
+            : groups.map(({ label, rows }) => <div key={label} className="min-w-0">
+              {groups.length > 1 && <h3 className="bg-muted/30 px-4 py-1.5 text-xs font-semibold text-muted-foreground">{label}</h3>}
+              <ul aria-label={label} className="divide-y">
+                {rows.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} status={evidenceStatus(change)} />)}
+              </ul>
+            </div>)}
+      </WorkbenchSection>
+    </div>
   );
 }
 
@@ -271,16 +289,19 @@ function SigningLedger({
   );
 }
 
-export function ReviewDetails({ revision, diff, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments, updateActions }: {
-  revision: Revision; diff?: FileDiff; audit?: AuditResult; gate?: RevisionGate; pages: Page[];
+export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments, updateActions }: {
+  revision: Revision; diff?: FileDiff; changesRef?: Ref<HTMLDivElement>; audit?: AuditResult; gate?: RevisionGate; pages: Page[];
   signatures: Signature[]; confirmations: Confirmation[]; isLatest: boolean; onSign?: SignHandler;
   onConfirm?: (revision: Revision) => void; projectId?: string; comments: Comment[]; updateActions?: ReactNode;
 }) {
+  const showEvidenceFirst = audit?.verdict !== "blocked" && gate?.gate === "needsConfirmation"
+    && !!diff?.changes.some(isWorkbookChange);
+  const findings = <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />;
+  const evidence = <ReviewChanges revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} focusRef={changesRef} />;
   return (
     <div className="grid min-w-0 items-start gap-4 @min-[51rem]/canvas:grid-cols-[minmax(0,1.55fr)_minmax(16.5rem,1fr)]">
       <div className="grid min-w-0 gap-4">
-        <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />
-        <ReviewChanges revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} />
+        {showEvidenceFirst ? <>{evidence}{findings}</> : <>{findings}{evidence}</>}
       </div>
       <div className="grid min-w-0 gap-4 [&>[data-slot=section]]:rounded-lg [&>[data-slot=section]]:border [&>[data-slot=section]]:bg-card [&>[data-slot=section]]:p-4">
         <SigningLedger revision={revision} gate={gate} audit={audit} signatures={signatures} confirmations={confirmations}
