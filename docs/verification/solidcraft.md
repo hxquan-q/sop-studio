@@ -112,7 +112,7 @@ solidcraft-cli snapshot --in <文件> --out <png> --width W --height H \
 
 **不把图挂到换过的模型上。** 出图开始时记下 STEP 摘要；每张图挂到页上前，在存储锁内重查当前 STEP，摘要不同或已没有当前导入，就以“模型已被替换，请重新出图”结束作业，不挂图。
 
-**构图。** 局部图隔离焦点件和上下文件，用两者包围盒的并集取景，零件占画面 6/11，两侧留给标注；默认 yaw 0.52、pitch 0.78。整机图用 `render.camera.fit`。背面图把相机转到对侧（yaw 加 π、pitch 取反），双面请求拆成正面和背面两次出图，分占相邻两个图位。焦点件用 `#E8590C` 着色。
+**构图。** 局部图隔离焦点件和上下文件，用两者包围盒的并集取景，包围盒投影在画面宽、高两个方向上都不超过 0.76（`FILL_LOCAL`），余下留给标注；防错图和不带上下文件的局部图只按焦点件取景，比例为 0.84（`FILL_DETAIL`）。默认 yaw 0.52、pitch 0.78。整机图用 `render.camera.fit`。背面图把相机转到对侧（yaw 加 π、pitch 取反），双面请求拆成正面和背面两次出图，分占相邻两个图位。焦点件用 `#E8590C` 着色。
 
 **出图尺寸。** 按面板 EMU 尺寸、96 dpi 的两倍出图（每像素 9525 EMU），长边不超过 4096 px，短边不小于 16 px。返回内容先校验 PNG 文件头。
 
@@ -178,9 +178,32 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 | `file.export_view_dxf` | 都有 | 只导出显示的实体；`curves: "arcs"` 写真圆和圆弧 |
 | `open` 的 `geometry` | 都有 | 只对 OpenUSD 生效，STEP 会被拒，探针不测；0.58 新增 `body_index`，只导入一个实体 |
 | `edit.checkpoint`、`edit.restore_checkpoint` | 都有 | 0.58 的还原增加 `keep` |
-| `occurrence.move` | 都有，参数相同 | |
+| `occurrence.move` | 都有，参数相同 | 导入的装配由一个刚性组整体固定（`file_import.rs` 的 `add_rigid_group`），内层实例直接移动会被拒，报“被刚性组固定”并附实例名 |
+| `component.unlock` | 都有，参数相同 | `{component: id 或名称}`，去掉固定该组件内容的刚性组，返回 `{component, joints, rigid_group?}`；算一步撤销，检查点还原时一并撤回 |
+| `joint.list` 的 `rigid_groups` | 都有 | 每个导入一行 `{id, name, component, members}`，用来找要解锁的组件，并核对还原后锁定状态没变 |
 
-**运行。** 在仓库根目录用 PowerShell 执行，输出目录必须在仓库外：
+**基线。** 实例 ID 是否变化要和 0.53.0 读出的实例树比，`--baseline` 必填。用 0.53.0 的 CLI（下载地址和 SHA-256 见“固定的构件”）对同一份 STEP 跑一次 `component.list`，与应用导入时走的是同一条路径：
+
+```powershell
+$old_dir = "$env:LOCALAPPDATA\solidcraft-0.53.0"
+New-Item -ItemType Directory -Force $old_dir | Out-Null
+$old_zip = "$old_dir\solidcraft-cli-0.53.0-windows-x64.zip"
+Invoke-WebRequest https://github.com/bherbruck/solidcraft/releases/download/v0.53.0/solidcraft-cli-0.53.0-windows-x64.zip -OutFile $old_zip
+(Get-FileHash $old_zip).Hash   # 应为“固定的构件”里 0.53.0 的包 SHA-256
+tar.exe -xf $old_zip -C $old_dir
+$old = "$old_dir\solidcraft-cli-0.53.0-windows-x64\solidcraft-cli.exe"
+
+$step = "$env:SOP_FIXTURE_DIR\<整机>.step"
+$base_dir = "$env:LOCALAPPDATA\solidcraft-probe-baseline"
+New-Item -ItemType Directory -Force $base_dir | Out-Null
+'{"commands":[{"command":"component.list","params":{}}]}' | Set-Content -Encoding ascii "$base_dir\component-list.json"
+& $old run "$base_dir\component-list.json" --in $step --results --quiet --json-out "$base_dir\baseline-0.53.0.json"
+$LASTEXITCODE   # 应为 0
+```
+
+脚本文件用 ASCII 写，避免 Windows PowerShell 加字节序标记。整机冷读约 5–17 分钟，见“整机会话实测”。
+
+**运行。** 在仓库根目录用 PowerShell 执行。输出目录不能在任何 Git 仓库或工作树里，探针先把路径解析成真实路径（处理 junction、subst、8.3 短名），上级目录含 `.git` 就拒绝运行：
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\solidcraft-0.58.1"
@@ -193,31 +216,33 @@ $exe = "$dir\solidcraft-cli-0.58.1-windows-x64\solidcraft-cli.exe"
 (Get-FileHash $exe).Hash   # 应为上表的 exe SHA-256
 
 $step = "$env:SOP_FIXTURE_DIR\<整机>.step"
-$sha = (Get-FileHash $step).Hash.ToLower()
-$baseline = "$env:APPDATA\io.sopstudio.desktop\store\cache\solidcraft\0.53.0\$sha.json"
-$extra = if (Test-Path $baseline) { @('--baseline', $baseline) } else { @() }
 cargo run -p sop-render --example solidcraft_probe -- `
   --solidcraft $exe --step $step --out "$env:LOCALAPPDATA\solidcraft-probe-0.58.1" `
-  --focus 2/1052 @extra
+  --baseline "$env:LOCALAPPDATA\solidcraft-probe-baseline\baseline-0.53.0.json" --focus 2/1052
 ```
 
-`--baseline` 是应用用 0.53.0 导入同一份 STEP 时缓存的实例树，没有就不传。`--focus` 取上文整机会话实测用过的第二层实例；不传时自动取第一个带实体的第二层实例。探针依次做：CLI 冷读实例树，MCP 打开，对照两边的实例树，查焦点件属性并取最近的两个同级实例作上下文件，拾取两次，取景一次，按应用的流程出局部图正反面和整机图，核对重复实例和三层嵌套实例，取几何事实，跑候选命令，最后导出整机 GLB。几何事实：先在焦点件、再在上下文件、再按实例树找一个带圆柱面的实体，对它跑 `body_topology` 的 `all` 和 `cylinders`，原样存成 `geom-body-topology-*.json`；再取前三个圆柱，各在面上取一点并沿径向往两侧各偏一点，跑 `inspect.classify_points`，存成 `geom-classify-points.json`。每做完一步就重写 `summary.md` 和 `probe.json`，中途出错也保留已测的部分。
+不给 `--baseline`，或基线读不出实例树，探针直接报错退出。`--focus` 取上文整机会话实测用过的第二层实例；不传时自动取第一个带实体的第二层实例。探针依次做：读基线，CLI 冷读实例树，MCP 打开，对照两边的实例树，查焦点件属性并取最近的两个同级实例作上下文件，拾取两次，取景一次，按应用的流程出局部图正反面和整机图，核对重复实例和三层嵌套实例，取几何事实，跑候选命令，单独移动焦点件再复原，最后导出整机 GLB。
+
+- 几何事实：先在焦点件、再在上下文件、再按实例树找一个带圆柱面的实体，对它跑 `body_topology` 的 `all` 和 `cylinders`，原样存成 `geom-body-topology-*.json`；再依次取圆柱，面级输出没有 `point` 或点落在轴线上的跳过，凑够三个样本为止，各在面上取一点并沿径向往两侧各偏一点，跑 `inspect.classify_points`，存成 `geom-classify-points.json`。
+- 移动再复原：`edit.checkpoint` 之后用 `joint.list` 读刚性组，逐个 `component.unlock`，再把焦点件沿 Z 上移 50 mm，量一次位置，`edit.restore_checkpoint` 后再量一次，最后重读刚性组，与解锁前比。
+- 输出：每做完一段就重写 `summary.md`、`probe.json` 和 `raw-errors.json`，中途出错也保留已测的部分。`summary.md` 和 `probe.json` 只写结论、错误类别和实例 ID；报错原文可能带零件名、实体名和路径，只写进 `raw-errors.json`，摘要里注明是第几条。其余 JSON、PNG、SVG、DXF 和 GLB 是原始输出，同样只留在本机。
 
 **记录。** 从 `summary.md` 抄到本节，只抄数值和实例 ID，不抄零件名：
 
 - 耗时表全部行，并与“整机会话实测”的 0.53.0 记录对照；
 - `solidcraft-cli.exe` 打开模型时的峰值内存（任务管理器，可选）；
 - 截图渲染器：`gpu`、`gpu-software` 或 `cpu`；
+- 焦点件和同级实例的 `occurrence.properties` 里 `unmeasured_bodies`、`warnings` 的数量；
 - 核对表和候选命令表的结论。
 
 **验收。** 下列都满足才算通过：
 
 1. 打开耗时：`MCP open` 短于 0.53.0 最快的一次 1,416 s，`CLI run component.list` 不长于 989 s。
-2. 实例树：`MCP 实例树与 CLI 一致` 通过；传了 `--baseline` 时 `实例树与 --baseline 一致` 也通过。后者不通过说明实例 ID 变了，已有项目里存的实例路径会指错零件，不能直接升级。
+2. 实例树：`MCP 实例树与 CLI 一致` 和 `实例树与 --baseline 一致` 都通过。后者不通过说明实例 ID 变了，已有项目里存的实例路径会指错零件，不能直接升级。
 3. 投影和拾取锚点：`local-front`、`local-back`、`nested-front` 的“锚点落在焦点件上”通过，打开同名 `.svg`，绿色尖端都落在着色的焦点件表面上。这说明 `camera.rs` 的 `projection_matches_solidcraft_probe` 固定的投影公式在新版截图上仍成立，该单元测试本身不调用 SolidCraft。
 4. 重复实例和三层嵌套实例：`重复实例拾取各自命中`、`三层嵌套实例拾取返回完整路径` 通过。两项只比较实例路径和实体名，不比较面编号。
-5. 显示状态：`出图后会话未中断` 通过，摘要里没有“取消隔离”“清除剖切”失败的记录。
-6. 几何事实：候选命令表里 `body_topology（faces: all）` 写明圆柱面带 `point`、`body_topology（faces: cylinders）` 写明带 `names` 和 `extent`；`classify_points` 那条核对通过，即面上的点为 `on` 且带法向，径向两侧的点一内一外，并与法向方向一致。
-7. 候选命令：每条给出可用或不可用。不可用时看说明：报 `unknown command` 才是没有这条命令，参数被拒要回报，修正探针后重测。
+5. 显示和模型状态：`出图后会话未中断` 通过，摘要里没有“取消隔离”“清除剖切”失败的记录；`解锁刚性组后 occurrence.move 上移 50 mm，edit.restore_checkpoint 复原位置` 和 `还原检查点后刚性组与解锁前相同` 通过。
+6. 几何事实：候选命令表里 `body_topology（faces: all）` 写明圆柱面带 `point`、`body_topology（faces: cylinders）` 写明带 `names` 和 `extent`；`classify_points` 那条核对通过，即至少有一个有效样本，且每个样本面上的点为 `on` 且带法向，径向两侧的点一内一外，并与法向方向一致。没有有效样本时该条为“未判定”，不算通过。
+7. 候选命令：每条给出可用或不可用。不可用时看说明里的错误类别：“命令不存在（unknown command）”才是没有这条命令；“命令报错”多半是参数被拒，按序号到 `raw-errors.json` 看原文，回报后修正探针再测。
 
 **钉版。** 通过后把记录填进本节，更新“固定的构件”和开头的结论，再合并本次改动里升级 `scripts/sidecars.json` 的最后一个提交。不通过就丢掉这个提交；前面的适配在 0.53.0 下同样成立。
