@@ -77,7 +77,7 @@ pub(crate) struct PreparedFileRole {
     project_id: String,
     folder: std::path::PathBuf,
     path: String,
-    role: Option<FileRole>,
+    role: Option<(FileRole, String)>,
 }
 
 impl PreparedFileRole {
@@ -86,17 +86,11 @@ impl PreparedFileRole {
         store: &mut sop_store::Store,
         actor: &Actor,
     ) -> sop_store::Result<()> {
-        // 在同一把存储锁内核对目录并写入，不能用旧目录的扫描结果指认新目录。
-        if store.project_folder(&self.project_id)? != self.folder {
-            return Err(sop_store::StoreError::Conflict(
-                "项目文件夹已更换，请重新核对文件用途后再确认".into(),
-            ));
-        }
-        store.assign_file_role(&self.project_id, actor, &self.path, self.role)
+        store.assign_checked_file_role(&self.project_id, actor, &self.folder, &self.path, self.role)
     }
 }
 
-/// 指认前核对路径是扫描列出的写法；列目录不占用存储。撤销不要求文件还在。
+/// 指认前在存储锁外核对路径及文件摘要。撤销不要求文件还在。
 pub(crate) async fn prepare_role(
     state: &AppState,
     project_id: String,
@@ -105,12 +99,17 @@ pub(crate) async fn prepare_role(
 ) -> ApiResult<PreparedFileRole> {
     let pid = project_id.clone();
     let folder = with_store(state, move |store| store.project_folder(&pid)).await?;
-    if role.is_some() {
-        let (root, rel) = (folder.clone(), path.clone());
-        tokio::task::spawn_blocking(move || sop_store::require_listed(&root, &rel))
-            .await
-            .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    }
+    let role = match role {
+        Some(role) => {
+            let (root, rel) = (folder.clone(), path.clone());
+            let digest =
+                tokio::task::spawn_blocking(move || sop_store::listed_file_sha256(&root, &rel))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+            Some((role, digest))
+        }
+        None => None,
+    };
     Ok(PreparedFileRole {
         project_id,
         folder,

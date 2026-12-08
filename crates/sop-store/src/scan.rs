@@ -187,6 +187,13 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             .assigned
             .iter()
             .find(|(path, _)| *path == entry.rel)
+            .filter(|(path, _)| {
+                snapshot.role_fingerprints.get(path).is_none_or(|expected| {
+                    cache
+                        .digest(&entry.path, entry.size, entry.modified)
+                        .is_ok_and(|actual| actual == *expected)
+                })
+            })
             .map(|(_, role)| *role);
         files.push(FolderFile {
             path: entry.rel,
@@ -253,6 +260,14 @@ pub fn require_listed(root: &Path, rel: &str) -> Result<()> {
     } else {
         Err(StoreError::NotFound(format!("项目文件夹里的 {rel}")))
     }
+}
+
+/// 只有扫描中实际存在的路径才可指认；将用途绑定到当前文件的字节内容。
+pub fn listed_file_sha256(root: &Path, rel: &str) -> Result<String> {
+    require_listed(root, rel)?;
+    digest(&root.join(rel)).map_err(|_| {
+        StoreError::Invalid(format!("读不到项目文件夹里的「{rel}」，请确认文件保存完成"))
+    })
 }
 
 /// 广度优先列出文件，浅层的先列，超出层数或条目数时停下并标出没列全。

@@ -30,7 +30,7 @@ pub use import::{ImportReport, ProjectImport};
 pub use review::{finding_operation, gates};
 pub use scan::{
     FolderCache, FolderScan, ImportPlan, PlanFile, ScanOutcome, Stamp, finished_sop_layout,
-    require_listed, scan_folder,
+    listed_file_sha256, require_listed, scan_folder,
 };
 pub use store::{Store, sha256_hex};
 pub use views::{RenderDraft, RenderedPanel};

@@ -1,7 +1,7 @@
 //! 导入文件夹项目的资料：工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、整理后
 //! 写进项目。读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -55,6 +55,7 @@ const STALE_SELECTION: &str = "项目目录或原件用途已变更，请重新�
 pub(crate) struct SourceSelection {
     folder: PathBuf,
     assigned: Vec<(String, FileRole)>,
+    role_fingerprints: BTreeMap<String, String>,
 }
 
 impl SourceSelection {
@@ -62,12 +63,15 @@ impl SourceSelection {
         Self {
             folder: snapshot.folder.clone(),
             assigned: snapshot.assigned.clone(),
+            role_fingerprints: snapshot.role_fingerprints.clone(),
         }
     }
 
     fn is_current(&self, store: &Store, project_id: &str) -> sop_store::Result<bool> {
         let current = store.folder_snapshot(project_id)?;
-        Ok(self.folder == current.folder && self.assigned == current.assigned)
+        Ok(self.folder == current.folder
+            && self.assigned == current.assigned
+            && self.role_fingerprints == current.role_fingerprints)
     }
 }
 
@@ -445,6 +449,7 @@ mod tests {
         let selection = SourceSelection {
             folder: PathBuf::new(),
             assigned: Vec::new(),
+            role_fingerprints: BTreeMap::new(),
         };
         {
             let mut map = jobs.lock().map_err(|_| "test import map lock poisoned")?;

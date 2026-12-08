@@ -679,6 +679,90 @@ done
 }
 
 #[tokio::test]
+async fn folder_roles_follow_same_bytes_but_not_a_same_named_replacement() -> TestResult {
+    let (dir, app) = app()?;
+    let original = dir.path().join("原目录");
+    let moved = dir.path().join("移动后的同一目录");
+    let replacement = dir.path().join("不同原件");
+    let path = "工程资料.xlsx";
+    fs::create_dir_all(&original)?;
+    fs::create_dir_all(&replacement)?;
+    fs::write(original.join(path), b"manually classified route")?;
+    fs::write(replacement.join(path), bom_xlsx()?)?;
+
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{id}");
+    let role_url = format!("{project}/folder/roles");
+    let folder_url = format!("{project}/folder");
+    let assigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "route"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(assigned["files"][0]["assigned"], "route", "{assigned}");
+    let reopened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reopened["id"], id);
+    assert_eq!(
+        send(&app, get(&folder_url)?).await?.json()?["files"][0]["assigned"],
+        "route"
+    );
+
+    let patch = |folder: &Path| -> Result<Request<Body>, Box<dyn Error>> {
+        Ok(Request::patch(project.as_str())
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": folder}))?))?)
+    };
+    fs::rename(&original, &moved)?;
+    assert_eq!(send(&app, patch(&moved)?).await?.status, StatusCode::OK);
+    let moved_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        moved_state["files"][0]["assigned"], "route",
+        "{moved_state}"
+    );
+
+    assert_eq!(
+        send(&app, patch(&replacement)?).await?.status,
+        StatusCode::OK
+    );
+    let new_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        new_state["files"][0]["recognized"],
+        json!(["bom"]),
+        "{new_state}"
+    );
+    assert!(
+        new_state["files"][0].get("assigned").is_none(),
+        "不同的同名原件不能继承旧用途：{new_state}"
+    );
+    assert_eq!(
+        new_state["import"]["missing"],
+        json!(["route", "step"]),
+        "{new_state}"
+    );
+    let reassigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "bom"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reassigned["files"][0]["assigned"], "bom", "{reassigned}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn folder_project_imports_once_its_files_are_in() -> TestResult {
     let (dir, app) = app()?;
     let path = dir.path().join("新产品");
