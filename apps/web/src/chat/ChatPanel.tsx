@@ -1,5 +1,5 @@
 import { ArrowDown, FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -34,7 +34,7 @@ import { configuredModelSpec, defaultModel, usableModels, type SettingsState } f
 const CONVERSATION_KEY = "sop-studio.conversation";
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
-export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate }: {
+export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, settingsActive = false, onNavigate }: {
   ws?: Workspace;
   folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
@@ -44,6 +44,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
+  settingsActive?: boolean;
   onNavigate: (route: Route) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -56,6 +57,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
+  const chatRegion = useRef<HTMLElement>(null);
+  const modelSettingsVisit = useRef<{
+    phase: "opening" | "inSettings" | "awaitingInput";
+    session: number;
+    projectId?: string;
+    conversationId?: string;
+  } | undefined>(undefined);
   const pick = useRef<(() => void) | null>(null);
   const jump = useRef<TranscriptJump | null>(null);
   const restore = useRef<((text: string) => boolean) | null>(null);
@@ -93,7 +101,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const usable = usableModels(ready).length > 0;
   const selectionUnavailable = usable && !configuredModelSpec(ready, model);
   const setupTitle = ready?.providers.length ? "没有可用模型" : "先添加模型服务";
-  const openModelSettings = () => onNavigate({ page: "settings" });
+  function openModelSettings() {
+    modelSettingsVisit.current = { phase: "opening", session: sessionRef.current, projectId: ws?.projectId, conversationId: cid };
+    onNavigate({ page: "settings" });
+  }
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
     const at = sessionRef.current;
@@ -189,6 +200,38 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
   const feedAvailable = !error && transport === "connected";
+  useLayoutEffect(() => {
+    const visit = modelSettingsVisit.current;
+    if (!visit) return;
+    if (visit.session !== session || visit.projectId !== ws?.projectId || visit.conversationId !== cid) {
+      modelSettingsVisit.current = undefined;
+      return;
+    }
+    if (settingsActive) {
+      if (visit.phase === "opening") {
+        visit.phase = "inSettings";
+        document.getElementById("workbench-canvas")?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (!visible || visit.phase === "opening") return;
+    const current = document.activeElement;
+    const mayReturn = visit.phase === "awaitingInput"
+      ? current === chatRegion.current
+      : current === document.body || current?.id === "workbench-canvas";
+    if (!mayReturn) {
+      modelSettingsVisit.current = undefined;
+      return;
+    }
+    if (input.current && !input.current.disabled) {
+      input.current.focus({ preventScroll: true });
+      modelSettingsVisit.current = undefined;
+    } else if (visit.phase === "inSettings") {
+      // The settings refresh may still be in flight. Stay on a stable target until typing is available.
+      chatRegion.current?.focus({ preventScroll: true });
+      visit.phase = "awaitingInput";
+    }
+  }, [settingsActive, visible, session, ws?.projectId, cid, usable, feedAvailable, settings.status]);
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
   const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
@@ -319,7 +362,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   }
 
   return (
-    <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
+    <section ref={chatRegion} tabIndex={-1} aria-label="对话"
+      className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={cid} autoScroll>
       <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
         <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
