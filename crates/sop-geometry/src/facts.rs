@@ -1,0 +1,204 @@
+//! 世界坐标下的几何事实：孔轴、跨实例同轴组与配合分类。
+
+use crate::cylinder::{BodyCylinders, Convexity};
+use crate::math::Ray;
+use crate::tree::Instance;
+
+/// 判定两根圆柱同轴的径向容差，与 SolidCraft 合并同一圆柱面时一致。
+pub const AXIS_COINCIDENT_TOL: f64 = 1e-3;
+/// 判定两根轴平行的角度余量：方向点积绝对值不小于 `1 - AXIS_PARALLEL_TOL`。
+pub const AXIS_PARALLEL_TOL: f64 = 1e-6;
+/// 孔与轴半径差在此范围内判为线对线，可由 [`FitBands`] 覆盖。
+pub const LINE_FIT_TOL: f64 = 1e-3;
+
+/// 一条事实的来源。面编号不跨 SolidCraft 版本复用，必须连同版本一起记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provenance {
+    pub step_digest: String,
+    pub engine_version: String,
+    pub occurrence: String,
+    pub body: String,
+    pub faces: Vec<String>,
+}
+
+/// 一个圆柱面在世界坐标下的事实。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feature {
+    pub axis: Ray,
+    pub radius: f64,
+    pub convexity: Convexity,
+    pub provenance: Provenance,
+}
+
+/// 孔或轴，由凸凹判定；凸凹未知的圆柱不参与配合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Hole,
+    Shaft,
+}
+
+impl Feature {
+    pub fn role(&self) -> Option<Role> {
+        match self.convexity {
+            Convexity::Concave => Some(Role::Hole),
+            Convexity::Convex => Some(Role::Shaft),
+            Convexity::Unknown => None,
+        }
+    }
+}
+
+/// 配合分类，`gap = 孔半径 - 轴半径`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Clearance,
+    Line,
+    Interference,
+}
+
+/// 线对线的判定带宽。
+#[derive(Debug, Clone, Copy)]
+pub struct FitBands {
+    pub line: f64,
+}
+
+impl Default for FitBands {
+    fn default() -> Self {
+        Self { line: LINE_FIT_TOL }
+    }
+}
+
+impl FitBands {
+    pub fn classify(&self, gap: f64) -> Fit {
+        if gap.abs() <= self.line {
+            Fit::Line
+        } else if gap > 0.0 {
+            Fit::Clearance
+        } else {
+            Fit::Interference
+        }
+    }
+}
+
+/// 同一根空间轴上的一组圆柱面，可能来自不同实例。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoaxialGroup {
+    /// 组内第一根轴，作为整组的代表；组内各轴与它共线。
+    pub axis: Ray,
+    /// 在输入事实中的下标，按发现顺序（即输入顺序）排列。
+    pub features: Vec<usize>,
+}
+
+/// 一次孔轴配合。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitRecord {
+    pub hole: usize,
+    pub shaft: usize,
+    /// 孔半径减轴半径。
+    pub gap: f64,
+    pub fit: Fit,
+}
+
+/// 把一个实例内各几何体的圆柱面转到世界坐标，形成事实。
+/// 圆柱的凸凹由调用方在 [`Cylinder::convexity`](crate::cylinder::Cylinder::convexity) 上标注。
+pub fn features(
+    instance: &Instance,
+    bodies: &[BodyCylinders],
+    step_digest: &str,
+    engine_version: &str,
+) -> Vec<Feature> {
+    let mut out = Vec::new();
+    for body in bodies {
+        for cylinder in &body.cylinders {
+            let direction = instance
+                .world
+                .direction(cylinder.axis)
+                .unit()
+                .unwrap_or(cylinder.axis);
+            out.push(Feature {
+                axis: Ray {
+                    origin: instance.world.point(cylinder.origin),
+                    direction,
+                },
+                radius: cylinder.radius,
+                convexity: cylinder.convexity,
+                provenance: Provenance {
+                    step_digest: step_digest.to_string(),
+                    engine_version: engine_version.to_string(),
+                    occurrence: instance.occurrence_id.clone(),
+                    body: body.body.clone(),
+                    faces: cylinder.names.clone(),
+                },
+            });
+        }
+    }
+    sort_features(&mut out);
+    out
+}
+
+/// 按来源排序，保证输出与输入顺序无关：实例路径、几何体、面名、半径。
+pub fn sort_features(features: &mut [Feature]) {
+    features.sort_by(|a, b| {
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| a.radius.total_cmp(&b.radius))
+    });
+}
+
+fn key(feature: &Feature) -> (String, String, String) {
+    (
+        feature.provenance.occurrence.clone(),
+        feature.provenance.body.clone(),
+        feature.provenance.faces.join("|"),
+    )
+}
+
+/// 把共线的圆柱面归组。与组内第一根轴比较，结果不依赖遍历顺序以外的因素。
+pub fn coaxial_groups(features: &[Feature]) -> Vec<CoaxialGroup> {
+    let mut groups: Vec<CoaxialGroup> = Vec::new();
+    for (index, feature) in features.iter().enumerate() {
+        match groups.iter_mut().find(|group| {
+            group
+                .axis
+                .coincident(&feature.axis, AXIS_PARALLEL_TOL, AXIS_COINCIDENT_TOL)
+        }) {
+            Some(group) => group.features.push(index),
+            None => groups.push(CoaxialGroup {
+                axis: feature.axis,
+                features: vec![index],
+            }),
+        }
+    }
+    groups
+}
+
+/// 同一同轴组内的每个孔与每根轴构成一条配合，按孔、轴下标排序。
+pub fn fits(features: &[Feature], groups: &[CoaxialGroup], bands: FitBands) -> Vec<FitRecord> {
+    let mut out = Vec::new();
+    for group in groups {
+        let holes: Vec<usize> = group
+            .features
+            .iter()
+            .copied()
+            .filter(|&i| features[i].role() == Some(Role::Hole))
+            .collect();
+        let shafts: Vec<usize> = group
+            .features
+            .iter()
+            .copied()
+            .filter(|&i| features[i].role() == Some(Role::Shaft))
+            .collect();
+        for &hole in &holes {
+            for &shaft in &shafts {
+                let gap = features[hole].radius - features[shaft].radius;
+                out.push(FitRecord {
+                    hole,
+                    shaft,
+                    gap,
+                    fit: bands.classify(gap),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|r| (r.hole, r.shaft));
+    out
+}

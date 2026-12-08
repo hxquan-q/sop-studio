@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sop-model", "crates/sop-writer", "crates/sop-audit", "crates/sop-store", "crates/sop-server", "crates/sop-agent", "crates/sop-ingest", "crates/sop-cli", "crates/sop-render"]
+members = ["crates/sop-model", "crates/sop-writer", "crates/sop-audit", "crates/sop-store", "crates/sop-server", "crates/sop-agent", "crates/sop-ingest", "crates/sop-geometry", "crates/sop-cli", "crates/sop-render"]
 exclude = ["apps/desktop-tauri/src-tauri"]
 
 [workspace.package]
@@ -17,6 +17,7 @@ sop-store = { path = "crates/sop-store" }
 sop-server = { path = "crates/sop-server" }
 sop-agent = { path = "crates/sop-agent" }
 sop-ingest = { path = "crates/sop-ingest" }
+sop-geometry = { path = "crates/sop-geometry" }
 sop-render = { path = "crates/sop-render" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
