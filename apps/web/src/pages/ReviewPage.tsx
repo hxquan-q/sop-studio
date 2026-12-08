@@ -11,6 +11,7 @@ import { routeHref } from "../lib/route";
 import { ProjectComments } from "./operation/CommentSection";
 import { isDraftFinding } from "./operation/drafts";
 import { ReviewDetails, type SignHandler } from "./review/ReviewDetails";
+import { countVerifiedArchiveSignatures } from "./review/archiveSignatures";
 import { WorkbookRevision } from "./review/WorkbookRevision";
 
 type ReviewPageProps = {
@@ -40,6 +41,7 @@ export function ReviewPage({
   const number = current?.number;
   const isLatest = number !== undefined && number === latest?.number;
   const gate = review.gates.find((item) => item.revision === number);
+  const signatures = history.signatures.filter((item) => item.revision === number);
   const diff = history.diffs.find((item) => item.to === number && item.from === current?.parent);
   const audit = history.audits.find((item) => item.revision === number);
   const freshness = review.workbookFreshness?.find((item) => item.revision === number)?.state ?? "unknown";
@@ -52,10 +54,11 @@ export function ReviewPage({
       {current && latest ? (
         <>
           <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
+            verifiedSignatureCount={countVerifiedArchiveSignatures(current, signatures)}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
             href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions} />
           <ReviewDetails revision={current} diff={diff} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
-            signatures={history.signatures.filter((item) => item.revision === number)}
+            signatures={signatures}
             confirmations={history.confirmations.filter((item) => item.revision === number)}
             projectId={projectId} comments={comments} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />
         </>
