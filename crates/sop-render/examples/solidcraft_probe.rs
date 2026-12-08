@@ -4,7 +4,7 @@
 //! cargo run -p sop-render --example solidcraft_probe -- --solidcraft <exe> --step <file.step>
 //!     --out <目录> [--focus 2/6] [--baseline <上一版的实例树 JSON>]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -44,6 +44,9 @@ const DIRECTIONS: [[f64; 2]; 8] = [
     [-1.0, -1.0],
 ];
 const MOVE_MM: f64 = 50.0;
+/// 找带圆柱面的实体：近处没有时，最多再查实例树里这么多个实例；取前几个圆柱做点分类。
+const GEOMETRY_SCANNED: usize = 20;
+const CLASSIFIED_CYLINDERS: usize = 3;
 
 /// docs/verification/solidcraft.md 里 0.53.0 的整机记录。
 const REF_CLI: &str = "280–306 s（只解析加网格）；989 s（加载并 eval）";
@@ -372,7 +375,261 @@ fn run(args: &Args, probe: &mut Probe) -> Res<()> {
     if let Err(e) = nested_check(r, probe, &occurrences) {
         probe.check("三层嵌套实例", Some(false), e.to_string());
     }
+    if let Err(e) = geometry_facts(r, probe, &focus, &context, &occurrences) {
+        probe.check("几何事实", Some(false), e.to_string());
+    }
     candidates(r, probe, &focus, &context, front_camera, &occurrences)
+}
+
+/// 判断凸凹要用的几何事实：找一个带圆柱面的实体（先焦点件，再上下文件，再按实例树往下找），
+/// 跑 body_topology 的 all 和 cylinders，再在圆柱面上取点，连同沿径向往两侧各偏一点的点跑
+/// inspect.classify_points。说明里只写实例路径，不写实体名。
+fn geometry_facts(
+    r: &mut Renderer,
+    probe: &mut Probe,
+    focus: &Part,
+    context: &[Part],
+    occurrences: &[Occurrence],
+) -> Res<()> {
+    let mut tried = Vec::new();
+    let mut chosen = None;
+    let mut queue: VecDeque<(Vec<u64>, String)> = std::iter::once(focus)
+        .chain(context)
+        .flat_map(|part| {
+            part.bodies
+                .iter()
+                .map(|body| (part.path.clone(), body.clone()))
+        })
+        .collect();
+    let mut later = occurrences
+        .iter()
+        .filter(|o| !o.bodies.is_empty())
+        .take(GEOMETRY_SCANNED);
+    while chosen.is_none() && !r.is_broken() {
+        let Some((path, body)) = queue.pop_front() else {
+            // 近处的实体都没有圆柱面，再从实例树里取下一个实例的实体。
+            let Some(next) = later.next() else { break };
+            let path = parse_path(&next.occurrence_id)?;
+            if let Ok((part, _)) = part(r, &path) {
+                queue.extend(part.bodies.into_iter().map(|body| (path.clone(), body)));
+            }
+            continue;
+        };
+        if tried.contains(&body) {
+            continue;
+        }
+        tried.push(body.clone());
+        let params = json!({ "body": body, "faces": "cylinders" });
+        if let Ok((value, seconds)) = tool(r, "body_topology", params, STEP_TIMEOUT)
+            && count(&value, "cylinders") > 0
+        {
+            chosen = Some((path, body, value, seconds));
+        }
+    }
+    let Some((path, body, cylinders, seconds)) = chosen else {
+        let note = format!("查了 {} 个实体，都没有圆柱面", tried.len());
+        for label in [
+            "body_topology（faces: cylinders）",
+            "body_topology（faces: all）",
+            "inspect.classify_points",
+        ] {
+            probe.candidate(label, "未跑", &note, "");
+        }
+        return probe.save();
+    };
+    probe.fact(
+        "几何事实取的实体",
+        format!(
+            "实例 {} 的实体，前后查过 {} 个实体",
+            join(&path),
+            tried.len()
+        ),
+    );
+
+    probe.write("geom-body-topology-cylinders.json", &cylinders)?;
+    let merged = cylinders["cylinders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let with = |key: &str| {
+        merged
+            .iter()
+            .filter(|c| c.get(key).is_some_and(|v| !v.is_null()))
+            .count()
+    };
+    probe.candidate(
+        "body_topology（faces: cylinders）",
+        "可用",
+        &format!(
+            "{seconds:.1} s；合并圆柱 {} 个，带 names {}，带 extent {}",
+            merged.len(),
+            with("names"),
+            with("extent")
+        ),
+        "geom-body-topology-cylinders.json",
+    );
+
+    let all = attempt(
+        r,
+        probe,
+        "body_topology（faces: all）",
+        "geom-body-topology-all.json",
+        |r| {
+            tool(
+                r,
+                "body_topology",
+                json!({ "body": body, "faces": "all" }),
+                STEP_TIMEOUT,
+            )
+        },
+        cylinder_face_fields,
+    )?;
+    let faces = all
+        .as_ref()
+        .and_then(|v| v["faces"].as_array().cloned())
+        .unwrap_or_default();
+
+    let mut samples = Vec::new();
+    let mut consistent = true;
+    for cylinder in merged.iter().take(CLASSIFIED_CYLINDERS) {
+        let name = cylinder["names"][0].as_str();
+        let face = faces
+            .iter()
+            .find(|f| name.is_some() && f["name"].as_str() == name);
+        let (Some(origin), Some(axis), Some(radius), Some(point)) = (
+            vec3(&cylinder["origin"]),
+            vec3(&cylinder["axis"]),
+            cylinder["radius"].as_f64(),
+            face.and_then(|f| vec3(&f["point"])),
+        ) else {
+            samples.push(
+                json!({ "cylinder": cylinder, "skipped": "面级输出里找不到这个圆柱面的 point" }),
+            );
+            consistent = false;
+            continue;
+        };
+        let offset: [f64; 3] = std::array::from_fn(|i| point[i] - origin[i]);
+        let along = offset[0] * axis[0] + offset[1] * axis[1] + offset[2] * axis[2];
+        let radial: [f64; 3] = std::array::from_fn(|i| offset[i] - along * axis[i]);
+        let length = distance(radial, [0.0; 3]);
+        if length <= 0.0 {
+            samples.push(json!({ "cylinder": cylinder, "skipped": "点落在轴线上" }));
+            consistent = false;
+            continue;
+        }
+        let radial = radial.map(|v| v / length);
+        let step = (radius * 0.02).clamp(0.01, 0.2);
+        let points = [
+            point,
+            std::array::from_fn::<f64, 3, _>(|i| point[i] + step * radial[i]),
+            std::array::from_fn::<f64, 3, _>(|i| point[i] - step * radial[i]),
+        ];
+        let params = json!({ "body": body, "points": points, "face": name.map_or_else(|| json!(point), |n| json!(n)) });
+        let started = Instant::now();
+        let reply = command(r, "inspect.classify_points", params.clone(), STEP_TIMEOUT);
+        let result = match &reply {
+            Ok((value, _)) => value.clone(),
+            Err(e) => json!({ "error": e }),
+        };
+        let classes: Vec<&str> = result["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| c["class"].as_str().unwrap_or("?"))
+            .collect();
+        let normal = vec3(&result["results"][0]["normal"]);
+        // 法向指向材料外：孔的法向朝轴，凸面的背离轴。沿法向往外的点应在材料外，往里的在材料内。
+        let facing = normal.map(|n| n[0] * radial[0] + n[1] * radial[1] + n[2] * radial[2]);
+        let expected = facing.map(|f| {
+            if f < 0.0 {
+                ["on", "inside", "outside"]
+            } else {
+                ["on", "outside", "inside"]
+            }
+        });
+        let agrees = expected.is_some_and(|e| classes == e);
+        consistent &= agrees;
+        samples.push(json!({
+            "cylinder": cylinder,
+            "face": name,
+            "step_mm": step,
+            "radial": radial,
+            "params": params,
+            "seconds": secs(started),
+            "result": result,
+            "kind": facing.map(|f| if f < 0.0 { "法向朝轴（孔）" } else { "法向背离轴（凸面）" }),
+            "consistent": agrees,
+        }));
+    }
+    probe.write("geom-classify-points.json", &Value::Array(samples.clone()))?;
+    let summary: Vec<String> = samples
+        .iter()
+        .map(|s| match s["kind"].as_str() {
+            Some(kind) => format!(
+                "R{:.2} {kind}，三点 {}",
+                s["cylinder"]["radius"].as_f64().unwrap_or(f64::NAN),
+                s["result"]["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c["class"].as_str().unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
+            None => s
+                .get("skipped")
+                .or_else(|| s["result"].get("error"))
+                .unwrap_or(&Value::Null)
+                .to_string(),
+        })
+        .collect();
+    let ran = samples.iter().any(|s| s["result"]["results"].is_array());
+    probe.candidate(
+        "inspect.classify_points",
+        if ran { "可用" } else { "不可用" },
+        &summary.join("；"),
+        "geom-classify-points.json",
+    );
+    probe.check(
+        "classify_points：圆柱面上的点为 on 且带外法向，径向两侧一内一外并与法向一致",
+        Some(ran && consistent),
+        format!("测了 {} 个圆柱", samples.len()),
+    );
+    probe.save()
+}
+
+/// 面级输出里圆柱面的字段：有没有 point、有没有逐点法向。
+fn cylinder_face_fields(value: &Value) -> String {
+    let cylinders: Vec<&Value> = value["faces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["surface_type"] == "cylinder")
+        .collect();
+    let has = |key: &str| {
+        cylinders
+            .iter()
+            .filter(|f| f.get(key).is_some_and(|v| !v.is_null()))
+            .count()
+    };
+    let mut keys: Vec<&str> = cylinders
+        .iter()
+        .flat_map(|f| {
+            f.as_object()
+                .into_iter()
+                .flat_map(|o| o.keys().map(String::as_str))
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    format!(
+        "圆柱面 {} 个：带 point {}，带 normal {}，plane_normal 非空 {}；字段 {}",
+        cylinders.len(),
+        has("point"),
+        has("normal"),
+        has("plane_normal"),
+        keys.join(",")
+    )
 }
 
 /// 同一零件的两个实例：竖直射线要分别命中各自的实例路径。
@@ -501,32 +758,6 @@ fn candidates(
         .iter()
         .flat_map(|part| part.bodies.iter().cloned())
         .collect();
-
-    match focus.bodies.first() {
-        Some(body) => {
-            attempt(
-                r,
-                probe,
-                "body_topology（faces: cylinders）",
-                "cand-body-topology.json",
-                |r| {
-                    tool(
-                        r,
-                        "body_topology",
-                        json!({ "body": body, "faces": "cylinders" }),
-                        STEP_TIMEOUT,
-                    )
-                },
-                |v| format!("{} 个圆柱面", count(v, "cylinders")),
-            )?;
-        }
-        None => probe.candidate(
-            "body_topology（faces: cylinders）",
-            "未跑",
-            "焦点件没有实体",
-            "",
-        ),
-    }
 
     let mut pair = json!({ "bodies": focus.bodies });
     if !context_bodies.is_empty() {
