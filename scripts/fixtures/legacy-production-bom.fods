@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet>
+    <table:table table:name="封面">
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>修订</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>A1</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>工艺变体</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>表面处理甲</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+    <table:table table:name="修订记录">
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>审批号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>发布号</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>SYN-001</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>A1</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+    <table:table table:name="生产物料清单">
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>序号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>料号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>物料描述</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>数量</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>单位</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>图号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>位号</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>1</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>PART-1</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>合成零件</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>2</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>PC</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>cylinder_twice</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>P01,P02</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+    <table:table table:name="PCBA">
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>序号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>料号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>物料描述</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>数量</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>单位</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>1</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>PCB-TEST</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>辅助板</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>9</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>PC</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+    <table:table table:name="调试物料">
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>序号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>料号</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>物料描述</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>数量</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>单位</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell office:value-type="string"><text:p>1</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>TUNE-TEST</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>调试占位件</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>3</text:p></table:table-cell>
+        <table:table-cell office:value-type="string"><text:p>PC</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+</office:spreadsheet>
+</office:body>
+</office:document>

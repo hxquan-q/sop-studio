@@ -168,6 +168,18 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 用上述环境变量重跑 `cargo test --locked -p sop-server --test agent_render native_white_model_presets_isolate_one_repeat_and_export_exact_slot -- --ignored --exact`。此验证不是任意截面剖切、生产大 STEP 或 Windows 桌面验收。
 
+## 旧版生产 BOM 到 XLSX：一键原生验收
+
+准备 Node、Rust、支持 headless 渲染的环境、上面固定版本的 CLI，以及同一个[公开双圆柱 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)：
+
+```sh
+node scripts/check-cad-workbook.mjs /path/to/solidcraft-cli /path/to/cylinder_twice.step
+```
+
+脚本核对 CLI 版本与两个样本的摘要，使用本地文件，不下载原件或引擎。合成 Excel 97 `.xls`（BIFF8）从同目录的 FODS 源表另存而来；源表只包含虚构资料，验收不需要安装 Office。打开文件夹时按内容认出生产 BOM；只导入生产物料页，不把封面、修订、PCBA 或调试物料混入。BOM 位号按原文保留；出图用工程师已分料工序中明确选定的装配实例，不按位号顺序推定对应关系。测试用真实 CLI 出图，沿 XLSX 工作表和绘图的关系查证图片位于正确工序页、正确图位，核对物料行、草稿标签、归档与下载摘要。
+
+这一链路不验证从压缩包直接导入、参考文件的目录/维修流程/续页复刻，也不判断工艺变体是否兼容。表面处理等变体不能因修订号相同而视为可以互换，需工程师核对；不从 CAD 图推断工艺参数。
+
 ## 未测
 
 | 项目 | 影响 | 已有线索 |
