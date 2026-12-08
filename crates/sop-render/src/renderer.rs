@@ -106,6 +106,9 @@ struct Shot {
     /// 出图时的焦点件；爆炸图里是移开后的位置。
     focus: Vec<Part>,
     sights: Vec<Sight>,
+    /// 实际用到的爆炸位移和剖切平面，记入配方。
+    explode: Option<Explode>,
+    section: Option<SectionPlane>,
 }
 
 /// 一个焦点件的拾取结果。
@@ -332,14 +335,15 @@ impl Renderer {
         changes.colored.dedup();
 
         // 着色之后再移开焦点件；取景、拾取和标注都按移开后的位置。
-        let mut focus = focus.to_vec();
-        if let Some(explode) = &request.explode {
-            let offset = explode_offset(explode, &focus, context)?;
-            self.explode(&focus, offset, changes)?;
-            for part in &mut focus {
-                part.bounds = part.bounds.shifted(offset);
-            }
-        }
+        let explode = request
+            .explode
+            .as_ref()
+            .map(|explode| resolve_explode(explode, focus, context))
+            .transpose()?;
+        let focus = match explode {
+            Some(explode) => self.explode(focus, explode, changes)?,
+            None => focus.to_vec(),
+        };
         let focus = &focus[..];
         let cut = request.section.as_ref().map(Cut::new);
         if let Some(cut) = cut {
@@ -429,17 +433,23 @@ impl Renderer {
             png,
             focus: focus.to_vec(),
             sights,
+            explode,
+            section: cut.map(|cut| SectionPlane {
+                origin: cut.origin,
+                normal: cut.normal,
+            }),
         })
     }
 
-    /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移。导入的装配由刚性组整体固定，
-    /// 不解锁时内层实例移动会被拒。检查点之后的改动由 `restore` 一并撤回并核对。
+    /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移，返回移开后重查的焦点件。导入的装配由
+    /// 刚性组整体固定，不解锁时内层实例移动会被拒。检查点之后的改动由 `restore` 一并撤回并核对。
     fn explode(
         &mut self,
         focus: &[Part],
-        offset: Vec3,
+        explode: Explode,
         changes: &mut Changes,
-    ) -> Result<(), RenderError> {
+    ) -> Result<Vec<Part>, RenderError> {
+        let offset = offset_of(explode);
         let checkpoint = self
             .session
             .command("edit.checkpoint", json!({}), STEP_TIMEOUT)?
@@ -463,8 +473,12 @@ impl Renderer {
                 STEP_TIMEOUT,
             )?;
         }
+        let refused = |part: &Part, why: &str| RenderError::Command {
+            name: "occurrence.move".to_owned(),
+            message: format!("焦点件 {} {why}，无法爆炸", join(&part.path)),
+        };
         for part in focus {
-            self.session.command(
+            let reply = self.session.command(
                 "occurrence.move",
                 json!({
                     "occurrence": part.path.last().copied().unwrap_or_default(),
@@ -475,8 +489,21 @@ impl Renderer {
                 }),
                 STEP_TIMEOUT,
             )?;
+            // 被关节固定的零件，SolidCraft 放回原处并回 `reverted: true`，不报错。
+            if reply.get("reverted").and_then(Value::as_bool) == Some(true) {
+                return Err(refused(part, "被关节固定"));
+            }
         }
-        Ok(())
+        // 全部移完再查：焦点件之间有上下级时，移上级会带着下级一起走。
+        let mut moved = Vec::with_capacity(focus.len());
+        for part in focus {
+            let now = self.part(&part.path)?;
+            if !same_place(now.bounds, part.bounds.shifted(offset)) {
+                return Err(refused(part, "移动后不在预期位置"));
+            }
+            moved.push(now);
+        }
+        Ok(moved)
     }
 
     /// 设计里的刚性组，每个导入一行。
@@ -673,6 +700,11 @@ impl Renderer {
         let mut verified = Vec::new();
         let mut findings = Vec::new();
         let mut marks = Vec::with_capacity(shot.focus.len());
+        let picked = if shot.explode.is_some() {
+            "爆炸位移后视线拾取命中可见表面"
+        } else {
+            "视线拾取命中可见表面"
+        };
         for (index, (part, target)) in shot.focus.iter().zip(&request.focus).enumerate() {
             let k = index + 1;
             let id = format!("{}{k}", request.callout_prefix);
@@ -690,7 +722,7 @@ impl Renderer {
                 verified.push(Source {
                     kind: SourceKind::Cad,
                     reference: path,
-                    note: Some(format!("SolidCraft {} 视线拾取命中可见表面", self.version)),
+                    note: Some(format!("SolidCraft {} {picked}", self.version)),
                 });
             } else {
                 findings.push(Finding {
@@ -746,12 +778,16 @@ impl Renderer {
             intent: request.intent.clone(),
             side: request.side,
             verified,
+            explode: shot.explode,
+            section: shot.section,
         };
         RenderedView {
             view: View {
                 id: request.view_id.clone(),
                 purpose: request.purpose,
-                source: ViewSource::Cad { recipe },
+                source: ViewSource::Cad {
+                    recipe: Box::new(recipe),
+                },
                 datum_id: None,
                 anchors,
             },
@@ -770,6 +806,12 @@ impl ViewRequest {
 }
 
 fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
+    // 剖视图的观察方向由剖切面决定，背面和双面都会被悄悄改掉。
+    if request.section.is_some() && request.side != Side::Front {
+        return Err(RenderError::Invalid(
+            "剖视图从剖掉的一侧看，side 只能为 front".to_owned(),
+        ));
+    }
     if request.side == Side::Both {
         return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));
     }
@@ -872,13 +914,13 @@ fn nonzero(v: Vec3) -> bool {
     v.iter().all(|x| x.is_finite()) && norm(v) > 1e-9
 }
 
-/// 焦点件整体移开的位移。方向不给时从参照件包围盒中心指向焦点件包围盒中心，以后可改填
+/// 解析出实际用到的单位方向和距离。方向不给时从参照件包围盒中心指向焦点件包围盒中心，以后可改填
 /// 由孔轴、配合轴算出的装配方向；距离不给时取焦点件中最大的包围盒对角线长。
-fn explode_offset(
+fn resolve_explode(
     explode: &Explode,
     focus: &[Part],
     context: &[Part],
-) -> Result<Vec3, RenderError> {
+) -> Result<Explode, RenderError> {
     let union = |parts: &[Part]| parts.iter().map(|part| part.bounds).reduce(Bounds::union);
     let direction = match (explode.direction, union(focus), union(context)) {
         (Some(direction), _, _) => direction,
@@ -900,7 +942,18 @@ fn explode_offset(
             .map(|part| part.bounds.diag())
             .fold(0.0, f64::max)
     });
-    Ok(scale(direction, distance / norm(direction)))
+    Ok(Explode {
+        direction: Some(scale(direction, 1.0 / norm(direction))),
+        distance: Some(distance),
+    })
+}
+
+/// 解析后的爆炸参数对应的平移量。
+fn offset_of(explode: Explode) -> Vec3 {
+    scale(
+        explode.direction.unwrap_or_default(),
+        explode.distance.unwrap_or_default(),
+    )
 }
 
 fn same_place(a: Bounds, b: Bounds) -> bool {
@@ -1246,14 +1299,29 @@ mod tests {
             world.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
+        /// 模拟 SolidCraft 不报错却没做到位的回复。
+        #[derive(Default, Clone, Copy)]
+        pub struct Quirks {
+            /// 还原检查点时不撤回移动。
+            pub keep_moves: bool,
+            /// 还原检查点时不恢复刚性组。
+            pub keep_unlocked: bool,
+            /// 还原检查点回 `restored: false`，什么都不撤回。
+            pub refuse_restore: bool,
+            /// 只有清除剖切失败。
+            pub fail_clear: bool,
+            /// 移动时回 `reverted: true`，零件留在原处。
+            pub revert_moves: bool,
+            /// 移动时照常回复，零件却没动。
+            pub stuck: bool,
+        }
+
         pub struct Fake {
             pub world: Arc<Mutex<World>>,
             pub broken: bool,
             /// 这个命令或工具一律失败。
             pub fail: Option<&'static str>,
-            /// 还原检查点时不撤回移动，或不恢复刚性组，模拟复原不完整。
-            pub keep_moves: bool,
-            pub keep_unlocked: bool,
+            pub quirks: Quirks,
             pub png: Vec<u8>,
             /// 按射线给出由近到远的命中。
             pub pick: fn(&Value) -> Value,
@@ -1265,8 +1333,7 @@ mod tests {
                     world: Arc::clone(world),
                     broken: false,
                     fail: None,
-                    keep_moves: false,
-                    keep_unlocked: false,
+                    quirks: Quirks::default(),
                     png,
                     pick,
                 }
@@ -1337,11 +1404,15 @@ mod tests {
                         json!({ "checkpoint": 7 })
                     }
                     "edit.restore_checkpoint" => {
+                        let quirks = self.quirks;
+                        if quirks.refuse_restore {
+                            return Ok(json!({ "checkpoint": 7, "restored": false }));
+                        }
                         if let Some((offsets, locked)) = world.saved.clone() {
-                            if !self.keep_moves {
+                            if !quirks.keep_moves {
                                 world.offsets = offsets;
                             }
-                            if !self.keep_unlocked {
+                            if !quirks.keep_unlocked {
                                 world.locked = locked;
                             }
                         }
@@ -1365,12 +1436,23 @@ mod tests {
                         }
                         let translate = vec3(&params["translate"]);
                         world.moves.push(translate);
-                        let offset = world.offsets.entry(path).or_insert([0.0; 3]);
-                        *offset = add(*offset, translate);
+                        if self.quirks.revert_moves {
+                            return Ok(
+                                json!({ "occurrence": 2, "pending": false, "reverted": true }),
+                            );
+                        }
+                        if !self.quirks.stuck {
+                            let offset = world.offsets.entry(path).or_insert([0.0; 3]);
+                            *offset = add(*offset, translate);
+                        }
                         json!({ "occurrence": 2, "pending": false })
                     }
                     "inspect.section" => {
-                        world.sectioned = params.get("clear").is_none();
+                        let clear = params.get("clear").is_some();
+                        if clear && self.quirks.fail_clear {
+                            return Err(refuse("模拟清除失败"));
+                        }
+                        world.sectioned = !clear;
                         json!({ "planes": [] })
                     }
                     "view.pick" => {
@@ -1461,7 +1543,8 @@ mod tests {
     }
 
     use fake::{
-        CONTEXT, FOCUS, Fake, TestResult, World, context_in_front, focus_first, png, request, see,
+        CONTEXT, FOCUS, Fake, Quirks, TestResult, World, context_in_front, focus_first, png,
+        request, see,
     };
 
     const AUTO: Explode = Explode {
@@ -1507,13 +1590,32 @@ mod tests {
         assert!(
             moved[0].abs() < 1e-9 && moved[1].abs() < 1e-9 && (moved[2] - expected).abs() < 1e-9
         );
-        // 拾取朝移开后的焦点件瞄准。
-        let aimed = world
-            .rays
-            .first()
-            .map(|ray| vec3_of(&ray["origin"]))
-            .unwrap_or_default();
-        assert!(aimed[2] > 10.0);
+        // 每个焦点件的第一条射线是中心射线，应穿过移开后的焦点件中心 (0,0,5+√300)。
+        let ray = world.rays.first().ok_or("应发出拾取射线")?;
+        let (origin, dir) = (vec3_of(&ray["origin"]), vec3_of(&ray["dir"]));
+        let center = [0.0, 0.0, 5.0 + expected];
+        let along = dot(sub(center, origin), dir);
+        let miss = norm(sub(sub(center, origin), scale(dir, along)));
+        assert!(miss < 1e-6, "中心射线离移开后的中心 {miss} mm");
+
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        let explode = recipe.explode.ok_or("配方应记下爆炸位移")?;
+        let direction = explode.direction.ok_or("配方应记下解析后的方向")?;
+        assert!(norm(sub(direction, [0.0, 0.0, 1.0])) < 1e-12);
+        assert!(
+            explode
+                .distance
+                .is_some_and(|d| (d - expected).abs() < 1e-9)
+        );
+        assert!(recipe.section.is_none());
+        assert!(recipe.verified.iter().all(|source| {
+            source
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("爆炸位移后"))
+        }));
         assert_eq!(view.view.anchors.len(), 1);
         assert!(view.findings.iter().all(|f| !f.id.ends_with(":blank")));
         Ok(())
@@ -1521,6 +1623,44 @@ mod tests {
 
     fn vec3_of(value: &Value) -> Vec3 {
         std::array::from_fn(|i| value[i].as_f64().unwrap_or_default())
+    }
+
+    #[test]
+    fn refused_moves_fail_and_restore() -> TestResult {
+        let cases = [
+            (
+                Quirks {
+                    revert_moves: true,
+                    ..Quirks::default()
+                },
+                "被关节固定",
+            ),
+            (
+                Quirks {
+                    stuck: true,
+                    ..Quirks::default()
+                },
+                "不在预期位置",
+            ),
+        ];
+        for (quirks, expected) in cases {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.quirks = quirks;
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(Some(AUTO), None));
+            assert!(
+                matches!(&result, Err(RenderError::Command { message, .. }) if message.contains(expected)),
+                "{expected}：{:?}",
+                result.err()
+            );
+            let world = see(&world);
+            assert!(world.index("screenshot").is_none(), "{expected}：不应出图");
+            assert!(world.restored(), "{expected}：解锁应撤回");
+            assert!(!renderer.is_broken(), "{expected}：复原核对通过");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1554,16 +1694,43 @@ mod tests {
 
     #[test]
     fn incomplete_restore_breaks_the_session() -> TestResult {
-        for (keep_moves, keep_unlocked) in [(true, false), (false, true)] {
+        let quirk = |set: fn(&mut Quirks)| {
+            let mut quirks = Quirks::default();
+            set(&mut quirks);
+            quirks
+        };
+        let cases = [
+            ("还原后没撤回移动", quirk(|q| q.keep_moves = true), None),
+            (
+                "还原后刚性组没恢复",
+                quirk(|q| q.keep_unlocked = true),
+                None,
+            ),
+            (
+                "restored 为 false",
+                quirk(|q| q.refuse_restore = true),
+                None,
+            ),
+            (
+                "restore_checkpoint 报错",
+                Quirks::default(),
+                Some("edit.restore_checkpoint"),
+            ),
+        ];
+        for (case, quirks, fail) in cases {
             let dir = tempfile::tempdir()?;
             let world = World::locked();
             let mut fake = Fake::new(&world, png(true)?, focus_first);
-            fake.keep_moves = keep_moves;
-            fake.keep_unlocked = keep_unlocked;
+            fake.quirks = quirks;
+            fake.fail = fail;
             let mut renderer = fake.renderer(dir.path());
             let result = renderer.render(&request(Some(AUTO), None));
-            assert!(matches!(result, Err(RenderError::Restore(_))));
-            assert!(renderer.is_broken());
+            assert!(
+                matches!(result, Err(RenderError::Restore(_))),
+                "{case}：{:?}",
+                result.err()
+            );
+            assert!(renderer.is_broken(), "{case}：会话应标为中断");
             assert!(matches!(
                 renderer.render(&request(None, None)),
                 Err(RenderError::Broken)
@@ -1605,6 +1772,18 @@ mod tests {
         assert_eq!(anchor.point, [0.0, 0.0, 2.0]);
         assert_eq!(anchor.occurrence_path.as_deref(), Some("1/2"));
         assert!(!renderer.is_broken());
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        // 配方记下单位法向的剖切平面。
+        assert_eq!(
+            recipe.section,
+            Some(SectionPlane {
+                origin: [0.0, 0.0, 5.0],
+                normal: [0.0, 0.0, 1.0],
+            })
+        );
+        assert!(recipe.explode.is_none());
 
         // 不剖切时参照件挡在前面，焦点件没有锚点。
         let plain = renderer.render(&request(None, None))?;
@@ -1629,19 +1808,57 @@ mod tests {
         Ok(())
     }
 
+    const SIDEWAYS: SectionPlane = SectionPlane {
+        origin: [0.0; 3],
+        normal: [1.0, 0.0, 0.0],
+    };
+
     #[test]
     fn failed_section_clear_breaks_the_session() -> TestResult {
+        // 设剖切和清除都失败。
         let dir = tempfile::tempdir()?;
         let world = World::locked();
         let mut fake = Fake::new(&world, png(true)?, focus_first);
         fake.fail = Some("inspect.section");
         let mut renderer = fake.renderer(dir.path());
-        let section = SectionPlane {
-            origin: [0.0; 3],
-            normal: [1.0, 0.0, 0.0],
-        };
-        assert!(renderer.render(&request(None, Some(section))).is_err());
+        assert!(renderer.render(&request(None, Some(SIDEWAYS))).is_err());
         assert!(renderer.is_broken());
+
+        // 只有清除失败：出图本身成功，也要报恢复失败并中断会话。
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, focus_first);
+        fake.quirks.fail_clear = true;
+        let mut renderer = fake.renderer(dir.path());
+        let result = renderer.render(&request(None, Some(SIDEWAYS)));
+        assert!(matches!(result, Err(RenderError::Restore(_))));
+        assert!(see(&world).index("screenshot").is_some());
+        assert!(renderer.is_broken());
+        Ok(())
+    }
+
+    #[test]
+    fn section_is_cleared_when_a_later_step_fails() -> TestResult {
+        for fail in ["view.pick", "screenshot"] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.fail = Some(fail);
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(None, Some(SIDEWAYS)));
+            assert!(matches!(result, Err(RenderError::Command { .. })), "{fail}");
+            let world = see(&world);
+            assert_eq!(
+                world
+                    .calls
+                    .iter()
+                    .filter(|c| *c == "inspect.section")
+                    .count(),
+                2,
+                "{fail}：设过剖切就要清除"
+            );
+            assert!(!world.sectioned, "{fail}：剖切应已清除");
+            assert!(!renderer.is_broken(), "{fail}");
+        }
         Ok(())
     }
 
@@ -1665,6 +1882,13 @@ mod tests {
             normal: [0.0; 3],
         };
         assert!(request(None, Some(flat)).check().is_err());
+        // 剖视图只出正面：背面和双面会被剖切面的朝向悄悄改掉。
+        assert!(request(None, Some(SIDEWAYS)).check().is_ok());
+        for side in [Side::Back, Side::Both] {
+            let mut flipped = request(None, Some(SIDEWAYS));
+            flipped.side = side;
+            assert!(flipped.check().is_err(), "{side:?}");
+        }
         let given = Explode {
             direction: Some([0.0, 2.0, 0.0]),
             distance: Some(30.0),
@@ -1677,10 +1901,17 @@ mod tests {
                 max: [1.0; 3],
             },
         };
-        let offset = explode_offset(&given, &[part(FOCUS)], &[part(CONTEXT)]).ok();
-        assert_eq!(offset, Some([0.0, 30.0, 0.0]));
+        let resolved = resolve_explode(&given, &[part(FOCUS)], &[part(CONTEXT)]).ok();
+        assert_eq!(
+            resolved,
+            Some(Explode {
+                direction: Some([0.0, 1.0, 0.0]),
+                distance: Some(30.0),
+            })
+        );
+        assert_eq!(resolved.map(offset_of), Some([0.0, 30.0, 0.0]));
         // 焦点件和参照件中心重合时无法定方向。
-        assert!(explode_offset(&AUTO, &[part(FOCUS)], &[part(CONTEXT)]).is_err());
+        assert!(resolve_explode(&AUTO, &[part(FOCUS)], &[part(CONTEXT)]).is_err());
     }
 
     #[test]
@@ -1709,6 +1940,8 @@ mod tests {
                 hit: None,
                 seen: RAYS_PER_FOCUS,
             }],
+            explode: None,
+            section: None,
         };
         let request = request(None, None);
         let ids = |shot: &Shot| -> Vec<String> {

@@ -395,7 +395,7 @@ fn input_schema(name: &str) -> Value {
                         "distance": {"type": "number", "exclusiveMinimum": 0, "description": "移开的距离，毫米；不填时取焦点件中最大的包围盒对角线长"},
                     }), &[]),
                     "section": object(json!({
-                        "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米"},
+                        "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米。剖视图的 side 只能为 front"},
                         "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面法向，指向要剖掉的一侧"},
                     }), &["origin", "normal"]),
                 }), &["purpose", "focus", "slot", "intent", "side"]),
