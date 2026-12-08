@@ -507,51 +507,59 @@ fn input_schema(name: &str) -> Value {
 }
 
 /// 工具卡片上给人看的一句话。
-pub(crate) fn title(name: &str, args: &Value) -> String {
-    let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
-    let with_query = |what: &str| match s("query") {
-        "" => what.to_owned(),
-        q => format!("{what}：{q}"),
-    };
+pub(crate) fn title(name: &str) -> &'static str {
     match name {
-        "list_projects" => "列出项目".into(),
-        "open_project" => format!("打开项目 {}", s("projectId")),
-        "open_folder" => format!("打开文件夹 {}", s("path")),
-        "files" => "查看项目文件夹".into(),
-        "set_file_role" => format!("指认 {} 的用处", s("path")),
-        "update_project" => "改项目信息".into(),
-        "project" => "读取项目和路线".into(),
-        "bom" => with_query("查 BOM"),
-        "occurrences" => with_query("查 STEP 实例"),
-        "import_findings" => "查导入待核项".into(),
-        "library" => with_query("查公司库"),
-        "skill" => match s("name") {
-            "" => "查看内置技能".into(),
-            n => format!("读取技能 {n}"),
+        "list_projects" => "列出项目",
+        "open_project" => "打开项目",
+        "open_folder" => "打开文件夹",
+        "files" => "查看项目文件夹",
+        "set_file_role" => "指认文件用处",
+        "update_project" => "改项目信息",
+        "project" => "读取项目和路线",
+        "bom" => "查 BOM",
+        "occurrences" => "查 STEP 实例",
+        "import_findings" => "查导入待核项",
+        "library" => "查公司库",
+        "skill" => "查看内置技能",
+        "page" => "读取工序页",
+        "review" => "读取复审结论",
+        "comments" => "查评论",
+        "reply_comment" => "回复评论",
+        "tasks" => "读取任务账本",
+        "render_targets" => "检查图位与出图依据",
+        "render_status" => "查出图作业",
+        "view_image" => "查看工序图片",
+        "write_page" => "写工序草稿",
+        "draft_operation" => "起草工序类别与分料",
+        "render" => "提交工序出图",
+        "generate" => "生成 XLSX 修订",
+        "add_task" => "记录任务",
+        "start_task" => "开始任务",
+        "submit_task" => "提交任务核验",
+        "cancel_task" => "取消任务",
+        "propose_plan" => "提交计划待确认",
+        "dispatch" => "派发子 Agent 任务",
+        "ask" => "向工程师提问",
+        _ => "工具活动",
+    }
+}
+
+pub(crate) fn public_tool(name: &str) -> &str {
+    TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .map_or("other", |tool| tool.name)
+}
+
+pub(crate) fn public_outcome(outcome: &ToolOutcome) -> ToolOutcome {
+    match outcome {
+        ToolOutcome::Ok => ToolOutcome::Ok,
+        ToolOutcome::Blocked { .. } => ToolOutcome::Blocked {
+            reason: "工具未获准或缺少所需条件，请核对工序状态".into(),
         },
-        "page" => format!("读取 {}", s("pageId")),
-        "review" => "读取复审结论".into(),
-        "comments" => match s("pageId") {
-            "" => "查评论".into(),
-            p => format!("查 {p} 的评论"),
+        ToolOutcome::Failed { .. } => ToolOutcome::Failed {
+            message: "工具未完成，请核对项目状态后重试".into(),
         },
-        "reply_comment" => format!("回复评论 {}", s("commentId")),
-        "tasks" => "读取任务账本".into(),
-        "render_targets" => format!("查 {} 的图位与出图依据", s("pageId")),
-        "render_status" => format!("查出图作业 {}", s("jobId")),
-        "view_image" => format!("看图 {}", s("path")),
-        "write_page" => format!("写 {} 的草稿", s("pageId")),
-        "draft_operation" => format!("起草 {} 的类别与分料", s("pageId")),
-        "render" => format!("给 {} 安排出图", s("pageId")),
-        "generate" => "生成修订".into(),
-        "add_task" => format!("记任务：{}", s("title")),
-        "start_task" => format!("开始任务 {}", s("taskId")),
-        "submit_task" => format!("交任务 {} 核验", s("taskId")),
-        "cancel_task" => format!("取消任务 {}", s("taskId")),
-        "propose_plan" => "交计划给你确认".into(),
-        "dispatch" => format!("派子 Agent 做任务 {}", s("taskId")),
-        "ask" => "向你提问".into(),
-        other => other.to_owned(),
     }
 }
 
@@ -796,6 +804,7 @@ struct Output {
     text: String,
     image: Option<(&'static str, String)>,
     workbook: Option<WorkbookArtifact>,
+    render_job_id: Option<String>,
     /// 这次调用写过的页。
     pages: Vec<String>,
 }
@@ -806,6 +815,7 @@ impl Output {
             text: cap(&value.to_string()),
             image: None,
             workbook: None,
+            render_job_id: None,
             pages: Vec::new(),
         }
     }
@@ -1112,7 +1122,7 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
         return refused(&format!("没有工具 {name}"));
     };
 
-    let (cid_owned, input, card) = (cid.to_owned(), args.to_string(), title(tool.name, &args));
+    let (cid_owned, card) = (cid.to_owned(), title(tool.name));
     let opened = with_store(state, move |store| {
         let ctx = Ctx::resolve(store, &cid_owned, role)?;
         let call_id = random_hex(8).map_err(|e| StoreError::Io {
@@ -1126,8 +1136,8 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
             EventBody::ToolCall {
                 call_id: call_id.clone(),
                 tool: name,
-                title: card,
-                input,
+                title: card.into(),
+                input: String::new(),
             },
         )?;
         Ok((ctx, call_id))
@@ -1157,13 +1167,14 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                     text: e.message,
                     image: None,
                     workbook: None,
+                    render_job_id: None,
                     pages: Vec::new(),
                 },
             )
         }
     };
     let is_error = outcome != ToolOutcome::Ok;
-    let (text, pages, workbook) = (output.text.clone(), output.pages.clone(), output.workbook);
+    let (pages, workbook, render_job_id) = (output.pages, output.workbook, output.render_job_id);
     let recorded = with_store(state, move |store| {
         store.append_event(
             &ctx.cid,
@@ -1171,10 +1182,11 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
             &ctx.actor,
             EventBody::ToolResult {
                 call_id,
-                outcome,
-                output: text,
+                outcome: public_outcome(&outcome),
+                output: String::new(),
                 pages,
                 workbook,
+                render_job_id,
             },
         )
     })
@@ -1350,11 +1362,14 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         _ => None,
     };
     let job = renders::queue(state, pid, a.page_id, order, Some(draft), done).await?;
-    Ok(Output::json(json!({
-        "jobId": job.id,
-        "state": job.state,
-        "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
-    })))
+    Ok(Output {
+        render_job_id: Some(job.id.clone()),
+        ..Output::json(json!({
+            "jobId": job.id,
+            "state": job.state,
+            "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
+        }))
+    })
 }
 
 /// 打开或新建文件夹项目，把附件复制进去，返回文件夹状态（资料齐了随之排上导入）。
@@ -2093,6 +2108,7 @@ fn run(
                 text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
                 image: Some((mime, STANDARD.encode(bytes))),
                 workbook: None,
+                render_job_id: None,
                 pages: Vec::new(),
             })
         }

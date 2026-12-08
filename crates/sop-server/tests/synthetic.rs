@@ -1392,7 +1392,7 @@ async fn mcp_agent_writes_drafts_through_the_gates() -> TestResult {
     assert_ne!(written["version"], base);
     let events = chat.events()?;
     assert!(events.iter().any(|b| matches!(b,
-        EventBody::ToolCall { tool, title, .. } if tool == "write_page" && title == "写 OP2 的草稿")));
+        EventBody::ToolCall { tool, title, .. } if tool == "write_page" && title == "写工序草稿")));
     assert!(events.iter().any(|b| matches!(b,
         EventBody::ToolResult { outcome: ToolOutcome::Ok, pages, .. } if pages == &["OP2".to_owned()])));
 

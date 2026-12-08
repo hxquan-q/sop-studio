@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sop_model::{EventBody, ModelSpec, ToolOutcome};
+use sop_model::{ActivityStage, EventBody, ModelSpec};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -37,8 +37,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const FLUSH_BYTES: usize = 512;
 /// 攒着的片段最多等这么久就交出。
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
-/// 非 Studio 工具的结果卡片最多留这么多字。
-const RESULT_CHARS: usize = 2000;
 /// 档案目录里记会话编号的文件。
 const SESSION_FILE: &str = "session.json";
 /// Rebon 给插话编的消息编号前缀；回显 `queued_user_message` 时带这个编号的就是插话已送进模型。
@@ -210,7 +208,8 @@ impl AgentProcess {
             secret: spec.provider.api_key.clone(),
             on_update,
             log: log.clone(),
-            text: None,
+            text: String::new(),
+            model_working: false,
             calls: HashMap::new(),
         };
         tokio::spawn(reader.run(launched.reader));
@@ -415,23 +414,11 @@ async fn write_lines(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TextKind {
-    Reply,
-    Thought,
-}
-
-/// 一次工具调用的已知情况。
+/// ACP 的 Studio 工具通知只用于检测空转，真实调用和结果由 MCP 服务记录。
 #[derive(Default)]
 struct Call {
     name: String,
-    /// 已交出 [`AgentUpdate::ToolUsed`]。
     used: bool,
-    /// 已记了卡片（只记非 Studio 工具）。
-    carded: bool,
-    /// 许可被拒。
-    rejected: bool,
-    finished: bool,
 }
 
 struct Reader {
@@ -445,7 +432,8 @@ struct Reader {
     secret: String,
     on_update: UpdateSink,
     log: PathBuf,
-    text: Option<(TextKind, String)>,
+    text: String,
+    model_working: bool,
     calls: HashMap<String, Call>,
 }
 
@@ -545,8 +533,11 @@ impl Reader {
         let allow = tool
             .strip_prefix(STUDIO_TOOL_PREFIX)
             .is_some_and(|short| self.allow.contains(short));
-        if !allow && let Some(call_id) = params["toolCall"]["toolCallId"].as_str() {
-            self.calls.entry(call_id.to_owned()).or_default().rejected = true;
+        if !allow {
+            self.flush();
+            self.event(EventBody::Activity {
+                stage: ActivityStage::ToolPermissionDenied,
+            });
         }
         Ok(choose_option(&params["options"], allow))
     }
@@ -555,14 +546,21 @@ impl Reader {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" if update["content"]["type"] == "text" => {
-                self.push(TextKind::Reply, &text(&update["content"]["text"]));
+                self.model_working = false;
+                self.push(&text(&update["content"]["text"]));
             }
-            "agent_thought_chunk" if update["content"]["type"] == "text" => {
-                self.push(TextKind::Thought, &text(&update["content"]["text"]));
+            "agent_thought_chunk" | "thinking_delta" => {
+                self.flush();
+                if !self.model_working {
+                    self.model_working = true;
+                    self.event(EventBody::Activity {
+                        stage: ActivityStage::ModelWorking,
+                    });
+                }
             }
-            "thinking_delta" => self.push(TextKind::Thought, &text(&update["text"])),
-            "thinking_end" => self.flush(),
+            "thinking_end" => self.model_working = false,
             "tool_call" | "tool_call_update" => {
+                self.model_working = false;
                 self.flush();
                 self.tool(update);
             }
@@ -591,26 +589,17 @@ impl Reader {
         }
     }
 
-    fn push(&mut self, kind: TextKind, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.text.as_ref().is_some_and(|(k, _)| *k != kind) {
-            self.flush();
-        }
-        let (_, buffer) = self.text.get_or_insert_with(|| (kind, String::new()));
-        buffer.push_str(text);
-        if buffer.len() >= FLUSH_BYTES {
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.text.len() >= FLUSH_BYTES {
             self.flush();
         }
     }
 
     fn flush(&mut self) {
-        if let Some((kind, text)) = self.text.take() {
-            self.event(match kind {
-                TextKind::Reply => EventBody::Reply { text },
-                TextKind::Thought => EventBody::Thought { text },
-            });
+        if !self.text.is_empty() {
+            let text = std::mem::take(&mut self.text);
+            self.event(EventBody::Reply { text });
         }
     }
 
@@ -618,99 +607,33 @@ impl Reader {
         let Some(call_id) = update["toolCallId"].as_str() else {
             return;
         };
-        let agent = self.agent.clone();
         let call = self.calls.entry(call_id.to_owned()).or_default();
         if call.name.is_empty()
             && let Some(title) = update["title"].as_str()
         {
             call.name = title.to_owned();
         }
-        let input = update.get("rawInput").filter(|v| !v.is_null()).cloned();
-        let studio = call
+        let Some(tool) = call
             .name
             .strip_prefix(STUDIO_TOOL_PREFIX)
-            .map(str::to_owned);
-        let mut out = Vec::new();
-        if let Some(input) = &input
-            && !call.used
-        {
-            call.used = true;
-            out.push(AgentUpdate::ToolUsed {
-                agent: agent.clone(),
-                call_id: call_id.to_owned(),
-                tool: studio.clone().unwrap_or_else(|| call.name.clone()),
-                input: input.clone(),
-            });
-        }
-        // Studio 工具的卡片由 MCP 服务记，这里只记其他工具。
-        if studio.is_none() && !call.finished {
-            if !call.carded {
-                call.carded = true;
-                out.push(AgentUpdate::Event {
-                    agent: agent.clone(),
-                    body: Box::new(EventBody::ToolCall {
-                        call_id: call_id.to_owned(),
-                        tool: call.name.clone(),
-                        title: call.name.clone(),
-                        input: input
-                            .as_ref()
-                            .map_or_else(|| "{}".to_owned(), Value::to_string),
-                    }),
-                });
-            }
-            let status = update["status"].as_str().unwrap_or_default();
-            if matches!(status, "completed" | "failed") {
-                call.finished = true;
-                let outcome = match status {
-                    "completed" => ToolOutcome::Ok,
-                    _ if call.rejected => ToolOutcome::Blocked {
-                        reason: "内置 Agent 只能用 Studio 的工具".to_owned(),
-                    },
-                    _ => ToolOutcome::Failed {
-                        message: "工具执行失败".to_owned(),
-                    },
-                };
-                out.push(AgentUpdate::Event {
-                    agent,
-                    body: Box::new(EventBody::ToolResult {
-                        call_id: call_id.to_owned(),
-                        outcome,
-                        output: tool_output(update),
-                        workbook: None,
-                        pages: Vec::new(),
-                    }),
-                });
-            }
-        }
-        for update in out {
-            self.emit(update);
-        }
-    }
-}
-
-/// 工具结果里的文字：ACP 的 `content` 文本块，没有时用 `rawOutput`。
-fn tool_output(update: &Value) -> String {
-    let mut text = update["content"]
-        .as_array()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| b["content"]["text"].as_str().or(b["text"].as_str()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    if text.is_empty() {
-        text = match &update["rawOutput"] {
-            Value::Null => String::new(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+            .filter(|name| self.allow.contains(*name))
+        else {
+            return;
         };
+        let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) else {
+            return;
+        };
+        if !call.used {
+            call.used = true;
+            let event = AgentUpdate::ToolUsed {
+                agent: self.agent.clone(),
+                call_id: call_id.to_owned(),
+                tool: tool.to_owned(),
+                input: input.clone(),
+            };
+            self.emit(event);
+        }
     }
-    if text.chars().count() > RESULT_CHARS {
-        text = text.chars().take(RESULT_CHARS).collect::<String>() + "…";
-    }
-    text
 }
 
 #[cfg(test)]
@@ -779,19 +702,29 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(matches!(bodies[0], EventBody::Thought { text } if text == "先看一下"));
-        assert!(matches!(bodies[1], EventBody::Reply { text } if text == "依据如下"));
-        assert!(matches!(bodies[2], EventBody::ToolCall { tool, .. } if tool == "Bash"));
+        assert_eq!(bodies.len(), 3);
         assert!(matches!(
-            bodies[3],
-            EventBody::ToolResult {
-                outcome: ToolOutcome::Blocked { .. },
-                ..
+            bodies[0],
+            EventBody::Activity {
+                stage: ActivityStage::ModelWorking
             }
         ));
-        assert!(seen.iter().any(
-            |u| matches!(u, AgentUpdate::ToolUsed { tool, input, .. } if tool == "Bash" && input["command"] == "dir")
+        assert!(matches!(bodies[1], EventBody::Reply { text } if text == "依据如下"));
+        assert!(matches!(
+            bodies[2],
+            EventBody::Activity {
+                stage: ActivityStage::ToolPermissionDenied
+            }
         ));
+        assert!(
+            !seen
+                .iter()
+                .any(|u| matches!(u, AgentUpdate::ToolUsed { tool, .. } if tool == "Bash"))
+        );
+        let public = serde_json::to_string(&bodies)?;
+        assert!(
+            !public.contains("先看") && !public.contains("command") && !public.contains("Bash")
+        );
         assert!(
             seen.iter()
                 .any(|u| matches!(u, AgentUpdate::Title { title, .. } if title == "起草 A09"))

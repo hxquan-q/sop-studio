@@ -125,6 +125,10 @@ enum Input {
     JobStarted {
         turn_id: String,
     },
+    JobProgress {
+        turn_id: String,
+        event: Box<EventBody>,
+    },
     /// `note` 为空时作业没排上，只撤掉等待。
     JobDone {
         turn_id: String,
@@ -257,6 +261,19 @@ pub(crate) struct JobWatch {
 }
 
 impl JobWatch {
+    pub(crate) fn progress(&self, job_id: &str, done: u32, total: u32, state: sop_model::JobState) {
+        let _ = self.tx.send(Input::JobProgress {
+            turn_id: self.turn_id.clone(),
+            event: Box::new(EventBody::Job {
+                job_id: job_id.into(),
+                title: "工序出图".into(),
+                done,
+                total,
+                state,
+            }),
+        });
+    }
+
     /// `note` 是交给主 Agent 的一行结果。
     pub(crate) fn finish(mut self, note: String) {
         self.note = Some(note);
@@ -515,6 +532,9 @@ impl Driver {
                 if let Some(turn) = self.turn_mut(&turn_id) {
                     turn.jobs += 1;
                 }
+            }
+            Input::JobProgress { turn_id, event } => {
+                self.record(Some(&turn_id), Actor::Studio, *event).await;
             }
             Input::JobDone { turn_id, note } => {
                 if let Some(turn) = self.turn_mut(&turn_id) {
@@ -1096,7 +1116,7 @@ impl Driver {
                 {
                     let idle_secs = turn.repeat.idle_secs();
                     let repeat = RepeatedCall {
-                        title: mcp::title(&tool, &input),
+                        title: mcp::title(&tool).into(),
                         count,
                     };
                     self.stall(idle_secs, Some(repeat)).await;
@@ -1259,10 +1279,8 @@ impl Driver {
                 }
                 let count = sub.repeat.note(format!("{tool} {input}"));
                 if count >= REPEAT_LIMIT {
-                    let message = format!(
-                        "连续 {count} 次「{}」，没有进展，已停下",
-                        mcp::title(&tool, &input)
-                    );
+                    let message =
+                        format!("连续 {count} 次「{}」，没有进展，已停下", mcp::title(&tool));
                     self.fail_sub(agent_id, message).await;
                     self.advance().await;
                 }

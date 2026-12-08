@@ -10,7 +10,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
-use sop_model::{FieldRef, Finding, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource};
+use sop_model::{
+    FieldRef, Finding, JobState, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource,
+};
 use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
@@ -118,6 +120,26 @@ impl RenderFailureCode {
             code: Some(self),
         }
     }
+}
+
+pub(crate) fn safe_job_failure(message: &str) -> &str {
+    use RenderFailureCode as Code;
+    let known = [
+        Code::SourceUnavailable,
+        Code::SourceChanged,
+        Code::PageChanged,
+        Code::SlotConflict,
+        Code::EngineUnavailable,
+        Code::EngineTimeout,
+        Code::EngineRejected,
+        Code::StorageUnavailable,
+        Code::JobUnavailable,
+    ];
+    known
+        .into_iter()
+        .map(Code::reason)
+        .find(|reason| *reason == message)
+        .unwrap_or("后台出图未完成，请检查工序状态后重试")
 }
 
 impl From<RenderError> for RenderFailureCode {
@@ -329,6 +351,9 @@ pub(crate) async fn queue(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
+    // 历史对话可重放上次启动的作业号，不能把它复用给新作业并错误取消。
+    let unique = crate::mcp::random_hex(12)
+        .map_err(|_| ApiError::internal("现在不能建立出图作业，请稍后重试"))?;
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
         let overlaps = |entry: &Queued| {
@@ -354,7 +379,7 @@ pub(crate) async fn queue(
             }
         }
         let job = RenderJob {
-            id: format!("render-{}", jobs.len() + 1),
+            id: format!("render-{unique}-{}", jobs.len() + 1),
             project_id: project_id.clone(),
             page_id: page_id.clone(),
             state: RenderJobState::Running {
@@ -388,18 +413,25 @@ pub(crate) async fn queue(
         job.id.clone(),
         job.page_id.clone(),
     );
+    let total = if order.side == Side::Both { 2 } else { 1 };
+    if let Some(watch) = &watch {
+        watch.progress(&job_id, 0, total, JobState::Running);
+    }
     tokio::task::spawn_blocking(move || {
         let control = JobControl {
             jobs: &jobs,
             id: &job_id,
         };
-        let outcome = run(work, &store, &session, &control);
-        if let Err(code) = outcome.as_ref() {
+        let outcome = run(work, &store, &session, &control).map_err(|code| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Ok(job) = control.running(&mut jobs) {
-                job.state = code.state();
+            match control.running(&mut jobs) {
+                Ok(job) => {
+                    job.state = code.state();
+                    code
+                }
+                Err(terminal) => terminal,
             }
-        }
+        });
         let note = match &outcome {
             Ok(findings) if findings.is_empty() => format!("- 出图 {job_id}（页 {page}）已完成。"),
             Ok(findings) => format!(
@@ -416,6 +448,19 @@ pub(crate) async fn queue(
             }
         };
         if let Some(watch) = watch {
+            let (done, state) = match outcome {
+                Ok(_) => (total, JobState::Completed),
+                Err(RenderFailureCode::Cancelled | RenderFailureCode::Superseded) => {
+                    (0, JobState::Cancelled)
+                }
+                Err(code) => (
+                    0,
+                    JobState::Failed {
+                        message: code.reason().into(),
+                    },
+                ),
+            };
+            watch.progress(&job_id, done, total, state);
             watch.finish(note);
         }
     });

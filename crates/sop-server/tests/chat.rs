@@ -24,8 +24,8 @@ use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_model::{
-    Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page, Project,
-    SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
+    ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page,
+    Project, SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig};
 use sop_store::{NewTask, Store};
@@ -373,7 +373,10 @@ async fn turn_completes_and_the_process_stays_for_the_next() -> TestResult {
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
     let events = h.events()?;
     assert!(events.iter().any(|e| matches!(
-        &e.body, EventBody::Thought { text } if text.contains("先看看")
+        &e.body,
+        EventBody::Activity {
+            stage: ActivityStage::ModelWorking
+        }
     )));
     assert_eq!(replies(&events, agent), "看完了");
     // Rebon 起的标题换掉默认标题。
@@ -475,6 +478,84 @@ async fn stop_also_ends_what_an_undelivered_steer_would_start() -> TestResult {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_keeps_order_but_never_exposes_legacy_trace_contents() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let user = message("查看公开进度");
+    let turn = h
+        .side
+        .start_turn(&h.cid, user, ChatMode::Dispatch, model("m"))?;
+    let secret = "private-trace-key";
+    let actor = Actor::Agent { model: model("m") };
+    let thought = h.side.append_event(
+        &h.cid,
+        Some(&turn.id),
+        &actor,
+        EventBody::Thought {
+            text: secret.into(),
+        },
+    )?;
+    h.side.append_event(
+        &h.cid,
+        Some(&turn.id),
+        &actor,
+        EventBody::ToolCall {
+            call_id: secret.into(),
+            tool: "open_folder".into(),
+            title: format!("打开 /home/{secret}"),
+            input: secret.into(),
+        },
+    )?;
+    h.side.append_event(
+        &h.cid,
+        Some(&turn.id),
+        &actor,
+        EventBody::ToolResult {
+            call_id: secret.into(),
+            outcome: ToolOutcome::Failed {
+                message: secret.into(),
+            },
+            output: secret.into(),
+            pages: vec![],
+            workbook: None,
+            render_job_id: None,
+        },
+    )?;
+    h.side.finish_turn(
+        &turn.id,
+        TurnOutcome::Failed {
+            message: secret.into(),
+        },
+    )?;
+    let path = format!("/api/conversations/{}/events", h.cid);
+    let text = stream(
+        &h.state.router(),
+        &path,
+        Some(thought.seq - 1),
+        "turnFinished",
+    )
+    .await?;
+    assert_eq!(
+        ids(&text),
+        [
+            thought.seq,
+            thought.seq + 1,
+            thought.seq + 2,
+            thought.seq + 3
+        ]
+    );
+    assert!(
+        text.contains("modelWorking") && text.contains("打开文件夹") && text.contains("toolResult")
+    );
+    assert!(!text.contains(secret) && !text.contains("/home/") && !text.contains("\"thought\""));
+    let (status, overview) = h
+        .http(Method::GET, &format!("/api/conversations/{}", h.cid), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!overview.to_string().contains(secret));
     Ok(())
 }
 
@@ -971,7 +1052,7 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
 
     let events = h.events()?;
-    let results: Vec<(&ToolOutcome, &str)> = events
+    let results: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.body {
             EventBody::ToolResult {
@@ -981,22 +1062,18 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
         })
         .collect();
     assert!(
-        matches!(results.first(), Some((ToolOutcome::Blocked { reason }, _)) if reason.contains("本对话没有附件 nope")),
+        matches!(results.first(), Some((ToolOutcome::Blocked { .. }, ""))),
         "{results:?}"
     );
-    let Some((ToolOutcome::Ok, output)) = results.get(1) else {
-        return Err(format!("打开文件夹没成：{results:?}").into());
-    };
-    let opened: Value = serde_json::from_str(output)?;
-    assert_eq!(opened["project"]["name"], "新产品");
-    assert_eq!(opened["import"]["kind"], "running", "{opened}");
-    // 导入完成的通知交给主 Agent 后，它又答了一段。
-    assert_eq!(replies(&events, agent), "好的。");
-    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
-    assert_eq!(
-        h.side.conversation(&h.cid)?.project_id.as_deref(),
-        Some(pid)
+    assert!(
+        matches!(results.get(1), Some((ToolOutcome::Ok, ""))),
+        "{results:?}"
     );
+    // 从真实归属与导入结果验收，不从工具追踪里的私有 payload 解析路径。
+    assert_eq!(replies(&events, agent), "好的。");
+    let conversation = h.side.conversation(&h.cid)?;
+    let pid = conversation.project_id.as_deref().ok_or("没有项目编号")?;
+    assert_eq!(h.side.project(pid)?.name, "新产品");
     assert_eq!(h.side.project(pid)?.route.len(), 2);
     for name in ["路线.csv", "bom.xlsx", "实例.json"] {
         assert!(folder.join(name).is_file(), "{name} 没复制进文件夹");
@@ -1013,7 +1090,7 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
             EventBody::ToolResult { outcome, .. } => Some(outcome.clone()),
             _ => None,
         }),
-        Some(ToolOutcome::Blocked { reason }) if reason.contains("另开对话")
+        Some(ToolOutcome::Blocked { .. })
     ));
     assert!(!other.exists());
     Ok(())

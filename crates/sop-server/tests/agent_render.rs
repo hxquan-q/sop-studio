@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -15,9 +16,12 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
-use sop_model::{ChatEvent, ChatMode, DRAFT_LABEL, EventBody, ModelRef, ToolOutcome, UserMessage};
-use sop_server::{AppState, SeatRole, TOKEN_HEADER};
+use sop_model::{
+    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, JobState, ModelRef, ToolOutcome, UserMessage,
+};
+use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
 use sop_writer::{
     BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
@@ -257,7 +261,13 @@ impl Studio {
 
     fn open(dir: TempDir, exe: PathBuf, conversation: Option<String>) -> Result<Self> {
         let data = dir.path().join("studio");
-        let state = AppState::new(Store::open(&data)?, None, Some(exe.clone()))?;
+        let state = AppState::new(Store::open(&data)?, None, Some(exe.clone()))?.with_chat(
+            ChatConfig::new(
+                Arc::new(FakeLauncher::default()),
+                dir.path().join("chat"),
+                "http://127.0.0.1:1".into(),
+            ),
+        )?;
         let mut side = Store::open(&data)?;
         let model = ModelRef {
             provider_id: "test".into(),
@@ -402,6 +412,35 @@ impl Studio {
                     return Result::Ok(job);
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?
+    }
+
+    async fn job_events(&self, id: &str) -> Result<Vec<(u32, u32, JobState)>> {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let events: Vec<_> = self
+                    .events()?
+                    .into_iter()
+                    .filter_map(|event| match event.body {
+                        EventBody::Job {
+                            job_id,
+                            done,
+                            total,
+                            state,
+                            ..
+                        } if job_id == id => Some((done, total, state)),
+                        _ => None,
+                    })
+                    .collect();
+                if events
+                    .last()
+                    .is_some_and(|(_, _, state)| *state != JobState::Running)
+                {
+                    return Result::Ok(events);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?
@@ -717,6 +756,53 @@ async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
 }
 
 #[tokio::test]
+async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+    let queued = studio
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !studio.dir.path().join("rpc.entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let id = queued["jobId"].as_str().ok_or("job id")?;
+    let (status, _) = studio
+        .request(Method::DELETE, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    fs::remove_file(hold)?;
+    assert_eq!(
+        studio.job_events(id).await?,
+        [(0, 1, JobState::Running), (0, 1, JobState::Cancelled)]
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
+        json!([])
+    );
+    let studio = studio.reopen()?;
+    let t = studio.targets(TARGET).await?;
+    let fresh = studio
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    assert_ne!(fresh["jobId"], id);
+    let (status, _) = studio
+        .request(Method::DELETE, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
     check_workflow(
         Studio::new(None, true)?,
@@ -993,6 +1079,15 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
         .await?;
     assert_eq!(job["state"]["kind"], "done", "{job}");
     assert_eq!(job["pageId"], TARGET);
+    let id = queued["jobId"].as_str().ok_or("job id")?;
+    assert_eq!(
+        studio.job_events(id).await?,
+        [(0, 1, JobState::Running), (1, 1, JobState::Completed)]
+    );
+    assert!(studio.events()?.iter().any(|event| matches!(&event.body,
+        EventBody::ToolResult { render_job_id: Some(reported), outcome: ToolOutcome::Ok, output, .. }
+            if reported == id && output.is_empty()
+    )));
     let page = studio.api(&format!("pages/{TARGET}"), None).await?;
     let panel = &page["panels"][0];
     assert_eq!(panel["id"], PANEL);

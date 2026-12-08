@@ -15,8 +15,9 @@ use futures_util::Stream;
 use serde::Deserialize;
 use sop_agent::{AgentError, ProviderDraft, test_connection};
 use sop_model::{
-    Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings, ConnectionTest,
-    Conversation, EventBody, PageWrite, TaskState, Turn, UserMessage,
+    ActivityStage, Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings,
+    ConnectionTest, Conversation, EventBody, JobState, PageWrite, SubAgentState, TaskState, Turn,
+    TurnOutcome, UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
@@ -228,7 +229,16 @@ async fn conversation(
     let view = with_store(&state, move |s| {
         Ok(ConversationView {
             conversation: s.conversation(&cid)?,
-            turns: s.turns(&cid)?,
+            turns: s
+                .turns(&cid)?
+                .into_iter()
+                .map(|mut turn| {
+                    if let Some(outcome) = &mut turn.outcome {
+                        public_turn_outcome(outcome);
+                    }
+                    turn
+                })
+                .collect(),
             tasks: s.tasks(&cid)?,
         })
     })
@@ -301,7 +311,8 @@ struct Feed {
 impl Feed {
     async fn next(mut self) -> Option<(Result<Event, axum::Error>, Self)> {
         loop {
-            if let Some(e) = self.queue.pop_front() {
+            if let Some(mut e) = self.queue.pop_front() {
+                public_event(&mut e.body);
                 let event = Event::default().id(e.seq.to_string()).json_data(&e);
                 return Some((event, self));
             }
@@ -318,6 +329,71 @@ impl Feed {
                 None => tokio::time::sleep(POLL).await,
             }
         }
+    }
+}
+
+/// 历史序号保持不变。只投影公开状态，不重写原归档，也不把私有流重发给 Web。
+fn public_event(body: &mut EventBody) {
+    match body {
+        EventBody::Thought { .. } => {
+            *body = EventBody::Activity {
+                stage: ActivityStage::ModelWorking,
+            }
+        }
+        EventBody::ToolCall {
+            call_id,
+            tool,
+            title,
+            input,
+        } => {
+            public_call_id(call_id);
+            *tool = crate::mcp::public_tool(tool).into();
+            *title = crate::mcp::title(tool).into();
+            input.clear();
+        }
+        EventBody::ToolResult {
+            call_id,
+            outcome,
+            output,
+            ..
+        } => {
+            public_call_id(call_id);
+            *outcome = crate::mcp::public_outcome(outcome);
+            output.clear();
+        }
+        EventBody::TurnFinished { outcome, .. } => public_turn_outcome(outcome),
+        EventBody::Error { message, provider } => {
+            *message = "模型服务未完成本轮，请检查模型配置或重试".into();
+            *provider = None;
+        }
+        EventBody::SubAgent { agent } => {
+            if let SubAgentState::Failed { message } = &mut agent.state {
+                *message = "子 Agent 未完成任务".into();
+            }
+        }
+        EventBody::Stalled {
+            repeat: Some(repeat),
+            ..
+        } => repeat.title = "重复调用工具".into(),
+        EventBody::Job {
+            state: JobState::Failed { message },
+            ..
+        } => {
+            *message = crate::renders::safe_job_failure(message).into();
+        }
+        _ => {}
+    }
+}
+
+fn public_call_id(id: &mut String) {
+    *id = format!("call-{}", sop_store::sha256_hex(id.as_bytes()));
+}
+
+fn public_turn_outcome(outcome: &mut TurnOutcome) {
+    if let TurnOutcome::Failed { message } = outcome
+        && message != "应用重启，本轮中断"
+    {
+        *message = "本轮未完成，请检查模型配置或重试".into();
     }
 }
 
