@@ -95,10 +95,7 @@ fn snapshot(digest: &str, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error
     snapshot_with(version(digest), parts)
 }
 
-fn snapshot_with(
-    version: Version,
-    parts: &[Part],
-) -> Result<Snapshot, Box<dyn std::error::Error>> {
+fn snapshot_with(version: Version, parts: &[Part]) -> Result<Snapshot, Box<dyn std::error::Error>> {
     let instances: Vec<Instance> = parts
         .iter()
         .map(|p| Instance {
@@ -333,11 +330,7 @@ fn rotation_within_tolerance_is_ignored() -> Result<(), Box<dyn std::error::Erro
 #[test]
 fn scaled_identity_rotation_is_not_a_change() -> Result<(), Box<dyn std::error::Error>> {
     // 带缩放的姿态矩阵：按列归一之后与单位阵相同，夹角必须恰为 0。
-    let scaled = [
-        [0.999, 0.0, 0.0],
-        [0.0, 0.999, 0.0],
-        [0.0, 0.0, 0.999],
-    ];
+    let scaled = [[0.999, 0.0, 0.0], [0.0, 0.999, 0.0], [0.0, 0.0, 0.999]];
     let mut parts = base();
     replace(
         &mut parts,
@@ -392,25 +385,11 @@ fn thirty_degree_rotation_with_new_ids_is_suspected() -> Result<(), Box<dyn std:
     ];
     let old = snapshot(
         "sha256:old",
-        &[Part::new(
-            "1/20",
-            "销",
-            [46.0, 30.0, 0.0],
-            [62.0, 38.0, 30.0],
-            400.0,
-        )
-        .rotated(identity)],
+        &[Part::new("1/20", "销", [46.0, 30.0, 0.0], [62.0, 38.0, 30.0], 400.0).rotated(identity)],
     )?;
     let new = snapshot(
         "sha256:new",
-        &[Part::new(
-            "1/40",
-            "销",
-            [50.0, 29.0, 0.0],
-            [52.0, 51.0, 30.0],
-            400.0,
-        )
-        .rotated(turn)],
+        &[Part::new("1/40", "销", [50.0, 29.0, 0.0], [52.0, 51.0, 30.0], 400.0).rotated(turn)],
     )?;
 
     let changes = diff(&old, &new)?;
@@ -479,7 +458,8 @@ fn child_moving_is_reported_only_on_the_child() -> Result<(), Box<dyn std::error
     replace(
         &mut parts,
         "1/20",
-        Part::new("1/20", "螺钉", [5.0, 5.0, 0.0], [15.0, 15.0, 25.0], 50.0).placed([5.0, 5.0, 0.0]),
+        Part::new("1/20", "螺钉", [5.0, 5.0, 0.0], [15.0, 15.0, 25.0], 50.0)
+            .placed([5.0, 5.0, 0.0]),
     );
     replace(
         &mut parts,
@@ -572,7 +552,8 @@ fn mirroring_on_one_side_is_shape_changed_and_never_fingerprinted()
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).placed([50.0, 30.0, 0.0]),
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0]),
     );
     let old = snapshot("sha256:old", &parts)?;
     replace(
@@ -590,20 +571,21 @@ fn mirroring_on_one_side_is_shape_changed_and_never_fingerprinted()
     // 换编号：镜像符号不同，不能按指纹配成疑似，只能一删一增。
     let old = snapshot(
         "sha256:old",
-        &[Part::new("1/20", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
-            .placed([50.0, 30.0, 0.0])],
+        &[
+            Part::new("1/20", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+                .placed([50.0, 30.0, 0.0]),
+        ],
     )?;
     let new = snapshot(
         "sha256:new",
-        &[Part::new("1/40", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
-            .placed([50.0, 30.0, 0.0])
-            .rotated(mirrored())],
+        &[
+            Part::new("1/40", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+                .placed([50.0, 30.0, 0.0])
+                .rotated(mirrored()),
+        ],
     )?;
     assert_eq!(
-        diff(&old, &new)?
-            .iter()
-            .map(|c| c.kind)
-            .collect::<Vec<_>>(),
+        diff(&old, &new)?.iter().map(|c| c.kind).collect::<Vec<_>>(),
         vec![ChangeKind::Removed, ChangeKind::Added]
     );
     Ok(())
@@ -615,10 +597,7 @@ fn empty_instances_do_not_fingerprint_pair() -> Result<(), Box<dyn std::error::E
     let old = snapshot("sha256:old", &[Part::empty("1/20", "占位")])?;
     let new = snapshot("sha256:new", &[Part::empty("1/40", "占位")])?;
     assert_eq!(
-        diff(&old, &new)?
-            .iter()
-            .map(|c| c.kind)
-            .collect::<Vec<_>>(),
+        diff(&old, &new)?.iter().map(|c| c.kind).collect::<Vec<_>>(),
         vec![ChangeKind::Removed, ChangeKind::Added]
     );
     Ok(())
@@ -631,7 +610,8 @@ fn placement_on_one_side_only_is_rejected() -> Result<(), Box<dyn std::error::Er
     replace(
         &mut parts,
         "1/30",
-        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0).placed([50.0, 30.0, 0.0]),
+        Part::new("1/30", "销", [50.0, 30.0, 0.0], [58.0, 38.0, 30.0], 400.0)
+            .placed([50.0, 30.0, 0.0]),
     );
     let new = snapshot("sha256:new", &parts)?;
     assert!(diff(&old, &new).is_err());
@@ -716,15 +696,7 @@ fn fingerprint_pairs_globally_nearest_first() -> Result<(), Box<dyn std::error::
     // 旧 1/20@x0、1/30@x10；新 1/40@x9、1/50@x-12。
     // 按旧路径逐条就近，1/20 会先抢走离它最近的 1/40，把 1/30 留给 1/50；
     // 全局按 (距离, 旧路径, 新路径) 排序则先配 1/30↔1/40（距离 1），再配 1/20↔1/50（距离 12）。
-    let part = |path, x: f64| {
-        Part::new(
-            path,
-            "螺钉",
-            [x, 0.0, 0.0],
-            [x + 10.0, 10.0, 25.0],
-            50.0,
-        )
-    };
+    let part = |path, x: f64| Part::new(path, "螺钉", [x, 0.0, 0.0], [x + 10.0, 10.0, 25.0], 50.0);
     let old = snapshot("sha256:old", &[part("1/20", 0.0), part("1/30", 10.0)])?;
     let new = snapshot("sha256:new", &[part("1/40", 9.0), part("1/50", -12.0)])?;
 

@@ -316,7 +316,10 @@ fn kind_of(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind
 }
 
 /// 叶子实例的判定，按顺序命中一条即停。镜像已在 [`kind_of`] 里判过。
-fn leaf_kind(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKind>, GeometryError> {
+fn leaf_kind(
+    old: &InstanceFacts,
+    new: &InstanceFacts,
+) -> Result<Option<ChangeKind>, GeometryError> {
     if old.component_name != new.component_name || volume_changed(old, new) {
         return Ok(Some(ChangeKind::ShapeChanged));
     }
@@ -337,7 +340,8 @@ fn leaf_kind(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKi
     if posed {
         return Ok(Some(ChangeKind::Moved));
     }
-    if !placed(old) && (centroid_moved(old, new) || box_center_moved(old, new) || dims_swapped(old, new))
+    if !placed(old)
+        && (centroid_moved(old, new) || box_center_moved(old, new) || dims_swapped(old, new))
     {
         return Ok(Some(ChangeKind::Moved));
     }
@@ -347,12 +351,9 @@ fn leaf_kind(old: &InstanceFacts, new: &InstanceFacts) -> Result<Option<ChangeKi
 /// 姿态变化：转角超过 `ROTATION_TOL`，或 placement 平移超过 `POSITION_TOL`。
 /// 两侧都有 placement 时才判断。
 fn pose_changed(old: &InstanceFacts, new: &InstanceFacts) -> Result<bool, GeometryError> {
-    let (Some(old_t), Some(new_t), Some(old_r), Some(new_r)) = (
-        old.translation,
-        new.translation,
-        old.rotation,
-        new.rotation,
-    ) else {
+    let (Some(old_t), Some(new_t), Some(old_r), Some(new_r)) =
+        (old.translation, new.translation, old.rotation, new.rotation)
+    else {
         return Ok(false);
     };
     if (old_t - new_t).norm() > POSITION_TOL {
@@ -421,7 +422,13 @@ fn rotation_angle(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Result<f64, GeometryErr
     let norm: f64 = a
         .iter()
         .zip(b.iter())
-        .map(|(row_a, row_b)| row_a.iter().zip(row_b).map(|(x, y)| (x - y).powi(2)).sum::<f64>())
+        .map(|(row_a, row_b)| {
+            row_a
+                .iter()
+                .zip(row_b)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f64>()
+        })
         .sum::<f64>()
         .sqrt();
     Ok(2.0 * (norm / (2.0 * std::f64::consts::SQRT_2)).min(1.0).asin())
