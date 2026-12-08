@@ -67,6 +67,12 @@ pub struct CadRecipe {
     /// 参与渲染的装配实例及其角色。
     pub selectors: Vec<Selector>,
     pub camera: Camera,
+    /// 显式外观；不填时沿用按用途与实例选择的既有配色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<RenderStyle>,
+    /// 显式机位；不填时使用自动取景与可见面优化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<ViewDirection>,
     /// 输出图片的宽和高，单位像素。
     pub resolution: [u32; 2],
     /// 渲染后裁切的区域，单位像素。
@@ -78,6 +84,26 @@ pub struct CadRecipe {
     pub side: Side,
     /// 已核对过这张图的依据。
     pub verified: Vec<Source>,
+}
+
+/// SolidCraft 出图用的受控外观。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum RenderStyle {
+    /// 焦点件和参照件统一为浅灰白，只适用于隔离的局部图。
+    WhiteModel,
+}
+
+/// STEP 全局坐标下的正交机位。背面沿相反方向观察。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ViewDirection {
+    Isometric,
+    Front,
+    Top,
+    Right,
 }
 
 /// 按装配实例路径选中的零件。

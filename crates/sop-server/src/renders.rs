@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
-use sop_model::{Finding, Side, ViewPurpose, ViewSource};
+use sop_model::{Finding, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
@@ -28,6 +28,10 @@ use crate::runtime::JobWatch;
 #[ts(export, optional_fields)]
 pub struct ViewOrder {
     pub purpose: ViewPurpose,
+    /// 不填时保持原有的用途配色。
+    pub style: Option<RenderStyle>,
+    /// 不填时自动优化正交机位。
+    pub direction: Option<ViewDirection>,
     /// 突出显示并加标注的实例，用新建项目时的实例路径。
     #[serde(default)]
     pub focus: Vec<FocusTarget>,
@@ -231,6 +235,8 @@ pub(crate) async fn queue(
                     view_id: format!("{PANEL_PREFIX}{page_id}_{slot}"),
                     callout_prefix: format!("{CALLOUT_PREFIX}{page_id}_{slot}_"),
                     purpose: order.purpose,
+                    style: order.style,
+                    direction: order.direction,
                     focus: order.focus.clone(),
                     context: order.context.clone().unwrap_or_default(),
                     hidden: order.hidden.clone().unwrap_or_default(),

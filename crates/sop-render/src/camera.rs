@@ -2,8 +2,10 @@
 //!
 //! 相机绕 `target` 以 `yaw`/`pitch` 观察，`fov=0` 时为正交投影，可见区域半高为 0.4 倍距离。
 
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
 use serde_json::{Value, json};
-use sop_model::{Camera, Projection};
+use sop_model::{Camera, Projection, ViewDirection};
 
 use crate::RenderError;
 
@@ -21,6 +23,15 @@ pub(crate) struct Orbit {
 }
 
 impl Orbit {
+    pub fn angles(direction: ViewDirection) -> (f64, f64) {
+        match direction {
+            ViewDirection::Isometric => (FRAC_PI_4, (1.0_f64 / 2.0_f64.sqrt()).atan()),
+            ViewDirection::Front => (0.0, 0.0),
+            ViewDirection::Top => (0.0, FRAC_PI_2),
+            ViewDirection::Right => (-FRAC_PI_2, 0.0),
+        }
+    }
+
     /// 视线方向。
     pub fn forward(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
@@ -61,7 +72,7 @@ impl Orbit {
     /// 从对面观察：视线反向，画面上下不变、左右镜像。
     pub fn flipped(self) -> Self {
         Self {
-            yaw: self.yaw + std::f64::consts::PI,
+            yaw: self.yaw + PI,
             pitch: -self.pitch,
             ..self
         }
@@ -100,7 +111,12 @@ impl Orbit {
         Camera {
             eye: self.eye(),
             target: self.target,
-            up: [0.0, 0.0, 1.0],
+            // 俯仰达到极点时世界 Z 与视线平行，必须保存实际图像向上方向。
+            up: if self.pitch.cos().abs() < 1e-12 {
+                self.up()
+            } else {
+                [0.0, 0.0, 1.0]
+            },
             projection: Projection::Orthographic,
             scale: VIEW_HEIGHT_PER_DISTANCE * self.distance,
         }

@@ -1,6 +1,6 @@
 # SolidCraft 几何引擎选版
 
-结论：应用固定使用 SolidCraft **v0.53.0 独立 CLI**，以常驻的无界面 MCP 会话出图。整机会话里的出图、遮挡下的拾取、重复实例和三层嵌套实例都已实测，整机局部图的正反两面已经挂进工作簿。还没测的是 GLB 实例名、roll 不为 0 的相机和以嵌套实例为焦点的出图（见“未测”）。v0.44.1 留作兼容基线，v0.43.0 没有 `view.pick`，不再使用。
+结论：应用固定使用 SolidCraft **v0.53.0 独立 CLI**，以常驻的无界面 MCP 会话出图。整机会话里的出图、遮挡下的拾取、重复实例和三层嵌套实例都已实测，整机局部图的正反两面已经挂进工作簿。还没测的是 GLB 实例名、roll 不为 0 的相机和深层生产装配的局部出图（见“未测”）。v0.44.1 留作兼容基线，v0.43.0 没有 `view.pick`，不再使用。
 
 ## 固定的构件
 
@@ -157,6 +157,14 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 受控出图发布后，对话中的写入事件可以按项目、页面、图位和不可变图片路径对回实际图稿。MCP 成功生成工作簿时，工具结果事件另带归档修订号和文件 SHA-256；验收直接对下载的 XLSX 字节核对摘要。受阻调用和旧版文字结果没有归档凭证。
 
 这组验证只覆盖小型合成件，不代表任意生产 STEP 的耗时、遮挡和视觉质量。
+
+## 单实例工程白模
+
+沿用 [SolidCraft v0.53.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.53.0)，不更换几何引擎或引入额外依赖。[DCC-MCP-FreeCAD 的 PNG 快照](https://github.com/dcc-mcp/dcc-mcp-freecad#headless-render-snapshots) 和 [AgentCAD 的零件隔离与四视图](https://github.com/jdilla1277/agentcad) 可作交互参考。前者的显隐参数面向顶层非容器对象，需要 FreeCAD GUI 和 Qt 离屏环境；Studio 已用 SolidCraft 验证嵌套装配实例路径，且工程约定不引入 FreeCAD/OCCT 依赖。`detailOccurrence`、`style`、`direction` 均为现有受控 `render` 的可选参数，不开放任意 CAD 命令、项目外文件或工程审批。
+
+同一公开双圆柱夹具，BOM 分配两件；只为明确的嵌套路径 `2/5` 出图，`2/4` 不渲染。实际 Linux CLI 输出等轴测、正、俯、右和仰视 PNG（1632×648）。每张图只对 `2/5` 生成可见面锚点；俯视矩形轮廓、右视圆形轮廓与原件相符。右视 PNG 进入 `A02` 的第二图位 `O15:AD26`，并作为相同字节写进 Excel；修订仍是草稿。其他工序不变，原始 STEP 摘要不变。过期工序页、未证实或无分配的实例在启动引擎前被拒绝。
+
+用上述环境变量重跑 `cargo test --locked -p sop-server --test agent_render native_white_model_presets_isolate_one_repeat_and_export_exact_slot -- --ignored --exact`。此验证不是任意截面剖切、生产大 STEP 或 Windows 桌面验收。
 
 ## 未测
 

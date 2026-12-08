@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sop_model::{
-    Anchor3d, CadRecipe, FieldRef, Finding, LengthUnit, Rect, Selector, SelectorRole, Severity,
-    Side, Source, SourceKind, View, ViewPurpose, ViewSource,
+    Anchor3d, CadRecipe, FieldRef, Finding, LengthUnit, Rect, RenderStyle, Selector, SelectorRole,
+    Severity, Side, Source, SourceKind, View, ViewPurpose, ViewSource,
 };
 
 use crate::camera::{Bounds, Orbit, Vec3, add, dot, scale, sub};
@@ -210,7 +210,8 @@ impl Renderer {
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
         // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
-        // 焦点件按组件基名分组赋高对比色（单组件纯细节图若无参照件则用白模+微暖高亮）。
+        // 显式白模或无参照的单组件细节用浅灰白；其余焦点件按组件组着色。
+        let white = request.style == Some(RenderStyle::WhiteModel);
         let mut context_components: Vec<String> =
             context.iter().map(|part| part.name.clone()).collect();
         context_components.sort();
@@ -244,7 +245,7 @@ impl Renderer {
         let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
         for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
             changes.colored.extend(components.iter().cloned());
-            let color = if pure_white_detail {
+            let color = if white || pure_white_detail {
                 WHITE_MODEL
             } else {
                 FOCUS_PALETTE[idx % FOCUS_PALETTE.len()]
@@ -254,7 +255,11 @@ impl Renderer {
                 json!({
                     "components": components,
                     "color": color,
-                    "pbr": { "metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45 }
+                    "pbr": if white {
+                        json!({"metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45})
+                    } else {
+                        json!({"metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45})
+                    }
                 }),
                 STEP_TIMEOUT,
             )?;
@@ -285,7 +290,10 @@ impl Renderer {
             None
         };
         let mut orbit = if let Some(bounds) = isolated_bounds {
-            Orbit::framing(bounds, DEFAULT_YAW, DEFAULT_PITCH, aspect, fill)
+            let (yaw, pitch) = request
+                .direction
+                .map_or((DEFAULT_YAW, DEFAULT_PITCH), Orbit::angles);
+            Orbit::framing(bounds, yaw, pitch, aspect, fill)
         } else {
             let fit = self.session.command(
                 "render.camera.fit",
@@ -308,7 +316,7 @@ impl Renderer {
         let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope)?;
         let mut best_hits = initial_probe.iter().filter(|h| h.is_some()).count();
         let mut winning_probe = Some(initial_probe);
-        if !probe_slice.is_empty() && best_hits < probe_slice.len() {
+        if request.direction.is_none() && !probe_slice.is_empty() && best_hits < probe_slice.len() {
             for candidate in fallback_orbits(orbit, isolated_bounds, aspect, fill) {
                 let candidate_hits =
                     self.pick(candidate, probe_slice, &paths.hidden, visible_scope)?;
@@ -548,6 +556,8 @@ impl Renderer {
         let recipe = CadRecipe {
             selectors,
             camera: shot.orbit.to_model(),
+            style: request.style,
+            direction: request.direction,
             resolution: size,
             crop: None,
             units: LengthUnit::Millimeter,
@@ -580,6 +590,13 @@ impl ViewRequest {
 fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
     if request.side == Side::Both {
         return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));
+    }
+    if request.purpose == ViewPurpose::Overview
+        && (request.style.is_some() || request.direction.is_some())
+    {
+        return Err(RenderError::Invalid(
+            "工程白模和固定机位仅适用于局部图".to_owned(),
+        ));
     }
     if request.purpose != ViewPurpose::Overview && request.focus.is_empty() {
         return Err(RenderError::Invalid(

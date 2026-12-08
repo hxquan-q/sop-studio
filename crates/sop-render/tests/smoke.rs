@@ -20,6 +20,8 @@ fn fixture(key: &str) -> Result<PathBuf, Box<dyn Error>> {
 
 fn request(side: Side) -> ViewRequest {
     ViewRequest {
+        style: None,
+        direction: None,
         view_id: "Panel_T01_0".to_owned(),
         callout_prefix: "Callout_T01_0_".to_owned(),
         purpose: ViewPurpose::LocalAssembly,

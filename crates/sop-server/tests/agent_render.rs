@@ -585,6 +585,191 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
     .await
 }
 
+#[tokio::test]
+async fn detail_cannot_bypass_bom_or_use_an_occurrence_from_another_branch() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 1).await?;
+    let t = studio.targets(TARGET).await?;
+    let mut detail = order(TARGET, &t["version"], json!([2]));
+    detail["order"]["detailOccurrence"] = json!("3/6");
+    detail["order"]["style"] = json!("whiteModel");
+    detail["order"]["direction"] = json!("top");
+    let message = studio.tool("render", detail.clone(), false).await?;
+    assert!(message.to_string().contains("用量"), "{message}");
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let blocked = studio.tool("render", detail.clone(), false).await?;
+    assert!(blocked.to_string().contains("重读"), "{blocked}");
+    detail["baseVersion"] = t["version"].clone();
+    detail["order"]["detailOccurrence"] = json!("8/6");
+    let message = studio.tool("render", detail.clone(), false).await?;
+    assert!(message.to_string().contains("已核对实例"), "{message}");
+    detail["order"]["bomRows"] = json!([]);
+    let message = studio.tool("render", detail.clone(), false).await?;
+    assert!(message.to_string().contains("一条 bomRows"), "{message}");
+    detail["order"]["bomRows"] = json!([2]);
+    detail["order"]["detailOccurrence"] = json!("3/6");
+    detail["order"]["purpose"] = json!("overview");
+    studio.tool("render", detail.clone(), false).await?;
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    detail["order"]["purpose"] = json!("localAssembly");
+    let queued = studio.tool("render", detail, true).await?;
+    let job = studio.finish(&queued["jobId"], 10).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+    let calls: Vec<Value> = trace
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let change = |i: &'static str| {
+        calls
+            .iter()
+            .filter(move |v| v["params"]["arguments"]["id"] == i)
+    };
+    let isolate = change("browser.visibility")
+        .find(|v| v["params"]["arguments"]["params"]["isolate"] == true)
+        .ok_or("isolate step")?;
+    assert_eq!(
+        isolate["params"]["arguments"]["params"]["paths"],
+        json!([[3, 6]])
+    );
+    let applied = change("appearance.assign")
+        .find(|v| v["params"]["arguments"]["params"]["color"].is_string())
+        .ok_or("neutral color")?;
+    assert_eq!(applied["params"]["arguments"]["params"]["color"], "#ECEFF3");
+    assert!(
+        change("appearance.assign").any(|v| v["params"]["arguments"]["params"]["color"].is_null())
+    );
+    let pick = change("view.pick").next().ok_or("probe")?;
+    assert_eq!(
+        pick["params"]["arguments"]["params"]["rays"][0]["dir"][2],
+        -1.0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    let controlled_hash = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
+    assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
+    let studio = Studio::new(Some((&exe, &step)), true)?;
+    studio.recipe(TARGET, 2).await?;
+    let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
+    let mut photos: Vec<Vec<u8>> = Vec::new();
+    let presets = [
+        ("isometric", "front", [-1.0, -1.0, 1.0]),
+        ("front", "front", [0.0, -1.0, 0.0]),
+        ("top", "front", [0.0, 0.0, 1.0]),
+        ("right", "front", [1.0, 0.0, 0.0]),
+        ("top", "back", [0.0, 0.0, -1.0]),
+    ];
+    for (direction, opposite, eye_delta) in presets {
+        let t = studio.targets(TARGET).await?;
+        assert_eq!(
+            t["materials"]["items"][0]["occurrences"][1]["occurrence"],
+            "2/5"
+        );
+        let mut detail = order(TARGET, &t["version"], json!([2]));
+        detail["order"]["detailOccurrence"] = json!("2/5");
+        detail["order"]["style"] = json!("whiteModel");
+        detail["order"]["direction"] = json!(direction);
+        detail["order"]["side"] = json!(opposite);
+        let queued = studio.tool("render", detail, true).await?;
+        let job = studio.finish(&queued["jobId"], 120).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        assert_eq!(page["panels"].as_array().ok_or("panels")?.len(), 1);
+        let panel = &page["panels"][0];
+        assert_eq!(panel["id"], PANEL);
+        assert_eq!(panel["rect"], t["slots"]["items"][SLOT]["rect"]);
+        let (status, bytes) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let project: Value = serde_json::from_slice(&bytes)?;
+        let view = &project["views"][0];
+        let recipe = &view["source"]["recipe"];
+        assert_eq!(recipe["style"], "whiteModel");
+        assert_eq!(recipe["direction"], direction);
+        assert_eq!(recipe["side"], opposite);
+        assert_eq!(
+            recipe["selectors"],
+            json!([{"occurrencePath":"2/5","role":"focus"}])
+        );
+        assert_eq!(
+            view["anchors"].as_array().ok_or("anchors")?.len(),
+            1,
+            "{job}"
+        );
+        assert_eq!(view["anchors"][0]["occurrencePath"], "2/5");
+        let camera = &recipe["camera"];
+        assert_eq!(camera["projection"], "orthographic");
+        for (i, axis) in eye_delta.into_iter().enumerate() {
+            let d = camera["eye"][i].as_f64().ok_or("eye")?
+                - camera["target"][i].as_f64().ok_or("target")?;
+            assert!(
+                if axis == 0.0 {
+                    d.abs() < 1e-7
+                } else {
+                    d * axis > 0.0
+                },
+                "{camera}"
+            );
+        }
+        if direction == "top" {
+            assert_eq!(camera["up"][1], 1.0);
+        }
+        let path = panel["image"].as_str().ok_or("panel image")?;
+        let (status, image) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}/files/{path}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n") && image.len() > 1024);
+        if let Some(dir) = std::env::var_os("SOP_TEST_WHITE_PREVIEWS") {
+            fs::write(
+                PathBuf::from(dir).join(format!("{direction}-{opposite}.png")),
+                &image,
+            )?;
+        }
+        if direction == "right" {
+            let generated = studio.tool("generate", json!({}), true).await?;
+            let workbook = studio.download(&generated["revision"]).await?;
+            assert_workbook(&workbook, &image, &t["slots"]["items"][SLOT], true)?;
+            assert_eq!(generated["gate"], "draft");
+        }
+        photos.push(image);
+    }
+    assert_ne!(
+        photos[2], photos[3],
+        "top/right cannot be the same screenshot"
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+    assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
+    Ok(())
+}
+
 async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: DraftEnd) -> Result {
     studio.recipe(TARGET, 2).await?;
     studio.recipe(OTHER, 0).await?;

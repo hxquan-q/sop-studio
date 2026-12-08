@@ -237,6 +237,8 @@ fn views_round_trip() -> TestResult {
             purpose: ViewPurpose::LocalAssembly,
             source: ViewSource::Cad {
                 recipe: CadRecipe {
+                    style: None,
+                    direction: None,
                     selectors: vec![Selector {
                         occurrence_path: "/root/cover".into(),
                         role: SelectorRole::Focus,

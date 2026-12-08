@@ -450,6 +450,9 @@ fn input_schema(name: &str) -> Value {
                         "occurrence": text("已有明确依据的当前 STEP 实例路径；有 BOM 匹配时仍须满足本工序分料"),
                         "label": text("标注文字"),
                     }), &["occurrence"])},
+                    "detailOccurrence": text("局部细节图可选：仅一个已核对的 bomRows 行，精确抄该行 occurrences 内的实例路径；不改变 BOM 分料"),
+                    "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图的焦点与参照件统一为工程浅灰白"},
+                    "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "可选：局部图的固定正交机位；side=back 取相反方向。不填则自动避挡"},
                     "context": ids("一起显示、帮助定位的实例路径"),
                     "hidden": ids("出图时隐藏的实例路径"),
                     "slot": {"type": "integer", "minimum": 0},
@@ -1034,6 +1037,7 @@ struct RenderArgs {
 struct AgentViewOrder {
     #[serde(default)]
     bom_rows: Vec<u32>,
+    detail_occurrence: Option<String>,
     #[serde(flatten)]
     order: ViewOrder,
 }
@@ -1228,6 +1232,7 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: RenderArgs = parse(args)?;
     let AgentViewOrder {
         bom_rows,
+        detail_occurrence,
         mut order,
     } = a.order;
     ctx.may_write()?;
@@ -1247,6 +1252,13 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
                 "使用 bomRows 时须提供 baseVersion，且不能混用 focus".into(),
             ));
         }
+        if detail_occurrence.is_some()
+            && (order.purpose == ViewPurpose::Overview || bom_rows.len() != 1)
+        {
+            return Err(StoreError::Invalid(
+                "局部实例图须指定且只指定一条 bomRows，不能用整机概览".into(),
+            ));
+        }
         if order.intent.trim().is_empty() || order.intent.chars().count() > 500 {
             return Err(StoreError::Invalid("出图用途须为 1–500 字".into()));
         }
@@ -1259,7 +1271,15 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         let mut sources = if bom_rows.is_empty() {
             targets.for_paths(&order.focus)?
         } else {
-            let (focus, sources) = targets.for_rows(&bom_rows)?;
+            let (mut focus, sources) = targets.for_rows(&bom_rows)?;
+            if let Some(path) = &detail_occurrence {
+                focus.retain(|target| target.occurrence == *path);
+                if focus.is_empty() {
+                    return Err(StoreError::Invalid(format!(
+                        "实例 {path} 不在本页该 BOM 行的已核对实例中"
+                    )));
+                }
+            }
             order.focus = focus;
             sources
         };

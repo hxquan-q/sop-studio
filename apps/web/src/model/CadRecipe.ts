@@ -2,9 +2,11 @@
 import type { Camera } from "./Camera";
 import type { LengthUnit } from "./LengthUnit";
 import type { PixelRect } from "./PixelRect";
+import type { RenderStyle } from "./RenderStyle";
 import type { Selector } from "./Selector";
 import type { Side } from "./Side";
 import type { Source } from "./Source";
+import type { ViewDirection } from "./ViewDirection";
 
 /**
  * 从三维模型重出一张图所需的全部参数。
@@ -14,6 +16,14 @@ export type CadRecipe = {
  * 参与渲染的装配实例及其角色。
  */
 selectors: Array<Selector>, camera: Camera, 
+/**
+ * 显式外观；不填时沿用按用途与实例选择的既有配色。
+ */
+style?: RenderStyle, 
+/**
+ * 显式机位；不填时使用自动取景与可见面优化。
+ */
+direction?: ViewDirection, 
 /**
  * 输出图片的宽和高，单位像素。
  */
