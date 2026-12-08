@@ -206,3 +206,19 @@ it.each(["下一轮", "连接短暂中断"] as const)("等待上传时%s使原�
   }), false));
   expect(uploadAttachment).toHaveBeenCalledOnce();
 });
+
+it("未发送草稿、实际文件阻断和当前轮发送方式都通过文字呈现", () => {
+  const { drop, onSend, onStop } = renderComposer({ running: true });
+  const form = screen.getByRole("group", { name: "Agent 输入区" });
+  expect(within(form).getByText("未发送草稿")).toBeVisible();
+  expect(within(form).getByRole("status")).toHaveTextContent("本轮进行中");
+  const actions = within(form).getByRole("group", { name: "消息发送动作" });
+  expect(within(actions).getByRole("button", { name: "停止本轮" })).toHaveTextContent("停止");
+  expect(within(actions).getByRole("button", { name: "立即插话" })).toHaveTextContent("立即插话");
+  expect(within(actions).getByRole("button", { name: "排队发送" })).toHaveTextContent("排队发送");
+  drop(workbook);
+  expect(within(form).getByRole("status")).toHaveTextContent("先检查 XLSX");
+  expect(within(actions).getByRole("button", { name: "排队发送" })).toHaveAttribute("aria-disabled", "true");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+});

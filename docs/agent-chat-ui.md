@@ -198,3 +198,5 @@
 - 复用 [shadcn/ui Input Group](https://ui.shadcn.com/docs/components/radix/input-group) 和仓内 [Attachment 组件](https://github.com/shadcn-ui/ui/blob/main/skills/shadcn/rules/chat.md)；发送键不会打断输入法组合或把按键重复当多次提交。
 
 「立即插话」只在公开状态仍对应用户原来选中的轮次时才交付。等待附件期间轮次或连接改变，会保留草稿和已确认的附件回执，等工程师重新选发送方式，不会改为排队或重试；普通排队规则不变。
+
+输入区把未发送草稿与发送动作分开：空闲时「发送」，运行时单独提供「排队发送」「立即插话」「停止」，不再只依赖图标或悬停。忙碌与需要先检查的附件显示实际状态；输入文案不被自动投递或清除。
