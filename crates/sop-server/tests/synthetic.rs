@@ -2132,3 +2132,161 @@ async fn generation_rejects_cross_operation_or_unverified_continuation_without_n
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn returning_an_engineer_index_keeps_exact_bytes_and_reviews_order_only_changes() -> TestResult
+{
+    let (dir, project, _, _) = bound_book_fixture()?;
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let generate = format!("/api/projects/{ID}/generate");
+    let first: Revision =
+        serde_json::from_slice(&send(&app, post_json(&generate, &json!({}))?).await?.body)?;
+    let download = |revision| format!("/api/projects/{ID}/revisions/{revision}/file");
+    let generated = send(&app, get(&download(first.number))?).await?.body;
+    let mut edited = sop_writer::Package::from_bytes(&generated)?;
+    let workbook = "xl/workbook.xml";
+    let tab = r#"<sheet name="人工目录" sheetId="91" r:id="rIdOperatorIndex"/>"#;
+    // 在 Excel 添加目录的等效工作簿编辑；其余工作表与图不重写。
+    edited.set(
+        workbook,
+        edited
+            .text(workbook)?
+            .replace("localSheetId=\"2\"", "localSheetId=\"3\"")
+            .replace("localSheetId=\"1\"", "localSheetId=\"2\"")
+            .replace("localSheetId=\"0\"", "localSheetId=\"1\"")
+            .replace("<sheets>", &format!("<sheets>{tab}"))
+            .into_bytes(),
+    );
+    let links = "xl/_rels/workbook.xml.rels";
+    edited.set(links, edited.text(links)?.replace("</Relationships>", r#"<Relationship Id="rIdOperatorIndex" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/operator-index.xml"/></Relationships>"#).into_bytes());
+    let types = "[Content_Types].xml";
+    edited.set(types, edited.text(types)?.replace("</Types>", r#"<Override PartName="/xl/worksheets/operator-index.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#).into_bytes());
+    edited.set("xl/worksheets/operator-index.xml",
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>人工目录</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>装配</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>维修</t></is></c></row></sheetData></worksheet>"#.as_bytes().to_vec());
+    let added = edited.to_bytes()?;
+    let upload = format!("/api/projects/{ID}/revisions?fileName=edited.xlsx");
+    let response = send(&app, post_xlsx(&upload, added.clone())?).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&response.body)?;
+    assert_eq!(
+        send(&app, get(&download(second.number))?).await?.body,
+        added
+    );
+    let view = sop_writer::BookView::open(&added)?;
+    assert_eq!(
+        view.sheet_names(),
+        ["人工目录", "assembly", "assembly-annex", "repair"]
+    );
+    assert_eq!(
+        view.sheet("人工目录")?.text("A1")?.as_deref(),
+        Some("人工目录")
+    );
+    assert_eq!(
+        view.sheet("assembly")?.text("A5")?.as_deref(),
+        Some("PART-P")
+    );
+    assert_eq!(view.sheet("repair")?.text("A5")?.as_deref(), Some("PART-R"));
+
+    // 只拖动工作表：保留各表内容、图片关系及工序的原打印区域。
+    edited.set(
+        workbook,
+        edited
+            .text(workbook)?
+            .replace(tab, "")
+            .replace("</sheets>", &format!("{tab}</sheets>"))
+            .replace("localSheetId=\"1\"", "localSheetId=\"0\"")
+            .replace("localSheetId=\"2\"", "localSheetId=\"1\"")
+            .replace("localSheetId=\"3\"", "localSheetId=\"2\"")
+            .into_bytes(),
+    );
+    let reordered = edited.to_bytes()?;
+    let response = send(&app, post_xlsx(&upload, reordered.clone())?).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let third: Revision = serde_json::from_slice(&response.body)?;
+    assert_eq!(third.parent, Some(second.number));
+    assert_eq!(
+        send(&app, get(&download(third.number))?).await?.body,
+        reordered
+    );
+    let parts_before = sop_writer::Package::from_bytes(&added)?;
+    let source = sop_writer::SourceBook::open(&reordered)?;
+    assert_eq!(
+        source
+            .sheets()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["assembly", "assembly-annex", "repair", "人工目录"]
+    );
+    for (index, pane) in ["assembly", "assembly-annex", "repair"]
+        .into_iter()
+        .enumerate()
+    {
+        let sheet = source
+            .sheets()
+            .iter()
+            .find(|s| s.name == pane)
+            .ok_or("sheet")?;
+        assert_eq!(
+            source.package().get(&sheet.part),
+            parts_before.get(&sheet.part)
+        );
+        let drawing = format!("xl/drawings/drawing{}.xml", index + 1);
+        let record = source.package().get(&drawing).ok_or("drawing")?;
+        assert_eq!(Some(record), parts_before.get(&drawing));
+        let relationships = sop_writer::package::rels_path(&drawing);
+        for image in sop_writer::package::parse_rels(&source.package().text(&relationships)?)?
+            .into_iter()
+            .filter(|r| !r.external && r.kind() == "image")
+        {
+            let asset = sop_writer::package::resolve_target(&drawing, &image.target);
+            let bytes = source.package().get(&asset).ok_or("image bytes")?;
+            assert_eq!(Some(bytes), parts_before.get(&asset));
+        }
+    }
+
+    let review = send(&app, get(&format!("/api/projects/{ID}/review"))?)
+        .await?
+        .json()?;
+    let delta = review["history"]["diffs"].as_array().ok_or("diffs")?;
+    let changes = |n: u32| -> Result<&[Value], Box<dyn Error>> {
+        Ok(
+            delta.iter().find(|d| d["to"] == n).ok_or("revision diff")?["changes"]
+                .as_array()
+                .ok_or("changes")?,
+        )
+    };
+    let inserted = changes(second.number)?;
+    assert_eq!(
+        inserted.len(),
+        1,
+        "新增目录不应被重复标记为调序：{inserted:?}"
+    );
+    assert_eq!(inserted[0]["description"], "新增工作表 人工目录");
+    assert!(inserted[0]["pageId"].is_null());
+    let order = changes(third.number)?;
+    assert_eq!(order.len(), 1, "{order:?}");
+    assert_eq!(order[0]["kind"], "fileOnly");
+    assert!(
+        order[0]["description"]
+            .as_str()
+            .ok_or("order evidence")?
+            .contains("调整工作表装订顺序")
+    );
+    assert!(order[0]["pageId"].is_null());
+    let gate = review["gates"]
+        .as_array()
+        .ok_or("gates")?
+        .iter()
+        .find(|g| g["revision"] == third.number)
+        .ok_or("gate")?;
+    assert_eq!(gate["unchecked"], json!(order));
+    assert_eq!(
+        send(&app, get(&download(second.number))?).await?.body,
+        added
+    );
+    let current: Project =
+        serde_json::from_slice(&send(&app, get(&format!("/api/projects/{ID}"))?).await?.body)?;
+    assert_eq!(current.book, project.book, "回收与复审不凭空新增项目工序页");
+    Ok(())
+}

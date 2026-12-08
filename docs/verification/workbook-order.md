@@ -12,3 +12,9 @@ cargo test --locked -p sop-server --test synthetic generation_rejects_cross_oper
 ```
 
 从实际下载的 XLSX 重开生产工序、续页、维修工序三页，核对顺序、所对应物料行、三张独立的 PNG 关系和只读复审。关联异常时没有新修订，旧修订字节不变。该验收不复刻参考工作簿的目录或工艺流程，也不为同一本生成文件添加新的多版式能力。
+
+## Excel 回收后的书册差异
+
+工程师在 Excel 中添加目录后回收，原始工作簿字节及其目录、工序页、图片关系都按原样归档。新增目录是文件级改动，不自动转成项目工序；再次回收仅拖动工作表时，独立审计对照前后共同工作表的相对顺序，标出第一处装订位置变化，留待人工确认。仅添加、删除工作表导致的下标平移不会被重复标为调序。
+
+`cargo test --locked -p sop-server --test synthetic returning_an_engineer_index_keeps_exact_bytes_and_reviews_order_only_changes` 用两份实际回收的全合成 XLSX 验证存档、核对、BOM 与绘图关系；没有自动生成参考目录和工艺流。
