@@ -139,6 +139,11 @@ fn solidcraft_stdio_peer() -> Result {
                 }
             }
             (Some("tools/call"), Some("screenshot")) => {
+                let path = args["path"].as_str().ok_or("screenshot path")?;
+                if trace_path.with_extension("partial").exists() {
+                    fs::write(path, STANDARD.decode(PNG)?)?;
+                    return Ok(());
+                }
                 if trace_path.with_extension("reject").exists() {
                     writeln!(
                         out,
@@ -160,10 +165,9 @@ fn solidcraft_stdio_peer() -> Result {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                fs::write(
-                    args["path"].as_str().ok_or("screenshot path")?,
-                    STANDARD.decode(PNG)?,
-                )?;
+                if !trace_path.with_extension("empty").exists() {
+                    fs::write(path, STANDARD.decode(PNG)?)?;
+                }
                 json!({})
             }
             other => return Err(format!("unexpected RPC: {other:?}").into()),
@@ -752,6 +756,86 @@ async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
         studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
         json!([])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let args = order(TARGET, &t["version"], json!([2]));
+    let first_page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let shot_path = || -> Result<PathBuf> {
+        let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+        for line in trace.lines().rev() {
+            let call: Value = serde_json::from_str(line)?;
+            if call["params"]["name"] == "screenshot" {
+                let path = call["params"]["arguments"]["path"].as_str().ok_or("path")?;
+                return Ok(PathBuf::from(path));
+            }
+        }
+        Err("missing screenshot call".into())
+    };
+    let interrupted = studio.dir.path().join("rpc.partial");
+    fs::write(&interrupted, b"")?;
+    let first = studio.tool("render", args.clone(), true).await?;
+    assert_eq!(
+        studio.finish(&first["jobId"], 10).await?["state"]["code"],
+        "engineUnavailable"
+    );
+    let interrupted_output = shot_path()?;
+    fs::remove_file(interrupted)?;
+
+    // 新会话确认了截图调用，但尚未写新图片；绝不能借用上次留下的文件。
+    let missing = studio.dir.path().join("rpc.empty");
+    fs::write(&missing, b"")?;
+    let mut retry = args.clone();
+    retry["order"]["direction"] = json!("right");
+    let second = studio.tool("render", retry.clone(), true).await?;
+    assert_ne!(first["jobId"], second["jobId"]);
+    let outcome = studio.finish(&second["jobId"], 10).await?;
+    assert_eq!(outcome["state"]["kind"], "failed", "{outcome}");
+    assert_eq!(outcome["state"]["code"], "engineRejected", "{outcome}");
+    let missing_output = shot_path()?;
+    assert_ne!(interrupted_output, missing_output);
+    assert!(!interrupted_output.exists());
+    assert!(!missing_output.exists());
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        first_page
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let uri = format!("/api/renders/{}", second["jobId"].as_str().ok_or("job ID")?);
+    let (status, bytes) = studio.request(Method::GET, &uri, None, false).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, outcome);
+
+    fs::remove_file(missing)?;
+    let fresh = studio.tool("render", retry, true).await?;
+    assert_ne!(fresh["jobId"], second["jobId"]);
+    assert_eq!(
+        studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let fresh_output = shot_path()?;
+    assert_ne!(missing_output, fresh_output);
+    assert!(!fresh_output.exists());
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(page["panels"][0]["id"], PANEL);
+    assert_eq!(page["panels"][0]["rect"], t["slots"]["items"][SLOT]["rect"]);
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+    let workbook = studio.download(&generated["revision"]).await?;
+    assert_workbook(
+        &workbook,
+        &STANDARD.decode(PNG)?,
+        &t["slots"]["items"][SLOT],
+        true,
+    )?;
     Ok(())
 }
 
