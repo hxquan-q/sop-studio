@@ -1,17 +1,33 @@
-import { Button, IconButton, Menu, PromptInput, Spinner, type PromptInputActions, type PromptInputMessage, type PromptInputStatus } from "@raystack/apsara";
-import { ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, X, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
+import {
+  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
+  AttachmentTitle,
+} from "@/components/ui/attachment";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
+import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
+import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { createLayoutDraft, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
 import { navigate } from "../lib/route";
-import type { Attachment } from "../model/Attachment";
+import type { Attachment as AttachmentFile } from "../model/Attachment";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, mentionItems, mentionReferences, modeLabels, type Workspace } from "./labels";
+import { usableModels } from "./useChatSettings";
 
 const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
   { mode: "dispatch", icon: Hammer },
@@ -27,13 +43,8 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 
 const WORKBOOK = /\.xlsx$/i;
 
-/** 能用的模型：已保存密钥的服务下的模型。 */
-export function usableModels(settings: ChatSettings | undefined) {
-  return (settings?.providers ?? []).filter((p) => p.keySet && p.models.length > 0);
-}
-
 export function Composer({
-  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, actionsRef, pickRef, ledger,
+  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, run,
 }: {
   ws?: Workspace;
@@ -50,8 +61,8 @@ export function Composer({
   /** 没有可用的模型服务。 */
   disabled: boolean;
   value: string;
-  onValue: (markup: string) => void;
-  actionsRef: RefObject<PromptInputActions | null>;
+  onValue: (text: string) => void;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
   /** 挂上打开文件选择框的函数。 */
   pickRef?: RefObject<(() => void) | null>;
   ledger?: ReactNode;
@@ -62,16 +73,16 @@ export function Composer({
   onStop: () => void;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
 }) {
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [mentions, setMentions] = useState<string[]>([]);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
   const [uploading, setUploading] = useState(0);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const [workbooks, setWorkbooks] = useState<File[]>([]);
   const [recognizing, setRecognizing] = useState(0);
   const [acting, setActing] = useState(false);
-  const interrupt = useRef(false);
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
@@ -95,26 +106,38 @@ export function Composer({
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
-  const status: PromptInputStatus = sending ? "submitted" : running && empty ? "streaming" : "idle";
+  const stopping = running && empty && !sending;
   const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
+  const items = mentionItems(ws);
+  const byValue = new Map(items.map((item) => [item.value, item]));
 
-  async function submit(message: PromptInputMessage) {
-    const now = interrupt.current;
-    interrupt.current = false;
+  async function submit(interrupt: boolean) {
+    if (empty || sending || disabled) return;
     setSending(true);
     const sent = await onSend({
-      text: message.text,
-      mentions: mentionReferences(message.mentions),
+      text: value.trim(),
+      mentions: mentionReferences(mentions),
       focus: focusOn,
       attachments,
-    }, now);
+    }, interrupt);
     // 换了对话这个输入框就卸下了，不能去清新对话的输入。
     if (!mounted.current) return;
     setSending(false);
     if (sent) {
       onValue("");
+      setMentions([]);
       setAttachments([]);
+    }
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (mentionOpen || e.nativeEvent.isComposing) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void submit(running && (e.ctrlKey || e.metaKey));
+    } else if (e.key === "Escape" && running) {
+      onStop();
     }
   }
 
@@ -181,123 +204,177 @@ export function Composer({
   const header = focusOn || attachments.length > 0 || uploading > 0 || recognizing > 0;
 
   return (
-    <div className="chat-composer-stack" {...dragHandlers}>
+    <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
       {ledger}
       {alert}
       {workbooks.map((file, index) => (
-        <div className="chat-banner" role="status" key={`${index}:${file.name}`}>
-          <FileSpreadsheet size={14} strokeWidth={2} />
-          <span>{file.name}</span>
-          <Button size="small" variant="outline" color="neutral" disabled={acting} onClick={() => void act(file, async () => {
+        <div role="status" key={`${index}:${file.name}`}
+          className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
+          <FileSpreadsheet className="size-4 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate font-medium">{file.name}</span>
+          <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
             const draft = await createLayoutDraft(file);
             navigate({ page: "layout", draftId: draft.id });
           })}>抽取版式</Button>
           {projectId !== undefined && (
-            <Button size="small" variant="outline" color="neutral" disabled={acting} onClick={() => void act(file, async () => {
+            <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
               const revision = await uploadRevision(projectId, file);
               announceWrites([]);
               navigate({ page: "review", revision: revision.number });
             })}>回传复审</Button>
           )}
-          <Button size="small" variant="outline" color="neutral" disabled={acting || disabled} onClick={() => {
+          <Button size="sm" variant="outline" disabled={acting || disabled} onClick={() => {
             dismiss(file);
             void upload([file]);
           }}>作为附件</Button>
-          <IconButton size={1} aria-label={`关闭 ${file.name}`} onClick={() => dismiss(file)}>
-            <X size={12} strokeWidth={2} />
-          </IconButton>
+          <Button size="icon-xs" variant="ghost" aria-label={`关闭 ${file.name}`} onClick={() => dismiss(file)}>
+            <X />
+          </Button>
         </div>
       ))}
-      <div onKeyDownCapture={(e) => {
-        if (e.key === "Enter") interrupt.current = running && (e.ctrlKey || e.metaKey);
-        else if (e.key === "Escape" && running && !menuOpen) onStop();
-      }}>
-        <PromptInput value={value} onValueChange={(markup) => onValue(markup)} status={status} disabled={disabled}
-          actionsRef={actionsRef} onSubmit={(message) => void submit(message)} onStop={onStop}>
-          {header && (
-            <PromptInput.Header>
-              {focusOn && (
-                <span className="chat-focus-chip">
-                  <FileText size={12} strokeWidth={2} />{focusLabel(ws, focusOn)}
-                  <button type="button" aria-label="去掉焦点" onClick={() => setDismissed(focusKey)}><X size={12} strokeWidth={2} /></button>
-                </span>
-              )}
-              {attachments.map((file) => (
-                <span className="chat-file" key={file.id}>
-                  <span className="chat-file-icon"><FileSpreadsheet size={16} strokeWidth={2} /></span>
-                  <span className="chat-file-text"><b>{file.name}</b><span>{formatBytes(file.bytes)}</span></span>
-                  <button type="button" className="chat-file-remove" aria-label={`移除 ${file.name}`}
-                    onClick={() => setAttachments((list) => list.filter((f) => f.id !== file.id))}>
-                    <X size={12} strokeWidth={2} />
-                  </button>
-                </span>
+      <InputGroup className="rounded-xl bg-background shadow-xs">
+        {header && (
+          <InputGroupAddon align="block-start" className="flex-wrap gap-1.5">
+            {focusOn && (
+              <Badge variant="outline" className="h-6 gap-1 pr-0.5 font-normal text-muted-foreground">
+                <FileText />
+                {focusLabel(ws, focusOn)}
+                <Button size="icon-xs" variant="ghost" className="size-5 rounded-full" aria-label="去掉焦点"
+                  onClick={() => setDismissed(focusKey)}>
+                  <X />
+                </Button>
+              </Badge>
+            )}
+            {(attachments.length > 0 || uploading > 0 || recognizing > 0) && (
+              <AttachmentGroup className="w-full gap-2">
+                {attachments.map((file) => (
+                  <Attachment key={file.id} size="xs">
+                    <AttachmentMedia><FileSpreadsheet /></AttachmentMedia>
+                    <AttachmentContent>
+                      <AttachmentTitle>{file.name}</AttachmentTitle>
+                      <AttachmentDescription>{formatBytes(file.bytes)}</AttachmentDescription>
+                    </AttachmentContent>
+                    <AttachmentActions>
+                      <AttachmentAction aria-label={`移除 ${file.name}`}
+                        onClick={() => setAttachments((list) => list.filter((f) => f.id !== file.id))}>
+                        <X />
+                      </AttachmentAction>
+                    </AttachmentActions>
+                  </Attachment>
+                ))}
+                {uploading > 0 && (
+                  <Attachment size="xs" state="uploading">
+                    <AttachmentMedia><Spinner /></AttachmentMedia>
+                    <AttachmentContent><AttachmentTitle>{`正在上传 ${uploading} 个文件`}</AttachmentTitle></AttachmentContent>
+                  </Attachment>
+                )}
+                {recognizing > 0 && (
+                  <Attachment size="xs" state="processing">
+                    <AttachmentMedia><Spinner /></AttachmentMedia>
+                    <AttachmentContent><AttachmentTitle>{`正在识别 ${recognizing} 个工作簿`}</AttachmentTitle></AttachmentContent>
+                  </Attachment>
+                )}
+              </AttachmentGroup>
+            )}
+          </InputGroupAddon>
+        )}
+        <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
+          open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
+          onFilter={(options, term) => {
+            const q = term.toLowerCase();
+            return options.filter((option) => {
+              const item = byValue.get(option);
+              return item !== undefined && `${item.label} ${item.detail}`.toLowerCase().includes(q);
+            });
+          }}>
+          <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
+            <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
+              aria-labelledby={undefined} onKeyDown={onKeyDown} />
+          </MentionInput>
+          <MentionContent className="max-h-72 w-80 overflow-y-auto">
+            {items.map((item) => (
+              <MentionItem key={item.value} value={item.value} label={item.label}>
+                <code className="font-mono text-xs">{item.label}</code>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">{item.detail}</span>
+                <span className="text-xs text-muted-foreground">{item.group}</span>
+              </MentionItem>
+            ))}
+          </MentionContent>
+        </Mention>
+        <InputGroupAddon align="block-end" className="gap-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={disabled}
+                onClick={() => fileInput.current?.click()}>
+                <Paperclip />
+              </InputGroupButton>
+            </TooltipTrigger>
+            <TooltipContent>添加文件</TooltipContent>
+          </Tooltip>
+          <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
+            const files = [...(e.currentTarget.files ?? [])];
+            e.currentTarget.value = "";
+            void receive(files);
+          }} />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
+                <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
+              </InputGroupButton>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-36">
+              {MODES.map(({ mode: m, icon: C }) => (
+                <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
+                  <C />{modeLabels[m]}
+                  {m === mode && <Check className="ml-auto" />}
+                </DropdownMenuItem>
               ))}
-              {uploading > 0 && (
-                <span className="chat-file" data-state="uploading">
-                  <span className="chat-file-icon"><Spinner size={2} aria-hidden="true" /></span>
-                  <span className="chat-file-text"><b>{`正在上传 ${uploading} 个文件`}</b></span>
-                </span>
-              )}
-              {recognizing > 0 && (
-                <span className="chat-file" data-state="uploading">
-                  <span className="chat-file-icon"><Spinner size={2} aria-hidden="true" /></span>
-                  <span className="chat-file-text"><b>{`正在识别 ${recognizing} 个工作簿`}</b></span>
-                </span>
-              )}
-            </PromptInput.Header>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0">
+                {spec?.vision && <Eye aria-label="能读图" />}
+                <span className="truncate">{model?.model ?? "未配置模型"}</span>
+                <ChevronDown className="text-muted-foreground" />
+              </InputGroupButton>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="max-h-80 min-w-56">
+              {providers.map((provider) => (
+                <DropdownMenuGroup key={provider.id}>
+                  <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
+                  {provider.models.map((m) => (
+                    <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
+                      <span className="truncate">{m.id}</span>
+                      <span className="ml-auto flex items-center gap-1.5">
+                        {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
+                        {provider.id === model?.providerId && m.id === model.model && <Check />}
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {stopping ? (
+            <Button size="icon-sm" variant="secondary" className="ml-auto rounded-full" aria-label="停止" onClick={onStop}>
+              <Square className="fill-current" />
+            </Button>
+          ) : (
+            // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
+            <Button size="icon-sm" className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
+              aria-label="发送" aria-disabled={empty || sending || disabled} onClick={() => void submit(false)}>
+              {sending ? <Spinner /> : <ArrowUp />}
+            </Button>
           )}
-          <PromptInput.Editor placeholder={placeholder} aria-label="消息" />
-          <PromptInput.Mentions trigger="@" items={mentionItems(ws)} emptyMessage="没有匹配的工序、零件或页面"
-            onOpenChange={setMenuOpen} />
-          <PromptInput.Footer>
-            <button type="button" className="chat-attach" aria-label="添加文件" disabled={disabled}
-              onClick={() => fileInput.current?.click()}>
-              <Paperclip size={14} strokeWidth={2} />
-            </button>
-            <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
-              const files = [...(e.currentTarget.files ?? [])];
-              e.currentTarget.value = "";
-              void receive(files);
-            }} />
-            <Menu>
-              <Menu.Trigger className="chat-mode" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
-                <ModeIcon size={13} strokeWidth={2} />{modeLabels[mode]}<ChevronDown size={12} strokeWidth={2} className="chat-chev" />
-              </Menu.Trigger>
-              <Menu.Content align="start">
-                {MODES.map(({ mode: m, icon: C }) => (
-                  <Menu.Item key={m} leadingIcon={<C size={14} strokeWidth={2} />} onClick={() => onMode(m)}>{modeLabels[m]}</Menu.Item>
-                ))}
-              </Menu.Content>
-            </Menu>
-            <Menu>
-              <Menu.Trigger className="chat-model" aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled}>
-                {spec?.vision && <Eye size={13} strokeWidth={2} aria-label="能读图" />}
-                {model?.model ?? "未配置模型"}
-                <ChevronDown size={12} strokeWidth={2} className="chat-chev" />
-              </Menu.Trigger>
-              <Menu.Content align="start">
-                {providers.map((provider) => (
-                  <Menu.Group key={provider.id}>
-                    <Menu.Label>{provider.name}</Menu.Label>
-                    {provider.models.map((m) => (
-                      <Menu.Item key={m.id} trailingIcon={m.vision ? <Eye size={13} strokeWidth={2} aria-label="能读图" /> : undefined}
-                        onClick={() => onModel({ providerId: provider.id, model: m.id })}>
-                        {m.id}
-                      </Menu.Item>
-                    ))}
-                  </Menu.Group>
-                ))}
-              </Menu.Content>
-            </Menu>
-            <PromptInput.Submit aria-label={status === "idle" ? "发送" : "停止"} />
-          </PromptInput.Footer>
-        </PromptInput>
-      </div>
+        </InputGroupAddon>
+      </InputGroup>
       {dragging && (
-        <div className="chat-drop" aria-hidden="true">
-          <FileUp size={24} strokeWidth={2} />
-          <p>松开以添加</p>
-          <span>路线 / BOM / STEP / 成品 SOP</span>
+        <div aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-primary bg-primary-soft/95 text-primary">
+          <FileUp className="size-6" />
+          <p className="font-medium">松开以添加</p>
+          <span className="text-xs">路线 / BOM / STEP / 成品 SOP</span>
         </div>
       )}
     </div>

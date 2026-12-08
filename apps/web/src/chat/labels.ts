@@ -1,4 +1,3 @@
-import type { PromptInputMention, PromptInputMentionItem } from "@raystack/apsara";
 import type { ChatMode } from "../model/ChatMode";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
@@ -38,45 +37,45 @@ export function focusLabel(ws: Workspace | undefined, ref: Reference) {
   return `${where} · ${referenceLabel(ws, ref)}`;
 }
 
+/** @ 菜单的一项。`value` 是「类型:id」，插进输入框的是 `label`。 */
+export type MentionItem = { value: string; label: string; detail: string; group: string };
+
 /** @ 菜单的候选：工序、零件、页面三组。 */
-export function mentionItems(ws: Workspace | undefined): PromptInputMentionItem[] {
+export function mentionItems(ws: Workspace | undefined): MentionItem[] {
   if (!ws) return [];
-  const operations = ws.project.route.map((o) => ({
-    id: o.id,
-    label: `${o.code} ${o.name}`,
-    type: "operation",
-    group: "工序",
-  }));
-  const parts = new Map<string, PromptInputMentionItem>();
+  const operations = ws.project.route.map((o) => ({ value: `operation:${o.id}`, label: o.code, detail: o.name, group: "工序" }));
+  const parts = new Map<string, MentionItem>();
   for (const page of ws.pages) {
     for (const line of page.materials) {
       if (!parts.has(line.partNo)) {
-        parts.set(line.partNo, { id: line.partNo, label: `${line.partNo} ${line.name}`, type: "part", group: "零件" });
+        parts.set(line.partNo, { value: `part:${line.partNo}`, label: line.partNo, detail: line.name, group: "零件" });
       }
     }
   }
   const pages = ws.pages.map((p) => ({
-    id: p.id,
+    value: `page:${p.id}`,
     label: p.sheetName,
-    type: "page",
+    detail: operationCode(ws, p.operationId),
     group: "页面",
-    trailing: operationCode(ws, p.operationId),
   }));
   return [...operations, ...parts.values(), ...pages];
 }
 
-/** 输入框里的 @ 引用换成交给 Agent 的引用，同一对象只留一个。 */
-export function mentionReferences(mentions: readonly PromptInputMention[]): Reference[] {
+/** 输入框里选中的 @ 引用换成交给 Agent 的引用，同一对象只留一个。 */
+export function mentionReferences(values: readonly string[]): Reference[] {
   const refs = new Map<string, Reference>();
-  for (const m of mentions) {
-    const ref: Reference | undefined = m.type === "operation"
-      ? { kind: "operation", operationId: m.id }
-      : m.type === "part"
-        ? { kind: "part", partNo: m.id }
-        : m.type === "page"
-          ? { kind: "page", pageId: m.id }
+  for (const value of values) {
+    const at = value.indexOf(":");
+    const kind = value.slice(0, at);
+    const id = value.slice(at + 1);
+    const ref: Reference | undefined = kind === "operation"
+      ? { kind: "operation", operationId: id }
+      : kind === "part"
+        ? { kind: "part", partNo: id }
+        : kind === "page"
+          ? { kind: "page", pageId: id }
           : undefined;
-    if (ref) refs.set(`${m.type}:${m.id}`, ref);
+    if (ref) refs.set(value, ref);
   }
   return [...refs.values()];
 }

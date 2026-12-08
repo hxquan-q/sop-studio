@@ -1,10 +1,26 @@
-import { Button, Chat, IconButton, Input, Message, Reasoning } from "@raystack/apsara";
 import {
-  ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  Brain, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { Markdown } from "@/components/markdown";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment";
+import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
+import { MessageScrollerItem } from "@/components/ui/message-scroller";
+import { Progress } from "@/components/ui/progress";
+import {
+  Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
+} from "@/components/ui/trace";
+import { cn } from "@/lib/utils";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent, stopTurn } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
@@ -13,7 +29,6 @@ import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
-import { Prose } from "./prose";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
@@ -30,19 +45,17 @@ export type ThreadContext = {
   editPlan: () => void;
 };
 
-const icon = (C: LucideIcon, size = 14, className?: string) => <C size={size} strokeWidth={2} className={className} />;
-
 export function Thread({ ctx }: { ctx: ThreadContext }) {
   return (
     <>
       {ctx.state.items.map((item) => item.kind === "turn"
         ? <TurnItems key={item.turn.id} turn={item.turn} ctx={ctx} />
         : (
-          <Chat.Item key={item.block.key}>
-            <Message align="start">
-              <Message.Content><BlockView block={item.block} ctx={ctx} live={false} last={false} /></Message.Content>
+          <MessageScrollerItem key={item.block.key} messageId={item.block.key}>
+            <Message>
+              <MessageContent><BlockView block={item.block} ctx={ctx} live={false} last={false} /></MessageContent>
             </Message>
-          </Chat.Item>
+          </MessageScrollerItem>
         ))}
     </>
   );
@@ -64,27 +77,39 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
 
   return (
     <>
-      <UserItem message={turn.message} ws={ctx.ws} />
+      <UserItem id={`${turn.id}-user`} message={turn.message} ws={ctx.ws} />
       {groups.map((group, i) => {
-        if (group.kind === "steer") return <UserItem key={group.key} message={group.message} ws={ctx.ws} />;
-        if (group.kind === "compacted") return <Chat.Separator key={group.key}>上下文已整理</Chat.Separator>;
+        if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ws={ctx.ws} />;
+        if (group.kind === "compacted") {
+          return (
+            <MessageScrollerItem key={group.key} messageId={group.key}>
+              <div role="separator"
+                className="flex items-center gap-3 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">
+                上下文已整理
+              </div>
+            </MessageScrollerItem>
+          );
+        }
         const isTail = i === tail;
         return (
-          <Chat.Item key={group.key}>
-            <Message align="start">
-              <Message.Content>
+          <MessageScrollerItem key={group.key} messageId={group.key}>
+            <Message>
+              <MessageContent className="gap-3">
                 {group.blocks.map((block, j) => (
                   <BlockView key={block.key} block={block} ctx={ctx} live={live} last={isTail && j === group.blocks.length - 1}
                     turn={turn} />
                 ))}
                 {isTail && live && group.blocks.length === 0 && (
-                  <span className="chat-pending">{icon(LoaderCircle, 14, "chat-spin")}正在处理</span>
+                  <TraceLine status="running">
+                    <TraceIcon><LoaderCircle className="animate-spin" /></TraceIcon>
+                    <TraceTitle>正在处理</TraceTitle>
+                  </TraceLine>
                 )}
                 {isTail && !live && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
-              </Message.Content>
-              {isTail && !live && <Message.Footer>{turnFooter(turn)}</Message.Footer>}
+                {isTail && !live && <MessageFooter className="px-0 font-normal">{turnFooter(turn)}</MessageFooter>}
+              </MessageContent>
             </Message>
-          </Chat.Item>
+          </MessageScrollerItem>
         );
       })}
     </>
@@ -101,24 +126,31 @@ function turnFooter(turn: TurnView) {
   return parts.join(" · ");
 }
 
-function UserItem({ message, ws }: { message: UserMessage; ws?: Workspace }) {
+function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: Workspace }) {
   return (
-    <Chat.Item>
+    <MessageScrollerItem messageId={id} scrollAnchor>
       <Message align="end">
-        {message.focus && (
-          <Message.Header><span className="chat-context">{icon(FileText, 12)}{focusLabel(ws, message.focus)}</span></Message.Header>
-        )}
-        <Message.Content>
+        <MessageContent className="items-end">
+          {message.focus && (
+            <MessageHeader className="gap-1 px-0 font-normal">
+              <FileText className="size-3" />{focusLabel(ws, message.focus)}
+            </MessageHeader>
+          )}
           {message.attachments.map((file) => (
-            <div className="chat-file" key={file.id}>
-              <span className="chat-file-icon">{icon(FileSpreadsheet, 16)}</span>
-              <span className="chat-file-text"><b>{file.name}</b><span>{formatBytes(file.bytes)}</span></span>
-            </div>
+            <Attachment key={file.id} size="xs">
+              <AttachmentMedia><FileSpreadsheet /></AttachmentMedia>
+              <AttachmentContent>
+                <AttachmentTitle>{file.name}</AttachmentTitle>
+                <AttachmentDescription>{formatBytes(file.bytes)}</AttachmentDescription>
+              </AttachmentContent>
+            </Attachment>
           ))}
-          <Message.Bubble variant="outline"><span className="chat-user-text">{message.text}</span></Message.Bubble>
-        </Message.Content>
+          <Bubble variant="muted" align="end">
+            <BubbleContent className="whitespace-pre-wrap">{message.text}</BubbleContent>
+          </Bubble>
+        </MessageContent>
       </Message>
-    </Chat.Item>
+    </MessageScrollerItem>
   );
 }
 
@@ -136,14 +168,21 @@ function BlockView({ block, ctx, live, last, turn }: {
       const secs = thoughtSeconds(block);
       const thinking = live && secs === undefined;
       return (
-        <Reasoning streaming={thinking} duration={secs}>
-          <Reasoning.Trigger>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</Reasoning.Trigger>
-          <Reasoning.Content><div className="chat-thought">{block.text}</div></Reasoning.Content>
-        </Reasoning>
+        <Trace>
+          <TraceCollapsible>
+            <TraceCollapsibleTrigger>
+              <TraceLine status={thinking ? "running" : undefined}>
+                <TraceIcon><Brain /></TraceIcon>
+                <TraceTitle>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</TraceTitle>
+              </TraceLine>
+            </TraceCollapsibleTrigger>
+            <TraceCollapsibleContent className="text-xs whitespace-pre-wrap">{block.text}</TraceCollapsibleContent>
+          </TraceCollapsible>
+        </Trace>
       );
     }
     case "reply":
-      return <Message.Bubble variant="ghost"><Prose text={block.text} caret={live && last} /></Message.Bubble>;
+      return <Markdown streaming={live && last}>{block.text}</Markdown>;
     case "tools":
       return <Tools calls={block.calls} live={live} />;
     case "agents":
@@ -187,7 +226,7 @@ function toolState(call: ToolCall, live: boolean): ToolState {
   return call.outcome.kind === "ok" ? "done" : call.outcome.kind;
 }
 
-/** 连续的工具调用归成一组；被挡下的单独成卡，写明原因。 */
+/** 连续的工具调用归成一组；被挡下的单独成行，写明原因。 */
 function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
   const segments: ({ kind: "run"; calls: ToolCall[] } | { kind: "blocked"; call: ToolCall })[] = [];
   for (const call of calls) {
@@ -197,7 +236,7 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
     else segments.push({ kind: "run", calls: [call] });
   }
   return (
-    <>
+    <Trace>
       {segments.map((segment) => {
         if (segment.kind === "blocked") return <Tool key={segment.call.callId} call={segment.call} live={live} />;
         const [first] = segment.calls;
@@ -205,20 +244,21 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
         if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
         const running = segment.calls.findLast((c) => toolState(c, live) === "running");
         return (
-          <details className="chat-tool-group" key={first.callId} open={running ? true : undefined}>
-            <summary className="chat-tool-row">
-              {running ? icon(LoaderCircle, 14, "chat-tool-icon chat-spin") : icon(Wrench, 14, "chat-tool-icon")}
-              <span className="chat-tool-name">{running?.title ?? `${first.title} 等`}</span>
-              <span className="chat-tool-meta">{`${segment.calls.length} 个工具`}</span>
-              {icon(ChevronRight, 14, "chat-chev")}
-            </summary>
-            <div className="chat-tool-list">
-              {segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}
-            </div>
-          </details>
+          <TraceCollapsible key={first.callId}>
+            <TraceCollapsibleTrigger>
+              <TraceLine status={running ? "running" : undefined}>
+                <TraceIcon>{running ? <LoaderCircle className="animate-spin" /> : <Wrench />}</TraceIcon>
+                <TraceTitle>{running?.title ?? `${first.title} 等`}</TraceTitle>
+                <TraceDescription>{`${segment.calls.length} 个工具`}</TraceDescription>
+              </TraceLine>
+            </TraceCollapsibleTrigger>
+            <TraceCollapsibleContent>
+              <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
+            </TraceCollapsibleContent>
+          </TraceCollapsible>
         );
       })}
-    </>
+    </Trace>
   );
 }
 
@@ -227,31 +267,58 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
   const C = state === "blocked" ? ShieldAlert : state === "running" ? LoaderCircle : state === "failed" ? OctagonX
     : TOOL_ICONS[call.tool] ?? Wrench;
   const meta = state === "failed" ? "失败" : !call.outcome && !live ? "没有结果" : undefined;
+  const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : "";
   return (
-    <div className="chat-tool" data-state={state}>
-      <details>
-        <summary className="chat-tool-row">
-          {icon(C, 14, "chat-tool-icon")}
-          <span className="chat-tool-name">{call.title}</span>
-          {meta && <span className="chat-tool-meta">{meta}</span>}
-          {icon(ChevronRight, 14, "chat-chev")}
-        </summary>
-        <dl className="chat-tool-body">
-          <div><dt>参数</dt><dd><pre>{call.input}</pre></dd></div>
-          {call.output ? <div><dt>返回</dt><dd><pre>{call.output}</pre></dd></div> : null}
+    <TraceCollapsible data-state-kind={state}>
+      <TraceCollapsibleTrigger>
+        <TraceLine status={state === "running" ? "running" : state === "failed" ? "error" : undefined}
+          className={cn(state === "blocked" && "text-warning")}>
+          <TraceIcon><C className={cn(state === "running" && "animate-spin")} /></TraceIcon>
+          <TraceTitle>{call.title}</TraceTitle>
+          {meta && <TraceDescription>{meta}</TraceDescription>}
+        </TraceLine>
+      </TraceCollapsibleTrigger>
+      {reason && (
+        <p className={cn("mt-1 ml-6 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
+      )}
+      <TraceCollapsibleContent>
+        <dl className="flex flex-col gap-2 text-xs">
+          <div className="flex flex-col gap-1">
+            <dt className="text-muted-foreground">参数</dt>
+            <dd><Pre>{call.input}</Pre></dd>
+          </div>
+          {call.output ? (
+            <div className="flex flex-col gap-1">
+              <dt className="text-muted-foreground">返回</dt>
+              <dd><Pre>{call.output}</Pre></dd>
+            </div>
+          ) : null}
         </dl>
-      </details>
-      {call.outcome?.kind === "blocked" && <p className="chat-tool-reason">{call.outcome.reason}</p>}
-      {call.outcome?.kind === "failed" && <p className="chat-tool-reason">{call.outcome.message}</p>}
-    </div>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
+  );
+}
+
+function Pre({ children }: { children: string }) {
+  return (
+    <pre className="max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] leading-4 whitespace-pre-wrap text-foreground">
+      {children}
+    </pre>
   );
 }
 
 // 子 Agent
 
+const AGENT_TONES = {
+  running: "text-primary",
+  completed: "text-success",
+  stopped: "text-muted-foreground",
+  failed: "text-destructive",
+} as const;
+
 function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
   return (
-    <div className="chat-agents" role="list" aria-label="子 Agent">
+    <div className="flex flex-col gap-2" role="list" aria-label="子 Agent">
       {ids.map((id) => {
         const view = ctx.state.agents[id];
         if (!view) return null;
@@ -270,35 +337,37 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
           : info.state.kind === "stopped" ? CircleMinus : OctagonX;
         const hasReply = blocks.some((b) => b.kind === "reply");
         return (
-          <div className="chat-agent" data-state={info.state.kind} role="listitem" key={id}>
-            <details>
-              <summary>
-                {icon(C, 14, running ? "chat-agent-icon chat-spin" : "chat-agent-icon")}
-                <span className="chat-agent-name">{name}</span>
-                <span className="chat-agent-sub">{sub}</span>
-              </summary>
-              <div className="chat-agent-body">
-                <p className="chat-agent-brief">{info.brief}</p>
+          <Collapsible key={id} role="listitem" data-state-kind={info.state.kind}
+            className="group/agent rounded-lg border bg-card text-sm">
+            <div className="flex items-center gap-2 px-3 py-2">
+              <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/agent:rotate-90" />
+                <C className={cn("size-4 shrink-0", AGENT_TONES[info.state.kind], running && "animate-spin")} />
+                <span className="shrink-0 font-medium">{name}</span>
+                <span className={cn("min-w-0 truncate text-xs text-muted-foreground", info.state.kind === "failed" && "text-destructive")}>
+                  {sub}
+                </span>
+              </CollapsibleTrigger>
+              {running && ctx.cid && (
+                <Button size="icon-xs" variant="ghost" aria-label={`停止${name}`} onClick={() => {
+                  const cid = ctx.cid;
+                  if (cid) void ctx.run(() => stopSubAgent(cid, id));
+                }}><Square /></Button>
+              )}
+              {operationId && (
+                <Button size="xs" variant="ghost" onClick={() => navigate({ page: "operation", operationId })}>看差异</Button>
+              )}
+            </div>
+            <CollapsibleContent>
+              <div className="flex flex-col gap-3 border-t px-3 py-3">
+                <p className="text-xs whitespace-pre-wrap text-muted-foreground">{info.brief}</p>
                 {blocks.map((block, i) => (
                   <BlockView key={block.key} block={block} ctx={ctx} live={running} last={i === blocks.length - 1} />
                 ))}
-                {info.state.kind === "completed" && !hasReply && info.state.summary && <Prose text={info.state.summary} />}
+                {info.state.kind === "completed" && !hasReply && info.state.summary && <Markdown>{info.state.summary}</Markdown>}
               </div>
-            </details>
-            <div className="chat-agent-action">
-              {running && ctx.cid && (
-                <IconButton size={2} aria-label={`停止${name}`} onClick={() => {
-                  const cid = ctx.cid;
-                  if (cid) void ctx.run(() => stopSubAgent(cid, id));
-                }}>{icon(Square, 13)}</IconButton>
-              )}
-              {operationId && (
-                <Button size="small" variant="ghost" color="neutral" onClick={() => navigate({ page: "operation", operationId })}>
-                  看差异
-                </Button>
-              )}
-            </div>
-          </div>
+            </CollapsibleContent>
+          </Collapsible>
         );
       })}
     </div>
@@ -313,20 +382,23 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   const [cancelled, setCancelled] = useState(false);
   if (!job) return null;
   const percent = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
-  const canCancel = job.state.kind === "running" && (jobId.startsWith("render-") || jobId.startsWith("import-")) && !cancelled;
+  const running = job.state.kind === "running" && !cancelled;
+  const canCancel = running && (jobId.startsWith("render-") || jobId.startsWith("import-"));
   const status = cancelled ? "已取消"
     : job.state.kind === "completed" ? "完成" : job.state.kind === "cancelled" ? "已取消"
     : job.state.kind === "failed" ? job.state.message : `${job.done}/${job.total}`;
   return (
-    <div className="chat-job" data-state={cancelled ? "cancelled" : job.state.kind}>
-      {job.state.kind === "running" && !cancelled ? icon(LoaderCircle, 14, "chat-tool-icon chat-spin")
-        : job.state.kind === "completed" ? icon(CircleCheck, 14, "chat-tool-icon") : icon(Image, 14, "chat-tool-icon")}
-      <span className="chat-job-name">{job.title}</span>
-      <span className="chat-bar" role="progressbar" aria-valuenow={job.done} aria-valuemin={0} aria-valuemax={job.total}
-        aria-label={job.title}><span style={{ width: `${percent}%` }} /></span>
-      <span className="chat-job-count">{status}</span>
+    <div className="flex items-center gap-3 rounded-lg border bg-card px-3 py-2 text-sm">
+      {running ? <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" />
+        : job.state.kind === "completed" ? <CircleCheck className="size-4 shrink-0 text-success" />
+        : <Image className="size-4 shrink-0 text-muted-foreground" />}
+      <span className="shrink-0 font-medium">{job.title}</span>
+      <Progress value={percent} aria-label={job.title} className="min-w-16 flex-1" />
+      <span className={cn("shrink-0 text-xs text-muted-foreground tabular-nums", job.state.kind === "failed" && "text-destructive")}>
+        {status}
+      </span>
       {canCancel && (
-        <IconButton size={2} aria-label={`取消${job.title}`} disabled={busy} onClick={async () => {
+        <Button size="icon-xs" variant="ghost" aria-label={`取消${job.title}`} disabled={busy} onClick={async () => {
           if (busy) return;
           setBusy(true);
           try {
@@ -335,7 +407,7 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
           } finally {
             setBusy(false);
           }
-        }}>{icon(Square, 12)}</IconButton>
+        }}><Square /></Button>
       )}
     </div>
   );
@@ -369,36 +441,42 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   };
 
   return (
-    <div className="chat-ask" role="group" aria-label={ask.prompt} data-answered={done || undefined}>
-      <p className="chat-ask-q">{icon(MessageCircleQuestion, 15)}{ask.prompt}</p>
-      <div className="chat-ask-options">
+    <div role="group" aria-label={ask.prompt}
+      className={cn("flex flex-col gap-3 rounded-lg border p-3 text-sm",
+        done ? "bg-card" : "border-warning/30 bg-warning-soft")}>
+      <p className="flex items-start gap-2 font-medium">
+        <MessageCircleQuestion className={cn("mt-0.5 size-4 shrink-0", done ? "text-muted-foreground" : "text-warning")} />
+        {ask.prompt}
+      </p>
+      <div className="flex flex-col gap-1.5">
         {ask.options.map((option, i) => (
-          <button type="button" className="chat-ask-option" key={i} aria-pressed={chosen === i} disabled={done || busy}
-            onClick={() => { setPicked(i); setOther(""); }}>
-            <b>{option.label}</b>
+          <button type="button" key={i} aria-pressed={chosen === i} disabled={done || busy}
+            onClick={() => { setPicked(i); setOther(""); }}
+            className="flex flex-col items-start gap-0.5 rounded-md border bg-background px-3 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
+            <span className="font-medium">{option.label}</span>
             {option.sources.length > 0 && (
-              <span className="chat-source">
-                {option.sources.map((s, j) => <span key={j}>{sourceKindLabels[s.kind]} <code>{s.reference}</code></span>)}
+              <span className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+                {option.sources.map((s, j) => (
+                  <span key={j}>{sourceKindLabels[s.kind]} <code className="font-mono">{s.reference}</code></span>
+                ))}
               </span>
             )}
           </button>
         ))}
         {answer?.kind === "other"
-          ? <p className="chat-ask-answer">{`你的答复：${answer.text}`}</p>
+          ? <p className="text-muted-foreground">{`你的答复：${answer.text}`}</p>
           : !done && (
-            <input className="chat-ask-other" placeholder="其他…" aria-label="其他答案" value={other} disabled={busy}
+            <Input placeholder="其他…" aria-label="其他答案" value={other} disabled={busy} className="bg-background"
               onChange={(e) => { setOther(e.target.value); setPicked(undefined); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submit(); }} />
           )}
       </div>
       {done ? (
-        answer.kind === "skipped" && <p className="chat-ask-answer">已跳过</p>
+        answer.kind === "skipped" && <p className="text-muted-foreground">已跳过</p>
       ) : (
-        <div className="chat-ask-actions">
-          <Button size="small" disabled={busy || (picked === undefined && !other.trim())} onClick={submit}>回答</Button>
-          <Button size="small" variant="ghost" color="neutral" disabled={busy} onClick={() => void reply({ kind: "skipped" })}>
-            先跳过
-          </Button>
+        <div className="flex gap-2">
+          <Button size="sm" disabled={busy || (picked === undefined && !other.trim())} onClick={submit}>回答</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void reply({ kind: "skipped" })}>先跳过</Button>
         </div>
       )}
     </div>
@@ -412,11 +490,14 @@ function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: Th
   const titles = block.taskIds.map((id) => ctx.state.tasks.find((t) => t.id === id)?.title ?? id);
   const open = !block.approved && !block.superseded;
   return (
-    <div className="chat-plan">
-      <ol>{titles.map((title, i) => <li key={i}>{title}</li>)}</ol>
+    <div className="flex flex-col gap-3 rounded-lg border bg-card p-3 text-sm">
+      <p className="flex items-center gap-2 font-medium"><ListChecks className="size-4 text-muted-foreground" />计划</p>
+      <ol className="flex list-decimal flex-col gap-1 pl-6 marker:text-muted-foreground">
+        {titles.map((title, i) => <li key={i}>{title}</li>)}
+      </ol>
       {open ? (
-        <div className="chat-plan-actions">
-          <Button size="small" disabled={busy || Boolean(ctx.state.running)} onClick={async () => {
+        <div className="flex gap-2">
+          <Button size="sm" disabled={busy || Boolean(ctx.state.running)} onClick={async () => {
             const cid = ctx.cid;
             if (!cid || busy) return;
             setBusy(true);
@@ -426,10 +507,10 @@ function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: Th
               setBusy(false);
             }
           }}>开始执行</Button>
-          <Button size="small" variant="outline" color="neutral" disabled={busy} onClick={ctx.editPlan}>修改计划</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={ctx.editPlan}>修改计划</Button>
         </div>
       ) : (
-        <p className="chat-plan-note">{block.approved ? "已确认，开始执行" : "已有新计划"}</p>
+        <p className="text-xs text-muted-foreground">{block.approved ? "已确认，开始执行" : "已有新计划"}</p>
       )}
     </div>
   );
@@ -442,13 +523,15 @@ function Stall({ block, ctx }: { block: Extract<Block, { kind: "stall" }>; ctx: 
   const text = `${minutes} 分钟没有进展${block.repeat ? `，连续 ${block.repeat.count} 次${block.repeat.title}` : ""}。`;
   const cid = ctx.cid;
   return (
-    <div className="chat-stall" role="status">
-      {icon(Hourglass, 15, "chat-stall-icon")}
-      <p>{block.open ? text : `${text}已处理。`}</p>
+    <div role="status"
+      className={cn("flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm",
+        block.open ? "border-warning/30 bg-warning-soft" : "bg-card text-muted-foreground")}>
+      <Hourglass className={cn("size-4 shrink-0", block.open && "text-warning")} />
+      <p className="min-w-0 flex-1">{block.open ? text : `${text}已处理。`}</p>
       {block.open && cid && (
-        <div className="chat-stall-actions">
-          <Button size="small" variant="outline" color="neutral" onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
-          <Button size="small" variant="ghost" color="neutral" onClick={() => void ctx.run(() => stopTurn(cid))}>停止</Button>
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
+          <Button size="sm" variant="ghost" onClick={() => void ctx.run(() => stopTurn(cid))}>停止</Button>
         </div>
       )}
     </div>
@@ -457,18 +540,19 @@ function Stall({ block, ctx }: { block: Extract<Block, { kind: "stall" }>; ctx: 
 
 function ErrorCard({ block, ctx, turn }: { block: Extract<Block, { kind: "error" }>; ctx: ThreadContext; turn?: TurnView }) {
   return (
-    <div className="chat-error" role="alert">
-      {icon(Unplug, 15, "chat-error-icon")}
-      <div className="chat-error-text">
-        <p>{block.provider ? `${block.provider} 出错` : "出错了"}</p>
-        <code>{block.message}</code>
+    <div role="alert" className="flex flex-wrap items-start gap-2 rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-sm">
+      <Unplug className="mt-0.5 size-4 shrink-0 text-destructive" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <p className="font-medium text-destructive">{block.provider ? `${block.provider} 出错` : "出错了"}</p>
+        <code className="font-mono text-xs break-all text-foreground">{block.message}</code>
       </div>
-      <div className="chat-error-actions">
+      <div className="flex gap-2">
         {turn && !ctx.state.running && (
-          <Button size="small" variant="outline" color="neutral" leadingIcon={icon(RotateCcw)}
-            onClick={() => ctx.resend(turn.message)}>重试</Button>
+          <Button size="sm" variant="outline" className="bg-background" onClick={() => ctx.resend(turn.message)}>
+            <RotateCcw />重试
+          </Button>
         )}
-        <Button size="small" variant="ghost" color="neutral" onClick={() => navigate({ page: "settings" })}>去设置</Button>
+        <Button size="sm" variant="ghost" onClick={() => navigate({ page: "settings" })}>去设置</Button>
       </div>
     </div>
   );
@@ -507,27 +591,27 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   };
 
   return (
-    <div className="chat-changes">
-      <div className="chat-changes-head">
-        <span>{turn.reverted ? `已撤回 ${turn.reverted} 格` : `改了 ${rows.length} 页 · ${cells} 格`}</span>
-        {!turn.reverted && !confirming && (
-          <Button size="small" variant="ghost" color="neutral" leadingIcon={icon(Undo2)} onClick={() => setConfirming(true)}>
-            撤回本轮
-          </Button>
+    <div className="rounded-lg border bg-card text-sm">
+      <div className="flex items-center gap-2 border-b px-3 py-1.5">
+        <PenLine className="size-4 text-muted-foreground" />
+        <span className="flex-1 font-medium">{turn.reverted ? `已撤回 ${turn.reverted} 格` : `改了 ${rows.length} 页 · ${cells} 格`}</span>
+        {!turn.reverted && (
+          <Button size="xs" variant="ghost" onClick={() => setConfirming(true)}><Undo2 />撤回本轮</Button>
         )}
       </div>
-      <ul>
+      <ul className="flex flex-col p-1">
         {rows.map((row) => {
           const op = pageOperation(ctx.ws, row.pageId);
           const current = op.operationId !== undefined && op.operationId === ctx.currentOperation;
           return (
             <li key={row.pageId}>
               <a href={op.operationId ? routeHref({ page: "operation", operationId: op.operationId }) : undefined}
-                className={current ? "is-current" : undefined} aria-current={current ? "page" : undefined}>
-                <code>{op.code}</code>
-                <span className="chat-changes-name">{op.name}</span>
-                <span className="chat-changes-n">{`${row.cells} 格`}</span>
-                {icon(ChevronRight, 14, "chat-chev")}
+                aria-current={current ? "page" : undefined}
+                className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
+                <code className="font-mono text-xs">{op.code}</code>
+                <span className="min-w-0 flex-1 truncate">{op.name}</span>
+                <span className="text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
+                <ChevronRight className="size-4 text-muted-foreground" />
               </a>
             </li>
           );
@@ -535,33 +619,37 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
         {turn.conflicts.map((conflict, i) => {
           const op = pageOperation(ctx.ws, conflict.pageId);
           return (
-            <li className="is-conflict" key={`conflict-${i}`}>
-              <span className="chat-changes-conflict">
-                {icon(GitMerge)}
-                <code>{op.code}</code>
-                <span className="chat-changes-name">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
-                {op.operationId && (
-                  <Button size="small" variant="outline" color="neutral" onClick={() => {
-                    if (op.operationId) navigate({ page: "operation", operationId: op.operationId });
-                  }}>看两边</Button>
-                )}
-              </span>
+            <li key={`conflict-${i}`} className="flex items-center gap-2 rounded-md bg-conflict-soft px-2 py-1.5 text-conflict">
+              <GitMerge className="size-4 shrink-0" />
+              <code className="font-mono text-xs">{op.code}</code>
+              <span className="min-w-0 flex-1 truncate">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
+              {op.operationId && (
+                <Button size="xs" variant="outline" className="bg-background" onClick={() => {
+                  if (op.operationId) navigate({ page: "operation", operationId: op.operationId });
+                }}>看两边</Button>
+              )}
             </li>
           );
         })}
       </ul>
-      {confirming && (
-        <div className="chat-confirm" role="alertdialog" aria-label="撤回本轮">
-          <p>{`撤回${seq ? `第 ${seq} 轮` : "本轮"}的 ${cells} 格改动？已确认的草稿不受影响。`}</p>
+      <AlertDialog open={confirming} onOpenChange={(open) => { if (!busy) setConfirming(open); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>撤回本轮</AlertDialogTitle>
+            <AlertDialogDescription>
+              {`撤回${seq ? `第 ${seq} 轮` : "本轮"}的 ${cells} 格改动？已确认的草稿不受影响。`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
           {!engineerName() && (
-            <Input size="small" placeholder="署名" aria-label="署名" value={name} onChange={(e) => setName(e.target.value)} />
+            <Input placeholder="署名" aria-label="署名" value={name} onChange={(e) => setName(e.target.value)} />
           )}
-          <div className="chat-confirm-actions">
-            <Button size="small" color="danger" disabled={busy || !name.trim()} onClick={() => void revert()}>撤回</Button>
-            <Button size="small" variant="ghost" color="neutral" disabled={busy} onClick={() => setConfirming(false)}>取消</Button>
-          </div>
-        </div>
-      )}
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" disabled={busy || !name.trim()}
+              onClick={(e) => { e.preventDefault(); void revert(); }}>撤回</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
