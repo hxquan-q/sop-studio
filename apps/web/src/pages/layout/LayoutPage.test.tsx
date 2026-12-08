@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { getLayoutDraft, getLibrary, layoutDraftPreview, saveLayoutDraft } from "../../lib/api";
 import type { LayoutDraft } from "../../model/LayoutDraft";
 import type { SheetPreview } from "../../model/SheetPreview";
@@ -74,7 +75,7 @@ beforeEach(() => {
 });
 
 it("指认工序名称后点格，保存的版式里记下这个格；点在合并区里记左上格", async () => {
-  const { container } = render(<LayoutPage draftId="d1" />);
+  const { container } = render(<TooltipProvider><LayoutPage draftId="d1" /></TooltipProvider>);
   fireEvent.click(await screen.findByRole("button", { name: "指认 工序名称" }));
   const merged = await waitFor(() => {
     const cell = container.querySelector('[data-cell="B2"]');

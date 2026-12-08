@@ -1,7 +1,7 @@
-import { IconButton } from "@raystack/apsara";
 import { ZoomIn, ZoomOut } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import type { SheetPreview } from "../../model/SheetPreview";
+import { IconAction } from "./IconAction";
 import {
   cellName,
   cellRange,
@@ -22,6 +22,21 @@ export type ShapeTone = "checkbox" | "candidate" | "removed";
 export type Mark = { range: string; tone: MarkTone };
 
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+const CELL = "absolute overflow-hidden border-r border-b px-0.5 py-px break-all whitespace-pre-wrap"
+  + " group-data-[mode=range]/sheet:cursor-cell group-data-[mode=cell]/sheet:cursor-pointer group-data-[mode=cell]/sheet:hover:bg-primary-soft";
+const SHAPE = "absolute overflow-hidden border border-muted-foreground bg-transparent p-0 text-left text-inherit"
+  + " data-[kind=group]:border-dashed data-[kind=picture]:border-transparent data-[kind=picture]:bg-primary/12"
+  + " data-[tone=checkbox]:outline-2 data-[tone=checkbox]:outline-offset-1 data-[tone=checkbox]:outline-primary"
+  + " data-[tone=candidate]:outline-2 data-[tone=candidate]:outline-offset-2 data-[tone=candidate]:outline-dashed data-[tone=candidate]:outline-warning"
+  + " data-[tone=removed]:outline-2 data-[tone=removed]:outline-destructive"
+  + " data-[tone=removed]:bg-[repeating-linear-gradient(45deg,transparent_0_4px,color-mix(in_srgb,var(--destructive)_30%,transparent)_4px_6px)]";
+const MARK = "pointer-events-none absolute border-2 border-transparent"
+  + " data-[tone=field]:border-primary data-[tone=field]:bg-primary/10"
+  + " data-[tone=table]:border-success data-[tone=table]:bg-success/8"
+  + " data-[tone=slot]:border-review data-[tone=slot]:bg-review/6"
+  + " data-[tone=issue]:border-destructive data-[tone=issue]:bg-destructive/14"
+  + " data-[tone=selection]:border-dashed data-[tone=selection]:border-muted-foreground data-[tone=selection]:bg-foreground/5";
 
 function cellOf(target: EventTarget): string | undefined {
   return target instanceof Element ? target.closest<HTMLElement>("[data-cell]")?.dataset.cell : undefined;
@@ -109,10 +124,10 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
         const name = cellName({ col, row });
         if (covered.has(name)) continue;
         const box = rangeBox(layout, merged.get(name) ?? cellRange({ col, row }));
-        if (box) out.push(<div key={name} className="sheet-cell" data-cell={name} style={box}>{index.texts.get(name)}</div>);
+        if (box) out.push(<div key={name} className={CELL} data-cell={name} style={box}>{index.texts.get(name)}</div>);
       }
     }
-    return <div className="sheet-cells">{out}</div>;
+    return <div className="absolute inset-0">{out}</div>;
   }, [index, layout]);
 
   function down(event: MouseEvent) {
@@ -138,22 +153,23 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
   const shown = dragging ? [...marks, { range: dragging, tone: "selection" as const }] : marks;
 
   return (
-    <div className="sheet-view">
-      <div className="sheet-tools">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
         {toolbar}
-        <span className="sheet-zoom">
-          <IconButton size={2} aria-label="缩小" disabled={zoomAt === 0} onClick={() => setZoomAt(zoomAt - 1)}>
-            <ZoomOut size={15} />
-          </IconButton>
-          <output aria-label="缩放">{Math.round(zoom * 100)}%</output>
-          <IconButton size={2} aria-label="放大" disabled={zoomAt === ZOOMS.length - 1} onClick={() => setZoomAt(zoomAt + 1)}>
-            <ZoomIn size={15} />
-          </IconButton>
+        <span className="ml-auto inline-flex items-center gap-0.5 text-xs text-muted-foreground">
+          <IconAction label="缩小" disabled={zoomAt === 0} onClick={() => setZoomAt(zoomAt - 1)}>
+            <ZoomOut className="size-3.5" />
+          </IconAction>
+          <output className="min-w-10 text-center" aria-label="缩放">{Math.round(zoom * 100)}%</output>
+          <IconAction label="放大" disabled={zoomAt === ZOOMS.length - 1} onClick={() => setZoomAt(zoomAt + 1)}>
+            <ZoomIn className="size-3.5" />
+          </IconAction>
         </span>
       </div>
-      <div className="sheet-scroll" ref={scroller}>
+      <div className="min-h-0 flex-1 overflow-auto" ref={scroller}>
         {layout ? (
-          <div className="sheet-canvas" role="group" aria-label={`工作表 ${preview.sheet}`} data-mode={mode}
+          <div className="group/sheet relative m-4 bg-card leading-[1.2] text-foreground ring-1 ring-input select-none"
+            role="group" aria-label={`工作表 ${preview.sheet}`} data-mode={mode}
             style={{ width: layout.xs.at(-1), height: layout.ys.at(-1), fontSize: 10 * zoom }}
             onMouseDown={down} onMouseOver={over} onClick={click}>
             {cells}
@@ -163,20 +179,22 @@ export function SheetView({ preview, mode, marks, shapeTones, selectable, reveal
               if (shape.kind !== "picture" && shape.fill) style.background = `#${shape.fill}`;
               const tone = shapeTones?.get(shape.id);
               return mode === "shape" && selectable?.has(shape.id) ? (
-                <button key={shape.id} type="button" className="sheet-shape" data-kind={shape.kind} data-tone={tone} style={style}
-                  aria-label={`${shape.name} ${shape.id}`} onClick={() => onShape?.(shape.id)}>{shape.text}</button>
+                <button key={shape.id} type="button" className={`${SHAPE} cursor-pointer`} data-kind={shape.kind} data-tone={tone}
+                  style={style} aria-label={`${shape.name} ${shape.id}`} onClick={() => onShape?.(shape.id)}>{shape.text}</button>
               ) : (
-                <div key={shape.id} className="sheet-shape" data-kind={shape.kind} data-tone={tone} style={style}>{shape.text}</div>
+                <div key={shape.id} className={`${SHAPE} pointer-events-none`} data-kind={shape.kind} data-tone={tone} style={style}>
+                  {shape.text}
+                </div>
               );
             })}
             {shown.map((mark, at) => {
               const range = parseRange(mark.range);
               const box = range && rangeBox(layout, range);
-              return box && <div key={at} className="sheet-mark" data-tone={mark.tone} style={box} />;
+              return box && <div key={at} className={MARK} data-tone={mark.tone} style={box} />;
             })}
           </div>
         ) : (
-          <p className="flow-error" role="alert">{`读不出画出范围 ${preview.area}`}</p>
+          <p className="m-4 text-destructive wrap-anywhere" role="alert">{`读不出画出范围 ${preview.area}`}</p>
         )}
       </div>
     </div>
