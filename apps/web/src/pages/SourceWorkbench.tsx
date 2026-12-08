@@ -8,8 +8,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { FolderState } from "../model/FolderState";
+import type { Project } from "../model/Project";
 import type { FolderView } from "../shell/useFolder";
 import { SourceInventory } from "./SourceInventory";
+import { SourceReferenceReview } from "./SourceReferenceReview";
 import { SourceUploadQueue } from "./SourceUploadQueue";
 
 function FolderStatus({ state }: { state: FolderState }) {
@@ -23,11 +25,14 @@ function FolderStatus({ state }: { state: FolderState }) {
   return <WorkbenchStatus tone={state.truncated ? "warning" : "neutral"}>等待导入</WorkbenchStatus>;
 }
 
-function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolean }) {
+function FolderFeedback({ folder, locked, managedFailure }: {
+  folder: FolderView; locked: boolean; managedFailure?: boolean;
+}) {
   const state = folder.state;
   const status = state?.import;
   const available = state && !state.missing;
-  if (!folder.error && !folder.actionError && !folder.scanning && status?.kind !== "failed" &&
+  const failed = status?.kind === "failed" && !managedFailure;
+  if (!folder.error && !folder.actionError && !folder.scanning && !failed &&
     !(available && (state.truncated || status?.kind === "running" ||
         (folder.busy && !folder.intake.pending) || (status?.kind === "imported" && status.changed.length > 0)))) return null;
   return (
@@ -47,7 +52,7 @@ function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolea
         {available && status?.kind === "running" && (
           <p role="status" className="flex items-center gap-2 text-primary"><Spinner aria-hidden="true" />{status.stage}</p>
         )}
-        {available && status?.kind === "failed" && <div className="flex flex-wrap items-center justify-between gap-2">
+        {available && failed && <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="alert" className="min-w-0 wrap-anywhere text-destructive">{status.reason}</p>
           <Button size="sm" variant="outline" disabled={locked} onClick={folder.importNow}>
             <RotateCcw data-icon="inline-start" />重新导入
@@ -64,8 +69,8 @@ function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolea
   );
 }
 
-export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
-  folder?: FolderView; archived: boolean; onRelocate: () => void; disabled: boolean;
+export function SourceWorkbench({ folder, project, archived, onRelocate, disabled }: {
+  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; onRelocate: () => void; disabled: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -73,6 +78,8 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
   const [dragging, setDragging] = useState(false);
   const state = folder?.state;
   const available = Boolean(state && !state.missing);
+  const reviewScope = state && project?.folder && state.projectId === project.id && state.folder === project.folder
+    ? project.id : undefined;
   const locked = disabled || !available || Boolean(folder?.busy || folder?.scanning) || state?.import.kind === "running";
 
   function dragOver(event: DragEvent<HTMLElement>) {
@@ -132,7 +139,13 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
         {available && state && folder ? (
           <SourceInventory state={state} folder={folder} locked={locked} beforeFiles={
             <>
-              <FolderFeedback folder={folder} locked={locked} />
+              {reviewScope ? (
+                <SourceReferenceReview key={JSON.stringify([reviewScope, state.folder])}
+                  projectId={reviewScope}
+                  snapshot={state.import.kind === "failed" && !state.truncated && !folder.error ? state : undefined}
+                  locked={locked} approve={folder.omitReference} reScan={folder.reload}
+                  fallback={(managedFailure) => <FolderFeedback folder={folder} locked={locked} managedFailure={managedFailure} />} />
+              ) : <FolderFeedback folder={folder} locked={locked} />}
               <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker} />
             </>
           } />

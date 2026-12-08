@@ -141,7 +141,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
         actions={activeRoute && <Button asChild size="sm">
           <a href={routeHref({ page: "operation" })}>进入工序 <ArrowRight data-icon="inline-end" /></a>
         </Button>} />
-      {sources && <SourceWorkbench {...sources} />}
+      {sources && <SourceWorkbench {...sources} project={project} />}
       <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2">
         <TabsList variant="line" aria-label="项目内容" className="max-w-full">
           <TabsTrigger value="route">工艺路线 <span>{project.route.length}</span></TabsTrigger>
