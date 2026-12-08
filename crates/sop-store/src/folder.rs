@@ -202,32 +202,38 @@ impl Store {
             revisions,
         })
     }
+}
 
-    /// 文件夹项目的修订复制到 `输出/<项目名称>_R<修订号>.xlsx`。已有同名文件时不覆盖，
-    /// 工程师可能正在 Excel 里改它。
-    pub(crate) fn write_output(&self, id: &str, rev: &Revision, bytes: &[u8]) -> Result<()> {
-        let project = self.project(id)?;
-        let Some(folder) = project.folder else {
-            return Ok(());
-        };
-        let dir = Path::new(&folder).join(OUTPUT);
-        let path = dir.join(format!("{}_R{}.xlsx", file_stem(&project.name), rev.number));
-        // 修订已经登记；写不出时如实报告，重新生成会再写一次。
-        let failed = |e: io::Error| StoreError::Io {
-            path: format!("{}（修订 {} 已生成）", path.display(), rev.number),
-            source: e,
-        };
-        if path.exists() {
-            return Ok(());
-        }
-        fs::create_dir_all(&dir).map_err(failed)?;
-        let mut tmp = NamedTempFile::new_in(&dir).map_err(failed)?;
-        tmp.write_all(bytes).map_err(failed)?;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => Ok(()),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(failed(e.error)),
-        }
+/// 文件夹项目的修订复制到 `输出/<项目名称>_R<修订号>.xlsx`，返回没复制的原因。项目文件夹
+/// 不在原位置时不写，免得把旧路径重建出来；已有同名文件时不覆盖，工程师可能正在 Excel 里改它。
+pub(crate) fn write_output(project: &Project, rev: &Revision, bytes: &[u8]) -> Option<String> {
+    let folder = Path::new(project.folder.as_deref()?);
+    if !folder.is_dir() {
+        return Some(format!("项目文件夹 {} 不在原位置", folder.display()));
+    }
+    let dir = folder.join(OUTPUT);
+    let path = dir.join(format!("{}_R{}.xlsx", file_stem(&project.name), rev.number));
+    let exists = || Some(format!("{} 已有同名文件，没有覆盖", path.display()));
+    let failed = |e: io::Error| Some(format!("写入 {} 失败：{e}", path.display()));
+    if path.exists() {
+        return exists();
+    }
+    if let Err(e) = fs::create_dir(&dir)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return failed(e);
+    }
+    let mut tmp = match NamedTempFile::new_in(&dir) {
+        Ok(tmp) => tmp,
+        Err(e) => return failed(e),
+    };
+    if let Err(e) = tmp.write_all(bytes) {
+        return failed(e);
+    }
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => None,
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => exists(),
+        Err(e) => failed(e.error),
     }
 }
 

@@ -1941,7 +1941,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let count = |s: Severity| {
                 audit.map_or(0, |x| x.findings.iter().filter(|f| f.severity == s).count())
             };
-            Ok(Output::json(json!({
+            let mut out = json!({
                 "revision": rev.number,
                 "verdict": audit.map(|x| x.verdict),
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
@@ -1949,7 +1949,11 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "review": count(Severity::Review),
                 "verified": verified,
                 "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
-            })))
+            });
+            if let Some(reason) = rev.output_skipped {
+                out["outputSkipped"] = json!(reason);
+            }
+            Ok(Output::json(out))
         }
         "add_task" => {
             let a: TaskArgs = parse(args)?;

@@ -524,8 +524,10 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     let before = store.versioned_page(&id, "A01")?.version;
 
     let first = store.generate(&id)?;
+    assert_eq!(first.output_skipped, None);
     let output = folder.join("输出");
-    let (_, bytes) = store.revision_bytes(&id, first.number)?;
+    let (stored, bytes) = store.revision_bytes(&id, first.number)?;
+    assert_eq!(stored, first);
     assert_eq!(fs::read(output.join("新产品_R1.xlsx"))?, bytes);
     let scanned = scan(&store, &cache, &id)?;
     assert!(
@@ -582,8 +584,64 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     fs::write(&edited, "工程师的改动")?;
     let second = store.generate(&id)?;
     assert_eq!(second.number, 2);
+    assert!(
+        second
+            .output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("已有同名文件")),
+        "{second:?}"
+    );
     assert_eq!(fs::read_to_string(&edited)?, "工程师的改动");
     assert_eq!(fs::read_dir(&output)?.count(), 2, "没留下临时文件");
+    assert_eq!(
+        store.revision_bytes(&id, 2)?.0.output_skipped,
+        None,
+        "原因不随修订保存"
+    );
+    Ok(())
+}
+
+#[test]
+fn output_is_not_written_into_a_moved_folder() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
+    import(&mut store, &id, &plan, None)?;
+
+    fs::rename(&folder, dir.path().join("挪走了"))?;
+    let rev = store.generate(&id)?;
+    assert_eq!(rev.number, 1);
+    assert!(
+        rev.output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("不在原位置")),
+        "{rev:?}"
+    );
+    assert!(!folder.exists(), "旧位置不重建");
+    Ok(())
+}
+
+#[test]
+fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
+    import(&mut store, &id, &plan, None)?;
+
+    // 「输出」被一份普通文件占着，写不进去。
+    fs::write(folder.join("输出"), "不是文件夹")?;
+    let rev = store.generate(&id)?;
+    assert!(
+        rev.output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("失败")),
+        "{rev:?}"
+    );
+    assert_eq!(store.revisions(&id)?.len(), 1);
     Ok(())
 }
 

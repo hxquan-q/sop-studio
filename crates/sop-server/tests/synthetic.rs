@@ -23,8 +23,8 @@ use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_model::{
     Actor, ChatMode, CommentTarget, CompanyLibrary, EventBody, FieldRef, LayoutDraft,
-    LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, Quantity, Revision,
-    SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
+    LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, ProjectPatch, Quantity,
+    Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
 use sop_store::{Store, StoreError};
@@ -1292,6 +1292,47 @@ async fn mcp_plan_mode_waits_for_approval() -> TestResult {
         .blocked("start_task", json!({"taskId": late}))
         .await?;
     assert!(reason.contains("不在确认过的计划里"), "{reason}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> TestResult {
+    let mut chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let folder = chat._dir.path().join("示例产品");
+    fs::create_dir_all(&folder)?;
+    // 「输出」被一份普通文件占着，修订复制不进去。
+    fs::write(folder.join("输出"), "不是文件夹")?;
+    chat.side.update_project_meta(
+        ID,
+        ProjectPatch {
+            folder: Some(folder.to_string_lossy().into_owned()),
+            ..ProjectPatch::default()
+        },
+    )?;
+    let task = json!({"title": "补齐用量", "doneWhen": "用量与 BOM 一致", "step": "draft", "operationIds": ["OP2"]});
+    let task = chat.main.ok("add_task", task).await?;
+    let task = task["id"].as_str().ok_or("任务没有编号")?.to_owned();
+    chat.main.ok("start_task", json!({"taskId": task})).await?;
+    let early = chat.main.ok("submit_task", json!({"taskId": task})).await?;
+    assert_eq!(early["task"]["state"], json!({"kind": "verifying"}));
+
+    let generated = chat.main.ok("generate", json!({})).await?;
+    assert_eq!(generated["revision"], 1);
+    assert!(
+        generated["outputSkipped"]
+            .as_str()
+            .is_some_and(|r| r.contains("失败")),
+        "{generated}"
+    );
+    assert_eq!(generated["verified"][0]["task"], task.as_str());
+    let state = chat
+        .side
+        .tasks(&chat.cid)?
+        .into_iter()
+        .find(|t| t.id == task)
+        .map(|t| t.state)
+        .ok_or("账本里没有这一项")?;
+    assert!(!matches!(state, TaskState::Verifying), "{state:?}");
     Ok(())
 }
 
