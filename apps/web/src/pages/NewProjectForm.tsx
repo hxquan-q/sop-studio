@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { errorText, getImport, newProject } from "../lib/api";
 import { cancelImport } from "../lib/chat";
 import type { ImportJob } from "../model/ImportJob";
+import type { Layout } from "../model/Layout";
 import type { ProjectMeta } from "../model/ProjectMeta";
 
 const fileFields = [
@@ -11,10 +12,12 @@ const fileFields = [
   { name: "step", label: "STEP 装配", accept: ".step,.stp" },
 ] as const;
 
-export function NewProjectForm({ onCancel, onCreated }: {
+export function NewProjectForm({ layouts, onCancel, onCreated }: {
+  layouts: readonly Layout[];
   onCancel: () => void;
   onCreated: (id: string) => void;
 }) {
+  const choosesLayout = layouts.length > 1;
   const [uploading, setUploading] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [job, setJob] = useState<ImportJob>();
@@ -65,12 +68,13 @@ export function NewProjectForm({ onCancel, onCreated }: {
     const form = new FormData(event.currentTarget);
     const value = (field: keyof ProjectMeta) => String(form.get(field) ?? "").trim();
     const meta = { id: value("id"), name: value("name"), model: value("model"), revision: value("revision") };
+    const layoutId = choosesLayout ? String(form.get("layoutId") ?? "") : undefined;
     const route = form.get("route");
     const bom = form.get("bom");
     const step = form.get("step");
     setJob(undefined);
     setError("");
-    if (Object.values(meta).some((value) => !value)) {
+    if (Object.values(meta).some((value) => !value) || layoutId === "") {
       setError("请填写完整的项目信息");
       return;
     }
@@ -80,7 +84,7 @@ export function NewProjectForm({ onCancel, onCreated }: {
     }
     setUploading(true);
     try {
-      const started = await newProject(meta, { route, bom, step });
+      const started = await newProject(meta, { route, bom, step }, layoutId);
       if (started.state.kind === "done") onCreated(started.projectId);
       else setJob(started);
     } catch (failure) {
@@ -102,6 +106,12 @@ export function NewProjectForm({ onCancel, onCreated }: {
             <label>型号或图号<input name="model" required /></label>
             <label>文件版本<input name="revision" required /></label>
           </div>
+          {choosesLayout && (
+            <label>版式<select name="layoutId" required defaultValue="">
+              <option value="" disabled>请选择</option>
+              {layouts.map((layout) => <option key={layout.id} value={layout.id}>{layout.name} · {layout.id}</option>)}
+            </select></label>
+          )}
         </fieldset>
         <fieldset className="flow-fields" disabled={busy}>
           <legend>原件</legend>

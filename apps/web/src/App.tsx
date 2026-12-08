@@ -11,6 +11,7 @@ import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
 import { LibraryImport } from "./pages/LibraryImport";
+import { LayoutPage } from "./pages/layout/LayoutPage";
 import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
 import { OperationPage, shownOperation } from "./pages/operation/OperationPage";
@@ -45,6 +46,8 @@ function Shell({ project, actions, chat, children }: {
   const [canvasOpen, setCanvasOpen] = useState(() => localStorage.getItem(CANVAS_OPEN_KEY) === "1");
   const hasChat = Boolean(chat);
   const onSettings = hasChat && route.page === "settings";
+  const layoutDraft = hasChat && route.page === "layout" ? route.draftId : undefined;
+  const pinned = onSettings || layoutDraft !== undefined;
   // 编审页正开着的工序，作为发消息时 Agent 的焦点。
   const ws = chat?.workspace;
   const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
@@ -53,7 +56,7 @@ function Shell({ project, actions, chat, children }: {
     localStorage.setItem(CANVAS_OPEN_KEY, canvasOpen ? "1" : "0");
   }, [canvasOpen]);
 
-  // 点击对话里的改稿卡片或外链跳到具体工序/签审/设置时，自动展开右侧画布。
+  // 点击对话里的改稿卡片或外链跳到具体工序/签审/设置/版式时，自动展开右侧画布。
   const prevRoute = useRef(route);
   useEffect(() => {
     const prev = prevRoute.current;
@@ -61,8 +64,9 @@ function Shell({ project, actions, chat, children }: {
     if (!hasChat) return;
     const changed = prev.page !== route.page
       || (route.page === "operation" && prev.page === "operation" && prev.operationId !== route.operationId)
-      || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision);
-    if (changed && (route.page === "operation" || route.page === "review" || route.page === "settings")) {
+      || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision)
+      || (route.page === "layout" && prev.page === "layout" && prev.draftId !== route.draftId);
+    if (changed && (route.page === "operation" || route.page === "review" || route.page === "settings" || route.page === "layout")) {
       setCanvasOpen(true);
     }
   }, [hasChat, route]);
@@ -97,7 +101,7 @@ function Shell({ project, actions, chat, children }: {
   };
 
   if (chat) {
-    const showCanvas = canvasOpen || onSettings || Boolean(chat.forceCanvas);
+    const showCanvas = canvasOpen || pinned || Boolean(chat.forceCanvas);
     return (
       <Theme value={{ appearance: "light" }} className="sop-app sop-harness">
         <div className={showCanvas ? "harness-shell is-split" : "harness-shell"}>
@@ -125,7 +129,7 @@ function Shell({ project, actions, chat, children }: {
             currentOperation={shown}
             canvasOpen={showCanvas}
             onToggleCanvas={() => {
-              if (onSettings) navigate({ page: "project" });
+              if (pinned) navigate({ page: "project" });
               setCanvasOpen((open) => !open);
             }}
             onSettings={() => {
@@ -144,6 +148,8 @@ function Shell({ project, actions, chat, children }: {
                 <div className="canvas-header-left">
                   {onSettings ? (
                     <span className="canvas-title">模型与设置</span>
+                  ) : layoutDraft !== undefined ? (
+                    <span className="canvas-title">版式</span>
                   ) : project ? (
                     <>
                       <Tabs value={route.page} onValueChange={(value) => go(String(value))} variant="segmented" className="canvas-nav">
@@ -160,16 +166,20 @@ function Shell({ project, actions, chat, children }: {
                   )}
                 </div>
                 <div className="canvas-header-right">
-                  {!onSettings && actions}
+                  {!pinned && actions}
                   <IconButton size={2} aria-label="收起画布" onClick={() => {
-                    if (onSettings) navigate({ page: "project" });
+                    if (pinned) navigate({ page: "project" });
                     setCanvasOpen(false);
                   }}>
                     <X size={15} strokeWidth={2} />
                   </IconButton>
                 </div>
               </header>
-              <main className="canvas-body">{onSettings ? <SettingsPage /> : children(route)}</main>
+              <main className="canvas-body">
+                {onSettings ? <SettingsPage />
+                  : layoutDraft !== undefined ? <LayoutPage key={layoutDraft} draftId={layoutDraft} />
+                  : children(route)}
+              </main>
             </section>
           )}
         </div>
@@ -400,7 +410,7 @@ function Live() {
 
   if (creating) return (
     <Shell chat={{ ...chat, forceCanvas: true }}>
-      {() => <NewProjectForm onCancel={() => setCreating(false)} onCreated={created} />}
+      {() => <NewProjectForm layouts={library.layouts} onCancel={() => setCreating(false)} onCreated={created} />}
     </Shell>
   );
 

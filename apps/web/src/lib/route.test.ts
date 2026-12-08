@@ -1,0 +1,19 @@
+import { describe, expect, it } from "vitest";
+import { parseRoute, routeHref, type Route } from "./route";
+
+describe("版式路由", () => {
+  it("带草稿编号时解析成版式页", () => {
+    expect(parseRoute("#/layout/d-1")).toEqual({ page: "layout", draftId: "d-1" });
+  });
+
+  it("没有草稿编号时回到项目页", () => {
+    expect(parseRoute("#/layout")).toEqual({ page: "project" });
+    expect(parseRoute("#/layout/")).toEqual({ page: "project" });
+  });
+
+  it("编号编码后写进哈希，能原样解析回来", () => {
+    const route: Route = { page: "layout", draftId: "草稿/1" };
+    expect(routeHref(route)).toBe(`#/layout/${encodeURIComponent("草稿/1")}`);
+    expect(parseRoute(routeHref(route))).toEqual(route);
+  });
+});

@@ -19,11 +19,12 @@ import { useConversation } from "./useConversation";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 const RAIL_OPEN_KEY = "sop-studio.rail-open";
+const EXTRACT_STARTER = "把成品 SOP 抽取为公司模板";
 const STARTERS = [
   "从 STEP、BOM 和工艺路线新建项目",
   "起草工序分料、正文与白模细节配图",
   "生成新修订并执行独立复审",
-  "把成品 SOP 抽取为公司模板",
+  EXTRACT_STARTER,
 ];
 
 type SettingsState =
@@ -136,6 +137,7 @@ export function ChatPanel({
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const actions = useRef<PromptInputActions | null>(null);
+  const pick = useRef<(() => void) | null>(null);
   const creating = useRef<Promise<string> | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
@@ -328,6 +330,10 @@ export function ChatPanel({
         <div className="chat-starters">
           {STARTERS.map((text) => (
             <button type="button" className="chat-starter" key={text} onClick={() => {
+              if (text === EXTRACT_STARTER) {
+                pick.current?.();
+                return;
+              }
               setDraft(text);
               actions.current?.focus();
             }}>
@@ -481,7 +487,7 @@ export function ChatPanel({
             {enabled && (
               <Chat.Composer>
                 <Composer key={session} ws={ws} focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-                  running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} actionsRef={actions}
+                  running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} actionsRef={actions} pickRef={pick}
                   ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
                   ensureConversation={ensure} onSend={send} onStop={() => {
                     if (cid) void run(() => stopTurn(cid));
