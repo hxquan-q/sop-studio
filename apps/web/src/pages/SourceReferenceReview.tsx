@@ -22,6 +22,7 @@ type Read = {
 };
 
 type Block = { snapshot: FolderState; message: string };
+export type ReferencePanelMode = "idle" | "review" | "unavailable";
 
 function located({ value, sheet, cell }: WorkbookDeclaration) {
   return <>
@@ -47,13 +48,13 @@ function Evidence({ title, file }: { title: string; file: ImportWorkbookEvidence
 }
 
 /** 检查只用于指引。服务端在启动导入时最终核对记录和原件，不用客户端推断兼容性。 */
-export function SourceReferenceReview({ projectId, snapshot, locked, approve, reScan, fallback }: {
+export function SourceReferenceReview({ projectId, snapshot, locked, approve, reScan, renderPanel }: {
   projectId: string;
   snapshot?: FolderState;
   locked: boolean;
   approve: (approval: OmitReference) => Promise<void>;
   reScan: () => void;
-  fallback: (managedFailure: boolean) => ReactNode;
+  renderPanel: (mode: ReferencePanelMode, panel: ReactNode) => ReactNode;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [read, setRead] = useState<Read>();
@@ -132,9 +133,8 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
     }
   }
 
-  return (
+  const panel = (
     <>
-      {fallback(!!review || !!problem)}
       {problem && (
         <div className="grid gap-2 border-t px-4 py-3">
           <p role="alert" className="text-sm text-destructive wrap-anywhere">{problem}</p>
@@ -147,7 +147,7 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
           if (sending.current) return;
           setSelected(next && active ? review : undefined);
         }}>
-          <section aria-label="工艺变体核对" className="grid min-w-0 gap-3 border-t px-4 py-3.5">
+          <section aria-label="工艺变体核对" className="grid min-w-0 gap-3 border-t bg-warning-soft/15 px-4 py-3.5">
             <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
               <div className="grid min-w-0 flex-1 basis-56 gap-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -196,7 +196,7 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
                 只排除当前这份不匹配的参考文件，使用内置版式继续导入。不会采纳参考工艺，不会删除原件，也不会改变签审要求。
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter className="m-0 flex-wrap justify-end px-4 py-3">
+            <AlertDialogFooter className="m-0 flex-row flex-wrap justify-end px-4 py-3">
               <AlertDialogCancel disabled={pending}>取消</AlertDialogCancel>
               <Button type="button" aria-disabled={!active || undefined} onClick={() => void submit()}>
                 {pending && <Spinner aria-hidden="true" />}{pending ? "正在提交…" : "排除参考并继续"}
@@ -207,4 +207,5 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
       )}
     </>
   );
+  return renderPanel(review ? "review" : problem ? "unavailable" : "idle", panel);
 }

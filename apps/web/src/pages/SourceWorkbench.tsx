@@ -1,5 +1,5 @@
 import { FolderOpen, RotateCcw, Upload } from "lucide-react";
-import { useCallback, useRef, useState, type DragEvent } from "react";
+import { useCallback, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { WorkbenchSection, WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -11,7 +11,7 @@ import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { FolderView } from "../shell/useFolder";
 import { SourceInventory } from "./SourceInventory";
-import { SourceReferenceReview } from "./SourceReferenceReview";
+import { SourceReferenceReview, type ReferencePanelMode } from "./SourceReferenceReview";
 import { SourceUploadQueue } from "./SourceUploadQueue";
 
 function FolderStatus({ state }: { state: FolderState }) {
@@ -98,11 +98,12 @@ export function SourceWorkbench({ folder, project, archived, onRelocate, disable
     if (!locked) folder?.intake.add([...event.dataTransfer.files]);
   }
 
-  return (
-    <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
-      className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
+  function section(mode: ReferencePanelMode = "idle", reference?: ReactNode) {
+    return (
       <WorkbenchSection title="受控原件" className="overflow-hidden" bodyClassName="-mx-4 -mb-4"
-        meta={state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
+        meta={mode === "review" ? <WorkbenchStatus tone="warning">待核对原件</WorkbenchStatus>
+          : mode === "unavailable" ? <WorkbenchStatus tone="warning">核对状态未确认</WorkbenchStatus>
+            : state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
         actions={available && folder ? (
           <>
             <Tooltip>
@@ -136,21 +137,28 @@ export function SourceWorkbench({ folder, project, archived, onRelocate, disable
           </div>
         )}
         {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹" />}
+        {reference}
         {available && state && folder ? (
           <SourceInventory state={state} folder={folder} locked={locked} beforeFiles={
             <>
-              {reviewScope ? (
-                <SourceReferenceReview key={JSON.stringify([reviewScope, state.folder])}
-                  projectId={reviewScope}
-                  snapshot={state.import.kind === "failed" && !state.truncated && !folder.error ? state : undefined}
-                  locked={locked} approve={folder.omitReference} reScan={folder.reload}
-                  fallback={(managedFailure) => <FolderFeedback folder={folder} locked={locked} managedFailure={managedFailure} />} />
-              ) : <FolderFeedback folder={folder} locked={locked} />}
+              <FolderFeedback folder={folder} locked={locked} managedFailure={mode !== "idle"} />
               <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker} />
             </>
           } />
         ) : folder ? <FolderFeedback folder={folder} locked={locked} /> : null}
       </WorkbenchSection>
+    );
+  }
+
+  return (
+    <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
+      className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
+      {project?.folder && folder ? (
+        <SourceReferenceReview key={JSON.stringify([project.id, project.folder])}
+          projectId={project.id}
+          snapshot={reviewScope && available && state?.import.kind === "failed" && !state.truncated && !folder.error ? state : undefined}
+          locked={locked} approve={folder.omitReference} reScan={folder.reload} renderPanel={section} />
+      ) : section()}
     </div>
   );
 }

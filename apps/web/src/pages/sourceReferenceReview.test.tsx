@@ -29,7 +29,7 @@ const approval = (review: ReferenceReview): OmitReference => ({
   jobId: review.jobId, reviewId: review.reviewId, bomSha256: review.bom.sha256, referenceSha256: review.reference.sha256,
 });
 
-function serve(options: { read?: (id: string) => Promise<Response>; submit?: () => Response } = {}) {
+function serve(options: { read?: (id: string) => Promise<Response>; submit?: () => Response; referenceListed?: () => boolean } = {}) {
   const posted: { id: string; body: OmitReference }[] = [];
   const reads: string[] = [];
   let running = false;
@@ -42,7 +42,7 @@ function serve(options: { read?: (id: string) => Promise<Response>; submit?: () 
     if (!endpoint) return Response.json(project);
     const folder: FolderState = {
       projectId: id, folder: project.folder!, missing: false, truncated: false, outputDir: "输出",
-      files: [first.bom.path, first.reference.path].map((path, i) => ({
+      files: [first.bom.path, ...(options.referenceListed?.() === false ? [] : [first.reference.path])].map((path, i) => ({
         path, size: 8, modified: "2026-01-01T00:00:00Z", recognized: i ? ["finishedSop"] : ["bom"],
       })),
       import: id !== "alpha" ? { kind: "waiting", missing: ["step"], ambiguous: [], duplicated: [] }
@@ -90,6 +90,12 @@ it("shows both located claims, hides the digest by default, and only posts expli
   const { posted } = serve();
   render(<App />);
   const card = await displayed();
+  const section = screen.getByRole("region", { name: "受控原件" });
+  expect(within(section).getByText("待核对原件")).toBeVisible();
+  expect(within(section).queryByText("导入失败")).not.toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "工艺变体核对" }).compareDocumentPosition(
+    within(section).getByRole("list", { name: "所需原件" })
+  ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(card.getByText(first.bom.path)).toBeVisible();
   expect(card.getByText(first.reference.path)).toBeVisible();
   for (const coordinate of ["声明!B2", "声明!B3", "说明!C2", "说明!C3"]) expect(card.getByText(coordinate)).toBeVisible();
@@ -154,5 +160,19 @@ it("ignores an older review read that finishes after entering another project", 
   finish(Response.json(first));
   expect(screen.queryByRole("region", { name: "工艺变体核对" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "核对并选择下一步" })).not.toBeInTheDocument();
+  expect(posted).toEqual([]);
+});
+
+
+it("withdraws a previously opened decision when a new folder snapshot no longer lists both originals", async () => {
+  let listed = true;
+  const { posted, reads } = serve({ referenceListed: () => listed });
+  render(<App />);
+  await openReview();
+  listed = false;
+  fireEvent(window, new Event("focus"));
+  await waitFor(() => expect(reads.length).toBeGreaterThan(1));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  expect(screen.queryByRole("region", { name: "工艺变体核对" })).not.toBeInTheDocument();
   expect(posted).toEqual([]);
 });
