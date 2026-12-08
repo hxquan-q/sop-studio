@@ -207,6 +207,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           const { project, pages, review, ingest, canRender, comments } = result.data;
           const latest = review.history.revisions.reduce<number | undefined>((max, item) => Math.max(max ?? 0, item.number), undefined);
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
+          const regeneratePrimary = latest === undefined ||
+            review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale");
           return (
             <>
               {route.page === "operation" ? (
@@ -216,7 +218,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                   drafts={{ projectId, refresh }} comments={comments} hideList
                 />
               ) : route.page === "review" ? (
-                <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} comments={comments}
+                <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} projectName={project.name} comments={comments}
                   onSign={workLocked ? undefined : (number, role) => {
                     const revision = review.history.revisions.find((item) => item.number === number);
                     if (revision) setDecision({ kind: "sign", revision, role });
@@ -244,7 +246,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                   </>}
                   emptyAction={pages.length === 0 && <Button asChild size="sm" variant="outline"><a href={routeHref({ page: "project" })}>查看资料</a></Button>}
                   actions={<>
-                    <Button size="sm" variant={latest === undefined ? "default" : "outline"}
+                    <Button size="sm" variant={regeneratePrimary ? "default" : "outline"}
                       onClick={generateDraft} disabled={workLocked || !pages.length}>
                       {mutation === "generate" ? <Spinner aria-hidden="true" /> : <FileSpreadsheet data-icon="inline-start" />}
                       {mutation === "generate" ? "正在生成与复审…" : latest === undefined ? "生成 SOP" : "重新生成 SOP"}
