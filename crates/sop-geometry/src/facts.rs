@@ -26,6 +26,9 @@ pub struct Provenance {
 pub struct Feature {
     pub axis: Ray,
     pub radius: f64,
+    /// 圆柱面沿轴线的区间，相对 `axis.origin`；刚体变换不改变两端到轴起点的参数距离。
+    /// SolidCraft 未给出区间时为空。
+    pub extent: Option<(f64, f64)>,
     pub convexity: Convexity,
     pub provenance: Provenance,
 }
@@ -96,10 +99,24 @@ pub struct FitRecord {
     /// 孔半径减轴半径。
     pub gap: f64,
     pub fit: Fit,
+    /// 轴向区间核对结果。两端区间不相交的孔轴不产生记录。
+    pub axial: AxialCheck,
+    /// 轴向重叠长度（mm）；缺区间时为空。
+    pub overlap: Option<f64>,
+}
+
+/// 轴向区间是否核对过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxialCheck {
+    /// 两端区间有正的重叠长度，孔与轴在轴向上接触。
+    Overlapping,
+    /// 至少一端没有区间，保留配对但不作轴向核对，事实记录须标明。
+    Unverified,
 }
 
 /// 把一个实例内各几何体的圆柱面转到世界坐标，形成事实。
 /// 圆柱的凸凹由调用方在 [`Cylinder::convexity`](crate::cylinder::Cylinder::convexity) 上标注。
+/// 刚体变换保长，`extent` 沿局部轴向的参数距离在世界坐标下不变。
 pub fn features(
     instance: &Instance,
     bodies: &[BodyCylinders],
@@ -120,6 +137,7 @@ pub fn features(
                     direction,
                 },
                 radius: cylinder.radius,
+                extent: cylinder.extent,
                 convexity: cylinder.convexity,
                 provenance: Provenance {
                     step_digest: step_digest.to_string(),
@@ -172,6 +190,8 @@ pub fn coaxial_groups(features: &[Feature]) -> Vec<CoaxialGroup> {
 }
 
 /// 同一同轴组内的每个孔与每根轴构成一条配合，按孔、轴下标排序。
+/// 两端都有轴向区间时，只有区间重叠为正的孔轴才配对；重叠为零（端面相接）或不相交都不配对。
+/// 任一端缺区间时保留配对，记为 [`AxialCheck::Unverified`]。
 pub fn fits(features: &[Feature], groups: &[CoaxialGroup], bands: FitBands) -> Vec<FitRecord> {
     let mut out = Vec::new();
     for group in groups {
@@ -189,16 +209,40 @@ pub fn fits(features: &[Feature], groups: &[CoaxialGroup], bands: FitBands) -> V
             .collect();
         for &hole in &holes {
             for &shaft in &shafts {
+                let Some((axial, overlap)) = axial_check(&features[hole], &features[shaft]) else {
+                    continue;
+                };
                 let gap = features[hole].radius - features[shaft].radius;
                 out.push(FitRecord {
                     hole,
                     shaft,
                     gap,
                     fit: bands.classify(gap),
+                    axial,
+                    overlap,
                 });
             }
         }
     }
     out.sort_by_key(|r| (r.hole, r.shaft));
     out
+}
+
+/// 孔与轴沿孔轴的区间重叠量。任一端缺区间时返回 `Unverified`；重叠为零或为负时返回空，
+/// 由 [`fits`] 丢弃这条配对。
+fn axial_check(hole: &Feature, shaft: &Feature) -> Option<(AxialCheck, Option<f64>)> {
+    let (Some((hlo, hhi)), Some((slo, shi))) = (hole.extent, shaft.extent) else {
+        return Some((AxialCheck::Unverified, None));
+    };
+    // 轴原点在孔轴上的参数，以及两轴方向是否一致，把轴区间换到孔轴的参数系。
+    let base = (shaft.axis.origin - hole.axis.origin).dot(hole.axis.direction);
+    let sign = if shaft.axis.direction.dot(hole.axis.direction) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let (slo, shi) = (base + sign * slo, base + sign * shi);
+    let (slo, shi) = (slo.min(shi), slo.max(shi));
+    let overlap = hhi.min(shi) - hlo.max(slo);
+    (overlap > 0.0).then_some((AxialCheck::Overlapping, Some(overlap)))
 }

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 
 use crate::GeometryError;
+use crate::first_result;
 use crate::math::Xf3;
 
 /// 一个沿装配树实际发生的实例，带从根装配累积到本实例的世界变换。
@@ -70,16 +71,7 @@ struct Placement {
 
 /// 读取实例树。支持 `component.list` 本身，以及 CLI `run --results` 以它为首项的数组。
 pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
-    let value: serde_json::Value = serde_json::from_slice(json)?;
-    let tree: Tree = match value {
-        serde_json::Value::Array(results) => {
-            let first = results.into_iter().next().ok_or_else(|| {
-                GeometryError::Invalid("SolidCraft 输出中缺少 component.list 结果".into())
-            })?;
-            serde_json::from_value(first)?
-        }
-        value => serde_json::from_value(value)?,
-    };
+    let tree: Tree = serde_json::from_value(first_result(json, "component.list")?)?;
 
     let mut definitions: HashMap<u64, &Component> = HashMap::new();
     for component in &tree.components {
