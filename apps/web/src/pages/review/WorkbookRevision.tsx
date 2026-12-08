@@ -13,6 +13,7 @@ import type { ReviewState } from "../../model/ReviewState";
 import type { Revision } from "../../model/Revision";
 import type { RevisionGate } from "../../model/RevisionGate";
 import type { Verdict } from "../../model/Verdict";
+import { RevisionReceiptDownload } from "./RevisionReceiptDownload";
 
 type Freshness = NonNullable<ReviewState["workbookFreshness"]>[number]["state"];
 const freshnessLabels: Record<Freshness, { label: string; tone: WorkbenchTone }> = {
@@ -71,10 +72,10 @@ function RevisionHistory({ revisions, current, verdicts }: {
 }
 
 export function WorkbookRevision({
-  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, href, useDownloadAttribute, actions,
+  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions,
 }: {
   current: Revision; latest: Revision; revisions: readonly Revision[]; verdicts: ReadonlyMap<number, Verdict>;
-  gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
+  gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; projectId?: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const focusAfterReturn = useRef(false);
@@ -141,6 +142,10 @@ export function WorkbookRevision({
         <ReviewFact label="文件大小"><span className="text-xs">{formatBytes(current.file.size)}</span></ReviewFact>
         <ReviewFact label="SHA-256" className="col-span-full @min-[41rem]/canvas:col-span-1"><code className="block text-[11px] break-all select-all">{current.file.sha256}</code></ReviewFact>
       </dl>
+
+      {projectId && !useDownloadAttribute && <RevisionReceiptDownload
+        key={JSON.stringify([projectId, current.number, current.file.sha256, current.file.size])}
+        projectId={projectId} revision={current.number} sha256={current.file.sha256} size={current.file.size} />}
 
       {(!isLatest || actions) && <>
         <Separator />
