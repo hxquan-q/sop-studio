@@ -134,6 +134,9 @@
   ::selection {
     background: color-mix(in srgb, var(--primary) 18%, transparent);
   }
+  code {
+    @apply font-mono text-[0.95em];
+  }
   * {
     scrollbar-width: thin;
     scrollbar-color: #c7cad1 transparent;

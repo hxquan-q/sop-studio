@@ -20,18 +20,18 @@ import { protectionNeedsDecision } from "./protection";
 
 const headerFields: HeaderField[] = ["product", "operationCode", "operationName", "hsf", "esd", "keyStation"];
 
-const blockTitle = "border-b bg-muted/50 px-2 py-1 text-xs font-semibold";
-const blank = "px-2 py-1.5 text-muted-foreground";
-const table = "w-full border-collapse [&_td+td]:border-l [&_th+th]:border-l [&_tr:last-child>td]:border-b-0";
+const blockTitle = "border-b border-input bg-muted/60 px-2 py-1 text-xs font-semibold";
+const blank = "px-2 py-2.5 text-muted-foreground";
+const table = "w-full border-collapse [&_td+td]:border-l [&_td+td]:border-input [&_th+th]:border-l [&_th+th]:border-input [&_tr:last-child>td]:border-b-0";
 const th = "border-b bg-muted/50 px-1.5 py-[3px] text-left text-xs font-medium text-muted-foreground";
 const td = "border-b p-0 align-top";
 const seq = "w-10 py-1 text-center text-muted-foreground";
-const qty = "w-19 text-right";
+const qty = "w-16 text-right";
 const pair = "flex h-full justify-between gap-3 px-1.5 py-1";
-const docCell = "grid rounded-none border-r border-b";
+const docCell = "grid content-between rounded-none border-r border-input border-b";
 const docTerm = "bg-muted/50 px-1.5 py-0.5 text-muted-foreground";
 const docValue = "px-1.5 py-[3px] wrap-anywhere";
-const historyRow = "grid grid-cols-[64px_minmax(0,1fr)_auto] gap-2 border-b px-1.5 py-[3px]";
+const historyRow = "grid grid-cols-[3.5rem_minmax(0,1fr)_auto] gap-2 border-b border-input px-1.5 py-[3px]";
 
 function headerValue(page: Page, field: HeaderField, isIngested: boolean): string {
   if (isIngested && (field === "hsf" || field === "esd") && protectionNeedsDecision(page, field)) return "待确认";
@@ -70,7 +70,7 @@ function MaterialTable({ page }: { page: Page }) {
   return (
     <div>
       <div className={blockTitle}>物料</div>
-      <table className={table}>
+      <table className={cn(table, "table-fixed")}>
         <thead>
           <tr>
             <th className={cn(th, "w-10 text-center")}>序号</th>
@@ -141,8 +141,8 @@ function ParameterTable({ page }: { page: Page }) {
               <tr key={parameter.name}>
                 <td className={td}>
                   <Pick target={{ kind: "parameter", name: parameter.name }} className={pair}>
-                    <span>{parameter.name}</span>
-                    <b className="font-semibold whitespace-nowrap">
+                    <span className="min-w-0 wrap-anywhere">{parameter.name}</span>
+                    <b className="shrink-0 font-semibold whitespace-nowrap tabular-nums">
                       <Changed target={{ kind: "parameter", name: parameter.name }}>{parameter.value}</Changed>
                       {parameter.unit && ` ${parameter.unit}`}
                     </b>
@@ -200,23 +200,28 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
     name: page.signoff[role],
   }));
   return (
-    <article className="mx-auto max-w-[1180px] border border-input bg-card text-[13px] leading-[1.45]" onClick={() => select(null)}>
-      <div className="grid grid-cols-[2fr_1fr_2fr_0.8fr_0.8fr_0.8fr] border-b border-input">
-        {headerFields.map((field) => (
-          <Pick key={field} target={{ kind: "header", field }} className="grid border-r last:border-r-0">
-            <span className="border-b bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground">{headerFieldLabels[field]}</span>
-            <span className="px-2 py-1.5 font-semibold">
-              <Changed target={{ kind: "header", field }}>{headerValue(page, field, isIngested)}</Changed>
-            </span>
-          </Pick>
-        ))}
+    <article className="@container/sheet mx-auto max-w-[1180px] border border-input bg-card text-[13px] leading-[1.45] shadow-[0_1px_3px_rgba(15,23,42,0.06)]" onClick={() => select(null)}>
+      <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-input @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
+        {headerFields.map((field) => {
+          const flag = field === "hsf" || field === "esd" || field === "keyStation";
+          return (
+            <Pick key={field} target={{ kind: "header", field }} className="grid border-r border-input last:border-r-0">
+              <span className={cn("border-b border-input bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground", flag && "text-center")}>
+                {headerFieldLabels[field]}
+              </span>
+              <span className={cn("px-2 py-1.5 font-semibold", flag && "text-center whitespace-nowrap")}>
+                <Changed target={{ kind: "header", field }}>{headerValue(page, field, isIngested)}</Changed>
+              </span>
+            </Pick>
+          );
+        })}
       </div>
 
       <div className="border-b border-input p-3">
         <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
       </div>
 
-      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input">
+      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">
         <MaterialTable page={page} />
         <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <ParameterTable page={page} />

@@ -267,13 +267,13 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
                 <TableHead>修订</TableHead>
                 <TableHead>来源</TableHead>
                 <TableHead className="text-right">大小</TableHead>
-                <TableHead>SHA-256</TableHead>
+                <TableHead className="@max-[1000px]/canvas:hidden">SHA-256</TableHead>
                 <TableHead>创建</TableHead>
-                <TableHead>上一修订</TableHead>
+                <TableHead className="@max-[820px]/canvas:hidden">上一修订</TableHead>
                 <TableHead>审计</TableHead>
                 <TableHead>签署</TableHead>
                 <TableHead className="text-right">署名</TableHead>
-                <TableHead className="text-right">文件</TableHead>
+                <TableHead className="text-right @max-[640px]/canvas:hidden">文件</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -292,20 +292,22 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
                       onClick={() => navigate({ page: "review", revision: item.number })}
                     >
                       <TableCell className="font-semibold">{item.number}</TableCell>
-                      <TableCell>
-                        {originLabel(item.origin)}
-                        {item.origin.kind === "excelReturn" && <span className="text-muted-foreground"> · {item.origin.fileName}</span>}
+                      <TableCell className="max-w-56">
+                        <span className="block truncate" title={item.origin.kind === "excelReturn" ? item.origin.fileName : undefined}>
+                          {originLabel(item.origin)}
+                          {item.origin.kind === "excelReturn" && <span className="text-muted-foreground"> · {item.origin.fileName}</span>}
+                        </span>
                       </TableCell>
                       <TableCell className="text-right">{formatBytes(item.file.size)}</TableCell>
-                      <TableCell>
+                      <TableCell className="@max-[1000px]/canvas:hidden">
                         <code className="font-mono text-xs" title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
                       </TableCell>
-                      <TableCell>{formatDateTime(item.createdAt)}</TableCell>
-                      <TableCell className="text-muted-foreground">{item.parent ?? "—"}</TableCell>
+                      <TableCell className="whitespace-nowrap">{formatDateTime(item.createdAt)}</TableCell>
+                      <TableCell className="text-muted-foreground @max-[820px]/canvas:hidden">{item.parent ?? "—"}</TableCell>
                       <TableCell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell>{gate && <GateBadge gate={gate.gate} />}</TableCell>
                       <TableCell className="text-right">{signed}</TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right @max-[640px]/canvas:hidden">
                         <Button asChild variant="link" size="sm" className="h-auto px-0">
                           <a
                             href={fileUrl ? fileUrl(item) : fixtureUrl(item.file.path)}

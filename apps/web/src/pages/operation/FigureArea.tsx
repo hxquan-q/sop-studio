@@ -17,7 +17,13 @@ function boxStyle(rect: Rect, bounds: Rect) {
 export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string }) {
   const { selected } = usePreview();
   const bounds = figureBounds(panels, callouts);
-  if (!bounds) return <div className="p-8 text-center text-muted-foreground">无图</div>;
+  if (!bounds) {
+    return (
+      <div className="grid place-items-center rounded-xs border border-dashed border-input bg-muted/30 px-4 py-10 text-xs text-muted-foreground">
+        无图
+      </div>
+    );
+  }
   const dot = bounds.cx / 260;
   const isSelected = (id: string) => selected?.kind === "callout" && selected.id === id;
   return (
