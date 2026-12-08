@@ -149,3 +149,72 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 | MCP `open` 比 CLI `run` 慢的原因 | 首次出图要等多久 | CLI 解析加网格 280–306 s，MCP `open` 1,416–2,134 s |
 | GLB 导出是否保留实例名和路径 | 以后做三维预览时能否按实例高亮 | 两版都有 `file.export {format:"glb"}`；应用目前不导出 GLB |
 | roll 不为 0 的相机 | 以后需要倾斜构图时的锚点位置 | 应用的相机 roll 恒为 0，投影只验过这种情况 |
+
+## 0.58.1 实测（待跑）
+
+0.55 起打开设计时直接复用已导入的 STEP 零件，0.58 称 STEP 导入回到接近 0.52 的速度。升级前在整机上重测打开耗时，并确认应用依赖的行为没变。
+
+| 版本 | 下载包 | 包 SHA-256 | `solidcraft-cli.exe` SHA-256 |
+|---|---|---|---|
+| 0.58.1 | [solidcraft-cli-0.58.1-windows-x64.zip](https://github.com/tangency-labs/solidcraft/releases/download/v0.58.1/solidcraft-cli-0.58.1-windows-x64.zip)，129,495,935 B | `da3ca7c821f4b6359f982e50fedefcd08d94075eab44c6ebdd7a09a38cce931e` | `faa8bb7b1eadb1a266d4fe30938b91c2d2f890dfb1ad15af1d5bcd6e457ed11d`，386,323,968 B |
+
+下载包与官方 `SHA256SUMS.txt` 一致，目录结构和四个许可文件与 0.53.0 相同，`scripts/stage_sidecars.mjs` 不用改。上游仓库已迁到 `tangency-labs/solidcraft`，旧地址会跳转。
+
+**源码核对（tag v0.53.0 对 v0.58.1）。** 应用用到的命令、工具参数和输出字段都还在；相机投影（`crates/viewport/src/camera.rs`，正交时半高为 0.4 倍距离）和 `view.pick` 的输出没变。影响应用的有三处：
+
+- CLI `run` 不带 `--allow-errors` 时，脚本跑完会再量一遍整份设计，有实体量不出就以退出码 1 结束。导入只要实例树，已改为带 `--allow-errors`，0.53.0 也认这个参数；脚本步骤失败仍写在结果文件的 `error` 里。
+- `occurrence.properties` 遇到量不出的实体不再整条失败，而是把它从 `bodies` 里去掉，写进 `unmeasured_bodies` 和 `warnings`。惯量改在精确曲面上积分，单次查询可能变慢。
+- 导入能读偏置曲面、补出没有曲线的边、去掉零宽面，面数会变，面编号照旧不能跨版本使用。
+
+| 候选命令 | 两版 | 说明 |
+|---|---|---|
+| `body_topology`（`faces: "cylinders"`） | 都有 | 0.58 增加 `face_normal` 和 `edges` 过滤 |
+| `inspect.interference` | 都有 | 0.58 增加 `ignore_thread_engagement` 和 `thread_engagements` |
+| `inspect.clearance` | 都有 | 0.58 增加 `pairs` 和 `ignore_thread_engagement` |
+| `inspect.section` | 都有 | 改的是剖切显示，不返回几何；0.58 增加 `slice`、`save` |
+| `file.export`（`glb`） | 都有，写出器两版相同 | 默认 `hierarchy: true`：实例节点用实例名，按装配逐层嵌套，不带实例 ID |
+| `file.export_view_dxf` | 都有 | 只导出显示的实体；`curves: "arcs"` 写真圆和圆弧 |
+| `open` 的 `geometry` | 都有 | 只对 OpenUSD 生效，STEP 会被拒，探针不测；0.58 新增 `body_index`，只导入一个实体 |
+| `edit.checkpoint`、`edit.restore_checkpoint` | 都有 | 0.58 的还原增加 `keep` |
+| `occurrence.move` | 都有，参数相同 | |
+
+**运行。** 在仓库根目录用 PowerShell 执行，输出目录必须在仓库外：
+
+```powershell
+$dir = "$env:LOCALAPPDATA\solidcraft-0.58.1"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$zip = "$dir\solidcraft-cli-0.58.1-windows-x64.zip"
+Invoke-WebRequest https://github.com/tangency-labs/solidcraft/releases/download/v0.58.1/solidcraft-cli-0.58.1-windows-x64.zip -OutFile $zip
+(Get-FileHash $zip).Hash   # 应为上表的包 SHA-256
+tar.exe -xf $zip -C $dir
+$exe = "$dir\solidcraft-cli-0.58.1-windows-x64\solidcraft-cli.exe"
+(Get-FileHash $exe).Hash   # 应为上表的 exe SHA-256
+
+$step = "$env:SOP_FIXTURE_DIR\<整机>.step"
+$sha = (Get-FileHash $step).Hash.ToLower()
+$baseline = "$env:APPDATA\io.sopstudio.desktop\store\cache\solidcraft\0.53.0\$sha.json"
+$extra = if (Test-Path $baseline) { @('--baseline', $baseline) } else { @() }
+cargo run -p sop-render --example solidcraft_probe -- `
+  --solidcraft $exe --step $step --out "$env:LOCALAPPDATA\solidcraft-probe-0.58.1" `
+  --focus 2/1052 @extra
+```
+
+`--baseline` 是应用用 0.53.0 导入同一份 STEP 时缓存的实例树，没有就不传。`--focus` 取上文整机会话实测用过的第二层实例；不传时自动取第一个带实体的第二层实例。探针依次做：CLI 冷读实例树，MCP 打开，对照两边的实例树，查焦点件属性并取最近的两个同级实例作上下文件，拾取两次，取景一次，按应用的流程出局部图正反面和整机图，核对重复实例和三层嵌套实例，跑候选命令，最后导出整机 GLB。每做完一步就重写 `summary.md` 和 `probe.json`，中途出错也保留已测的部分。
+
+**记录。** 从 `summary.md` 抄到本节，只抄数值和实例 ID，不抄零件名：
+
+- 耗时表全部行，并与“整机会话实测”的 0.53.0 记录对照；
+- `solidcraft-cli.exe` 打开模型时的峰值内存（任务管理器，可选）；
+- 截图渲染器：`gpu`、`gpu-software` 或 `cpu`；
+- 核对表和候选命令表的结论。
+
+**验收。** 下列都满足才算通过：
+
+1. 打开耗时：`MCP open` 短于 0.53.0 最快的一次 1,416 s，`CLI run component.list` 不长于 989 s。
+2. 实例树：`MCP 实例树与 CLI 一致` 通过；传了 `--baseline` 时 `实例树与 --baseline 一致` 也通过。后者不通过说明实例 ID 变了，已有项目里存的实例路径会指错零件，不能直接升级。
+3. 投影和拾取锚点：`local-front`、`local-back`、`nested-front` 的“锚点落在焦点件上”通过，打开同名 `.svg`，绿色尖端都落在着色的焦点件表面上。这说明 `camera.rs` 的 `projection_matches_solidcraft_probe` 固定的投影公式在新版截图上仍成立，该单元测试本身不调用 SolidCraft。
+4. 重复实例和三层嵌套实例：`重复实例拾取各自命中`、`三层嵌套实例拾取返回完整路径` 通过。两项只比较实例路径和实体名，不比较面编号。
+5. 显示状态：`出图后会话未中断` 通过，摘要里没有“取消隔离”“清除剖切”失败的记录。
+6. 候选命令：每条给出可用或不可用。不可用时看说明：报 `unknown command` 才是没有这条命令，参数被拒要回报，修正探针后重测。
+
+**钉版。** 通过后把记录填进本节，更新“固定的构件”和开头的结论，再合并本次改动里升级 `scripts/sidecars.json` 的最后一个提交。不通过就丢掉这个提交；前面的适配在 0.53.0 下同样成立。
