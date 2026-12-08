@@ -1,5 +1,5 @@
 import { ArrowLeft, Check, ChevronsUpDown, Columns2, FolderKanban, FolderOpen, Layers, MessageSquare, PanelTop, PencilLine } from "lucide-react";
-import { useEffect, useRef } from "react";
+import type { RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -57,7 +57,7 @@ function ProjectSwitcher({ project, projects = [], onSelect, onOpenFolder, onEdi
 }
 
 export function WorkbenchToolbar({ project, projects, revisions, mode, compact, pinned, setMode, onBack, onOperation, onRevision,
-  onSelectProject, onOpenFolder, onEditProject }: {
+  onSelectProject, onOpenFolder, onEditProject, navButton }: {
   project?: Project;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
@@ -71,20 +71,9 @@ export function WorkbenchToolbar({ project, projects, revisions, mode, compact, 
   onSelectProject: (id: string) => void;
   onOpenFolder: () => void;
   onEditProject?: () => void;
+  navButton: RefObject<HTMLButtonElement | null>;
 }) {
   const { open, isMobile, openMobile } = useSidebar();
-  const navButton = useRef<HTMLButtonElement>(null);
-  const wasOpen = useRef(false);
-  useEffect(() => {
-    if (isMobile && wasOpen.current && !openMobile) {
-      const handle = window.requestAnimationFrame(() => {
-        if (document.activeElement === document.body) navButton.current?.focus();
-      });
-      wasOpen.current = false;
-      return () => window.cancelAnimationFrame(handle);
-    }
-    wasOpen.current = isMobile && openMobile;
-  }, [isMobile, openMobile]);
 
   return (
     <header className="flex h-12 min-w-0 shrink-0 items-center gap-1.5 border-b bg-background px-2 sm:gap-3 sm:px-3">

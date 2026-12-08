@@ -1,5 +1,5 @@
 import { ChevronDown, FileSpreadsheet, FolderOpen, Settings } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -62,7 +62,7 @@ function SourceFlag({ folder }: { folder?: FolderState }) {
 
 export function ProjectSidebar({
   project, folder, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
-  revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings,
+  revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings, navButton,
 }: {
   project?: Project;
   folder?: FolderState;
@@ -77,6 +77,7 @@ export function ProjectSidebar({
   settings: SettingsState;
   settingsActive: boolean;
   onSettings: () => void;
+  navButton: RefObject<HTMLButtonElement | null>;
 }) {
   const { isMobile, open, setOpenMobile } = useSidebar();
   const choose = (action: () => void) => {
@@ -91,7 +92,7 @@ export function ProjectSidebar({
   const operations = project?.route ?? [];
   const sortedRevisions = [...revisions].sort((a, b) => b.number - a.number);
   return (
-    <Sidebar className="top-12 bottom-auto h-[calc(100svh-3rem)]">
+    <Sidebar mobileTriggerRef={navButton} className="top-12 bottom-auto h-[calc(100svh-3rem)]">
       <div id="project-navigation" role="complementary" aria-label="导航" inert={!isMobile && !open} aria-hidden={!isMobile && !open}
         className="flex h-full min-h-0 min-w-0 flex-col">
         <SidebarHeader className="min-h-10 shrink-0 justify-center border-b border-sidebar-border px-4 py-1.5">

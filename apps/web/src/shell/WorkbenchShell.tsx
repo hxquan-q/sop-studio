@@ -55,6 +55,7 @@ export function WorkbenchShell({ project, chat, children }: {
   const showAgent = mode !== "canvas";
   const showCanvas = mode !== "agent";
   const group = useGroupRef();
+  const navButton = useRef<HTMLButtonElement>(null);
   const split = useRef(savedSplit(localStorage));
   const initialLayout = useRef(paneLayout(mode, split.current));
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
@@ -133,14 +134,14 @@ export function WorkbenchShell({ project, chat, children }: {
   return (
     <SidebarProvider open={railOpen} onOpenChange={setRailOpen} style={SIDEBAR_STYLE}
       className="h-svh min-h-0 flex-col overflow-hidden bg-background">
-      <WorkbenchToolbar project={activeProject} projects={chat.projects} revisions={chat.revisions}
+      <WorkbenchToolbar navButton={navButton} project={activeProject} projects={chat.projects} revisions={chat.revisions}
         mode={mode} compact={compact} pinned={pinned} setMode={chooseMode} onBack={backToWorkspace}
         onOperation={onOperation} onRevision={onRevision} onSelectProject={(id) => {
           revealWorkspace();
           chat.onSelectProject?.(id);
         }} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
       <div className="flex min-h-0 min-w-0 flex-1">
-        <ProjectSidebar project={activeProject} folder={chat.folder} onOpenFolder={chat.onOpenFolder}
+        <ProjectSidebar navButton={navButton} project={activeProject} folder={chat.folder} onOpenFolder={chat.onOpenFolder}
           onSources={() => openView("project")} sourcesActive={showCanvas && route.page === "project"}
           currentOperation={showCanvas ? shown : undefined} onSelectOperation={onOperation}
           revisions={chat.revisions} currentRevision={showCanvas ? currentRevision : undefined}
