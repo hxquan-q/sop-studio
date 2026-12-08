@@ -189,3 +189,10 @@
 「对话目录」搜索本段对话的工程师请求和有事件凭证的位置，优先列出主轮待处理问题、执行中的工具或后台作业与可核验产物。产物必须与当前项目的归档修订摘要或工序图位吻合；从目录先定位对话卡片，而不是绕过现有的打开或下载入口。暂不索引子 Agent 折叠详情。
 
 继续用 [shadcn/ui Message Scroller](https://ui.shadcn.com/docs/components/radix/message-scroller) 的滚动和 [Command](https://ui.shadcn.com/docs/components/radix/command) 的快捷导航，不用自定义 scrollTop 算法。新轮次和插话不抢正在读的历史；在最新消息时仍跟随流式更新。目录或待答快捷入口按精确事件将焦点交回对话；「回到最新」主动恢复跟随，不刷新请求、草稿和附件。
+
+### 输入框里的项目引用和附件草稿
+
+- 工序、页面的「项目引用」是当前对话所属项目的已有数据，不上传文件。换到别的项目时，历史对话不会接收当前画布的引用或文件。
+- 文件选择和拖入只加入本地草稿，不创建对话、不上传。工程师发送或插话时，普通附件才上传并随该消息提交。已收到的附件回执在发送失败后保留，人工重试只传未确认的文件。
+- XLSX 必须明确「检查 XLSX」。检查失败保留草稿，不转为普通附件。识别为成品 SOP 后，由工程师选择「抽取版式」「回传复审」或「作为附件」。选择「作为附件」仍要手动发送。
+- 复用 [shadcn/ui Input Group](https://ui.shadcn.com/docs/components/radix/input-group) 和仓内 [Attachment 组件](https://github.com/shadcn-ui/ui/blob/main/skills/shadcn/rules/chat.md)；发送键不会打断输入法组合或把按键重复当多次提交。

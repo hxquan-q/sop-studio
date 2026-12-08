@@ -11,7 +11,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../lib/api";
 import { createConversation, deleteConversation, listConversations, sendMessage, stopTurn, updateConversation } from "../lib/chat";
-import type { Route } from "../lib/route";
+import { selectedProjectId, type Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { Conversation } from "../model/Conversation";
 import type { FolderState } from "../model/FolderState";
@@ -91,12 +91,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const usable = usableModels(ready).length > 0;
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
+    const at = sessionRef.current;
     setActionError("");
     try {
       await action();
       return true;
     } catch (e) {
-      setActionError(errorText(e));
+      if (sessionRef.current === at) setActionError(errorText(e));
       return false;
     }
   }, []);
@@ -149,7 +150,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         return c.id;
       },
       (e: unknown) => {
-        creating.current = undefined;
+        if (sessionRef.current === at) creating.current = undefined;
         throw e;
       },
     );
@@ -157,11 +158,15 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   }
 
   function send(message: UserMessage, interrupt: boolean) {
+    let sent = false;
     return run(async () => {
+      if (!stillActive()) return;
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
+      if (!stillActive()) return;
       await sendMessage(id, message, mode, model, interrupt);
-    });
+      sent = true;
+    }).then((ok) => ok && sent);
   }
 
   function changeMode(next: ChatMode) {
@@ -178,6 +183,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
   const feedAvailable = !error && transport === "connected";
+  const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
+  const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
   const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
   const stopping = controlPending(stop.phase);
   const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
@@ -277,7 +284,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   } else if (!state.items.length) {
     body = (
       <Centered>
-        <ChatStarters workspace={owner && owner !== ws?.projectId ? undefined : ws} folder={folder} focus={focus} draft={draft}
+        <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} draft={draft}
           onNavigate={onNavigate} onPickWorkbook={() => pick.current?.()} onFill={(prompt) => {
             setDraft((previous) => previous || prompt);
             input.current?.focus();
@@ -339,12 +346,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
       {enabled && (
         <div className="shrink-0 border-t bg-card px-3 py-2.5 @min-[28rem]/agent:px-4">
           <div className="mx-auto w-full max-w-3xl">
-          <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
+          <Composer key={session} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
+            attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
-            ensureConversation={ensure} onSend={send} onStop={onStop} run={run} />
+            ensureConversation={ensure} onSend={send} onStop={onStop} />
           </div>
         </div>
       )}
