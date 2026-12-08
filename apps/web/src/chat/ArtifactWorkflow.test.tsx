@@ -140,3 +140,35 @@ it("人工撤回事件更新原卡片，不为失效图重复新增入口", () =
   const turn = state.items[0];
   expect(turn?.kind === "turn" && turn.turn.parts).toMatchObject([{ kind: "artifact", artifact: { kind: "panel", write: { state: { kind: "reverted" } } } }]);
 });
+
+it("同一产物区只预览确切 PNG；工作簿保留修订入口、原始下载及摘要", async () => {
+  const fetcher = serve();
+  render(<App />);
+  const cad = await screen.findByRole("group", { name: "工序配图 · 图位 2" }, hydrated);
+  expect(within(cad).getByText("图位草稿")).toBeVisible();
+  const preview = within(cad).getByRole("button", { name: /预览 工序配图/ });
+  fireEvent.click(preview);
+  const dialog = await screen.findByRole("dialog", { name: "工序配图 · 图位 2" });
+  const before = within(dialog).getByAltText(/工序配图 · 图位 2/);
+  expect(before).toHaveAttribute("src", `/api/projects/project/files/${image}`);
+  fireEvent.error(before);
+  expect(within(dialog).getByText("无法读取配图")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "重新读取预览" }));
+  const retried = within(dialog).getByAltText(/工序配图 · 图位 2/);
+  expect(retried).toHaveAttribute("src", `/api/projects/project/files/${image}?preview-attempt=1`);
+  fireEvent.load(retried);
+  expect(retried).toBeVisible();
+  expect(within(dialog).getByRole("link", { name: "在工序定位图位" }).getAttribute("href")).toMatch(/project=project#\/operation\/op\/second/);
+  fireEvent.click(within(dialog).getByRole("button", { name: "关闭配图预览" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+
+  const workbook = screen.getByRole("group", { name: "SOP 工作簿 · R1" });
+  expect(within(workbook).getByText("已归档")).toBeVisible();
+  expect(within(workbook).queryByRole("button", { name: /预览/ })).not.toBeInTheDocument();
+  expect(within(workbook).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  const evidence = within(workbook).getByRole("button", { name: "归档凭证" });
+  expect(evidence).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(evidence);
+  expect(within(workbook).getByText(digest)).toBeVisible();
+  expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+});
