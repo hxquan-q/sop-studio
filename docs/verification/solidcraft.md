@@ -168,7 +168,9 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 | 候选命令 | 两版 | 说明 |
 |---|---|---|
-| `body_topology`（`faces: "cylinders"`） | 都有 | 0.58 增加 `face_normal` 和 `edges` 过滤 |
+| `body_topology` 面级圆柱面的 `point` | 都有 | 面上一点，找不到时为 `null`；面级没有逐点法向，`plane_normal` 只给平面，圆柱面为 `null`（`ModelFace` 两版相同）。说明里写的 `normal` 指的就是 `plane_normal` |
+| `body_topology`（`faces: "cylinders"`）的 `names`、`extent` | 都有 | 合并后的圆柱都带 `names`；`extent` 找不到面上点或边端点时省略（合并代码两版相同）。0.58 增加 `face_normal` 和 `edges` 过滤 |
+| `inspect.classify_points` | 都有 | `{body, points（1–256 个世界坐标点）, face?}`，按点返回 `inside`、`outside` 或 `on`；`on` 带面名和指向材料外的单位法向，孔的法向朝轴。命令层两版相同 |
 | `inspect.interference` | 都有 | 0.58 增加 `ignore_thread_engagement` 和 `thread_engagements` |
 | `inspect.clearance` | 都有 | 0.58 增加 `pairs` 和 `ignore_thread_engagement` |
 | `inspect.section` | 都有 | 改的是剖切显示，不返回几何；0.58 增加 `slice`、`save` |
@@ -199,7 +201,7 @@ cargo run -p sop-render --example solidcraft_probe -- `
   --focus 2/1052 @extra
 ```
 
-`--baseline` 是应用用 0.53.0 导入同一份 STEP 时缓存的实例树，没有就不传。`--focus` 取上文整机会话实测用过的第二层实例；不传时自动取第一个带实体的第二层实例。探针依次做：CLI 冷读实例树，MCP 打开，对照两边的实例树，查焦点件属性并取最近的两个同级实例作上下文件，拾取两次，取景一次，按应用的流程出局部图正反面和整机图，核对重复实例和三层嵌套实例，跑候选命令，最后导出整机 GLB。每做完一步就重写 `summary.md` 和 `probe.json`，中途出错也保留已测的部分。
+`--baseline` 是应用用 0.53.0 导入同一份 STEP 时缓存的实例树，没有就不传。`--focus` 取上文整机会话实测用过的第二层实例；不传时自动取第一个带实体的第二层实例。探针依次做：CLI 冷读实例树，MCP 打开，对照两边的实例树，查焦点件属性并取最近的两个同级实例作上下文件，拾取两次，取景一次，按应用的流程出局部图正反面和整机图，核对重复实例和三层嵌套实例，取几何事实，跑候选命令，最后导出整机 GLB。几何事实：先在焦点件、再在上下文件、再按实例树找一个带圆柱面的实体，对它跑 `body_topology` 的 `all` 和 `cylinders`，原样存成 `geom-body-topology-*.json`；再取前三个圆柱，各在面上取一点并沿径向往两侧各偏一点，跑 `inspect.classify_points`，存成 `geom-classify-points.json`。每做完一步就重写 `summary.md` 和 `probe.json`，中途出错也保留已测的部分。
 
 **记录。** 从 `summary.md` 抄到本节，只抄数值和实例 ID，不抄零件名：
 
@@ -215,6 +217,7 @@ cargo run -p sop-render --example solidcraft_probe -- `
 3. 投影和拾取锚点：`local-front`、`local-back`、`nested-front` 的“锚点落在焦点件上”通过，打开同名 `.svg`，绿色尖端都落在着色的焦点件表面上。这说明 `camera.rs` 的 `projection_matches_solidcraft_probe` 固定的投影公式在新版截图上仍成立，该单元测试本身不调用 SolidCraft。
 4. 重复实例和三层嵌套实例：`重复实例拾取各自命中`、`三层嵌套实例拾取返回完整路径` 通过。两项只比较实例路径和实体名，不比较面编号。
 5. 显示状态：`出图后会话未中断` 通过，摘要里没有“取消隔离”“清除剖切”失败的记录。
-6. 候选命令：每条给出可用或不可用。不可用时看说明：报 `unknown command` 才是没有这条命令，参数被拒要回报，修正探针后重测。
+6. 几何事实：候选命令表里 `body_topology（faces: all）` 写明圆柱面带 `point`、`body_topology（faces: cylinders）` 写明带 `names` 和 `extent`；`classify_points` 那条核对通过，即面上的点为 `on` 且带法向，径向两侧的点一内一外，并与法向方向一致。
+7. 候选命令：每条给出可用或不可用。不可用时看说明：报 `unknown command` 才是没有这条命令，参数被拒要回报，修正探针后重测。
 
 **钉版。** 通过后把记录填进本节，更新“固定的构件”和开头的结论，再合并本次改动里升级 `scripts/sidecars.json` 的最后一个提交。不通过就丢掉这个提交；前面的适配在 0.53.0 下同样成立。
