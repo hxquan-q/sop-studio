@@ -17,6 +17,7 @@ use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
+use crate::views::panel_archive_digest;
 
 /// 每个修订能否署名，顺序与修订一致。
 ///
@@ -252,13 +253,18 @@ struct WorkbookInput {
     media: WorkbookMedia,
 }
 
-struct WorkbookMedia(BTreeMap<String, Vec<u8>>);
+struct WorkbookMedia(BTreeMap<String, WorkbookImage>);
+
+struct WorkbookImage {
+    bytes: Vec<u8>,
+    digest: String,
+}
 
 impl MediaSource for WorkbookMedia {
     fn load(&self, path: &str) -> sop_writer::Result<Vec<u8>> {
         self.0
             .get(path)
-            .cloned()
+            .map(|image| image.bytes.clone())
             .ok_or_else(|| WriteError::InvalidPage("工序图不在输入快照中".into()))
     }
 }
@@ -269,7 +275,7 @@ impl WorkbookInput {
             .media
             .0
             .iter()
-            .map(|(name, bytes)| (name, sha256_hex(bytes)))
+            .map(|(name, image)| (name, &image.digest))
             .collect();
         let json = to_json(&(
             sha256_hex(&self.template),
@@ -648,19 +654,29 @@ impl Store {
             .map(|page| page.sheet_name.clone())
             .collect();
         let mut media = BTreeMap::new();
-        for image in pages
-            .iter()
-            .flat_map(|p| &p.panels)
-            .map(|p| &p.image)
-            .collect::<BTreeSet<_>>()
-        {
-            let path = self.project_file(id, image).map_err(|_| {
-                StoreError::Integrity("归档工序图路径无效，请检查本机项目文件".into())
-            })?;
-            let bytes = fs::read(&path).map_err(|_| {
-                StoreError::Integrity("归档工序图读不到，请检查本机项目文件".into())
-            })?;
-            media.insert(image.clone(), bytes);
+        for page in &pages {
+            for panel in &page.panels {
+                if media.contains_key(&panel.image) {
+                    continue;
+                }
+                let image_error = |reason| {
+                    StoreError::Integrity(format!(
+                        "工序页 {} 的图位 {} 配图{reason}，请恢复原图或在工序页重新出图",
+                        page.id, panel.id
+                    ))
+                };
+                let path = self
+                    .project_file(id, &panel.image)
+                    .map_err(|_| image_error("引用无效"))?;
+                let bytes = fs::read(path).map_err(|_| image_error("读不到"))?;
+                let digest = sha256_hex(&bytes);
+                if panel_archive_digest(&panel.image)
+                    .is_some_and(|prefix| !digest.starts_with(prefix))
+                {
+                    return Err(image_error("与归档摘要不符"));
+                }
+                media.insert(panel.image.clone(), WorkbookImage { bytes, digest });
+            }
         }
         let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)

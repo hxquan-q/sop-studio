@@ -20,6 +20,22 @@ use crate::store::{
     Store, from_json, now, page_conflict, save_page, save_project, sha256_hex, to_json, uint,
 };
 
+const PANEL_ARCHIVE_DIR: &str = "media/";
+const PANEL_ARCHIVE_SUFFIX: &str = ".png";
+const PANEL_DIGEST_LEN: usize = 16;
+
+/// 不把普通旧照片的文件名当成内容摘要。
+pub(crate) fn panel_archive_digest(image: &str) -> Option<&str> {
+    let prefix = image
+        .strip_prefix(PANEL_ARCHIVE_DIR)?
+        .strip_suffix(PANEL_ARCHIVE_SUFFIX)?;
+    (prefix.len() == PANEL_DIGEST_LEN
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then_some(prefix)
+}
+
 /// 一张已渲染的工序图及其版面和标注。图与项目视图使用同一个 ID。
 pub struct RenderedPanel {
     pub view: View,
@@ -258,7 +274,8 @@ impl Store {
                 callout.panel_id.clone_from(&view_id);
             }
             let sha = sha256_hex(&png);
-            let image = format!("media/{}.png", &sha[..16]);
+            let prefix = &sha[..PANEL_DIGEST_LEN];
+            let image = format!("{PANEL_ARCHIVE_DIR}{prefix}{PANEL_ARCHIVE_SUFFIX}");
             let after = PanelSnapshot {
                 panel: Some(Panel {
                     id: view_id.clone(),

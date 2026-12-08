@@ -554,6 +554,118 @@ fn engineer_order(slot: usize) -> Value {
 }
 
 #[tokio::test]
+async fn generation_rejects_a_replaced_manual_cad_panel() -> Result {
+    check_saved_panel_archive(Studio::new(None, true)?, "2/6").await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_manual_panel_archive_is_checked_on_workbook_generation() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_saved_panel_archive(Studio::new(Some((&exe, &step)), true)?, "2/4").await
+}
+
+async fn check_saved_panel_archive(studio: Studio, focus: &str) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let slot = &t["slots"]["items"][SLOT];
+    let mut order = engineer_order(SLOT);
+    order["focus"][0]["occurrence"] = json!(focus);
+    let (status, bytes) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/pages/{TARGET}/views"),
+            Some(&order),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        studio.finish(&job["id"], 120).await?["state"]["kind"],
+        "done"
+    );
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(page["panels"][0]["id"], PANEL);
+    let image = page["panels"][0]["image"]
+        .as_str()
+        .ok_or("image reference")?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let path = store.project_file(PROJECT, image)?;
+    let original = fs::read(&path)?;
+    assert_eq!(
+        image,
+        format!("media/{}.png", &sop_store::sha256_hex(&original)[..16])
+    );
+    let rev1 = studio.api("generate", Some(&json!({}))).await?;
+    let original_workbook = studio.download(&rev1["number"]).await?;
+    let draft = BookView::open(&original_workbook)?
+        .sheet(TARGET)?
+        .text("I2")?
+        .is_some_and(|value| value.starts_with(DRAFT_LABEL));
+    assert_workbook(&original_workbook, &original, slot, draft)?;
+
+    // 误放的备份本身是有效 PNG；不是引擎输出失败，也不是缺文件。
+    let other = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQOaEMAAHzAQA3XkTOAAAAAElFTkSuQmCC")?;
+    assert_ne!(original, other);
+    fs::write(&path, &other)?;
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    let body: Value = serde_json::from_slice(&body)?;
+    if status == StatusCode::OK {
+        // 基线的 Excel 里确实嵌入了替代 PNG。
+        let wrong = studio.download(&body["number"]).await?;
+        assert_workbook(&wrong, &other, slot, draft)?;
+    }
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let error = body["error"].as_str().ok_or("generation error")?;
+    assert!(
+        error.contains(TARGET) && error.contains(PANEL) && error.contains("恢复原图"),
+        "{error}"
+    );
+    assert!(!error.contains(image), "{error}");
+    let reply = studio.tool("generate", json!({}), false).await?;
+    assert!(reply.to_string().contains("恢复原图"), "{reply}");
+    let review = studio.api("review", None).await?;
+    assert_eq!(
+        review["history"]["revisions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        review["workbookFreshness"],
+        json!([{"revision":rev1["number"],"state":"unknown"}])
+    );
+    assert_eq!(studio.download(&rev1["number"]).await?, original_workbook);
+    assert_eq!(fs::read(&path)?, other);
+
+    fs::write(&path, original)?;
+    let restored = studio.api("generate", Some(&json!({}))).await?;
+    assert_eq!(restored["number"], rev1["number"], "原件恢复不产生伪修订");
+    assert_eq!(
+        studio.download(&restored["number"]).await?,
+        original_workbook
+    );
+    assert_eq!(
+        studio.api("review", None).await?["workbookFreshness"],
+        json!([{"revision":rev1["number"],"state":"current"}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn engineer_request_does_not_publish_after_page_changes_or_overtake_same_slot() -> Result {
     let studio = Studio::new(None, true)?;
     studio.recipe(TARGET, 2).await?;
