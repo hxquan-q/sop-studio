@@ -62,18 +62,6 @@ export function getLibrary(signal?: AbortSignal) {
   return request<CompanyLibrary>("/library", { signal }).catch(absentOn404<CompanyLibrary>);
 }
 
-export function importLibrary(files: File[]) {
-  const body = new FormData();
-  for (const file of files) {
-    const path = file.webkitRelativePath.split("/").slice(1).join("/");
-    if (path === "library.json") body.set("library", file);
-    else if (/^templates\/.+\.xlsx$/i.test(path)) body.set(path, file);
-  }
-  if (!body.has("library")) throw new Error("所选目录缺少 library.json");
-  if (Array.from(body.keys()).length < 2) throw new Error("所选目录的 templates 中没有工作簿");
-  return request<CompanyLibrary>("/library/import", { method: "POST", body });
-}
-
 export async function loadProject(projectId: string, signal?: AbortSignal) {
   const path = projectPath(projectId);
   const scope = new URLSearchParams({ projectId });
