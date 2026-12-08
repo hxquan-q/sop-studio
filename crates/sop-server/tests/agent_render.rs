@@ -606,6 +606,69 @@ fn engineer_order(slot: usize) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let studio = Studio::new(Some((&exe, &step)), true)?;
+    studio.recipe(TARGET, 2).await?;
+    let targets = studio.targets(TARGET).await?;
+    let rendered = studio
+        .tool(
+            "render",
+            order(TARGET, &targets["version"], json!([2])),
+            true,
+        )
+        .await?;
+    assert_eq!(
+        studio.finish(&rendered["jobId"], 60).await?["state"]["kind"],
+        "done"
+    );
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let png = fs::read(
+        store.project_file(PROJECT, page["panels"][0]["image"].as_str().ok_or("panel")?)?,
+    )?;
+    let generated = studio.tool("generate", json!({}), true).await?;
+    let xlsx = studio.download(&generated["revision"]).await?;
+    assert_workbook(&xlsx, &png, &targets["slots"]["items"][SLOT], true)?;
+
+    studio.api(&format!("pages/{TARGET}/recipe"), Some(&json!({
+        "by":"测试工程师","basis":"合成工艺路线","kind":"assembly", "hsf":false,"esd":false,"noNewMaterial":false,
+        "steps":["核对".repeat(16_384)],"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}}],"parameters":[]
+    }))).await?;
+    let (status, output) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    let msg: Value = serde_json::from_slice(&output)?;
+    let error = msg["error"].as_str().ok_or("message")?;
+    assert!(
+        error.contains(TARGET) && error.contains("A5") && error.contains("32767"),
+        "{error}"
+    );
+    assert_eq!(store.revisions(PROJECT)?.len(), 1);
+    assert_eq!(studio.download(&generated["revision"]).await?, xlsx);
+    Ok(())
+}
+
+#[tokio::test]
 async fn engineer_request_does_not_publish_after_page_changes_or_overtake_same_slot() -> Result {
     let studio = Studio::new(None, true)?;
     studio.recipe(TARGET, 2).await?;

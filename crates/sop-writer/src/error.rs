@@ -23,6 +23,15 @@ pub enum WriteError {
         seq: u32,
         capacity: u32,
     },
+    #[error(
+        "工序页 {page} 的单元格 {cell} 超出 Excel 限制（最多 {limit} {kind}），请拆分内容后重新生成"
+    )]
+    CellTextLimit {
+        page: String,
+        cell: String,
+        limit: usize,
+        kind: &'static str,
+    },
     #[error("页面数据无法写入：{0}")]
     InvalidPage(String),
     #[error("读取图片 {path} 失败：{source}")]

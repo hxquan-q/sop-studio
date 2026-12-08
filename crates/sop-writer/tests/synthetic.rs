@@ -104,6 +104,55 @@ fn writes_pages_from_template() -> TestResult {
 }
 
 #[test]
+fn blocks_out_of_range_excel_cell_text_without_truncating() -> TestResult {
+    let layout = layout()?;
+    let template = template(&layout)?;
+    let mut page = page("OP2", "工序二", 1, tools())?;
+    page.steps = vec!["焊".repeat(32_765)];
+    let render = |page: &sop_model::Page| {
+        write_book(
+            &template,
+            &layout,
+            &[BookSheetInput {
+                page,
+                hidden: false,
+            }],
+            &FixedMedia,
+        )
+    };
+    let ok = render(&page)?;
+    let book = BookView::open(&ok.to_bytes()?)?;
+    let steps = book.sheet("工序二")?.text("A3")?.ok_or("steps cell")?;
+    assert_eq!(steps.encode_utf16().count(), 32_767);
+
+    for (text, limit) in [
+        ("焊".repeat(32_766), "32767"),
+        ("𠮷".repeat(16_383), "32767"),
+        ("查\n".repeat(254) + "完", "253"),
+    ] {
+        page.steps = vec![text];
+        let checked = render(&page);
+        if let Ok(pkg) = &checked {
+            let book = BookView::open(&pkg.to_bytes()?)?;
+            let actual = book
+                .sheet("工序二")?
+                .text("A3")?
+                .ok_or("silent missing steps")?;
+            assert!(actual.encode_utf16().count() > 32_767 || actual.lines().count() > 254);
+        }
+        let error = checked
+            .err()
+            .ok_or("生成器悄悄写入了不符合 Excel 上限的 XLSX")?
+            .to_string();
+        assert!(
+            error.contains("OP2") && error.contains("A3") && error.contains(limit),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn template_file_round_trips() -> TestResult {
     let layout = layout()?;
     let template = template(&layout)?;
