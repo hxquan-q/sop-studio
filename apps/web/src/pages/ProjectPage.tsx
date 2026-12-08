@@ -1,6 +1,7 @@
 import { Table, Tabs } from "@raystack/apsara";
 import { EyeOff, Star } from "lucide-react";
 import { useMemo, useState } from "react";
+import type { Comment } from "../model/Comment";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { View } from "../model/View";
@@ -16,6 +17,7 @@ import {
   type StateKind,
 } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
+import { CommentCount, openCount } from "./operation/CommentSection";
 
 /** 只列出少量工序时直接给出工序号，多了只计数。 */
 const LIST_CODES_UP_TO = 4;
@@ -124,7 +126,12 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
   );
 }
 
-export function ProjectPage({ project, pages, assetUrl = fixtureUrl }: { project: Project; pages: Page[]; assetUrl?: (path: string) => string }) {
+export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = [] }: {
+  project: Project;
+  pages: Page[];
+  assetUrl?: (path: string) => string;
+  comments?: Comment[];
+}) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [sideTab, setSideTab] = useState("book");
   const rows = useMemo(
@@ -171,6 +178,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl }: { project
                 <Table.Cell className="col-flag">{operation.noNewMaterial && <span className="flag-dot" aria-label="不投料" />}</Table.Cell>
                 <Table.Cell>
                   <StateBadge state={operation.state} />
+                  <CommentCount count={openCount(comments, pages.filter((page) => page.operationId === operation.id).map((page) => page.id))} />
                 </Table.Cell>
                 <Table.Cell className={`route-detail state-${operation.state.kind}`}>{stateSummary(operation.state)}</Table.Cell>
               </Table.Row>

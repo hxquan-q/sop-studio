@@ -1,0 +1,51 @@
+/* 编审页：工序页评论 */
+
+.op-comment-state {
+  margin-left: 8px;
+  color: var(--sop-danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.op-comment[data-state="resolved"] .op-comment-state {
+  color: var(--sop-muted);
+}
+
+.op-comment-thread {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.op-comment-thread p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.op-comment-new,
+.op-comment-by {
+  margin-top: 10px;
+}
+
+.op-comment-gone {
+  margin-left: 6px;
+  color: var(--sop-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.op-comment-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  color: var(--sop-danger);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sign-reason--openComments {
+  color: var(--sop-warning);
+}

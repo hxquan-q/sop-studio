@@ -324,7 +324,8 @@ impl Store {
     pub fn review_state(&self, id: &str) -> Result<ReviewState> {
         let mut history = self.review(id)?;
         self.refresh_draft_gate(id, &mut history)?;
-        let gates = gates(&history);
+        let mut gates = gates(&history);
+        self.hold_for_comments(id, &mut gates)?;
         Ok(ReviewState { history, gates })
     }
 }

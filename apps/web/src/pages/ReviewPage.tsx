@@ -1,11 +1,13 @@
 import { Badge, Button, Link, Table } from "@raystack/apsara";
 import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, ClipboardCheck, Download, FileX, PenLine } from "lucide-react";
 import type { ReactNode } from "react";
+import type { Comment } from "../model/Comment";
 import type { FileChange } from "../model/FileChange";
 import type { Page } from "../model/Page";
 import type { Revision } from "../model/Revision";
 import type { RevisionGate } from "../model/RevisionGate";
 import type { ReviewState } from "../model/ReviewState";
+import type { SignGate } from "../model/SignGate";
 import type { SignRole } from "../model/SignRole";
 import { FindingList } from "../components/FindingList";
 import { Section } from "../components/Section";
@@ -14,6 +16,7 @@ import { GateBadge, VerdictBadge } from "../components/VerdictBadge";
 import { fixtureUrl } from "../data/fixtures";
 import { formatBytes, formatDateTime, originLabel, refLabel, signGateReasons, signRoleLabels } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
+import { ProjectComments } from "./operation/CommentSection";
 import { isDraftFinding } from "./operation/drafts";
 
 const signOrder: SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
@@ -38,6 +41,14 @@ function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision 
 
 function operationOf(pageId: string, pages: Page[]): string {
   return pages.find((page) => page.id === pageId)?.operationId ?? pageId;
+}
+
+/** 签署按钮旁的原因；未解决的评论写明条数和所在页。 */
+function gateReason(gate: Exclude<SignGate, "ready">, comments: Comment[]): string {
+  if (gate !== "openComments") return signGateReasons[gate];
+  const open = comments.filter((comment) => comment.state === "open");
+  if (open.length === 0) return signGateReasons[gate];
+  return `还有 ${open.length} 条未解决的评论，在 ${[...new Set(open.map((comment) => comment.pageId))].sort().join("、")}`;
 }
 
 function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
@@ -91,9 +102,11 @@ type DetailProps = {
   isLatest: boolean;
   onSign?: SignHandler;
   onConfirm?: (revision: Revision) => void;
+  projectId?: string;
+  comments: Comment[];
 };
 
-function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, onSign, onConfirm }: DetailProps) {
+function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, onSign, onConfirm, projectId, comments }: DetailProps) {
   const diff = history.diffs.find((item) => item.to === revision.number);
   const audit = history.audits.find((item) => item.revision === revision.number);
   const signatures = history.signatures.filter((item) => item.revision === revision.number);
@@ -145,6 +158,7 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
         <Section title="审计" aside={audit && <VerdictBadge verdict={audit.verdict} />}>
           {audit ? <FindingList findings={audit.findings} /> : <p className="sop-none">未审计</p>}
         </Section>
+        {isLatest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
         <Section title="署名" count={signatures.length} aside={<GateBadge gate={gate.gate} />}>
           {signatures.length === 0 ? (
             <p className="sop-none">未签署</p>
@@ -180,7 +194,7 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
                   ))}
                 </>
               ) : (
-                gate.gate !== "ready" && <span className={`sign-reason sign-reason--${gate.gate}`}>{signGateReasons[gate.gate]}</span>
+                gate.gate !== "ready" && <span className={`sign-reason sign-reason--${gate.gate}`}>{gateReason(gate.gate, comments)}</span>
               )}
             </div>
           )}
@@ -198,9 +212,12 @@ type ReviewPageProps = {
   onConfirm?: (revision: Revision) => void;
   fileUrl?: (revision: Revision) => string;
   actions?: ReactNode;
+  /** 在线项目提供，用来列出和处理未解决的评论；Demo 为空。 */
+  projectId?: string;
+  comments?: Comment[];
 };
 
-export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl, actions }: ReviewPageProps) {
+export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl, actions, projectId, comments = [] }: ReviewPageProps) {
   const { history } = review;
   const latest = history.revisions.reduce<Revision | undefined>(
     (best, item) => (!best || item.number > best.number ? item : best),
@@ -281,8 +298,10 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
       </div>
       {current && currentGate && (
         <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
-          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm} />
+          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm}
+          projectId={projectId} comments={comments} />
       )}
+      {!current && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
     </div>
   );
 }

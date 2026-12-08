@@ -22,9 +22,9 @@ use axum::http::{Request, StatusCode, header};
 use sample::{ROUTE, assembly, bom_xlsx, form};
 use serde_json::{Value, json};
 use sop_model::{
-    Actor, ChatMode, CompanyLibrary, EventBody, FieldRef, LayoutDraft, LayoutDraftUpdate,
-    MaterialAttr, ModelRef, Page, Project, Quantity, Revision, SubAgentInfo, SubAgentScope,
-    SubAgentState, TaskState, ToolOutcome, UserMessage,
+    Actor, ChatMode, CommentTarget, CompanyLibrary, EventBody, FieldRef, LayoutDraft,
+    LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, Quantity, Revision,
+    SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
 use sop_store::{Store, StoreError};
@@ -1253,5 +1253,189 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
         .await?;
     assert_eq!(image["result"]["content"][0]["type"], "image");
     assert_eq!(image["result"]["content"][0]["mimeType"], "image/png");
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_replies_to_comments_and_open_ones_block_signing() -> TestResult {
+    let chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let app = chat.state.router();
+    let pinned = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{ID}/comments"),
+            &json!({
+                "pageId": "OP2",
+                "target": {"kind": "field", "field": qty_target()?},
+                "text": "M-002 用量按 BOM 改",
+                "by": "工程师",
+            }),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        pinned.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&pinned.body)
+    );
+    let id = pinned.json()?["id"]
+        .as_str()
+        .ok_or("评论没有编号")?
+        .to_owned();
+
+    let listed = chat.main.ok("comments", json!({"pageId": "OP2"})).await?;
+    assert_eq!(listed["comments"]["items"][0]["id"], id.as_str());
+    assert_eq!(listed["comments"]["items"][0]["operationId"], "OP2");
+
+    let outsider = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Draft {
+            operation_ids: vec!["OP9".into()],
+        }),
+    )?;
+    let refused = outsider
+        .blocked("reply_comment", json!({"commentId": id, "text": "已改"}))
+        .await?;
+    assert!(refused.contains("OP9"), "{refused}");
+    chat.main
+        .ok(
+            "reply_comment",
+            json!({"commentId": id, "text": "已按 BOM 第 3 行改为 5", "pages": ["OP2"]}),
+        )
+        .await?;
+    let open_on_page =
+        |project: &Value| project["operations"]["items"][0]["pages"][0]["openComments"].clone();
+    let overview = chat.main.ok("project", json!({})).await?;
+    assert_eq!(open_on_page(&overview), 1);
+
+    let rev: Revision = serde_json::from_slice(
+        &send(
+            &app,
+            post_json(&format!("/api/projects/{ID}/generate"), &json!({}))?,
+        )
+        .await?
+        .body,
+    )?;
+    let sign = json!({"sha256": rev.file.sha256, "name": "编制人", "role": "drafter"});
+    let sign_uri = format!("/api/projects/{ID}/revisions/{}/sign", rev.number);
+    let held = send(&app, post_json(&sign_uri, &sign)?).await?;
+    assert_eq!(held.status, StatusCode::CONFLICT);
+    assert!(
+        held.json()?["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("1 条未解决的评论") && e.contains("OP2")),
+        "{}",
+        String::from_utf8_lossy(&held.body)
+    );
+    let review = chat.main.ok("review", json!({})).await?;
+    assert_eq!(review["gate"], "openComments");
+    let again = chat.main.ok("generate", json!({})).await?;
+    assert_eq!(
+        (again["revision"].clone(), again["gate"].clone()),
+        (json!(rev.number), json!("openComments"))
+    );
+
+    let resolved = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{ID}/comments/{id}/resolve"),
+            &json!({"by": "工程师"}),
+        )?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(resolved["state"], "resolved");
+    assert_eq!(resolved["thread"][1]["actor"]["kind"], "agent");
+    assert_eq!(resolved["thread"][1]["turnId"], chat.turn.as_str());
+    assert_eq!(resolved["thread"][1]["body"]["pages"], json!(["OP2"]));
+    let late = chat
+        .main
+        .blocked(
+            "reply_comment",
+            json!({"commentId": id, "text": "再补一句"}),
+        )
+        .await?;
+    assert!(late.contains("已解决"), "{late}");
+    let review = chat.main.ok("review", json!({})).await?;
+    assert_eq!(review["gate"], "ready");
+    let overview = chat.main.ok("project", json!({})).await?;
+    assert_eq!(open_on_page(&overview), 0);
+
+    let signed = send(&app, post_json(&sign_uri, &sign)?).await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    Ok(())
+}
+
+/// 在 OP2 上钉一条整页评论，返回编号。
+fn pin_comment(store: &mut Store) -> Result<String, Box<dyn Error>> {
+    let comment = store.add_comment(
+        ID,
+        NewComment {
+            page_id: "OP2".into(),
+            target: CommentTarget::Page,
+            text: "核对用量".into(),
+            by: "工程师".into(),
+        },
+    )?;
+    Ok(comment.id)
+}
+
+#[tokio::test]
+async fn comment_replies_are_held_by_mode_plan_and_scope() -> TestResult {
+    let mut ask = chat(ChatMode::Ask, Some(ID))?;
+    let id = pin_comment(&mut ask.side)?;
+    let held = ask
+        .main
+        .blocked("reply_comment", json!({"commentId": id, "text": "已改"}))
+        .await?;
+    assert!(held.contains("问答模式"), "{held}");
+
+    let mut plan = chat(ChatMode::Plan, Some(ID))?;
+    let id = pin_comment(&mut plan.side)?;
+    let held = plan
+        .main
+        .blocked("reply_comment", json!({"commentId": id, "text": "已改"}))
+        .await?;
+    assert!(held.contains("计划还没确认"), "{held}");
+
+    let mut dispatch = chat(ChatMode::Dispatch, Some(ID))?;
+    let two: Project = serde_json::from_value(json!({
+        "id": ID, "name": "示例产品", "model": "M-1", "revision": "V1.00",
+        "route": [
+            {"id": "OP2", "code": "OP2", "name": "装配支架", "kind": "assembly",
+             "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}},
+            {"id": "OP3", "code": "OP3", "name": "装配盖板", "kind": "assembly",
+             "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}}
+        ],
+        "book": [
+            {"sheetName": "工序二", "kind": "operation", "operationId": "OP2", "hidden": false},
+            {"sheetName": "工序三", "kind": "operation", "operationId": "OP3", "hidden": false}
+        ],
+        "views": [], "datums": [], "substitutions": []
+    }))?;
+    dispatch
+        .side
+        .put_project(&two, &[recipe()?, page("OP3", "工序三", 2, tools())?])?;
+    let id = pin_comment(&mut dispatch.side)?;
+    let drafter = dispatch.seat(
+        "sub-1",
+        dispatch.sub(SubAgentScope::Draft {
+            operation_ids: vec!["OP2".into()],
+        }),
+    )?;
+    let held = drafter
+        .blocked(
+            "reply_comment",
+            json!({"commentId": id, "text": "两页都改了", "pages": ["OP2", "OP3"]}),
+        )
+        .await?;
+    assert!(held.contains("OP3"), "{held}");
+    drafter
+        .ok(
+            "reply_comment",
+            json!({"commentId": id, "text": "已改", "pages": ["OP2"]}),
+        )
+        .await?;
     Ok(())
 }

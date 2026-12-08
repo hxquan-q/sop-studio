@@ -1,5 +1,5 @@
 import { Badge } from "@raystack/apsara";
-import { CircleCheck, CircleDashed, CircleDot, CircleQuestionMark, OctagonX, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleDot, CircleQuestionMark, MessageSquare, OctagonX, type LucideIcon } from "lucide-react";
 import type { ComponentProps } from "react";
 import type { SignGate } from "../model/SignGate";
 import type { Verdict } from "../model/Verdict";
@@ -21,6 +21,7 @@ const gateLooks: Record<SignGate, Look> = {
   draft: { variant: "neutral", icon: CircleDashed },
   blocked: { variant: "danger", icon: OctagonX },
   unaudited: { variant: "neutral", icon: CircleDot },
+  openComments: { variant: "warning", icon: MessageSquare },
 };
 
 function LookBadge({ look, label }: { look: Look; label: string }) {

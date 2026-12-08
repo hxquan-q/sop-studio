@@ -1,3 +1,4 @@
+import type { Comment } from "../model/Comment";
 import type { CompanyLibrary } from "../model/CompanyLibrary";
 import type { Confirmation } from "../model/Confirmation";
 import type { ConfirmRequest } from "../model/ConfirmRequest";
@@ -76,14 +77,15 @@ export function importLibrary(files: File[]) {
 export async function loadProject(projectId: string, signal?: AbortSignal) {
   const path = projectPath(projectId);
   const scope = new URLSearchParams({ projectId });
-  const [project, pages, review, ingest, render] = await Promise.all([
+  const [project, pages, review, ingest, render, comments] = await Promise.all([
     request<Project>(path, { signal }),
     request<Page[]>(`${path}/pages`, { signal }),
     request<ReviewState>(`${path}/review`, { signal }),
     request<IngestRecord>(`${path}/ingest`, { signal }).catch(absentOn404<IngestRecord>),
     request<RenderStatus>(`/render?${scope}`, { signal }),
+    request<Comment[]>(`${path}/comments`, { signal }),
   ]);
-  return { project, pages, review, ingest, canRender: render.available };
+  return { project, pages, review, ingest, canRender: render.available, comments };
 }
 
 export function newProject(meta: ProjectMeta, files: { route: File; bom: File; step: File }, layoutId?: string) {

@@ -113,6 +113,23 @@ CREATE TABLE IF NOT EXISTS layout_drafts (
     body TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS comments (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    page_version INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE TABLE IF NOT EXISTS comment_entries (
+    project_id TEXT NOT NULL,
+    comment_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (project_id, comment_id, seq),
+    FOREIGN KEY (project_id, comment_id) REFERENCES comments(project_id, id)
+);
 ";
 
 /// v4 给页面加版本号和最后写入者，对话写入靠它发现并发修改。

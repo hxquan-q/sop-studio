@@ -3,4 +3,4 @@
 /**
  * 一个修订能否签署。
  */
-export type SignGate = "ready" | "needsConfirmation" | "draft" | "blocked" | "unaudited";
+export type SignGate = "ready" | "needsConfirmation" | "draft" | "blocked" | "unaudited" | "openComments";

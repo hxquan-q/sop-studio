@@ -20,7 +20,7 @@ use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
 use crate::runtime::{self, ChatConfig};
-use crate::{chat_api, imports, layouts, mcp, renders};
+use crate::{chat_api, comments, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -156,6 +156,22 @@ impl AppState {
             )
             .route("/projects/{id}/proposals/{pid}/accept", post(accept))
             .route("/projects/{id}/proposals/{pid}/reject", post(reject))
+            .route(
+                "/projects/{id}/comments",
+                get(comments::list).post(comments::add),
+            )
+            .route(
+                "/projects/{id}/comments/{cid}/replies",
+                post(comments::reply),
+            )
+            .route(
+                "/projects/{id}/comments/{cid}/resolve",
+                post(comments::resolve),
+            )
+            .route(
+                "/projects/{id}/comments/{cid}/reopen",
+                post(comments::reopen),
+            )
             .route("/render", get(renders::status))
             .route("/renders", get(renders::jobs))
             .route("/renders/{id}", get(renders::job).delete(renders::cancel))
