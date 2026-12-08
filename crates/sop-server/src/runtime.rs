@@ -227,7 +227,7 @@ impl Chat {
         .await
     }
 
-    /// 主 Agent 在 `turn_id` 这一轮安排的一件后台作业（出图、新建项目）：这一轮等它结束，
+    /// 在 `turn_id` 这一轮里等的一件后台作业（出图、导入）：这一轮等它结束，
     /// 结束后告诉主 Agent。
     pub(crate) fn job_watch(
         self: &Arc<Self>,
@@ -1480,7 +1480,7 @@ fn turn_context(
             lines.push(format!("项目：{} {}", project.id, project.name));
         }
         None => lines
-            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定，或用 create_project 新建".into()),
+            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定，或用 open_folder 打开项目文件夹".into()),
     }
     let open: Vec<String> = store.tasks(cid)?.iter().filter_map(task_line).collect();
     if !open.is_empty() {

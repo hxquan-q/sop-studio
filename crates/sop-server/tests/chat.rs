@@ -1,7 +1,7 @@
 //! 对话运行时：用假 Rebon 走一轮的推进、插话、立即插话、停止、出错、防空转、
 //! 派子 Agent、主 Agent 进程的复用、换模型重启和空闲回收，以及重启应用时收尾未结束的轮次。
 //! 再经 `/api` 走模型服务设置和测试连接、新建对话和事件流、传附件、回答提问、确认计划，
-//! 主 Agent 用附件新建项目，以及没启用运行时的情形。
+//! 主 Agent 打开项目文件夹并放进附件，以及没启用运行时的情形。
 //!
 //! 运行：`cargo test -p sop-server --test chat`
 
@@ -941,7 +941,7 @@ async fn attachment_is_stored_and_described() -> TestResult {
 }
 
 #[tokio::test]
-async fn create_project_imports_the_files_and_binds_the_conversation() -> TestResult {
+async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     h.cid = h
         .side
@@ -950,26 +950,24 @@ async fn create_project_imports_the_files_and_binds_the_conversation() -> TestRe
     let mut ids = Vec::new();
     for (name, content) in [
         ("路线.csv", ROUTE.as_bytes().to_vec()),
+        ("bom.xlsx", bom_xlsx()?),
         ("实例.json", serde_json::to_vec(&assembly())?),
     ] {
         let (status, attached) = h.attach(&h.cid, name, content).await?;
         assert_eq!(status, StatusCode::OK, "{attached}");
         ids.push(attached["id"].as_str().ok_or("附件没有编号")?.to_owned());
     }
-    // BOM 按本机绝对路径给。
-    let bom = h.dir.path().join("bom.xlsx");
-    fs::write(&bom, bom_xlsx()?)?;
-    let args = |route: &str| {
-        json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
-               "route": route, "bom": bom, "assembly": ids[1]})
-    };
+    let folder = h.dir.path().join("新产品");
+    let args = |attachments: &[String]| json!({"path": folder, "attachments": attachments});
     let turn = h
-        .send(&format!(
-            "!tool create_project {}\n!tool create_project {}",
-            args("nope"),
-            args(&ids[0])
-        ))
+        .send(&format!("!tool open_folder {}", args(&["nope".to_owned()])))
         .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    assert!(
+        h.side.projects()?.iter().all(|p| p.folder.is_none()) && !folder.exists(),
+        "附件不对时不建项目"
+    );
+    let turn = h.send(&format!("!tool open_folder {}", args(&ids))).await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
 
     let events = h.events()?;
@@ -987,45 +985,64 @@ async fn create_project_imports_the_files_and_binds_the_conversation() -> TestRe
         "{results:?}"
     );
     let Some((ToolOutcome::Ok, output)) = results.get(1) else {
-        return Err(format!("新建项目没有排上：{results:?}").into());
+        return Err(format!("打开文件夹没成：{results:?}").into());
     };
-    let queued: Value = serde_json::from_str(output)?;
-    assert_eq!(queued["projectId"], "new-1");
+    let opened: Value = serde_json::from_str(output)?;
+    assert_eq!(opened["project"]["name"], "新产品");
+    assert_eq!(opened["import"]["kind"], "running", "{opened}");
     // 导入完成的通知交给主 Agent 后，它又答了一段。
     assert_eq!(replies(&events, agent), "好的。");
+    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
     assert_eq!(
         h.side.conversation(&h.cid)?.project_id.as_deref(),
-        Some("new-1")
+        Some(pid)
     );
-    assert_eq!(h.side.project("new-1")?.route.len(), 2);
+    assert_eq!(h.side.project(pid)?.route.len(), 2);
+    for name in ["路线.csv", "bom.xlsx", "实例.json"] {
+        assert!(folder.join(name).is_file(), "{name} 没复制进文件夹");
+    }
+
+    // 已归属的对话不能换到别的文件夹。
+    let other = h.dir.path().join("另一个");
+    let turn = h
+        .send(&format!("!tool open_folder {}", json!({"path": other})))
+        .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    assert!(matches!(
+        h.events()?.iter().rev().find_map(|e| match &e.body {
+            EventBody::ToolResult { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        }),
+        Some(ToolOutcome::Blocked { reason }) if reason.contains("另开对话")
+    ));
+    assert!(!other.exists());
     Ok(())
 }
 
 #[tokio::test]
-async fn drafting_sub_agent_cannot_create_a_project() -> TestResult {
+async fn drafting_sub_agent_cannot_open_a_folder() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     let task = h.task("补齐用量")?;
-    let create = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
-                        "route": "a1", "bom": "a2", "assembly": "a3"});
+    let open = json!({"path": h.dir.path().join("新产品")});
     let args = json!({"taskId": task, "scope": "draft", "operationIds": ["OP2"],
-                      "brief": format!("!tool create_project {create}\n!say 建不了")});
+                      "brief": format!("!tool open_folder {open}\n!say 开不了")});
     let turn = h.send(&format!("!tool dispatch {args}")).await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
 
     let allow = h.fake.allow_lists();
-    assert!(allow[0].contains("create_project"));
+    assert!(allow[0].contains("open_folder"));
     assert!(
-        !allow[1].contains("create_project"),
-        "起草的子 Agent 不能新建项目"
+        !allow[1].contains("open_folder"),
+        "起草的子 Agent 不能打开文件夹"
     );
     let events = h.events()?;
     assert!(
-        !events.iter().any(
-            |e| matches!(&e.body, EventBody::ToolCall { tool, .. } if tool == "create_project")
-        ),
+        !events
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::ToolCall { tool, .. } if tool == "open_folder")),
         "许可被拒，没有调到 Studio"
     );
     let sub = |a: &Actor| matches!(a, Actor::SubAgent { .. });
-    assert_eq!(replies(&events, sub), "建不了");
+    assert_eq!(replies(&events, sub), "开不了");
     Ok(())
 }

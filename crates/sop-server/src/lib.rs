@@ -1,4 +1,4 @@
-//! 本机 HTTP 接口。界面通过 `/api` 新建项目、读写存储、生成和回收工作簿、确认、署名、
+//! 本机 HTTP 接口。界面通过 `/api` 打开项目文件夹、读写存储、生成和回收工作簿、确认、署名、
 //! 处理修改建议和工序页评论，在对话里给内置 Agent 派活；其余路径交给界面文件。
 //! 只接受本机地址发来的请求，跨站提交一律拒绝。
 
@@ -7,6 +7,7 @@ mod assets;
 mod chat_api;
 mod comments;
 mod error;
+mod folders;
 mod imports;
 mod layouts;
 mod mcp;

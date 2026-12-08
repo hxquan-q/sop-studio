@@ -1,0 +1,343 @@
+//! 文件夹项目：一个项目就是磁盘上的一个文件夹。工程师的原件放在里面，Studio 生成的修订
+//! 也复制一份进去；Studio 自己的数据仍在存储里。
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{OptionalExtension, params};
+use sop_model::{Actor, FileRole, Project, ProjectPatch, Revision, StoredFile};
+use tempfile::NamedTempFile;
+
+use crate::create::{product_label, source_path};
+use crate::error::{Result, StoreError, io_at};
+use crate::store::{Store, folder_key, from_json, safe_rel, save_page, save_project, to_json};
+
+/// Studio 写出修订工作簿的子文件夹。
+const OUTPUT: &str = "输出";
+
+/// 读文件夹状态时要的存储内容。持存储锁时取出，扫描文件夹时不再占用存储。
+#[derive(Debug, Clone)]
+pub struct FolderSnapshot {
+    pub project: Project,
+    pub folder: PathBuf,
+    pub imported: bool,
+    /// 指认过用处的文件：相对路径和用处。
+    pub assigned: Vec<(String, FileRole)>,
+    /// 当前导入里从文件夹来的原件：在文件夹里的相对路径和归档记录。
+    pub sources: Vec<(String, StoredFile)>,
+    /// 本项目各修订文件的摘要。
+    pub revisions: Vec<String>,
+}
+
+/// 要放进项目文件夹的一份文件：在文件夹里的相对路径（以 `/` 分隔）和现在的位置。
+#[derive(Debug, Clone)]
+pub struct Incoming {
+    pub rel: String,
+    pub path: PathBuf,
+}
+
+impl Store {
+    /// 打开一个文件夹项目。已有项目绑定这个文件夹就返回它；否则文件夹不存在时新建，
+    /// 再建一个空项目：编号取 `p1`、`p2`……中没用过的，名称取文件夹名，型号和版本留空。
+    pub fn open_folder(&mut self, path: &str) -> Result<Project> {
+        let folder = folder_path(path)?;
+        if let Some(id) = self.folder_owner(&folder, None)? {
+            return self.project(&id);
+        }
+        fs::create_dir_all(&folder).map_err(io_at(Path::new(&folder)))?;
+        let id = self.free_project_id()?;
+        let name = Path::new(&folder)
+            .file_name()
+            .map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+        let project = Project {
+            id,
+            name,
+            model: String::new(),
+            revision: String::new(),
+            route: Vec::new(),
+            book: Vec::new(),
+            views: Vec::new(),
+            datums: Vec::new(),
+            substitutions: Vec::new(),
+            folder: Some(folder),
+        };
+        self.put_project(&project, &[])?;
+        Ok(project)
+    }
+
+    /// 绑定这个文件夹的项目编号；不新建。
+    pub fn folder_project(&self, path: &str) -> Result<Option<String>> {
+        self.folder_owner(&folder_path(path)?, None)
+    }
+
+    fn folder_owner(&self, folder: &str, except: Option<&str>) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM projects WHERE folder = ?1 AND id IS NOT ?2",
+                params![folder_key(folder), except],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn free_project_id(&self) -> Result<String> {
+        for n in 1u32.. {
+            let id = format!("p{n}");
+            match self.project(&id) {
+                Err(StoreError::NotFound(_)) if !self.project_dir(&id)?.exists() => return Ok(id),
+                Err(StoreError::NotFound(_)) | Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StoreError::Invalid("没有可用的项目编号".into()))
+    }
+
+    /// 改项目的名称、型号、版本或文件夹。名称或型号变了时，各工序页页眉的产品栏跟着改，
+    /// 按普通保存页面写入，页面版本加一。新文件夹要存在，且不能是别的项目的文件夹。
+    pub fn update_project_meta(&mut self, id: &str, patch: ProjectPatch) -> Result<Project> {
+        let mut project = self.project(id)?;
+        let before = product_label(&project);
+        if let Some(name) = patch.name {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(StoreError::Invalid("项目名称不能为空".into()));
+            }
+            project.name = name.to_owned();
+        }
+        if let Some(model) = patch.model {
+            project.model = model.trim().to_owned();
+        }
+        if let Some(revision) = patch.revision {
+            project.revision = revision.trim().to_owned();
+        }
+        if let Some(folder) = patch.folder {
+            let folder = folder_path(&folder)?;
+            if !Path::new(&folder).is_dir() {
+                return Err(StoreError::NotFound(format!("文件夹 {folder}")));
+            }
+            if let Some(other) = self.folder_owner(&folder, Some(id))? {
+                return Err(StoreError::Conflict(format!(
+                    "文件夹 {folder} 已是项目 {other} 的文件夹"
+                )));
+            }
+            project.folder = Some(folder);
+        }
+        let product = product_label(&project);
+        let pages = if product == before {
+            Vec::new()
+        } else {
+            self.pages(id)?
+        };
+        let tx = self.db.transaction()?;
+        save_project(&tx, &project)?;
+        for mut page in pages {
+            if page.header.product != product {
+                page.header.product = product.clone();
+                save_page(&tx, id, &page, &Actor::Studio, None, None)?;
+            }
+        }
+        tx.commit()?;
+        Ok(project)
+    }
+
+    /// 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在。
+    pub fn assign_file_role(&mut self, id: &str, path: &str, role: Option<FileRole>) -> Result<()> {
+        let folder = self.project_folder(id)?;
+        let rel = folder_rel(path)?;
+        match role {
+            Some(role) => {
+                if !folder.join(rel).is_file() {
+                    return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
+                }
+                self.db.execute(
+                    "INSERT INTO folder_roles (project_id, path, role) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(project_id, path) DO UPDATE SET role = excluded.role",
+                    params![id, path, to_json(&role)?],
+                )?;
+            }
+            None => {
+                self.db.execute(
+                    "DELETE FROM folder_roles WHERE project_id = ?1 AND path = ?2",
+                    params![id, path],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 文件夹项目的文件夹；不是文件夹项目时报错。
+    pub fn project_folder(&self, id: &str) -> Result<PathBuf> {
+        folder_of(&self.project(id)?)
+    }
+
+    /// 读文件夹状态要的存储内容。
+    pub fn folder_snapshot(&self, id: &str) -> Result<FolderSnapshot> {
+        let project = self.project(id)?;
+        let folder = folder_of(&project)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT path, role FROM folder_roles WHERE project_id = ?1 ORDER BY path")?;
+        let assigned = stmt
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .map(|row| {
+                let (path, role) = row?;
+                Ok((path, from_json(&role)?))
+            })
+            .collect::<Result<_>>()?;
+        let revisions = self
+            .revisions(id)?
+            .into_iter()
+            .map(|r| r.file.sha256)
+            .collect();
+        Ok(FolderSnapshot {
+            imported: self.imported(&project)?,
+            sources: self.folder_sources(id)?,
+            project,
+            folder,
+            assigned,
+            revisions,
+        })
+    }
+
+    /// 文件夹项目的修订复制到 `输出/<项目名称>_R<修订号>.xlsx`。已有同名文件时不覆盖，
+    /// 工程师可能正在 Excel 里改它。
+    pub(crate) fn write_output(&self, id: &str, rev: &Revision, bytes: &[u8]) -> Result<()> {
+        let project = self.project(id)?;
+        let Some(folder) = project.folder else {
+            return Ok(());
+        };
+        let dir = Path::new(&folder).join(OUTPUT);
+        let path = dir.join(format!("{}_R{}.xlsx", file_stem(&project.name), rev.number));
+        // 修订已经登记；写不出时如实报告，重新生成会再写一次。
+        let failed = |e: io::Error| StoreError::Io {
+            path: format!("{}（修订 {} 已生成）", path.display(), rev.number),
+            source: e,
+        };
+        if path.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(&dir).map_err(failed)?;
+        let mut tmp = NamedTempFile::new_in(&dir).map_err(failed)?;
+        tmp.write_all(bytes).map_err(failed)?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(failed(e.error)),
+        }
+    }
+}
+
+/// 把文件放进项目文件夹。同名同内容的跳过；同名不同内容时报冲突，一份都不放。
+/// `take` 为真时把原文件移过去（须在同一磁盘），否则复制。
+pub fn place_files(folder: &Path, files: &[Incoming], take: bool) -> Result<()> {
+    if !folder.is_dir() {
+        return Err(StoreError::NotFound(format!(
+            "项目文件夹 {}",
+            folder.display()
+        )));
+    }
+    let mut todo = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        let dest = folder.join(source_path(&file.rel)?);
+        if files[..i]
+            .iter()
+            .any(|prior| prior.rel.to_lowercase() == file.rel.to_lowercase())
+        {
+            return Err(StoreError::Invalid(format!(
+                "这次放进来的文件里「{}」重复",
+                file.rel
+            )));
+        }
+        if dest.exists() {
+            if same_content(&file.path, &dest)? {
+                continue;
+            }
+            return Err(StoreError::Conflict(format!(
+                "项目文件夹里已有「{}」，内容与这次放进来的不同",
+                file.rel
+            )));
+        }
+        todo.push((file, dest));
+    }
+    for (file, dest) in todo {
+        let parent = dest.parent().unwrap_or(folder);
+        fs::create_dir_all(parent).map_err(io_at(parent))?;
+        if take {
+            fs::rename(&file.path, &dest).map_err(io_at(&dest))?;
+        } else {
+            let tmp = NamedTempFile::new_in(parent).map_err(io_at(parent))?;
+            fs::copy(&file.path, tmp.path()).map_err(io_at(&file.path))?;
+            tmp.persist_noclobber(&dest)
+                .map_err(|e| io_at(&dest)(e.error))?;
+        }
+    }
+    Ok(())
+}
+
+fn folder_of(project: &Project) -> Result<PathBuf> {
+    project
+        .folder
+        .as_ref()
+        .map(PathBuf::from)
+        .ok_or_else(|| StoreError::Invalid(format!("项目 {} 没有项目文件夹", project.id)))
+}
+
+fn same_content(a: &Path, b: &Path) -> Result<bool> {
+    let size = |p: &Path| fs::metadata(p).map(|m| m.len()).map_err(io_at(p));
+    Ok(size(a)? == size(b)? && digest(a)? == digest(b)?)
+}
+
+/// 文件内容的 SHA-256。
+pub(crate) fn digest(path: &Path) -> Result<String> {
+    sop_ingest::file_sha256(path).map_err(ingest_error)
+}
+
+/// 读文件出的错保留路径和原因。
+pub(crate) fn ingest_error(e: sop_ingest::IngestError) -> StoreError {
+    match e {
+        sop_ingest::IngestError::Io { path, source } => StoreError::Io { path, source },
+        other => StoreError::Invalid(other.to_string()),
+    }
+}
+
+/// 项目文件夹的规范写法：绝对路径，去掉 `.`、`..` 和末尾的分隔符。
+fn folder_path(raw: &str) -> Result<String> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(StoreError::Invalid(format!(
+            "项目文件夹要给绝对路径，收到的是「{raw}」"
+        )));
+    }
+    let absolute = std::path::absolute(path).map_err(io_at(path))?;
+    absolute
+        .components()
+        .collect::<PathBuf>()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| StoreError::Invalid(format!("路径「{raw}」含无法识别的字符")))
+}
+
+/// 相对项目文件夹的路径，以 `/` 分隔，不能跳出文件夹。
+fn folder_rel(rel: &str) -> Result<&Path> {
+    if rel.contains('\\') {
+        return Err(StoreError::Invalid(format!("文件路径「{rel}」要以 / 分隔")));
+    }
+    safe_rel(rel)
+}
+
+/// 文件名里不能用的字符换成下划线。
+fn file_stem(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}

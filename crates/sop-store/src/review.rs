@@ -372,7 +372,7 @@ impl Store {
         Ok(rev)
     }
 
-    /// 按当前配方从受控模板写出整本工作簿，登记为新修订。
+    /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
         let bytes = self.book_bytes(id)?;
         let origin = if self.latest_revision(id)?.is_some() {
@@ -380,7 +380,9 @@ impl Store {
         } else {
             RevisionOrigin::Generated
         };
-        self.add_revision(id, origin, &bytes)
+        let rev = self.add_revision(id, origin, &bytes)?;
+        self.write_output(id, &rev, &bytes)?;
+        Ok(rev)
     }
 
     /// 最新修订与按当前配方写出的工作簿字节相同时返回它。

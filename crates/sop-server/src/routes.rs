@@ -8,19 +8,19 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sop_model::{
     CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
 };
-use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
+use sop_store::{FolderCache, ImportReport, ProposalDraft, RecipeUpdate, Store};
 
 use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
 use crate::runtime::{self, ChatConfig};
-use crate::{chat_api, comments, imports, layouts, mcp, renders};
+use crate::{chat_api, comments, folders, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -34,6 +34,8 @@ pub struct AppState {
     assets: Option<Arc<dyn WebAssets>>,
     pub(crate) solidcraft: Option<PathBuf>,
     pub(crate) imports: imports::Jobs,
+    /// 项目文件夹里各文件的识别结果。
+    pub(crate) folders: Arc<FolderCache>,
     pub(crate) renders: renders::Jobs,
     pub(crate) render_session: renders::SessionSlot,
     pub(crate) seats: mcp::Seats,
@@ -82,6 +84,7 @@ impl AppState {
             assets,
             solidcraft,
             imports: imports::Jobs::default(),
+            folders: Arc::default(),
             renders: renders::Jobs::default(),
             render_session: renders::SessionSlot::default(),
             seats: mcp::Seats::default(),
@@ -100,10 +103,6 @@ impl AppState {
         let state = self.clone();
         let api = Router::new()
             .route("/library", get(library))
-            .route(
-                "/library/import",
-                post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
-            )
             .route(
                 "/library/recognize",
                 post(layouts::recognize).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
@@ -135,7 +134,15 @@ impl AppState {
             )
             .route("/imports", get(imports::jobs))
             .route("/imports/{id}", get(imports::job).delete(imports::cancel))
-            .route("/projects/{id}", get(project))
+            .route("/folders/open", post(folders::open))
+            .route("/projects/{id}", get(project).patch(folders::update))
+            .route("/projects/{id}/folder", get(folders::folder))
+            .route(
+                "/projects/{id}/folder/files",
+                post(folders::upload).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+            )
+            .route("/projects/{id}/folder/roles", put(folders::roles))
+            .route("/projects/{id}/folder/import", post(folders::import))
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/pages", get(pages))
             .route("/projects/{id}/pages/{page}", get(page))
