@@ -79,6 +79,8 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
   const fetcher = serve();
   render(<App />);
+  const output = await screen.findByRole("group", { name: "SOP 工作簿 · R1" }, hydrated);
+  expect(within(output).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   fireEvent.click(await screen.findByRole("button", { name: /查看配图：20 定位盖板 · 装配续页 · 图位 2/ }, hydrated));
   const dock = await screen.findByRole("complementary", { name: "工序检查器" });
   await waitFor(() => expect(dock).toHaveFocus());

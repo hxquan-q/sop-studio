@@ -1,7 +1,7 @@
 import { FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Kbd } from "@/components/ui/kbd";
 import {
@@ -23,6 +23,7 @@ import { Composer } from "./Composer";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
+import { waitingQuestion } from "./replay";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
@@ -44,7 +45,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
-  const { view, state, error, missing, reload } = useConversation(cid);
+  const { view, state, error, transport, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState("");
   const [actionError, setActionError] = useState("");
@@ -169,8 +170,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  const feedAvailable = !error && transport === "connected";
+  const questionId = feedAvailable ? waitingQuestion(state) : undefined;
   const ctx: ThreadContext = {
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
     resend: (message) => void send(message, false),
     editPlan: () => input.current?.focus(),
   };
@@ -182,6 +185,22 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <FolderOpen className="size-4 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">{`这段对话属于项目「${projectNames.get(owner) ?? owner}」`}</span>
           {onOpenProject && <Button size="sm" variant="outline" onClick={() => onOpenProject(owner)}>打开</Button>}
+        </div>
+      )}
+      {error && state.items.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-2">
+          <p role="alert" className="text-xs text-destructive wrap-anywhere">{error}</p>
+          <Button size="xs" variant="outline" onClick={reload}>重新连接</Button>
+        </div>
+      )}
+      {questionId && (
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
+          <span className="font-medium text-warning">本轮等待你的答复</span>
+          <Button size="xs" variant="outline" onClick={() => {
+            const card = document.getElementById(`ask-${questionId}`);
+            card?.scrollIntoView?.({ block: "nearest" });
+            card?.focus({ preventScroll: true });
+          }}>定位提问</Button>
         </div>
       )}
       {actionError && (
@@ -203,7 +222,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     body = <Notice icon={<Unplug />} title="对话没有启用" />;
   } else if (settings.status === "error") {
     body = <Notice icon={<Unplug />} title="读不到对话设置" description={settings.error} />;
-  } else if (error) {
+  } else if (error && !state.items.length) {
     body = (
       <Notice icon={<Unplug />} title="读不到这段对话" description={error}>
         <div className="flex gap-2">
@@ -230,7 +249,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     );
   } else {
     body = (
-      <MessageScrollerProvider autoScroll>
+      <MessageScrollerProvider key={cid} autoScroll>
         <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport aria-label="对话记录">
             <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-3 pt-4 pb-7 @min-[28rem]/agent:px-4">
@@ -250,7 +269,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
           {cid ? view?.conversation.title ?? "Agent" : "Agent"}
         </h2>
-        {state.running && <Badge variant="outline" className="bg-primary-soft text-primary">运行中</Badge>}
+        <div role="status" className="min-w-0 shrink-0 empty:hidden">
+          {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
+            : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
+            : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
+            : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
+            : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+        </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
@@ -275,8 +300,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <div className="mx-auto w-full max-w-3xl">
           <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
-            ledger={<Ledger tasks={state.tasks} cid={cid} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
+            ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={() => {
               if (cid) void run(() => stopTurn(cid));
             }} run={run} />

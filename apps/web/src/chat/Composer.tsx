@@ -1,5 +1,5 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X,
+  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
@@ -85,6 +85,9 @@ export function Composer({
   const [recognizing, setRecognizing] = useState(0);
   const [acting, setActing] = useState(false);
   const dragDepth = useRef(0);
+  const sendingNow = useRef(false);
+  const latestValue = useRef(value);
+  latestValue.current = value;
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
   useEffect(() => {
@@ -107,14 +110,16 @@ export function Composer({
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
-  const stopping = running && empty && !sending;
-  const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
+  const preparing = Boolean(uploading || recognizing);
+  const actionDisabled = empty || sending || disabled || preparing;
+  const placeholder = disabled ? "对话暂不可用" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
   const items = mentionItems(ws);
   const byValue = new Map(items.map((item) => [item.value, item]));
 
   async function submit(interrupt: boolean) {
-    if (empty || sending || disabled) return;
+    if (actionDisabled || sendingNow.current) return;
+    sendingNow.current = true;
     setSending(true);
     const sent = await onSend({
       text: value.trim(),
@@ -122,13 +127,17 @@ export function Composer({
       focus: focusOn,
       attachments,
     }, interrupt);
+    sendingNow.current = false;
     // 换了对话这个输入框就卸下了，不能去清新对话的输入。
     if (!mounted.current) return;
     setSending(false);
     if (sent) {
-      onValue("");
-      setMentions([]);
-      setAttachments([]);
+      if (latestValue.current === value) {
+        onValue("");
+        setMentions([]);
+      }
+      const sentIds = new Set(attachments.map(({ id }) => id));
+      setAttachments((previous) => previous.filter(({ id }) => !sentIds.has(id)));
     }
   }
 
@@ -137,27 +146,31 @@ export function Composer({
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void submit(running && (e.ctrlKey || e.metaKey));
-    } else if (e.key === "Escape" && running) {
-      onStop();
     }
   }
 
   async function upload(files: File[]) {
     if (!files.length || disabled) return;
+    let remaining = files.length;
     setUploading((n) => n + files.length);
-    await run(async () => {
-      const cid = await ensureConversation();
-      for (const file of files) {
-        const attachment = await uploadAttachment(cid, file);
-        setAttachments((list) => [...list, attachment]);
-        setUploading((n) => n - 1);
-      }
-    });
-    setUploading(0);
+    try {
+      await run(async () => {
+        const cid = await ensureConversation();
+        for (const file of files) {
+          const attachment = await uploadAttachment(cid, file);
+          setAttachments((list) => [...list, attachment]);
+          remaining -= 1;
+          setUploading((n) => n - 1);
+        }
+      });
+    } finally {
+      setUploading((n) => n - remaining);
+    }
   }
 
   /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出（含打不开）的工作簿和其他文件照旧上传。 */
   async function receive(files: File[]) {
+    if (disabled) return;
     const books = files.filter((file) => WORKBOOK.test(file.name));
     const plain = files.filter((file) => !WORKBOOK.test(file.name));
     setRecognizing((n) => n + books.length);
@@ -302,7 +315,7 @@ export function Composer({
             ))}
           </MentionContent>
         </Mention>
-        <InputGroupAddon align="block-end" className="gap-1">
+        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap justify-start gap-1">
           <Tooltip>
             <TooltipTrigger asChild>
               <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={disabled}
@@ -336,7 +349,7 @@ export function Composer({
           </DropdownMenu>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0">
+              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0 max-w-28 @min-[34rem]/agent:max-w-44">
                 {spec?.vision && <Eye aria-label="能读图" />}
                 <span className="truncate">{model?.model ?? "未配置模型"}</span>
                 <ChevronDown className="text-muted-foreground" />
@@ -359,17 +372,32 @@ export function Composer({
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          {stopping ? (
-            <Button size="icon-sm" variant="secondary" className="ml-auto rounded-full" aria-label="停止" onClick={onStop}>
-              <Square className="fill-current" />
-            </Button>
-          ) : (
-            // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
-            <Button size="icon-sm" className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
-              aria-label="发送" aria-disabled={empty || sending || disabled} onClick={() => void submit(false)}>
-              {sending ? <Spinner /> : <ArrowUp />}
-            </Button>
-          )}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {running && <>
+              <Tooltip>
+                <TooltipTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="停止本轮" onClick={onStop}>
+                  <Square />
+                </Button></TooltipTrigger>
+                <TooltipContent>停止本轮</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button size="icon-sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled}
+                    className="aria-disabled:opacity-50" onClick={() => void submit(true)}><Zap /></Button>
+                </TooltipTrigger>
+                <TooltipContent>立即插话 · Ctrl+Enter</TooltipContent>
+              </Tooltip>
+            </>}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button size="icon-sm" className="rounded-full aria-disabled:opacity-50" aria-label={running ? "排队发送" : "发送"}
+                  aria-disabled={actionDisabled} onClick={() => void submit(false)}>
+                  {sending ? <Spinner /> : <ArrowUp />}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{running ? "排队发送 · Enter" : "发送 · Enter"}</TooltipContent>
+            </Tooltip>
+          </div>
         </InputGroupAddon>
       </InputGroup>
       {dragging && (

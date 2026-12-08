@@ -67,3 +67,38 @@ it("识别不出的工作簿照旧作为附件上传", async () => {
   await waitFor(() => expect(uploadAttachment).toHaveBeenCalledWith("c1", workbook));
   expect(screen.queryByRole("button", { name: "抽取版式" })).toBeNull();
 });
+
+
+it("上传中的附件不会被漏发，排队、插话和停止是独立动作", async () => {
+  const onSend = vi.fn(async () => false);
+  const onStop = vi.fn();
+  let resolveUpload!: (attachment: Awaited<ReturnType<typeof uploadAttachment>>) => void;
+  vi.mocked(uploadAttachment).mockImplementationOnce(() => new Promise((resolve) => { resolveUpload = resolve; }));
+  const file = new File(["data"], "parts.step");
+  const { container } = render(
+    <TooltipProvider><Composer mode="dispatch" onMode={() => {}} onModel={() => {}} running disabled={false}
+      value="复核工序" onValue={() => {}} inputRef={{ current: null }} ensureConversation={async () => "c1"}
+      onSend={onSend} onStop={onStop} run={run} /></TooltipProvider>,
+  );
+  drop(container.querySelector("[data-slot=composer]")!, file);
+  await screen.findByText("正在上传 1 个文件");
+  const queue = screen.getByRole("button", { name: "排队发送" });
+  expect(queue).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(queue);
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(container.querySelector("textarea")!, { key: "Escape" });
+  expect(onStop).not.toHaveBeenCalled();
+
+  resolveUpload({ id: "a1", name: file.name, bytes: 4, mediaType: "application/octet-stream" });
+  await waitFor(() => expect(queue).toHaveAttribute("aria-disabled", "false"));
+  fireEvent.click(queue);
+  await waitFor(() => expect(onSend).toHaveBeenCalledWith(expect.objectContaining({
+    attachments: [expect.objectContaining({ id: "a1" })],
+  }), false));
+  const interrupt = screen.getByRole("button", { name: "立即插话" });
+  await waitFor(() => expect(interrupt).toHaveAttribute("aria-disabled", "false"));
+  fireEvent.click(interrupt);
+  expect(onSend).toHaveBeenCalledWith(expect.anything(), true);
+  fireEvent.click(screen.getByRole("button", { name: "停止本轮" }));
+  expect(onStop).toHaveBeenCalledOnce();
+});

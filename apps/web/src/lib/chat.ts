@@ -138,11 +138,15 @@ export function uploadAttachment(cid: string, file: File) {
  * 订阅对话事件：先补发序号在 `after` 之后的，再随写随推。断线时浏览器按最后一条的序号自动续接；
  * 续接被拒、浏览器不再重连时调 `onClosed`。返回取消订阅的函数。
  */
-export function subscribe(cid: string, after: number, onEvent: (event: ChatEvent) => void, onClosed: () => void) {
+export function subscribe(cid: string, after: number, onEvent: (event: ChatEvent) => void, onClosed: () => void,
+  onTransport?: (state: "connected" | "reconnecting") => void,
+) {
   const source = new EventSource(`/api${conversationPath(cid)}/events?after=${after}`);
+  source.onopen = () => onTransport?.("connected");
   source.onmessage = (message) => onEvent(JSON.parse(message.data) as ChatEvent);
   source.onerror = () => {
     if (source.readyState === EventSource.CLOSED) onClosed();
+    else onTransport?.("reconnecting");
   };
   return () => source.close();
 }

@@ -1,8 +1,10 @@
-import { ChevronRight, FileImage, FileSpreadsheet } from "lucide-react";
+import { ArrowUpRight, Download, FileImage, FileSpreadsheet } from "lucide-react";
 import {
-  Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle, AttachmentTrigger,
+  Attachment, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
 } from "@/components/ui/attachment";
-import { projectFileUrl } from "../lib/api";
+import { Button } from "@/components/ui/button";
+import { WorkbenchStatus } from "@/components/workbench";
+import { projectFileUrl, revisionUrl } from "../lib/api";
 import type { Route } from "../lib/route";
 import { formatBytes } from "../lib/labels";
 import type { Workspace } from "./labels";
@@ -13,7 +15,7 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
   artifact: ChatArtifact; ws: Workspace; onNavigate: (route: Route) => void;
 }) {
   if (ws.project.id !== ws.projectId) return null;
-  let title: string, detail: string, action: string | undefined, target: Route | undefined, preview: string | undefined;
+  let title: string, detail: string, action: string | undefined, target: Route | undefined, preview: string | undefined, download: string | undefined;
   if (artifact.kind === "panel") {
     const { write } = artifact;
     if (write.projectId !== ws.projectId || write.target.kind !== "panel" || !/^media\/[a-f0-9]{16}\.png$/.test(write.after)) return null;
@@ -42,16 +44,26 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
     if (match) {
       target = { page: "review", revision };
       action = `查看工作簿修订 R${revision}`;
+      download = revisionUrl(projectId, revision);
     }
   }
-  return <Attachment className="w-full max-w-sm" role="group" aria-label={title}>
+  const route = target;
+  return <Attachment className="w-full gap-2 px-2 py-2" role="group" aria-label={title}>
     <AttachmentMedia variant={preview ? "image" : "icon"}>
       {preview ? <img src={preview} alt="" loading="lazy" /> : artifact.kind === "panel" ? <FileImage /> : <FileSpreadsheet />}
     </AttachmentMedia>
-    <AttachmentContent><AttachmentTitle>{title}</AttachmentTitle><AttachmentDescription>{detail}</AttachmentDescription></AttachmentContent>
-    {target && action ? <>
-      <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <AttachmentTrigger aria-label={action} onClick={() => onNavigate(target)} />
-    </> : null}
+    <AttachmentContent className="min-w-[8rem] px-0! py-0!">
+      <AttachmentTitle className="whitespace-normal wrap-anywhere">{title}</AttachmentTitle>
+      <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
+      {route && artifact.kind === "panel" && artifact.write.state.kind === "draft" && <WorkbenchStatus tone="warning" className="mt-1">图位草稿</WorkbenchStatus>}
+    </AttachmentContent>
+    {route && action && <AttachmentActions className="ml-auto min-w-0 flex-wrap gap-1">
+      <Button type="button" size="xs" variant="ghost" aria-label={action} onClick={() => onNavigate(route)}>
+        {artifact.kind === "workbook" ? "查看修订" : "查看配图"}<ArrowUpRight data-icon="inline-end" />
+      </Button>
+      {download && <Button asChild size="xs" variant="outline">
+        <a href={download}><Download data-icon="inline-start" />下载 XLSX</a>
+      </Button>}
+    </AttachmentActions>}
   </Attachment>;
 }
