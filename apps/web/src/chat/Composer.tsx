@@ -85,6 +85,7 @@ export function Composer({
   const [fileAction, setFileAction] = useState<{ id: number; action: FileAction }>();
   const [sending, setSending] = useState(false);
   const [deliveryNotice, setDeliveryNotice] = useState("");
+  const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const sequence = useRef(0);
@@ -181,15 +182,23 @@ export function Composer({
     const interruptAt = interruptScope.current;
     if (interrupt && !interruptAt.target) return;
     const epoch = stopEpoch.current;
+    let abandoned = false;
     const allowDelivery = () => {
-      if (!inScope() || stopEpoch.current !== epoch) return false;
+      if (!inScope()) return false;
+      if (stopEpoch.current !== epoch) {
+        abandoned = true;
+        if (files.length) setDeliveryNotice("发送已中止。草稿和附件已保留。");
+        return false;
+      }
       if (interrupt && interruptScope.current.epoch !== interruptAt.epoch) {
+        abandoned = true;
         setDeliveryNotice("当前轮次或连接已变化，未立即插话。草稿和附件已保留。");
         return false;
       }
       return true;
     };
     setDeliveryNotice("");
+    setSubmissionUnconfirmed(false);
     sendingNow.current = true;
     setSending(true);
     let active: DraftFile | undefined;
@@ -223,7 +232,11 @@ export function Composer({
         attachments,
       };
       const sent = interrupt ? await onSend(message, true, allowDelivery) : await onSend(message, false);
-      if (!sent || !inScope()) return;
+      if (!inScope()) return;
+      if (!sent) {
+        if (!abandoned && attachments.length) setSubmissionUnconfirmed(true);
+        return;
+      }
       if (latestValue.current === value) {
         onValue("");
         setMentions([]);
@@ -231,7 +244,7 @@ export function Composer({
       const sentIds = new Set(files.map(({ id }) => id));
       setFiles((previous) => previous.filter(({ id }) => !sentIds.has(id)));
     } catch (error) {
-      if (active && inScope()) patchFile(active.id, { error: `上传未确认：${errorText(error)}` });
+      if (active && inScope()) patchFile(active.id, { error: { action: "upload", message: errorText(error) } });
     } finally {
       sendingNow.current = false;
       if (inScope()) {
@@ -291,7 +304,7 @@ export function Composer({
         onNavigate({ page: "review", revision: revision.number });
       }
     } catch (error) {
-      if (inScope()) patchFile(entry.id, { error: errorText(error) });
+      if (inScope()) patchFile(entry.id, { error: { action: action === "check" ? "check" : "workbook", message: errorText(error) } });
     } finally {
       fileBusy.current = false;
       if (inScope()) setFileAction(undefined);
@@ -329,6 +342,8 @@ export function Composer({
     processing ? { label: processing, tone: "info" }
       : stopping ? { label: "等待停止", tone: "info" }
       : disabled ? { label: "暂不可发送", tone: "neutral" }
+      : files.some(({ error }) => error?.action === "upload") ? { label: "上传未确认", tone: "danger" }
+      : submissionUnconfirmed && files.some(({ receipt }) => receipt) ? { label: "消息未确认", tone: "danger" }
       : unchecked ? { label: "先检查 XLSX", tone: "warning" }
       : undecided ? { label: "请选工作簿用途", tone: "warning" }
       : attachmentsOnly ? { label: "仅附件", tone: "neutral" }

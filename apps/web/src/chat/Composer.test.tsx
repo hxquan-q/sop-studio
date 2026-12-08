@@ -99,7 +99,8 @@ it("只重传未确认的附件，消息失败时已确认回执和完整草稿�
   drop(step, bom);
   const submit = screen.getByRole("button", { name: "发送" });
   fireEvent.click(submit);
-  expect(await screen.findByRole("alert")).toHaveTextContent("上传未确认：网络中断");
+  expect(await screen.findByRole("alert")).toHaveTextContent("网络中断");
+  expect(screen.getByRole("status")).toHaveTextContent("上传未确认");
   expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
   expect(onSend).not.toHaveBeenCalled();
   expect(onValue).not.toHaveBeenCalled();
@@ -177,6 +178,7 @@ it("停止本轮会截断尚未提交的附件消息，已上传回执仍可手�
   expect(uploadAttachment).toHaveBeenCalledOnce();
   expect(onSend).not.toHaveBeenCalled();
   expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(screen.getByText("发送已中止。草稿和附件已保留。")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "排队发送" }));
   await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     attachments: [receipt(step, "step"), receipt(bom, "bom")],
@@ -290,4 +292,21 @@ it("只发 XLSX 仍先检查并选择成品用途，选作为附件也不发送"
   expect(submit).toHaveAttribute("aria-disabled", "false");
   expect(uploadAttachment).not.toHaveBeenCalled();
   expect(onSend).not.toHaveBeenCalled();
+});
+
+it("附件上传已确认不代表消息已确认，显式重试复用附件回执", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  drop(bom);
+  vi.mocked(uploadAttachment).mockResolvedValue(receipt(bom, "a1"));
+  onSend.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const send = screen.getByRole("button", { name: "发送附件" });
+  fireEvent.click(send);
+  expect(await screen.findByText("消息未确认")).toBeVisible();
+  expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(onSend).toHaveBeenCalledTimes(1);
+  fireEvent.click(send);
+  await waitFor(() => expect(screen.queryByRole("list", { name: "待发文件" })).not.toBeInTheDocument());
+  expect(screen.queryByText("消息未确认")).not.toBeInTheDocument();
+  expect(uploadAttachment).toHaveBeenCalledExactlyOnceWith("c1", bom);
+  expect(onSend.mock.calls[0]).toEqual(onSend.mock.calls[1]);
 });
