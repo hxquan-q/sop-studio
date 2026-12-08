@@ -42,8 +42,9 @@ struct Recognition {
     zip: bool,
 }
 
-/// 一组导入原件的路径、大小和修改时间。导入失败后同一组文件不再自动重试。
-pub type Stamp = Vec<(String, u32, String)>;
+/// 路线、BOM 和几何原件的相对路径与扫描时的文件版本。失败后不自动重试同一版本。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Stamp(Vec<(String, FileVersion)>);
 
 /// 扫描结果。
 pub struct FolderScan {
@@ -109,6 +110,11 @@ impl FileVersion {
 struct Entry {
     rel: String,
     path: PathBuf,
+    version: FileVersion,
+}
+
+struct ScannedFile {
+    file: FolderFile,
     version: FileVersion,
 }
 
@@ -218,13 +224,16 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
                 })
             })
             .map(|(_, role)| *role);
-        files.push(FolderFile {
-            path: entry.rel,
-            size: u32::try_from(entry.version.size).unwrap_or(u32::MAX),
-            modified: rfc3339(entry.version.modified)?,
-            recognized,
-            assigned,
-            source: None,
+        files.push(ScannedFile {
+            file: FolderFile {
+                path: entry.rel,
+                size: u32::try_from(entry.version.size).unwrap_or(u32::MAX),
+                modified: rfc3339(entry.version.modified)?,
+                recognized,
+                assigned,
+                source: None,
+            },
+            version: entry.version,
         });
     }
     let outcome = if snapshot.imported {
@@ -234,8 +243,8 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             if state != Some(SourceState::Current) {
                 changed.push(rel.clone());
             }
-            if let Some(file) = files.iter_mut().find(|f| f.path == *rel) {
-                file.source = Some(state.unwrap_or(SourceState::Changed));
+            if let Some(entry) = files.iter_mut().find(|entry| entry.file.path == *rel) {
+                entry.file.source = Some(state.unwrap_or(SourceState::Changed));
             }
         }
         ScanOutcome::Settled(FolderImport::Imported { changed })
@@ -251,7 +260,7 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
         }
     };
     Ok(FolderScan {
-        files,
+        files: files.into_iter().map(|entry| entry.file).collect(),
         truncated,
         missing,
         outcome,
@@ -457,10 +466,11 @@ fn source_state(
 
 /// 按「指认优先、否则识别」数每种用处的文件。路线、BOM 各恰好一份，STEP 和实例清单合起来
 /// 恰好一份，且没有认不准的文件时就绪。
-fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
+fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
     let mut ambiguous = Vec::new();
-    let mut by_role: BTreeMap<FileRole, Vec<&FolderFile>> = BTreeMap::new();
-    for file in files {
+    let mut by_role: BTreeMap<FileRole, Vec<&ScannedFile>> = BTreeMap::new();
+    for entry in files {
+        let file = &entry.file;
         let role = match (file.assigned, file.recognized.as_slice()) {
             (Some(role), _) => role,
             (None, [role]) => *role,
@@ -470,7 +480,7 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
                 continue;
             }
         };
-        by_role.entry(role).or_default().push(file);
+        by_role.entry(role).or_default().push(entry);
     }
     let of = |role: FileRole| by_role.get(&role).map_or(&[][..], Vec::as_slice);
     let mut missing = Vec::new();
@@ -503,20 +513,22 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
         (Some(route), Some(bom), Some(geometry))
             if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty() =>
         {
-            let file = |f: &FolderFile| PlanFile {
-                rel: f.path.clone(),
-                path: root.join(&f.path),
+            let file = |entry: &ScannedFile| PlanFile {
+                rel: entry.file.path.clone(),
+                path: root.join(&entry.file.path),
             };
             ScanOutcome::Ready(ImportPlan {
                 route: file(route),
                 bom: file(bom),
                 geometry: file(geometry),
                 step: !steps.is_empty(),
-                sop: (sops.len() == 1).then(|| root.join(&sops[0].path)),
-                stamp: [route, bom, geometry]
-                    .iter()
-                    .map(|f| (f.path.clone(), f.size, f.modified.clone()))
-                    .collect(),
+                sop: (sops.len() == 1).then(|| root.join(&sops[0].file.path)),
+                stamp: Stamp(
+                    [route, bom, geometry]
+                        .into_iter()
+                        .map(|entry| (entry.file.path.clone(), entry.version))
+                        .collect(),
+                ),
             })
         }
         _ => ScanOutcome::Settled(FolderImport::Waiting {

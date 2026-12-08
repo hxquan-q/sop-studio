@@ -543,6 +543,84 @@ async fn folder_import_runs_as_a_job() -> TestResult {
 /// 在真实导入入口暂停小型合成 STEP 的解析，让另一工作台有机会更新目录或角色。
 #[cfg(unix)]
 #[tokio::test]
+async fn folder_auto_import_retries_restored_step_with_preserved_mtime() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, store) = seeded()?;
+    let engine = dir.path().join("solidcraft-retry-fixture");
+    let attempts = dir.path().join("attempts");
+    fs::write(
+        dir.path().join("assembly.json"),
+        serde_json::to_vec(&assembly())?,
+    )?;
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+while [ "$1" != "--in" ]; do shift; done
+step=$2
+while [ "$1" != "--json-out" ]; do shift; done
+/bin/cat >/dev/null
+printf 'attempt\n' >> "$root/attempts"
+if /bin/grep -q 'BADDATA' "$step"; then
+  printf 'invalid fixture geometry\n' >&2
+  exit 2
+fi
+/bin/cat "$root/assembly.json" > "$2"
+"#,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    let app = router(store, None, Some(engine))?;
+    let folder = stocked(dir.path(), "重试资料")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    let step = folder.join("model.step");
+    fs::write(&step, "ISO-10303-21;\nBADDATA\n")?;
+    let initial = fs::metadata(&step)?;
+    let mtime = initial.modified()?;
+
+    let (id, failed) = open_and_import(&app, &folder).await?;
+    assert_eq!(failed["import"]["kind"], "failed", "{failed}");
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+    let endpoint = format!("/api/projects/{id}/folder");
+    for _ in 0..2 {
+        let unchanged = send(&app, get(&endpoint)?).await?.json()?;
+        assert_eq!(unchanged["import"], failed["import"], "{unchanged}");
+    }
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+
+    // 用同步工具常见的方式，更换文件内容并还原修改时间；名称、大小、识别用途都相同。
+    let restored = folder.join(".restored-model.step");
+    fs::write(&restored, "ISO-10303-21;\nFIXDATA\n")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&restored)?
+        .set_modified(mtime)?;
+    fs::rename(restored, &step)?;
+    let changed = fs::metadata(&step)?;
+    assert_eq!(changed.len(), initial.len());
+    assert_eq!(changed.modified()?, mtime);
+    let mut state = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        state["import"]["kind"], "running",
+        "恢复原件后仍卡在上次失败，未自动排队：{state}"
+    );
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = send(&app, get(&endpoint)?).await?.json()?;
+    }
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(state["import"]["changed"], json!([]));
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\nattempt\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn folder_import_does_not_publish_after_relocating() -> TestResult {
     assert_import_stops_after_source_selection_changes(true).await
 }

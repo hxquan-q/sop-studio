@@ -464,7 +464,7 @@ mod tests {
                         },
                     },
                     cancel: CancelToken::new(),
-                    stamp: Vec::new(),
+                    stamp: Stamp::default(),
                     selection: selection.clone(),
                 },
             );
@@ -477,7 +477,7 @@ mod tests {
                         state: ImportState::Done,
                     },
                     cancel: CancelToken::new(),
-                    stamp: Vec::new(),
+                    stamp: Stamp::default(),
                     selection,
                 },
             );
