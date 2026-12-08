@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
-use sop_model::{Finding, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource};
+use sop_model::{FieldRef, Finding, RenderStyle, Side, ViewDirection, ViewPurpose, ViewSource};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
@@ -110,6 +110,7 @@ struct Work {
     work_dir: PathBuf,
     project_id: String,
     page_id: String,
+    page_version: u64,
     requests: Vec<(usize, ViewRequest)>,
     draft: Option<RenderDraft>,
 }
@@ -206,7 +207,7 @@ pub(crate) async fn queue(
     let expected = draft
         .as_ref()
         .map(|d| (d.base_version, d.step_sha256.clone()));
-    let (step, sha256, rects, cache) = with_store(state, move |store| {
+    let (step, sha256, rects, cache, page_version) = with_store(state, move |store| {
         let current = store.versioned_page(&id, &page)?;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
@@ -220,8 +221,20 @@ pub(crate) async fn queue(
                 "工序页或 STEP 已变更，请重读 render_targets".into(),
             ));
         }
-        let rects = slot_rects(store, &current.page, &requested_slots, expected.is_some())?;
-        Ok((step, file.sha256, rects, store.solidcraft_cache()))
+        let rects = slot_rects(
+            store,
+            &id,
+            &current.page,
+            &requested_slots,
+            expected.is_some(),
+        )?;
+        Ok((
+            step,
+            file.sha256,
+            rects,
+            store.solidcraft_cache(),
+            current.version,
+        ))
     })
     .await?;
 
@@ -262,29 +275,29 @@ pub(crate) async fn queue(
 
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
-        // 同一页的不同图位不互相取消；也不允许 Agent 替代工程师排下的作业。
+        let overlaps = |entry: &Queued| {
+            entry.job.project_id == project_id
+                && entry.job.page_id == page_id
+                && entry.slots.iter().any(|slot| slots.contains(slot))
+        };
+        // 人工可以替换尚在排队的同图位委托，但不能覆盖正在出图的一次发布。
+        if jobs.values().any(|entry| overlaps(entry)
+            && matches!(&entry.job.state, RenderJobState::Running { stage } if draft.is_some() || stage != WAITING))
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "该图位已有出图作业，请等它完成或取消后重试",
+            ));
+        }
         if draft.is_none() {
-            for existing in jobs.values_mut() {
-                if existing.job.project_id == project_id
-                    && existing.job.page_id == page_id
-                    && existing.slots.iter().any(|slot| slots.contains(slot))
-                    && matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
+            for existing in jobs.values_mut().filter(|entry| overlaps(entry)) {
+                if matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
                 {
                     existing.job.state = RenderJobState::Failed {
                         reason: "已被同一图位的新出图请求替代".into(),
                     };
                 }
             }
-        } else if jobs.values().any(|entry| {
-            entry.job.project_id == project_id
-                && entry.job.page_id == page_id
-                && entry.slots.iter().any(|slot| slots.contains(slot))
-                && matches!(entry.job.state, RenderJobState::Running { .. })
-        }) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "该图位已有出图作业，请先查 render_status",
-            ));
         }
         let job = RenderJob {
             id: format!("render-{}", jobs.len() + 1),
@@ -310,6 +323,7 @@ pub(crate) async fn queue(
         work_dir: cache.join("render"),
         project_id,
         page_id,
+        page_version,
         requests,
         draft,
     };
@@ -351,11 +365,17 @@ pub(crate) async fn queue(
 
 fn slot_rects(
     store: &Store,
+    project_id: &str,
     page: &sop_model::Page,
     slots: &[usize],
     draft: bool,
 ) -> sop_store::Result<Vec<sop_model::Rect>> {
     let layout_slots = render_targets::slots(store, page)?;
+    let pending = if draft {
+        Vec::new()
+    } else {
+        store.page_drafts(project_id, &page.id)?
+    };
     let rects = slots
         .iter()
         .map(|&index| {
@@ -365,10 +385,19 @@ fn slot_rects(
                     layout_slots.len()
                 ))
             })?;
+            let target = format!("{PANEL_PREFIX}{}_{index}", page.id);
+            if pending.iter().any(|write| {
+                matches!(&write.target, FieldRef::Panel { id } if id == &target ||
+                    page.panels.iter().any(|panel| panel.id == *id && render_targets::overlaps(panel.rect, slot.rect)))
+            }) {
+                return Err(StoreError::Conflict(format!(
+                    "图位 {index} 有待确认的 Agent 配图，请先确认或撤回"
+                )));
+            }
             if draft
                 && slot
                     .panel
-                    .is_some_and(|p| p.id != format!("{PANEL_PREFIX}{}_{index}", page.id))
+                    .is_some_and(|p| p.id != target)
             {
                 return Err(StoreError::Conflict(format!(
                     "图位 {index} 已有其他配图，请工程师处理"
@@ -426,16 +455,11 @@ fn run(
 ) -> Result<Vec<Finding>, String> {
     let mut slot = session.lock().unwrap_or_else(PoisonError::into_inner);
     control.stage("检查出图资料")?;
-    if let Some(draft) = &work.draft {
+    {
         let store = store
             .lock()
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
-        let current = store
-            .versioned_page(&work.project_id, &work.page_id)
-            .map_err(|e| e.to_string())?;
-        if current.version != draft.base_version {
-            return Err("出图期间工序页已变更，请重读 render_targets".into());
-        }
+        check_work(&store, &work)?;
     }
     let open = match slot.take() {
         Some(open) if open.sha256 == work.sha256 && !open.renderer.is_broken() => open,
@@ -476,17 +500,43 @@ fn run(
         .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
     let mut jobs = control.jobs.lock().unwrap_or_else(PoisonError::into_inner);
     let job = control.running(&mut jobs)?;
+    check_work(&store, &work)?;
+    store
+        .attach_checked_views(
+            &work.project_id,
+            &work.page_id,
+            panels,
+            work.draft.as_ref(),
+            Some(work.page_version),
+        )
+        .map_err(|e| e.to_string())?;
+    job.state = RenderJobState::Done {
+        findings: findings.clone(),
+    };
+    Ok(findings)
+}
+
+fn check_work(store: &Store, work: &Work) -> Result<(), String> {
     match store.step_source(&work.project_id) {
         Ok((_, file)) if file.sha256 == work.sha256 => {}
         Ok(_) | Err(StoreError::NotFound(_)) => return Err("模型已被替换，请重新出图".into()),
         Err(e) => return Err(e.to_string()),
     }
-    let page = store
-        .page(&work.project_id, &work.page_id)
+    let current = store
+        .versioned_page(&work.project_id, &work.page_id)
         .map_err(|e| e.to_string())?;
+    if current.version != work.page_version {
+        return Err("出图期间工序页已变更，请重新核对图位与选件后再出图".into());
+    }
     let slots: Vec<usize> = work.requests.iter().map(|(i, _)| *i).collect();
-    let current =
-        slot_rects(&store, &page, &slots, work.draft.is_some()).map_err(|e| e.to_string())?;
+    let current = slot_rects(
+        store,
+        &work.project_id,
+        &current.page,
+        &slots,
+        work.draft.is_some(),
+    )
+    .map_err(|e| e.to_string())?;
     if !current
         .iter()
         .copied()
@@ -494,13 +544,7 @@ fn run(
     {
         return Err("版式图位已调整，请重新出图".into());
     }
-    store
-        .attach_views(&work.project_id, &work.page_id, panels, work.draft.as_ref())
-        .map_err(|e| e.to_string())?;
-    job.state = RenderJobState::Done {
-        findings: findings.clone(),
-    };
-    Ok(findings)
+    Ok(())
 }
 
 fn stage_source(work: &Work, control: &JobControl<'_>) -> Result<Session, String> {

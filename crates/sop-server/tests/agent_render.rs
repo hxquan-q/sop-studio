@@ -537,6 +537,134 @@ async fn engineer_edit_while_rendering_does_not_publish_an_outdated_view() -> Re
     Ok(())
 }
 
+fn engineer_order(slot: usize) -> Value {
+    json!({"slot": slot, "side":"front", "purpose":"localAssembly", "intent":"人工核对装配面",
+        "focus":[{"occurrence":"2/6"}]})
+}
+
+#[tokio::test]
+async fn engineer_request_does_not_publish_after_page_changes_or_overtake_same_slot() -> Result {
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let render = format!("/api/projects/{PROJECT}/pages/{TARGET}/views");
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+    let request = engineer_order(SLOT);
+    let (status, body) = studio
+        .request(Method::POST, &render, Some(&request), false)
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued: Value = serde_json::from_slice(&body)?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !studio.dir.path().join("rpc.entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    for (path, payload) in [
+        (&render, request),
+        (&format!("/api/projects/{PROJECT}/generate"), json!({})),
+    ] {
+        let (status, body) = studio
+            .request(Method::POST, path, Some(&payload), false)
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    studio.recipe(TARGET, 1).await?;
+    let changed = studio.api(&format!("pages/{TARGET}"), None).await?;
+    fs::remove_file(hold)?;
+    let finished = studio.finish(&queued["id"], 10).await?;
+    assert_eq!(finished["state"]["kind"], "failed");
+    assert!(
+        finished["state"]["reason"]
+            .to_string()
+            .contains("工序页已变更")
+    );
+    assert_eq!(studio.api(&format!("pages/{TARGET}"), None).await?, changed);
+    assert!(changed["panels"].as_array().ok_or("panels")?.is_empty());
+    let generated = studio.api("generate", Some(&json!({}))).await?;
+    let bytes = studio.download(&generated["number"]).await?;
+    let book = BookView::open(&bytes)?;
+    assert!(
+        book.sheet(changed["sheetName"].as_str().ok_or("sheetName")?)?
+            .shape(PANEL)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn engineer_can_render_a_neighbour_slot_but_cannot_overwrite_a_pending_agent_panel() -> Result
+{
+    let studio = Studio::new(None, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let queued = studio
+        .tool("render", order(TARGET, &t["version"], json!([2])), true)
+        .await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let before = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let drafts_path = format!("pages/{TARGET}/drafts");
+    let pending = studio.api(&drafts_path, None).await?;
+    assert_eq!(pending.as_array().ok_or("drafts")?.len(), 1);
+    let path = format!("/api/projects/{PROJECT}/pages/{TARGET}/views");
+    for request in [engineer_order(SLOT), {
+        let mut both = engineer_order(0);
+        both["side"] = json!("both");
+        both
+    }] {
+        let (status, body) = studio
+            .request(Method::POST, &path, Some(&request), false)
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&body).contains("待确认的 Agent 配图"));
+    }
+    assert_eq!(studio.api(&format!("pages/{TARGET}"), None).await?, before);
+    let (status, body) = studio
+        .request(Method::POST, &path, Some(&engineer_order(0)), false)
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued: Value = serde_json::from_slice(&body)?;
+    let job = studio.finish(&queued["id"], 10).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let changed = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(changed["panels"].as_array().ok_or("panels")?.len(), 2);
+    assert!(
+        changed["panels"]
+            .as_array()
+            .ok_or("panels")?
+            .contains(&before["panels"][0])
+    );
+    assert_eq!(studio.api(&drafts_path, None).await?, pending);
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+    studio
+        .api(
+            &format!("{drafts_path}/revert"),
+            Some(&json!({"by":"测试工程师"})),
+        )
+        .await?;
+    let (status, body) = studio
+        .request(Method::POST, &path, Some(&engineer_order(SLOT)), false)
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued: Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        studio.finish(&queued["id"], 10).await?["state"]["kind"],
+        "done"
+    );
+    assert_eq!(studio.api(&drafts_path, None).await?, json!([]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
     check_workflow(

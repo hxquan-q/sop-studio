@@ -116,9 +116,24 @@ impl Store {
         rendered: Vec<RenderedPanel>,
         draft: Option<&RenderDraft>,
     ) -> Result<Page> {
+        self.attach_checked_views(id, page_id, rendered, draft, None)
+    }
+
+    /// 渲染发生在事务外；工序页和待确认图位必须在发布时仍允许写入。
+    pub fn attach_checked_views(
+        &mut self,
+        id: &str,
+        page_id: &str,
+        rendered: Vec<RenderedPanel>,
+        draft: Option<&RenderDraft>,
+        expected_version: Option<u64>,
+    ) -> Result<Page> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut project = self.project(id)?;
         let current = self.versioned_page(id, page_id)?;
+        if expected_version.is_some_and(|version| version != current.version) {
+            return Err(page_conflict(&tx, id, page_id)?);
+        }
         let mut page = current.page;
         let mut next = 0;
         let conversation = if let Some(draft) = draft {
@@ -166,6 +181,12 @@ impl Store {
             )?)? + 1;
             Some(cid)
         } else {
+            let pending = self.page_drafts(id, page_id)?;
+            if pending.iter().any(|write| {
+                matches!(&write.target, FieldRef::Panel { id } if rendered.iter().any(|panel| panel.view.id == *id))
+            }) {
+                return Err(StoreError::Conflict("图位有待确认的 Agent 配图，请先确认或撤回".into()));
+            }
             None
         };
         let pages = self.pages(id)?;

@@ -879,7 +879,25 @@ fn agent_panels_commit_together_and_keep_the_previous_illustration_on_revert() -
     assert!(!pending[0].before.is_empty());
     assert_ne!(pending[0].before, pending[0].after);
     assert!(pending[1].before.is_empty());
-    assert_eq!(store.versioned_page(ID, "OP2")?.version, before.version + 1);
+    let with_drafts = store.versioned_page(ID, "OP2")?;
+    assert_eq!(with_drafts.version, before.version + 1);
+    // 绕过 HTTP 的直接存储调用也必须拒绝过期页面和人工覆盖待确认图位。
+    assert!(matches!(
+        store.attach_checked_views(
+            ID,
+            "OP2",
+            vec![rendered("Panel_OP2_2", false)?],
+            None,
+            Some(before.version)
+        ),
+        Err(StoreError::PageConflict(conflict)) if conflict.version == with_drafts.version
+    ));
+    assert!(matches!(
+        store.attach_view(ID, "OP2", rendered(first, false)?),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.versioned_page(ID, "OP2")?, with_drafts);
+    assert_eq!(store.page_drafts(ID, "OP2")?, pending);
 
     store.revert_page_drafts(ID, "OP2", "工程师")?;
     assert_eq!(store.page(ID, "OP2")?, before.page);
