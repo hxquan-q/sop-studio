@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capabilities",
+  "identifier": "folder-dialog",
+  "description": "选择项目文件夹。打包后界面由本机服务以 http://127.0.0.1:<随机端口> 提供，属远程来源。",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
+  "permissions": ["dialog:allow-open"]
+}
