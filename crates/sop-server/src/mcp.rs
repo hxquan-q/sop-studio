@@ -37,7 +37,7 @@ use crate::error::ApiError;
 use crate::folders::{self, Trigger};
 use crate::render_targets::{self, Targets};
 use crate::renders::{self, ViewOrder};
-use crate::routes::{ApiResult, AppState, with_store};
+use crate::routes::{ApiResult, AppState, generate_workbook, with_store};
 
 /// Agent 每次请求都要带的令牌头。
 pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
@@ -1213,15 +1213,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
-                if name == "generate" {
-                    ctx.may_write()?;
-                    if renders::pending(&jobs, ctx.project()?) {
-                        return Err(StoreError::Conflict(
-                            "本项目还有出图作业未完成，请先用 render_status 核对".into(),
-                        ));
-                    }
-                }
-                run(store, &ctx, &name, args)
+                run(store, &jobs, &ctx, &name, args)
             })
             .await
         }
@@ -1624,7 +1616,13 @@ fn in_operation(f: &Finding, pages: &[sop_model::Page], operation_id: Option<&st
     operation_id.is_none_or(|op| finding_operation(f, pages) == Some(op))
 }
 
-fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Result<Output> {
+fn run(
+    store: &mut Store,
+    jobs: &renders::Jobs,
+    ctx: &Ctx,
+    name: &str,
+    args: Value,
+) -> sop_store::Result<Output> {
     match name {
         "list_projects" => {
             let a: Listing = parse(args)?;
@@ -2145,9 +2143,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "generate" => {
             ctx.may_write()?;
             let pid = ctx.project()?;
-            let rev = store.generate(pid)?;
-            let verified: Vec<Value> = store
-                .verify_waiting(pid, &rev)?
+            let (rev, verified) = generate_workbook(store, jobs, pid)?;
+            let verified: Vec<Value> = verified
                 .into_iter()
                 .map(|v| json!({"task": v.task.id, "state": v.task.state, "problems": v.problems}))
                 .collect();

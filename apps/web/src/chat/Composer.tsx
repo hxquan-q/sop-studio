@@ -19,7 +19,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { createLayoutDraft, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
-import { navigate } from "../lib/route";
+import { navigate, type Route } from "../lib/route";
 import type { Attachment as AttachmentFile } from "../model/Attachment";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
@@ -45,7 +45,7 @@ const WORKBOOK = /\.xlsx$/i;
 
 export function Composer({
   ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
-  alert, ensureConversation, onSend, onStop, run,
+  alert, ensureConversation, onSend, onStop, run, onNavigate = navigate,
 }: {
   ws?: Workspace;
   /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
@@ -72,6 +72,7 @@ export function Composer({
   onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
   onStop: () => void;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
+  onNavigate?: (route: Route) => void;
 }) {
   const [mentions, setMentions] = useState<string[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -214,13 +215,13 @@ export function Composer({
           <span className="min-w-0 flex-1 truncate font-medium">{file.name}</span>
           <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
             const draft = await createLayoutDraft(file);
-            navigate({ page: "layout", draftId: draft.id });
+            onNavigate({ page: "layout", draftId: draft.id });
           })}>抽取版式</Button>
           {projectId !== undefined && (
             <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
               const revision = await uploadRevision(projectId, file);
               announceWrites([]);
-              navigate({ page: "review", revision: revision.number });
+              onNavigate({ page: "review", revision: revision.number });
             })}>回传复审</Button>
           )}
           <Button size="sm" variant="outline" disabled={acting || disabled} onClick={() => {
@@ -232,7 +233,7 @@ export function Composer({
           </Button>
         </div>
       ))}
-      <InputGroup className="rounded-xl bg-background shadow-xs">
+      <InputGroup className="rounded-lg bg-background">
         {header && (
           <InputGroupAddon align="block-start" className="flex-wrap gap-1.5">
             {focusOn && (
@@ -291,7 +292,7 @@ export function Composer({
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
               aria-labelledby={undefined} onKeyDown={onKeyDown} />
           </MentionInput>
-          <MentionContent className="max-h-72 w-80 overflow-y-auto">
+          <MentionContent className="max-h-72 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
             {items.map((item) => (
               <MentionItem key={item.value} value={item.value} label={item.label}>
                 <code className="font-mono text-xs">{item.label}</code>
@@ -323,12 +324,14 @@ export function Composer({
               </InputGroupButton>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-36">
+              <DropdownMenuGroup>
               {MODES.map(({ mode: m, icon: C }) => (
                 <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
                   <C />{modeLabels[m]}
                   {m === mode && <Check className="ml-auto" />}
                 </DropdownMenuItem>
               ))}
+              </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
           <DropdownMenu>

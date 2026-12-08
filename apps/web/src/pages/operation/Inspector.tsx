@@ -1,7 +1,3 @@
-import { X } from "lucide-react";
-import type { ReactNode } from "react";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
@@ -13,7 +9,7 @@ import { FindingList } from "../../components/FindingList";
 import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { StateBadge } from "../../components/StateBadge";
-import { fixtureUrl } from "../../data/fixtures";
+import { PanelComparison } from "./PanelComparison";
 import { emuToMm } from "../../lib/emu";
 import { findingsFor } from "../../lib/fieldRef";
 import {
@@ -34,8 +30,6 @@ import { cellFor, roundsLabel, type DraftCell } from "./drafts";
 import { protectionNeedsDecision } from "./protection";
 
 type Inspected = { title: string; rows: FieldRow[]; sources: Source[] | null };
-
-export const inspectorClass = "grid content-start gap-5 p-4";
 
 function rectMm(rect: Rect): string {
   return `${emuToMm(rect.x)}, ${emuToMm(rect.y)} · ${emuToMm(rect.cx)} × ${emuToMm(rect.cy)} mm`;
@@ -188,11 +182,11 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
-function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
+function ChangeList({ cells, onPick, assetUrl }: {
   cells: DraftCell[]; onPick?: (target: FieldRef) => void; assetUrl?: (path: string) => string;
 }) {
   return (
-    <ul className="flex flex-col gap-2">
+    <ul className="divide-y">
       {cells.map((cell, index) => {
         const body = (
           <>
@@ -206,24 +200,14 @@ function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
           </>
         );
         return (
-          <li key={index} className="flex flex-col gap-2 rounded-lg border bg-card px-3 py-2.5">
+          <li key={index} className="flex min-w-0 flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
             {onPick ? (
               <button type="button" className="group/change flex w-full cursor-pointer flex-col gap-1 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
                 onClick={() => onPick(cell.target)}>{body}</button>
             ) : (
               <div className="flex flex-col gap-1">{body}</div>
             )}
-            {cell.target.kind === "panel" && <div className="grid grid-cols-2 gap-2">
-              {([{ name: "原图", path: cell.before }, { name: "草稿图", path: cell.after }]).map(({ name, path }) => (
-                <figure key={name} className="flex min-w-0 flex-col gap-1">
-                  <figcaption className="text-xs text-muted-foreground">{name}</figcaption>
-                  <div className="grid h-20 place-items-center rounded-md border bg-muted/30">
-                    {path ? <img src={assetUrl(path)} alt={name} loading="lazy" className="size-full min-h-0 object-contain" />
-                      : <span className="text-xs text-muted-foreground">无图</span>}
-                  </div>
-                </figure>
-              ))}
-            </div>}
+            {cell.target.kind === "panel" && <PanelComparison before={cell.before} after={cell.after} assetUrl={assetUrl} />}
             <SourceList sources={cell.sources} />
           </li>
         );
@@ -272,43 +256,21 @@ type InspectorProps = {
   project: Project;
   library: CompanyLibrary | null;
   findings: Finding[];
-  selected: FieldRef | null;
+  selected: FieldRef;
   isIngested?: boolean;
-  onSelect: (ref: FieldRef | null) => void;
   /** 本页 Agent 草稿。 */
   cells: DraftCell[];
   assetUrl?: (path: string) => string;
-  /** 在线项目的修改建议。 */
-  proposals?: ReactNode;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals, assetUrl }: InspectorProps) {
-  const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
-  if (!selected || !inspected) {
-    return (
-      <div className={inspectorClass}>
-        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} assetUrl={assetUrl} />}
-        {proposals}
-        <FindingSection findings={findings} onSelect={onSelect} />
-        <PageSection page={page} cells={cells} />
-      </div>
-    );
-  }
+export function Inspector({ page, project, library, findings, selected, isIngested = false, cells, assetUrl }: InspectorProps) {
+  const inspected = inspect(selected, page, project, library, isIngested);
+  if (!inspected) return <div className="p-4"><PageSection page={page} cells={cells} /></div>;
   const hits = findingsFor(selected, findings);
   const change = cellFor(cells, selected);
   return (
-    <div className={inspectorClass}>
-      <header className="flex items-center justify-between gap-2">
-        <h2 className="text-base font-semibold wrap-anywhere">{inspected.title}</h2>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button type="button" variant="ghost" size="icon-sm" aria-label="取消选择" onClick={() => onSelect(null)}>
-              <X />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>取消选择</TooltipContent>
-        </Tooltip>
-      </header>
+    <div className="grid content-start gap-4 p-4">
+      <h3 className="text-sm font-semibold wrap-anywhere">{inspected.title}</h3>
       <FieldList rows={inspected.rows} />
       {change && (
         <Section title="Agent 改动">

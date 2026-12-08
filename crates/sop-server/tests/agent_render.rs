@@ -166,8 +166,9 @@ fn solidcraft_stdio_peer() -> Result {
 struct Studio {
     app: Router,
     token: String,
-    mcp: String,
+    conversation: String,
     turn: String,
+    exe: PathBuf,
     dir: TempDir,
 }
 
@@ -239,16 +240,27 @@ impl Studio {
         let mut library = store.library()?;
         library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
         store.put_library(&library)?;
-        let state = AppState::new(store, None, Some(exe))?;
+        drop(store);
+        Self::open(dir, exe, None)
+    }
+
+    fn open(dir: TempDir, exe: PathBuf, conversation: Option<String>) -> Result<Self> {
+        let data = dir.path().join("studio");
+        let state = AppState::new(Store::open(&data)?, None, Some(exe.clone()))?;
         let mut side = Store::open(&data)?;
         let model = ModelRef {
             provider_id: "test".into(),
             model: "test-agent".into(),
         };
         let mode = ChatMode::Dispatch;
-        let chat = side.create_conversation("工序配图", Some(PROJECT), mode, model.clone())?;
+        let conversation = if let Some(id) = conversation {
+            id
+        } else {
+            side.create_conversation("工序配图", Some(PROJECT), mode, model.clone())?
+                .id
+        };
         let turn = side.start_turn(
-            &chat.id,
+            &conversation,
             UserMessage {
                 text: INTENT.into(),
                 mentions: vec![],
@@ -258,14 +270,27 @@ impl Studio {
             mode,
             model,
         )?;
-        let token = state.open_seat(&chat.id, "main", SeatRole::Main)?;
+        let token = state.open_seat(&conversation, "main", SeatRole::Main)?;
         Ok(Self {
             app: state.router(),
             token,
-            mcp: format!("/mcp/{}/main", chat.id),
+            conversation,
             turn: turn.id,
+            exe,
             dir,
         })
+    }
+
+    fn reopen(self) -> Result<Self> {
+        let Self {
+            app,
+            conversation,
+            exe,
+            dir,
+            ..
+        } = self;
+        drop(app);
+        Self::open(dir, exe, Some(conversation))
     }
 
     async fn request(
@@ -321,7 +346,12 @@ impl Studio {
     async fn tool(&self, name: &str, arguments: Value, ok: bool) -> Result<Value> {
         let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
         let (status, bytes) = self
-            .request(Method::POST, &self.mcp, Some(&call), true)
+            .request(
+                Method::POST,
+                &format!("/mcp/{}/main", self.conversation),
+                Some(&call),
+                true,
+            )
             .await?;
         assert_eq!(status, StatusCode::OK);
         let response: Value = serde_json::from_slice(&bytes)?;
@@ -369,6 +399,13 @@ impl Studio {
     async fn targets(&self, page: &str) -> Result<Value> {
         self.tool("render_targets", json!({"pageId":page}), true)
             .await
+    }
+
+    async fn download(&self, revision: &Value) -> Result<Vec<u8>> {
+        let path = &format!("/api/projects/{PROJECT}/revisions/{revision}/file");
+        let (status, workbook) = self.request(Method::GET, path, None, false).await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        Ok(workbook)
     }
 }
 
@@ -439,6 +476,16 @@ async fn engineer_edit_while_rendering_does_not_publish_an_outdated_view() -> Re
         refused.as_str().unwrap_or_default().contains("出图"),
         "{refused}"
     );
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(String::from_utf8_lossy(&body).contains("出图"));
     studio.recipe(TARGET, 1).await?;
     let human_edit = studio.api(&format!("pages/{TARGET}"), None).await?;
     fs::remove_file(hold)?;
@@ -473,7 +520,29 @@ async fn engineer_edit_while_rendering_does_not_publish_an_outdated_view() -> Re
 
 #[tokio::test]
 async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
-    check_workflow(Studio::new(None, true)?, &["2/6", "3/6"], false).await
+    check_workflow(
+        Studio::new(None, true)?,
+        &["2/6", "3/6"],
+        false,
+        DraftEnd::Revert,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn reopened_studio_accepts_the_panel_without_rewriting_the_draft_revision() -> Result {
+    check_workflow(
+        Studio::new(None, true)?,
+        &["2/6", "3/6"],
+        false,
+        DraftEnd::ConfirmAfterRestart,
+    )
+    .await
+}
+
+enum DraftEnd {
+    Revert,
+    ConfirmAfterRestart,
 }
 
 /// v0.53.0 上游 tests/step-conformance/cylinder_twice.step；不读取任意生产模型。
@@ -492,11 +561,12 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
         Studio::new(Some((&exe, &step)), true)?,
         &["2/4", "2/5"],
         true,
+        DraftEnd::ConfirmAfterRestart,
     )
     .await
 }
 
-async fn check_workflow(studio: Studio, paths: &[&str], native: bool) -> Result {
+async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: DraftEnd) -> Result {
     studio.recipe(TARGET, 2).await?;
     studio.recipe(OTHER, 0).await?;
     let original = studio.api(&format!("pages/{TARGET}"), None).await?;
@@ -633,16 +703,8 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool) -> Result 
 
     let rev = studio.api("generate", Some(&json!({}))).await?;
     let n = rev["number"].as_u64().ok_or("revision")?;
-    let (status, xlsx) = studio
-        .request(
-            Method::GET,
-            &format!("/api/projects/{PROJECT}/revisions/{n}/file"),
-            None,
-            false,
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_workbook(&xlsx, &image, slot)?;
+    let xlsx = studio.download(&rev["number"]).await?;
+    assert_workbook(&xlsx, &image, slot, true)?;
     let review = studio
         .tool("review", json!({"operationId":TARGET}), true)
         .await?;
@@ -680,6 +742,10 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool) -> Result 
         String::from_utf8_lossy(&body)
     );
 
+    if matches!(end, DraftEnd::ConfirmAfterRestart) {
+        return confirm_after_restart(studio, &rev, &xlsx, &image, slot).await;
+    }
+
     let reverted = studio
         .api(
             &format!("pages/{TARGET}/drafts/revert"),
@@ -707,15 +773,91 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool) -> Result 
             .any(|v| v["id"] == PANEL)
     );
     // 旧修订不可变：撤回页面草稿不改动工程师已经下载的 XLSX。
-    let (_, preserved) = studio
+    assert_eq!(studio.download(&rev["number"]).await?, xlsx);
+    Ok(())
+}
+
+async fn confirm_after_restart(
+    studio: Studio,
+    preview: &Value,
+    preview_bytes: &[u8],
+    image: &[u8],
+    slot: &Value,
+) -> Result {
+    let drafts_path = format!("pages/{TARGET}/drafts");
+    let pending = studio.api(&drafts_path, None).await?;
+    let comment = studio
+        .api(
+            "comments",
+            Some(&json!({
+                "pageId": TARGET, "target": {"kind":"slot","slot":SLOT},
+                "text": "核对现场作业面后再放行", "by": "测试工程师",
+            })),
+        )
+        .await?;
+    let comment_id = comment["id"].as_str().ok_or("comment id")?;
+    let previous_turn = studio.turn.clone();
+    let studio = studio.reopen()?;
+    assert_ne!(studio.turn, previous_turn);
+    assert_eq!(studio.api(&drafts_path, None).await?, pending);
+    let confirmed = studio
+        .api(
+            &format!("{drafts_path}/confirm"),
+            Some(&json!({"by":"测试工程师"})),
+        )
+        .await?;
+    assert_eq!(confirmed[0]["id"], pending[0]["id"]);
+    assert_eq!(confirmed[0]["after"], pending[0]["after"]);
+    assert_eq!(confirmed[0]["turnId"], previous_turn);
+    assert_eq!(confirmed[0]["state"]["kind"], "confirmed");
+    assert_eq!(confirmed[0]["state"]["by"], "测试工程师");
+    assert_eq!(studio.api(&drafts_path, None).await?, json!([]));
+    let before = studio.tool("review", json!({}), true).await?;
+    assert_eq!(before["revision"], preview["number"]);
+    assert_eq!(before["gate"], "draft");
+    assert_eq!(before["current"], false);
+
+    let accepted = studio.api("generate", Some(&json!({}))).await?;
+    assert_eq!(
+        accepted["number"].as_u64(),
+        preview["number"].as_u64().map(|n| n + 1)
+    );
+    assert_eq!(accepted["parent"], preview["number"]);
+    assert_ne!(accepted["file"]["sha256"], preview["file"]["sha256"]);
+    let accepted_bytes = studio.download(&accepted["number"]).await?;
+    assert_workbook(&accepted_bytes, image, slot, false)?;
+    assert_eq!(studio.download(&preview["number"]).await?, preview_bytes);
+
+    // 相同内容再次出表不建新修订，仍然保留独立的人工复核门禁。
+    let repeat = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(repeat["revision"], accepted["number"]);
+    assert_eq!(repeat["verdict"], "pass", "{repeat}");
+    assert_eq!(repeat["gate"], "openComments", "{repeat}");
+    let sign = json!({"sha256":accepted["file"]["sha256"],"name":"测试工程师","role":"drafter"});
+    let sign_path = format!("revisions/{}/sign", accepted["number"]);
+    let (status, body) = studio
         .request(
-            Method::GET,
-            &format!("/api/projects/{PROJECT}/revisions/{n}/file"),
-            None,
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/{sign_path}"),
+            Some(&sign),
             false,
         )
         .await?;
-    assert_eq!(preserved, xlsx);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(String::from_utf8_lossy(&body).contains("未解决的评论"));
+
+    let settled = studio
+        .api(
+            &format!("comments/{comment_id}/resolve"),
+            Some(&json!({"by":"测试工程师"})),
+        )
+        .await?;
+    assert_eq!(settled["state"], "resolved");
+    let signature = studio.api(&sign_path, Some(&sign)).await?;
+    assert_eq!(signature["revision"], accepted["number"]);
+    assert_eq!(signature["sha256"], accepted["file"]["sha256"]);
+    assert_eq!(studio.download(&accepted["number"]).await?, accepted_bytes);
+    assert_eq!(studio.download(&preview["number"]).await?, preview_bytes);
     Ok(())
 }
 
@@ -742,15 +884,16 @@ fn assert_kernel_trace(file: &Path) -> Result {
     Ok(())
 }
 
-fn assert_workbook(xlsx: &[u8], png: &[u8], slot: &Value) -> Result {
+fn assert_workbook(xlsx: &[u8], png: &[u8], slot: &Value, draft: bool) -> Result {
     let view = BookView::open(xlsx)?;
     assert_eq!(view.sheet_names(), [OTHER, TARGET]);
     let target = view.sheet(TARGET)?;
-    assert!(
+    assert_eq!(
         target
             .text("I2")?
             .ok_or("操作名称")?
-            .starts_with(DRAFT_LABEL)
+            .starts_with(DRAFT_LABEL),
+        draft,
     );
     assert_eq!(target.text("B28")?.as_deref(), Some("PART-1"));
     let other = view.sheet(OTHER)?;

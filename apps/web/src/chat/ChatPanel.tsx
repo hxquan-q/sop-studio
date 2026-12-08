@@ -1,22 +1,24 @@
-import { ArrowRight, FolderKanban, FolderOpen, Layers, PanelRight, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Kbd } from "@/components/ui/kbd";
 import {
   MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerProvider, MessageScrollerViewport,
 } from "@/components/ui/message-scroller";
-import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../lib/api";
 import { createConversation, deleteConversation, listConversations, sendMessage, stopTurn, updateConversation } from "../lib/chat";
-import { navigate } from "../lib/route";
+import type { Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { Conversation } from "../model/Conversation";
+import type { FolderState } from "../model/FolderState";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
+import { ChatStarters } from "./ChatStarters";
 import { Composer } from "./Composer";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
@@ -26,27 +28,21 @@ import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
-const EXTRACT_STARTER = "从成品 SOP 抽取版式";
-const BLANK_STARTERS = ["用 STEP、BOM 和工艺路线建项目", EXTRACT_STARTER];
-const PROJECT_STARTERS = ["起草工序分料、正文与白模细节配图", "生成新修订并执行独立复审", EXTRACT_STARTER];
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
-export function ChatPanel({
-  ws, focus, currentOperation, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
-}: {
+export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate }: {
   ws?: Workspace;
+  folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
-  currentOperation?: string;
+  currentPage?: string;
   settings: SettingsState;
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
-  onOpenCanvasView?: (view: "project" | "operation" | "review") => void;
-  canvasOpen: boolean;
-  onToggleCanvas: () => void;
+  visible: boolean;
+  onNavigate: (route: Route) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
-  const { open: sidebarOpen, isMobile } = useSidebar();
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
   const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
@@ -120,15 +116,16 @@ export function ChatPanel({
   }, [session]);
 
   useEffect(() => {
+    if (!visible || !enabled) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+      if (!e.defaultPrevented && !e.isComposing && !e.repeat && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         newChat();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [newChat]);
+  }, [enabled, newChat, visible]);
 
   /** 第一次发消息或上传文件时才建对话，同时触发的几次共用一个。 */
   function ensure() {
@@ -172,7 +169,7 @@ export function ChatPanel({
   const groups = groupByProject(conversations.list, projectNames);
 
   const ctx: ThreadContext = {
-    ws, cid, state, turns: view?.turns ?? [], currentOperation, run,
+    ws, cid, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
     resend: (message) => void send(message, false),
     editPlan: () => input.current?.focus(),
   };
@@ -218,43 +215,17 @@ export function ChatPanel({
   } else if (!state.items.length && !usable) {
     body = (
       <Notice icon={<Plug />} title="先添加模型服务">
-        <Button size="sm" onClick={() => navigate({ page: "settings" })}>去设置</Button>
+        <Button size="sm" onClick={() => onNavigate({ page: "settings" })}>去设置</Button>
       </Notice>
     );
   } else if (!state.items.length) {
     body = (
       <Centered>
-        <div className="flex w-full max-w-xl flex-col gap-6 px-4">
-          <div className="flex flex-col items-center gap-3">
-            <span className="flex size-10 items-center justify-center rounded-xl bg-primary-soft text-primary">
-              <Layers className="size-5" />
-            </span>
-            <h2 className="text-base font-semibold">SOP Studio</h2>
-            {ws && (
-              <Button size="sm" variant="outline" className="max-w-full" onClick={() => onOpenCanvasView?.("project")}>
-                <FolderKanban />
-                <span className="truncate">{ws.project.name}</span>
-                <code className="font-mono text-xs text-muted-foreground">{ws.project.model}</code>
-              </Button>
-            )}
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {(ws ? PROJECT_STARTERS : BLANK_STARTERS).map((text) => (
-              <button type="button" key={text} onClick={() => {
-                if (text === EXTRACT_STARTER) {
-                  pick.current?.();
-                  return;
-                }
-                setDraft(text);
-                input.current?.focus();
-              }}
-                className="group/starter flex items-center gap-2 rounded-lg border bg-card px-3 py-2.5 text-left text-sm transition-colors outline-none hover:border-primary/40 hover:bg-primary-soft/50 focus-visible:ring-3 focus-visible:ring-ring/50 sm:[&:last-child:nth-child(odd)]:col-span-2">
-                <span className="min-w-0 flex-1">{text}</span>
-                <ArrowRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/starter:translate-x-0.5" />
-              </button>
-            ))}
-          </div>
-        </div>
+        <ChatStarters workspace={owner && owner !== ws?.projectId ? undefined : ws} folder={folder} focus={focus} draft={draft}
+          onNavigate={onNavigate} onPickWorkbook={() => pick.current?.()} onFill={(prompt) => {
+            setDraft((previous) => previous || prompt);
+            input.current?.focus();
+          }} />
       </Centered>
     );
   } else {
@@ -262,7 +233,7 @@ export function ChatPanel({
       <MessageScrollerProvider autoScroll>
         <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport aria-label="对话记录">
-            <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-5 px-4 pt-6 pb-10">
+            <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-3 pt-4 pb-7 @min-[28rem]/agent:px-4">
               <Thread ctx={ctx} />
             </MessageScrollerContent>
           </MessageScrollerViewport>
@@ -273,12 +244,14 @@ export function ChatPanel({
   }
 
   return (
-    <section aria-label="对话" className="flex h-full w-full min-w-0 flex-col bg-background">
-      <header className="flex h-12 shrink-0 items-center gap-1 border-b px-3">
-        {(!sidebarOpen || isMobile) && <SidebarTrigger aria-label="展开侧栏" className="text-muted-foreground" />}
-        <h1 className="min-w-0 truncate px-1 text-sm font-medium">{cid ? view?.conversation.title ?? "对话" : "新对话"}</h1>
-        {state.running && <span aria-label="运行中" role="img" className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />}
-        <div className="ml-auto flex items-center gap-0.5">
+    <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
+      <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
+        <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+        <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
+          {cid ? view?.conversation.title ?? "Agent" : "Agent"}
+        </h2>
+        {state.running && <Badge variant="outline" className="bg-primary-soft text-primary">运行中</Badge>}
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
@@ -288,33 +261,26 @@ export function ChatPanel({
                 }).catch((e: unknown) => setActionError(errorText(e)));
               }} />
           )}
-          <Tooltip>
+          {enabled && <Tooltip>
             <TooltipTrigger asChild>
               <Button size="icon-sm" variant="ghost" aria-label="新对话" onClick={newChat}><SquarePen /></Button>
             </TooltipTrigger>
             <TooltipContent>新对话 <Kbd>Ctrl N</Kbd></TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button size="icon-sm" variant={canvasOpen ? "secondary" : "ghost"} aria-label="画布" aria-pressed={canvasOpen}
-                onClick={onToggleCanvas}>
-                <PanelRight />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>画布 <Kbd>Ctrl L</Kbd></TooltipContent>
-          </Tooltip>
+          </Tooltip>}
         </div>
       </header>
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
       {enabled && (
-        <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
+        <div className="shrink-0 border-t bg-card px-3 py-2.5 @min-[28rem]/agent:px-4">
+          <div className="mx-auto w-full max-w-3xl">
           <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
             running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
-            ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
+            ledger={<Ledger tasks={state.tasks} cid={cid} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={() => {
               if (cid) void run(() => stopTurn(cid));
             }} run={run} />
+          </div>
         </div>
       )}
     </section>

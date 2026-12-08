@@ -1,313 +1,57 @@
-import { FileSearch, FileSpreadsheet, FolderOpen, Maximize2, Minimize2, Upload, X } from "lucide-react";
+import { FileSearch, FileSpreadsheet, FolderOpen, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
-import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Toaster } from "@/components/ui/sonner";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useIsMobile, useIsNarrow } from "@/hooks/use-mobile";
-import { ChatPanel } from "./chat/ChatPanel";
-import type { Workspace } from "./chat/labels";
-import { useChatSettings } from "./chat/useChatSettings";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, routeHref, useRoute, type Route } from "./lib/route";
+import { navigate, routeHref, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
-import type { FolderState } from "./model/FolderState";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
 import type { Revision } from "./model/Revision";
-import { LayoutPage } from "./pages/layout/LayoutPage";
 import { ProjectPage } from "./pages/ProjectPage";
-import { OperationPage, shownOperation } from "./pages/operation/OperationPage";
+import { OperationPage } from "./pages/operation/OperationPage";
 import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
 import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
-import { SettingsPage } from "./pages/settings/SettingsPage";
 import { FolderDialog } from "./shell/FolderDialog";
 import { ProjectInfoDialog } from "./shell/ProjectInfoDialog";
-import { ProjectSidebar } from "./shell/ProjectSidebar";
+import { CanvasFrame, isCanvasRoute, useCanvasNav } from "./shell/CanvasFrame";
+import { WorkbenchShell, type WorkbenchProject } from "./shell/WorkbenchShell";
+import { prepareProjectWorkspace } from "./shell/workbenchLayout";
 import { useFolder } from "./shell/useFolder";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
-const CANVAS_OPEN_KEY = "sop-studio.canvas-open";
-const RAIL_OPEN_KEY = "sop-studio.rail-open";
-
-type CanvasView = "project" | "operation" | "review";
-
-/** 在线模式的主工作台用到的项目数据和操作；Demo 不传。 */
-type ChatSlot = {
-  workspace?: Workspace;
-  projects?: readonly Project[];
-  revisions?: readonly Revision[];
-  currentProjectId?: string;
-  folder?: FolderState;
-  onSelectProject?: (projectId: string) => void;
-  onOpenFolder: () => void;
-  onEditProject?: () => void;
-  onOpenProject: (projectId: string) => void;
-};
-
 type ShellProps = {
   project?: Project;
   actions?: ReactNode;
-  chat?: ChatSlot;
+  chat?: WorkbenchProject;
   children: (route: Route) => ReactNode;
 };
 
-function Shell(props: ShellProps) {
-  return props.chat ? <Workbench {...props} chat={props.chat} /> : <DemoShell {...props} />;
+function Shell({ project, actions, chat, children }: ShellProps) {
+  return chat
+    ? <WorkbenchShell project={project} chat={chat}>{children}</WorkbenchShell>
+    : <DemoShell project={project} actions={actions}>{children}</DemoShell>;
 }
 
-/** 记住最近打开的工序和修订，切页签时回到它们。 */
-function useCanvasNav() {
-  const route = useRoute();
-  const lastOperation = useRef<Extract<Route, { page: "operation" }> | undefined>(undefined);
-  const lastRevision = useRef<number | undefined>(undefined);
-  useEffect(() => {
-    if (route.page === "operation") lastOperation.current = route;
-    if (route.page === "review" && route.revision !== undefined) lastRevision.current = route.revision;
-  }, [route]);
-  const go = (page: string) => navigate(page === "operation"
-    ? lastOperation.current ?? { page }
-    : page === "review"
-      ? { page, revision: lastRevision.current }
-      : { page: "project" });
-  return { route, go };
-}
-
-function CanvasTabs() {
+function DemoShell({ project, actions, children }: Omit<ShellProps, "chat">) {
+  const { route, visit } = useCanvasNav();
   return (
-    <TabsList variant="line" aria-label="SOP 工作区" className="gap-0 sm:gap-1">
-      <TabsTrigger value="project">资料</TabsTrigger>
-      <TabsTrigger value="operation">工序</TabsTrigger>
-      <TabsTrigger value="review">生成与复审</TabsTrigger>
-    </TabsList>
+    <div className="h-svh min-h-0 overflow-hidden">
+      <CanvasFrame route={route} tabbed={Boolean(project) && isCanvasRoute(route)}
+        onView={visit} title={project?.name ?? "SOP Studio"} accessory={actions}>
+        {children(route)}
+      </CanvasFrame>
+    </div>
   );
-}
-
-function IconAction({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button size="icon-sm" variant="ghost" aria-label={label} onClick={onClick}>{children}</Button>
-      </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
-/** 主工作台：左侧项目栏，中间对话，右侧可收起、可放大的画布。 */
-function Workbench({ project, actions, chat, children }: ShellProps & { chat: ChatSlot }) {
-  const { route, go } = useCanvasNav();
-  const settings = useChatSettings();
-  const isMobile = useIsMobile();
-  const compact = useIsNarrow(1024);
-  const [canvasOpen, setCanvasOpen] = useState(() => localStorage.getItem(CANVAS_OPEN_KEY) !== "0" || route.page !== "project");
-  const [railOpen, setRailOpen] = useState(() => localStorage.getItem(RAIL_OPEN_KEY) !== "0");
-  const [canvasMax, setCanvasMax] = useState(false);
-  const chatPanel = usePanelRef();
-  const onSettings = route.page === "settings";
-  const layoutDraft = route.page === "layout" ? route.draftId : undefined;
-  const pinned = onSettings || layoutDraft !== undefined;
-  const showCanvas = canvasOpen || pinned;
-  const hasTabs = Boolean(project) && !pinned;
-  const layout = useDefaultLayout({ id: "sop-workbench", panelIds: showCanvas ? ["chat", "canvas"] : ["chat"], storage: localStorage });
-  // 编审页正开着的工序，作为发消息时 Agent 的焦点。
-  const ws = chat.workspace;
-  const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
-
-  useEffect(() => {
-    localStorage.setItem(CANVAS_OPEN_KEY, canvasOpen ? "1" : "0");
-  }, [canvasOpen]);
-
-  useEffect(() => {
-    localStorage.setItem(RAIL_OPEN_KEY, railOpen ? "1" : "0");
-  }, [railOpen]);
-
-  // 点击对话里的改稿卡片或外链跳到具体工序/签审/设置/版式时，自动展开右侧画布。
-  const prevRoute = useRef(route);
-  useEffect(() => {
-    const prev = prevRoute.current;
-    prevRoute.current = route;
-    const changed = prev.page !== route.page
-      || (route.page === "operation" && prev.page === "operation" && (prev.operationId !== route.operationId || prev.pageId !== route.pageId))
-      || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision)
-      || (route.page === "layout" && prev.page === "layout" && prev.draftId !== route.draftId);
-    if (changed && route.page !== "project") setCanvasOpen(true);
-  }, [route]);
-
-  const closeCanvas = useCallback(() => {
-    if (pinned) navigate({ page: "project" });
-    setCanvasOpen(false);
-    setCanvasMax(false);
-  }, [pinned]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
-        e.preventDefault();
-        if (showCanvas) closeCanvas();
-        else setCanvasOpen(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [closeCanvas, showCanvas]);
-
-  useEffect(() => {
-    const panel = chatPanel.current;
-    if (!panel || !showCanvas) return;
-    if (canvasMax) panel.collapse();
-    else panel.expand();
-  }, [canvasMax, chatPanel, showCanvas]);
-
-  const openView = (view: CanvasView) => {
-    go(view);
-    setCanvasOpen(true);
-  };
-
-  const names = new Map((chat.projects ?? []).map((p) => [p.id, p.name]));
-  if (ws) names.set(ws.projectId, ws.project.name);
-
-  const conversation = (
-    <ChatPanel
-      ws={ws}
-      focus={shown ? { kind: "operation", operationId: shown } : undefined}
-      currentOperation={shown}
-      settings={settings}
-      projectNames={names}
-      onOpenProject={(id) => {
-        chat.onOpenProject(id);
-        setCanvasOpen(true);
-      }}
-      onOpenCanvasView={openView}
-      canvasOpen={showCanvas}
-      onToggleCanvas={() => (showCanvas ? closeCanvas() : setCanvasOpen(true))}
-    />
-  );
-
-  const canvasBody = (
-    <>
-      <header className="flex h-12 shrink-0 items-center gap-1.5 border-b bg-background px-2 sm:gap-2 sm:px-3">
-        {(isMobile || !railOpen) && <SidebarTrigger aria-label="展开侧栏" className="shrink-0 text-muted-foreground" />}
-        {onSettings ? (
-          <h2 className="text-sm font-medium">模型与设置</h2>
-        ) : layoutDraft !== undefined ? (
-          <h2 className="text-sm font-medium">版式</h2>
-        ) : hasTabs ? (
-          <CanvasTabs />
-        ) : (
-          <h2 className="text-sm font-medium">工作区</h2>
-        )}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          {!pinned && actions}
-          {!compact && (
-            <IconAction label={canvasMax ? "还原画布" : "放大画布"} onClick={() => setCanvasMax((max) => !max)}>
-              {canvasMax ? <Minimize2 /> : <Maximize2 />}
-            </IconAction>
-          )}
-          <IconAction label="收起画布" onClick={closeCanvas}><X /></IconAction>
-        </div>
-      </header>
-      <main className="@container/canvas min-h-0 flex-1 overflow-auto">
-        {onSettings ? <SettingsPage /> : layoutDraft !== undefined ? <LayoutPage key={layoutDraft} draftId={layoutDraft} />
-          : hasTabs ? <TabsContent value={route.page} className="h-full min-h-0">{children(route)}</TabsContent> : children(route)}
-      </main>
-    </>
-  );
-  const canvas = (
-    <section aria-label="产物画布" className="flex h-full w-full min-w-0 flex-col bg-canvas">
-      {hasTabs
-        ? <Tabs value={route.page} onValueChange={go} activationMode="manual" className="h-full min-h-0 gap-0">{canvasBody}</Tabs>
-        : canvasBody}
-    </section>
-  );
-
-  return (
-    <SidebarProvider open={railOpen} onOpenChange={setRailOpen} className="h-svh min-h-0 overflow-hidden">
-      <ProjectSidebar
-        ws={ws}
-        project={project}
-        projects={chat.projects}
-        currentProjectId={chat.currentProjectId}
-        onSelectProject={(id) => {
-          chat.onSelectProject?.(id);
-          setCanvasOpen(true);
-        }}
-        onOpenFolder={chat.onOpenFolder}
-        onEditProject={chat.onEditProject}
-        folder={chat.folder}
-        onSources={() => openView("project")}
-        sourcesActive={showCanvas && route.page === "project"}
-        currentOperation={shown}
-        onSelectOperation={(operationId) => { navigate({ page: "operation", operationId }); setCanvasOpen(true); }}
-        revisions={chat.revisions}
-        currentRevision={route.page === "review" ? route.revision : undefined}
-        onSelectRevision={(revision) => { navigate({ page: "review", revision }); setCanvasOpen(true); }}
-        settings={settings}
-        settingsActive={onSettings}
-        onSettings={() => onSettings ? openView("project") : navigate({ page: "settings" })}
-      />
-      <div className="flex min-w-0 flex-1">
-        {compact ? (
-          <>
-            <div className="h-full min-w-0 flex-1" hidden={showCanvas}>{conversation}</div>
-            {showCanvas && canvas}
-          </>
-        ) : (
-          <ResizablePanelGroup orientation="horizontal" defaultLayout={layout.defaultLayout} onLayoutChanged={layout.onLayoutChanged}>
-            <ResizablePanel id="chat" panelRef={chatPanel} minSize="280px" collapsible collapsedSize={0}
-              onResize={(size) => setCanvasMax(showCanvas && size.inPixels === 0)}>
-              {conversation}
-            </ResizablePanel>
-            {showCanvas && (
-              <>
-                <ResizableHandle aria-label="调整对话和画布宽度" />
-                <ResizablePanel id="canvas" minSize="420px" defaultSize="62%">{canvas}</ResizablePanel>
-              </>
-            )}
-          </ResizablePanelGroup>
-        )}
-      </div>
-    </SidebarProvider>
-  );
-}
-
-/** 演示模式：只读夹具，没有对话。 */
-function DemoShell({ project, actions, children }: ShellProps) {
-  const { route, go } = useCanvasNav();
-  const tabbed = Boolean(project) && (route.page === "project" || route.page === "operation" || route.page === "review");
-  const frame = (
-    <>
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b bg-background px-2 sm:gap-4 sm:px-4">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate text-sm font-semibold">{project?.name ?? "SOP Studio"}</span>
-          {project && (
-            <span className="truncate font-mono text-xs text-muted-foreground">
-              {[project.model, project.revision].filter(Boolean).join(" · ")}
-            </span>
-          )}
-        </div>
-        {tabbed && <CanvasTabs />}
-        <div className="ml-auto flex items-center gap-2">{actions}</div>
-      </header>
-      <main className="@container/canvas min-h-0 flex-1 overflow-auto">
-        {tabbed ? <TabsContent value={route.page} className="h-full min-h-0">{children(route)}</TabsContent> : children(route)}
-      </main>
-    </>
-  );
-  return tabbed
-    ? <Tabs value={route.page} onValueChange={go} activationMode="manual" className="h-svh gap-0 bg-canvas">{frame}</Tabs>
-    : <div className="flex h-svh flex-col bg-canvas">{frame}</div>;
 }
 
 function Loading() {
@@ -390,7 +134,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const data = result.status === "ready" ? result.data : undefined;
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
-  const workLocked = Boolean(mutation) || Boolean(decision) || render.busy || folder.busy || folder.state?.import.kind === "running";
+  const authoringLocked = Boolean(mutation) || Boolean(decision) || folder.busy || folder.state?.import.kind === "running";
+  const workLocked = authoringLocked || render.busy;
 
   async function generateDraft() {
     setMutation("generate");
@@ -459,7 +204,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
               {route.page === "operation" ? (
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
                   operationId={route.operationId} pageId={route.pageId} assetUrl={assetUrl} render={canRender ? render : undefined}
-                  authoring={ingest ? { ingest, save: updateRecipe, locked: workLocked } : undefined}
+                  authoring={ingest ? { ingest, save: updateRecipe, locked: authoringLocked } : undefined}
                   drafts={{ projectId, refresh }} comments={comments} hideList
                 />
               ) : route.page === "review" ? (
@@ -475,6 +220,13 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                     <BatchConfirmDrafts projectId={projectId} disabled={workLocked} done={retry} />
                   )}
                   notice={<>
+                    {render.pollError ? <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-destructive-soft px-3 py-2">
+                      <p role="alert" className="min-w-0 text-sm wrap-anywhere text-destructive">读不到出图进度：{render.pollError}</p>
+                      <Button type="button" size="sm" variant="outline" onClick={render.resume}>继续查询</Button>
+                    </div> : render.busy && <p role="status" className="flex items-center gap-2 rounded-md bg-primary-soft px-3 py-2 text-sm text-primary">
+                      <Spinner aria-hidden="true" />
+                      {render.job?.state.kind === "running" ? render.job.state.stage : "正在生成工序图…"}
+                    </p>}
                     {workbookError && <p role="alert" className="rounded-md bg-destructive-soft px-3 py-2 text-sm wrap-anywhere text-destructive">{workbookError}</p>}
                     {outputWarning && outputWarning.revision === viewedRevision && (
                       <p role="status" className="rounded-md bg-warning-soft px-3 py-2 text-sm wrap-anywhere text-warning">
@@ -550,7 +302,7 @@ function Live() {
     const url = new URL(window.location.href);
     url.searchParams.set("project", id);
     window.history.replaceState(null, "", url);
-    localStorage.setItem(CANVAS_OPEN_KEY, "1");
+    prepareProjectWorkspace(localStorage);
     setSelected(id);
     navigate({ page: "project" });
   }, []);

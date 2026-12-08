@@ -152,6 +152,8 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 可用 `SOLIDCRAFT_EXE` 指定 CLI 的绝对路径、`SOP_TEST_CYLINDER_TWICE` 指定上面 STEP 的绝对路径，重跑 `cargo test --locked -p sop-server --test agent_render native_repeat_fixture_reaches_downloadable_workbook -- --ignored --exact`。
 
+该集成测试还覆盖服务重启后重新读取待确认配图、工程师确认并生成新修订：新工作簿保留同一张 PNG、移除草稿标识；旧修订字节不变。重复生成相同内容不新增修订。独立的未解决图位评论继续阻止签署。另有进程级回归验证同一项目出图未完成时，网页和 Agent 的生成接口都拒绝提前生成。
+
 这组验证只覆盖小型合成件，不代表任意生产 STEP 的耗时、遮挡和视觉质量。
 
 ## 未测

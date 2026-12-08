@@ -25,7 +25,7 @@
 | 复审、Agent 写入 | `bg-review-soft text-review` |
 | 错误、阻断 | `bg-destructive-soft text-destructive` |
 
-状态徽章统一用 `Badge`，`variant="outline"` 加上表里的色对，不自造颜色。
+工作台中的状态统一用 `WorkbenchStatus`（封装 `Badge variant="outline"`），不在业务页拼颜色。未知、未运行、没有数据都不是「成功」；不要用绿色代替后端结论。
 
 ## 字与密度
 
@@ -40,6 +40,19 @@
 - 纸面和只读表格内部用容器查询（`@container`）按自身宽度调整网格，而不是按视口断点。
 - 不嵌套卡片；卡片里分区用 `Separator` 或 `border-t`。
 - 圆角跟随令牌：控件 `rounded-md`，卡片 `rounded-lg`，徽章用组件默认。
+
+## 工作台组合
+
+页面从 `@/components/workbench` 引入以下组合。它们只安排信息、表面和可访问名称，不发请求、不推算业务状态，也不包装纸张本身。交互仍用项目已有的 shadcn/Radix 控件。
+
+| 组合 | 约定 |
+|---|---|
+| `WorkbenchPageHeader` | 每个可见工作页一个 `h1`。标题说清当前对象，`meta` 放工序号、修订等事实，`actions` 放按钮；一组至多一个默认实心按钮，其余用 `outline` / `ghost`。标题和操作按**面板宽度**换行，不能只看浏览器宽度。 |
+| `WorkbenchSection` | 有名称的 `section`；标题默认 `h2`，需要下一级时用 `headingLevel={3}`。独立分区用 `surface`；已有面板、纸面旁的工具区用 `variant="plain"`，不再套白卡。 |
+| `WorkbenchStatus` | 传可读的状态文字与 `tone`，不依靠色点。普通、当前、完成、待处理、阻断、复审、冲突分别用 `neutral / info / success / warning / danger / review / conflict`。静态徽章不逐条播报。 |
+| `WorkbenchState` | `empty` 是没有内容，`loading` 以 `status` 播报，`error` 以 `alert` 保留错误；可把可行的下一步放进 `actions`。错误不能用「暂无数据」兜底，空态也不要冒充阻断。 |
+
+系统边界：项目栏回答「我在哪个项目」；资料页呈现受控原件和缺项；工序页让人先读该工位的纸面，再查零件、配图或草稿依据；工作簿与签审页明确当前版本以及能执行的人工动作。不要把导出、复审、署名重复放成同等醒目的入口。
 
 ## 组件对照
 

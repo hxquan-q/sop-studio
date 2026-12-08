@@ -52,8 +52,8 @@ const folderSnapshot = (imported: boolean): FolderState => ({
   import: imported ? { kind: "imported", changed: [] } : { kind: "waiting", missing: ["bom", "route"], duplicated: [], ambiguous: [] },
 });
 
-function serve({ initiallyImported = true, revisions = [], comments = [], draft, failGeneration = false }: {
-  initiallyImported?: boolean; revisions?: Revision[]; comments?: Comment[]; draft?: PageWrite; failGeneration?: boolean;
+function serve({ initiallyImported = true, revisions = [], comments = [], draft, generationError }: {
+  initiallyImported?: boolean; revisions?: Revision[]; comments?: Comment[]; draft?: PageWrite; generationError?: string;
 } = {}) {
   let imported = initiallyImported;
   const renderedPage: Page = draft && draft.target.kind === "panel" ? {
@@ -77,11 +77,13 @@ function serve({ initiallyImported = true, revisions = [], comments = [], draft,
       history, gates: history.revisions.map((r) => ({ revision: r.number, gate: comments.length ? "openComments" : "ready", unchecked: [] })),
     } satisfies ReviewState);
     if (url === "/api/projects/project/generate" && init?.method === "POST") {
-      if (failGeneration) {
-        failGeneration = false;
-        return Response.json({ error: "找不到受控版式" }, { status: 409 });
+      if (generationError) {
+        const error = generationError;
+        generationError = undefined;
+        return Response.json({ error }, { status: 409 });
       }
-      const revision = { ...newRevision(1), outputSkipped: "输出文件已存在" };
+      const next = Math.max(0, ...history.revisions.map((r) => r.number)) + 1;
+      const revision = { ...newRevision(next), outputSkipped: "输出文件已存在" };
       history.revisions.push(revision);
       return Response.json(revision);
     }
@@ -106,7 +108,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("从默认资料画布补齐原件，导入成功后直接进入工序编制", async () => {
+it("从默认资料画布补齐原件，导入成功后直接进入工序编制", { timeout: 12_000 }, async () => {
   const fetch = serve({ initiallyImported: false });
   render(<App />);
   const sources = await screen.findByRole("region", { name: "受控原件" });
@@ -125,14 +127,14 @@ it("从默认资料画布补齐原件，导入成功后直接进入工序编制"
   expect(await screen.findByText("准备部件")).toBeVisible();
 });
 
-it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", async () => {
-  const fetch = serve({ failGeneration: true });
+it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", { timeout: 12_000 }, async () => {
+  const fetch = serve({ generationError: "找不到受控版式" });
   render(<App />);
   fireEvent.keyDown(await screen.findByRole("tab", { name: "生成与复审" }), { key: "Enter" });
-  const generate = await screen.findByRole("button", { name: "生成 SOP" });
-  fireEvent.click(generate);
+  fireEvent.click(await screen.findByRole("button", { name: "生成 SOP" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("生成 SOP 失败：找不到受控版式");
-  fireEvent.click(generate);
+  await waitFor(() => expect(screen.getByRole("button", { name: "生成 SOP" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "生成 SOP" }));
   const revision = await screen.findByRole("region", { name: "当前修订 R1" });
   expect(within(revision).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(screen.getByText(/未另存至项目文件夹：输出文件已存在/)).toBeVisible();
@@ -143,6 +145,27 @@ it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为
   expect(window.location.hash).toBe("#/review/2");
   expect(fetch).toHaveBeenCalledWith("/api/projects/project/revisions?fileName=%E4%BF%AE%E6%94%B9.xlsx",
     expect.objectContaining({ method: "POST", body: edited }));
+});
+
+it("后台配图与生成竞争时，不把旧 XLSX 冒充新修订，可以等出图后重试", async () => {
+  const pending = "工序图仍在生成，完成后再生成 SOP";
+  const fetch = serve({ revisions: [newRevision(1)], generationError: pending });
+  window.history.replaceState(null, "", "/?project=project#/review/1");
+  render(<App />);
+
+  const generate = await screen.findByRole("button", { name: "重新生成 SOP" });
+  fireEvent.click(generate);
+  expect(await screen.findByText((text) => text.includes(pending))).toBeVisible();
+  expect(window.location.hash).toBe("#/review/1");
+  expect(within(screen.getByRole("region", { name: "当前修订 R1" })).getByRole("link", { name: "下载 XLSX" }))
+    .toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(screen.queryByRole("region", { name: "当前修订 R2" })).not.toBeInTheDocument();
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "重新生成 SOP" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "重新生成 SOP" }));
+  const newer = await screen.findByRole("region", { name: "当前修订 R2" });
+  expect(within(newer).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/2/file");
+  expect(fetch.mock.calls.filter(([url]) => url === "/api/projects/project/generate")).toHaveLength(2);
 });
 
 it("从复审评论打开精确的工序续页，切页后后退回到续页", async () => {

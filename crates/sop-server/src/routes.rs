@@ -14,7 +14,9 @@ use serde::Deserialize;
 use sop_model::{
     CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
 };
-use sop_store::{FolderCache, ImportReport, ProposalDraft, RecipeUpdate, Store};
+use sop_store::{
+    FolderCache, ImportReport, ProposalDraft, RecipeUpdate, Store, StoreError, Verification,
+};
 
 use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
@@ -308,13 +310,28 @@ async fn generate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Revision>> {
+    let jobs = Arc::clone(&state.renders);
     with_store(&state, move |s| {
-        let rev = s.generate(&id)?;
-        s.verify_waiting(&id, &rev)?;
-        Ok(rev)
+        generate_workbook(s, &jobs, &id).map(|(rev, _)| rev)
     })
     .await
     .map(Json)
+}
+
+/// 界面和 Agent 共用；在存储锁内检查出图状态，避免漏掉尚未挂到页上的图。
+pub(crate) fn generate_workbook(
+    store: &mut Store,
+    jobs: &renders::Jobs,
+    id: &str,
+) -> sop_store::Result<(Revision, Vec<Verification>)> {
+    if renders::pending(jobs, id) {
+        return Err(StoreError::Conflict(
+            "本项目还有出图作业未完成，请等出图结束后再生成".into(),
+        ));
+    }
+    let rev = store.generate(id)?;
+    let verified = store.verify_waiting(id, &rev)?;
+    Ok((rev, verified))
 }
 
 #[derive(Deserialize)]
