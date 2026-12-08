@@ -272,7 +272,7 @@ export function ChatPanel({
   }
 
   return (
-    <section aria-label="对话" className="flex h-full min-w-0 flex-col bg-background">
+    <section aria-label="对话" className="flex h-full w-full min-w-0 flex-col bg-background">
       <header className="flex h-12 shrink-0 items-center gap-1 border-b px-3">
         {(!sidebarOpen || isMobile) && <SidebarTrigger aria-label="展开侧栏" className="text-muted-foreground" />}
         <h1 className="min-w-0 truncate px-1 text-sm font-medium">{cid ? view?.conversation.title ?? "对话" : "新对话"}</h1>

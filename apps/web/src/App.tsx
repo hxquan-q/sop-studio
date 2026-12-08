@@ -190,7 +190,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   );
 
   const canvas = (
-    <section aria-label="产物画布" className="flex h-full min-w-0 flex-col bg-canvas">
+    <section aria-label="产物画布" className="flex h-full w-full min-w-0 flex-col bg-canvas">
       <header className="flex h-12 shrink-0 items-center gap-3 border-b bg-background px-3">
         {onSettings ? (
           <h2 className="text-sm font-medium">模型与设置</h2>
