@@ -1,9 +1,10 @@
-//! 合成数据测试：一块四孔板、四颗螺钉和一根过盈销，外加变换链与容差边界。
+//! 合成数据测试：一块四孔板、四颗螺钉和一根过盈销，外加变换链、装配树非法输入与排序。
 
 use serde_json::{Value, json};
 use sop_geometry::{
-    AXIS_COINCIDENT_TOL, BodyCylinders, Convexity, Fit, FitBands, GeometryError, Instance, Ray,
-    Vec3, coaxial_groups, features, fits, read_cylinders, read_instances, sort_features,
+    AXIS_COINCIDENT_TOL, BodyCylinders, Convexity, Cylinder, Feature, Fit, FitBands, GeometryError,
+    Instance, Provenance, Ray, Vec3, Xf3, coaxial_groups, features, fits, read_cylinders,
+    read_instances, sort_features,
 };
 
 /// 列优先 4×4：平移在最后一列。
@@ -16,52 +17,104 @@ fn place(x: f64, y: f64, z: f64) -> [[f64; 4]; 4] {
     ]
 }
 
-/// 绕 z 轴 90° 再平移 (10, 0, 0)。
-fn rotate_z_90() -> [[f64; 4]; 4] {
+/// 绕 x 轴 90°（y → z，z → -y）再平移 (10, 0, 0)。
+fn rotate_x_90_at_10() -> [[f64; 4]; 4] {
     [
-        [0.0, 1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
         [10.0, 0.0, 0.0, 1.0],
     ]
 }
 
 const PLATE_HOLES: [(f64, f64); 4] = [(0.0, 0.0), (40.0, 0.0), (0.0, 30.0), (40.0, 30.0)];
 
-fn plate_tree() -> Value {
-    let screws: Vec<Value> = PLATE_HOLES
+/// `component.list` 里的一项完整放置，字段与 SolidCraft 的 `PlacementInfo` 一致。
+struct Placement {
+    id: u64,
+    component: u64,
+    parent: u64,
+    name: String,
+    transform: [[f64; 4]; 4],
+}
+
+fn placement_json(placement: &Placement) -> Value {
+    json!({
+        "id": placement.id,
+        "component": placement.component,
+        "parent": placement.parent,
+        "name": placement.name,
+        "transform": placement.transform,
+        "grounded": false,
+    })
+}
+
+/// 按真实形态组装实例清单：同一项放置既出现在父组件的 `children`, 也出现在
+/// 被放置组件的 `occurrences` 里。展开只许走 `children`。
+fn tree(components: &[(u64, &str, Option<u64>)], placements: &[Placement]) -> Value {
+    let nodes: Vec<Value> = components
         .iter()
-        .enumerate()
-        .map(|(i, &(x, y))| {
+        .map(|&(id, name, parent)| {
+            let occurrences: Vec<Value> = placements
+                .iter()
+                .filter(|p| p.component == id)
+                .map(placement_json)
+                .collect();
+            let children: Vec<Value> = placements
+                .iter()
+                .filter(|p| p.parent == id)
+                .map(placement_json)
+                .collect();
             json!({
-                "id": 201 + i as u64,
-                "component": 3,
-                "name": format!("螺钉:{}", i + 1),
-                "transform": place(x, y, 0.0),
+                "id": id,
+                "name": name,
+                "parent": parent,
+                "bodies": [],
+                "occurrences": occurrences,
+                "children": children,
             })
         })
         .collect();
-    let mut children = vec![json!({
-        "id": 101,
-        "component": 2,
-        "name": "板:1",
-        "transform": place(0.0, 0.0, 0.0),
-    })];
-    children.extend(screws);
-    children.push(json!({
-        "id": 301,
-        "component": 4,
-        "name": "销:1",
-        "transform": place(0.0, 0.0, 0.0),
-    }));
-    json!({
-        "components": [
-            {"id": 1, "name": "总装", "parent": null, "bodies": [], "children": children},
-            {"id": 2, "name": "板", "parent": 1, "bodies": ["板"], "children": []},
-            {"id": 3, "name": "螺钉", "parent": 1, "bodies": ["螺钉"], "children": []},
-            {"id": 4, "name": "销", "parent": 1, "bodies": ["销"], "children": []},
-        ]
-    })
+    json!({"components": nodes})
+}
+
+fn plate_placements() -> Vec<Placement> {
+    let mut out = vec![Placement {
+        id: 101,
+        component: 2,
+        parent: 0,
+        name: "板:1".into(),
+        transform: place(0.0, 0.0, 0.0),
+    }];
+    for (i, &(x, y)) in PLATE_HOLES.iter().enumerate() {
+        out.push(Placement {
+            id: 201 + i as u64,
+            component: 3,
+            parent: 0,
+            name: format!("螺钉:{}", i + 1),
+            transform: place(x, y, 0.0),
+        });
+    }
+    out.push(Placement {
+        id: 301,
+        component: 4,
+        parent: 0,
+        name: "销:1".into(),
+        transform: place(0.0, 0.0, 0.0),
+    });
+    out
+}
+
+fn plate_tree() -> Value {
+    tree(
+        &[
+            (0, "总装", None),
+            (2, "板", Some(0)),
+            (3, "螺钉", Some(0)),
+            (4, "销", Some(0)),
+        ],
+        &plate_placements(),
+    )
 }
 
 fn plate_bodies() -> Result<BodyCylinders, GeometryError> {
@@ -88,16 +141,19 @@ fn plate_bodies() -> Result<BodyCylinders, GeometryError> {
     Ok(body)
 }
 
+/// 一根圆柱面。`body_topology` 在世界状态上计算，这里给的就是世界坐标。
 fn one_cylinder(
     body: &str,
     radius: f64,
+    origin: [f64; 3],
+    axis: [f64; 3],
     convexity: Convexity,
 ) -> Result<BodyCylinders, GeometryError> {
     let mut parsed = read_cylinders(
         json!({
             "body": body,
             "cylinders": [
-                {"radius": radius, "origin": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "names": [body]}
+                {"radius": radius, "origin": origin, "axis": axis, "names": [body]}
             ]
         })
         .to_string()
@@ -127,24 +183,29 @@ fn plate_screws_and_pin() -> Result<(), GeometryError> {
     let pin = instance(&instances, "销")?;
     assert_eq!(screws.len(), 4);
 
-    let screw_body = one_cylinder("螺钉", 3.0, Convexity::Convex)?;
-    let pin_body = one_cylinder("销", 3.5, Convexity::Convex)?;
-
-    let mut all = features(plate, &[plate_bodies()?], "sha256:aaa", "0.53.0");
-    for screw in screws {
+    let mut all = features(plate, &[plate_bodies()?], "sha256:aaa", "0.53.0")?;
+    for (screw, &(x, y)) in screws.iter().zip(PLATE_HOLES.iter()) {
+        let body = one_cylinder("螺钉", 3.0, [x, y, 0.0], [0.0, 0.0, 1.0], Convexity::Convex)?;
         all.extend(features(
             screw,
-            std::slice::from_ref(&screw_body),
+            std::slice::from_ref(&body),
             "sha256:aaa",
             "0.53.0",
-        ));
+        )?);
     }
+    let pin_body = one_cylinder(
+        "销",
+        3.5,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        Convexity::Convex,
+    )?;
     all.extend(features(
         pin,
         std::slice::from_ref(&pin_body),
         "sha256:aaa",
         "0.53.0",
-    ));
+    )?);
     sort_features(&mut all);
     assert_eq!(all.len(), 9);
 
@@ -160,7 +221,7 @@ fn plate_screws_and_pin() -> Result<(), GeometryError> {
 
     let groups = coaxial_groups(&all);
     assert_eq!(groups.len(), 4);
-    let records = fits(&all, &groups, FitBands::default());
+    let records = fits(&all, &groups, FitBands::default())?;
     assert_eq!(records.len(), 5);
     let clearance = records.iter().filter(|r| r.fit == Fit::Clearance).count();
     let interference = records
@@ -190,34 +251,69 @@ fn plate_screws_and_pin() -> Result<(), GeometryError> {
 }
 
 #[test]
-fn nested_placement_composes_transform() -> Result<(), GeometryError> {
-    // 子装配整体绕 z 转 90° 再平移 (10,0,0)，其内的销在局部 (1,0,0) 沿 z 放置。
-    let tree = json!({
-        "components": [
-            {"id": 1, "name": "总装", "parent": null, "children": [
-                {"id": 11, "component": 2, "name": "子装配:1", "transform": rotate_z_90()}
-            ]},
-            {"id": 2, "name": "子装配", "parent": 1, "children": [
-                {"id": 21, "component": 3, "name": "销:1", "transform": place(1.0, 0.0, 0.0)}
-            ]},
-            {"id": 3, "name": "销", "parent": 2, "children": []},
-        ]
-    });
-    let instances = read_instances(tree.to_string().as_bytes())?;
+fn instance_world_transform_composes_but_leaves_cylinders_alone() -> Result<(), GeometryError> {
+    // 子装配整体绕 x 转 90° 再平移 (10,0,0)，其内的销在父级 (1,0,0)。
+    let placements = vec![
+        Placement {
+            id: 11,
+            component: 2,
+            parent: 0,
+            name: "子装配:1".into(),
+            transform: rotate_x_90_at_10(),
+        },
+        Placement {
+            id: 21,
+            component: 3,
+            parent: 2,
+            name: "销:1".into(),
+            transform: place(1.0, 0.0, 0.0),
+        },
+    ];
+    let assembly = tree(
+        &[
+            (0, "总装", None),
+            (2, "子装配", Some(0)),
+            (3, "销", Some(2)),
+        ],
+        &placements,
+    );
+    let instances = read_instances(assembly.to_string().as_bytes())?;
     let pin = instance(&instances, "销")?;
+    assert_eq!(pin.occurrence_id, "11/21");
     assert_eq!(pin.path, vec!["子装配:1".to_string(), "销:1".to_string()]);
 
-    let position = pin.world.point(Vec3::new(0.0, 0.0, 0.0));
-    assert!((position.x - 10.0).abs() < 1e-9);
-    assert!((position.y - 1.0).abs() < 1e-9);
-    let direction = pin.world.direction(Vec3::new(0.0, 0.0, 1.0));
-    assert!((direction.z - 1.0).abs() < 1e-9);
+    // 世界变换逐级累积：子级平移先应用，再套子装配的旋转与平移。
+    assert_eq!(
+        pin.world.point(Vec3::new(0.0, 0.0, 0.0)),
+        Vec3::new(11.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        pin.world.point(Vec3::new(0.0, 0.0, 1.0)),
+        Vec3::new(11.0, -1.0, 0.0)
+    );
+    // 整向量核对：绕 x 转 90° 把 z 送到 -y，只查 z 分量会漏掉方向变化。
+    assert_eq!(
+        pin.world.direction(Vec3::new(0.0, 0.0, 1.0)),
+        Vec3::new(0.0, -1.0, 0.0)
+    );
+    assert_eq!(
+        pin.world.direction(Vec3::new(0.0, 1.0, 0.0)),
+        Vec3::new(0.0, 0.0, 1.0)
+    );
 
-    let body = one_cylinder("销", 2.0, Convexity::Convex)?;
-    let facts = features(pin, &[body], "sha256:bbb", "0.53.0");
+    // `body_topology` 已给出世界坐标，事实不再叠加实例变换，只借用实例记出处。
+    let body = one_cylinder(
+        "销",
+        2.0,
+        [11.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        Convexity::Convex,
+    )?;
+    let facts = features(pin, &[body], "sha256:bbb", "0.53.0")?;
     assert_eq!(facts.len(), 1);
-    assert!((facts[0].axis.origin.x - 10.0).abs() < 1e-9);
-    assert!((facts[0].axis.origin.y - 1.0).abs() < 1e-9);
+    assert_eq!(facts[0].axis.origin, Vec3::new(11.0, 0.0, 0.0));
+    assert_eq!(facts[0].axis.direction, Vec3::new(0.0, -1.0, 0.0));
+    assert_eq!(facts[0].provenance.occurrence, "11/21");
     Ok(())
 }
 
@@ -252,26 +348,106 @@ fn fit_bands_classify_gap() {
 fn ordering_is_independent_of_input_order() -> Result<(), GeometryError> {
     let instances = read_instances(plate_tree().to_string().as_bytes())?;
     let plate = instance(&instances, "板")?;
-    let mut forward = features(plate, &[plate_bodies()?], "sha256:ccc", "0.53.0");
+    let forward = features(plate, &[plate_bodies()?], "sha256:ccc", "0.53.0")?;
 
-    let mut reversed = BodyCylinders {
-        body: "板".to_string(),
-        cylinders: plate_bodies()?.cylinders,
-    };
+    let mut reversed = plate_bodies()?;
     reversed.cylinders.reverse();
-    let mut backward = features(plate, &[reversed], "sha256:ccc", "0.53.0");
+    let backward = features(plate, &[reversed], "sha256:ccc", "0.53.0")?;
+
+    assert_eq!(forward, backward);
+    Ok(())
+}
+
+/// 同一实例、同一几何体、面名都为空时，排序仍须由轴线定序；否则结果取决于输入顺序。
+#[test]
+fn sort_breaks_ties_by_axis_when_face_lists_are_empty() {
+    let at = |origin: Vec3, direction: Vec3| Feature {
+        axis: Ray { origin, direction },
+        radius: 1.0,
+        extent: None,
+        convexity: Convexity::Unknown,
+        provenance: Provenance {
+            step_digest: "sha256:ddd".into(),
+            engine_version: "0.53.0".into(),
+            occurrence: "101".into(),
+            body: "件".into(),
+            faces: Vec::new(),
+        },
+    };
+    let along_z = at(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let against_z = at(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+    let shifted = at(Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+
+    let mut forward = vec![along_z.clone(), against_z.clone(), shifted.clone()];
+    sort_features(&mut forward);
+    let mut backward = vec![shifted, against_z, along_z];
     sort_features(&mut backward);
 
-    let key = |f: &sop_geometry::Feature| {
-        (
-            f.provenance.faces.clone(),
-            f.axis.origin.x.to_bits(),
-            f.axis.origin.y.to_bits(),
-        )
-    };
-    forward.sort_by_key(key);
-    backward.sort_by_key(key);
     assert_eq!(forward, backward);
+    assert_eq!(
+        forward[0].axis.origin, forward[1].axis.origin,
+        "原点先于方向参与排序"
+    );
+    assert_eq!(forward[2].axis.origin, Vec3::new(5.0, 0.0, 0.0));
+}
+
+/// 同轴组引用的下标必须来自这批事实；越界说明组不是由它们算出的。
+#[test]
+fn group_indexing_missing_features_is_rejected() -> Result<(), GeometryError> {
+    let instances = read_instances(plate_tree().to_string().as_bytes())?;
+    let plate = instance(&instances, "板")?;
+    let all = features(plate, &[plate_bodies()?], "sha256:ccc", "0.53.0")?;
+    let mut groups = coaxial_groups(&all);
+    groups[0].features.push(99);
+    assert!(fits(&all, &groups, FitBands::default()).is_err());
+    Ok(())
+}
+
+/// 轴向为零向量时无法确定轴线，不能悄悄沿用别的方向。
+#[test]
+fn zero_axis_feature_is_rejected() {
+    let instance = Instance {
+        occurrence_id: "1".into(),
+        path: vec!["总装".into()],
+        component_name: "件".into(),
+        world: Xf3::IDENTITY,
+    };
+    let body = BodyCylinders {
+        body: "件".into(),
+        cylinders: vec![Cylinder {
+            radius: 1.0,
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 0.0),
+            names: Vec::new(),
+            extent: None,
+            convexity: Convexity::Unknown,
+        }],
+    };
+    assert!(features(&instance, &[body], "sha256:aaa", "0.53.0").is_err());
+}
+
+/// 非单位轴向按长度归一后记为事实。
+#[test]
+fn non_unit_axis_is_normalized() -> Result<(), GeometryError> {
+    let instance = Instance {
+        occurrence_id: "1".into(),
+        path: vec!["总装".into()],
+        component_name: "件".into(),
+        world: Xf3::IDENTITY,
+    };
+    let body = BodyCylinders {
+        body: "件".into(),
+        cylinders: vec![Cylinder {
+            radius: 1.0,
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 5.0),
+            names: Vec::new(),
+            extent: None,
+            convexity: Convexity::Unknown,
+        }],
+    };
+    let facts = features(&instance, &[body], "sha256:aaa", "0.53.0")?;
+    assert_eq!(facts[0].axis.direction, Vec3::new(0.0, 0.0, 1.0));
     Ok(())
 }
 
@@ -287,11 +463,45 @@ fn duplicate_component_id_is_rejected() {
 }
 
 #[test]
-fn compact_child_without_placement_is_rejected() {
+fn cyclic_component_reference_is_rejected() {
+    let placements = vec![
+        Placement {
+            id: 11,
+            component: 2,
+            parent: 0,
+            name: "甲:1".into(),
+            transform: place(0.0, 0.0, 0.0),
+        },
+        Placement {
+            id: 21,
+            component: 3,
+            parent: 2,
+            name: "乙:1".into(),
+            transform: place(0.0, 0.0, 0.0),
+        },
+        Placement {
+            id: 31,
+            component: 2,
+            parent: 3,
+            name: "甲:2".into(),
+            transform: place(0.0, 0.0, 0.0),
+        },
+    ];
+    let assembly = tree(
+        &[(0, "总装", None), (2, "甲", Some(0)), (3, "乙", Some(2))],
+        &placements,
+    );
+    assert!(read_instances(assembly.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn placement_without_transform_is_rejected() {
     let tree = json!({
         "components": [
-            {"id": 1, "name": "总装", "parent": null, "occurrences": [{"id": 7, "component": 2}], "children": [7]},
-            {"id": 2, "name": "零件", "parent": 1, "children": []},
+            {"id": 0, "name": "总装", "parent": null, "children": [
+                {"id": 11, "component": 2, "parent": 0, "name": "板:1"}
+            ]},
+            {"id": 2, "name": "板", "parent": 0, "children": []},
         ]
     });
     assert!(read_instances(tree.to_string().as_bytes()).is_err());
@@ -299,8 +509,8 @@ fn compact_child_without_placement_is_rejected() {
 
 #[test]
 fn results_array_is_accepted() -> Result<(), GeometryError> {
-    let tree = plate_tree();
-    let results = json!([tree]);
+    let assembly = plate_tree();
+    let results = json!([assembly]);
     let instances = read_instances(results.to_string().as_bytes())?;
     assert!(!instances.is_empty());
     Ok(())

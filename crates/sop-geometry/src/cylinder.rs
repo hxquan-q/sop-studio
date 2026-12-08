@@ -14,7 +14,7 @@ pub enum Convexity {
     Unknown,
 }
 
-/// 一个几何体上的一根圆柱轴，坐标在实例局部系。
+/// 一个几何体上的一根圆柱轴。`body_topology` 在世界状态上计算，坐标已是世界系。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cylinder {
     pub radius: f64,

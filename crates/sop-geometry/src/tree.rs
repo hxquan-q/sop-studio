@@ -1,4 +1,4 @@
-//! 读取 `component.list`：按实际实例路径展开重复子装配，并累积世界变换。
+//! 读取 `component.list`：按 `children` 的完整放置逐级展开实例，并累积世界变换。
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,36 +30,12 @@ struct Component {
     id: u64,
     name: String,
     parent: Option<u64>,
+    /// 组件内部直接放置的子项，完整放置信息。
     #[serde(default)]
-    occurrences: Vec<PlacementEntry>,
-    #[serde(default)]
-    children: Vec<ChildEntry>,
+    children: Vec<Placement>,
 }
 
-/// `occurrences` 的条目：完整放置信息，或只带编号的简写。
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PlacementEntry {
-    Full(Placement),
-    Compact(CompactPlacement),
-}
-
-/// 简写条目没有变换，由同编号的完整条目补全。
-#[derive(Deserialize)]
-struct CompactPlacement {
-    id: u64,
-    #[serde(default)]
-    component: Option<u64>,
-}
-
-/// `children` 的条目：完整放置信息，或指向同组件 `occurrences` 的编号。
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ChildEntry {
-    Full(Placement),
-    Id(u64),
-}
-
+/// `children` 的一项。`occurrences` 是同一批放置按被放置组件的归组，不是子项，不参与展开。
 #[derive(Deserialize)]
 struct Placement {
     id: u64,
@@ -82,54 +58,22 @@ pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
         }
     }
 
-    // 放置边按实例编号索引。完整条目优先；简写与 `children` 里的编号由同编号的完整条目补全。
-    let mut placements: HashMap<u64, &Placement> = HashMap::new();
-    let mut edge_ids: Vec<u64> = Vec::new();
-    let mut placed_components = HashSet::new();
-    for component in &tree.components {
-        for entry in &component.occurrences {
-            match entry {
-                PlacementEntry::Full(p) => {
-                    placements.entry(p.id).or_insert(p);
-                    edge_ids.push(p.id);
-                    placed_components.insert(p.component);
-                }
-                PlacementEntry::Compact(c) => {
-                    edge_ids.push(c.id);
-                    if let Some(component) = c.component {
-                        placed_components.insert(component);
-                    }
-                }
-            }
-        }
-        for entry in &component.children {
-            match entry {
-                ChildEntry::Full(p) => {
-                    placements.entry(p.id).or_insert(p);
-                    edge_ids.push(p.id);
-                    placed_components.insert(p.component);
-                }
-                ChildEntry::Id(id) => edge_ids.push(*id),
-            }
-        }
-    }
-    for id in &edge_ids {
-        if let Some(placement) = placements.get(id) {
-            placed_components.insert(placement.component);
-        }
-    }
-
-    // 根：没有 parent，且没有被任何组件当作子组件放置。
+    // 根：没有 parent，且没有出现在任何组件的 `children` 里。
+    let placed: HashSet<u64> = tree
+        .components
+        .iter()
+        .flat_map(|component| component.children.iter().map(|child| child.component))
+        .collect();
     let mut pending = Vec::new();
     for root in tree
         .components
         .iter()
         .rev()
-        .filter(|c| c.parent.is_none() && !placed_components.contains(&c.id))
+        .filter(|c| c.parent.is_none() && !placed.contains(&c.id))
     {
-        for id in node_edges(root) {
+        for child in root.children.iter().rev() {
             pending.push(Pending {
-                placement_id: id,
+                placement: child,
                 parent_world: Xf3::IDENTITY,
                 parent_ids: String::new(),
                 parent_names: Vec::new(),
@@ -146,16 +90,13 @@ pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
     let mut instances = Vec::new();
     let mut seen = HashSet::new();
     while let Some(Pending {
-        placement_id,
+        placement,
         parent_world,
         parent_ids,
         mut parent_names,
         mut ancestors,
     }) = pending.pop()
     {
-        let placement = placements.get(&placement_id).copied().ok_or_else(|| {
-            GeometryError::Invalid(format!("SolidCraft 实例 {placement_id} 缺少变换数据"))
-        })?;
         let definition = definitions.get(&placement.component).ok_or_else(|| {
             GeometryError::Invalid(format!(
                 "SolidCraft 实例 {} 引用不存在的组件 {}",
@@ -188,9 +129,9 @@ pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
                 .unwrap_or_else(|| definition.name.clone()),
         );
         ancestors.push(definition.id);
-        for id in node_edges(definition) {
+        for child in definition.children.iter().rev() {
             pending.push(Pending {
-                placement_id: id,
+                placement: child,
                 parent_world: world,
                 parent_ids: occurrence_id.clone(),
                 parent_names: parent_names.clone(),
@@ -208,32 +149,8 @@ pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
     Ok(instances)
 }
 
-/// 一个组件节点下所有放置边的实例编号，按出现顺序去重：`occurrences` 与 `children`
-/// 可能以不同详细程度列出同一批子项。
-fn node_edges(component: &Component) -> Vec<u64> {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
-    let candidates = component
-        .occurrences
-        .iter()
-        .map(|entry| match entry {
-            PlacementEntry::Full(p) => p.id,
-            PlacementEntry::Compact(c) => c.id,
-        })
-        .chain(component.children.iter().map(|entry| match entry {
-            ChildEntry::Full(p) => p.id,
-            ChildEntry::Id(id) => *id,
-        }));
-    for id in candidates {
-        if seen.insert(id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
-struct Pending {
-    placement_id: u64,
+struct Pending<'a> {
+    placement: &'a Placement,
     parent_world: Xf3,
     parent_ids: String,
     parent_names: Vec<String>,

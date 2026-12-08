@@ -1,7 +1,10 @@
 //! 世界坐标下的几何事实：孔轴、跨实例同轴组与配合分类。
 
+use std::cmp::Ordering;
+
+use crate::GeometryError;
 use crate::cylinder::{BodyCylinders, Convexity};
-use crate::math::Ray;
+use crate::math::{Ray, Vec3};
 use crate::tree::Instance;
 
 /// 判定两根圆柱同轴的径向容差，与 SolidCraft 合并同一圆柱面时一致。
@@ -114,26 +117,26 @@ pub enum AxialCheck {
     Unverified,
 }
 
-/// 把一个实例内各几何体的圆柱面转到世界坐标，形成事实。
+/// 把一个实例内各几何体的圆柱面记为事实。
+///
+/// `body_topology` 在世界状态上计算，输出的原点与轴向已经是世界坐标，这里不再套实例变换；
+/// 实例只用于事实出处。轴向为零向量时无法确定轴线，视为非法输入。
 /// 圆柱的凸凹由调用方在 [`Cylinder::convexity`](crate::cylinder::Cylinder::convexity) 上标注。
-/// 刚体变换保长，`extent` 沿局部轴向的参数距离在世界坐标下不变。
 pub fn features(
     instance: &Instance,
     bodies: &[BodyCylinders],
     step_digest: &str,
     engine_version: &str,
-) -> Vec<Feature> {
+) -> Result<Vec<Feature>, GeometryError> {
     let mut out = Vec::new();
     for body in bodies {
         for cylinder in &body.cylinders {
-            let direction = instance
-                .world
-                .direction(cylinder.axis)
-                .unit()
-                .unwrap_or(cylinder.axis);
+            let direction = cylinder.axis.unit().ok_or_else(|| {
+                GeometryError::Invalid(format!("几何体 {} 的圆柱面轴向为零向量", body.body))
+            })?;
             out.push(Feature {
                 axis: Ray {
-                    origin: instance.world.point(cylinder.origin),
+                    origin: cylinder.origin,
                     direction,
                 },
                 radius: cylinder.radius,
@@ -150,24 +153,28 @@ pub fn features(
         }
     }
     sort_features(&mut out);
-    out
+    Ok(out)
 }
 
-/// 按来源排序，保证输出与输入顺序无关：实例路径、几何体、面名、半径。
+/// 按来源与轴线排序，保证输出与输入顺序无关：实例路径、几何体、面名、轴线原点、轴向、半径。
 pub fn sort_features(features: &mut [Feature]) {
     features.sort_by(|a, b| {
-        key(a)
-            .cmp(&key(b))
+        a.provenance
+            .occurrence
+            .cmp(&b.provenance.occurrence)
+            .then_with(|| a.provenance.body.cmp(&b.provenance.body))
+            .then_with(|| a.provenance.faces.cmp(&b.provenance.faces))
+            .then_with(|| order(a.axis.origin, b.axis.origin))
+            .then_with(|| order(a.axis.direction, b.axis.direction))
             .then_with(|| a.radius.total_cmp(&b.radius))
     });
 }
 
-fn key(feature: &Feature) -> (String, String, String) {
-    (
-        feature.provenance.occurrence.clone(),
-        feature.provenance.body.clone(),
-        feature.provenance.faces.join("|"),
-    )
+/// 按分量比较两个向量，顺序确定。
+fn order(a: Vec3, b: Vec3) -> Ordering {
+    a.x.total_cmp(&b.x)
+        .then_with(|| a.y.total_cmp(&b.y))
+        .then_with(|| a.z.total_cmp(&b.z))
 }
 
 /// 把共线的圆柱面归组。与组内第一根轴比较，结果不依赖遍历顺序以外的因素。
@@ -192,27 +199,38 @@ pub fn coaxial_groups(features: &[Feature]) -> Vec<CoaxialGroup> {
 /// 同一同轴组内的每个孔与每根轴构成一条配合，按孔、轴下标排序。
 /// 两端都有轴向区间时，只有区间重叠为正的孔轴才配对；重叠为零（端面相接）或不相交都不配对。
 /// 任一端缺区间时保留配对，记为 [`AxialCheck::Unverified`]。
-pub fn fits(features: &[Feature], groups: &[CoaxialGroup], bands: FitBands) -> Vec<FitRecord> {
+///
+/// 同轴组引用了不存在的事实下标时返回错误：那说明组不是由这批事实算出的。
+pub fn fits(
+    features: &[Feature],
+    groups: &[CoaxialGroup],
+    bands: FitBands,
+) -> Result<Vec<FitRecord>, GeometryError> {
     let mut out = Vec::new();
     for group in groups {
-        let holes: Vec<usize> = group
-            .features
+        let mut members: Vec<(usize, &Feature)> = Vec::with_capacity(group.features.len());
+        for &index in &group.features {
+            let feature = features.get(index).ok_or_else(|| {
+                GeometryError::Invalid(format!("同轴组引用了不存在的事实下标 {index}"))
+            })?;
+            members.push((index, feature));
+        }
+        let holes: Vec<(usize, &Feature)> = members
             .iter()
             .copied()
-            .filter(|&i| features[i].role() == Some(Role::Hole))
+            .filter(|(_, feature)| feature.role() == Some(Role::Hole))
             .collect();
-        let shafts: Vec<usize> = group
-            .features
+        let shafts: Vec<(usize, &Feature)> = members
             .iter()
             .copied()
-            .filter(|&i| features[i].role() == Some(Role::Shaft))
+            .filter(|(_, feature)| feature.role() == Some(Role::Shaft))
             .collect();
-        for &hole in &holes {
-            for &shaft in &shafts {
-                let Some((axial, overlap)) = axial_check(&features[hole], &features[shaft]) else {
+        for &(hole, hole_feature) in &holes {
+            for &(shaft, shaft_feature) in &shafts {
+                let Some((axial, overlap)) = axial_check(hole_feature, shaft_feature) else {
                     continue;
                 };
-                let gap = features[hole].radius - features[shaft].radius;
+                let gap = hole_feature.radius - shaft_feature.radius;
                 out.push(FitRecord {
                     hole,
                     shaft,
@@ -225,7 +243,7 @@ pub fn fits(features: &[Feature], groups: &[CoaxialGroup], bands: FitBands) -> V
         }
     }
     out.sort_by_key(|r| (r.hole, r.shaft));
-    out
+    Ok(out)
 }
 
 /// 孔与轴沿孔轴的区间重叠量。任一端缺区间时返回 `Unverified`；重叠为零或为负时返回空，

@@ -159,7 +159,7 @@ fn axis_inside_box_uses_extent_when_present() {
 fn summary_counts_scope_and_finds_fastener_joint() -> Result<(), Box<dyn std::error::Error>> {
     let facts = assembly();
     let groups = coaxial_groups(&facts);
-    let found = summary(&facts, &groups, &["10"], FitBands::default());
+    let found = summary(&facts, &groups, &["10"], FitBands::default())?;
 
     // 范围内：两块板的孔、一根轴，以及凸凹未知的一根。
     assert_eq!(found.holes, 2);
@@ -177,7 +177,7 @@ fn summary_counts_scope_and_finds_fastener_joint() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn summary_marks_pairs_without_extent() {
+fn summary_marks_pairs_without_extent() -> Result<(), Box<dyn std::error::Error>> {
     let facts = vec![
         feature(
             "10",
@@ -189,7 +189,7 @@ fn summary_marks_pairs_without_extent() {
         feature("20", 3.0, Convexity::Convex, Vec3::new(0.0, 0.0, 0.0), None),
     ];
     let groups = coaxial_groups(&facts);
-    let found = summary(&facts, &groups, &[], FitBands::default());
+    let found = summary(&facts, &groups, &[], FitBands::default())?;
     assert_eq!(
         found.fits,
         FitCounts {
@@ -201,10 +201,11 @@ fn summary_marks_pairs_without_extent() {
     );
     // 缺区间的配合不算"穿过"，不产生接头。
     assert!(found.joints.is_empty());
+    Ok(())
 }
 
 #[test]
-fn disjoint_axial_intervals_are_not_paired() {
+fn disjoint_axial_intervals_are_not_paired() -> Result<(), Box<dyn std::error::Error>> {
     let facts = vec![
         feature(
             "10",
@@ -222,9 +223,10 @@ fn disjoint_axial_intervals_are_not_paired() {
         ),
     ];
     let groups = coaxial_groups(&facts);
-    let found = summary(&facts, &groups, &[], FitBands::default());
+    let found = summary(&facts, &groups, &[], FitBands::default())?;
     assert_eq!(found.fits, FitCounts::default());
     assert!(found.joints.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -241,19 +243,20 @@ fn reversed_shaft_axis_overlaps_by_parameter_sign() -> Result<(), Box<dyn std::e
     reversed.axis.direction = Vec3::new(0.0, 0.0, -1.0);
     facts[2] = reversed;
     let groups = coaxial_groups(&facts);
-    let found = summary(&facts, &groups, &[], FitBands::default());
+    let found = summary(&facts, &groups, &[], FitBands::default())?;
     let joint = found.joints.first().ok_or("缺少紧固接头")?;
     assert_eq!(joint.holes, vec![0, 1]);
     Ok(())
 }
 
 #[test]
-fn fits_record_reports_axial_check() {
+fn fits_record_reports_axial_check() -> Result<(), Box<dyn std::error::Error>> {
     let facts = assembly();
     let groups = coaxial_groups(&facts);
-    let records = sop_geometry::fits(&facts, &groups, FitBands::default());
+    let records = sop_geometry::fits(&facts, &groups, FitBands::default())?;
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|r| r.axial == AxialCheck::Overlapping));
     assert!(records.iter().all(|r| r.fit == Fit::Clearance));
     assert!(records.iter().all(|r| r.overlap.is_some()));
+    Ok(())
 }

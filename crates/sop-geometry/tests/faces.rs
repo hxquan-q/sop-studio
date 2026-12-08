@@ -161,6 +161,68 @@ fn conflicting_samples_make_the_cylinder_unknown() -> Result<(), sop_geometry::G
 }
 
 #[test]
+fn unnormalized_normals_keep_their_direction() -> Result<(), sop_geometry::GeometryError> {
+    // 法向长度不影响判定：余弦按两侧归一后比较。
+    let cylinders = read_cylinders(merged().to_string().as_bytes())?.cylinders;
+    let faces = read_face_points(topology().to_string().as_bytes())?;
+    let parsed = read_classification(
+        classification(&[("孔1", [-10.0, 0.0, 0.0]), ("轴1", [3.0, 0.0, 0.0])])
+            .to_string()
+            .as_bytes(),
+    )?;
+    assert_eq!(
+        convexities(&cylinders, &faces, &parsed)?,
+        vec![Convexity::Concave, Convexity::Convex]
+    );
+
+    // 法向为零向量时没有任何方向信息，解析阶段就判为非法输入。
+    let zero = classification(&[("孔1", [0.0, 0.0, 0.0]), ("轴1", [1.0, 0.0, 0.0])]);
+    assert!(read_classification(zero.to_string().as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn point_on_axis_has_no_radial_direction() -> Result<(), sop_geometry::GeometryError> {
+    let cylinders = read_cylinders(merged().to_string().as_bytes())?.cylinders;
+    let on_axis = vec![(
+        FacePoint {
+            face: "孔1".into(),
+            point: Vec3::new(0.0, 0.0, 1.0),
+        },
+        Classified::On {
+            face: "孔1".into(),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+        },
+    )];
+    assert_eq!(
+        cylinder_convexity(&cylinders[0], &on_axis),
+        Convexity::Unknown
+    );
+    Ok(())
+}
+
+#[test]
+fn near_tangential_normals_are_ignored() -> Result<(), sop_geometry::GeometryError> {
+    // 余弦低于容差视为没有方向信息；这个绝对阈值与半径无关。
+    let cylinders = read_cylinders(merged().to_string().as_bytes())?.cylinders;
+    let tangential = vec![(
+        FacePoint {
+            face: "孔1".into(),
+            point: Vec3::new(3.2, 0.0, 1.0),
+        },
+        Classified::On {
+            face: "孔1".into(),
+            normal: Vec3::new(0.0, 1.0, 0.0),
+        },
+    )];
+    assert_eq!(
+        cylinder_convexity(&cylinders[0], &tangential),
+        Convexity::Unknown
+    );
+    Ok(())
+}
+
+#[test]
 fn point_count_mismatch_is_rejected() -> Result<(), sop_geometry::GeometryError> {
     let cylinders = read_cylinders(merged().to_string().as_bytes())?.cylinders;
     let faces = read_face_points(topology().to_string().as_bytes())?;

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::GeometryError;
 use crate::facts::{
     AXIS_COINCIDENT_TOL, AXIS_PARALLEL_TOL, CoaxialGroup, Feature, Fit, FitBands, FitRecord, Role,
     fits,
@@ -154,17 +155,20 @@ pub struct Joint {
 /// 配合按全体事实计算：孔或轴任一方落在范围内就计入，因为工序里装的零件要与先前零件配合。
 /// 同轴组与接头只在至少有一个圆柱落在范围内时计入。轴"穿过"的孔指轴向区间核对通过
 /// （[`AxialCheck::Overlapping`](crate::facts::AxialCheck)）的配合；缺区间的不算穿过。
+/// 同轴组引用了不存在的事实下标时返回错误。
 pub fn summary(
     features: &[Feature],
     groups: &[CoaxialGroup],
     scope: &[&str],
     bands: FitBands,
-) -> Summary {
+) -> Result<Summary, GeometryError> {
     let in_scope = |i: usize| {
         scope.is_empty()
-            || scope
-                .iter()
-                .any(|p| path_matches(&features[i].provenance.occurrence, p))
+            || features.get(i).is_some_and(|feature| {
+                scope
+                    .iter()
+                    .any(|p| path_matches(&feature.provenance.occurrence, p))
+            })
     };
 
     let mut summary = Summary {
@@ -186,7 +190,7 @@ pub fn summary(
         }
     }
 
-    let records = fits(features, groups, bands);
+    let records = fits(features, groups, bands)?;
     for record in &records {
         if !in_scope(record.hole) && !in_scope(record.shaft) {
             continue;
@@ -226,7 +230,7 @@ pub fn summary(
             in_scope,
         ));
     }
-    summary
+    Ok(summary)
 }
 
 /// 一个同轴组里的紧固接头候选，按轴下标排序。

@@ -122,9 +122,9 @@ pub fn read_classification(json: &[u8]) -> Result<Classification, GeometryError>
 
 /// 由一根合并圆柱的面上点与分类结果判凸凹。
 ///
-/// 每个可用样本算 `(点 - 点在轴线上的投影) · 法向`：小于 0 为孔（法向指向轴线），大于 0 为轴。
-/// 结果不是 `on`、面名对不上、点落在轴心或点积接近 0 的样本不计；没有可用样本为未知；
-/// 可用样本方向互相矛盾也为未知。
+/// 每个可用样本算径向方向与法向夹角的余弦：小于 0 为孔（法向指向轴线），大于 0 为轴。
+/// 余弦与半径无关，圆柱再小也能判。结果不是 `on`、面名对不上、点落在轴线上或余弦接近 0
+/// 的样本不计；没有可用样本为未知；可用样本方向互相矛盾也为未知。
 pub fn cylinder_convexity(cylinder: &Cylinder, samples: &[(FacePoint, Classified)]) -> Convexity {
     let mut sign = 0.0f64;
     let mut seen = false;
@@ -140,18 +140,26 @@ pub fn cylinder_convexity(cylinder: &Cylinder, samples: &[(FacePoint, Classified
         }
         let along = (sample.point - cylinder.origin).dot(cylinder.axis);
         let radial = sample.point - cylinder.origin - cylinder.axis.scale(along);
-        let dot = radial.dot(*normal);
-        if dot > SAMPLES_TOL {
+        let Some(radial) = radial.unit() else {
+            // 点落在轴线上：径向方向无意义，这个样本什么也判不出。
+            continue;
+        };
+        // 法向由调用方给出，不一定已归一；夹角余弦按两侧归一后计算，与半径和法向长度都无关。
+        let Some(normal) = normal.unit() else {
+            continue;
+        };
+        let cosine = radial.dot(normal);
+        if cosine > SAMPLES_COS_TOL {
             if sign < 0.0 {
                 return Convexity::Unknown;
             }
-            sign = dot;
+            sign = cosine;
             seen = true;
-        } else if dot < -SAMPLES_TOL {
+        } else if cosine < -SAMPLES_COS_TOL {
             if sign > 0.0 {
                 return Convexity::Unknown;
             }
-            sign = dot;
+            sign = cosine;
             seen = true;
         }
     }
@@ -191,5 +199,5 @@ pub fn convexities(
         .collect())
 }
 
-/// 点积绝对值低于它视为没有方向信息。
-const SAMPLES_TOL: f64 = 1e-9;
+/// 径向与法向夹角余弦的绝对值低于它视为没有方向信息。
+const SAMPLES_COS_TOL: f64 = 1e-6;
