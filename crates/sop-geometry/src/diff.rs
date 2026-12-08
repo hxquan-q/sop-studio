@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::GeometryError;
 use crate::math::{Vec3, finite};
@@ -27,7 +27,7 @@ pub const VOLUME_REL_TOL: f64 = 1e-4;
 pub const ROTATION_TOL: f64 = 1e-4;
 
 /// 一版 STEP 的出处。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub step_digest: String,
     pub engine_version: String,
@@ -53,7 +53,7 @@ pub struct OccurrenceProperties {
 }
 
 /// 一个实例在一版里的零件名、形状与位置。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceFacts {
     /// SolidCraft 实例路径，各级编号以 `/` 分隔。
     pub path: String,
@@ -71,7 +71,7 @@ pub struct InstanceFacts {
 }
 
 /// 一版 STEP 的实例快照。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: Version,
     pub instances: Vec<InstanceFacts>,
@@ -560,7 +560,9 @@ struct RawBox {
     max: [f64; 3],
 }
 
-fn parse_properties(value: serde_json::Value) -> Result<OccurrenceProperties, GeometryError> {
+pub(crate) fn parse_properties(
+    value: serde_json::Value,
+) -> Result<OccurrenceProperties, GeometryError> {
     let raw: RawProperties = serde_json::from_value(value)?;
     if raw.path.is_empty() {
         return Err(GeometryError::Invalid(format!(

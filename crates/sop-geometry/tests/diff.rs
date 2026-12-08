@@ -103,6 +103,8 @@ fn snapshot_with(version: Version, parts: &[Part]) -> Result<Snapshot, Box<dyn s
             path: p.path.split('/').map(str::to_string).collect(),
             component_name: p.component.into(),
             world: sop_geometry::Xf3::IDENTITY,
+            bodies: Vec::new(),
+            first_placement: p.path.into(),
         })
         .collect();
     let measured: Vec<OccurrenceProperties> = parts
@@ -999,12 +1001,16 @@ fn snapshot_requires_a_measurement_per_instance() -> Result<(), Box<dyn std::err
             path: vec!["总装".into()],
             component_name: "总装".into(),
             world: sop_geometry::Xf3::IDENTITY,
+            bodies: Vec::new(),
+            first_placement: "1".into(),
         },
         Instance {
             occurrence_id: "1/10".into(),
             path: vec!["总装".into(), "板:1".into()],
             component_name: "板".into(),
             world: sop_geometry::Xf3::IDENTITY,
+            bodies: Vec::new(),
+            first_placement: "1/10".into(),
         },
     ];
     let measured = vec![OccurrenceProperties {

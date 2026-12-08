@@ -1,13 +1,13 @@
 //! 读取 `body_topology {faces:"cylinders"}` 的结果：每个几何体合并后的圆柱面。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::GeometryError;
 use crate::first_result;
 use crate::math::Vec3;
 
 /// 圆柱面是材料外凸还是内凹。合并输出不带朝向，由 [`crate::faces`] 用面点与分类结果判定后标注。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Convexity {
     Convex,
     Concave,
@@ -58,7 +58,12 @@ struct RawMergedCylinder {
 /// 合并输出不带面法向，凸凹一律为 [`Convexity::Unknown`]；需要凸凹时用面点配合
 /// [`crate::faces::convexity`]。
 pub fn read_cylinders(json: &[u8]) -> Result<BodyCylinders, GeometryError> {
-    let topology: MergedTopology = serde_json::from_value(first_result(json, "body_topology")?)?;
+    cylinders_from(first_result(json, "body_topology")?)
+}
+
+/// 由 `body_topology {faces:"cylinders"}` 的结果对象读取合并圆柱。
+pub(crate) fn cylinders_from(value: serde_json::Value) -> Result<BodyCylinders, GeometryError> {
+    let topology: MergedTopology = serde_json::from_value(value)?;
 
     let mut cylinders = Vec::with_capacity(topology.cylinders.len());
     for raw in topology.cylinders {

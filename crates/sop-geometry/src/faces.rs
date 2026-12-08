@@ -77,7 +77,12 @@ enum RawClassified {
 /// 读取 `body_topology`（默认 `faces:"all"`）里圆柱面的面名与面上点。
 /// 无名或无点的面跳过：前者无法与合并圆柱对应，后者判不出方向。
 pub fn read_face_points(json: &[u8]) -> Result<FacePoints, GeometryError> {
-    let topology: FaceTopology = serde_json::from_value(first_result(json, "body_topology")?)?;
+    face_points_from(first_result(json, "body_topology")?)
+}
+
+/// 由 `body_topology`（`faces:"all"`）的结果对象读取圆柱面的面名与面上点。
+pub(crate) fn face_points_from(value: serde_json::Value) -> Result<FacePoints, GeometryError> {
+    let topology: FaceTopology = serde_json::from_value(value)?;
     let mut points = Vec::new();
     for face in topology.faces {
         if face.surface_type != "cylinder" {
@@ -99,8 +104,14 @@ pub fn read_face_points(json: &[u8]) -> Result<FacePoints, GeometryError> {
 
 /// 读取 `inspect.classify_points` 的结果：对象形态，或 CLI 结果数组的首项。
 pub fn read_classification(json: &[u8]) -> Result<Classification, GeometryError> {
-    let classification: RawClassification =
-        serde_json::from_value(first_result(json, "inspect.classify_points")?)?;
+    classification_from(first_result(json, "inspect.classify_points")?)
+}
+
+/// 由 `inspect.classify_points` 的结果对象读取分类结果。
+pub(crate) fn classification_from(
+    value: serde_json::Value,
+) -> Result<Classification, GeometryError> {
+    let classification: RawClassification = serde_json::from_value(value)?;
     let mut results = Vec::with_capacity(classification.results.len());
     for result in classification.results {
         results.push(match result {

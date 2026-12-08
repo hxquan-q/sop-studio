@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
+
 use crate::GeometryError;
 use crate::facts::{
     AXIS_COINCIDENT_TOL, AXIS_PARALLEL_TOL, CoaxialGroup, Feature, Fit, FitBands, FitRecord, Role,
@@ -10,7 +12,7 @@ use crate::facts::{
 use crate::math::{Ray, Vec3};
 
 /// 轴对齐包围盒，世界坐标。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
@@ -278,7 +280,7 @@ fn joints_of(
 }
 
 /// 实例路径按 `/` 分段的前缀匹配。
-fn path_matches(occurrence: &str, prefix: &str) -> bool {
+pub(crate) fn path_matches(occurrence: &str, prefix: &str) -> bool {
     occurrence == prefix
         || occurrence
             .strip_prefix(prefix)

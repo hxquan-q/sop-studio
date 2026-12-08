@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use crate::GeometryError;
 use crate::cylinder::{BodyCylinders, Convexity};
 use crate::math::{Ray, Vec3};
@@ -15,7 +17,7 @@ pub const AXIS_PARALLEL_TOL: f64 = 1e-6;
 pub const LINE_FIT_TOL: f64 = 1e-3;
 
 /// 一条事实的来源。面编号不跨 SolidCraft 版本复用，必须连同版本一起记录。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub step_digest: String,
     pub engine_version: String,
@@ -25,7 +27,7 @@ pub struct Provenance {
 }
 
 /// 一个圆柱面在世界坐标下的事实。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub axis: Ray,
     pub radius: f64,
@@ -54,7 +56,7 @@ impl Feature {
 }
 
 /// 配合分类，`gap = 孔半径 - 轴半径`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Fit {
     Clearance,
     Line,
@@ -86,7 +88,7 @@ impl FitBands {
 }
 
 /// 同一根空间轴上的一组圆柱面，可能来自不同实例。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoaxialGroup {
     /// 组内第一根轴，作为整组的代表；组内各轴与它共线。
     pub axis: Ray,
@@ -95,7 +97,7 @@ pub struct CoaxialGroup {
 }
 
 /// 一次孔轴配合。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitRecord {
     pub hole: usize,
     pub shaft: usize,
@@ -109,7 +111,7 @@ pub struct FitRecord {
 }
 
 /// 轴向区间是否核对过。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AxialCheck {
     /// 两端区间有正的重叠长度，孔与轴在轴向上接触。
     Overlapping,

@@ -1,7 +1,9 @@
 //! 三维量与 4×4 变换。SolidCraft 的 `transform` 按列优先存放，平移在最后一列。
 
+use serde::{Deserialize, Serialize};
+
 /// 世界坐标中的点或向量。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Vec3 {
     pub x: f64,
     pub y: f64,
@@ -57,7 +59,7 @@ impl std::ops::Sub for Vec3 {
 }
 
 /// 带方向的轴：过 `origin`、沿 `direction`（单位向量）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ray {
     pub origin: Vec3,
     pub direction: Vec3,
@@ -135,5 +137,51 @@ impl Xf3 {
             }
         }
         Self(out)
+    }
+
+    /// 逆变换（末行视为 `0 0 0 1`）；线性部分奇异或含非有限值时为空。
+    pub fn inverse(&self) -> Option<Self> {
+        let m = &self.0;
+        // a(r, c) = m[c][r]
+        let a = |r: usize, c: usize| m[c][r];
+        let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
+            - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
+            + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let inv = [
+            [
+                (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) / det,
+                (a(0, 2) * a(2, 1) - a(0, 1) * a(2, 2)) / det,
+                (a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1)) / det,
+            ],
+            [
+                (a(1, 2) * a(2, 0) - a(1, 0) * a(2, 2)) / det,
+                (a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0)) / det,
+                (a(0, 2) * a(1, 0) - a(0, 0) * a(1, 2)) / det,
+            ],
+            [
+                (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0)) / det,
+                (a(0, 1) * a(2, 0) - a(0, 0) * a(2, 1)) / det,
+                (a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0)) / det,
+            ],
+        ];
+        let t = [m[3][0], m[3][1], m[3][2]];
+        let mut out = [[0.0f64; 4]; 4];
+        for r in 0..3 {
+            for c in 0..3 {
+                out[c][r] = inv[r][c];
+            }
+            out[3][r] = -(inv[r][0] * t[0] + inv[r][1] * t[1] + inv[r][2] * t[2]);
+        }
+        out[3][3] = 1.0;
+        let inverse = Self(out);
+        inverse
+            .0
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(inverse)
     }
 }

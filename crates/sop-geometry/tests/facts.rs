@@ -413,6 +413,8 @@ fn zero_axis_feature_is_rejected() {
         path: vec!["总装".into()],
         component_name: "件".into(),
         world: Xf3::IDENTITY,
+        bodies: Vec::new(),
+        first_placement: "1".into(),
     };
     let body = BodyCylinders {
         body: "件".into(),
@@ -436,6 +438,8 @@ fn non_unit_axis_is_normalized() -> Result<(), GeometryError> {
         path: vec!["总装".into()],
         component_name: "件".into(),
         world: Xf3::IDENTITY,
+        bodies: Vec::new(),
+        first_placement: "1".into(),
     };
     let body = BodyCylinders {
         body: "件".into(),
