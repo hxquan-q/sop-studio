@@ -8,6 +8,7 @@ import {
 } from "@/components/ui/sidebar";
 import { cn } from "@/lib/utils";
 import { defaultModel, type SettingsState } from "../chat/useChatSettings";
+import { waitingSourceStatus } from "../lib/folder";
 import { originLabel, stateLabels, type StateKind } from "../lib/labels";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
@@ -47,10 +48,13 @@ function SourceFlag({ folder }: { folder?: FolderState }) {
   if (!folder) return null;
   if (folder.missing) return <Badge variant="outline" className="bg-warning-soft text-warning">待定位</Badge>;
   switch (folder.import.kind) {
-    case "waiting":
-      return <Badge variant="outline" className="bg-warning-soft text-warning">
-        {folder.import.missing.length ? `缺 ${folder.import.missing.length} 项` : "待导入"}
-      </Badge>;
+    case "waiting": {
+      const status = waitingSourceStatus(folder.import);
+      const warning = folder.truncated || status !== "pending";
+      const label = folder.truncated ? "扫描未列全" : status === "review" ? "待核对"
+        : status === "missing" ? `缺 ${folder.import.missing.length} 项` : "尚未导入";
+      return <Badge variant="outline" className={warning ? "bg-warning-soft text-warning" : "text-muted-foreground"}>{label}</Badge>;
+    }
     case "running":
       return <Badge variant="outline" className="bg-primary-soft text-primary">导入中</Badge>;
     case "failed":

@@ -7,6 +7,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { waitingSourceStatus } from "../lib/folder";
 import type { FolderState } from "../model/FolderState";
 import type { FolderView } from "../shell/useFolder";
 import { SourceInventory } from "./SourceInventory";
@@ -20,7 +21,12 @@ function FolderStatus({ state }: { state: FolderState }) {
   if (status.kind === "imported") return status.changed.length
     ? <WorkbenchStatus tone="warning">原件有改动</WorkbenchStatus>
     : <WorkbenchStatus tone="success">已导入</WorkbenchStatus>;
-  return <WorkbenchStatus tone={state.truncated ? "warning" : "neutral"}>等待导入</WorkbenchStatus>;
+  if (state.truncated) return <WorkbenchStatus tone="warning">扫描未列全</WorkbenchStatus>;
+  switch (waitingSourceStatus(status)) {
+    case "review": return <WorkbenchStatus tone="warning">先核对原件</WorkbenchStatus>;
+    case "missing": return <WorkbenchStatus tone="warning">缺少原件 · {status.missing.length} 项</WorkbenchStatus>;
+    case "pending": return <WorkbenchStatus>原件已识别 · 尚未导入</WorkbenchStatus>;
+  }
 }
 
 function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolean }) {
@@ -95,13 +101,15 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
     <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
       className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
       <WorkbenchSection title="受控原件" className="overflow-hidden" bodyClassName="-mx-4 -mb-4"
-        meta={state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
+        meta={folder?.error ? <WorkbenchStatus tone="warning">状态未核验</WorkbenchStatus>
+          : state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
         actions={available && folder ? (
           <>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button size="icon-sm" variant="ghost" aria-label="重新扫描项目文件"
-                  onClick={folder.reload} disabled={locked}><RotateCcw /></Button>
+                  aria-disabled={locked || undefined} className="aria-disabled:opacity-50"
+                  onClick={() => { if (!locked) folder.reload(); }}><RotateCcw aria-hidden="true" /></Button>
               </TooltipTrigger>
               <TooltipContent>重新扫描项目文件</TooltipContent>
             </Tooltip>

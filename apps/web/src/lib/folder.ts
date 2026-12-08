@@ -1,4 +1,5 @@
 import type { FileRole } from "../model/FileRole";
+import type { FolderImport } from "../model/FolderImport";
 import type { FolderFile } from "../model/FolderFile";
 import type { FolderState } from "../model/FolderState";
 
@@ -16,6 +17,13 @@ export const requiredSources = [
   { label: "生产 BOM", roles: ["bom"] },
   { label: "工艺路线", roles: ["route"] },
 ] as const satisfies readonly { label: string; roles: readonly FileRole[] }[];
+
+/** Describe only the already observed source scan, not permission to import. */
+export function waitingSourceStatus(status: Extract<FolderImport, { kind: "waiting" }>) {
+  if (status.duplicated.length || status.ambiguous.length) return "review";
+  if (status.missing.length) return "missing";
+  return "pending";
+}
 
 export function isOutput(state: FolderState, file: FolderFile) {
   return file.path.startsWith(`${state.outputDir}/`);
