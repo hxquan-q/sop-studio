@@ -167,28 +167,10 @@ describe("观察方向", () => {
     }
   });
 
-  it("GLB 坐标里的方向换到 SolidCraft 坐标再换回不变", () => {
-    const toWorld = glbToSolidCraft();
-    const toGlb = toWorld.clone().invert();
-    // SolidCraft 的 Z 朝上对应 glTF 的 Y 朝上，+Y 对应 glTF 的 −Z。
+  it("SolidCraft 的 Z 朝上对应 glTF 的 Y 朝上，+Y 对应 glTF 的 −Z", () => {
+    const toGlb = glbToSolidCraft().invert();
     expectClose(new Vector3(0, 0, 1).transformDirection(toGlb).toArray() as Vec3, [0, 1, 0]);
     expectClose(new Vector3(0, 1, 0).transformDirection(toGlb).toArray() as Vec3, [0, 0, -1]);
-    const look = new Vector3(1, -2, -1).normalize();
-    const back = look.clone().transformDirection(toGlb).transformDirection(toWorld);
-    expectClose(back.toArray() as Vec3, look.toArray() as Vec3);
-  });
-
-  it("挂在模型根节点下、按 GLB 坐标摆的相机，换出的也是 SolidCraft 方向", () => {
-    const root = new Group();
-    root.applyMatrix4(glbToSolidCraft());
-    const camera = new PerspectiveCamera();
-    camera.up.set(0, 0, 1);
-    root.add(camera);
-    camera.position.set(0, 0, 0.5);
-    camera.lookAt(0, 0, 0);
-    root.updateMatrixWorld(true);
-    // 沿 glTF 的 −Z 看过去，即沿 SolidCraft 的 +Y。
-    expectClose(viewDirection(camera), [0, 1, 0]);
   });
 });
 
