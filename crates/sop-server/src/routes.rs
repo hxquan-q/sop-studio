@@ -24,8 +24,8 @@ use crate::{chat_api, comments, folders, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
-/// 新建项目的整机 STEP 可达数百 MB。
-pub(crate) const NEW_PROJECT_LIMIT: usize = 1024 * 1024 * 1024;
+/// 放进项目文件夹或对话附件的原件上传上限：整机 STEP 可达数百 MB。
+pub(crate) const SOURCE_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// 路由共享的状态。存储是单机 SQLite，同一时刻只让一个请求使用。
 #[derive(Clone)]
@@ -62,7 +62,7 @@ where
 }
 
 /// 组装全部路由。`assets` 为空时只提供 `/api`；`solidcraft`（SolidCraft 命令行程序）
-/// 为空时新建项目只收实例清单，不收 STEP。其余功能不受影响。
+/// 为空时文件夹项目只能从实例清单导入，不读 STEP。其余功能不受影响。
 pub fn router(
     store: Store,
     assets: Option<Arc<dyn WebAssets>>,
@@ -128,10 +128,6 @@ impl AppState {
             )
             .route("/import", post(import))
             .route("/projects", get(projects))
-            .route(
-                "/projects/new",
-                post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
-            )
             .route("/imports", get(imports::jobs))
             .route("/imports/{id}", get(imports::job).delete(imports::cancel))
             .route("/folders/open", post(folders::open))
@@ -139,7 +135,7 @@ impl AppState {
             .route("/projects/{id}/folder", get(folders::folder))
             .route(
                 "/projects/{id}/folder/files",
-                post(folders::upload).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+                post(folders::upload).layer(DefaultBodyLimit::max(SOURCE_LIMIT)),
             )
             .route("/projects/{id}/folder/roles", put(folders::roles))
             .route("/projects/{id}/folder/import", post(folders::import))

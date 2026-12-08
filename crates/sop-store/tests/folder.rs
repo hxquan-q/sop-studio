@@ -1,11 +1,7 @@
 //! 文件夹项目的存储流程：打开文件夹、按内容认出原件、资料齐没齐、导入进空项目、原件变了标出、
-//! 改项目信息同步页眉、指认用处、生成的修订写进文件夹、按成品 SOP 选版式，以及 v5 库迁移。
+//! 改项目信息同步页眉、指认用处、生成的修订写进文件夹，以及 v5 库迁移。
 //!
 //! 运行：`cargo test -p sop-store --test folder`
-
-#[path = "../../sop-writer/tests/finished/mod.rs"]
-#[allow(dead_code, reason = "共用样本里的列宽常量这里用不到")]
-mod finished;
 
 use std::error::Error;
 use std::fs;
@@ -14,12 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use sop_ingest::{ProductDraft, ProjectMeta, import_project};
-use sop_model::{
-    Actor, FileRole, FolderImport, LayoutDraft, LayoutDraftUpdate, ProjectPatch, SourceState,
-};
+use sop_model::{Actor, FileRole, FolderImport, ProjectPatch, SourceState};
 use sop_store::{
-    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError,
-    finished_sop_layout, scan_folder,
+    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError, scan_folder,
 };
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -196,13 +189,13 @@ fn draft(store: &Store, id: &str, plan: &ImportPlan) -> Result<ProductDraft, Box
     )?)
 }
 
-fn import(store: &mut Store, id: &str, plan: &ImportPlan, layout: Option<&str>) -> TestResult {
+fn import(store: &mut Store, id: &str, plan: &ImportPlan) -> TestResult {
     let draft = draft(store, id, plan)?;
     let sources = [&plan.route, &plan.bom, &plan.geometry].map(|f| SourceFile {
         name: &f.rel,
         path: &f.path,
     });
-    store.import_into(id, draft, &sources, None, layout)?;
+    store.import_into(id, draft, &sources, None, None)?;
     Ok(())
 }
 
@@ -494,7 +487,7 @@ fn imports_into_the_empty_project_and_marks_changed_sources() -> TestResult {
         ],
         ["路线.csv", "资料/清单.xlsx", "实例.json"]
     );
-    import(&mut store, &id, &plan, None)?;
+    import(&mut store, &id, &plan)?;
 
     let project = store.project(&id)?;
     assert_eq!(
@@ -583,7 +576,7 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     let id = store.open_folder(path_str(&folder)?)?.id;
     let cache = FolderCache::default();
     let plan = ready(scan(&store, &cache, &id)?)?;
-    import(&mut store, &id, &plan, None)?;
+    import(&mut store, &id, &plan)?;
     let before = store.versioned_page(&id, "A01")?.version;
 
     let first = store.generate(&id)?;
@@ -677,7 +670,7 @@ fn output_is_not_written_into_a_moved_folder() -> TestResult {
     let folder = stocked(dir.path())?;
     let id = store.open_folder(path_str(&folder)?)?.id;
     let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
-    import(&mut store, &id, &plan, None)?;
+    import(&mut store, &id, &plan)?;
 
     fs::rename(&folder, dir.path().join("挪走了"))?;
     let rev = store.generate(&id)?;
@@ -699,7 +692,7 @@ fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
     let folder = stocked(dir.path())?;
     let id = store.open_folder(path_str(&folder)?)?.id;
     let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
-    import(&mut store, &id, &plan, None)?;
+    import(&mut store, &id, &plan)?;
 
     // 「输出」被一份普通文件占着，写不进去。
     fs::write(folder.join("输出"), "不是文件夹")?;
@@ -711,62 +704,6 @@ fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
         "{rev:?}"
     );
     assert_eq!(store.revisions(&id)?.len(), 1);
-    Ok(())
-}
-
-/// 按样本补齐指认，版式编号用 `id`，保存草稿。
-fn assign(store: &mut Store, draft: &LayoutDraft, id: &str) -> sop_store::Result<LayoutDraft> {
-    let mut layout = draft.layout.clone();
-    finished::assign(&mut layout);
-    layout.id = id.to_owned();
-    store.update_layout_draft(
-        &draft.id,
-        LayoutDraftUpdate {
-            sheet: draft.sheet.clone(),
-            layout,
-            checkboxes: finished::checkboxes(),
-        },
-    )
-}
-
-#[test]
-fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult {
-    let dir = TempDir::new()?;
-    let mut store = Store::open(dir.path().join("data"))?;
-    let cache = FolderCache::default();
-    let open = |store: &mut Store, name: &str| -> Result<(String, PathBuf), Box<dyn Error>> {
-        let folder = stocked(&dir.path().join(name))?;
-        Ok((store.open_folder(path_str(&folder)?)?.id, folder))
-    };
-
-    // 公司库还空着：用内置版式并写进公司库。
-    let (first, _) = open(&mut store, "一")?;
-    let plan = ready(scan(&store, &cache, &first)?)?;
-    import(&mut store, &first, &plan, None)?;
-    assert_eq!(store.pages(&first)?[0].layout_id, BUILTIN);
-
-    let bytes = finished::book()?;
-    let draft = store.create_layout_draft("成品.xlsx", &bytes)?;
-    assign(&mut store, &draft, "from-sop")?;
-    store.commit_layout_draft(&draft.id, "工程师")?;
-    assert_eq!(store.library()?.layouts.len(), 2);
-
-    // 文件夹里恰好一份成品 SOP，且对上公司库里恰好一个版式：用它。
-    let (second, folder) = open(&mut store, "二")?;
-    fs::write(folder.join("成品.xlsx"), &bytes)?;
-    let plan = ready(scan(&store, &cache, &second)?)?;
-    let sop = plan.sop.as_deref().ok_or("成品 SOP 应被认出")?;
-    let chosen = finished_sop_layout(sop, &store.library()?.layouts);
-    assert_eq!(chosen.as_deref(), Some("from-sop"));
-    import(&mut store, &second, &plan, chosen.as_deref())?;
-    assert_eq!(store.pages(&second)?[0].layout_id, "from-sop");
-
-    // 没有成品 SOP、公司库有好几个版式时用内置版式，不再要求选择。
-    let (third, _) = open(&mut store, "三")?;
-    let plan = ready(scan(&store, &cache, &third)?)?;
-    import(&mut store, &third, &plan, None)?;
-    assert_eq!(store.pages(&third)?[0].layout_id, BUILTIN);
-    assert_eq!(store.library()?.layouts.len(), 2, "内置版式不重复写入");
     Ok(())
 }
 

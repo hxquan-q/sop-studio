@@ -15,7 +15,7 @@ use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
-use crate::imports::{self, ImportState, NewProject, Target, Upload, bad_form, job_number};
+use crate::imports::{self, ImportInputs, ImportState, Upload, bad_form, job_number};
 use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
@@ -239,7 +239,7 @@ async fn auto_import(
             .filter(|e| e.job.project_id == project.id)
             .max_by_key(|e| job_number(&e.job.id));
         if let Some(entry) = latest {
-            let same = !explicit && entry.stamp.as_ref() == Some(&plan.stamp);
+            let same = !explicit && entry.stamp == plan.stamp;
             match &entry.job.state {
                 ImportState::Running { .. } | ImportState::Done => {
                     return Ok(job_import(&entry.job.id, &entry.job.state));
@@ -276,14 +276,13 @@ async fn auto_import(
     } else {
         (None, Some(geometry))
     };
-    let new = NewProject {
+    let new = ImportInputs {
         meta: ProjectMeta {
             id: project.id.clone(),
             name: project.name.clone(),
             model: project.model.clone(),
             revision: project.revision.clone(),
         },
-        aliases: Vec::new(),
         route: Upload {
             name: route.rel,
             path: route.path,
@@ -294,7 +293,8 @@ async fn auto_import(
         },
         step,
         assembly,
-        target: Target::Folder { sop, stamp },
+        sop,
+        stamp,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {
