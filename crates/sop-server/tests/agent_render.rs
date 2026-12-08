@@ -207,14 +207,6 @@ struct Studio {
 
 impl Studio {
     fn new(native: Option<(&Path, &Path)>, strong: bool) -> Result<Self> {
-        Self::with_bom(native, strong, None)
-    }
-
-    fn with_bom(
-        native: Option<(&Path, &Path)>,
-        strong: bool,
-        legacy_bom: Option<&Path>,
-    ) -> Result<Self> {
         let dir = TempDir::new()?;
         let step = dir.path().join("controlled.step");
         let (exe, drawing, tree) = if let Some((exe, source)) = native {
@@ -231,32 +223,23 @@ impl Studio {
             )
         };
         let route = dir.path().join("route.csv");
-        let bom_name = if legacy_bom.is_some() {
-            "legacy-bom.xls"
-        } else {
-            "bom.xlsx"
-        };
-        let bom = dir.path().join(bom_name);
+        let bom = dir.path().join("bom.xlsx");
         fs::write(
             &route,
             "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
         )?;
-        if let Some(legacy) = legacy_bom {
-            fs::copy(legacy, &bom)?;
+        let mut pkg = Package::from_bytes(&sample::bom_xlsx()?)?;
+        let part = "xl/worksheets/sheet1.xml";
+        let mut sheet = SheetXml::parse(&pkg.text(part)?)?;
+        if strong {
+            sheet.set_text(CellRef::parse("G1")?, None, "图号");
+            sheet.set_text(CellRef::parse("G2")?, None, drawing);
         } else {
-            let mut pkg = Package::from_bytes(&sample::bom_xlsx()?)?;
-            let part = "xl/worksheets/sheet1.xml";
-            let mut sheet = SheetXml::parse(&pkg.text(part)?)?;
-            if strong {
-                sheet.set_text(CellRef::parse("G1")?, None, "图号");
-                sheet.set_text(CellRef::parse("G2")?, None, drawing);
-            } else {
-                // 只有名称相似，不能因此将两个实例分配给 BOM。
-                sheet.set_text(CellRef::parse("D2")?, None, drawing);
-            }
-            pkg.set(part, sheet.to_xml().into_bytes());
-            fs::write(&bom, pkg.to_bytes()?)?;
+            // 只有名称相似，不能因此将两个实例分配给 BOM。
+            sheet.set_text(CellRef::parse("D2")?, None, drawing);
         }
+        pkg.set(part, sheet.to_xml().into_bytes());
+        fs::write(&bom, pkg.to_bytes()?)?;
         let draft = import_project(
             ProjectMeta {
                 id: PROJECT.into(),
@@ -275,7 +258,7 @@ impl Studio {
                 path: &route,
             },
             SourceFile {
-                name: bom_name,
+                name: "bom.xlsx",
                 path: &bom,
             },
             SourceFile {
@@ -1043,6 +1026,52 @@ fn legacy_bom_scanner_reads_only_the_production_sheet() -> Result {
     Ok(())
 }
 
+fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
+    let dir = TempDir::new()?;
+    let step = dir.path().join("controlled.step");
+    let route = dir.path().join("route.csv");
+    let bom = Path::new(LEGACY_BOM);
+    fs::copy(source, &step)?;
+    fs::write(
+        &route,
+        "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
+    )?;
+    let tree = SolidCraft::new(exe).assembly(&step, &dir.path().join("cad-cache"))?;
+    let draft = import_project(
+        ProjectMeta {
+            id: PROJECT.into(),
+            name: "合成装配".into(),
+            model: String::new(),
+            revision: "1".into(),
+        },
+        &route,
+        bom,
+        &tree,
+        &[],
+    )?;
+    let files = [
+        SourceFile {
+            name: "route.csv",
+            path: &route,
+        },
+        SourceFile {
+            name: "legacy-bom.xls",
+            path: bom,
+        },
+        SourceFile {
+            name: "controlled.step",
+            path: &step,
+        },
+    ];
+    let mut store = Store::open(dir.path().join("studio"))?;
+    store.create_project(draft, &files, Some(2), None)?;
+    let mut library = store.library()?;
+    library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
+    store.put_library(&library)?;
+    drop(store);
+    Studio::open(dir, exe.to_owned(), None)
+}
+
 /// 双圆柱公开样本、合成工序和真实 BIFF8 物料工作簿；不依赖私有生产资料。
 #[tokio::test]
 #[ignore = "由 scripts/check-cad-workbook.mjs 提供固定版本 SolidCraft 和公开 STEP"]
@@ -1056,7 +1085,7 @@ async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Re
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
     );
-    let studio = Studio::with_bom(Some((&exe, &step)), true, Some(legacy))?;
+    let studio = studio_with_legacy_bom(&exe, &step)?;
     let store = Store::open(studio.dir.path().join("studio"))?;
     let archived = store.ingest_record(PROJECT)?;
     assert_eq!(archived.bom, sop_ingest::read_bom(legacy)?);
