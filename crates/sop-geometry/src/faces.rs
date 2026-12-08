@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::GeometryError;
 use crate::cylinder::{Convexity, Cylinder};
 use crate::first_result;
-use crate::math::Vec3;
+use crate::math::{Vec3, finite};
 
 /// 点与材料的关系，取自 `inspect.classify_points` 的一项结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -193,9 +193,3 @@ pub fn convexities(
 
 /// 点积绝对值低于它视为没有方向信息。
 const SAMPLES_TOL: f64 = 1e-9;
-
-fn finite(v: [f64; 3]) -> Option<Vec3> {
-    v.iter()
-        .all(|c| c.is_finite())
-        .then(|| Vec3::new(v[0], v[1], v[2]))
-}

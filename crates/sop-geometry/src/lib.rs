@@ -3,6 +3,7 @@
 //! 验证：`cargo test -p sop-geometry`。
 
 mod cylinder;
+mod diff;
 mod faces;
 mod facts;
 mod math;
@@ -10,6 +11,10 @@ mod query;
 mod tree;
 
 pub use cylinder::{BodyCylinders, Convexity, Cylinder, read_cylinders};
+pub use diff::{
+    Change, ChangeKind, InstanceFacts, OccurrenceProperties, POSITION_TOL, SIZE_TOL, Snapshot,
+    VOLUME_REL_TOL, Version, diff, read_occurrence_properties,
+};
 pub use faces::{
     Classification, Classified, FacePoint, FacePoints, convexities, cylinder_convexity,
     read_classification, read_face_points,

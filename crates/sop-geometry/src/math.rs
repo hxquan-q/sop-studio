@@ -87,6 +87,13 @@ pub fn axis_distance(axis: &Ray, point: Vec3) -> f64 {
     (point - axis.origin).cross(axis.direction).norm()
 }
 
+/// 三个分量都有限时构造向量。
+pub(crate) fn finite(v: [f64; 3]) -> Option<Vec3> {
+    v.iter()
+        .all(|c| c.is_finite())
+        .then(|| Vec3::new(v[0], v[1], v[2]))
+}
+
 /// 4×4 刚体变换，`m[col][row]`，平移在第 3 列。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Xf3(pub [[f64; 4]; 4]);

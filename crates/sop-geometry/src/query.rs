@@ -32,6 +32,15 @@ impl Aabb {
             && p.z >= self.min.z
             && p.z <= self.max.z
     }
+
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max).scale(0.5)
+    }
+
+    /// 各轴边长。
+    pub fn extents(&self) -> Vec3 {
+        self.max - self.min
+    }
 }
 
 /// 筛选条件，可任意组合。
