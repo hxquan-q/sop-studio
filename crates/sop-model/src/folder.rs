@@ -65,6 +65,8 @@ pub struct FolderState {
     pub files: Vec<FolderFile>,
     /// 超过 4 层或 2000 个条目，或有子文件夹读不了，`files` 没有列全。没列全时不导入。
     pub truncated: bool,
+    /// 生成修订时工作簿另存进的子文件夹名；`files` 里在它下面的是输出，不是原件。
+    pub output_dir: String,
     pub import: FolderImport,
 }
 

@@ -2201,6 +2201,7 @@ mod tests {
             missing: false,
             files: Vec::new(),
             truncated: false,
+            output_dir: "输出".into(),
             import,
         };
         let waiting = folder_json(

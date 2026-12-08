@@ -28,7 +28,11 @@ export const roleLabels: Record<FileRole, string> = {
 };
 
 const ASSIGNABLE: FileRole[] = ["route", "bom", "step", "assembly", "finishedSop"];
-const OUTPUT_DIR = "输出/";
+
+/** 在输出子文件夹里的文件。 */
+function isOutput(state: FolderState, file: FolderFile) {
+  return file.path.startsWith(`${state.outputDir}/`);
+}
 
 function fileIcon(path: string): LucideIcon {
   if (/\.(xlsx?|xlsm|csv)$/i.test(path)) return FileSpreadsheet;
@@ -121,7 +125,7 @@ export function FolderSources({ folder, onRelocate }: { folder: FolderView; onRe
     );
   }
 
-  const sources = state.files.filter((f) => !f.path.startsWith(OUTPUT_DIR));
+  const sources = state.files.filter((f) => !isOutput(state, f));
 
   const drop = {
     onDragOver: (e: DragEvent) => {
@@ -206,8 +210,8 @@ export function FolderSources({ folder, onRelocate }: { folder: FolderView; onRe
 
 /** 项目栏里的「输出」：生成时写进文件夹的工作簿。 */
 export function FolderOutputs({ state }: { state?: FolderState }) {
-  const outputs = state?.files.filter((f) => f.path.startsWith(OUTPUT_DIR)) ?? [];
-  if (!outputs.length) return null;
+  const outputs = state ? state.files.filter((f) => isOutput(state, f)) : [];
+  if (!state || !outputs.length) return null;
   return (
     <SidebarGroup>
       <SidebarGroupLabel>输出</SidebarGroupLabel>
@@ -217,7 +221,7 @@ export function FolderOutputs({ state }: { state?: FolderState }) {
             <SidebarMenuItem key={file.path} title={file.path}
               className="flex h-8 items-center gap-2 px-2 text-sm [&>svg]:size-4 [&>svg]:shrink-0">
               <FileSpreadsheet className="text-muted-foreground" />
-              <span className="truncate">{file.path.slice(OUTPUT_DIR.length)}</span>
+              <span className="truncate">{file.path.slice(state.outputDir.length + 1)}</span>
             </SidebarMenuItem>
           ))}
         </SidebarMenu>

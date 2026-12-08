@@ -218,6 +218,7 @@ pub(crate) async fn folder_state(
             missing,
             files,
             truncated,
+            output_dir: sop_store::OUTPUT_DIR.into(),
             import,
         });
     }

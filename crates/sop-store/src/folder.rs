@@ -14,7 +14,7 @@ use crate::error::{Result, StoreError, io_at};
 use crate::store::{Store, folder_key, from_json, safe_rel, save_page, save_project, to_json};
 
 /// Studio 写出修订工作簿的子文件夹。
-const OUTPUT: &str = "输出";
+pub const OUTPUT_DIR: &str = "输出";
 
 /// 读文件夹状态时要的存储内容。持存储锁时取出，扫描文件夹时不再占用存储。
 #[derive(Debug, Clone)]
@@ -247,7 +247,7 @@ pub(crate) fn write_output(project: &Project, rev: &Revision, bytes: &[u8]) -> O
     if !folder.is_dir() {
         return Some(format!("项目文件夹 {} 不在原位置", folder.display()));
     }
-    let dir = folder.join(OUTPUT);
+    let dir = folder.join(OUTPUT_DIR);
     let path = dir.join(format!("{}_R{}.xlsx", file_stem(&project.name), rev.number));
     let exists = || Some(format!("{} 已有同名文件，没有覆盖", path.display()));
     let failed = |e: io::Error| Some(format!("写入 {} 失败：{e}", path.display()));

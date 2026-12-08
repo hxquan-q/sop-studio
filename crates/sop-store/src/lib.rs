@@ -25,7 +25,7 @@ pub use chat::{ConversationUpdate, DraftCell, NewTask, OperationDraft, TaskChang
 pub use create::{IngestRecord, SourceFile};
 pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field_value};
 pub use error::{Result, StoreError};
-pub use folder::{FolderSnapshot, Incoming, place_files};
+pub use folder::{FolderSnapshot, Incoming, OUTPUT_DIR, place_files};
 pub use import::{ImportReport, ProjectImport};
 pub use review::{finding_operation, gates};
 pub use scan::{
