@@ -86,6 +86,40 @@ pub(crate) struct ImportEntry {
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
 
+/// 在扫描后的快速查询和锁内登记共用同一规则。显式重试只绕过失败或取消的记录。
+pub(crate) fn current_job(
+    state: &AppState,
+    id: &str,
+    stamp: &Stamp,
+    selection: &SourceSelection,
+    explicit_retry: bool,
+) -> Option<ImportJob> {
+    let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
+    reusable_job(&jobs, id, stamp, selection, explicit_retry)
+}
+
+fn reusable_job(
+    jobs: &HashMap<String, ImportEntry>,
+    id: &str,
+    stamp: &Stamp,
+    selection: &SourceSelection,
+    explicit_retry: bool,
+) -> Option<ImportJob> {
+    let entry = jobs
+        .values()
+        .filter(|entry| entry.job.project_id == id)
+        .max_by_key(|entry| job_number(&entry.job.id))?;
+    match &entry.job.state {
+        ImportState::Running { .. } | ImportState::Done => Some(entry.job.clone()),
+        ImportState::Failed { .. } | ImportState::Cancelled
+            if !explicit_retry && &entry.stamp == stamp && &entry.selection == selection =>
+        {
+            Some(entry.job.clone())
+        }
+        ImportState::Failed { .. } | ImportState::Cancelled => None,
+    }
+}
+
 /// 一份原件：在项目文件夹里的相对路径（也是存档用的名字）和本机位置。
 pub(crate) struct Upload {
     pub(crate) name: String,
@@ -111,10 +145,11 @@ pub(crate) struct ImportInputs {
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
-/// （失败时是原因）；没排上，或项目已有进行中的导入而直接返回那件时，`then` 随之丢弃。
+/// （失败时是原因）；没排上或返回已有作业时，`then` 随之丢弃。
 pub(crate) async fn start(
     state: &AppState,
     mut new: ImportInputs,
+    explicit_retry: bool,
     then: impl FnOnce(&Mutex<Store>, &Result<(), String>) + Send + 'static,
 ) -> ApiResult<ImportJob> {
     let geometry = match (new.step.take(), new.assembly.take()) {
@@ -144,11 +179,9 @@ pub(crate) async fn start(
             return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
         }
         let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(running) = jobs
-            .values()
-            .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
-        {
-            return Ok((running.job.clone(), s.solidcraft_cache(), false));
+        // 从扫描到拿锁期间，另一个请求可能已经把同版本的作业跑到失败。
+        if let Some(existing) = reusable_job(&jobs, &id, &stamp, &selection, explicit_retry) {
+            return Ok((existing, s.solidcraft_cache(), false));
         }
         let job = ImportJob {
             id: format!("import-{}", jobs.len() + 1),
@@ -442,6 +475,130 @@ pub(crate) async fn ingest_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_admission_reuses_failure_settled_since_its_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sop_model::Actor;
+        use sop_store::{ImportPlan, ScanOutcome, listed_file_sha256, scan_folder};
+        use std::{fs, time::Duration};
+        use tokio::{sync::oneshot, time::timeout};
+
+        let dir = tempfile::TempDir::new()?;
+        let root = dir.path().join("sources");
+        let mut store = Store::open(dir.path().join("data"))?;
+        let project = store.open_folder(root.to_str().ok_or("non-UTF-8 fixture path")?)?;
+        let route = root.join("route.csv");
+        let route_text = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\n";
+        fs::write(&route, route_text)?;
+        for (name, role) in [
+            ("bom.xlsx", FileRole::Bom),
+            ("geometry.json", FileRole::Assembly),
+        ] {
+            fs::write(root.join(name), b"incomplete fixture")?;
+            let sha = listed_file_sha256(&root, name)?;
+            store.assign_checked_file_role(
+                &project.id,
+                &Actor::Engineer { name: None },
+                &root,
+                name,
+                Some((role, sha)),
+            )?;
+        }
+        let state = AppState::new(store, None, None)?;
+        let prepare = || -> Result<ImportInputs, Box<dyn std::error::Error>> {
+            let snapshot = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned")?
+                .folder_snapshot(&project.id)?;
+            let ScanOutcome::Ready(ImportPlan {
+                route,
+                bom,
+                geometry,
+                sop,
+                stamp,
+                ..
+            }) = scan_folder(&snapshot, &state.folders)?.outcome
+            else {
+                return Err("fixture must qualify for an automatic import".into());
+            };
+            Ok(ImportInputs {
+                meta: ProjectMeta {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    model: project.model.clone(),
+                    revision: project.revision.clone(),
+                },
+                route: Upload {
+                    name: route.rel,
+                    path: route.path,
+                },
+                bom: Upload {
+                    name: bom.rel,
+                    path: bom.path,
+                },
+                step: None,
+                assembly: Some(Upload {
+                    name: geometry.rel,
+                    path: geometry.path,
+                }),
+                sop,
+                stamp,
+                selection: SourceSelection::from_snapshot(&snapshot),
+            })
+        };
+
+        // Both readers completed their scan while no previous job existed. Delay the second
+        // registration until the first has actually reached Failed; no polling or sleep needed.
+        let pending = prepare()?;
+        assert!(
+            state
+                .imports
+                .lock()
+                .map_err(|_| "jobs lock poisoned")?
+                .is_empty()
+        );
+        async fn fail(
+            state: &AppState,
+            inputs: ImportInputs,
+            explicit: bool,
+        ) -> Result<ImportJob, Box<dyn std::error::Error>> {
+            let (done, finished) = oneshot::channel();
+            let job = start(state, inputs, explicit, move |_, outcome| {
+                let _ = done.send(outcome.is_err());
+            })
+            .await
+            .map_err(|e| e.message)?;
+            assert!(timeout(Duration::from_secs(5), finished).await??);
+            Ok(job)
+        }
+
+        let first = fail(&state, prepare()?, false).await?;
+        let delayed = start(&state, pending, false, |_, _| {})
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(delayed.id, first.id, "duplicate fast failure was queued");
+        assert!(matches!(delayed.state, ImportState::Failed { .. }));
+
+        let explicit = fail(&state, prepare()?, true).await?;
+        assert_ne!(explicit.id, first.id, "manual retry must still run");
+        fs::write(&route, format!("{route_text}A02,检验,否\n"))?;
+        let changed = fail(&state, prepare()?, false).await?;
+        assert_ne!(
+            changed.id, explicit.id,
+            "a new source version must still run"
+        );
+        assert_eq!(
+            state
+                .imports
+                .lock()
+                .map_err(|_| "jobs lock poisoned")?
+                .len(),
+            3
+        );
+        Ok(())
+    }
 
     #[test]
     fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), String> {

@@ -15,9 +15,7 @@ use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
-use crate::imports::{
-    self, ImportInputs, ImportState, SourceSelection, Upload, bad_form, job_number,
-};
+use crate::imports::{self, ImportInputs, ImportState, SourceSelection, Upload, bad_form};
 use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
@@ -284,24 +282,8 @@ async fn auto_import(
     trigger: Trigger,
 ) -> ApiResult<Option<FolderImport>> {
     let explicit = trigger == Trigger::Explicit;
-    {
-        let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-        let latest = jobs
-            .values()
-            .filter(|e| e.job.project_id == project.id)
-            .max_by_key(|e| job_number(&e.job.id));
-        if let Some(entry) = latest {
-            let same = !explicit && entry.stamp == plan.stamp && entry.selection == selection;
-            match &entry.job.state {
-                ImportState::Running { .. } | ImportState::Done => {
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
-                }
-                ImportState::Failed { .. } | ImportState::Cancelled if same => {
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
-                }
-                ImportState::Failed { .. } | ImportState::Cancelled => {}
-            }
-        }
+    if let Some(job) = imports::current_job(state, &project.id, &plan.stamp, &selection, explicit) {
+        return Ok(job_import(&job.id, &job.state));
     }
     if trigger == Trigger::Never {
         return Ok(Some(FolderImport::Waiting {
@@ -350,7 +332,7 @@ async fn auto_import(
         selection,
     };
     let pid = project.id.clone();
-    let started = imports::start(state, new, move |_, outcome| {
+    let started = imports::start(state, new, explicit, move |_, outcome| {
         let note = match outcome {
             Ok(()) => format!("- 项目 {pid} 文件夹里的资料已导入，可用 project 查看。"),
             Err(reason) => format!("- 项目 {pid} 文件夹里的资料导入失败：{reason}"),
