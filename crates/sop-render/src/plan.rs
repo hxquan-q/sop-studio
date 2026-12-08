@@ -165,7 +165,7 @@ fn crosses(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
     d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
-fn panel_finding(view_id: &str, key: &str, message: &str) -> Finding {
+pub(crate) fn panel_finding(view_id: &str, key: &str, message: &str) -> Finding {
     Finding {
         id: format!("render:{view_id}:{key}"),
         severity: Severity::Review,

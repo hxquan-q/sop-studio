@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 sop-model.workspace = true
+png = "0.18.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

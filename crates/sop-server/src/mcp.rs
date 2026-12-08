@@ -390,6 +390,14 @@ fn input_schema(name: &str) -> Value {
                     "slot": {"type": "integer", "minimum": 0},
                     "intent": text("这张图要让操作员看清什么"),
                     "side": {"type": "string", "enum": ["front", "back", "both"]},
+                    "explode": object(json!({
+                        "direction": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "世界坐标中的移动方向；不填时从 context 的中心指向 focus 的中心，此时必须给 context"},
+                        "distance": {"type": "number", "exclusiveMinimum": 0, "description": "移开的距离，毫米；不填时取焦点件中最大的包围盒对角线长"},
+                    }), &[]),
+                    "section": object(json!({
+                        "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米"},
+                        "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面法向，指向要剖掉的一侧"},
+                    }), &["origin", "normal"]),
                 }), &["purpose", "focus", "slot", "intent", "side"]),
             }),
             &["pageId", "order"],

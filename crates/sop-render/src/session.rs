@@ -19,6 +19,42 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// stderr 只留末尾这么多字节，用于报错。
 const STDERR_TAIL: usize = 4096;
 
+/// 出图用到的会话操作；单元测试用脚本化的假会话代替 SolidCraft 子进程。
+pub(crate) trait Link: Send {
+    /// 调用一个 MCP 工具，返回解包后的结构化结果。
+    fn tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError>;
+
+    fn is_broken(&self) -> bool;
+
+    fn mark_broken(&mut self);
+
+    /// 经 `call_command` 调用 SolidCraft 命令。
+    fn command(
+        &mut self,
+        id: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        self.tool(
+            "call_command",
+            json!({ "id": id, "params": params }),
+            timeout,
+        )
+        .map_err(|e| match e {
+            RenderError::Command { message, .. } => RenderError::Command {
+                name: id.to_owned(),
+                message,
+            },
+            other => other,
+        })
+    }
+}
+
 pub(crate) struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -99,14 +135,6 @@ impl Session {
         })
     }
 
-    pub(crate) fn is_broken(&self) -> bool {
-        self.broken
-    }
-
-    pub(crate) fn mark_broken(&mut self) {
-        self.broken = true;
-    }
-
     /// MCP 握手。
     pub(crate) fn initialize(&mut self, timeout: Duration) -> Result<(), RenderError> {
         self.request(
@@ -120,9 +148,18 @@ impl Session {
         )?;
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }))
     }
+}
 
-    /// 调用一个 MCP 工具，返回解包后的结构化结果。
-    pub(crate) fn tool(
+impl Link for Session {
+    fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    fn mark_broken(&mut self) {
+        self.broken = true;
+    }
+
+    fn tool(
         &mut self,
         name: &str,
         arguments: Value,
@@ -161,28 +198,9 @@ impl Session {
             other => Ok(other),
         }
     }
+}
 
-    /// 经 `call_command` 调用 SolidCraft 命令。
-    pub(crate) fn command(
-        &mut self,
-        id: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, RenderError> {
-        self.tool(
-            "call_command",
-            json!({ "id": id, "params": params }),
-            timeout,
-        )
-        .map_err(|e| match e {
-            RenderError::Command { message, .. } => RenderError::Command {
-                name: id.to_owned(),
-                message,
-            },
-            other => other,
-        })
-    }
-
+impl Session {
     fn request(
         &mut self,
         method: &str,
