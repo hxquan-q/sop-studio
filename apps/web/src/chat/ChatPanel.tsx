@@ -18,6 +18,7 @@ import type { FolderState } from "../model/FolderState";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
+import { ChatProjectContext } from "./ChatProjectContext";
 import { ChatStarters } from "./ChatStarters";
 import { Composer } from "./Composer";
 import { groupByProject, History } from "./History";
@@ -182,6 +183,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  const headerWorkspace = ws && ws.project.id === ws.projectId && (selectedProjectId() ?? ws.projectId) === ws.projectId
+    ? ws.project : undefined;
   const feedAvailable = !error && transport === "connected";
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
@@ -309,18 +312,23 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   return (
     <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
       <MessageScrollerProvider key={cid} autoScroll>
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
+      <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3 py-1.5">
         <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
-          {cid ? view?.conversation.title ?? "Agent" : "Agent"}
-        </h2>
-        <div role="status" className="min-w-0 shrink-0 empty:hidden">
-          {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
-            : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
-            : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
-            : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
-            : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
-            : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
+              {cid ? view?.conversation.title ?? "Agent" : "Agent"}
+            </h2>
+            <div role="status" className="min-w-0 shrink-0 empty:hidden">
+              {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
+                : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
+                : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
+                : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
+                : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
+                : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+            </div>
+          </div>
+          <ChatProjectContext cid={cid} conversation={view?.conversation} workspace={headerWorkspace} projectNames={projectNames} />
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} />}
