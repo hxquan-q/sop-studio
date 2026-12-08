@@ -59,7 +59,8 @@ export function DraftAttachments({ files, active, locked, localLocked, canReturn
               {kind !== "attachment" && (
                 <div className="flex w-full min-w-0 flex-wrap gap-1 px-1 pb-1">
                   {kind === "unchecked" ? (
-                    <Button size="xs" variant="outline" disabled={locked} aria-label={`检查 XLSX：${file.name}`} onClick={() => check(entry)}>
+                    <Button size="xs" variant="outline" aria-disabled={locked} aria-busy={action === "check" || undefined}
+                      className="aria-disabled:opacity-50" aria-label={`${error ? "重新检查" : "检查"} XLSX：${file.name}`} onClick={() => { if (!locked) check(entry); }}>
                       <ScanSearch data-icon="inline-start" />{error ? "重新检查" : "检查 XLSX"}
                     </Button>
                   ) : <>

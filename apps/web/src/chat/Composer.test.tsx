@@ -85,7 +85,7 @@ it("XLSX 检查失败不会暗中转成普通附件，保留原件和文字等�
   expect(ensure).not.toHaveBeenCalled();
   expect(onValue).not.toHaveBeenCalled();
   expect(uploadAttachment).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
+  fireEvent.click(screen.getByRole("button", { name: `重新检查 XLSX：${workbook.name}` }));
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-disabled", "false"));
   expect(uploadAttachment).not.toHaveBeenCalled();
 });
@@ -309,4 +309,27 @@ it("附件上传已确认不代表消息已确认，显式重试复用附件回�
   expect(screen.queryByText("消息未确认")).not.toBeInTheDocument();
   expect(uploadAttachment).toHaveBeenCalledExactlyOnceWith("c1", bom);
   expect(onSend.mock.calls[0]).toEqual(onSend.mock.calls[1]);
+});
+
+it("异步检查失败时焦点留在同一份文件的重新检查按钮，忙碌时不会再次调用", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  let reject!: (reason: Error) => void;
+  vi.mocked(recognizeWorkbook).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  drop(workbook);
+  const check = screen.getByRole("button", { name: "检查 XLSX：sample.xlsx" });
+  act(() => check.focus());
+  fireEvent.click(check);
+  expect(check).toHaveFocus();
+  expect(check).toHaveAttribute("aria-disabled", "true");
+  expect(check).toHaveAttribute("aria-busy", "true");
+  fireEvent.click(check);
+  expect(recognizeWorkbook).toHaveBeenCalledTimes(1);
+
+  await act(async () => reject(new Error("检查失败")));
+  expect(check).toHaveFocus();
+  expect(check).toHaveTextContent("重新检查");
+  expect(check).toHaveAccessibleName("重新检查 XLSX：sample.xlsx");
+  expect(check).toHaveAttribute("aria-disabled", "false");
+  expect(check).not.toHaveAttribute("aria-busy");
+  expect(onSend).not.toHaveBeenCalled();
 });
