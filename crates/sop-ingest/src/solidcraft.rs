@@ -451,6 +451,7 @@ pub fn file_sha256(path: &Path) -> Result<String, IngestError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
     #[cfg(windows)]
