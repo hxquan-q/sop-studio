@@ -1,8 +1,13 @@
-import { Button, Dialog, Tabs } from "@raystack/apsara";
 import { CircleCheck, Undo2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { errorText } from "../../lib/api";
 import { confirmAllDrafts, confirmDrafts, engineerName, rememberEngineer, revertDrafts } from "../../lib/chat";
+import { alertClass } from "./form";
 
 type Action = "confirm" | "revert";
 
@@ -17,6 +22,7 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
   /** 确认或撤回之后重读草稿和项目。 */
   done: () => void;
 }) {
+  const id = useId();
   const [asking, setAsking] = useState<Action>();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -51,41 +57,38 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
 
   return (
     <>
-      {error && <span className="op-summary flow-error" role="alert">{error}</span>}
-      <div className="op-toolbar-actions">
-        <Tabs value={compare ? "diff" : "after"} onValueChange={(value) => setCompare(value === "diff")}
-          variant="segmented" size="small" className="op-view">
-          <Tabs.List>
-            <Tabs.Tab value="after">改后</Tabs.Tab>
-            <Tabs.Tab value="diff">对比</Tabs.Tab>
-          </Tabs.List>
+      {error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{error}</span>}
+      <div className="flex flex-none items-center gap-2">
+        <Tabs value={compare ? "diff" : "after"} onValueChange={(value) => setCompare(value === "diff")}>
+          <TabsList className="group-data-horizontal/tabs:h-7">
+            <TabsTrigger value="after">改后</TabsTrigger>
+            <TabsTrigger value="diff">对比</TabsTrigger>
+          </TabsList>
         </Tabs>
-        <Button type="button" variant="outline" color="neutral" size="small" leadingIcon={<Undo2 size={14} />}
-          disabled={busy} onClick={() => start("revert")}>撤回本页</Button>
-        <Button type="button" size="small" leadingIcon={<CircleCheck size={14} />}
-          disabled={busy} onClick={() => start("confirm")}>确认草稿</Button>
+        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => start("revert")}>
+          <Undo2 data-icon="inline-start" />撤回本页
+        </Button>
+        <Button type="button" size="sm" disabled={busy} onClick={() => start("confirm")}>
+          <CircleCheck data-icon="inline-start" />确认草稿
+        </Button>
       </div>
       {asking && (
         <Dialog open onOpenChange={(open) => { if (!open) setAsking(undefined); }}>
-          <Dialog.Content showCloseButton={false}>
-            <Dialog.Header>
-              <Dialog.Title>{actionLabels[asking]}</Dialog.Title>
-            </Dialog.Header>
-            <form onSubmit={submitName}>
-              <Dialog.Body>
-                <fieldset className="flow-fields">
-                  <label>
-                    {asking === "confirm" ? "确认人姓名" : "撤回人姓名"}
-                    <input value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
-                  </label>
-                </fieldset>
-              </Dialog.Body>
-              <Dialog.Footer>
-                <Button type="submit" disabled={!name.trim()}>{actionLabels[asking]}</Button>
+          <DialogContent showCloseButton={false} aria-describedby={undefined}>
+            <DialogHeader>
+              <DialogTitle>{actionLabels[asking]}</DialogTitle>
+            </DialogHeader>
+            <form onSubmit={submitName} className="flex flex-col gap-4">
+              <Field>
+                <FieldLabel htmlFor={id}>{asking === "confirm" ? "确认人姓名" : "撤回人姓名"}</FieldLabel>
+                <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
+              </Field>
+              <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setAsking(undefined)}>取消</Button>
-              </Dialog.Footer>
+                <Button type="submit" disabled={!name.trim()}>{actionLabels[asking]}</Button>
+              </DialogFooter>
             </form>
-          </Dialog.Content>
+          </DialogContent>
         </Dialog>
       )}
     </>
@@ -98,6 +101,7 @@ export function BatchConfirmDrafts({ projectId, disabled, done }: {
   disabled?: boolean;
   done: () => void;
 }) {
+  const id = useId();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState(() => engineerName());
   const [busy, setBusy] = useState(false);
@@ -123,32 +127,28 @@ export function BatchConfirmDrafts({ projectId, disabled, done }: {
 
   return (
     <>
-      <Button type="button" size="small" leadingIcon={<CircleCheck size={14} />}
-        disabled={disabled || busy} onClick={() => { setError(""); setOpen(true); }}>
+      <Button type="button" size="sm" disabled={disabled || busy} onClick={() => { setError(""); setOpen(true); }}>
+        <CircleCheck data-icon="inline-start" />
         {busy ? "正在确认…" : "确认全部草稿"}
       </Button>
       {open && (
         <Dialog open onOpenChange={(next) => { if (!next && !busy) setOpen(false); }}>
-          <Dialog.Content showCloseButton={false}>
-            <Dialog.Header>
-              <Dialog.Title>确认全部草稿</Dialog.Title>
-            </Dialog.Header>
-            <form onSubmit={submit}>
-              <Dialog.Body>
-                {error && <p className="flow-error" role="alert">{error}</p>}
-                <fieldset className="flow-fields">
-                  <label>
-                    确认人姓名
-                    <input value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
-                  </label>
-                </fieldset>
-              </Dialog.Body>
-              <Dialog.Footer>
-                <Button type="submit" disabled={!name.trim() || busy}>确认全部草稿</Button>
+          <DialogContent showCloseButton={false} aria-describedby={undefined}>
+            <DialogHeader>
+              <DialogTitle>确认全部草稿</DialogTitle>
+            </DialogHeader>
+            <form onSubmit={submit} className="flex flex-col gap-4">
+              {error && <p className={alertClass} role="alert">{error}</p>}
+              <Field>
+                <FieldLabel htmlFor={id}>确认人姓名</FieldLabel>
+                <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
+              </Field>
+              <DialogFooter>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
-              </Dialog.Footer>
+                <Button type="submit" disabled={!name.trim() || busy}>确认全部草稿</Button>
+              </DialogFooter>
             </form>
-          </Dialog.Content>
+          </DialogContent>
         </Dialog>
       )}
     </>

@@ -1,6 +1,11 @@
-import { Button, EmptyState, IconButton, Spinner, Tabs } from "@raystack/apsara";
 import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Spinner } from "@/components/ui/spinner";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import type { Comment } from "../../model/Comment";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
@@ -20,7 +25,8 @@ import type { useRenderJob } from "../../lib/useRenderJob";
 import { CommentCount, CommentSection, openCount, useCommentDraft } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
-import { ChangeSection, FindingSection, Inspector, PageSection } from "./Inspector";
+import { alertClass } from "./form";
+import { ChangeSection, FindingSection, Inspector, inspectorClass, PageSection } from "./Inspector";
 import { InspectorRail, type RailItem } from "./InspectorRail";
 import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
@@ -29,7 +35,9 @@ import { RecipeEditor } from "./RecipeEditor";
 import { RenderForm } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
-import "./drafts.css";
+
+const canvasClass = "min-w-0 overflow-auto bg-canvas px-6 pt-5 pb-10";
+const sideClass = "w-[340px] overflow-auto border-l bg-card";
 
 type OperationPageProps = {
   project: Project;
@@ -84,7 +92,7 @@ function OperationList({ route, activeId, pageOps, openOn }: {
     mounted.current = true;
   }, [activeId]);
   return (
-    <nav className="op-list" aria-label="工序">
+    <nav className="overflow-auto border-r bg-sidebar p-2" aria-label="工序">
       {route.map((operation) => {
         const active = operation.id === activeId;
         return (
@@ -92,17 +100,17 @@ function OperationList({ route, activeId, pageOps, openOn }: {
             key={operation.id}
             ref={active ? activeRef : undefined}
             href={routeHref({ page: "operation", operationId: operation.id })}
-            className={active ? "op-item is-active" : "op-item"}
+            className="grid gap-0.5 rounded-lg px-2.5 py-1.5 outline-none hover:bg-sidebar-accent focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary"
             aria-current={active ? "page" : undefined}
           >
-            <span className="op-item-line">
-              <code>{operation.code}</code>
-              {operation.keyStation && <Star className="op-star" size={12} aria-label="关键工位" />}
-              {pageOps.has(operation.id) && <FileText className="op-has-page" size={12} aria-label="有页面" />}
+            <span className="flex items-center gap-1.5 *:last:ml-auto">
+              <code className="font-mono text-xs font-semibold">{operation.code}</code>
+              {operation.keyStation && <Star className="size-3 fill-current text-primary" aria-label="关键工位" />}
+              {pageOps.has(operation.id) && <FileText className="size-3 text-muted-foreground" aria-label="有页面" />}
               <CommentCount count={openOn(operation.id)} />
               <StateBadge state={operation.state} />
             </span>
-            <span className="op-item-name">{operation.name}</span>
+            <span className="truncate text-sm">{operation.name}</span>
           </a>
         );
       })}
@@ -155,21 +163,23 @@ function PageWorkspace({
 
   const pageActions = (
     <>
-      {authoring && <div className="recipe-entry flow-actions">
+      {authoring && <div className="flex flex-wrap items-center gap-2 px-4 pt-4">
         <Button type="button" onClick={() => setEditing("recipe")} disabled={authoring.locked}>编制工序</Button>
         {render && slots.length > 0 && <Button type="button" variant="outline" onClick={() => setEditing("render")}
           disabled={authoring.locked}>生成工序图</Button>}
       </div>}
-      {render?.pollError && (!render.job || job?.state.kind === "running") ? <div className="recipe-entry">
-        <p className="flow-error" role="alert">无法查询出图进度：{render.pollError}</p>
+      {render?.pollError && (!render.job || job?.state.kind === "running") ? <div className="flex flex-col items-start gap-2 px-4 pt-4">
+        <p className={alertClass} role="alert">无法查询出图进度：{render.pollError}</p>
         <Button type="button" variant="outline" onClick={render.resume}>继续查询</Button>
-      </div> : job?.state.kind === "running" && <div className="recipe-entry flow-status" role="status">
-        <Spinner size={2} />{job.state.stage}
+      </div> : job?.state.kind === "running" && <div className="flex flex-wrap items-center gap-2 px-4 pt-4 text-sm text-muted-foreground" role="status">
+        <Spinner />{job.state.stage}
       </div>}
-      {job?.state.kind === "failed" && <p className="recipe-entry flow-error" role="alert">{job.state.reason}</p>}
-      {job?.state.kind === "done" && job.state.findings.length > 0 && <div className="recipe-entry" role="status">
+      {job?.state.kind === "failed" && <div className="px-4 pt-4">
+        <p className={alertClass} role="alert">{job.state.reason}</p>
+      </div>}
+      {job?.state.kind === "done" && job.state.findings.length > 0 && <div className="px-4 pt-4" role="status">
         <Section title="配图待核对">
-          <ul>{job.state.findings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
+          <ul className="flex flex-col gap-1">{job.state.findings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
         </Section>
       </div>}
     </>
@@ -180,26 +190,27 @@ function PageWorkspace({
   ) : null;
   const rail: RailItem[] = [];
   if (cells.length > 0) rail.push({ label: "本页改动", icon: GitCompare, count: cells.length, tone: "accent",
-    content: <div className="inspector"><ChangeSection cells={cells} onSelect={setSelected} /></div> });
+    content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={setSelected} /></div> });
   if (proposalSection) rail.push({ label: "修改建议", icon: Lightbulb, count: proposals.proposals.length, tone: "accent",
-    content: <div className="inspector">{proposalSection}</div> });
+    content: <div className={inspectorClass}>{proposalSection}</div> });
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
-    content: <div className="inspector"><FindingSection findings={findings} onSelect={setSelected} /></div> });
-  const commentSection = drafts ? <div className="inspector">
+    content: <div className={inspectorClass}><FindingSection findings={findings} onSelect={setSelected} /></div> });
+  const commentSection = drafts ? <div className={inspectorClass}>
     <CommentSection projectId={drafts.projectId} pageId={page.id} comments={comments} slots={slots} selected={selected}
       draft={commentDraft} />
   </div> : null;
-  if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: openCount(comments) || undefined,
+  if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: openCount(comments) || undefined, tone: "warning",
     content: commentSection });
   rail.push({ label: "页面", icon: Info,
-    content: <>{pageActions}<div className="inspector"><PageSection page={page} cells={cells} /></div></> });
+    content: <>{pageActions}<div className={inspectorClass}><PageSection page={page} cells={cells} /></div></> });
+  const railShown = !selected && !editing;
 
   return (
     <PreviewProvider value={{ selected, select: setSelected, flagged, drafts: cells, compare }}>
-      <div className="op-canvas">
+      <div className={canvasClass}>
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
-      <aside className="op-side">
+      <aside className={cn(sideClass, railShown && "@max-[1180px]/opmain:hidden")}>
         {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
@@ -217,7 +228,7 @@ function PageWorkspace({
         )}
       </aside>
       {/* 选中字段或编制时检查器保持展开 */}
-      {!selected && !editing && <InspectorRail items={rail} />}
+      {railShown && <InspectorRail items={rail} />}
     </PreviewProvider>
   );
 }
@@ -245,7 +256,16 @@ export function OperationPage({ project, library, review, pages, operationId, as
   const [compare, setCompare] = useState(false);
 
   if (!operation) {
-    return <EmptyState className="sop-empty" icon={<FileText size={28} />} heading="没有工序" />;
+    return (
+      <Empty className="h-full">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <FileText />
+          </EmptyMedia>
+          <EmptyTitle>没有工序</EmptyTitle>
+        </EmptyHeader>
+      </Empty>
+    );
   }
   const sheets = project.book.filter((sheet) => sheet.operationId === operation.id);
   const summary = stateSummary(operation.state);
@@ -255,45 +275,55 @@ export function OperationPage({ project, library, review, pages, operationId, as
   const nextOp = opIndex >= 0 && opIndex + 1 < project.route.length ? project.route[opIndex + 1] : undefined;
 
   return (
-    <div className={hideList ? "op-layout is-canvas" : "op-layout"}>
+    <div className={cn("@container/opmain grid h-full", hideList ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[248px_minmax(0,1fr)]")}>
       {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
         openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
-      <div className="op-center">
-        <div className="op-toolbar">
+      <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)]">
+        <div className="col-span-full flex min-w-0 items-center gap-2 border-b bg-card px-4 py-2">
           {hideList && project.route.length > 1 && (
-            <div className="op-pager">
-              <IconButton size={2} aria-label="上一道工序" disabled={!prevOp}
-                onClick={() => prevOp && navigate({ page: "operation", operationId: prevOp.id })}>
-                <ChevronLeft size={14} strokeWidth={2} />
-              </IconButton>
-              <span className="op-pager-pos">{opIndex + 1}/{project.route.length}</span>
-              <IconButton size={2} aria-label="下一道工序" disabled={!nextOp}
-                onClick={() => nextOp && navigate({ page: "operation", operationId: nextOp.id })}>
-                <ChevronRight size={14} strokeWidth={2} />
-              </IconButton>
+            <div className="mr-1 inline-flex items-center gap-0.5 border-r pr-1.5">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label="上一道工序" disabled={!prevOp}
+                    onClick={() => prevOp && navigate({ page: "operation", operationId: prevOp.id })}>
+                    <ChevronLeft />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>上一道工序</TooltipContent>
+              </Tooltip>
+              <span className="min-w-9 text-center text-xs text-muted-foreground">{opIndex + 1}/{project.route.length}</span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label="下一道工序" disabled={!nextOp}
+                    onClick={() => nextOp && navigate({ page: "operation", operationId: nextOp.id })}>
+                    <ChevronRight />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>下一道工序</TooltipContent>
+              </Tooltip>
             </div>
           )}
-          <code className="op-code">{operation.code}</code>
-          <h1>{operation.name}</h1>
+          <code className="font-mono text-base font-semibold">{operation.code}</code>
+          <h1 className="text-base font-semibold whitespace-nowrap">{operation.name}</h1>
           <StateBadge state={operation.state} />
-          {page && pageDrafts.cells.length > 0 ? <span className="op-summary">{draftSummary(pageDrafts.cells)}</span>
-            : page && summary && <span className="op-summary">{summary}</span>}
-          {pageDrafts.error && <span className="op-summary flow-error" role="alert">{pageDrafts.error}</span>}
-          <span className="op-toolbar-spacer" />
+          {page && pageDrafts.cells.length > 0 ? <span className="min-w-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
+            : page && summary && <span className="min-w-0 truncate text-sm text-muted-foreground">{summary}</span>}
+          {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
+          <span className="flex-1" />
           {operationPages.length > 1 ? (
-            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))} variant="segmented" size="small">
-              <Tabs.List>
+            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))}>
+              <TabsList className="group-data-horizontal/tabs:h-7">
                 {operationPages.map((item, index) => (
-                  <Tabs.Tab key={item.id} value={String(index)}>
+                  <TabsTrigger key={item.id} value={String(index)}>
                     {item.sheetName}
                     <CommentCount count={openCount(comments, [item.id])} />
-                  </Tabs.Tab>
+                  </TabsTrigger>
                 ))}
-              </Tabs.List>
+              </TabsList>
             </Tabs>
           ) : (
             page && (
-              <span className="op-sheet">
+              <span className="text-sm whitespace-nowrap text-muted-foreground">
                 {page.sheetName} · {page.document.page}/{page.document.pages}
                 <CommentCount count={openCount(comments, [page.id])} />
               </span>
@@ -314,11 +344,11 @@ export function OperationPage({ project, library, review, pages, operationId, as
             comments={comments.filter((comment) => comment.pageId === page.id)} />
         ) : (
           <>
-            <div className="op-canvas">
+            <div className={canvasClass}>
               <OperationStatus operation={operation} />
             </div>
-            <aside className="op-side">
-              <div className="inspector">
+            <aside className={sideClass}>
+              <div className={inspectorClass}>
                 <Section title="工序">
                   <FieldList
                     rows={[

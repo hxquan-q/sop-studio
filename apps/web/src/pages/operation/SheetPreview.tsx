@@ -2,6 +2,7 @@ import type { HeaderField } from "../../model/HeaderField";
 import type { MaterialAttr } from "../../model/MaterialAttr";
 import type { Page } from "../../model/Page";
 import type { TextSection } from "../../model/TextSection";
+import { cn } from "@/lib/utils";
 import { refHits } from "../../lib/fieldRef";
 import {
   documentFieldLabels,
@@ -19,6 +20,19 @@ import { protectionNeedsDecision } from "./protection";
 
 const headerFields: HeaderField[] = ["product", "operationCode", "operationName", "hsf", "esd", "keyStation"];
 
+const blockTitle = "border-b bg-muted/50 px-2 py-1 text-xs font-semibold";
+const blank = "px-2 py-1.5 text-muted-foreground";
+const table = "w-full border-collapse [&_td+td]:border-l [&_th+th]:border-l [&_tr:last-child>td]:border-b-0";
+const th = "border-b bg-muted/50 px-1.5 py-[3px] text-left text-xs font-medium text-muted-foreground";
+const td = "border-b p-0 align-top";
+const seq = "w-10 py-1 text-center text-muted-foreground";
+const qty = "w-19 text-right";
+const pair = "flex h-full justify-between gap-3 px-1.5 py-1";
+const docCell = "grid rounded-none border-r border-b";
+const docTerm = "bg-muted/50 px-1.5 py-0.5 text-muted-foreground";
+const docValue = "px-1.5 py-[3px] wrap-anywhere";
+const historyRow = "grid grid-cols-[64px_minmax(0,1fr)_auto] gap-2 border-b px-1.5 py-[3px]";
+
 function headerValue(page: Page, field: HeaderField, isIngested: boolean): string {
   if (isIngested && (field === "hsf" || field === "esd") && protectionNeedsDecision(page, field)) return "待确认";
   const value = page.header[field];
@@ -27,18 +41,18 @@ function headerValue(page: Page, field: HeaderField, isIngested: boolean): strin
 
 function TextBlock({ section, items }: { section: TextSection; items: string[] }) {
   return (
-    <div className="sheet-block">
-      <Pick target={{ kind: "text", section }} className="sheet-block-title">
+    <div>
+      <Pick target={{ kind: "text", section }} className={blockTitle}>
         {textSectionLabels[section]}
       </Pick>
       {items.length === 0 ? (
-        <p className="sheet-blank">—</p>
+        <p className={blank}>—</p>
       ) : (
-        <ul className="sheet-lines">
+        <ul className="[&>li+li]:border-t [&>li+li]:border-dashed">
           {items.map((item, index) => (
             <li key={index}>
-              <Pick target={{ kind: "text", section, index }}>
-                <span className="sheet-line-no">{index + 1}.</span>
+              <Pick target={{ kind: "text", section, index }} className="px-2 py-1">
+                <span className="mr-1 text-muted-foreground">{index + 1}.</span>
                 <Changed target={{ kind: "text", section, index }}>{item}</Changed>
               </Pick>
             </li>
@@ -54,14 +68,14 @@ const materialColumns: MaterialAttr[] = ["partNo", "name", "qtyPage", "qtyProduc
 function MaterialTable({ page }: { page: Page }) {
   const { selected, flagged } = usePreview();
   return (
-    <div className="sheet-block">
-      <div className="sheet-block-title is-static">物料</div>
-      <table className="sheet-table">
+    <div>
+      <div className={blockTitle}>物料</div>
+      <table className={table}>
         <thead>
           <tr>
-            <th className="col-seq">序号</th>
+            <th className={cn(th, "w-10 text-center")}>序号</th>
             {materialColumns.map((attr) => (
-              <th key={attr} className={attr.startsWith("qty") ? "col-qty" : undefined}>
+              <th key={attr} className={cn(th, attr.startsWith("qty") && qty)}>
                 {materialAttrLabels[attr]}
               </th>
             ))}
@@ -70,12 +84,9 @@ function MaterialTable({ page }: { page: Page }) {
         <tbody>
           {page.materials.map((line) => {
             const row = { kind: "material" as const, partNo: line.partNo, attr: "partNo" as const };
-            const rowClass = [
-              selected && refHits(selected, row) && "is-row-selected",
-              flagged.some((ref) => refHits(row, ref)) && "is-row-flagged",
-            ]
-              .filter(Boolean)
-              .join(" ");
+            const rowTone = selected && refHits(selected, row)
+              ? "bg-primary-soft/60"
+              : flagged.some((ref) => refHits(row, ref)) ? "bg-destructive-soft/60" : undefined;
             const role = roleLabel(line.role);
             const cell = (attr: MaterialAttr) => {
               switch (attr) {
@@ -85,7 +96,11 @@ function MaterialTable({ page }: { page: Page }) {
                   return (
                     <>
                       {line.name}
-                      {role && <span className="sheet-tag">{role}</span>}
+                      {role && (
+                        <span className="ml-1.5 rounded-sm border bg-muted/50 px-[5px] text-[11px] whitespace-nowrap text-muted-foreground">
+                          {role}
+                        </span>
+                      )}
                     </>
                   );
                 case "qtyPage":
@@ -95,11 +110,11 @@ function MaterialTable({ page }: { page: Page }) {
               }
             };
             return (
-              <tr key={`${line.seq}-${line.partNo}`} className={rowClass || undefined}>
-                <td className="col-seq">{line.seq}</td>
+              <tr key={`${line.seq}-${line.partNo}`} className={rowTone}>
+                <td className={cn(td, seq)}>{line.seq}</td>
                 {materialColumns.map((attr) => (
-                  <td key={attr} className={attr.startsWith("qty") ? "col-qty" : undefined}>
-                    <Pick target={{ kind: "material", partNo: line.partNo, attr }}>
+                  <td key={attr} className={cn(td, attr.startsWith("qty") && qty)}>
+                    <Pick target={{ kind: "material", partNo: line.partNo, attr }} className="h-full px-1.5 py-1">
                       <Changed target={{ kind: "material", partNo: line.partNo, attr }}>{cell(attr)}</Changed>
                     </Pick>
                   </td>
@@ -115,19 +130,19 @@ function MaterialTable({ page }: { page: Page }) {
 
 function ParameterTable({ page }: { page: Page }) {
   return (
-    <div className="sheet-block">
-      <div className="sheet-block-title is-static">工艺参数</div>
+    <div>
+      <div className={blockTitle}>工艺参数</div>
       {page.parameters.length === 0 ? (
-        <p className="sheet-blank">—</p>
+        <p className={blank}>—</p>
       ) : (
-        <table className="sheet-table">
+        <table className={table}>
           <tbody>
             {page.parameters.map((parameter) => (
               <tr key={parameter.name}>
-                <td>
-                  <Pick target={{ kind: "parameter", name: parameter.name }} className="sheet-pair">
+                <td className={td}>
+                  <Pick target={{ kind: "parameter", name: parameter.name }} className={pair}>
                     <span>{parameter.name}</span>
-                    <b>
+                    <b className="font-semibold whitespace-nowrap">
                       <Changed target={{ kind: "parameter", name: parameter.name }}>{parameter.value}</Changed>
                       {parameter.unit && ` ${parameter.unit}`}
                     </b>
@@ -144,21 +159,23 @@ function ParameterTable({ page }: { page: Page }) {
 
 function ToolTable({ page }: { page: Page }) {
   return (
-    <div className="sheet-block">
-      <div className="sheet-block-title is-static">设备、工具与工装</div>
+    <div>
+      <div className={blockTitle}>设备、工具与工装</div>
       {page.tools.length === 0 ? (
-        <p className="sheet-blank">—</p>
+        <p className={blank}>—</p>
       ) : (
-        <table className="sheet-table">
+        <table className={table}>
           <tbody>
             {page.tools.map((tool) => (
               <tr key={tool.seq}>
-                <td className="col-seq">{tool.seq}</td>
-                <td>
-                  <Pick target={{ kind: "tool", seq: tool.seq }} className="sheet-pair">
+                <td className={cn(td, seq)}>{tool.seq}</td>
+                <td className={td}>
+                  <Pick target={{ kind: "tool", seq: tool.seq }} className={pair}>
                     <Changed target={{ kind: "tool", seq: tool.seq }}>
                       <span>{tool.name}</span>
-                      <b>{tool.qty.kind === "count" ? `×${tool.qty.value}` : formatQuantity(tool.qty)}</b>
+                      <b className="font-semibold whitespace-nowrap">
+                        {tool.qty.kind === "count" ? `×${tool.qty.value}` : formatQuantity(tool.qty)}
+                      </b>
                     </Changed>
                   </Pick>
                 </td>
@@ -183,90 +200,91 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
     name: page.signoff[role],
   }));
   return (
-    <article className="sheet" onClick={() => select(null)}>
-      <div className="sheet-header">
+    <article className="mx-auto max-w-[1180px] border border-input bg-card text-[13px] leading-[1.45]" onClick={() => select(null)}>
+      <div className="grid grid-cols-[2fr_1fr_2fr_0.8fr_0.8fr_0.8fr] border-b border-input">
         {headerFields.map((field) => (
-          <Pick key={field} target={{ kind: "header", field }} className={`sheet-cell cell-${field}`}>
-            <span className="sheet-label">{headerFieldLabels[field]}</span>
-            <span className="sheet-value">
+          <Pick key={field} target={{ kind: "header", field }} className="grid border-r last:border-r-0">
+            <span className="border-b bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground">{headerFieldLabels[field]}</span>
+            <span className="px-2 py-1.5 font-semibold">
               <Changed target={{ kind: "header", field }}>{headerValue(page, field, isIngested)}</Changed>
             </span>
           </Pick>
         ))}
       </div>
 
-      <div className="sheet-figure">
+      <div className="border-b border-input p-3">
         <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
       </div>
 
-      <div className="sheet-grid sheet-grid--tables">
+      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input">
         <MaterialTable page={page} />
-        <div className="sheet-stack">
+        <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <ParameterTable page={page} />
           <ToolTable page={page} />
         </div>
       </div>
 
-      <div className="sheet-grid sheet-grid--texts">
+      <div className="grid grid-cols-3 border-b border-input [&>*+*]:border-l [&>*+*]:border-input">
         <TextBlock section="steps" items={page.steps} />
-        <div className="sheet-stack">
+        <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <TextBlock section="mutualCheck" items={page.mutualCheck} />
           <TextBlock section="selfCheck" items={page.selfCheck} />
         </div>
-        <div className="sheet-stack">
+        <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <TextBlock section="notes" items={page.notes} />
           <TextBlock section="technicalRequirements" items={page.technicalRequirements} />
-          <div className="sheet-block">
-            <Pick target={{ kind: "text", section: "standard" }} className="sheet-block-title">
+          <div>
+            <Pick target={{ kind: "text", section: "standard" }} className={blockTitle}>
               {textSectionLabels.standard}
             </Pick>
-            <p className={cellFor(drafts, standard) ? "sheet-standard is-agent-changed" : "sheet-standard"}>
+            <p className={cn("px-2 py-1.5", cellFor(drafts, standard) && "bg-review-soft inset-ring inset-ring-review/40")}>
               <Changed target={standard}>{page.standard ?? "—"}</Changed>
             </p>
           </div>
         </div>
       </div>
 
-      <footer className="sheet-footer">
-        <dl className="sheet-doc">
-          <Pick target={{ kind: "document", field: "number" }}>
-            <dt>{documentFieldLabels.number}</dt>
-            <dd>
+      <footer className="grid grid-cols-2 text-xs [&>*+*]:border-l [&>*+*]:border-input">
+        <dl className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] content-start">
+          <Pick target={{ kind: "document", field: "number" }} className={docCell}>
+            <dt className={docTerm}>{documentFieldLabels.number}</dt>
+            <dd className={docValue}>
               <code>
                 <Changed target={{ kind: "document", field: "number" }}>{page.document.number}</Changed>
               </code>
             </dd>
           </Pick>
-          <Pick target={{ kind: "document", field: "templateNo" }}>
-            <dt>{documentFieldLabels.templateNo}</dt>
-            <dd>
+          <Pick target={{ kind: "document", field: "templateNo" }} className={docCell}>
+            <dt className={docTerm}>{documentFieldLabels.templateNo}</dt>
+            <dd className={docValue}>
               <code>{page.document.templateNo}</code>
             </dd>
           </Pick>
-          <Pick target={{ kind: "document", field: "pageOf" }}>
-            <dt>{documentFieldLabels.pageOf}</dt>
-            <dd>
+          <Pick target={{ kind: "document", field: "pageOf" }} className={docCell}>
+            <dt className={docTerm}>{documentFieldLabels.pageOf}</dt>
+            <dd className={docValue}>
               {page.document.page}/{page.document.pages}
             </dd>
           </Pick>
           {signers.map(({ role, name }) => (
-            <Pick key={role} target={{ kind: "signoff", role }}>
-              <dt>{signRoleLabels[role]}</dt>
-              <dd>{name ?? "—"}</dd>
+            <Pick key={role} target={{ kind: "signoff", role }} className={docCell}>
+              <dt className={docTerm}>{signRoleLabels[role]}</dt>
+              <dd className={docValue}>{name ?? "—"}</dd>
             </Pick>
           ))}
         </dl>
-        <div className="sheet-history">
-          <div className="sheet-history-row is-head">
+        <div>
+          <div className={cn(historyRow, "bg-muted/50 text-muted-foreground")}>
             <span>版本</span>
             <span>记录</span>
             <span>日期</span>
           </div>
           {page.history.map((entry, index) => (
-            <Pick key={`${entry.version}-${index}`} target={{ kind: "history", index }} className="sheet-history-row">
+            <Pick key={`${entry.version}-${index}`} target={{ kind: "history", index }}
+              className={cn(historyRow, "rounded-none")}>
               <code>{entry.version}</code>
               <span>{entry.description}</span>
-              <span className="nowrap">{entry.date}</span>
+              <span className="whitespace-nowrap">{entry.date}</span>
             </Pick>
           ))}
         </div>
