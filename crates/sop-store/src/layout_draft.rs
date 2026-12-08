@@ -83,6 +83,19 @@ fn check(
     draft: &LayoutDraft,
     library: &CompanyLibrary,
 ) -> Result<(LayoutCheck, Option<ExtractedTemplate>)> {
+    if !book.allows_operation_template(&draft.sheet) {
+        return Ok((
+            LayoutCheck {
+                issues: vec![LayoutIssue {
+                    at: None,
+                    message: "该参考工作表不能作为工序母版".into(),
+                }],
+                removed: Vec::new(),
+                template: None,
+            },
+            None,
+        ));
+    }
     let preview = draft_preview(book, &draft.sheet, &draft.layout)?;
     let taken: Vec<String> = library.layouts.iter().map(|l| l.id.clone()).collect();
     let mut layout = draft.layout.clone();
@@ -197,7 +210,7 @@ impl Store {
             .collect();
         let sheet = recognized
             .iter()
-            .find(|r| r.sop && visible.contains(&r.name.as_str()))
+            .find(|r| book.operation_template_candidate(r))
             .map(|r| r.name.clone())
             .or_else(|| visible.first().map(|s| (*s).to_owned()))
             .or_else(|| book.sheets().first().map(|s| s.name.clone()))
@@ -297,6 +310,20 @@ impl Store {
         let draft = self.layout_draft(id)?;
         let book = open_book(&self.draft_source(&draft)?)?;
         draft_preview(&book, &draft.sheet, &draft.layout)
+    }
+
+    /// 只读留存原件；不转换为模板或生成的 SOP。
+    pub fn reference_workbook(&self, id: &str) -> Result<Vec<u8>> {
+        self.draft_source(&self.layout_draft(id)?)
+    }
+
+    /// 浏览参考原件的一个工作表，不改版式草稿、工作表选择或审阅状态。
+    pub fn reference_sheet(&self, id: &str, sheet: &str) -> Result<SheetPreview> {
+        let book = open_book(&self.reference_workbook(id)?)?;
+        if !book.sheets().iter().any(|entry| entry.name == sheet) {
+            return Err(StoreError::NotFound("参考工作表".into()));
+        }
+        sop_writer::sheet_preview(&book, sheet, None, None).map_err(invalid("读取参考工作表失败"))
     }
 
     /// 检查草稿能不能写入公司库；没有问题时附上抽出的空白母版。

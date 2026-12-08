@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sop_model::{Layout, ReferenceSheetClassification, SheetKind, SheetMap};
+use sop_model::{Layout, RecognizedSheet, ReferenceSheetClassification, SheetKind, SheetMap};
 
 use crate::cellref::{self, CellRef};
 use crate::drawing::Drawing;
@@ -146,6 +146,36 @@ impl SourceBook {
             .get(sheet)
             .copied()
             .unwrap_or(ReferenceSheetClassification::NotDeclared)
+    }
+
+    /// 受控混合工作簿只允许由明确的可见工序表抽母版；完全没有角色的旧书保持原判读。
+    pub fn allows_operation_template(&self, sheet: &str) -> bool {
+        self.entry(sheet).is_ok_and(|entry| {
+            self.reference_roles.is_empty()
+                || (!entry.hidden
+                    && matches!(
+                        self.reference_classification(sheet),
+                        ReferenceSheetClassification::Declared {
+                            sheet_kind: SheetKind::Operation
+                        }
+                    ))
+        })
+    }
+
+    /// 判断是否可自动选用。带声明时只接受工序；旧书仍须有图片与合并区的视觉信号。
+    pub fn operation_template_candidate(&self, sheet: &RecognizedSheet) -> bool {
+        self.entry(&sheet.name).is_ok_and(|entry| !entry.hidden)
+            && self.allows_operation_template(&sheet.name)
+            && if self.reference_roles.is_empty() {
+                sheet.sop
+            } else {
+                matches!(
+                    sheet.classification,
+                    Some(ReferenceSheetClassification::Declared {
+                        sheet_kind: SheetKind::Operation
+                    })
+                )
+            }
     }
 
     /// 样式表原文。
@@ -453,12 +483,15 @@ pub fn extract_template_removing(
     mapping: &[(u32, String)],
     remove: &[u32],
 ) -> Result<Template> {
+    if !book.allows_operation_template(sheet_name) {
+        return Err(WriteError::Template("该参考工作表不能作为工序母版".into()));
+    }
     let mut t = book.template(sheet_name)?;
     let cells = managed_cells(&layout.map)?;
     let others = book
         .sheets()
         .iter()
-        .filter(|s| s.name != sheet_name)
+        .filter(|s| s.name != sheet_name && book.allows_operation_template(&s.name))
         .map(|s| book.sheet_xml(&s.name))
         .collect::<Result<Vec<_>>>()?;
     let styles: Vec<Option<u32>> = cells

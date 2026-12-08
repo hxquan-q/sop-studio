@@ -235,7 +235,7 @@ pub fn finished_sop_layout(path: &Path, layouts: &[Layout]) -> Option<String> {
     let sheets = sop_writer::recognize(&book, layouts).ok()?;
     let mut ids: BTreeSet<&str> = sheets
         .iter()
-        .filter(|s| s.sop)
+        .filter(|s| book.operation_template_candidate(s))
         .flat_map(|s| s.matches.iter().map(String::as_str))
         .collect();
     if ids.len() == 1 {

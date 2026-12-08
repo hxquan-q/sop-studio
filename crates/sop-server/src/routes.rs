@@ -119,6 +119,14 @@ impl AppState {
                 get(layouts::draft).put(layouts::save),
             )
             .route("/library/drafts/{id}/preview", get(layouts::preview))
+            .route(
+                "/library/drafts/{id}/reference",
+                get(layouts::reference_workbook),
+            )
+            .route(
+                "/library/drafts/{id}/reference-sheet",
+                get(layouts::reference_sheet),
+            )
             .route("/library/drafts/{id}/check", post(layouts::check))
             .route("/library/drafts/{id}/commit", post(layouts::commit))
             .route(

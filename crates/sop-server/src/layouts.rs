@@ -2,7 +2,8 @@
 
 use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sop_model::{
     CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, SheetPreview, TemplateReplace,
@@ -10,6 +11,7 @@ use sop_model::{
 };
 
 use crate::api::ByRequest;
+use crate::assets::XLSX;
 use crate::error::ApiError;
 use crate::imports::bad_form;
 use crate::routes::{ApiResult, AppState, with_store};
@@ -79,6 +81,42 @@ pub(crate) async fn preview(
     Path(id): Path<String>,
 ) -> ApiResult<Json<SheetPreview>> {
     with_store(&state, move |s| s.layout_draft_preview(&id))
+        .await
+        .map(Json)
+}
+
+/// 下载只读参考原件，保持包括目录、两种流程和图片在内的工作簿字节不变。
+pub(crate) async fn reference_workbook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let bytes = with_store(&state, move |s| s.reference_workbook(&id)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, XLSX),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"reference.xlsx\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReferenceSheetQuery {
+    sheet: String,
+}
+
+/// 预览原件中的一个表，不改变草稿正在编审的表。
+pub(crate) async fn reference_sheet(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReferenceSheetQuery>,
+) -> ApiResult<Json<SheetPreview>> {
+    with_store(&state, move |s| s.reference_sheet(&id, &query.sheet))
         .await
         .map(Json)
 }

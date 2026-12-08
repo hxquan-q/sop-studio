@@ -11,3 +11,11 @@
 这不是 Excel 内置角色名，也不执行名称里的公式。旧书没有声明时是 `notDeclared`；同一工作表重复登记、用公式代替常量或使用不支持的值时是 `invalidDeclaration`。页签、生产或维修标题、图片和文件名都不会补猜工序。即使有可信的页面用途声明，也不绑定项目工序、继承签审、自动造页或搬用参考工艺。
 
 [Microsoft 的 OOXML 命名及工作表范围说明](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/16c3c118-f358-493d-a99f-4c85ca834c00)。
+
+## 选版式与只读参考
+
+带角色声明的混合工作簿，只自动选用明确声明、可读且可见的工序页。目录、生产流程、维修流程、续页和未声明页仍保留，不能作为工序母版或影响母版的字段格样式。完全没有角色声明的旧文件继续用原有视觉识别。识别到一份参考原件，不代表其中所有表都能用作工序。
+
+版式草稿中，`GET /api/library/drafts/{id}/reference` 下载经过摘要核对的原件；`GET /api/library/drafts/{id}/reference-sheet?sheet=…` 只预览该页，不改变草稿、工序或审阅状态。下载保留目录和各页原有顺序、打印区域和绘图关系，两类流程图不共用图片位。参考页不会自动复制进新 SOP 或绑定为工序续页。
+
+接口验收：`cargo test --locked -p sop-server --test synthetic mixed_reference_preserves_flows_but_only_work_page_can_seed_layout`。同一份合成文件的生产、维修流程拥有各自的版式和可区别的有效 PNG；从下载的 XLSX 沿工作表与绘图关系重新找到图片，并核对原件字节一致。

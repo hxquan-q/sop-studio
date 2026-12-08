@@ -910,6 +910,132 @@ async fn recognize_reference_workbook_returns_evidenced_sheet_roles() -> TestRes
 }
 
 #[tokio::test]
+async fn mixed_reference_preserves_flows_but_only_work_page_can_seed_layout() -> TestResult {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (_dir, app) = app()?;
+    let roles = [
+        ("index", Some("contents")),
+        ("production-flow", Some("productionFlow")),
+        ("repair-flow", Some("repairFlow")),
+        ("annex", Some("continuation")),
+        ("work", Some("operation")),
+    ];
+    let png = [
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")?,
+        STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgWMAAAAFEAKH5ZOq+AAAAAElFTkSuQmCC")?,
+    ];
+    let mut pkg = sop_writer::Package::from_bytes(&finished::mixed_reference(&roles)?)?;
+    for (i, bytes) in png.iter().enumerate() {
+        let sheet_part = format!("xl/worksheets/sheet{}.xml", i + 11);
+        let link = sop_writer::package::rels_path(&sheet_part);
+        let drawing = format!("xl/drawings/flow{i}.xml");
+        pkg.set(
+            &link,
+            pkg.text(&link)?
+                .replace("drawing1.xml", &format!("flow{i}.xml"))
+                .into_bytes(),
+        );
+        pkg.set(&drawing, pkg.text("xl/drawings/drawing1.xml")?.into_bytes());
+        pkg.set(
+            sop_writer::package::rels_path(&drawing),
+            pkg.text("xl/drawings/_rels/drawing1.xml.rels")?
+                .replace("image1.png", &format!("flow{i}.png"))
+                .into_bytes(),
+        );
+        pkg.set(format!("xl/media/flow{i}.png"), bytes.clone());
+    }
+    let manifest = "xl/workbook.xml";
+    pkg.set(
+        manifest,
+        pkg.text(manifest)?
+            .replace("'repair-flow'!$A$1:$H$12", "'repair-flow'!$A$1:$G$11")
+            .into_bytes(),
+    );
+    let original = pkg.to_bytes()?;
+    let parts = [("file", Some("mixed-reference.xlsx"), original.clone())];
+    let created = send(&app, form("/api/library/drafts", &parts)?).await?;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let draft: LayoutDraft = serde_json::from_slice(&created.body)?;
+    assert_eq!(draft.sheet, "work");
+    assert_eq!(draft.sheets, roles.map(|(title, _)| title));
+    let uri = format!("/api/library/drafts/{}", draft.id);
+    for (sheet, area) in [("production-flow", "A1:H12"), ("repair-flow", "A1:G11")] {
+        let preview = send(&app, get(&format!("{uri}/reference-sheet?sheet={sheet}"))?).await?;
+        assert_eq!(preview.status, StatusCode::OK);
+        let preview = preview.json()?;
+        assert_eq!(preview["sheet"], sheet);
+        assert_eq!(preview["printArea"], area);
+    }
+    assert_eq!(
+        send(
+            &app,
+            get(&format!("{uri}/reference-sheet?sheet=not-a-sheet"))?
+        )
+        .await?
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let after_preview: LayoutDraft = serde_json::from_slice(&send(&app, get(&uri)?).await?.body)?;
+    assert_eq!(after_preview, draft);
+
+    let downloaded = send(&app, get(&format!("{uri}/reference"))?).await?;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.headers[header::CONTENT_TYPE], XLSX);
+    assert_eq!(downloaded.body, original);
+    assert_eq!(sop_store::sha256_hex(&downloaded.body), draft.source.sha256);
+    let book = sop_writer::SourceBook::open(&downloaded.body)?;
+    let follows = |part: &str, kind: &str, id: &str| -> Result<String, Box<dyn Error>> {
+        let relation = sop_writer::package::parse_rels(
+            &book.package().text(&sop_writer::package::rels_path(part))?,
+        )?
+        .into_iter()
+        .find(|r| r.kind() == kind && r.id == id && !r.external)
+        .ok_or("reference relation")?;
+        Ok(sop_writer::package::resolve_target(part, &relation.target))
+    };
+    for (i, name) in ["production-flow", "repair-flow"].into_iter().enumerate() {
+        let sheet = book
+            .sheets()
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or("flow sheet")?;
+        let drawing = follows(&sheet.part, "drawing", "rId1")?;
+        let image = follows(&drawing, "image", "rId1")?;
+        assert_eq!(book.package().get(&image), Some(png[i].as_slice()));
+    }
+    assert!(book.sheets().iter().any(|s| s.name == "index"));
+
+    let mut update = serde_json::to_value(LayoutDraftUpdate {
+        sheet: "annex".into(),
+        layout: draft.layout.clone(),
+        checkboxes: Vec::new(),
+    })?;
+    let ignored = send(&app, put_json(&uri, &update)?).await?;
+    assert_eq!(ignored.status, StatusCode::OK);
+    let checked = send(&app, post_json(&format!("{uri}/check"), &json!({}))?)
+        .await?
+        .json()?;
+    assert!(
+        checked["issues"][0]["message"]
+            .as_str()
+            .ok_or("issue")?
+            .contains("不能作为工序母版")
+    );
+    update["sheet"] = json!("repair-flow");
+    assert_eq!(
+        send(&app, put_json(&uri, &update)?).await?.status,
+        StatusCode::OK
+    );
+    let blocked = send(
+        &app,
+        post_json(&format!("{uri}/commit"), &json!({"by":"测试工程师"}))?,
+    )
+    .await?;
+    assert_eq!(blocked.status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
 async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult {
     const BUILTIN: &str = "a3-landscape";
     let dir = TempDir::new()?;
@@ -958,6 +1084,20 @@ async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult
     assert_eq!(state["import"]["kind"], "imported", "{state}");
     assert_eq!(layout_of(pages(third).await?), BUILTIN);
     assert_eq!(side.library()?.layouts.len(), 2, "内置版式不重复写入");
+
+    // 同样的图、合并区与字段映射，单是流程页匹配不能为工序选用该版式。
+    let support_only = finished::mixed_reference(&[
+        ("index", Some("contents")),
+        ("flow", Some("productionFlow")),
+        ("repair", Some("repairFlow")),
+        ("more", Some("continuation")),
+        ("unverified", None),
+    ])?;
+    let folder = stocked(dir.path(), "四")?;
+    fs::write(folder.join("reference.xlsx"), support_only)?;
+    let (fourth, state) = open_and_import(&app, &folder).await?;
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(layout_of(pages(fourth).await?), BUILTIN);
     Ok(())
 }
 
