@@ -1,0 +1,17 @@
+[package]
+name = "sop-geometry"
+description = "从 SolidCraft 的实例树与面数据推导孔轴、同轴组和配合。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+# 快照经 JSON 往返后浮点须逐位一致。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true
