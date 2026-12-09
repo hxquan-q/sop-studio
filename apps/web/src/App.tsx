@@ -342,6 +342,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
               ) : (
                 <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments}
                   sources={{ folder: project.folder ? folder : undefined, archived: Boolean(ingest),
+                    referenceDecision: ingest?.referenceAssessment?.decision,
                     onRelocate: () => setDialog("relocate"), disabled: Boolean(mutation) || Boolean(decision) }} />
               )}
               {activeDecision && <RevisionDecision projectId={projectId} action={activeDecision}

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sop_ingest::{BomLine, MatchReport, OperationAllocation, ProductDraft};
 use sop_model::{
-    BookSheet, DocumentInfo, Finding, Layout, Operation, Page, PageHeader, Project, SheetKind,
-    Signoff, StoredFile,
+    BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, Operation, Page, PageHeader,
+    Project, ReferenceAssessment, ReferenceImportDecision, SheetKind, Signoff, StoredFile,
 };
 use ts_rs::TS;
 
@@ -32,10 +32,18 @@ pub struct SourceFile<'a> {
     pub path: &'a Path,
 }
 
+/// 与已暂存的原件绑定的工作簿核对证据。
+#[derive(Default)]
+pub struct WorkbookImportEvidence {
+    pub bom_source: Option<ImportWorkbookEvidence>,
+    pub reference_assessment: Option<ReferenceAssessment>,
+}
+
 /// 新建项目时的导入结果，供工程师逐项确认。
+/// `bom_source` 记文件夹导入实际使用的 BOM 原件和明确声明，不是项目或输出修订。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct IngestRecord {
     /// 归档的原件，路径相对项目目录。
     pub sources: Vec<StoredFile>,
@@ -44,6 +52,10 @@ pub struct IngestRecord {
     /// 已确认的工序分料；导入时为空。
     pub allocations: Vec<OperationAllocation>,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_source: Option<ImportWorkbookEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_assessment: Option<ReferenceAssessment>,
 }
 
 /// 出图用的原件角色和原件在项目文件夹里的位置只留在本地归档，不改变导入记录的 API。
@@ -89,7 +101,14 @@ impl Store {
         let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
         let layout = self.new_project_layout(&draft.project.id, &names, layout_id)?;
         let (project, ingested) = split(draft);
-        self.write_ingest(project, ingested, sources, step_index, layout)
+        self.write_ingest(
+            project,
+            ingested,
+            sources,
+            step_index,
+            layout,
+            WorkbookImportEvidence::default(),
+        )
     }
 
     /// 把导入结果写进还没导入过的已有项目（文件夹项目）。项目的编号、名称、型号、版本和文件夹
@@ -103,15 +122,44 @@ impl Store {
         step_index: Option<usize>,
         layout_id: Option<&str>,
     ) -> Result<Project> {
+        self.import_into_with_workbook_evidence(
+            id,
+            draft,
+            sources,
+            step_index,
+            layout_id,
+            WorkbookImportEvidence::default(),
+        )
+    }
+
+    pub fn import_into_with_workbook_evidence(
+        &mut self,
+        id: &str,
+        draft: ProductDraft,
+        sources: &[SourceFile<'_>],
+        step_index: Option<usize>,
+        layout_id: Option<&str>,
+        evidence: WorkbookImportEvidence,
+    ) -> Result<Project> {
         let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
         let mut project = self.import_target(id, &names)?;
-        let layout = self.resolve_layout(layout_id, true)?;
+        let layout = if evidence
+            .reference_assessment
+            .as_ref()
+            .is_some_and(|assessment| {
+                assessment.decision == ReferenceImportDecision::OmittedByEngineer
+            }) {
+            // 只排除参考文件而仍取库里唯一版式，可能又正好采用被排除的参考版式。
+            self.builtin_project_layout(self.library_or_empty()?.layouts)?
+        } else {
+            self.resolve_layout(layout_id, true)?
+        };
         let (imported, ingested) = split(draft);
         project.route = imported.route;
         project.views = imported.views;
         project.datums = imported.datums;
         project.substitutions = imported.substitutions;
-        self.write_ingest(project, ingested, sources, step_index, layout)
+        self.write_ingest(project, ingested, sources, step_index, layout, evidence)
     }
 
     /// 导入进已有项目前的检查：项目在、还没导入过，原件路径合法且不重复。只读，不落盘。
@@ -142,6 +190,7 @@ impl Store {
         sources: &[SourceFile<'_>],
         step_index: Option<usize>,
         (layout, builtin): ChosenLayout,
+        evidence: WorkbookImportEvidence,
     ) -> Result<Project> {
         let geometry = match step_index {
             Some(index) if index < sources.len() => ArchivedGeometry::Step { index },
@@ -180,12 +229,24 @@ impl Store {
                 written.push(path);
                 archived.push(stored);
             }
+            if let Some(bom) = &evidence.bom_source
+                && !sources
+                    .iter()
+                    .zip(&archived)
+                    .any(|(input, stored)| input.name == bom.path && stored.sha256 == bom.sha256)
+            {
+                return Err(StoreError::Integrity(
+                    "BOM 来源核对与归档原件的摘要不一致".into(),
+                ));
+            }
             let record = IngestRecord {
                 sources: archived,
                 bom: ingested.bom,
                 matches: ingested.matches,
                 allocations: ingested.allocations,
                 findings: ingested.findings,
+                bom_source: evidence.bom_source,
+                reference_assessment: evidence.reference_assessment,
             };
             let path = dir.join(RECORD);
             fs::create_dir_all(&dir).map_err(io_at(&dir))?;
@@ -264,6 +325,10 @@ impl Store {
                 "公司库有多个版式，请选择新项目用哪一个".into(),
             ));
         }
+        self.builtin_project_layout(layouts)
+    }
+
+    fn builtin_project_layout(&self, layouts: Vec<Layout>) -> Result<ChosenLayout> {
         let (mut layout, template) = sop_writer::builtin_layout(TEMPLATE_SHEET)?;
         if let Some(present) = layouts.into_iter().find(|l| l.id == layout.id) {
             return Ok((present, None));

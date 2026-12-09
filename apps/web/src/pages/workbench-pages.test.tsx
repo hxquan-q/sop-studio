@@ -23,7 +23,7 @@ it("从资料类别定位冲突文件，支持路径与待核对筛选，不把�
     ] satisfies Pick<FolderState["files"][number], "path" | "recognized">[]).map((file) => ({ ...file, size: 4, modified: date })),
   };
   const folder: FolderView = { state, busy: false, scanning: false, error: "", actionError: "",
-    assign: vi.fn(), reload: vi.fn(), importNow: vi.fn(),
+    assign: vi.fn(), reload: vi.fn(), importNow: vi.fn(), omitReference: vi.fn(),
     intake: { files: [], pending: false, error: "", placed: 0, add: vi.fn(), remove: vi.fn(), submit: vi.fn() },
   };
   render(<TooltipProvider><SourceWorkbench folder={folder} archived={false} disabled={false} onRelocate={vi.fn()} /></TooltipProvider>);

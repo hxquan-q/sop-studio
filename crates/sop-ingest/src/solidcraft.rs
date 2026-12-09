@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use sop_model::StepImportCode;
 use tempfile::TempDir;
 
 use crate::IngestError;
@@ -297,19 +298,47 @@ impl SolidCraft {
         cache_dir: &Path,
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, IngestError> {
+        self.read_assembly(step, cache_dir, cancel, false)
+    }
+
+    /// 工程师明确重试：重新计算同一引擎版本和原件摘要下不可用的缓存。失败不删旧缓存。
+    pub fn retry_assembly_cancellable(
+        &self,
+        step: &Path,
+        cache_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, IngestError> {
+        self.read_assembly(step, cache_dir, cancel, true)
+    }
+
+    fn read_assembly(
+        &self,
+        step: &Path,
+        cache_dir: &Path,
+        cancel: &CancelToken,
+        repair_invalid: bool,
+    ) -> Result<Vec<u8>, IngestError> {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        let dir = cache_dir.join(self.version_cancellable(cancel)?);
+        let version = self
+            .version_cancellable(cancel)
+            .map_err(|error| match error {
+                IngestError::Cancelled => error,
+                _ => assembly_error(StepImportCode::EngineUnavailable),
+            })?;
+        let dir = cache_dir.join(version);
         let cached = dir.join(format!("{}.json", file_sha256(step)?));
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        match fs::read(&cached) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let replacing_invalid = match fs::read(&cached) {
+            Ok(bytes) if crate::read_occurrences(&bytes).is_ok() => return Ok(bytes),
+            Ok(_) if repair_invalid => true,
+            Ok(_) => return Err(assembly_error(StepImportCode::InvalidCache)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(io_err(&cached, e)),
-        }
+        };
         fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(
@@ -335,7 +364,17 @@ impl SolidCraft {
             let _ = fs::remove_file(&tmp);
             return Err(IngestError::Cancelled);
         }
-        fs::rename(&tmp, &cached).map_err(|e| io_err(&cached, e))?;
+        if replacing_invalid
+            && let Ok(already_recovered) = fs::read(&cached)
+            && crate::read_occurrences(&already_recovered).is_ok()
+        {
+            let _ = fs::remove_file(&tmp);
+            return Ok(already_recovered);
+        }
+        if let Err(error) = fs::rename(&tmp, &cached) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(&cached, error));
+        }
         Ok(bytes)
     }
 
@@ -364,57 +403,54 @@ impl SolidCraft {
             .arg("--allow-errors")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| self.failed(format!("无法启动：{e}")))?;
+            .map_err(|_| assembly_error(StepImportCode::EngineUnavailable))?;
         let pid = child.id();
         if !cancel.register_pid(pid) {
             let _ = child.wait_with_output();
             return Err(IngestError::Cancelled);
         }
         let _guard = PidGuard { token: cancel, pid };
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(e) = stdin.write_all(SCRIPT)
-        {
-            if cancel.is_cancelled() {
-                let _ = child.wait_with_output();
-                return Err(IngestError::Cancelled);
-            }
-            return Err(self.failed(format!("写入脚本失败：{e}")));
-        }
+        let write_result = child
+            .stdin
+            .take()
+            .map_or(Ok(()), |mut stdin| stdin.write_all(SCRIPT));
+        // 提前退出的引擎可能在写请求时已关闭管道；先回收并观察真实退出状态。
         let out = child
-            .wait_with_output()
-            .map_err(|e| self.failed(format!("等待结束失败：{e}")))?;
+            .wait()
+            .map_err(|_| assembly_error(StepImportCode::LocalIo))?;
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        let bytes = fs::read(json_out).unwrap_or_default();
-        // 失败的一步会以 {results, error} 写进结果文件，退出码不一定非零。
-        let script_error = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("error").map(ToString::to_string));
-        if out.status.success() && !bytes.is_empty() && script_error.is_none() {
-            // 存进缓存前先确认能读出实例树。
-            crate::read_occurrences(&bytes)?;
-            return Ok(bytes);
+        if !out.success() {
+            return Err(IngestError::StepAssembly {
+                code: StepImportCode::EngineExited,
+                exit_code: out.code(),
+            });
         }
-        let detail = script_error.unwrap_or_else(|| {
-            let stderr: Vec<char> = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .chars()
-                .collect();
-            stderr[stderr.len().saturating_sub(600)..].iter().collect()
-        });
-        Err(self.failed(format!(
-            "读取 {} 失败（{}）：{}",
-            step.display(),
-            out.status,
-            if detail.is_empty() {
-                "没有输出".into()
-            } else {
-                detail
-            }
-        )))
+        if write_result.is_err() {
+            return Err(assembly_error(StepImportCode::MissingResult));
+        }
+        let bytes = match fs::read(json_out) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(assembly_error(StepImportCode::LocalIo)),
+        };
+        if bytes.is_empty() {
+            return Err(assembly_error(StepImportCode::MissingResult));
+        }
+        // 失败的一步会以 {results, error} 写进结果文件，退出码不一定非零。
+        let rejected = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .is_some_and(|v| v.get("error").is_some_and(|error| !error.is_null()));
+        if rejected {
+            return Err(assembly_error(StepImportCode::RequestRejected));
+        }
+        // 存进缓存前先确认能读出实例树。
+        crate::read_occurrences(&bytes)
+            .map_err(|_| assembly_error(StepImportCode::InvalidResult))?;
+        Ok(bytes)
     }
 
     fn failed(&self, message: String) -> IngestError {
@@ -422,6 +458,13 @@ impl SolidCraft {
             exe: self.exe.display().to_string(),
             message,
         }
+    }
+}
+
+fn assembly_error(code: StepImportCode) -> IngestError {
+    IngestError::StepAssembly {
+        code,
+        exit_code: None,
     }
 }
 

@@ -10,6 +10,7 @@ import type { IngestRecord } from "../model/IngestRecord";
 import type { LayoutCheck } from "../model/LayoutCheck";
 import type { LayoutDraft } from "../model/LayoutDraft";
 import type { LayoutDraftUpdate } from "../model/LayoutDraftUpdate";
+import type { OmitReference } from "../model/OmitReference";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { ProjectPatch } from "../model/ProjectPatch";
@@ -20,6 +21,7 @@ import type { RegisterReferenceRole } from "../model/RegisterReferenceRole";
 import type { RenderJob } from "../model/RenderJob";
 import type { RenderStatus } from "../model/RenderStatus";
 import type { Revision } from "../model/Revision";
+import type { ReferenceReview } from "../model/ReferenceReview";
 import type { ReviewState } from "../model/ReviewState";
 import type { SheetPreview } from "../model/SheetPreview";
 import type { Signature } from "../model/Signature";
@@ -120,6 +122,19 @@ export function updateProject(projectId: string, patch: ProjectPatch) {
 
 export function getFolder(projectId: string, signal?: AbortSignal) {
   return request<FolderState>(`${projectPath(projectId)}/folder`, { signal });
+}
+
+export function getReferenceReview(projectId: string, signal?: AbortSignal) {
+  return request<ReferenceReview>(`${projectPath(projectId)}/folder/reference-review`, { signal })
+    .catch(absentOn404<ReferenceReview>);
+}
+
+export function omitReference(projectId: string, approval: OmitReference) {
+  return request<FolderState>(`${projectPath(projectId)}/folder/reference-review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(approval),
+  });
 }
 
 export function uploadToFolder(projectId: string, files: readonly File[]) {

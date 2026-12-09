@@ -11,7 +11,7 @@ export const roleLabels: Record<FileRole, string> = {
   bom: "生产 BOM",
   step: "STEP",
   assembly: "实例清单",
-  finishedSop: "成品 SOP",
+  finishedSop: "参考版式",
   revision: "修订",
 };
 

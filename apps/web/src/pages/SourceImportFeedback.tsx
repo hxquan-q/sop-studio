@@ -10,16 +10,18 @@ import { ApiError, errorText } from "@/lib/api";
 import { cancelImport } from "@/lib/chat";
 import { importWasCancelled, isOutput, roleLabels, waitingSourceStatus } from "@/lib/folder";
 import type { FolderView } from "../shell/useFolder";
+import { ImportObservation } from "./ImportObservation";
 
 
 export function FolderStatus({ folder }: { folder: FolderView }) {
   const { state, error } = folder;
-  if (error) return <WorkbenchStatus tone="warning">状态未核验</WorkbenchStatus>;
+  if (error && state?.import.kind !== "running") return <WorkbenchStatus tone="warning">状态未核验</WorkbenchStatus>;
   if (!state) return;
   if (state.missing) return <WorkbenchStatus tone="warning">文件夹不在原位置</WorkbenchStatus>;
   if (state.truncated) return <WorkbenchStatus tone="warning">扫描未列全</WorkbenchStatus>;
   const status = state.import;
-  if (status.kind === "running") return <WorkbenchStatus tone="info">正在导入</WorkbenchStatus>;
+  if (status.kind === "running") return error ? <WorkbenchStatus tone="warning">导入状态待核验</WorkbenchStatus>
+    : <WorkbenchStatus tone="info">正在导入</WorkbenchStatus>;
   if (importWasCancelled(status)) return <WorkbenchStatus>导入已取消</WorkbenchStatus>;
   if (status.kind === "failed") return <WorkbenchStatus tone="danger">导入失败</WorkbenchStatus>;
   if (status.kind === "imported") return status.changed.length
@@ -88,10 +90,11 @@ function StopImport({ jobId, disabled, reload, requestAction }: {
   );
 }
 
-export function FolderFeedback({ folder, locked, allowStop, reviewFiles, requestAction }: {
+export function FolderFeedback({ folder, locked, allowStop, managedFailure, reviewFiles, requestAction }: {
   folder: FolderView;
   locked: boolean;
   allowStop?: boolean;
+  managedFailure?: boolean;
   reviewFiles?: ReviewSourceFiles;
   requestAction: RequestSourceAction;
 }) {
@@ -109,7 +112,7 @@ export function FolderFeedback({ folder, locked, allowStop, reviewFiles, request
   const emptyInputs = checkedWaiting && !hasInputs;
   const missingGeometry = checkedWaiting && hasInputs && status.missing.includes("step");
   const changed = available && status?.kind === "imported" ? status.changed : [];
-  const showImportFailure = available && status?.kind === "failed" && !state.truncated && !importing;
+  const showImportFailure = available && status?.kind === "failed" && !state.truncated && !importing && !managedFailure;
   const showScan = available && state.truncated && !running;
   if (!error && !actionError && !scanning && !running && !showImportFailure &&
       !showScan && !blocked && !changed.length && !importing && !emptyInputs && !missingGeometry) return null;
@@ -121,7 +124,7 @@ export function FolderFeedback({ folder, locked, allowStop, reviewFiles, request
           <div key="read-error" className="flex flex-col gap-2">
             <Alert variant="destructive">
               <CircleAlert aria-hidden="true" />
-              <AlertTitle>{running ? "暂时读不到导入进度" : "读取项目文件失败"}</AlertTitle>
+              <AlertTitle>{running ? "暂时读不到导入状态" : "读取项目文件失败"}</AlertTitle>
               <AlertDescription className="min-w-0 wrap-anywhere">
                 {longReadError ? "可以先重新查询，再按需查看完整原因。" : error}
               </AlertDescription>
@@ -145,13 +148,16 @@ export function FolderFeedback({ folder, locked, allowStop, reviewFiles, request
                 <p className="mt-1 min-w-0 rounded-md bg-muted px-3 py-2 text-xs whitespace-pre-wrap wrap-anywhere">{error}</p>
               </CollapsibleContent>
             </Collapsible>}
+            {running && available && <ImportObservation status={status} stale />}
           </div>
         ) : scanning ? (
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner aria-hidden="true" />正在扫描项目文件</p>
-        ) : running || importing ? (
+        ) : running ? (
+          <ImportObservation status={status} stale={false} />
+        ) : importing ? (
           <p role="status" className="flex items-start gap-2 text-sm text-primary">
             <Spinner aria-hidden="true" className="mt-0.5 shrink-0" />
-            <span className="min-w-0 wrap-anywhere">{running ? status.stage || "正在导入原件…" : "正在处理文件…"}</span>
+            <span className="min-w-0 wrap-anywhere">正在处理文件…</span>
           </p>
         ) : showScan ? (
           <Alert role="status">

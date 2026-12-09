@@ -1,4 +1,4 @@
-import { Box, ChevronDown, File, ListOrdered, Search, Table2 } from "lucide-react";
+import { Box, ChevronDown, File, FileSpreadsheet, ListOrdered, Search, Table2 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -13,6 +13,7 @@ import { fileRole, isOutput, requiredSources, roleLabels, sourceStatus, type Sou
 import type { FileRole } from "../model/FileRole";
 import type { FolderFile } from "../model/FolderFile";
 import type { FolderState } from "../model/FolderState";
+import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { FolderView } from "../shell/useFolder";
 import type { ReviewSourceFiles } from "./SourceImportFeedback";
 
@@ -86,10 +87,40 @@ function FileRoleMenu({ file, disabled, assign, restoreListFocus }: {
 
 
 const PAGE_SIZE = 12;
-type SourceGroup = (typeof requiredSources)[number];
+const REFERENCE = { label: "参考版式", roles: ["finishedSop"] } as const;
+type SourceGroup = (typeof requiredSources)[number] | typeof REFERENCE;
 
-export function SourceInventory({ state, folder, locked, feedback, queue }: {
-  state: FolderState; folder: FolderView; locked: boolean;
+const referenceDecisionLabels: Record<ReferenceImportDecision, string> = {
+  layoutOnly: "仅用于匹配版式",
+  notUsed: "未使用参考",
+  omittedByEngineer: "工程师已排除参考",
+};
+
+function ReferenceScope({ count, decision, unverified, onBrowse, expanded, controls }: {
+  count: number; decision?: ReferenceImportDecision; unverified: boolean; onBrowse: () => void; expanded: boolean; controls: string;
+}) {
+  return (
+    <section aria-label="参考版式原件" className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t bg-muted/25 px-4 py-3">
+      <div className="grid min-w-0 flex-1 basis-55 gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <FileSpreadsheet aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <h3 className="text-sm font-semibold">参考版式原件</h3>
+          <WorkbenchStatus>可选</WorkbenchStatus>
+          <WorkbenchStatus tone={unverified ? "warning" : count > 0 ? "info" : "neutral"}>
+            {unverified ? `上次读取 ${count} 份` : count > 0 ? `已识别 ${count} 份` : "未识别到参考版式文件"}
+          </WorkbenchStatus>
+        </div>
+        <p className="text-xs text-muted-foreground">只用于匹配版式，不沿用参考工艺，也不是本项目生成的 SOP。</p>
+        {decision && <p className="text-xs text-muted-foreground">上次导入 · {referenceDecisionLabels[decision]}</p>}
+      </div>
+      {count > 0 && <Button type="button" size="sm" variant="outline" aria-expanded={expanded} aria-controls={controls}
+        onClick={onBrowse}>查看参考版式文件</Button>}
+    </section>
+  );
+}
+
+export function SourceInventory({ state, folder, locked, referenceDecision, feedback, queue }: {
+  state: FolderState; folder: FolderView; locked: boolean; referenceDecision?: ReferenceImportDecision;
   feedback: (review: ReviewSourceFiles) => ReactNode; queue: (review: ReviewSourceFiles) => ReactNode;
 }) {
   const inventoryId = useId();
@@ -98,6 +129,7 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
   const focusSearch = useRef(false);
   const lastRoleTrigger = useRef<HTMLButtonElement | null>(null);
   const files = state.files.filter((file) => !isOutput(state, file));
+  const references = files.filter((file) => fileRole(file) === "finishedSop").length;
   const waiting = state.import.kind === "waiting" ? state.import : undefined;
   const [open, setOpen] = useState(Boolean(waiting?.duplicated.length || waiting?.ambiguous.length));
   const [scope, setScope] = useState<SourceGroup | null>(null);
@@ -114,8 +146,9 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
   const needle = search.trim().toLocaleLowerCase();
   const matches = files.filter((file) => {
     const roles = file.assigned ? [file.assigned] : file.recognized;
-    return (!scope || roles.some((role) => scope.roles.some((candidate) => candidate === role))) &&
-      (!attentionOnly || attention.has(file.path)) && (!needle || file.path.toLocaleLowerCase().includes(needle));
+    const inScope = scope === REFERENCE ? fileRole(file) === "finishedSop"
+      : !scope || roles.some((role) => scope.roles.some((candidate) => candidate === role));
+    return inScope && (!attentionOnly || attention.has(file.path)) && (!needle || file.path.toLocaleLowerCase().includes(needle));
   });
 
   function focusFilter() {
@@ -194,6 +227,8 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
           </li>;
         })}
       </ul>
+      <ReferenceScope count={references} decision={state.import.kind === "imported" ? referenceDecision : undefined}
+        unverified={Boolean(folder.error)} onBrowse={() => reveal(REFERENCE)} expanded={open && scope === REFERENCE} controls={inventoryId} />
       {queue(reviewFiles)}
       <Collapsible open={open} onOpenChange={setOpen} className="group/files border-t">
         <CollapsibleTrigger asChild>

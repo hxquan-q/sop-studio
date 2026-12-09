@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { assignFileRole, errorText, getFolder, importFolder, uploadToFolder } from "../lib/api";
+import { assignFileRole, errorText, getFolder, importFolder, omitReference, uploadToFolder } from "../lib/api";
 import { onWrites } from "../lib/chat";
 import type { FileRole } from "../model/FileRole";
 import type { FolderState } from "../model/FolderState";
+import type { OmitReference } from "../model/OmitReference";
 import { useSourceIntake, type SourceIntake } from "./useSourceIntake";
 
 const POLL_MS = 1500;
@@ -16,6 +17,7 @@ export type FolderView = {
   intake: SourceIntake;
   assign: (path: string, role: FileRole | null) => void;
   importNow: () => void;
+  omitReference: (approval: OmitReference) => Promise<void>;
   reload: () => void;
 };
 
@@ -155,6 +157,7 @@ export function useFolder(projectId: string, folderPath: string | undefined, ref
     intake,
     assign: (path, role) => report(() => assignFileRole(projectId, path, role)),
     importNow: () => report(() => importFolder(projectId)),
+    omitReference: (approval) => act(() => omitReference(projectId, approval)),
     reload,
   };
 }
