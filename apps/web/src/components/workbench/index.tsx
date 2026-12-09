@@ -11,13 +11,15 @@ type HeadingSlots = {
   actions?: ReactNode;
 };
 
-function HeadingRow({ title, meta, actions, level, titleId }: HeadingSlots & { level: 1 | 2 | 3; titleId?: string }) {
+function HeadingRow({ title, meta, actions, level, titleId, focusKey }: HeadingSlots & { level: 1 | 2 | 3; titleId?: string; focusKey?: string }) {
   const Heading = level === 1 ? "h1" : level === 2 ? "h2" : "h3";
   return (
     <div className="@container/heading min-w-0">
       <div className="flex min-w-0 flex-wrap items-start gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-[1_1_12rem] flex-col gap-1">
-          <Heading id={titleId} className={cn("font-heading font-semibold wrap-anywhere", level === 1 ? "text-base/6" : "text-sm/5")}>
+          <Heading id={titleId} data-canvas-focus={focusKey} tabIndex={focusKey === undefined ? undefined : -1}
+            className={cn("font-heading font-semibold wrap-anywhere", level === 1 ? "text-base/6" : "text-sm/5",
+              focusKey !== undefined && "rounded-sm focus-visible:ring-2 focus-visible:ring-ring")}>
             {title}
           </Heading>
           {meta != null && <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground wrap-anywhere empty:hidden">{meta}</div>}
@@ -29,11 +31,11 @@ function HeadingRow({ title, meta, actions, level, titleId }: HeadingSlots & { l
 }
 
 export function WorkbenchPageHeader({
-  title, meta, actions, children, className, id,
-}: HeadingSlots & { children?: ReactNode; className?: string; id?: string }) {
+  title, meta, actions, children, className, id, focusKey,
+}: HeadingSlots & { children?: ReactNode; className?: string; id?: string; focusKey?: string }) {
   return (
     <header data-slot="workbench-page-header" id={id} className={cn("flex min-w-0 flex-col gap-3", className)}>
-      <HeadingRow title={title} meta={meta} actions={actions} level={1} />
+      <HeadingRow title={title} meta={meta} actions={actions} level={1} focusKey={focusKey} />
       {children}
     </header>
   );

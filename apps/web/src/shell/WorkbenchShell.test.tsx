@@ -104,3 +104,29 @@ it("从 Agent 用键盘搜索可打开真实工序，设置返回时保留该路
   expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
   expect(window.location.hash).toBe("#/operation/measure");
 });
+
+it("移动导航退出时恢复实际打开者，不丢草稿，也不重设画布", async () => {
+  width(390);
+  serve(true);
+  render(<App />);
+  await screen.findByRole("heading", { name: "装配项目" }, { timeout: 4000 });
+  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
+  const input = within(await screen.findByRole("region", { name: "对话" })).getByLabelText("消息");
+  fireEvent.change(input, { target: { value: "继续核对该轮" } });
+  const toggle = screen.getByRole("button", { name: "切换项目导航" });
+  toggle.focus();
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+  fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape" });
+  await waitFor(() => expect(toggle).toHaveFocus());
+  expect(input).toHaveValue("继续核对该轮");
+
+  input.focus();
+  fireEvent.keyDown(input, { key: "b", ctrlKey: true });
+  const viaShortcut = await screen.findByRole("dialog");
+  await waitFor(() => expect(viaShortcut.contains(document.activeElement)).toBe(true));
+  fireEvent.keyDown(document.activeElement ?? viaShortcut, { key: "Escape" });
+  await waitFor(() => expect(input).toHaveFocus());
+  expect(window.location.hash).toBe("");
+});
