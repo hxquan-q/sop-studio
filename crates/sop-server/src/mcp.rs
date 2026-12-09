@@ -5,7 +5,7 @@
 //! 还是哪个子 Agent 在调、它能用哪些工具。工具直接读写存储；能不能写由 Studio 按这一轮的
 //! 模式、计划是否已确认和子 Agent 领到的范围判定，挡下时把原因作为工具结果交回，Agent 据此
 //! 补齐或提问。每次调用在对话里记一张工具卡片（调用与结果），Agent 运行时不必再记 Studio 工具。
-//! 单次结果控制在 6000 token 以内，列表按 `offset` 分片。
+//! 列表从 `offset` 起返回其余全部。
 //!
 //! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
@@ -42,10 +42,6 @@ use crate::routes::{ApiResult, AppState, with_store};
 /// Agent 每次请求都要带的令牌头。
 pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
 
-/// 单次工具结果的上限。
-const RESULT_TOKENS: usize = 6000;
-/// 列表分片的预算，给结果里的其余字段留出余量。
-const CHUNK_TOKENS: usize = 4500;
 /// 能交给模型看的图片大小上限。
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -284,7 +280,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 }
 
 fn input_schema(name: &str) -> Value {
-    let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，上次结果的 nextOffset"});
+    let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，默认 0"});
     let query = json!({"type": "string", "description": "空格分隔的关键词，全部出现才算命中"});
     let text = |description: &str| json!({"type": "string", "description": description});
     let ids = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
@@ -752,81 +748,21 @@ struct Output {
 impl Output {
     fn json(value: Value) -> Self {
         Self {
-            text: cap(&value.to_string()),
+            text: value.to_string(),
             image: None,
             pages: Vec::new(),
         }
     }
 }
 
-/// 粗估 token：ASCII 约 3 字符一个，其余（多为汉字）按 1.5 个算，宁多勿少。
-fn tokens(s: &str) -> usize {
-    let (ascii, other) = s.chars().fold((0usize, 0usize), |(a, o), c| {
-        if c.is_ascii() { (a + 1, o) } else { (a, o + 1) }
-    });
-    estimate(ascii, other)
-}
-
-fn estimate(ascii: usize, other: usize) -> usize {
-    ascii.div_ceil(3) + other + other.div_ceil(2)
-}
-
-/// 超出上限时截断，并告诉模型结果不完整。
-fn cap(text: &str) -> String {
-    clip(text, RESULT_TOKENS, "…（结果过长已截断，请缩小范围再查）")
-}
-
-/// 不超过 `budget` 时原样返回，否则截到预算内并接上 `note`。
-fn clip(text: &str, budget: usize, note: &str) -> String {
-    if tokens(text) <= budget {
-        return text.to_owned();
-    }
-    let budget = budget.saturating_sub(tokens(note));
-    let (mut ascii, mut other, mut end) = (0, 0, 0);
-    for (i, c) in text.char_indices() {
-        if c.is_ascii() {
-            ascii += 1;
-        } else {
-            other += 1;
-        }
-        if estimate(ascii, other) > budget {
-            break;
-        }
-        end = i + c.len_utf8();
-    }
-    format!("{}{note}", &text[..end])
-}
-
-/// 从 `offset` 起按预算取一段，至少一条。`nextOffset` 为空表示已到末尾。
-/// 单条就超预算时换成截短的文本，保证这一段和翻页号完整交回。
+/// 从 `offset` 起返回其余全部。
 fn chunk(items: Vec<Value>, offset: usize) -> Value {
     let total = items.len();
-    let mut used = 0;
-    let mut out = Vec::new();
-    for item in items.into_iter().skip(offset) {
-        let text = item.to_string();
-        let mut cost = tokens(&text);
-        let item = if cost > CHUNK_TOKENS {
-            // 截短的 JSON 放进字符串会再转义，只取一半预算。
-            let short =
-                json!({"truncated": clip(&text, CHUNK_TOKENS / 2, "…（这一条过长已截断）")});
-            cost = tokens(&short.to_string());
-            short
-        } else {
-            item
-        };
-        if !out.is_empty() && used + cost > CHUNK_TOKENS {
-            break;
-        }
-        used += cost;
-        out.push(item);
-    }
-    let end = offset.min(total) + out.len();
+    let items: Vec<Value> = items.into_iter().skip(offset).collect();
     json!({
         "total": total,
         "offset": offset,
-        "items": out,
-        "nextOffset": (end < total).then_some(end),
+        "items": items,
     })
 }
 
@@ -2058,26 +1994,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_pages_by_budget_and_reports_next_offset() {
+    fn chunk_returns_everything_from_offset() {
         let items: Vec<Value> = (0..400)
             .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(3)}))
             .collect();
-        let first = chunk(items.clone(), 0);
-        let next = first["nextOffset"].as_u64().unwrap_or(0);
-        assert!(next > 0 && next < 400);
-        assert!(tokens(&first.to_string()) <= RESULT_TOKENS);
-        let last = chunk(items, 399);
-        assert_eq!(last["items"].as_array().map(Vec::len), Some(1));
-        assert!(last["nextOffset"].is_null());
-    }
-
-    #[test]
-    fn cap_cuts_long_text_under_the_limit() {
-        let long = "工".repeat(10_000);
-        let out = cap(&long);
-        assert!(tokens(&out) <= RESULT_TOKENS);
-        assert!(out.ends_with("请缩小范围再查）"));
-        assert_eq!(cap("短"), "短");
+        let all = chunk(items.clone(), 0);
+        assert_eq!(all["total"], 400);
+        assert_eq!(all["items"].as_array().map(Vec::len), Some(400));
+        let rest = chunk(items.clone(), 399);
+        assert_eq!(rest["items"][0], items[399]);
+        assert_eq!(rest["items"].as_array().map(Vec::len), Some(1));
+        let past = chunk(items, 500);
+        assert_eq!(past["items"].as_array().map(Vec::len), Some(0));
     }
 
     #[test]
