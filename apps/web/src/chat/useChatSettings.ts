@@ -51,11 +51,16 @@ export function usableModels(settings: ChatSettings | undefined) {
   return (settings?.providers ?? []).filter((p) => p.keySet && p.models.length > 0);
 }
 
+/** 只检查本机配置的服务、密钥标记和精确模型 ID；不表示已测试远端连接。 */
+export function configuredModelSpec(settings: ChatSettings | undefined, model: ModelRef | undefined) {
+  return model ? usableModels(settings).find(({ id }) => id === model.providerId)?.models.find(({ id }) => id === model.model) : undefined;
+}
+
 /** 新对话用的模型：设置里的默认模型能用就用它，否则用第一个能用的。 */
 export function defaultModel(settings: ChatSettings | undefined): ModelRef | undefined {
   const providers = usableModels(settings);
   const preferred = settings?.defaultModel;
-  if (preferred && providers.some((p) => p.id === preferred.providerId)) return preferred;
+  if (preferred && configuredModelSpec(settings, preferred)) return preferred;
   const first = providers[0];
   const spec = first?.models[0];
   return first && spec ? { providerId: first.id, model: spec.id } : undefined;

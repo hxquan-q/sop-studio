@@ -151,7 +151,7 @@ export function WorkbenchShell({ project, chat, children }: {
               <div className="h-full min-w-0" id="agent-pane" hidden={!showAgent}>
                 <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                   currentPage={currentPage}
-                  settings={settings} projectNames={names} visible={showAgent}
+                  settings={settings} projectNames={names} visible={showAgent} settingsActive={route.page === "settings"}
                   onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute} />
               </div>
             </ResizablePanel>

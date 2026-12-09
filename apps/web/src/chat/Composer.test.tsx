@@ -179,3 +179,21 @@ it("停止本轮会截断尚未提交的附件消息，已上传回执仍可手�
   }), false));
   expect(uploadAttachment).toHaveBeenCalledTimes(2);
 });
+
+it("当前所选模型不可用时保留文字、附件和切换能力，不能发消息或上传", async () => {
+  const { drop, onSend, onValue, ensure } = renderComposer({ modelUnavailable: true });
+  drop(bom);
+  const draft = screen.getByRole("combobox", { name: "消息" });
+  const send = screen.getByRole("button", { name: "发送" });
+  expect(send).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("button", { name: /^模型：/ })).not.toBeDisabled();
+  expect(draft).toHaveValue("复核工序");
+  fireEvent.click(send);
+  fireEvent.keyDown(draft, { key: "Enter" });
+  expect(ensure).not.toHaveBeenCalled();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onValue).not.toHaveBeenCalled();
+  expect(screen.getByRole("list", { name: "待发文件" })).toHaveTextContent(bom.name);
+
+});

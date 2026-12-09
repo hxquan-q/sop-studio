@@ -44,7 +44,7 @@ const WORKBOOK = /\.xlsx$/i;
 export function Composer({
   draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
-  attachmentsDisabled = false, stillActive = () => true,
+  attachmentsDisabled = false, modelUnavailable = false, stillActive = () => true,
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -75,6 +75,8 @@ export function Composer({
   stopPhase?: ControlPhase;
   restoreRef?: RefObject<((text: string) => boolean) | null>;
   attachmentsDisabled?: boolean;
+  /** 当前选择无法投递；文字、文件草稿和模型切换仍可编辑。 */
+  modelUnavailable?: boolean;
   stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
 }) {
@@ -134,7 +136,7 @@ export function Composer({
   const undecided = files.some(({ kind }) => kind === "finished");
   const stopping = running && controlPending(stopPhase);
   useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
-  const actionDisabled = empty || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const actionDisabled = empty || sending || disabled || modelUnavailable || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
   useImperativeHandle(restoreRef, () => (text: string) => {
     if (value.trim() || mentions.length || files.length || preparing || sendingNow.current || running || disabled) return false;
     onValue(text);

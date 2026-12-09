@@ -1,5 +1,5 @@
 import { ArrowDown, FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -30,12 +30,12 @@ import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator"
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
-import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
+import { configuredModelSpec, defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
-export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate }: {
+export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, settingsActive = false, onNavigate }: {
   ws?: Workspace;
   folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
@@ -45,9 +45,12 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
+  settingsActive?: boolean;
   onNavigate: (route: Route) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
+  const latestSettings = useRef(ready);
+  latestSettings.current = ready;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
   const { view, state, error, transport, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
@@ -55,6 +58,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
+  const chatRegion = useRef<HTMLElement>(null);
+  const modelSettingsVisit = useRef<{
+    phase: "opening" | "inSettings" | "awaitingInput";
+    session: number;
+    projectId?: string;
+    conversationId?: string;
+  } | undefined>(undefined);
   const pick = useRef<(() => void) | null>(null);
   const jump = useRef<TranscriptJump | null>(null);
   const restore = useRef<((text: string) => boolean) | null>(null);
@@ -92,6 +102,12 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const mode = own.mode ?? view?.conversation.mode ?? "dispatch";
   const model = own.model ?? view?.conversation.model ?? defaultModel(ready);
   const usable = usableModels(ready).length > 0;
+  const selectionUnavailable = usable && !configuredModelSpec(ready, model);
+  const setupTitle = ready?.providers.length ? "没有可用模型" : "先添加模型服务";
+  function openModelSettings() {
+    modelSettingsVisit.current = { phase: "opening", session: sessionRef.current, projectId: ws?.projectId, conversationId: cid };
+    onNavigate({ page: "settings" });
+  }
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
     const at = sessionRef.current;
@@ -165,9 +181,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     let sent = false;
     return run(async () => {
       if (!stillActive()) return;
-      if (!model) throw new Error("先在设置里添加模型服务");
+      if (!model || !configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
       const id = await ensure();
       if (!stillActive()) return;
+      if (!configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
       await sendMessage(id, message, mode, model, interrupt);
       // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
       saveDraft(id, { text: "", mentions: [], attachments: [] });
@@ -191,6 +208,38 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const foreignEmptyOwner = owner && owner !== ws?.projectId && !state.items.length && !error && settings.status === "ready"
     ? owner : undefined;
   const feedAvailable = !error && transport === "connected";
+  useLayoutEffect(() => {
+    const visit = modelSettingsVisit.current;
+    if (!visit) return;
+    if (visit.session !== session || visit.projectId !== ws?.projectId || visit.conversationId !== cid) {
+      modelSettingsVisit.current = undefined;
+      return;
+    }
+    if (settingsActive) {
+      if (visit.phase === "opening") {
+        visit.phase = "inSettings";
+        document.getElementById("workbench-canvas")?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (!visible || visit.phase === "opening") return;
+    const current = document.activeElement;
+    const mayReturn = visit.phase === "awaitingInput"
+      ? current === chatRegion.current
+      : current === document.body || current?.id === "workbench-canvas";
+    if (!mayReturn) {
+      modelSettingsVisit.current = undefined;
+      return;
+    }
+    if (input.current && !input.current.disabled) {
+      input.current.focus({ preventScroll: true });
+      modelSettingsVisit.current = undefined;
+    } else if (visit.phase === "inSettings") {
+      // The settings refresh may still be in flight. Stay on a stable target until typing is available.
+      chatRegion.current?.focus({ preventScroll: true });
+      visit.phase = "awaitingInput";
+    }
+  }, [settingsActive, visible, session, ws?.projectId, cid, usable, feedAvailable, settings.status]);
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
   const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
@@ -214,6 +263,12 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const alert = (
     <>
+      {(selectionUnavailable || (ready && !usable && state.items.length > 0)) && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-2">
+          <p role="status" className="text-xs font-medium text-warning">{selectionUnavailable ? "当前模型不可用" : setupTitle}</p>
+          <Button size="xs" variant="outline" onClick={openModelSettings}>打开模型设置</Button>
+        </div>
+      )}
       {owner && owner !== ws?.projectId && !foreignEmptyOwner && (
         <div role="status" className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
           <FolderOpen className="size-4 text-muted-foreground" />
@@ -293,8 +348,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     );
   } else if (!state.items.length && !usable) {
     body = (
-      <Notice icon={<Plug />} title="先添加模型服务">
-        <Button size="sm" onClick={() => onNavigate({ page: "settings" })}>去设置</Button>
+      <Notice icon={<Plug />} title={setupTitle}>
+        <Button size="sm" onClick={openModelSettings}>打开模型设置</Button>
       </Notice>
     );
   } else if (!state.items.length) {
@@ -324,7 +379,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   }
 
   return (
-    <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
+    <section ref={chatRegion} tabIndex={-1} aria-label="对话"
+      className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={cid} autoScroll>
       <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
         <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
@@ -366,7 +422,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
