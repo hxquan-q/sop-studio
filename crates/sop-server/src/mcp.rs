@@ -214,7 +214,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_targets",
         access: Access::All,
-        description: "读取工序页版本、版式图位和分到本页的 BOM 对应 STEP 实例；status 为 blocked 时按原因核对或问工程师，不选第一个重复件。stepAvailable 为 false 时没有 STEP 原件，不能出图。",
+        description: "读取工序页版本、版式图位和本页分料的 STEP 候选。evidence 用于核对件数和匹配，不能代替工序分配；需单件时按明确实例选择，不选第一个重复件。blocked 时按原因核对或问工程师。stepAvailable 为 false 时不能出图。",
     },
     ToolDef {
         name: "render_status",

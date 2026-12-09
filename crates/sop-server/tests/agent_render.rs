@@ -207,6 +207,14 @@ struct Studio {
 
 impl Studio {
     fn new(native: Option<(&Path, &Path)>, strong: bool) -> Result<Self> {
+        Self::new_with_competing_drawing(native, strong, false)
+    }
+
+    fn new_with_competing_drawing(
+        native: Option<(&Path, &Path)>,
+        strong: bool,
+        competing: bool,
+    ) -> Result<Self> {
         let dir = TempDir::new()?;
         let step = dir.path().join("controlled.step");
         let (exe, drawing, tree) = if let Some((exe, source)) = native {
@@ -237,6 +245,18 @@ impl Studio {
         } else {
             // 只有名称相似，不能因此将两个实例分配给 BOM。
             sheet.set_text(CellRef::parse("D2")?, None, drawing);
+        }
+        if competing {
+            for (cell, value) in [
+                ("B3", "PART-2"),
+                ("C3", "2"),
+                ("D3", "支架替件"),
+                ("E3", "2"),
+                ("F3", "PC"),
+                ("G3", drawing),
+            ] {
+                sheet.set_text(CellRef::parse(cell)?, None, value);
+            }
         }
         pkg.set(part, sheet.to_xml().into_bytes());
         fs::write(&bom, pkg.to_bytes()?)?;
@@ -503,6 +523,21 @@ async fn refuses_unallocated_wrong_operation_weak_and_partial_matches_before_ker
         let targets = studio.targets(TARGET).await?;
         let item = &targets["materials"]["items"][0];
         assert_eq!(item["status"], "blocked", "{targets}");
+        assert_eq!(item["occurrences"], json!([]));
+        assert_eq!(item["evidence"]["wholeCount"], 2);
+        assert_eq!(
+            item["evidence"]["operationCount"],
+            if strong { json!(1) } else { json!(2) }
+        );
+        assert_eq!(
+            item["evidence"]["exactDrawingCount"],
+            if strong { json!(2) } else { json!(0) }
+        );
+        assert_eq!(
+            item["evidence"]["weakCandidateCount"],
+            if strong { json!(0) } else { json!(2) }
+        );
+        assert_eq!(item["evidence"]["detailNeedsExplicitOccurrence"], false);
         assert!(!item["reason"].as_str().unwrap_or_default().is_empty());
         studio
             .tool(
@@ -524,6 +559,38 @@ async fn refuses_unallocated_wrong_operation_weak_and_partial_matches_before_ker
             json!([])
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_drawing_reports_both_blocked_instances_without_choosing_a_row() -> Result {
+    let studio = Studio::new_with_competing_drawing(None, true, true)?;
+    studio.recipe(TARGET, 2).await?;
+    let before = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let targets = studio.targets(TARGET).await?;
+    let item = &targets["materials"]["items"][0];
+    assert_eq!(item["bomRow"], 2);
+    assert_eq!(item["status"], "blocked");
+    assert_eq!(item["occurrences"], json!([]));
+    assert!(
+        item["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("其他 BOM 行"))
+    );
+    assert_eq!(item["evidence"]["wholeCount"], 2);
+    assert_eq!(item["evidence"]["operationCount"], 2);
+    assert_eq!(item["evidence"]["exactDrawingCount"], 2);
+    assert_eq!(item["evidence"]["contestedCount"], 2);
+    assert_eq!(item["evidence"]["detailNeedsExplicitOccurrence"], false);
+    let mut detail = order(TARGET, &targets["version"], json!([2]));
+    detail["order"]["detailOccurrence"] = json!("2/6");
+    studio.tool("render", detail, false).await?;
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    assert_eq!(studio.api(&format!("pages/{TARGET}"), None).await?, before);
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
     Ok(())
 }
 
@@ -1091,9 +1158,27 @@ async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Re
     assert_eq!(archived.bom, sop_ingest::read_bom(legacy)?);
     let bom_hash = sop_ingest::file_sha256(legacy)?;
     assert!(archived.sources.iter().any(|file| file.sha256 == bom_hash));
+    assert_eq!(
+        studio.targets(TARGET).await?["materials"]["total"],
+        0,
+        "不自动分料"
+    );
     studio.recipe(TARGET, 2).await?;
     let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
     let targets = studio.targets(TARGET).await?;
+    let evidence = &targets["materials"]["items"][0]["evidence"];
+    assert_eq!(
+        evidence,
+        &json!({
+            "wholeCount":2, "operationCount":2, "exactDrawingCount":2, "controlledAliasCount":0,
+            "weakCandidateCount":0, "contestedCount":0, "detailNeedsExplicitOccurrence":true
+        }),
+        "重复的真实零件应报告只读核对证据"
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
     assert_eq!(
         targets["materials"]["items"][0]["occurrences"][1]["occurrence"],
         "2/5"

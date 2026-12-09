@@ -79,8 +79,35 @@ pub(crate) struct MaterialTarget<'a> {
     name: &'a str,
     status: &'static str,
     occurrences: Vec<FocusTarget>,
+    evidence: MaterialEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterialEvidence {
+    whole_count: Option<u32>,
+    operation_count: Option<u32>,
+    exact_drawing_count: usize,
+    controlled_alias_count: usize,
+    weak_candidate_count: usize,
+    contested_count: usize,
+    detail_needs_explicit_occurrence: bool,
+}
+
+fn piece_count(quantity: Option<&Quantity>) -> Option<u32> {
+    match quantity? {
+        Quantity::Count { value } => Some(*value),
+        _ => None,
+    }
+}
+
+fn row_error(line: &BomLine, reason: &str) -> StoreError {
+    StoreError::Invalid(format!(
+        "BOM 第 {} 行（{}）：{reason}",
+        line.row, line.part_no
+    ))
 }
 
 impl<'a> Targets<'a> {
@@ -149,24 +176,14 @@ impl<'a> Targets<'a> {
             .map(|m| &m.qty_page)
     }
 
-    fn candidates(&self, line: &BomLine) -> Result<Vec<&MatchCandidate>> {
-        let fail = |reason| {
-            StoreError::Invalid(format!(
-                "BOM 第 {} 行（{}）：{reason}",
-                line.row, line.part_no
-            ))
-        };
-        let Some(qty) = self.quantity(line) else {
-            return Err(fail("未分配到本工序，须先核对分料"));
-        };
-        let Quantity::Count { value } = qty else {
-            return Err(fail("未按件分配，无法与 STEP 实例一一对应"));
-        };
+    fn row_matches(&self, row: u32) -> &'a [MatchCandidate] {
+        self.rows.get(&row).copied().unwrap_or_default()
+    }
+
+    fn strong_geometry(&self, row: u32) -> Vec<&'a MatchCandidate> {
         let mut strong: Vec<_> = self
-            .rows
-            .get(&line.row)
-            .into_iter()
-            .flat_map(|v| v.iter())
+            .row_matches(row)
+            .iter()
             .filter(|c| {
                 matches!(
                     c.basis,
@@ -186,27 +203,52 @@ impl<'a> Targets<'a> {
             })
             .collect();
         strong.retain(|c| c.body_count > 0 || !parents.contains(c.occurrence_id.as_str()));
-        if strong.is_empty() {
+        strong
+    }
+
+    fn contested(&self, row: u32, candidate: &MatchCandidate) -> bool {
+        self.claims
+            .get(candidate.occurrence_id.as_str())
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|&(other, rank)| other != row && rank <= candidate.rank)
+            })
+    }
+
+    fn check_candidates(
+        line: &BomLine,
+        quantity: &Quantity,
+        strength: usize,
+        contested: bool,
+    ) -> Result<()> {
+        let fail = |reason| row_error(line, reason);
+        let Quantity::Count { value } = quantity else {
+            return Err(fail("未按件分配，无法与 STEP 实例一一对应"));
+        };
+        if strength == 0 {
             return Err(fail("没有图号一致或受控别名的 STEP 实例，请工程师核对"));
         }
-        if strong.iter().any(|c| {
-            self.claims
-                .get(c.occurrence_id.as_str())
-                .is_some_and(|rows| {
-                    rows.iter()
-                        .any(|&(row, rank)| row != line.row && rank <= c.rank)
-                })
-        }) {
+        if contested {
             return Err(fail("STEP 实例同时匹配其他 BOM 行，请工程师裁定"));
         }
         if *value == 0
-            || strong.len() != *value as usize
+            || strength != *value as usize
             || !matches!(line.qty_product, Some(Quantity::Count { value: whole }) if whole == *value)
         {
             return Err(fail(
                 "整机用量、本工序分料与可靠实例数不一致，无法确定是哪些实例",
             ));
         }
+        Ok(())
+    }
+
+    fn candidates(&self, line: &BomLine) -> Result<Vec<&'a MatchCandidate>> {
+        let quantity = self
+            .quantity(line)
+            .ok_or_else(|| row_error(line, "未分配到本工序，须先核对分料"))?;
+        let strong = self.strong_geometry(line.row);
+        let contested = strong.iter().any(|c| self.contested(line.row, c));
+        Self::check_candidates(line, quantity, strong.len(), contested)?;
         Ok(strong)
     }
 
@@ -214,24 +256,58 @@ impl<'a> Targets<'a> {
         self.record
             .bom
             .iter()
-            .filter(|line| self.quantity(line).is_some())
-            .map(|line| {
-                let (occurrences, reason) = match self.candidates(line) {
-                    Ok(candidates) if candidates.len() <= MAX_FOCUS => (
-                        candidates.into_iter().map(|c| target(c, line)).collect(),
-                        None,
-                    ),
-                    Ok(_) => (Vec::new(), Some("焦点过多，请按工艺意图缩小范围".into())),
-                    Err(error) => (Vec::new(), Some(error.to_string())),
+            .filter_map(|line| {
+                let quantity = self.quantity(line)?;
+                let strong = self.strong_geometry(line.row);
+                let contested_count = strong
+                    .iter()
+                    .filter(|c| self.contested(line.row, c))
+                    .count();
+                let exact_drawing_count = strong
+                    .iter()
+                    .filter(|c| matches!(c.basis, MatchBasis::Drawing { .. }))
+                    .count();
+                let weak_candidate_count = self
+                    .row_matches(line.row)
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c.basis,
+                            MatchBasis::Drawing {
+                                needs_confirmation: true,
+                                ..
+                            } | MatchBasis::Name { .. }
+                        )
+                    })
+                    .count();
+                let (occurrences, reason) =
+                    match Self::check_candidates(line, quantity, strong.len(), contested_count > 0)
+                    {
+                        Ok(()) if strong.len() <= MAX_FOCUS => (
+                            strong.iter().map(|c| target(c, line)).collect::<Vec<_>>(),
+                            None,
+                        ),
+                        Ok(()) => (Vec::new(), Some("焦点过多，请按工艺意图缩小范围".into())),
+                        Err(error) => (Vec::new(), Some(error.to_string())),
+                    };
+                let evidence = MaterialEvidence {
+                    whole_count: piece_count(line.qty_product.as_ref()),
+                    operation_count: piece_count(Some(quantity)),
+                    exact_drawing_count,
+                    controlled_alias_count: strong.len() - exact_drawing_count,
+                    weak_candidate_count,
+                    contested_count,
+                    detail_needs_explicit_occurrence: occurrences.len() > 1,
                 };
-                MaterialTarget {
+                Some(MaterialTarget {
                     bom_row: line.row,
                     part_no: &line.part_no,
                     name: &line.name,
                     status: if reason.is_none() { "ready" } else { "blocked" },
                     occurrences,
+                    evidence,
                     reason,
-                }
+                })
             })
             .collect()
     }
