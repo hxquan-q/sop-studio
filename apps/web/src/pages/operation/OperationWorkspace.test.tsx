@@ -4,6 +4,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { IngestRecord } from "../../model/IngestRecord";
 import type { Page } from "../../model/Page";
 import type { Project } from "../../model/Project";
+import { routeHref } from "../../lib/route";
 import { OperationPage } from "./OperationPage";
 import { RenderForm } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
@@ -80,6 +81,25 @@ it("键盘选中纸面字段才打开检查器，返回后焦点回到该格", a
   expect(screen.getByRole("tab", { name: "页面" })).toHaveAttribute("aria-selected", "true");
   fireEvent.click(screen.getByRole("button", { name: "返回纸面" }));
   await waitFor(() => expect(inspector).toHaveFocus());
+});
+
+it("从已校验的 Agent 配图进入时，返回纸面定位同一工作表和图位", async () => {
+  const image = "media/0123456789abcdef.png";
+  const panel = { ...page.panels[0]!, id: "Panel_sheet-2_1", image };
+  const panelFocus = { projectId: project.id, id: panel.id, image };
+  const destination = { page: "operation" as const, operationId: page.operationId, pageId: page.id };
+  window.history.replaceState(null, "", routeHref({ ...destination, panelFocus }));
+  render(<TooltipProvider><OperationPage project={project} library={null} review={null}
+    pages={[{ ...page, panels: [...page.panels, panel] }]} operationId={page.operationId} pageId={page.id}
+    panelFocus={panelFocus} assetUrl={url} hideList /></TooltipProvider>);
+
+  const inspector = screen.getByRole("complementary", { name: "工序检查器" });
+  expect(within(inspector).getByRole("img", { name: "当前工序配图" })).toHaveAttribute("src", url(image));
+  fireEvent.click(within(inspector).getByRole("button", { name: "返回纸面" }));
+  expect(window.location.hash).toBe(routeHref(destination));
+  expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
+  const target = within(screen.getByRole("region", { name: "作业指导书纸面" })).getByRole("button", { name: panel.id });
+  await waitFor(() => expect(target).toHaveFocus());
 });
 
 it("纸面目录定位到真实段落，不改变工序路由", async () => {
