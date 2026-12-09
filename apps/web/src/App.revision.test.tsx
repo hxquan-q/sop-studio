@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { announceWrites } from "./lib/chat";
 import type { Page } from "./model/Page";
 import type { ReviewState } from "./model/ReviewState";
 import type { Revision } from "./model/Revision";
@@ -25,13 +26,15 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-function fixture(start = 2) {
-  window.history.replaceState(null, "", `/?project=demo#/review/${start}`);
+function fixture(start: number | null = 2) {
+  window.history.replaceState(null, "", `/?project=demo#/review${start === null ? "" : `/${start}`}`);
   localStorage.setItem("sop-studio.canvas-open", "1");
   let complete!: () => void;
+  let fail!: (message: string, code?: string) => void;
   let archived = false;
   const result = new Promise<Response>((resolve) => {
     complete = () => { archived = true; resolve(Response.json(revision(3, 2))); };
+    fail = (error, code) => resolve(Response.json({ error, code }, { status: code ? 400 : 503 }));
   });
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const { pathname } = new URL(url, window.location.origin);
@@ -60,7 +63,7 @@ function fixture(start = 2) {
   });
   vi.stubGlobal("fetch", fetch);
   render(<App />);
-  return { complete, writes: () => fetch.mock.calls.filter(([, options]) => options?.method === "POST") };
+  return { complete, fail, archiveThird: () => { archived = true; announceWrites([]); }, writes: () => fetch.mock.calls.filter(([, options]) => options?.method === "POST") };
 }
 
 async function showRevision(number: number, current: boolean) {
@@ -117,4 +120,51 @@ it("当前修订的未提交签署弹框随导航离开，返回时不复活", a
   await showRevision(2, true);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(writes()).toHaveLength(0);
+});
+
+it.each(["generate", "return"] as const)(
+  "迟到的 %s 反馈只显示在原项目修订，显式和隐式最新入口一致", async (action) => {
+    const { fail, writes } = fixture(action === "generate" ? null : 2);
+    await screen.findByRole("region", { name: "当前修订 R2" });
+    if (action === "generate") fireEvent.click(screen.getByRole("button", { name: "重新生成 SOP" }));
+    else {
+      fireEvent.change(screen.getByLabelText("回传工作簿"), {
+        target: { files: [new File(["synthetic fixture"], "合成回传.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })] },
+      });
+      expect(await screen.findByText("合成回传.xlsx")).toBeInTheDocument();
+    }
+    await showRevision(1, false);
+    const download = within(screen.getByRole("region", { name: "当前修订 R1" })).getByRole("link", { name: "下载 XLSX" });
+    download.focus();
+    expect(screen.queryByText("合成回传.xlsx")).not.toBeInTheDocument();
+    await act(async () => { fail("合成工作簿失败", action === "return" ? "excelReturnNoMatchingSheets" : undefined); });
+    expect(download).toHaveFocus();
+    expect(download).toHaveAttribute("href", "/api/projects/demo/revisions/1/file");
+    const problem = action === "generate" ? "生成 SOP 失败：合成工作簿失败" : "回传工作表与当前项目不匹配";
+    expect(screen.queryByText(problem)).not.toBeInTheDocument();
+
+    if (action === "generate") await showRevision(2, true);
+    else await act(async () => { window.location.hash = "#/review"; });
+    expect(await screen.findByText(problem)).toBeInTheDocument();
+    if (action === "return") {
+      expect(screen.getByRole("link", { name: "下载本项目工作簿 R2" })).toHaveAttribute("href", "/api/projects/demo/revisions/2/file");
+    }
+    expect(writes()).toHaveLength(1);
+  },
+);
+
+it("隐式最新修订前进时，失败反馈仍留在真正发起操作的 R2", async () => {
+  const { fail, archiveThird, writes } = fixture(null);
+  await screen.findByRole("region", { name: "当前修订 R2" });
+  fireEvent.click(screen.getByRole("button", { name: "重新生成 SOP" }));
+  await act(async () => { archiveThird(); });
+  await screen.findByRole("region", { name: "当前修订 R3" });
+  await act(async () => { fail("旧请求失败"); });
+  expect(screen.queryByText("生成 SOP 失败：旧请求失败")).not.toBeInTheDocument();
+  expect(window.location.hash).toBe("#/review");
+
+  await showRevision(2, false);
+  expect(await screen.findByText("生成 SOP 失败：旧请求失败")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "重新生成 SOP" })).not.toBeInTheDocument();
+  expect(writes()).toHaveLength(1);
 });
