@@ -10,7 +10,7 @@ const href = "/?project=one#/operation/op/second";
 function Harness({ shown = route, visible = true, projectId = "one", stillCurrent = () => true, withTarget = true, paperHidden = false }: {
   shown?: Route; visible?: boolean; projectId?: string; stillCurrent?: () => boolean; withTarget?: boolean; paperHidden?: boolean;
 }) {
-  const { canvas, requestReference } = useCanvasReference(shown, projectId, visible);
+  const { canvas, requestReference, returnToReference } = useCanvasReference(shown, projectId, visible);
   return <>
     <a href={href} onClick={(event) => {
       event.preventDefault();
@@ -18,6 +18,7 @@ function Harness({ shown = route, visible = true, projectId = "one", stillCurren
       requestReference({ origin: event.currentTarget, projectId: "one", destination }, stillCurrent);
     }}>打开引用</a>
     <button>留在对话</button>
+    <button onClick={returnToReference}>只看 Agent</button>
     <section ref={canvas} hidden={!visible}>
       <article tabIndex={-1} aria-label="同名首页" data-canvas-focus="page:first" />
       {withTarget && <>
@@ -124,3 +125,25 @@ it("工作簿只聚焦项目和文件摘要都匹配的修订，同号不同摘�
   fireEvent.click(opener);
   expect(screen.getByRole("region", { name: "当前修订 R2" })).toHaveFocus();
 });
+
+it.each(["active", "changed conversation", "changed project"] as const)(
+  "仅在主动返回同一工作会话时恢复精确引用焦点：%s", (scope) => {
+    let same = true;
+    const stillCurrent = () => same;
+    const { rerender } = render(<Harness stillCurrent={stillCurrent} />);
+    const origin = screen.getByRole("link", { name: "打开引用" });
+    const back = screen.getByRole("button", { name: "只看 Agent" });
+    origin.focus();
+    fireEvent.click(origin);
+    rerender(<Harness shown={destination} stillCurrent={stillCurrent} />);
+    expect(screen.getByLabelText("确切续页")).toHaveFocus();
+
+    back.focus();
+    fireEvent.click(back);
+    if (scope === "changed conversation") same = false;
+    if (scope === "changed project") window.history.replaceState(null, "", href.replace("one", "two"));
+    rerender(<Harness shown={destination} visible={false} stillCurrent={stillCurrent}
+      projectId={scope === "changed project" ? "two" : "one"} />);
+    expect(scope === "active" ? origin : back).toHaveFocus();
+  },
+);

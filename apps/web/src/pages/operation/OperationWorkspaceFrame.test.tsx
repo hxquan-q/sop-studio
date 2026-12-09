@@ -27,6 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   if (originalScrollIntoView) {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
   } else {
@@ -90,4 +91,39 @@ it("restores the field focus and paper position after closing the compact inspec
   } finally {
     rects.mockRestore();
   }
+});
+
+it("keeps a model-only entry without image slots, starts one prepare only on activation, and restores its trigger", async () => {
+  let completed!: (response: Response) => void;
+  const inFlight = new Promise<Response>((resolve) => { completed = resolve; });
+  const fetch = vi.fn(async (_url: string, init?: RequestInit) => init?.method === "POST" ? inFlight
+    : Response.json({ step: "a".repeat(64), model: null, session: "closed", job: null }));
+  vi.stubGlobal("fetch", fetch);
+  const start = vi.fn(async () => undefined);
+  render(<TooltipProvider>
+    <OperationPage project={project} library={null} review={null} operationId="operation" pageId="first" pages={[page]}
+      authoring={{ ingest: { sources: [], bom: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] },
+        save: vi.fn(async () => undefined), locked: false }}
+      render={{ busy: false, job: undefined, jobForPage: () => undefined, pollError: "", resume: vi.fn(), start }} />
+  </TooltipProvider>);
+  const model = screen.getByRole("button", { name: "三维模型" });
+  expect(screen.queryByRole("button", { name: "生成工序图" })).not.toBeInTheDocument();
+  expect(fetch).not.toHaveBeenCalled();
+  fireEvent.click(model);
+  const dialog = screen.getByRole("dialog", { name: "工序三维模型" });
+  const open = await within(dialog).findByRole("button", { name: "打开三维模型" });
+  expect(fetch.mock.calls).toHaveLength(1);
+  expect(fetch.mock.calls[0]?.[1]?.method).toBeUndefined();
+  open.focus();
+  fireEvent.click(open);
+  expect(open).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(open);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  expect(fetch).toHaveBeenLastCalledWith("/api/projects/fixture/viewer", { method: "POST", cache: "no-store" });
+  expect(start).not.toHaveBeenCalled();
+  completed(Response.json({ id: "viewer", projectId: "fixture", state: { kind: "failed", reason: "构建失败" } }, { status: 200 }));
+  expect(await within(dialog).findByText("构建失败")).toBeInTheDocument();
+  expect(open).toHaveFocus();
+  fireEvent.click(within(dialog).getByRole("button", { name: "返回纸面" }));
+  await waitFor(() => expect(model).toHaveFocus());
 });
