@@ -201,6 +201,23 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
     assert!(observer.page(&pid, &page_id)?.panels.is_empty());
     drop(unavailable);
 
+    // 选择了安装目录而不是可执行文件时，要说明应改选文件，而不是叫用户改权限。
+    let installation = dir.path().join("directory-instead-of-engine");
+    fs::create_dir(&installation)?;
+    let misconfigured = router(Store::open(&root)?, None, Some(installation))?;
+    let failed = wait_for_render(&misconfigured, &uri, &order).await?;
+    assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+    let reason = failed["state"]["reason"]
+        .as_str()
+        .ok_or("缺少路径类型的出图失败原因")?;
+    assert!(
+        reason.contains("请选择 CLI 可执行文件") && reason.contains("重试"),
+        "{reason}"
+    );
+    assert!(!reason.contains("directory-instead-of-engine"));
+    assert!(observer.page(&pid, &page_id)?.panels.is_empty());
+    drop(misconfigured);
+
     // 修正为已安装版本，显式发起同一请求，无需重导公开工程。
     let recovered = router(Store::open(&root)?, None, Some(solidcraft))?;
     let job = wait_for_render(&recovered, &uri, &order).await?;
