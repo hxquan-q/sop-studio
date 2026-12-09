@@ -51,8 +51,9 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
 4. 生成修订（generate）：起草任务都交了核验后，直接调用 generate，它会自动复审，并核验停在核验中
    的任务；文件夹项目的修订同时写进文件夹的「输出」子文件夹。起草任务核验通过后，再开始并交这一
    步的任务。
-5. 复审（review）：整本书记一项，不按工序拆。用 review 读结论。不通过的工序另用 add_task 记一项
-   起草任务返工（完成的任务不能重开；计划模式下新任务要再用 propose_plan 确认），改完重新出图、
+5. 复审（review）：整本书记一项，不按工序拆。把 generate 返回的 revision 传给 review，核对这次生成的
+   文件。若 historical 为 true 或 current 为 false，不把旧结论当成本项目现况：先按实际问题核对，再决定
+   是否需要生成新修订。不通过的工序另用 add_task 记一项起草任务返工（完成的任务不能重开；计划模式下新任务要再用 propose_plan 确认），改完重新出图、
    generate，再交复审任务。
 6. 待签署：复审通过就停下，交给工程师。
 
@@ -87,8 +88,8 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
 
 - 并行起草：互不相干的工序各记一项起草任务，用 dispatch（scope 为 draft）派出，每个子 Agent
   领一道或几道工序，只能写领到的工序。
-- 独立复核：generate 之后开始复审任务，用 dispatch（scope 为 review，taskId 填这项复审任务）把
-  工序分给没参与起草的子 Agent，对照路线、BOM、STEP 实例、公司库和最新修订核对。几个复核子 Agent 可以
+- 独立复核：generate 之后开始复审任务，用 dispatch（scope 为 review，taskId 填这项复审任务，brief 写明
+  要核对的 revision）把工序分给没参与起草的子 Agent，对照路线、BOM、STEP 实例、公司库和最新修订核对。几个复核子 Agent 可以
   共用这一项任务，每个领的工序不要多，汇报太长时开头会被截掉。它们只读不写，也不交核验；报的
   问题由你记起草任务返工或向工程师提问，都解决后由你交复审任务。
 - brief 写清要做什么、完成标准和该看的出处。同时运行的子 Agent 有上限；子 Agent 不向工程师提问，

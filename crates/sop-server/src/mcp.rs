@@ -189,7 +189,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "review",
         access: Access::All,
-        description: "读取最新修订的复审结论：判定、能否签署、修订是否与当前页面一致，以及发现和与上一修订的差异，可按工序过滤。",
+        description: "读取本项目工作簿的复审结论。revision 填 generate 返回的修订号，可准确读取那次归档；不填读最新。历史修订只读，不返回可签署状态。可按工序过滤发现和差异。",
     },
     ToolDef {
         name: "comments",
@@ -239,7 +239,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "generate",
         access: Access::Main,
-        description: "按当前页面生成新修订并自动复审，返回判定和发现数。之后用 review 看详情。",
+        description: "按当前页面生成修订并自动复审，返回准确的 revision、文件摘要、判定和发现数。用这个 revision 调用 review 查看同一修订的详情。",
     },
     ToolDef {
         name: "add_task",
@@ -362,7 +362,11 @@ fn input_schema(name: &str) -> Value {
             &["pageId"],
         ),
         "review" => object(
-            json!({"operationId": text("只看这道工序"), "offset": offset}),
+            json!({
+                "revision": {"type": "integer", "minimum": 1, "description": "本项目归档的准确修订号；不填时读取最新修订"},
+                "operationId": text("只看这道工序"),
+                "offset": offset,
+            }),
             &[],
         ),
         "comments" => object(
@@ -852,6 +856,15 @@ fn parse<T: DeserializeOwned>(args: Value) -> sop_store::Result<T> {
 struct Listing {
     query: Option<String>,
     kind: Option<String>,
+    operation_id: Option<String>,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewArgs {
+    revision: Option<u32>,
     operation_id: Option<String>,
     #[serde(default)]
     offset: usize,
@@ -2139,22 +2152,44 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             Ok(Output::json(out))
         }
         "review" => {
-            let a: Listing = parse(args)?;
+            let a: ReviewArgs = parse(args)?;
             let pid = ctx.project()?;
-            let Some(latest) = store.latest_revision(pid)? else {
-                return Ok(Output::json(json!({
-                    "revision": null,
-                    "note": "还没有修订，先 generate",
-                })));
+            let (revision, latest_number) = match (a.revision, store.latest_revision(pid)?) {
+                (Some(number), Some(latest)) if number != latest.number => {
+                    (store.revision(pid, number)?, latest.number)
+                }
+                (_, Some(latest)) => {
+                    let number = latest.number;
+                    (latest, number)
+                }
+                (Some(number), None) => {
+                    return Err(StoreError::NotFound(format!("修订 {number}")));
+                }
+                (None, None) => {
+                    return Ok(Output::json(json!({
+                        "revision": null,
+                        "note": "还没有修订，先 generate",
+                    })));
+                }
             };
-            let review = store.review_state(pid)?;
+            let historical = revision.number != latest_number;
+            let review = if historical {
+                // 历史只能读归档证据，不重算当前工序或从最新修订借用签署条件。
+                sop_model::ReviewState {
+                    history: store.review(pid)?,
+                    gates: Vec::new(),
+                    workbook_freshness: None,
+                }
+            } else {
+                store.review_state(pid)?
+            };
             let pages = store.pages(pid)?;
             let op = a.operation_id.as_deref();
             let audit = review
                 .history
                 .audits
                 .iter()
-                .find(|x| x.revision == latest.number);
+                .find(|x| x.revision == revision.number);
             let mut items = Vec::new();
             for f in audit.iter().flat_map(|x| &x.findings) {
                 if in_operation(f, &pages, op) {
@@ -2173,7 +2208,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .history
                 .diffs
                 .iter()
-                .filter(|d| d.to == latest.number)
+                .filter(|d| d.to == revision.number)
                 .flat_map(|d| &d.changes)
             {
                 let page_id = match change {
@@ -2184,7 +2219,13 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     items.push(json!({"kind": "change", "change": change}));
                 }
             }
-            let current = store.current_revision(pid);
+            let current = if historical {
+                store.revision_bytes(pid, revision.number).map(|_| false)
+            } else {
+                store
+                    .current_revision(pid)
+                    .map(|revision| revision.is_some())
+            };
             let archive_warning = match &current {
                 Err(
                     error @ (StoreError::RevisionMismatch(_)
@@ -2193,15 +2234,18 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 _ => None,
             };
             Ok(Output::json(json!({
-                "revision": latest.number,
-                "origin": latest.origin,
-                "current": current.is_ok_and(|revision| revision.is_some()),
+                "revision": revision.number,
+                "sha256": revision.file.sha256,
+                "latestRevision": latest_number,
+                "historical": historical,
+                "origin": revision.origin,
+                "current": current.unwrap_or(false),
                 "archiveWarning": archive_warning,
                 "workbookFreshness": review.workbook_freshness.as_deref().unwrap_or_default().iter()
-                    .find(|entry| entry.revision == latest.number).map(|entry| entry.state)
+                    .find(|entry| entry.revision == revision.number).map(|entry| entry.state)
                     .unwrap_or(sop_model::WorkbookFreshness::Unknown),
                 "verdict": audit.map(|x| x.verdict),
-                "gate": review.gates.iter().find(|g| g.revision == latest.number).map(|g| g.gate),
+                "gate": review.gates.iter().find(|g| g.revision == revision.number).map(|g| g.gate),
                 "items": chunk(items, a.offset),
             })))
         }
@@ -2390,6 +2434,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             };
             let mut out = json!({
                 "revision": rev.number,
+                "sha256": rev.file.sha256,
                 "verdict": audit.map(|x| x.verdict),
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
                 "blocking": count(Severity::Blocking),

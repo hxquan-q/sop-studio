@@ -765,9 +765,127 @@ async fn check_return_with_missing_picture(
     Ok(())
 }
 
+#[tokio::test]
+async fn review_keeps_the_revision_generated_by_the_agent_when_a_new_one_exists() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let mut lib = library()?;
+    lib.layouts.clear();
+    h.side.put_library(&lib)?;
+    let mut project = project()?;
+    project.id = "review-pin".into();
+    let project = h.side.create_project(
+        ProductDraft {
+            project,
+            bom: Vec::new(),
+            matches: serde_json::from_value(json!({"lines": [], "unmatchedOccurrences": []}))?,
+            allocations: Vec::new(),
+            findings: Vec::new(),
+        },
+        &[],
+        None,
+        None,
+    )?;
+    let id = &project.id;
+    h.cid = h
+        .side
+        .create_conversation("核对生成修订", Some(id), ChatMode::Dispatch, model("m"))?
+        .id;
+    let page = h.side.pages(id)?.into_iter().next().ok_or("没有工序页")?;
+    let page_url = format!("/api/projects/{id}/pages/{}/recipe", page.id);
+    let generate_url = format!("/api/projects/{id}/generate");
+    let recipe = |step| {
+        json!({
+            "by": "示例工程师", "basis": "合成工序依据", "kind": "assembly",
+            "hsf": false, "esd": false, "noNewMaterial": true,
+            "steps": [step], "materials": [], "parameters": []
+        })
+    };
+    let (status, saved) = h
+        .http(Method::POST, &page_url, Some(recipe("复核首轮装配")))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let turn = h.side.start_turn(
+        &h.cid,
+        message("出 SOP 后以这次生成的编号核对"),
+        ChatMode::Dispatch,
+        model("m"),
+    )?;
+    let token = h.state.open_seat(&h.cid, "main", SeatRole::Main)?;
+    let generated = h.mcp(&token, "generate", json!({})).await?;
+    let first = h.side.latest_revision(id)?.ok_or("没有 R1")?;
+    assert_eq!(generated["revision"], first.number);
+    assert_eq!(generated["sha256"], first.file.sha256);
+    assert_eq!(first.number, 1);
+    assert!(h.events()?.iter().any(|event| {
+        event.turn_id.as_deref() == Some(turn.id.as_str())
+            && matches!(
+                &event.body,
+                EventBody::ToolResult { workbook: Some(workbook), .. }
+                    if workbook.project_id == *id && workbook.revision == first.number
+                        && workbook.sha256 == first.file.sha256
+            )
+    }));
+    let live = h
+        .mcp(&token, "review", json!({"revision":first.number}))
+        .await?;
+    assert_eq!(live["revision"], first.number, "{live}");
+    assert_eq!(live["current"], true, "{live}");
+
+    // 工程师从正常界面更新工序并另存。Agent 仍在核验自己刚交的 R1。
+    let (status, saved) = h
+        .http(Method::POST, &page_url, Some(recipe("校正第二轮装配")))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, generated_by_engineer) = h.http(Method::POST, &generate_url, None).await?;
+    assert_eq!(status, StatusCode::OK, "{generated_by_engineer}");
+    let second: Revision = serde_json::from_value(generated_by_engineer)?;
+    assert_eq!(second.parent, Some(first.number));
+    assert_ne!(second.file.sha256, first.file.sha256);
+
+    let pinned = h
+        .mcp(&token, "review", json!({"revision":first.number}))
+        .await?;
+    assert_eq!(pinned["revision"], first.number, "{pinned}");
+    assert_eq!(pinned["latestRevision"], second.number, "{pinned}");
+    assert_eq!(pinned["historical"], true, "{pinned}");
+    assert_eq!(pinned["current"], false, "{pinned}");
+    assert_eq!(pinned["sha256"], first.file.sha256, "{pinned}");
+    assert_eq!(pinned["verdict"], generated["verdict"], "{pinned}");
+    assert_eq!(pinned["gate"], Value::Null, "{pinned}");
+    assert!(
+        pinned["items"]["items"]
+            .as_array()
+            .is_some_and(|items| !items.iter().any(|item| item["kind"] == "change")),
+        "{pinned}"
+    );
+    let latest = h.mcp(&token, "review", json!({})).await?;
+    assert_eq!(latest["revision"], second.number, "{latest}");
+    assert_eq!(latest["historical"], false, "{latest}");
+    assert_eq!(latest["sha256"], second.file.sha256, "{latest}");
+    assert_eq!(latest["current"], true, "{latest}");
+    assert!(
+        latest["items"]["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["kind"] == "change")),
+        "{latest}"
+    );
+    let missing = h
+        .mcp_result(&token, "review", json!({"revision":99}))
+        .await?;
+    assert_eq!(missing["isError"], true, "{missing}");
+    let missing_message = missing["content"][0]["text"]
+        .as_str()
+        .ok_or("没有缺失提示")?;
+    assert!(missing_message.contains("修订 99"), "{missing}");
+    let archive = h.side.revision_bytes(id, first.number)?;
+    assert_eq!(sha256_hex(&archive.1), first.file.sha256);
+    assert_eq!(h.side.latest_revision(id)?, Some(second));
+    Ok(())
+}
+
 impl Harness {
     // Tool content belongs to the live MCP response, not the saved conversation log.
-    async fn mcp(
+    async fn mcp_result(
         &self,
         token: &str,
         name: &str,
@@ -782,10 +900,19 @@ impl Harness {
             .body(Body::from(serde_json::to_vec(&body)?))?;
         let (status, response) = respond(&self.state.router(), request).await?;
         assert_eq!(status, StatusCode::OK, "{name}: {response}");
-        let result = &response["result"];
+        Ok(response["result"].clone())
+    }
+
+    async fn mcp(
+        &self,
+        token: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        let result = self.mcp_result(token, name, arguments).await?;
         let text = result["content"][0]["text"]
             .as_str()
-            .ok_or_else(|| format!("{name}: {response}"))?;
+            .ok_or_else(|| format!("{name}: {result}"))?;
         assert_ne!(result["isError"], true, "{name}: {text}");
         Ok(serde_json::from_str(text)?)
     }
