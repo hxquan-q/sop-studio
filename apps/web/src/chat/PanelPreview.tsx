@@ -1,4 +1,4 @@
-import { Image as ImageIcon } from "lucide-react";
+import { Download, Image as ImageIcon } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,19 +32,28 @@ export function panelPreviews(ws: Workspace | undefined, conversationProject: st
   return previews;
 }
 
-function PanelImage({ url, label }: { url: string; label: string }) {
+function PanelPreviewContent({ url, label, panelId }: { url: string; label: string; panelId: string }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  const filename = /^[a-z0-9_-]{1,64}$/i.test(panelId) ? `${panelId}.png` : true;
   return (
-    <div className="grid min-h-28 place-items-center overflow-hidden rounded-lg border bg-muted/30">
-      {failed ? <p role="status" className="px-3 py-5 text-xs text-muted-foreground">图片暂不可用</p> : (
-        <>
-          {!loaded && <Spinner aria-label="读取工序配图" className="col-start-1 row-start-1" />}
-          <img src={url} alt={label} onLoad={() => setLoaded(true)} onError={() => setFailed(true)}
-            className={`col-start-1 row-start-1 max-h-[min(54dvh,36rem)] w-full object-contain ${loaded ? "" : "invisible"}`} />
-        </>
-      )}
-    </div>
+    <>
+      <div className="grid min-h-28 place-items-center overflow-hidden rounded-lg border bg-muted/30">
+        {failed ? <p role="status" className="px-3 py-5 text-xs text-muted-foreground">图片暂不可用</p> : (
+          <>
+            {!loaded && <Spinner aria-label="读取工序配图" className="col-start-1 row-start-1" />}
+            <img src={url} alt={label} onLoad={() => setLoaded(true)} onError={() => setFailed(true)}
+              className={`col-start-1 row-start-1 max-h-[min(54dvh,36rem)] w-full object-contain ${loaded ? "" : "invisible"}`} />
+          </>
+        )}
+      </div>
+      <DialogFooter>
+        <DialogClose asChild><Button variant="outline" size="sm">返回对话</Button></DialogClose>
+        {loaded && !failed && (
+          <Button size="sm" asChild><a href={url} download={filename}><Download />下载 PNG</a></Button>
+        )}
+      </DialogFooter>
+    </>
   );
 }
 
@@ -60,10 +69,7 @@ export function PanelPreview({ entry }: { entry: Preview }) {
           <DialogTitle>预览工序配图</DialogTitle>
           <DialogDescription className="wrap-anywhere">{description}</DialogDescription>
         </DialogHeader>
-        <PanelImage url={projectFileUrl(entry.projectId, entry.image)} label={`${description} 的配图`} />
-        <DialogFooter>
-          <DialogClose asChild><Button variant="outline" size="sm">返回对话</Button></DialogClose>
-        </DialogFooter>
+        <PanelPreviewContent url={projectFileUrl(entry.projectId, entry.image)} label={`${description} 的配图`} panelId={entry.id} />
       </DialogContent>
     </Dialog>
   );

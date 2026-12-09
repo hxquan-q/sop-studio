@@ -52,3 +52,17 @@ it("只在工程师显式打开时加载同项目图片，失败不显示原始�
   expect(document.querySelector("img")).toBeNull();
   expect(screen.queryByText(image)).not.toBeInTheDocument();
 });
+
+it("图片校验加载成功后只下载当前预览的字节，不用替代路径", () => {
+  const entry = panelPreviews(ws, "p", "turn", [write])[0]!;
+  render(<PanelPreview entry={entry} />);
+  fireEvent.click(screen.getByRole("button", { name: /预览.*panel-b/ }));
+  expect(screen.queryByRole("link", { name: "下载 PNG" })).not.toBeInTheDocument();
+  const imageElement = document.querySelector("img")!;
+  fireEvent.load(imageElement);
+  const download = screen.getByRole("link", { name: "下载 PNG" });
+  expect(download).toHaveAttribute("href", imageElement.getAttribute("src"));
+  expect(download).toHaveAttribute("download", "panel-b.png");
+  fireEvent.error(imageElement);
+  expect(screen.queryByRole("link", { name: "下载 PNG" })).not.toBeInTheDocument();
+});
