@@ -1,7 +1,7 @@
 //! 查看配图时，用实际本机 MCP HTTP 验证启动时的模型和工程师配置。
 use std::error::Error;
 use std::fs;
-use std::io;
+use std::io::{self, Cursor, Read};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -21,6 +21,10 @@ use tempfile::TempDir;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+
+#[path = "../../sop-writer/tests/support/mod.rs"]
+#[allow(dead_code, reason = "只复用版式和工序页夹具")]
+mod support;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const PROJECT: &str = "vision-fixture";
@@ -124,7 +128,7 @@ fn models(text_vision: bool, image_vision: bool) -> Value {
 }
 
 struct Studio {
-    _dir: TempDir,
+    dir: TempDir,
     client: reqwest::Client,
     origin: String,
     fake: FakeLauncher,
@@ -176,7 +180,7 @@ impl Studio {
             .timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
-            _dir: dir,
+            dir,
             client,
             origin,
             fake,
@@ -430,5 +434,142 @@ async fn dispatched_child_uses_its_own_launch_vision_capability() -> Result {
             blocked(&state);
         }
     }
+    Ok(())
+}
+
+impl Studio {
+    async fn rpc(&self, channel: &Channel, method: &str, params: Value) -> Result<Value> {
+        self.request(
+            &channel.url,
+            Some(&channel.token),
+            json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
+        )
+        .await
+    }
+
+    async fn text_tool(&self, channel: &Channel, name: &str, arguments: Value) -> Result<Value> {
+        let reply = self
+            .rpc(
+                channel,
+                "tools/call",
+                json!({"name":name,"arguments":arguments}),
+            )
+            .await?;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        let blocks = result["content"].as_array().ok_or("没有 MCP 内容")?;
+        assert_eq!(blocks.len(), 1, "{name} 不应产生非文本块");
+        assert_eq!(blocks[0]["type"], "text", "{name}");
+        assert_eq!(blocks[0].as_object().ok_or("MCP 内容并非对象")?.len(), 2);
+        let metadata = blocks[0]["text"].as_str().ok_or("没有文本元数据")?;
+        assert!(!metadata.contains(PNG), "{name} 不应携带已知图片字节");
+        serde_json::from_str(metadata).map_err(Into::into)
+    }
+
+    fn seed_artifact_page(&mut self) -> Result {
+        let mut project = self.store.project(PROJECT)?;
+        let folder = self.dir.path().join("sample-sources");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("fixture.png"), STANDARD.decode(PNG)?)?;
+        project.folder = Some(folder.to_string_lossy().into_owned());
+        project.book = serde_json::from_value(json!([{
+            "sheetName":"工序一","kind":"operation","operationId":"O01","hidden":false
+        }]))?;
+        let layout = support::layout()?;
+        self.store.put_library(&serde_json::from_value(json!({
+            "layouts":[layout],"standards":[],"tools":[],"stepPhrases":[],
+            "standardParts":[],"consumables":[]
+        }))?)?;
+        let template_dir = self.store.root().join("library/templates");
+        fs::create_dir_all(&template_dir)?;
+        fs::write(
+            template_dir.join("test.xlsx"),
+            support::template(&layout)?
+                .to_package("模板", &layout)?
+                .to_bytes()?,
+        )?;
+        let mut page = support::page("O01", "工序一", 1, support::tools())?;
+        page.panels[0].image = PATH.to_owned();
+        self.store.put_project(&project, &[page])?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn text_agent_artifact_discovery_and_receipts_are_metadata_while_operator_downloads_bytes()
+-> Result {
+    let mut studio = Studio::open().await?;
+    studio.seed_artifact_page()?;
+    let session = studio.new_chat(Some(model("text"))).await?;
+    studio.start(&session.id, session.model).await?;
+    let agent = studio.launched().await?;
+
+    let initialized = studio.rpc(&agent, "initialize", json!({})).await?;
+    assert_eq!(
+        initialized["result"]["capabilities"],
+        json!({"tools":{"listChanged":false}})
+    );
+    let resources = studio.rpc(&agent, "resources/list", json!({})).await?;
+    assert_eq!(resources["error"]["code"], -32601);
+    let page = studio
+        .text_tool(&agent, "page", json!({"pageId":"O01"}))
+        .await?;
+    assert_eq!(page["panels"][0]["image"], PATH);
+    let files = studio.text_tool(&agent, "files", json!({})).await?;
+    let folder_files = files["files"]["items"].as_array().ok_or("缺少列表")?;
+    assert!(folder_files.iter().any(|f| f["path"] == "fixture.png"));
+    blocked(&studio.image(&agent).await?);
+
+    let generated = studio.text_tool(&agent, "generate", json!({})).await?;
+    assert_eq!(generated["revision"], 1);
+    let reviewed = studio
+        .text_tool(&agent, "review", json!({"revision":1}))
+        .await?;
+    assert_eq!(reviewed["sha256"], generated["sha256"]);
+    let brief = studio.text_tool(&agent, "project", json!({})).await?;
+    assert_eq!(brief["latestRevision"], 1);
+
+    let operator_get = |path: String| studio.client.get(format!("{}{path}", studio.origin));
+    let workbook = operator_get(format!("/api/projects/{PROJECT}/revisions/1/file"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(generated["sha256"], sop_store::sha256_hex(&workbook));
+    let encoded_workbook = STANDARD.encode(&workbook);
+    for metadata in [&page, &files, &brief, &generated, &reviewed] {
+        assert!(
+            !metadata.to_string().contains(&encoded_workbook),
+            "Agent 元数据不应携带已下载的工作簿字节"
+        );
+    }
+    assert_eq!(studio.store.revisions(PROJECT)?.len(), 1);
+    let image = operator_get(format!("/api/projects/{PROJECT}/files/{PATH}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(&image[..], STANDARD.decode(PNG)?);
+
+    let mut workbook = zip::ZipArchive::new(Cursor::new(workbook))?;
+    let mut images = Vec::new();
+    for i in 0..workbook.len() {
+        let mut entry = workbook.by_index(i)?;
+        if entry.name()?.starts_with("xl/media/") && !entry.is_dir() {
+            let mut bytes = vec![];
+            entry.read_to_end(&mut bytes)?;
+            images.push(bytes);
+        }
+    }
+    // 版式可另有 Logo；验证的是同一张工序配图，而不是包中只允许一张图。
+    assert_eq!(
+        images
+            .iter()
+            .filter(|bytes| bytes.as_slice() == &image[..])
+            .count(),
+        1
+    );
     Ok(())
 }
