@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, TriangleAlert, X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
   AttachmentTitle,
@@ -78,6 +78,7 @@ export function Composer({
   onStop: () => void;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
 }) {
+  const attachmentStatusId = useId();
   const [mentions, setMentions] = useState<string[]>(() => readDraft(draftKey).mentions);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [files] = useState(() => attachmentDraft(draftKey));
@@ -116,7 +117,12 @@ export function Composer({
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
-  const waitingForFiles = uploads.length > 0 || recognizing > 0 || workbooks.length > 0;
+  const failedUploads = uploads.filter((item) => item.state === "failed").length;
+  const attachmentStatus = failedUploads > 0 ? `${failedUploads} 个附件上传失败 · 发送前请重试或移除`
+    : recognizing > 0 ? "正在识别工作簿，暂不能发送"
+    : workbooks.length > 0 ? "先处理已识别的工作簿，再发送"
+    : uploads.length > 0 ? `${uploads.length} 个附件未完成上传` : "";
+  const attachmentDescription = attachmentStatus ? attachmentStatusId : undefined;
   const showSend = !stopping && (!running || !empty || sending);
   const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
@@ -357,7 +363,7 @@ export function Composer({
           }}>
           <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
-              aria-labelledby={undefined} onKeyDown={onKeyDown} />
+              aria-labelledby={undefined} aria-describedby={attachmentDescription} onKeyDown={onKeyDown} />
           </MentionInput>
           <MentionContent className="max-h-72 w-80 overflow-y-auto">
             {items.map((item) => (
@@ -369,6 +375,10 @@ export function Composer({
             ))}
           </MentionContent>
         </Mention>
+        <p id={attachmentStatusId} role="status" data-failed={failedUploads > 0}
+          className="mb-1 self-stretch wrap-anywhere px-3 text-xs leading-4 text-muted-foreground empty:sr-only data-[failed=true]:text-destructive">
+          {attachmentStatus}
+        </p>
         <InputGroupAddon align="block-end" className="gap-1">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -438,7 +448,8 @@ export function Composer({
             {showSend && (
               // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
               <Button size="icon-sm" className="rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
-                aria-label="发送" aria-disabled={empty || sending || disabled || waitingForFiles} onClick={() => void submit(false)}>
+                aria-label="发送" aria-describedby={attachmentDescription}
+                aria-disabled={empty || sending || disabled || !!attachmentStatus} onClick={() => void submit(false)}>
                 {sending ? <Spinner /> : <ArrowUp />}
               </Button>
             )}

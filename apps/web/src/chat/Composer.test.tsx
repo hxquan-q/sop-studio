@@ -62,6 +62,7 @@ it("拖入成品 SOP 时出现横幅，不作为附件上传", async () => {
   drop(container.querySelector("[data-slot=composer]")!, workbook);
 
   expect(await screen.findByRole("button", { name: "抽取版式" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "发送" })).toHaveAccessibleDescription("先处理已识别的工作簿，再发送");
   expect(recognizeWorkbook).toHaveBeenCalledWith(workbook);
   expect(uploadAttachment).not.toHaveBeenCalled();
 });
@@ -93,6 +94,8 @@ it("附件上传未结束或有失败时不发送；独立重试失败文件，�
   drop(container.querySelector("[data-slot=composer]")!, step, bom, route);
 
   expect(await screen.findByText("正在上传", { exact: true })).toBeInTheDocument();
+  expect(send).toHaveAccessibleDescription("3 个附件未完成上传");
+  expect(message).toHaveAccessibleDescription("3 个附件未完成上传");
   expect(send).toHaveAttribute("aria-disabled", "true");
   fireEvent.keyDown(message, { key: "Enter" });
   expect(onSend).not.toHaveBeenCalled();
@@ -101,11 +104,17 @@ it("附件上传未结束或有失败时不发送；独立重试失败文件，�
   const retry = await screen.findByRole("button", { name: "重试 bom.csv" });
   await waitFor(() => expect(uploadAttachment).toHaveBeenNthCalledWith(3, "c1", route));
   expect(screen.getByRole("alert")).toHaveTextContent("上传失败：暂不可接收");
+  const blocked = "1 个附件上传失败 · 发送前请重试或移除";
+  expect(send).toHaveAccessibleDescription(blocked);
+  expect(message).toHaveAccessibleDescription(blocked);
+  expect(screen.getByText(blocked)).toHaveAttribute("role", "status");
   fireEvent.keyDown(message, { key: "Enter", ctrlKey: true });
   expect(onSend).not.toHaveBeenCalled();
 
   fireEvent.click(retry);
   await waitFor(() => expect(send).toHaveAttribute("aria-disabled", "false"));
+  expect(send).not.toHaveAccessibleDescription();
+  expect(message).not.toHaveAccessibleDescription();
   expect(uploadAttachment).toHaveBeenCalledTimes(4);
   expect(uploadAttachment).toHaveBeenNthCalledWith(4, "c1", bom);
   expect(onSend).not.toHaveBeenCalled();
