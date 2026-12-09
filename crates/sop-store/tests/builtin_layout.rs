@@ -160,6 +160,173 @@ fn approved_recipe(step: &str) -> RecipeUpdate {
     }
 }
 
+fn with_sheet_state(bytes: &[u8], name: &str, state: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    use sop_writer::xml;
+
+    const PART: &str = "xl/workbook.xml";
+    let mut package = Package::from_bytes(bytes)?;
+    let mut workbook = package.text(PART)?;
+    let root = xml::root(&workbook)?.inner.ok_or("missing workbook body")?;
+    let sheets = xml::child(&workbook, root, "sheets")?
+        .and_then(|list| list.inner)
+        .ok_or("missing sheet list")?;
+    let sheet = xml::children(&workbook, sheets)?
+        .into_iter()
+        .find(|entry| entry.local() == "sheet" && entry.attr("name").as_deref() == Some(name))
+        .ok_or("fixture worksheet not found")?;
+    let mut attrs = sheet.attrs;
+    attrs.retain(|(key, _)| key != "state");
+    attrs.push(("state".to_owned(), state.to_owned()));
+    workbook.replace_range(
+        sheet.start_tag,
+        &xml::start_tag(&sheet.name, &attrs, sheet.inner.is_none()),
+    );
+    package.set(PART, workbook.into_bytes());
+    Ok(package.to_bytes()?)
+}
+
+#[test]
+fn excel_return_cannot_sign_when_a_required_operation_sheet_is_hidden() -> TestResult {
+    const ID: &str = "visible-operation";
+    const STEPS: &str = "1、核对安装位置\n2、记录复核结果";
+    let (_dir, mut store) = empty_store()?;
+    let mut product = draft(ID)?;
+    let mut op = product.project.route[0].clone();
+    op.id = "OP3".into();
+    op.code = "OP3".into();
+    op.name = "复核位置".into();
+    product.project.route.push(op);
+    let project = store.create_project(product, &[], None, None)?;
+    assert!(project.book.iter().all(|sheet| !sheet.hidden));
+    store.save_recipe(ID, "OP2", approved_recipe("核对来料"))?;
+    let mut recipe = approved_recipe("核对安装位置");
+    recipe.steps.push("记录复核结果".into());
+    store.save_recipe(ID, "OP3", recipe)?;
+
+    let first = store.generate(ID)?;
+    let (_, first_bytes) = store.revision_bytes(ID, first.number)?;
+    assert_eq!(store.gate(ID, first.number)?.gate, SignGate::Ready);
+    let signature = store.sign(
+        ID,
+        first.number,
+        &first.file.sha256,
+        "现场复核人",
+        SignRole::Approver,
+    )?;
+    let hidden = with_sheet_state(&first_bytes, "OP3", "hidden")?;
+    if let Some(out) = std::env::var_os("SOP_SHEET_VISIBILITY_TEST_EXPORT") {
+        let out = std::path::PathBuf::from(out);
+        fs::write(out.join("both-visible.xlsx"), &first_bytes)?;
+        fs::write(out.join("second-hidden.xlsx"), &hidden)?;
+    }
+    let book = Workbook::open(&hidden)?;
+    let step_cell = sop_audit::cellref::CellRef::parse("A5")?;
+    assert!(!book.sheet("OP2")?.hidden);
+    let second_sheet = book.sheet("OP3")?;
+    assert!(second_sheet.hidden);
+    assert_eq!(read::cell(&second_sheet, step_cell), STEPS);
+
+    let returned = store.upload(ID, "隐藏了工序页.xlsx", &hidden)?;
+    let review = store.review(ID)?;
+    let audit = review.audits.last().ok_or("missing returned audit")?;
+    assert_eq!(
+        (audit.verdict, store.gate(ID, returned.number)?.gate),
+        (Verdict::Blocked, SignGate::Blocked),
+        "{audit:#?}"
+    );
+    let [finding] = &audit.findings[..] else {
+        return Err(format!("expected exactly one visibility finding: {audit:#?}").into());
+    };
+    assert_eq!(finding.id, "OP3:sheet:hidden");
+    assert_eq!(finding.page_id.as_deref(), Some("OP3"));
+    assert_eq!(finding.sources[0].reference, "OP3");
+    assert!(matches!(
+        store.confirm(
+            ID,
+            returned.number,
+            &returned.file.sha256,
+            "现场复核人",
+            None
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.sign(
+            ID,
+            returned.number,
+            &returned.file.sha256,
+            "现场复核人",
+            SignRole::Approver
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+
+    let restored = store.upload(ID, "恢复可见.xlsx", &first_bytes)?;
+    assert_eq!(restored.number, returned.number + 1);
+    assert_eq!(
+        store
+            .review(ID)?
+            .audits
+            .last()
+            .ok_or("missing restored audit")?
+            .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        store.gate(ID, restored.number)?.gate,
+        SignGate::NeedsConfirmation
+    );
+    store.confirm(
+        ID,
+        restored.number,
+        &restored.file.sha256,
+        "现场复核人",
+        None,
+    )?;
+    assert_eq!(store.gate(ID, restored.number)?.gate, SignGate::Ready);
+    assert_eq!(store.revision_bytes(ID, first.number)?.1, first_bytes);
+    assert_eq!(store.review(ID)?.signatures, vec![signature]);
+
+    // 受控装订记录本来允许隐藏的旧页仍可生成、返稿和复审。
+    let mut archived = store.project(ID)?;
+    archived
+        .book
+        .iter_mut()
+        .find(|sheet| sheet.sheet_name == "OP3")
+        .ok_or("missing archived operation")?
+        .hidden = true;
+    store.put_project(&archived, &store.pages(ID)?)?;
+    let archived_return = store.upload(ID, "归档页保持隐藏.xlsx", &hidden)?;
+    assert_eq!(
+        store
+            .review(ID)?
+            .audits
+            .last()
+            .ok_or("missing archived audit")?
+            .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        store.gate(ID, archived_return.number)?.gate,
+        SignGate::NeedsConfirmation
+    );
+    store.confirm(
+        ID,
+        archived_return.number,
+        &archived_return.file.sha256,
+        "现场复核人",
+        None,
+    )?;
+    let generated = store.generate(ID)?;
+    assert!(
+        Workbook::open(&store.revision_bytes(ID, generated.number)?.1)?
+            .sheet("OP3")?
+            .hidden
+    );
+    assert_eq!(store.gate(ID, generated.number)?.gate, SignGate::Ready);
+    Ok(())
+}
+
 #[test]
 fn mixed_workbook_keeps_incomplete_operation_and_pending_figure_unapproved() -> TestResult {
     const ID: &str = "mixed-steps";

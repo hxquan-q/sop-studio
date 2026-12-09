@@ -28,7 +28,7 @@ pub fn audit(
     bytes: &[u8],
 ) -> Result<AuditResult> {
     let book = Workbook::open(bytes)?;
-    audit_book(library, pages, &[], revision, &book, false, Vec::new())
+    audit_book(library, pages, &[], revision, &book, None, Vec::new())
 }
 
 /// 复审由真实资料导入的项目；草稿标识和配方缺项任何一项存在都不能签署。
@@ -44,7 +44,18 @@ pub fn audit_ingested(
 ) -> Result<AuditResult> {
     let findings = draft::recipe_draft_findings(project, pages, imported);
     let book = Workbook::open(bytes)?;
-    audit_book(library, pages, bom, revision, &book, true, findings)
+    audit_book(
+        library,
+        pages,
+        bom,
+        revision,
+        &book,
+        Some(ProjectAudit {
+            project,
+            ingested: true,
+        }),
+        findings,
+    )
 }
 
 /// 已核对至少命中一张当前项目工序页的返稿。不是审核或签署结论。
@@ -83,10 +94,18 @@ impl ReturnWorkbook {
             bom,
             revision,
             &self.0,
-            imported.is_some(),
+            Some(ProjectAudit {
+                project,
+                ingested: imported.is_some(),
+            }),
             findings,
         )
     }
+}
+
+struct ProjectAudit<'a> {
+    project: &'a Project,
+    ingested: bool,
 }
 
 fn audit_book(
@@ -95,9 +114,10 @@ fn audit_book(
     bom: &[BomRow<'_>],
     revision: u32,
     book: &Workbook,
-    ingested: bool,
+    scope: Option<ProjectAudit<'_>>,
     mut findings: Vec<Finding>,
 ) -> Result<AuditResult> {
+    let ingested = scope.as_ref().is_some_and(|scope| scope.ingested);
     let mut draft = !findings.is_empty();
     let mut allocation = Allocation::new(bom);
     for page in pages {
@@ -118,6 +138,32 @@ fn audit_book(
             continue;
         }
         let sheet = book.sheet(&page.sheet_name)?;
+        if sheet.hidden
+            && scope.as_ref().is_some_and(|scope| {
+                scope
+                    .project
+                    .book
+                    .iter()
+                    .any(|expected| expected.sheet_name == page.sheet_name && !expected.hidden)
+            })
+        {
+            findings.push(Finding {
+                id: format!("{}:sheet:hidden", page.id),
+                severity: Severity::Blocking,
+                page_id: Some(page.id.clone()),
+                target: FieldRef::Header {
+                    field: HeaderField::OperationCode,
+                },
+                message: format!("工序页 {} 已隐藏，请恢复可见后重新交稿", page.sheet_name),
+                expected: Some("可见".into()),
+                actual: Some("已隐藏".into()),
+                sources: vec![Source {
+                    kind: SourceKind::ControlledSop,
+                    reference: page.sheet_name.clone(),
+                    note: None,
+                }],
+            });
+        }
         allocation.add(
             &page.sheet_name,
             &read::rows(&sheet, &layout.map.materials)?,
