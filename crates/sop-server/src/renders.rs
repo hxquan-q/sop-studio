@@ -10,7 +10,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraftStep;
-use sop_model::{Explode, Finding, SectionPlane, Side, Source, SourceKind, ViewPurpose};
+use sop_model::{
+    Explode, Finding, RenderStyle, SectionPlane, Side, Source, SourceKind, ViewDirection,
+    ViewPurpose,
+};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
@@ -29,6 +32,10 @@ use crate::viewer;
 #[ts(export, optional_fields)]
 pub struct ViewOrder {
     pub purpose: ViewPurpose,
+    /// 不填时保持原有的用途配色。
+    pub style: Option<RenderStyle>,
+    /// 不填时自动优化正交机位。
+    pub direction: Option<ViewDirection>,
     /// 突出显示并加标注的实例，用新建项目时的实例路径。
     pub focus: Vec<FocusTarget>,
     /// 帮助定位、和焦点一起显示的实例路径。
@@ -288,6 +295,8 @@ pub(crate) async fn queue(
             view_id: format!("{PANEL_PREFIX}{page_id}_{slot}"),
             callout_prefix: format!("{CALLOUT_PREFIX}{page_id}_{slot}_"),
             purpose: order.purpose,
+            style: order.style,
+            direction: order.direction,
             focus: order.focus.clone(),
             context: order.context.clone().unwrap_or_default(),
             hidden: order.hidden.clone().unwrap_or_default(),

@@ -16,7 +16,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
-use sop_model::{ChatMode, DRAFT_LABEL, ModelRef, UserMessage};
+use sop_model::{ChatEvent, ChatMode, DRAFT_LABEL, EventBody, ModelRef, ToolOutcome, UserMessage};
 use sop_server::{AppState, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
 use sop_writer::{
@@ -396,6 +396,10 @@ impl Studio {
             .await
     }
 
+    fn events(&self) -> Result<Vec<ChatEvent>> {
+        Ok(Store::open(self.dir.path().join("studio"))?.events(&self.conversation, 0)?)
+    }
+
     async fn download(&self, revision: &Value) -> Result<Vec<u8>> {
         let path = &format!("/api/projects/{PROJECT}/revisions/{revision}/file");
         let (status, workbook) = self.request(Method::GET, path, None, false).await?;
@@ -431,6 +435,21 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
         refused.as_str().unwrap_or_default().contains("出图"),
         "{refused}"
     );
+    assert!(studio.events()?.iter().any(|e| matches!(
+        &e.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked { .. },
+            workbook: None,
+            ..
+        }
+    )));
+    assert!(!studio.events()?.iter().any(|e| matches!(
+        &e.body,
+        EventBody::ToolResult {
+            workbook: Some(_),
+            ..
+        }
+    )));
     let (status, body) = studio
         .request(
             Method::POST,
@@ -490,6 +509,168 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
         DraftEnd::ConfirmAfterRestart,
     )
     .await
+}
+
+#[tokio::test]
+async fn white_model_fixed_view_isolates_the_chosen_occurrence() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let mut detail = order(TARGET, &["3/6"]);
+    detail["order"]["style"] = json!("whiteModel");
+    detail["order"]["direction"] = json!("top");
+    // 白模和固定机位只用于局部图，整机概览在排队前就被拒。
+    let mut overview = detail.clone();
+    overview["order"]["purpose"] = json!("overview");
+    studio.tool("render", overview, false).await?;
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let queued = studio.tool("render", detail, true).await?;
+    let job = studio.finish(&queued["jobId"], 10).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+    let calls: Vec<Value> = trace
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let change = |i: &'static str| {
+        calls
+            .iter()
+            .filter(move |v| v["params"]["arguments"]["id"] == i)
+    };
+    let isolate = change("browser.visibility")
+        .find(|v| v["params"]["arguments"]["params"]["isolate"] == true)
+        .ok_or("isolate step")?;
+    assert_eq!(
+        isolate["params"]["arguments"]["params"]["paths"],
+        json!([[3, 6]])
+    );
+    let applied = change("appearance.assign")
+        .find(|v| v["params"]["arguments"]["params"]["color"].is_string())
+        .ok_or("neutral color")?;
+    assert_eq!(applied["params"]["arguments"]["params"]["color"], "#ECEFF3");
+    assert!(
+        change("appearance.assign").any(|v| v["params"]["arguments"]["params"]["color"].is_null())
+    );
+    let pick = change("view.pick").next().ok_or("probe")?;
+    assert_eq!(
+        pick["params"]["arguments"]["params"]["rays"][0]["dir"][2],
+        -1.0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    let controlled_hash = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
+    assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
+    let studio = Studio::new(Some((&exe, &step)))?;
+    studio.recipe(TARGET, 2).await?;
+    let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
+    let mut photos: Vec<Vec<u8>> = Vec::new();
+    let presets = [
+        ("isometric", "front", [-1.0, -1.0, 1.0]),
+        ("front", "front", [0.0, -1.0, 0.0]),
+        ("top", "front", [0.0, 0.0, 1.0]),
+        ("right", "front", [1.0, 0.0, 0.0]),
+        ("top", "back", [0.0, 0.0, -1.0]),
+    ];
+    for (direction, opposite, eye_delta) in presets {
+        let mut detail = order(TARGET, &["2/5"]);
+        detail["order"]["style"] = json!("whiteModel");
+        detail["order"]["direction"] = json!(direction);
+        detail["order"]["side"] = json!(opposite);
+        let queued = studio.tool("render", detail, true).await?;
+        let job = studio.finish(&queued["jobId"], 120).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        assert_eq!(page["panels"].as_array().ok_or("panels")?.len(), 1);
+        let panel = &page["panels"][0];
+        assert_eq!(panel["id"], PANEL);
+        let (status, bytes) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let project: Value = serde_json::from_slice(&bytes)?;
+        let view = &project["views"][0];
+        let recipe = &view["source"]["recipe"];
+        assert_eq!(recipe["style"], "whiteModel");
+        assert_eq!(recipe["direction"], direction);
+        assert_eq!(recipe["side"], opposite);
+        assert_eq!(
+            recipe["selectors"],
+            json!([{"occurrencePath":"2/5","role":"focus"}])
+        );
+        assert_eq!(
+            view["anchors"].as_array().ok_or("anchors")?.len(),
+            1,
+            "{job}"
+        );
+        assert_eq!(view["anchors"][0]["occurrencePath"], "2/5");
+        let camera = &recipe["camera"];
+        assert_eq!(camera["projection"], "orthographic");
+        for (i, axis) in eye_delta.into_iter().enumerate() {
+            let d = camera["eye"][i].as_f64().ok_or("eye")?
+                - camera["target"][i].as_f64().ok_or("target")?;
+            assert!(
+                if axis == 0.0 {
+                    d.abs() < 1e-7
+                } else {
+                    d * axis > 0.0
+                },
+                "{camera}"
+            );
+        }
+        if direction == "top" {
+            assert_eq!(camera["up"][1], 1.0);
+        }
+        let path = panel["image"].as_str().ok_or("panel image")?;
+        let (status, image) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}/files/{path}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n") && image.len() > 1024);
+        if let Some(dir) = std::env::var_os("SOP_TEST_WHITE_PREVIEWS") {
+            fs::write(
+                PathBuf::from(dir).join(format!("{direction}-{opposite}.png")),
+                &image,
+            )?;
+        }
+        if direction == "right" {
+            let generated = studio.tool("generate", json!({}), true).await?;
+            let workbook = studio.download(&generated["revision"]).await?;
+            assert_workbook(&workbook, &image, &panel["rect"], true)?;
+            assert_eq!(generated["gate"], "draft");
+        }
+        photos.push(image);
+    }
+    assert_ne!(
+        photos[2], photos[3],
+        "top/right cannot be the same screenshot"
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+    assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
+    Ok(())
 }
 
 async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: DraftEnd) -> Result {
@@ -603,6 +784,12 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
     let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
     assert_eq!(drafts.as_array().ok_or("drafts")?.len(), 1);
     let write = &drafts[0];
+    assert!(studio.events()?.iter().any(|e| {
+        e.turn_id.as_deref() == Some(&studio.turn)
+            && matches!(&e.body, EventBody::Write { write: w }
+            if w.project_id == PROJECT && w.page_id == TARGET && w.after == panel["image"] &&
+               serde_json::to_value(&w.target).ok().as_ref() == Some(&write["target"]))
+    }));
     assert_eq!(write["target"], json!({"kind":"panel","id":PANEL}));
     assert_eq!(write["turnId"], studio.turn);
     assert_eq!(write["actor"]["kind"], "agent");
@@ -777,6 +964,31 @@ async fn confirm_after_restart(
     assert_eq!(repeat["revision"], accepted["number"]);
     assert_eq!(repeat["verdict"], "pass", "{repeat}");
     assert_eq!(repeat["gate"], "openComments", "{repeat}");
+    let events = studio.events()?;
+    let (call, archived) = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::ToolResult {
+                call_id,
+                outcome: ToolOutcome::Ok,
+                workbook: Some(w),
+                ..
+            } if e.turn_id.as_deref() == Some(&studio.turn) => Some((call_id, w)),
+            _ => None,
+        })
+        .ok_or("missing workbook artifact")?;
+    assert!(events.iter().any(|e| matches!(&e.body,
+        EventBody::ToolCall { call_id, tool, .. } if call_id == call && tool == "generate")));
+    assert_eq!(archived.project_id, PROJECT);
+    assert_eq!(
+        archived.revision,
+        u32::try_from(accepted["number"].as_u64().ok_or("revision")?)?
+    );
+    let output = studio.dir.path().join("downloaded.xlsx");
+    fs::write(&output, &accepted_bytes)?;
+    assert_eq!(archived.sha256, sop_ingest::file_sha256(&output)?);
+
     let sign = json!({"sha256":accepted["file"]["sha256"],"name":"测试工程师","role":"drafter"});
     let sign_path = format!("revisions/{}/sign", accepted["number"]);
     let (status, body) = studio

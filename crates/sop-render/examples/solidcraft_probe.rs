@@ -1211,6 +1211,8 @@ fn view_request(
         view_id: format!("Panel_{name}"),
         callout_prefix: format!("Callout_{name}_"),
         purpose,
+        style: None,
+        direction: None,
         focus: vec![FocusTarget {
             occurrence: join(focus),
             label: None,

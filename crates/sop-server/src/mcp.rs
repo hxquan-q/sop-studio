@@ -28,7 +28,7 @@ use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody,
     FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole,
     OperationKind, ProjectPatch, Severity, Source, SourceKind, SubAgentInfo, SubAgentScope,
-    TaskState, ToolOutcome, WorkState,
+    TaskState, ToolOutcome, WorkState, WorkbookArtifact,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -432,6 +432,8 @@ fn input_schema(name: &str) -> Value {
                         "occurrence": text("STEP 实例路径"),
                         "label": text("标注文字"),
                     }), &["occurrence"])},
+                    "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图的焦点与参照件统一为工程浅灰白"},
+                    "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "可选：局部图的固定正交机位；side=back 取相反方向。不填则自动避挡"},
                     "context": ids("一起显示、帮助定位的实例路径"),
                     "hidden": ids("出图时隐藏的实例路径"),
                     "slot": {"type": "integer", "minimum": 0},
@@ -782,6 +784,7 @@ fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
 struct Output {
     text: String,
     image: Option<(&'static str, String)>,
+    workbook: Option<WorkbookArtifact>,
     /// 这次调用写过的页。
     pages: Vec<String>,
 }
@@ -791,6 +794,7 @@ impl Output {
         Self {
             text: value.to_string(),
             image: None,
+            workbook: None,
             pages: Vec::new(),
         }
     }
@@ -1060,13 +1064,14 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                 Output {
                     text: e.message,
                     image: None,
+                    workbook: None,
                     pages: Vec::new(),
                 },
             )
         }
     };
     let is_error = outcome != ToolOutcome::Ok;
-    let (text, pages) = (output.text.clone(), output.pages.clone());
+    let (text, pages, workbook) = (output.text.clone(), output.pages.clone(), output.workbook);
     let recorded = with_store(state, move |store| {
         store.append_event(
             &ctx.cid,
@@ -1077,6 +1082,7 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                 outcome,
                 output: text,
                 pages,
+                workbook,
             },
         )
     })
@@ -2076,6 +2082,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             Ok(Output {
                 text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
                 image: Some((mime, STANDARD.encode(bytes))),
+                workbook: None,
                 pages: Vec::new(),
             })
         }
@@ -2181,7 +2188,14 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             if let Some(reason) = rev.output_skipped {
                 out["outputSkipped"] = json!(reason);
             }
-            Ok(Output::json(out))
+            Ok(Output {
+                workbook: Some(WorkbookArtifact {
+                    project_id: pid.to_owned(),
+                    revision: rev.number,
+                    sha256: rev.file.sha256,
+                }),
+                ..Output::json(out)
+            })
         }
         "add_task" => {
             let a: TaskArgs = parse(args)?;

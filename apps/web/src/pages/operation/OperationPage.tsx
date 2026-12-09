@@ -18,7 +18,7 @@ import { FieldList } from "../../components/FieldList";
 import { Section } from "../../components/Section";
 import { StateBadge, stateSummary } from "../../components/StateBadge";
 import { operationKindLabels, sheetKindLabels } from "../../lib/labels";
-import { routeHref } from "../../lib/route";
+import { routeHref, type PanelFocus } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
 import { CommentCount, CommentSection, openCount, useCommentDraft } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
@@ -43,6 +43,7 @@ type OperationPageProps = {
   pages: Page[];
   operationId?: string;
   pageId?: string;
+  panelFocus?: PanelFocus;
   assetUrl?: (path: string) => string;
   render?: ReturnType<typeof useRenderJob>;
   authoring?: {
@@ -116,15 +117,16 @@ function OperationList({ route, activeId, pageOps, openOn }: {
   );
 }
 
-type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field"; target: FieldRef };
+type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field" | "artifact"; target: FieldRef };
 
 function PageWorkspace({
   operation, page, pages, project, library, review, assetUrl, authoring, render, drafts,
-  cells, compare, comments, sheetNavigation, draftActions, draftError,
+  cells, compare, comments, sheetNavigation, draftActions, draftError, panelFocus,
 }: {
   operation: Operation; page: Page; pages: Page[]; project: Project; library: CompanyLibrary | null; review: ReviewHistory | null;
   assetUrl?: (path: string) => string;
   authoring?: OperationPageProps["authoring"]; render?: OperationPageProps["render"]; drafts?: DraftSource;
+  panelFocus?: PanelFocus;
   cells: DraftCell[]; compare: boolean; comments: Comment[]; sheetNavigation: ReactNode; draftActions?: ReactNode; draftError: string;
 }) {
   const [dock, setDock] = useState<Dock | null>(null);
@@ -134,7 +136,7 @@ function PageWorkspace({
   const aside = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
-  const selected = dock?.kind === "field" ? dock.target : null;
+  const selected = dock?.kind === "field" || dock?.kind === "artifact" ? dock.target : null;
   const editing = dock?.kind === "recipe" || dock?.kind === "render";
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -142,21 +144,34 @@ function PageWorkspace({
   const proposals = usePageProposals(drafts, page.id);
   const commentDraft = useCommentDraft();
 
+  useEffect(() => {
+    if (panelFocus) setDock({ kind: "artifact", target: { kind: "panel", id: panelFocus.id } });
+    else setDock((current) => current?.kind === "artifact" ? null : current);
+  }, [panelFocus]);
+
+  const leaveArtifact = useCallback(() => {
+    if (!panelFocus) return;
+    window.history.replaceState(null, "", routeHref({ page: "operation", operationId: operation.id, pageId: page.id }));
+    window.dispatchEvent(new Event("hashchange"));
+  }, [panelFocus, operation.id, page.id]);
+
   function openDock(next: Dock, origin?: HTMLElement) {
+    leaveArtifact();
     if (origin && !aside.current?.contains(origin)) opener.current = origin;
     setDock(next);
   }
   const closeDock = useCallback(() => {
+    leaveArtifact();
     setDock(null);
     window.requestAnimationFrame(() => {
       const trigger = opener.current;
       (trigger?.isConnected ? trigger : inspectButton.current)?.focus({ preventScroll: true });
     });
-  }, []);
+  }, [leaveArtifact]);
   function select(ref: FieldRef | null, origin?: HTMLElement) {
     if (editing) return;
     if (ref) openDock({ kind: "field", target: ref }, origin);
-    else if (dock?.kind === "field") closeDock();
+    else if (dock?.kind === "field" || dock?.kind === "artifact") closeDock();
   }
   useEffect(() => {
     if (dock) aside.current?.focus({ preventScroll: true });
@@ -262,7 +277,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, pageId, assetUrl, authoring, render, drafts, comments = [],
+export function OperationPage({ project, library, review, pages, operationId, pageId, panelFocus, assetUrl, authoring, render, drafts, comments = [],
   hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
@@ -287,6 +302,12 @@ export function OperationPage({ project, library, review, pages, operationId, pa
           : <a href={routeHref({ page: "project" })}>查看资料</a>}
       </Button>} />;
   }
+  if (panelFocus && (!page || project.id !== panelFocus.projectId || !/^media\/[a-f0-9]{16}\.png$/.test(panelFocus.image) ||
+    !page.panels.some((p) => p.id === panelFocus.id && p.image === panelFocus.image))) {
+    return <WorkbenchState kind="empty" className="h-full" title="找不到此版本的工序配图"
+      actions={<Button asChild size="sm" variant="outline"><a href={routeHref(panelFocus.projectId === project.id
+        ? { page: "operation", operationId: operation.id, pageId: page?.id } : { page: "project" })}>返回工作区</a></Button>} />;
+  }
   const sheets = project.book.filter((sheet) => sheet.operationId === operation.id);
 
   return <div className={cn("grid h-full min-h-0 grid-cols-[minmax(0,1fr)]", !hideList && "@min-[64rem]/canvas:grid-cols-[12rem_minmax(0,1fr)]")}>
@@ -298,7 +319,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />
-      {page ? <PageWorkspace key={page.id} operation={operation} page={page} pages={pages} project={project} library={library} review={review}
+      {page ? <PageWorkspace key={page.id} panelFocus={panelFocus} operation={operation} page={page} pages={pages} project={project} library={library} review={review}
         assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts} draftError={pageDrafts.error}
         cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
         sheetNavigation={<SheetNavigation pages={operationPages} page={page} comments={comments} />}

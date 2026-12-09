@@ -1,0 +1,133 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { App } from "../App";
+import type { ChatEvent } from "../model/ChatEvent";
+import type { EventBody } from "../model/EventBody";
+import type { Page } from "../model/Page";
+import type { Project } from "../model/Project";
+import type { Revision } from "../model/Revision";
+import type { WorkbookArtifact } from "../model/WorkbookArtifact";
+import { routeHref } from "../lib/route";
+import { replay } from "./replay";
+
+const model = { providerId: "p", model: "local" };
+const pid = "project", pageId = "second", panelId = "Panel_second_1", at = "2026-01-01T00:00:00Z";
+const image = "media/0123456789abcdef.png", digest = "a".repeat(64);
+const project: Project = { id: pid, name: "装配项目", model: "", revision: "", book: [], views: [], datums: [], substitutions: [],
+  route: [{ id: "op", code: "20", name: "定位盖板", kind: "assembly", keyStation: false, noNewMaterial: false, state: { kind: "draft" } }] };
+const sheet: Page = {
+  id: pageId, operationId: "op", sheetName: "装配续页", layoutId: "", header: { product: "", operationCode: "20",
+    operationName: "定位盖板", hsf: false, esd: false, keyStation: false }, steps: [], materials: [], tools: [], callouts: [],
+  mutualCheck: [], selfCheck: [], notes: [], technicalRequirements: [], parameters: [], overrides: [], signoff: {}, history: [],
+  panels: [{ id: panelId, viewId: panelId, image, rect: { x: 0, y: 0, cx: 2000, cy: 1000 } }],
+  document: { number: "", templateNo: "", page: 2, pages: 2 },
+};
+const record = (n: number): Revision => ({ number: n, origin: { kind: "generated" }, createdAt: at,
+  file: { path: `r/${n}.xlsx`, size: 65536, sha256: n === 1 ? digest : "b".repeat(64) } });
+const wb = { projectId: pid, revision: 1, sha256: digest };
+const write: Extract<EventBody, {kind: "write"}> = { kind: "write", write: {
+  id: "W1", projectId: pid, pageId, turnId: "turn", actor: { kind: "agent", model },
+  target: { kind: "panel", id: panelId }, before: "", after: image, rationale: "按路线配图", sources: [],
+  baseVersion: 1, at, state: { kind: "draft" },
+} };
+function evt(body: EventBody, seq: number, turnId = "turn"): ChatEvent {
+  return { body, seq, turnId, at, conversationId: "con", actor: { kind: "agent", model } };
+}
+const start: EventBody = { kind: "turnStarted", mode: "dispatch", message: { text: "生成配图和工作簿", mentions: [], attachments: [] }, model };
+const tool = (tool = "generate"): EventBody => ({ kind: "toolCall", callId: "call", tool, title: "整理工作簿", input: "{}" });
+const result = (workbook?: WorkbookArtifact): Extract<EventBody, {kind: "toolResult"}> => ({ kind: "toolResult", callId: "call", outcome: { kind: "ok" }, pages: [], output: JSON.stringify(wb), workbook });
+const finish: EventBody = { kind: "turnFinished", outcome: { kind: "completed" }, pages: [pageId], cells: 1 };
+const events = (book = wb) => [start, write, tool(), result(book), finish].map((body, i) => evt(body, i + 1));
+
+function serve({ owner = pid, version = image, book = wb }: { owner?: string; version?: string; book?: WorkbookArtifact } = {}) {
+  localStorage.setItem("sop-studio.conversation", "con");
+  localStorage.setItem("sop-studio.workbench-mode", "agent");
+  const convo = { id: "con", title: "盖板装配", projectId: owner, mode: "dispatch", model, createdAt: at, updatedAt: at };
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url === "/api/render?projectId=project") return Response.json({ available: false });
+    if (url === "/api/projects") return Response.json([project]);
+    if (url === "/api/projects/project") return Response.json(project);
+    if (url === "/api/projects/project/pages") return Response.json([
+      { ...sheet, id: "first", sheetName: "首页", panels: [] },
+      { ...sheet, panels: sheet.panels.map((p) => ({ ...p, image: version })) },
+    ]);
+    if (url === "/api/projects/project/review") return Response.json({ history: {
+      subject: pid, revisions: [record(1), record(2)], audits: [], diffs: [], confirmations: [], signatures: [] }, gates: [] });
+    if (url === "/api/conversations/con") return Response.json({ conversation: convo, turns: [], tasks: [] });
+    if (url === "/api/conversations") return Response.json([convo]);
+    if (url === "/api/chat/settings") return Response.json({ providers: [{ id: "p", name: "本地", baseUrl: "", keySet: true,
+      models: [{ id: "local", vision: false, contextWindow: 8192, maxOutputTokens: 1024 }] }], subAgents: 1,
+      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1, maxRework: 1 } });
+    if (url.endsWith("/drafts") || url.endsWith("/comments") || url.endsWith("/proposals")) return Response.json([]);
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal("EventSource", class {
+    onmessage?: (msg: { data: string }) => void;
+    closed = false;
+    constructor() { queueMicrotask(() => { if (!this.closed) events(book).forEach((e) => this.onmessage?.({ data: JSON.stringify(e) })); }); }
+    close() { this.closed = true; }
+  });
+  return fetcher;
+}
+const width = window.innerWidth;
+const hydrated = { timeout: 6000 };
+afterEach(() => { cleanup(); localStorage.clear(); window.history.replaceState(null, "", "/");
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width }); vi.unstubAllGlobals(); });
+
+it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不写项目", async () => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const fetcher = serve();
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /查看配图：20 定位盖板 · 装配续页 · 图位 2/ }, hydrated));
+  const dock = await screen.findByRole("complementary", { name: "工序检查器" });
+  await waitFor(() => expect(dock).toHaveFocus());
+  expect(within(dock).getByRole("img", { name: "当前工序配图" })).toHaveAttribute("src", `/api/projects/project/files/${image}`);
+  expect(screen.getByRole("article", { name: "作业指导书 · 装配续页" })).toBeInTheDocument();
+  fireEvent.click(within(dock).getByRole("button", { name: "返回纸面" }));
+  await waitFor(() => expect(window.location.hash).toBe("#/operation/op/second"));
+  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
+  fireEvent.click(await screen.findByRole("button", { name: "查看工作簿修订 R1" }));
+  const detail = await screen.findByRole("region", { name: /修订 R1/ });
+  expect(within(detail).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(window.location.hash).toBe("#/review/1");
+  expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+}, 12000);
+
+it("历史图片或文件摘要不一致时不提供入口，旧图位链接也不打开替代图", async () => {
+  serve({ version: "media/ffffffffffffffff.png", book: { ...wb, sha256: "c".repeat(64) } });
+  render(<App />);
+  expect(await screen.findByText("当前项目中未匹配到此版本的配图", {}, hydrated)).toBeInTheDocument();
+  expect(screen.getByText("当前项目中未匹配到此修订的文件摘要")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+  window.location.hash = routeHref({ page: "operation", operationId: "op", pageId, panelFocus: { id: panelId, projectId: pid, image } });
+  expect(await screen.findByText("找不到此版本的工序配图")).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
+}, 12000);
+
+it("已打开其他项目的对话时不显示产物操作，也不读取那段对话的图", async () => {
+  serve({ owner: "another-project" });
+  render(<App />);
+  await screen.findByText(/这段对话属于项目/, {}, hydrated);
+  await screen.findByText("生成配图和工作簿", {}, hydrated);
+  expect(screen.queryByRole("group", { name: /工序配图|SOP 工作簿/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+});
+
+it("不从显示文本、失败结果、跨轮编号或其他工具推断修订", () => {
+  const books = (rows: ChatEvent[]) => replay(rows).items.flatMap((x) => x.kind === "turn" ? x.turn.parts : [x.block]).filter((p) => p.kind === "artifact");
+  for (const [call, reply, id] of [
+    [tool(), result(), "turn"], [tool("render"), result(wb), "turn"], [tool(), result(wb), "another"],
+    [tool(), { ...result(wb), outcome: { kind: "failed", message: "未生成" } }, "turn"],
+  ] as const) expect(books([evt(start, 1), evt(call, 2), evt(reply, 3, id)])).toEqual([]);
+  expect(books([evt(start, 1), { ...evt(tool(), 2), actor: { kind: "subAgent", agentId: "other" } }, evt(result(wb), 3)])).toEqual([]);
+});
+
+
+it("人工撤回事件更新原卡片，不为失效图重复新增入口", () => {
+  const state = replay([evt(start, 1), evt(write, 2), { ...evt({ kind: "write", write: {
+    ...write.write, state: { kind: "reverted", by: "审核员", at },
+  } }, 3), turnId: undefined, actor: { kind: "engineer" } }]);
+  const turn = state.items[0];
+  expect(turn?.kind === "turn" && turn.turn.parts).toMatchObject([{ kind: "artifact", artifact: { kind: "panel", write: { state: { kind: "reverted" } } } }]);
+});

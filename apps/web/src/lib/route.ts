@@ -1,14 +1,26 @@
 import { useEffect, useState } from "react";
 
+export type PanelFocus = { projectId: string; id: string; image: string };
+
 export type Route =
   | { page: "project" }
-  | { page: "operation"; operationId?: string; pageId?: string }
+  | { page: "operation"; operationId?: string; pageId?: string; panelFocus?: PanelFocus }
   | { page: "review"; revision?: number }
   | { page: "settings" }
   | { page: "layout"; draftId: string };
 
 export function parseRoute(hash: string): Route {
-  const [page, param, pageId] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  const [path, query] = hash.replace(/^#\/?/, "").split("?");
+  let segments: string[];
+  try { segments = (path ?? "").split("/").map(decodeURIComponent); }
+  catch { return { page: "project" }; }
+  const [page, param, pageId] = segments;
+  if (page === "operation" && param && pageId && query !== undefined) {
+    const q = new URLSearchParams(query);
+    if (q.has("panel")) return { page, operationId: param, pageId, panelFocus: {
+      projectId: q.get("project") ?? "", id: q.get("panel") ?? "", image: q.get("image") ?? "",
+    } };
+  }
   if (page === "operation") return { page, operationId: param || undefined, pageId: param ? pageId || undefined : undefined };
   if (page === "settings") return { page: "settings" };
   if (page === "layout" && param) return { page: "layout", draftId: param };
@@ -26,7 +38,10 @@ export function routeHref(route: Route): string {
     case "operation": {
       if (!route.operationId) return "#/operation";
       const operation = `#/operation/${encodeURIComponent(route.operationId)}`;
-      return route.pageId ? `${operation}/${encodeURIComponent(route.pageId)}` : operation;
+      if (!route.pageId) return operation;
+      const sheet = `${operation}/${encodeURIComponent(route.pageId)}`;
+      const target = route.panelFocus;
+      return target ? `${sheet}?${new URLSearchParams({ project: target.projectId, panel: target.id, image: target.image })}` : sheet;
     }
     case "review":
       return route.revision === undefined ? "#/review" : `#/review/${route.revision}`;

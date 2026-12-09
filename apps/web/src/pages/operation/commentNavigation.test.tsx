@@ -75,7 +75,7 @@ it("从签审评论打开同一工序的续页，切换工作表后可用后退�
   expect(await screen.findByText("准备部件")).toBeInTheDocument();
   window.history.back();
   await waitFor(() => expect(screen.getByText("复核外观")).toBeInTheDocument());
-}, 15_000);
+});
 
 it("直接打开续页地址会展开画布，不依赖之前的展开状态", async () => {
   serveProject();

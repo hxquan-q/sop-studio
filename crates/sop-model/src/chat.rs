@@ -182,6 +182,16 @@ pub enum Actor {
     Studio,
 }
 
+/// Studio 生成后归档的工作簿；不从 Agent 自述或工具结果文字推断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkbookArtifact {
+    pub project_id: String,
+    pub revision: u32,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",
@@ -219,6 +229,9 @@ pub enum EventBody {
         output: String,
         /// 这次调用写过的页面。
         pages: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workbook: Option<WorkbookArtifact>,
     },
     /// 长任务的进度，如出图。
     Job {

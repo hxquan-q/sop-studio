@@ -12,7 +12,10 @@ mod session;
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use sop_model::{Callout, Explode, Finding, Rect, SectionPlane, Side, View, ViewPurpose};
+use sop_model::{
+    Callout, Explode, Finding, Rect, RenderStyle, SectionPlane, Side, View, ViewDirection,
+    ViewPurpose,
+};
 use thiserror::Error;
 use ts_rs::TS;
 
@@ -39,6 +42,8 @@ pub struct ViewRequest {
     /// 标注编号前缀，第 k 个焦点的标注编号为前缀加 k。
     pub callout_prefix: String,
     pub purpose: ViewPurpose,
+    pub style: Option<RenderStyle>,
+    pub direction: Option<ViewDirection>,
     pub focus: Vec<FocusTarget>,
     /// 帮助定位、和焦点一起显示的装配实例路径。
     pub context: Vec<String>,

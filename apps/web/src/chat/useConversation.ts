@@ -76,6 +76,7 @@ export function useConversation(cid: string | undefined) {
       }
     };
     const close = subscribe(cid, 0, (event) => {
+      if (event.conversationId !== cid) return;
       pending.push(event);
       timer ??= setTimeout(flush, BATCH_MS);
     }, () => setError("和 Studio 的连接断了"));
