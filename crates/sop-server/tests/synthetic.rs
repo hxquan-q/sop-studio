@@ -554,14 +554,10 @@ async fn folder_import_does_not_publish_after_reassigning() -> TestResult {
 }
 
 #[cfg(unix)]
-async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> TestResult {
+fn held_step_fixture(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
-    let (dir, store) = seeded()?;
-    let engine = dir.path().join("solidcraft-staged-fixture");
-    fs::write(
-        dir.path().join("assembly.json"),
-        serde_json::to_vec(&assembly())?,
-    )?;
+    let engine = dir.join("solidcraft-staged-fixture");
+    fs::write(dir.join("assembly.json"), serde_json::to_vec(&assembly())?)?;
     fs::write(
         &engine,
         r#"#!/bin/sh
@@ -581,6 +577,90 @@ done
 "#,
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    Ok(engine)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_import_keeps_the_finished_sop_used_for_layout() -> TestResult {
+    let (dir, mut store) = seeded()?;
+    let bytes = finished::book()?;
+    let draft = store.create_layout_draft("成品.xlsx", &bytes)?;
+    let mut layout = draft.layout.clone();
+    finished::assign(&mut layout);
+    layout.id = "from-sop".into();
+    store.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: draft.sheet.clone(),
+            layout,
+            checkboxes: finished::checkboxes(),
+        },
+    )?;
+    store.commit_layout_draft(&draft.id, "工程师")?;
+    let app = router(store, None, Some(held_step_fixture(dir.path())?))?;
+    let folder = stocked(dir.path(), "使用参考工作簿")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    fs::write(
+        folder.join("整机.step"),
+        "ISO-10303-21;\nHEADER;\nENDSEC;\n",
+    )?;
+    let existing = folder.join("成品.xlsx");
+    fs::write(&existing, &bytes)?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let started = send(&app, get(&format!("/api/projects/{id}/folder"))?)
+        .await?
+        .json()?;
+    let job = started["import"]["jobId"].as_str().ok_or("没有作业号")?;
+    for _ in 0..300 {
+        if dir.path().join("started").is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dir.path().join("started").is_file(),
+        "测试引擎还没进入合成 STEP 读取：{started}"
+    );
+
+    // 模拟 Excel 在此期间保存另一份文件：失去原有模板签名的内容不该影响在途导入。
+    let replacement = folder.join("正在保存.tmp");
+    fs::write(&replacement, bom_xlsx()?)?;
+    fs::rename(replacement, existing)?;
+    fs::write(dir.path().join("released"), [])?;
+
+    let mut result = Value::Null;
+    for _ in 0..300 {
+        result = send(&app, get(&format!("/api/imports/{job}"))?)
+            .await?
+            .json()?;
+        if result["state"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    let pages = send(&app, get(&format!("/api/projects/{id}/pages"))?)
+        .await?
+        .json()?;
+    assert_eq!(pages[0]["layoutId"], "from-sop");
+    let ingest = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
+        .await?
+        .json()?;
+    assert_eq!(ingest["sources"].as_array().map(Vec::len), Some(3));
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> TestResult {
+    let (dir, store) = seeded()?;
+    let engine = held_step_fixture(dir.path())?;
     let app = router(store, None, Some(engine))?;
     let first = stocked(dir.path(), "待导入")?;
     fs::remove_file(first.join("实例.json"))?;

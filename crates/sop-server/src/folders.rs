@@ -314,7 +314,10 @@ async fn auto_import(
         },
         step,
         assembly,
-        sop,
+        sop: sop.map(|file| Upload {
+            name: file.rel,
+            path: file.path,
+        }),
         stamp,
         selection,
     };

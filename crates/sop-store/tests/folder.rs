@@ -300,6 +300,35 @@ fn drive_roots_and_the_store_are_not_project_folders() -> TestResult {
 }
 
 #[test]
+fn only_the_selected_finished_sop_changes_the_import_stamp() -> TestResult {
+    let dir = TempDir::new()?;
+    let folder = stocked(dir.path())?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let none = ready(scan(&store, &cache, &id)?)?;
+    let reference = "参考.xlsx";
+    fs::write(folder.join(reference), "所选参考")?;
+    store.assign_file_role(&id, &ENGINEER, reference, Some(FileRole::FinishedSop))?;
+    let selected = ready(scan(&store, &cache, &id)?)?;
+    assert_eq!(
+        selected.sop.as_ref().map(|f| f.rel.as_str()),
+        Some(reference)
+    );
+    assert_ne!(selected.stamp, none.stamp);
+    fs::write(folder.join(reference), "重新保存参考工作簿")?;
+    let changed = ready(scan(&store, &cache, &id)?)?;
+    assert_ne!(changed.stamp, selected.stamp);
+    let another = "另一份参考.xlsx";
+    fs::write(folder.join(another), "另一个参考")?;
+    store.assign_file_role(&id, &ENGINEER, another, Some(FileRole::FinishedSop))?;
+    let ambiguous = ready(scan(&store, &cache, &id)?)?;
+    assert!(ambiguous.sop.is_none());
+    assert_eq!(ambiguous.stamp, none.stamp);
+    Ok(())
+}
+
+#[test]
 fn files_are_recognized_by_content() -> TestResult {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;
