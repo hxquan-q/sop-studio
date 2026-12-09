@@ -2,20 +2,20 @@
   "x86_64-pc-windows-msvc": [
     {
       "name": "solidcraft-cli",
-      "version": "0.53.0",
+      "version": "0.58.1",
       "archive": {
-        "url": "https://github.com/bherbruck/solidcraft/releases/download/v0.53.0/solidcraft-cli-0.53.0-windows-x64.zip",
-        "sha256": "52aa55c6ddb73165c4e73c90b24d15511aeacf904657d7cf9513572bade18efa"
+        "url": "https://github.com/tangency-labs/solidcraft/releases/download/v0.58.1/solidcraft-cli-0.58.1-windows-x64.zip",
+        "sha256": "da3ca7c821f4b6359f982e50fedefcd08d94075eab44c6ebdd7a09a38cce931e"
       },
       "exe": {
-        "path": "solidcraft-cli-0.53.0-windows-x64/solidcraft-cli.exe",
-        "sha256": "517fce8c7ee2daf2cac5f5ca44a251553f030282ef65e6fd843417e1ab968315"
+        "path": "solidcraft-cli-0.58.1-windows-x64/solidcraft-cli.exe",
+        "sha256": "faa8bb7b1eadb1a266d4fe30938b91c2d2f890dfb1ad15af1d5bcd6e457ed11d"
       },
       "licenses": [
-        "solidcraft-cli-0.53.0-windows-x64/LICENSE-MIT",
-        "solidcraft-cli-0.53.0-windows-x64/LICENSE-APACHE",
-        "solidcraft-cli-0.53.0-windows-x64/NOTICE",
-        "solidcraft-cli-0.53.0-windows-x64/THIRD-PARTY-LICENSES.txt"
+        "solidcraft-cli-0.58.1-windows-x64/LICENSE-MIT",
+        "solidcraft-cli-0.58.1-windows-x64/LICENSE-APACHE",
+        "solidcraft-cli-0.58.1-windows-x64/NOTICE",
+        "solidcraft-cli-0.58.1-windows-x64/THIRD-PARTY-LICENSES.txt"
       ]
     },
     {

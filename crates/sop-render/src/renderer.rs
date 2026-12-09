@@ -208,6 +208,16 @@ impl Renderer {
         &self.version
     }
 
+    /// 直接调用会话里的 MCP 工具，供实测探针使用；它对模型和显示状态的改动由调用方撤回。
+    pub fn tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        self.session.tool(name, arguments, timeout)
+    }
+
     /// 会话因超时或显示状态无法恢复而中断，需要重新打开模型。
     pub fn is_broken(&self) -> bool {
         self.session.is_broken()

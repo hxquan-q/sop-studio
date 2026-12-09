@@ -1468,6 +1468,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sop-ingest",
  "sop-model",
  "tempfile",
  "thiserror",
