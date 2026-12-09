@@ -44,10 +44,12 @@ function StateOverview({
   project,
   filter,
   onFilter,
+  allRef,
 }: {
   project: Project;
   filter: StateKind | null;
   onFilter: (kind: StateKind | null) => void;
+  allRef: Ref<HTMLButtonElement>;
 }) {
   const counts = new Map<StateKind, number>();
   for (const { state } of project.route) counts.set(state.kind, (counts.get(state.kind) ?? 0) + 1);
@@ -261,7 +263,9 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           )}
         </TabsContent>
         <TabsContent value="views">
-          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
+          {project.views.length === 0 ? (
+            <OverviewEmpty icon={Images} label="还没有视图" />
+          ) : <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />}
         </TabsContent>
       </Tabs>
     </div>
