@@ -587,6 +587,9 @@ pub(crate) fn public_outcome(outcome: &ToolOutcome) -> ToolOutcome {
                 Some(ToolBlockCode::CadSelectionRequired) => {
                     "出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。"
                 }
+                Some(ToolBlockCode::ManualImageReviewRequired) => {
+                    "本次调用未向 Agent 提供图片，请由工程师核图。"
+                }
                 None => "工具未获准或缺少所需条件，请核对工序状态",
             }
             .into(),
@@ -1164,10 +1167,12 @@ async fn call(
             let outcome = if e.status.is_client_error() {
                 ToolOutcome::Blocked {
                     reason: e.message.clone(),
-                    code: if tool.name == "render" {
-                        e.tool_block()
-                    } else {
-                        None
+                    code: match (tool.name, e.tool_block()) {
+                        ("render", code @ Some(ToolBlockCode::CadSelectionRequired))
+                        | ("view_image", code @ Some(ToolBlockCode::ManualImageReviewRequired)) => {
+                            code
+                        }
+                        _ => None,
                     },
                 }
             } else {
@@ -1188,6 +1193,7 @@ async fn call(
         }
     };
     let (pages, workbook, render_job_id) = (output.pages, output.workbook, output.render_job_id);
+    let image_tool = image_caller.is_some();
     let preview_state = image_caller.as_ref().map(|_| state.clone());
     let recorded = with_store(state, move |store| {
         if output.image.is_some()
@@ -1199,7 +1205,7 @@ async fn call(
             output.text = IMAGE_REQUIRES_VISION.into();
             outcome = ToolOutcome::Blocked {
                 reason: output.text.clone(),
-                code: None,
+                code: image_tool.then_some(ToolBlockCode::ManualImageReviewRequired),
             };
         }
         store.append_event(
@@ -1282,12 +1288,14 @@ async fn execute_image(
 ) -> ApiResult<Output> {
     let (snapshot, ctx, caller) = (state.clone(), ctx.clone(), caller.clone());
     with_store(state, move |store| {
-        if !caller.is_allowed(&snapshot, store, &ctx) {
-            return Err(StoreError::Invalid(IMAGE_REQUIRES_VISION.into()));
-        }
-        read_project_image(store, &ctx, args)
+        Ok(if caller.is_allowed(&snapshot, store, &ctx) {
+            read_project_image(store, &ctx, args).map_err(ApiError::from)
+        } else {
+            Err(ApiError::bad_request(IMAGE_REQUIRES_VISION)
+                .with_tool_block(ToolBlockCode::ManualImageReviewRequired))
+        })
     })
-    .await
+    .await?
 }
 
 fn read_project_image(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Output> {
@@ -2814,7 +2822,7 @@ mod tests {
     use sop_model::SourceKind;
 
     #[test]
-    fn only_the_typed_cad_gate_code_survives_public_projection() {
+    fn only_typed_block_codes_survive_public_projection() {
         let private = "cadSelectionRequired fixture-detail";
         let generic = ToolOutcome::Blocked {
             reason: private.into(),
@@ -2837,6 +2845,25 @@ mod tests {
             ToolOutcome::Blocked {
                 reason: "出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。".into(),
                 code: Some(ToolBlockCode::CadSelectionRequired),
+            }
+        );
+        assert_eq!(public_outcome(&public), public);
+
+        let forged = ToolOutcome::Blocked {
+            reason: format!("{IMAGE_REQUIRES_VISION} /private/fixture.png"),
+            code: None,
+        };
+        assert_eq!(public_outcome(&forged), public_outcome(&generic));
+        let denied = ToolOutcome::Blocked {
+            reason: "/private/fixture.png".into(),
+            code: Some(ToolBlockCode::ManualImageReviewRequired),
+        };
+        let public = public_outcome(&denied);
+        assert_eq!(
+            public,
+            ToolOutcome::Blocked {
+                reason: "本次调用未向 Agent 提供图片，请由工程师核图。".into(),
+                code: Some(ToolBlockCode::ManualImageReviewRequired),
             }
         );
         assert_eq!(public_outcome(&public), public);

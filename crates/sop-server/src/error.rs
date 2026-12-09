@@ -39,6 +39,11 @@ impl ApiError {
         error
     }
 
+    pub(crate) fn with_tool_block(mut self, code: ToolBlockCode) -> Self {
+        self.tool_block = Some(code);
+        self
+    }
+
     pub(crate) fn tool_block(&self) -> Option<ToolBlockCode> {
         self.tool_block
     }

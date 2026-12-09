@@ -274,3 +274,31 @@ it("选件只链接同工程中的精确续页，从公开实例路径取选项�
   expect(screen.queryByRole("link", { name: /查看工序页/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "查看候选位置" })).toBeNull();
 });
+
+it("仅结构化 view_image 授权阻断显示待人工核图，而不泄露路径或添加重试", () => {
+  const secret = "/synthetic/private/blocked.png";
+  const call = (callId: string, tool: string, title: string): ChatEvent["body"] =>
+    ({ kind: "toolCall", callId, tool, title, input: secret });
+  const result = (callId: string, typed: boolean): ChatEvent["body"] => ({ kind: "toolResult", callId,
+    outcome: { kind: "blocked", reason: `待人工核图 ${secret}`, ...(typed ? { code: "manualImageReviewRequired" as const } : {}) },
+    output: secret, pages: [],
+  });
+  const state = replay([
+    event(1, { kind: "turnStarted", message: { text: "核对配图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, call("vision", "view_image", "查看工序图片")), event(3, result("vision", true)),
+    event(4, call("raw", "view_image", "另一次看图")), event(5, result("raw", false)),
+    event(6, call("other", "bom", "读取物料")), event(7, result("other", true)),
+  ]);
+  const { container } = render(<MessageScrollerProvider><Thread ctx={context(state)} /></MessageScrollerProvider>);
+  const trace = within(within(container).getByRole("group", { name: "工具调用" }));
+  const row = trace.getByRole("button", { name: /查看工序图片.*待人工核图/ });
+  expect(row).toHaveAccessibleDescription("本次调用未向 Agent 提供图片，请由工程师核图。");
+  expect(row).toHaveAttribute("aria-expanded", "false");
+  expect(trace.getByText("待人工核图 1")).toBeVisible();
+  expect(trace.getByText("未获准 2")).toBeVisible();
+  expect(trace.getByRole("button", { name: /另一次看图.*未获准/ })).toBeVisible();
+  expect(trace.getByRole("button", { name: /读取物料.*未获准/ })).toBeVisible();
+  expect(trace.queryByRole("button", { name: /重试|核图操作/ })).toBeNull();
+  expect(trace.queryByRole("link")).toBeNull();
+  expect(container).not.toHaveTextContent(secret);
+});

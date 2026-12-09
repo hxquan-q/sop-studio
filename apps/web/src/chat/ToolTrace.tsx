@@ -19,7 +19,16 @@ const STATES: Record<ToolState, { label: string; tone: WorkbenchTone; icon: Luci
   failed: { label: "调用失败", tone: "danger", icon: OctagonX },
   unknown: { label: "调用无回执", tone: "neutral", icon: CircleDashed },
 };
-const CAD_SELECTION_LABEL = "需先选件";
+const BLOCK_HINTS = {
+  cad: { label: "需先选件", details: "出图焦点尚无有效确认；先核对工程师指认的 STEP 实例。", icon: MessageCircleQuestion },
+  image: { label: "待人工核图", details: "本次调用未向 Agent 提供图片，请由工程师核图。", icon: FileImage },
+};
+
+function blockHint({ tool, outcome }: ToolCall) {
+  if (outcome?.kind !== "blocked") return;
+  if (tool === "render" && outcome.code === "cadSelectionRequired") return BLOCK_HINTS.cad;
+  if (tool === "view_image" && outcome.code === "manualImageReviewRequired") return BLOCK_HINTS.image;
+}
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
   bom: FileSpreadsheet, generate: FileSpreadsheet, write_page: PenLine, render: FileImage,
@@ -30,17 +39,14 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
   calls: ToolCall[]; phase: ToolPhase; jobs?: Record<string, JobView>; connected: boolean; anchor?: string;
 }) {
   if (!calls.length) return null;
-  const rows = calls.map((call) => ({
-    call,
-    state: toolState(call, phase),
-    render: renderEvidence(call, jobs, connected),
-    cadChoiceRequired: call.tool === "render" && call.outcome?.kind === "blocked" && call.outcome.code === "cadSelectionRequired",
-  }));
+  const rows = calls.map((call) => {
+    const state = toolState(call, phase);
+    const render = renderEvidence(call, jobs, connected);
+    const hint = blockHint(call);
+    return { call, state, render, hint, label: hint?.label ?? render?.label ?? STATES[state].label };
+  });
   const counts = new Map<string, number>();
-  for (const { state, render, cadChoiceRequired } of rows) {
-    const label = cadChoiceRequired ? CAD_SELECTION_LABEL : render?.label ?? STATES[state].label;
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
+  for (const { label } of rows) counts.set(label, (counts.get(label) ?? 0) + 1);
   return (
     <Trace className="gap-0 divide-y border-y bg-card" role="group" aria-label="工具调用">
       {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
@@ -48,23 +54,23 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
         {[...counts].map(([label, count]) =>
           <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
       </div>}
-      {rows.map(({ call, state, render, cadChoiceRequired }, index) => <Tool key={`${call.callId}:${index}`} call={call} state={state}
-        render={render} cadChoiceRequired={cadChoiceRequired} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
+      {rows.map((row, index) => <Tool key={`${row.call.callId}:${index}`} {...row}
+        id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
     </Trace>
   );
 }
 
-function Tool({ call, state, render, cadChoiceRequired, id }: {
-  call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>; cadChoiceRequired: boolean; id?: string;
+function Tool({ call, state, render, hint, label, id }: {
+  call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>;
+  hint: ReturnType<typeof blockHint>; label: string; id?: string;
 }) {
-  const { label, tone, icon: StatusIcon } = STATES[state];
-  const Icon = cadChoiceRequired ? MessageCircleQuestion : render?.kind === "pending" || render?.kind === "missing" ? Clock3
+  const { tone, icon: StatusIcon } = STATES[state];
+  const Icon = hint?.icon ?? (render?.kind === "pending" || render?.kind === "missing" ? Clock3
     : render?.kind === "running" ? LoaderCircle : render?.kind === "failed" ? OctagonX
     : render?.kind === "cancelled" || render?.kind === "unsynced" ? CircleDashed
-    : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
-  const nextStep = cadChoiceRequired ? "出图焦点尚无有效确认；先核对工程师指认的 STEP 实例。"
-    : state === "blocked" ? "核对前置条件或工程师审批。"
-    : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined;
+    : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon);
+  const nextStep = hint?.details ?? (state === "blocked" ? "核对前置条件或工程师审批。"
+    : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined);
   const important = render?.tone === "danger" || state === "failed";
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
   const nextStepId = useId();
@@ -81,7 +87,7 @@ function Tool({ call, state, render, cadChoiceRequired, id }: {
                 {call.title}
               </TraceTitle>
               <TraceDescription className="flex min-w-0 max-w-full">
-                <WorkbenchStatus tone={render?.tone ?? tone}>{cadChoiceRequired ? CAD_SELECTION_LABEL : render?.label ?? label}</WorkbenchStatus>
+                <WorkbenchStatus tone={render?.tone ?? tone}>{label}</WorkbenchStatus>
               </TraceDescription>
             </span>
             {render && <TraceDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs leading-4 text-muted-foreground">
