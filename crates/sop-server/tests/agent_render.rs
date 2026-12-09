@@ -86,17 +86,11 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
     );
-    let studio = Studio::new(Some((&exe, &step)), true)?;
+    let studio = Studio::new(Some((&exe, &step)))?;
     studio.recipe(TARGET, 2).await?;
     studio.recipe(OTHER, 0).await?;
     let targets = studio.targets(TARGET).await?;
-    let queued = studio
-        .tool(
-            "render",
-            order(TARGET, &targets["version"], json!([2])),
-            true,
-        )
-        .await?;
+    let queued = studio.tool("render", order(TARGET, &["2/4"]), true).await?;
     let done = studio.finish(&queued["jobId"], 120).await?;
     assert_eq!(done["state"]["kind"], "done", "{done}");
     let target = studio.api(&format!("pages/{TARGET}"), None).await?;
@@ -800,10 +794,14 @@ async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -
     Ok(())
 }
 
+fn engineer_order(slot: usize, occurrence: &str) -> Value {
+    json!({"slot": slot, "side":"front", "purpose":"localAssembly", "intent":"人工核对装配面",
+        "focus":[{"occurrence":occurrence}]})
+}
+
 async fn engineer_render(studio: &Studio, slot: usize) -> Result {
     let path = format!("/api/projects/{PROJECT}/pages/{TARGET}/views");
-    let order = json!({"slot": slot, "side":"front", "purpose":"localAssembly", "intent":"人工核对装配面",
-        "focus":[{"occurrence":"2/6"}]});
+    let order = engineer_order(slot, "2/6");
     let (status, body) = studio
         .request(Method::POST, &path, Some(&order), false)
         .await?;
@@ -1025,9 +1023,7 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
     studio.recipe(TARGET, 2).await?;
     let hold = studio.dir.path().join("rpc.hold");
     fs::write(&hold, b"")?;
-    let queued = studio
-        .tool("render", order(TARGET, &["2/6"]), true)
-        .await?;
+    let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
     tokio::time::timeout(Duration::from_secs(8), async {
         while !studio.dir.path().join("rpc.entered").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1049,9 +1045,7 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
         json!([])
     );
     let studio = studio.reopen()?;
-    let fresh = studio
-        .tool("render", order(TARGET, &["2/6"]), true)
-        .await?;
+    let fresh = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
     assert_ne!(fresh["jobId"], id);
     let (status, _) = studio
         .request(Method::DELETE, &format!("/api/renders/{id}"), None, false)
@@ -1637,9 +1631,7 @@ async fn check_stop_boundary(studio: Studio, native: bool) -> Result {
     .await??;
     // 通过实际 MCP 路由提交工作，模型替身负责 ACP 的停止确认。
     live.token = state.open_seat(&cid, "main", SeatRole::Main)?;
-    let queued = live
-        .tool("render", order(TARGET, &["2/6"]), true)
-        .await?;
+    let queued = live.tool("render", order(TARGET, &["2/6"]), true).await?;
     let id = queued["jobId"].as_str().ok_or("missing job id")?.to_owned();
     if native {
         // 进入这个阶段意味着真实 SolidCraft 已完成初始化、打开归档 STEP。
@@ -2210,7 +2202,7 @@ fn assert_workbook(xlsx: &[u8], png: &[u8], rect: &Value, draft: bool) -> Result
 
 #[tokio::test]
 async fn review_does_not_call_an_unavailable_workbook_current() -> Result {
-    check_current_workbook_archive(Studio::new(None, true)?, "2/6").await
+    check_current_workbook_archive(Studio::new(None)?, "2/6").await
 }
 
 #[tokio::test]
@@ -2224,14 +2216,13 @@ async fn native_workbook_review_recovers_after_restoring_the_archived_excel() ->
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
     );
-    check_current_workbook_archive(Studio::new(Some((&exe, &step)), true)?, "2/4").await
+    check_current_workbook_archive(Studio::new(Some((&exe, &step)))?, "2/4").await
 }
 
 async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
     studio.recipe(TARGET, 2).await?;
     let t = studio.targets(TARGET).await?;
-    let mut manual = engineer_order(SLOT);
-    manual["focus"][0]["occurrence"] = json!(focus);
+    let manual = engineer_order(SLOT, focus);
     let (status, job) = studio
         .request(
             Method::POST,

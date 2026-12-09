@@ -445,7 +445,7 @@ async fn wait_render(http: &Http, id: &str) -> TestResult {
         match job.state {
             RenderJobState::Done { .. } => return Ok(()),
             RenderJobState::Running { .. } => sleep(Duration::from_millis(200)).await,
-            RenderJobState::Failed { reason } => {
+            RenderJobState::Failed { reason, .. } => {
                 return Err(format!("真实出图失败：{reason}").into());
             }
         }
