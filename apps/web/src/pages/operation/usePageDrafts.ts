@@ -11,18 +11,19 @@ export type DraftSource = { projectId: string; refresh: () => void };
 export function usePageDrafts(source: DraftSource | undefined, pageId: string | undefined) {
   const projectId = source?.projectId;
   const refresh = source?.refresh;
-  const [loaded, setLoaded] = useState<{ pageId: string; writes: PageWrite[]; error: string }>();
+  const [loaded, setLoaded] = useState<{ projectId: string; pageId: string; attempt: number; writes: PageWrite[]; error: string }>();
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    setLoaded((prior) => prior?.projectId === projectId && prior?.pageId === pageId ? prior : undefined);
     if (!projectId || !pageId) return;
     const controller = new AbortController();
     pageDrafts(projectId, pageId, controller.signal).then(
       (writes) => {
-        if (!controller.signal.aborted) setLoaded({ pageId, writes, error: "" });
+        if (!controller.signal.aborted) setLoaded({ projectId, pageId, attempt, writes, error: "" });
       },
       (failure: unknown) => {
-        if (!controller.signal.aborted) setLoaded({ pageId, writes: [], error: errorText(failure) });
+        if (!controller.signal.aborted) setLoaded({ projectId, pageId, attempt, writes: [], error: errorText(failure) });
       },
     );
     return () => controller.abort();
@@ -37,7 +38,8 @@ export function usePageDrafts(source: DraftSource | undefined, pageId: string | 
     });
   }, [projectId, pageId, refresh]);
 
-  const current = loaded?.pageId === pageId ? loaded : undefined;
+  const current = loaded?.projectId === projectId && loaded?.pageId === pageId ? loaded : undefined;
   const cells = useMemo(() => draftCells(current?.writes ?? []), [current]);
-  return { cells, error: current?.error ?? "", reload: () => setAttempt((value) => value + 1) };
+  const loading = Boolean(projectId && pageId && current?.attempt !== attempt);
+  return { cells, error: current?.error ?? "", loading, reload: () => setAttempt((value) => value + 1) };
 }

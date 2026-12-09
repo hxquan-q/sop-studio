@@ -24,6 +24,7 @@ import { navigate, routeHref } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
 import { CommentCount, CommentSection, openCount, useCommentDraft } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
+import { DraftLoadStatus } from "./DraftLoadStatus";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
 import { alertClass } from "./form";
 import { ChangeSection, FindingSection, Inspector, inspectorClass, PageSection } from "./Inspector";
@@ -310,7 +311,8 @@ export function OperationPage({ project, library, review, pages, operationId, pa
           <StateBadge state={operation.state} />
           {page && pageDrafts.cells.length > 0 ? <span className="max-w-full shrink-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
             : page && summary && <span className="min-w-0 truncate text-sm text-muted-foreground">{summary}</span>}
-          {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
+          <DraftLoadStatus error={pageDrafts.error} loading={pageDrafts.loading}
+            hasDrafts={pageDrafts.cells.length > 0} retry={pageDrafts.reload} />
           <span className="flex-1" />
           {operationPages.length > 1 ? (
             <Tabs value={page?.id ?? ""} onValueChange={(id) => navigate({ page: "operation", operationId: operation.id, pageId: id })}>
