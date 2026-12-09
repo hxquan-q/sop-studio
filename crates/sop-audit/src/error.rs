@@ -21,6 +21,22 @@ pub enum AuditError {
     CellRef(String),
     #[error("公司库里没有版式 {0}")]
     MissingLayout(String),
+    #[error("当前项目还没有工序页，请先导入资料或建立工序页，再回收 Excel。")]
+    ExcelReturnNoProjectPages,
+    #[error(
+        "没有找到与当前项目匹配的工序工作表。请从当前项目下载工作簿编辑，保留工作表名称，再上传。"
+    )]
+    ExcelReturnNoMatchingSheets,
+}
+
+impl AuditError {
+    pub fn excel_return_code(&self) -> Option<&'static str> {
+        match self {
+            Self::ExcelReturnNoProjectPages => Some("excelReturnNoProjectPages"),
+            Self::ExcelReturnNoMatchingSheets => Some("excelReturnNoMatchingSheets"),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AuditError>;

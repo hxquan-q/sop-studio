@@ -20,6 +20,7 @@ import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
 import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
+import { WorkbookReturnFeedback, returnFailure, type WorkbookReturnState } from "./pages/review/WorkbookReturnFeedback";
 import { FolderDialog } from "./shell/FolderDialog";
 import { ProjectInfoDialog } from "./shell/ProjectInfoDialog";
 import { CanvasFrame, isCanvasRoute, useCanvasNav } from "./shell/CanvasFrame";
@@ -134,6 +135,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [workbookError, setWorkbookError] = useState("");
+  const [returnFeedback, setReturnFeedback] = useState<WorkbookReturnState>();
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
   const active = useRef(false);
@@ -151,6 +153,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   async function generateDraft() {
     setMutation("generate");
     setWorkbookError("");
+    setReturnFeedback(undefined);
     try {
       const revision = await generate(projectId);
       if (!ownsWorkspace()) return;
@@ -178,13 +181,15 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   async function returnWorkbook(file: File) {
     setMutation("return");
     setWorkbookError("");
+    setReturnFeedback({ kind: "reading", fileName: file.name });
     try {
       const revision = await uploadRevision(projectId, file);
       if (!ownsWorkspace()) return;
+      setReturnFeedback(undefined);
       navigate({ page: "review", revision: revision.number });
       refresh();
     } catch (error) {
-      setWorkbookError(`回传 XLSX 失败：${errorText(error)}`);
+      if (ownsWorkspace()) setReturnFeedback(returnFailure(file.name, error));
     } finally {
       setMutation(undefined);
     }
@@ -243,6 +248,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                       {render.job?.state.kind === "running" ? render.job.state.stage : "正在生成工序图…"}
                     </p>}
                     {workbookError && <p role="alert" className="rounded-md bg-destructive-soft px-3 py-2 text-sm wrap-anywhere text-destructive">{workbookError}</p>}
+                    {returnFeedback && <WorkbookReturnFeedback state={returnFeedback} source={latest === undefined ? undefined : {
+                      number: latest, href: revisionUrl(projectId, latest),
+                      stale: review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale") ?? false,
+                    }} />}
                     {outputWarning && outputWarning.revision === viewedRevision && (
                       <p role="status" className="rounded-md bg-warning-soft px-3 py-2 text-sm wrap-anywhere text-warning">
                         修订已生成，未另存至项目文件夹：{outputWarning.reason}
@@ -263,9 +272,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                           event.currentTarget.value = "";
                           if (file && !workLocked) void returnWorkbook(file);
                         }} />
-                      <Button size="sm" variant="outline" disabled={workLocked} onClick={() => revisionInput.current?.click()}>
-                        {mutation === "return" ? <Spinner aria-hidden="true" /> : <Upload data-icon="inline-start" />}
-                        {mutation === "return" ? "正在复审回传…" : "回传 XLSX"}
+                      <Button type="button" size="sm" variant="outline" aria-disabled={workLocked || undefined}
+                        className="aria-disabled:opacity-50" onClick={() => { if (!workLocked) revisionInput.current?.click(); }}>
+                        {mutation === "return" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <Upload data-icon="inline-start" />}
+                        回传 XLSX
                       </Button>
                     </>}
                   </>} />

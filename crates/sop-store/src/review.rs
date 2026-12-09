@@ -433,6 +433,13 @@ impl Store {
         input_digest: Option<&str>,
     ) -> Result<Revision> {
         let mut project = self.project(id)?;
+        let returned = if matches!(origin, RevisionOrigin::ExcelReturn { .. }) {
+            let pages = self.pages(id)?;
+            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes)?;
+            Some((pages, workbook))
+        } else {
+            None
+        };
         let latest = self.latest_revision(id)?;
         let sha = sha256_hex(bytes);
         if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
@@ -446,26 +453,32 @@ impl Store {
             return Ok(l.clone());
         }
         let library = self.library()?;
-        let pages = self.pages(id)?;
+        let (pages, return_book) = match returned {
+            Some((pages, book)) => (pages, Some(book)),
+            None => (self.pages(id)?, None),
+        };
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
-        let audit = if let Some(ingest) = self.review_ingest(id)? {
-            sop_audit::audit_ingested(
-                &library,
-                &project,
-                &pages,
-                &ingest.findings,
-                &audit_bom(&ingest.bom),
-                number,
-                bytes,
-            )?
-        } else {
-            let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        let ingested = self.review_ingest(id)?;
+        let imported = ingested.as_ref().map(|record| record.findings.as_slice());
+        let bom = ingested
+            .as_ref()
+            .map(|record| audit_bom(&record.bom))
+            .unwrap_or_default();
+        let mut audit = match (return_book, imported) {
+            (Some(book), imported) => {
+                book.audit(&library, &project, &pages, imported, &bom, number)?
+            }
+            (None, Some(findings)) => sop_audit::audit_ingested(
+                &library, &project, &pages, findings, &bom, number, bytes,
+            )?,
+            (None, None) => sop_audit::audit(&library, &pages, number, bytes)?,
+        };
+        if imported.is_none() {
             audit.findings.extend(route_findings(&project, &pages));
             if audit.verdict != Verdict::Draft {
                 audit.verdict = sop_audit::verdict(&audit.findings);
             }
-            audit
-        };
+        }
         let diff = match &latest {
             Some(parent) => {
                 let (_, before) = self.revision_bytes(id, parent.number)?;

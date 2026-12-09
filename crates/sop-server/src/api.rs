@@ -50,9 +50,11 @@ pub struct ImportRequest {
 /// 出错时的响应体。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct ErrorBody {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// 新建对话。没给的项用默认值：标题“新对话”、派活模式、设置里的默认模型。
