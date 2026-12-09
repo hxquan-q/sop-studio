@@ -8,6 +8,8 @@
 2. 在受控资料导入的项目中，先用 `draft_operation` 写本工序有依据的分料，再用 `render_targets({pageId})` 读**这页**的 `version`、`slots` 和 `materials`，列表从 `offset` 起整段返回。`stepAvailable: false` 或只有历史成品时，不把实例清单/历史配图当作能重出的 STEP。
 3. 物料的 `occurrences` 是已登记的实例路径；为空而有 `candidateCount` 时，用 `render_targets({pageId, materialSeq})` 查这条物料所在 BOM 行的 STEP 候选。候选的 `basis` 比排名有用：`exactDrawing`（完整图号）和 `controlledAlias`（受控别名）能支持身份；`nameOnly`、`partialDrawing`（图号缺版次）要核实；`contested` 为真说明这个实例也是别的 BOM 行的候选。可靠实例数、本工序分配件数和整机件数须一致。名称相同、图号缺版次、候选排在第一、待核项已回答，均不等于已选中正确实例。比如同一图号的支架在左右两侧各有一件，本工序只装一件：不能因为左件排在第一就画左件。把候选和缺的工艺依据交给工程师；子 Agent 交回主 Agent。工程师答复后仍定不下实例时，不凭猜测填 `focus`：交工程师在工序页指认并出图。
 
+- 单件分料遇到多个可靠实体候选时，先调用 `ask({cadSelection:{pageId, materialSeq}})`。选项由 Studio 按当前归档产生，不填 `question`、`options` 或 `findings`。答复后重读 `render_targets({pageId, materialSeq})`：只用 `cadSelection.occurrence` 里的明确选择，“其他”或“先跳过”不会确认实例。
+
 ## 再选视图和图位
 
 | 操作员的问题 | 视图与图位 |

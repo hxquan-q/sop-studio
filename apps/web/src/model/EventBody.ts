@@ -3,6 +3,7 @@ import type { ActivityStage } from "./ActivityStage";
 import type { Actor } from "./Actor";
 import type { AnswerChoice } from "./AnswerChoice";
 import type { AskOption } from "./AskOption";
+import type { CadSelectionQuestion } from "./CadSelectionQuestion";
 import type { ChatMode } from "./ChatMode";
 import type { JobState } from "./JobState";
 import type { LedgerTask } from "./LedgerTask";
@@ -44,7 +45,11 @@ options: Array<AskOption>,
  * 这个问题要工程师裁定的导入待核项编号；工程师选了选项或另填答复后，
  * 这几项算已处理，“先跳过”不算。
  */
-findings: Array<string>, } | { "kind": "answer", questionId: string, answer: AnswerChoice, } | { "kind": "subAgent", agent: SubAgentInfo, } | { "kind": "write", write: PageWrite, } | { "kind": "conflict", pageId: string, by: Actor, } | { "kind": "steer", message: UserMessage, } | { "kind": "compacted" } | { "kind": "stalled", 
+findings: Array<string>, 
+/**
+ * 由 Studio 从当前归档生成；没有它的普通问答不构成 CAD 选件证据。
+ */
+cadSelection?: CadSelectionQuestion, } | { "kind": "answer", questionId: string, answer: AnswerChoice, } | { "kind": "subAgent", agent: SubAgentInfo, } | { "kind": "write", write: PageWrite, } | { "kind": "conflict", pageId: string, by: Actor, } | { "kind": "steer", message: UserMessage, } | { "kind": "compacted" } | { "kind": "stalled", 
 /**
  * 已经多久没有进展。
  */

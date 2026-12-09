@@ -458,13 +458,14 @@ fn answer_text(
     answer: &AnswerChoice,
 ) -> sop_store::Result<String> {
     let events = s.events(cid, 0)?;
-    let Some((prompt, options)) = events.iter().find_map(|e| match &e.body {
+    let Some((prompt, options, cad_selection, actor)) = events.iter().find_map(|e| match &e.body {
         EventBody::Ask {
             question_id,
             prompt,
             options,
+            cad_selection,
             ..
-        } if question_id == qid => Some((prompt, options)),
+        } if question_id == qid => Some((prompt, options, cad_selection.as_ref(), &e.actor)),
         _ => None,
     }) else {
         return Err(StoreError::NotFound(format!("问题 {qid}")));
@@ -475,8 +476,21 @@ fn answer_text(
     {
         return Err(StoreError::Conflict(format!("问题 {qid} 已经回答过")));
     }
+    if let Some(scope) = cad_selection {
+        if *actor != Actor::Studio {
+            return Err(StoreError::Conflict("不是 Studio 的工序选件问题".into()));
+        }
+        if !crate::mcp::cad_choice::is_latest(&events, qid, scope) {
+            return Err(StoreError::Conflict(
+                "该选件问题已替代，请回答最新的同一工序选件问题".into(),
+            ));
+        }
+    }
     let said = match answer {
         AnswerChoice::Choice { index } => {
+            if let Some(scope) = cad_selection {
+                crate::mcp::cad_choice::validate_scope(s, cid, scope)?;
+            }
             let option = usize::try_from(*index)
                 .ok()
                 .and_then(|i| options.get(i))

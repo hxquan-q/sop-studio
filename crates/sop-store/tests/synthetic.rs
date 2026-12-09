@@ -2042,6 +2042,7 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
                     sources: Vec::new(),
                 }],
                 findings: vec!["bom:3:count".into()],
+                cad_selection: None,
             },
         )?;
         store.append_event(
