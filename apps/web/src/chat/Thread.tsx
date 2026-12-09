@@ -626,6 +626,8 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       <ul className="flex flex-col p-1">
         {rows.map((row) => {
           const op = pageOperation(workspace, row.pageId);
+          const operation = workspace?.project.route.find(({ id }) => id === op.operationId);
+          const operationLabel = operation && [operation.code, operation.name].filter(Boolean).join(" ");
           const sheet = workspace?.pages.find(({ id }) => id === row.pageId)?.sheetName;
           const images = artifacts.filter(({ entry }) => entry.pageId === row.pageId);
           const target = turn.writes.some((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId &&
@@ -655,7 +657,8 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   {images.map((image) => {
                     const { id, projectId, pageId, slot } = image.entry;
                     return image.kind === "current"
-                      ? <PanelPreview key={JSON.stringify([projectId, pageId, id, image.entry.image])} entry={image.entry} />
+                      ? <PanelPreview key={JSON.stringify([projectId, pageId, id, image.entry.image])} entry={image.entry}
+                          project={workspace?.project.name} operation={operationLabel} />
                       : <Badge key={JSON.stringify([projectId, pageId, id])} variant="outline" className="text-muted-foreground">
                           图位 {slot} · 历史配图
                         </Badge>;

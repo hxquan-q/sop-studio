@@ -25,6 +25,7 @@ export function WorkbookArtifacts({ ctx, turn }: { ctx: ThreadContext; turn: Tur
     .sort((a, b) => b.number - a.number);
   if (!entries.length) return null;
   const latest = revisions.reduce((number, item) => Math.max(number, item.number), 0);
+  const project = ctx.ws?.project.name || projectId;
   return (
     <section aria-label="本轮工作簿" className="min-w-0 rounded-lg border bg-card text-sm">
       <div className="flex items-center gap-2 border-b px-3 py-1.5 font-medium">
@@ -36,7 +37,7 @@ export function WorkbookArtifacts({ ctx, turn }: { ctx: ThreadContext; turn: Tur
             <span className="min-w-0 flex-1 font-mono text-xs font-medium">R{number} · XLSX</span>
             <Badge variant={number === latest ? "secondary" : "outline"}>{number === latest ? "最新归档" : "历史归档"}</Badge>
             <Button size="xs" variant="ghost" asChild>
-              <a href={reviewHref(projectId, number)} aria-label={'查看修订 R'+number} onClick={(event) => {
+              <a href={reviewHref(projectId, number)} aria-label={["查看修订 R" + number, project].join(" · ")} onClick={(event) => {
                 if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
                     event.currentTarget.search === window.location.search) {
                   ctx.onOpenChangePage?.(event.currentTarget);
