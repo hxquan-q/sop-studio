@@ -1,3 +1,4 @@
+import { renderJobEvidence } from "./executionStatus";
 import type { UserMessage } from "../model/UserMessage";
 import { describeArtifact } from "./ArtifactCard";
 import type { Workspace } from "./labels";
@@ -122,8 +123,9 @@ export function readDirectory({ state, feedAvailable, stopping, cid, conversatio
             results.push({ id: toolId, messageId: group.key, focusId: toolId, group: "active", title: tool.title, detail: "工具执行中" });
           }
         } else if (block.kind === "job" && active) {
-          const job = state.jobs[block.jobId];
-          if (job?.state.kind === "running") results.push({ ...location, group: "active", title: job.title, detail: "后台作业执行中" });
+          const job = state.jobs[block.jobKey];
+          if (job?.state.kind === "running") results.push({ ...location, group: "active", title: job.title,
+            detail: job.id.startsWith("render-") ? renderJobEvidence(job, available).label : "后台作业执行中" });
         }
       }
     }

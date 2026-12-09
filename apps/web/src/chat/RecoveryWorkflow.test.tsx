@@ -347,3 +347,25 @@ it("顶部等待和正文一致；工具请求和实际执行分开，插话不�
   expect(screen.getByRole("button", { name: "排队发送" })).toBeVisible();
   expect(f.writes()).toHaveLength(0);
 });
+
+it("回放中旧作业号复用时，本轮出图与历史终态各自还原", async () => {
+  const prior = { ...runningJob, title: "旧轮出图" };
+  const current = { ...runningJob, title: "本轮出图" };
+  const f = fixture([start, renderCall, renderReceipt, prior, { ...prior, done: 1, state: { kind: "completed" } }, completedTurn,
+    otherTurn("t2", start), otherTurn("t2", renderCall), otherTurn("t2", renderReceipt), otherTurn("t2", current)]);
+  const previousCard = await screen.findByRole("group", { name: "旧轮出图" });
+  const currentCard = await screen.findByRole("group", { name: "本轮出图" });
+  expect(within(previousCard).getByRole("status")).toHaveTextContent("已完成");
+  expect(within(previousCard).queryByRole("button", { name: "取消旧轮出图" })).not.toBeInTheDocument();
+  expect(within(currentCard).getByRole("status")).toHaveTextContent("已入队，等待结果");
+  expect(within(currentCard).getByRole("button", { name: "取消本轮出图" })).toBeVisible();
+  const [previousTrace, currentTrace] = screen.getAllByRole("group", { name: "工具调用" });
+  expect(within(previousTrace!).getByText("出图完成")).toBeVisible();
+  expect(within(currentTrace!).getByText("已入队，等待结果")).toBeVisible();
+
+  f.emit({ ...prior, state: { kind: "failed", message: "迟到旧回执" } });
+  f.emit(otherTurn("t2", { ...current, state: { kind: "failed", message: "安全错误" } }));
+  expect(await within(currentTrace!).findByText("出图失败")).toBeVisible();
+  expect(within(previousTrace!).getByText("出图完成")).toBeVisible();
+  expect(f.writes()).toHaveLength(0);
+});
