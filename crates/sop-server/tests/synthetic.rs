@@ -3773,15 +3773,11 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
         chat.side.conversation(&chat.cid)?.project_id.as_deref(),
         Some(ID)
     );
-    let image = chat
+    let reason = chat
         .main
-        .rpc(
-            "tools/call",
-            json!({"name": "view_image", "arguments": {"path": "media/a.png"}}),
-        )
+        .blocked("view_image", json!({"path":"media/a.png"}))
         .await?;
-    assert_eq!(image["result"]["content"][0]["type"], "image");
-    assert_eq!(image["result"]["content"][0]["mimeType"], "image/png");
+    assert!(reason.contains("人工核图"), "{reason}");
     Ok(())
 }
 
