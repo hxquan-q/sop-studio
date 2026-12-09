@@ -2,14 +2,14 @@
 //! 全局只开一个模型会话，出图串行；整机首次打开很慢，只有换模型时才重开。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use sop_ingest::SolidCraftStep;
+use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{Finding, Side, ViewPurpose};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -359,23 +359,31 @@ fn run(
     if let Some(reason) = cancelled_reason() {
         return Err(reason);
     }
-    let open = match slot.take() {
-        Some(open) if open.sha256 == work.sha256 && !open.renderer.is_broken() => open,
-        previous => {
-            // 先关掉旧模型再打开新的，整机模型占用内存很大。
-            drop(previous);
-            stage("打开三维模型（首次可能需要 20–40 分钟）");
-            let step = SolidCraftStep::prepare(&work.step).map_err(|e| e.to_string())?;
-            let renderer = Renderer::open(&work.exe, step.as_path(), &work.work_dir)
-                .map_err(|e| e.to_string())?;
-            Session {
-                renderer,
-                sha256: work.sha256.clone(),
-                _step: step,
-            }
+    stage("核对归档 STEP 原件");
+    let reusable = slot
+        .as_ref()
+        .is_some_and(|open| open.sha256 == work.sha256 && !open.renderer.is_broken());
+    let open = if reusable {
+        verify_step(&work.step, &work.sha256)?;
+        slot.as_mut().ok_or("出图会话不可用，请重试")?
+    } else {
+        let step = SolidCraftStep::snapshot(&work.step)
+            .map_err(|_| "无法复制归档 STEP 原件，请核对原件和本地磁盘空间后重试")?;
+        verify_step(step.as_path(), &work.sha256)?;
+        if let Some(reason) = cancelled_reason() {
+            return Err(reason);
         }
+        // 先关掉旧模型再打开新的，整机模型占用内存很大。
+        drop(slot.take());
+        stage("打开三维模型（首次可能需要 20–40 分钟）");
+        let renderer =
+            Renderer::open(&work.exe, step.as_path(), &work.work_dir).map_err(|e| e.to_string())?;
+        slot.insert(Session {
+            renderer,
+            sha256: work.sha256.clone(),
+            _step: step,
+        })
     };
-    let open = slot.insert(open);
 
     let mut findings = Vec::new();
     for request in &work.requests {
@@ -416,6 +424,15 @@ fn run(
         }));
     }
     Ok(findings)
+}
+
+fn verify_step(path: &FsPath, expected: &str) -> Result<(), &'static str> {
+    let actual =
+        file_sha256(path).map_err(|_| "无法读取归档 STEP 原件，请核对文件是否可读后重试")?;
+    if actual != expected {
+        return Err("归档 STEP 原件的摘要与导入记录不一致，请恢复原件后重试");
+    }
+    Ok(())
 }
 
 /// 取消一轮里还没挂到页上的出图。调用方先拿存储锁，和挂图互斥。

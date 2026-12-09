@@ -1585,6 +1585,70 @@ fn confirmed_drafts_become_overrides_and_release_the_sign_gate() -> TestResult {
     Ok(())
 }
 
+fn recover_legacy_orphan(confirm: bool) -> TestResult {
+    let (_dir, mut store) = store()?;
+    let baseline = store.page(ID, "OP2")?;
+    let (cid, tid) = running_turn(&mut store)?;
+    let version = store.versioned_page(ID, "OP2")?.version;
+    let mut edit = step("保留的合成改动");
+    edit.target = FieldRef::Text {
+        section: TextSection::Steps,
+        index: Some(0),
+    };
+    store.write_drafts(ID, "OP2", &tid, &agent(), version, vec![edit])?;
+    store.finish_turn(&tid, TurnOutcome::Stopped)?;
+    // Replay only the old deletion shape on a local fixture; the write itself was persisted.
+    let db = rusqlite::Connection::open(store.root().join("studio.sqlite"))?;
+    db.execute("DELETE FROM events WHERE conversation_id = ?1", [&cid])?;
+    db.execute("DELETE FROM turns WHERE conversation_id = ?1", [&cid])?;
+    db.execute("DELETE FROM conversations WHERE id = ?1", [&cid])?;
+    drop(db);
+    assert!(matches!(store.turn(&tid), Err(StoreError::NotFound(_))));
+    let draft = store.page_drafts(ID, "OP2")?;
+    assert_eq!(draft.len(), 1);
+    assert_eq!(draft[0].turn_id, tid);
+    assert_eq!(store.page(ID, "OP2")?.steps[0], "保留的合成改动");
+
+    let decided = if confirm {
+        store.confirm_page_drafts(ID, "OP2", "合成核对人")?
+    } else {
+        store.revert_page_drafts(ID, "OP2", "合成核对人")?
+    };
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0].turn_id, tid);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    assert!(matches!(
+        store.conversation(&cid),
+        Err(StoreError::NotFound(_))
+    ));
+    let page = store.page(ID, "OP2")?;
+    if confirm {
+        assert!(
+            matches!(&decided[0].state, WriteState::Confirmed { by, .. } if by == "合成核对人")
+        );
+        assert_eq!(page.steps[0], "保留的合成改动");
+        assert!(
+            page.overrides
+                .iter()
+                .any(|entry| entry.basis.reference == "合成核对人")
+        );
+    } else {
+        assert!(matches!(&decided[0].state, WriteState::Reverted { by, .. } if by == "合成核对人"));
+        assert_eq!(page.steps, baseline.steps);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_orphaned_conversation_drafts_can_be_confirmed_in_their_page() -> TestResult {
+    recover_legacy_orphan(true)
+}
+
+#[test]
+fn legacy_orphaned_conversation_drafts_can_be_reverted_in_their_page() -> TestResult {
+    recover_legacy_orphan(false)
+}
+
 #[test]
 fn confirm_all_drafts_and_delete_conversation_work() -> TestResult {
     let (_dir, mut store) = store()?;

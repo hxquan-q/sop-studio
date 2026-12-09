@@ -1,5 +1,5 @@
 import {
-  Brain, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -31,6 +31,7 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
+import { ToolBatch } from "./ToolBatch";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -170,18 +171,14 @@ function BlockView({ block, ctx, live, last, turn }: {
   switch (block.kind) {
     case "thought": {
       const secs = thoughtSeconds(block);
-      const thinking = live && secs === undefined;
+      const processing = live && secs === undefined;
       return (
         <Trace>
-          <TraceCollapsible>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={thinking ? "running" : undefined}>
-                <TraceIcon><Brain /></TraceIcon>
-                <TraceTitle>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</TraceTitle>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent className="text-xs whitespace-pre-wrap">{block.text}</TraceCollapsibleContent>
-          </TraceCollapsible>
+          <TraceLine role={processing ? "status" : undefined} status={processing ? "running" : undefined}>
+            <TraceIcon>{processing ? <LoaderCircle className="motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
+            <TraceTitle>{processing ? "模型处理中" : "模型处理"}</TraceTitle>
+            {secs !== undefined && <TraceDescription>{`${secs} 秒`}</TraceDescription>}
+          </TraceLine>
         </Trace>
       );
     }
@@ -247,20 +244,10 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
         const [first] = segment.calls;
         if (!first) return null;
         if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
-        const running = segment.calls.findLast((c) => toolState(c, live) === "running");
         return (
-          <TraceCollapsible key={first.callId}>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={running ? "running" : undefined}>
-                <TraceIcon>{running ? <LoaderCircle className="animate-spin" /> : <Wrench />}</TraceIcon>
-                <TraceTitle>{running?.title ?? `${first.title} 等`}</TraceTitle>
-                <TraceDescription>{`${segment.calls.length} 个工具`}</TraceDescription>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent>
-              <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
-            </TraceCollapsibleContent>
-          </TraceCollapsible>
+          <ToolBatch key={first.callId} title={first.title} states={segment.calls.map((call) => toolState(call, live))}>
+            <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
+          </ToolBatch>
         );
       })}
     </Trace>
