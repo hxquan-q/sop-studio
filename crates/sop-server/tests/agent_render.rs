@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
 use sop_model::{
-    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, FileRole, JobState, ModelRef, Quantity,
-    ToolOutcome, UserMessage,
+    Actor, AnswerChoice, ChatEvent, ChatMode, DRAFT_LABEL, EventBody, FileRole, JobState, ModelRef,
+    Quantity, ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{FolderCache, SourceFile, Store, scan_folder, sha256_hex};
@@ -38,7 +38,8 @@ const SLOT: usize = 1;
 const PANEL: &str = "Panel_A02_1";
 const INTENT: &str = "核对两处支架的安装位置";
 const PEER_LOG: &str = "SOP_TEST_SOLIDCRAFT_PEER_LOG";
-const PRIVATE_DIAGNOSTIC: &str = "/private/local-project/engine-stderr sentinel-private-token";
+const DIAGNOSTIC_ORIGIN_FIXTURE: &str = "synthetic-geometry-diagnostic-location";
+const DIAGNOSTIC_DETAIL_FIXTURE: &str = "synthetic-geometry-diagnostic-detail";
 const LEGACY_BOM: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/fixtures/legacy-production-bom.xls"
@@ -117,6 +118,7 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     studio.recipe(OTHER, 0).await?;
     let targets = studio.targets(TARGET).await?;
     let rect = expected_slot_rect(&studio, &targets)?;
+    studio.confirm_focus(TARGET, "2/4").await?;
     let queued = studio.tool("render", order(TARGET, &["2/4"]), true).await?;
     let done = studio.finish(&queued["jobId"], 120).await?;
     assert_eq!(done["state"]["kind"], "done", "{done}");
@@ -235,6 +237,7 @@ async fn native_agent_rejects_short_annotated_slot_without_changing_previous_fig
         "{candidates}",
     );
     let other = studio.api(&format!("pages/{OTHER}"), None).await?;
+    studio.confirm_focus(TARGET, selected).await?;
     let order = order(TARGET, &[selected]);
     let queued = studio.tool("render", order.clone(), true).await?;
     assert_eq!(
@@ -404,7 +407,7 @@ fn solidcraft_stdio_peer() -> Result {
                         out,
                         "{}",
                         json!({"jsonrpc":"2.0","id":id,
-                        "error":{"code":-32000,"message":PRIVATE_DIAGNOSTIC}})
+                        "error":{"code":-32000,"message":format!("{DIAGNOSTIC_ORIGIN_FIXTURE} {DIAGNOSTIC_DETAIL_FIXTURE}")}})
                     )?;
                     out.flush()?;
                     continue;
@@ -738,6 +741,45 @@ impl Studio {
         }
     }
 
+    /// 再现测试工程师选择已有 Studio 卡片；实际答复 API 在 native_source_recovery 另验。
+    async fn confirm_focus(&self, page: &str, occurrence: &str) -> Result {
+        let asked = self
+            .tool(
+                "ask",
+                json!({"cadSelection":{"pageId":page,"materialSeq":1}}),
+                true,
+            )
+            .await?;
+        let id = asked["questionId"].as_str().ok_or("工序选件问题")?;
+        let store = Store::open(self.dir.path().join("studio"))?;
+        let index = store
+            .events(&self.conversation, 0)?
+            .into_iter()
+            .find_map(|event| match event.body {
+                EventBody::Ask {
+                    question_id,
+                    cad_selection: Some(scope),
+                    ..
+                } if question_id == id => {
+                    scope.occurrences.iter().position(|path| path == occurrence)
+                }
+                _ => None,
+            })
+            .ok_or("欲确认的实例不在 Studio 卡片里")?;
+        store.append_event(
+            &self.conversation,
+            None,
+            &Actor::Engineer { name: None },
+            EventBody::Answer {
+                question_id: id.to_owned(),
+                answer: AnswerChoice::Choice {
+                    index: u32::try_from(index)?,
+                },
+            },
+        )?;
+        Ok(())
+    }
+
     async fn recipe(&self, page: &str, count: u32) -> Result {
         let materials = if count > 0 {
             json!([{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":count},
@@ -818,6 +860,38 @@ fn order(page: &str, paths: &[&str]) -> Value {
     json!({"pageId":page,"order":{
         "purpose":"localAssembly","focus":focus,"slot":SLOT,"intent":INTENT,"side":"front"
     }})
+}
+
+#[tokio::test]
+async fn split_bom_focus_does_not_call_the_renderer_without_an_engineer_choice() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 1).await?;
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let rejected = studio
+        .tool("render", order(TARGET, &["2/06"]), false)
+        .await?;
+    assert!(
+        rejected
+            .as_str()
+            .is_some_and(|reason| reason.contains("cadSelection"))
+    );
+    let (status, jobs) = studio
+        .request(
+            Method::GET,
+            &format!("/api/renders?projectId={PROJECT}"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&jobs)?, json!([]));
+    assert!(!studio.dir.path().join("rpc.jsonl").exists());
+    assert_eq!(studio.api(&format!("pages/{TARGET}"), None).await?, page);
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -960,6 +1034,7 @@ async fn engineer_renders_beside_a_pending_agent_panel_and_supersedes_it_on_the_
 {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/6").await?;
     let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
     assert_eq!(
         studio.finish(&queued["jobId"], 10).await?["state"]["kind"],
@@ -1001,6 +1076,7 @@ async fn engineer_renders_beside_a_pending_agent_panel_and_supersedes_it_on_the_
 async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/6").await?;
     fs::write(studio.dir.path().join("rpc.reject"), b"")?;
     let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
     let mcp = studio.finish(&queued["jobId"], 10).await?;
@@ -1020,7 +1096,8 @@ async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
         .collect::<Vec<_>>();
     let observed = String::from_utf8_lossy(&content);
     assert!(
-        !observed.contains("private/local-project") && !observed.contains("sentinel-private-token")
+        !observed.contains(DIAGNOSTIC_ORIGIN_FIXTURE)
+            && !observed.contains(DIAGNOSTIC_DETAIL_FIXTURE)
     );
     assert_eq!(
         studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
@@ -1037,6 +1114,7 @@ async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
 async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/6").await?;
     let args = order(TARGET, &["2/6"]);
     let first_page = studio.api(&format!("pages/{TARGET}"), None).await?;
     let shot_path = || -> Result<PathBuf> {
@@ -1108,6 +1186,7 @@ async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
 async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/6").await?;
     let args = order(TARGET, &["2/6"]);
     let page = format!("pages/{TARGET}");
     let before = studio.api(&page, None).await?;
@@ -1153,6 +1232,7 @@ async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
 async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/6").await?;
     let hold = studio.dir.path().join("rpc.hold");
     fs::write(&hold, b"")?;
     let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
@@ -1233,6 +1313,9 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&body).contains("标注一次"));
     let render = async |focus: &[&str]| -> Result<BTreeMap<String, String>> {
+        if let [occurrence] = focus {
+            studio.confirm_focus(TARGET, occurrence).await?;
+        }
         let mut request = order(TARGET, &[]);
         request["order"]["focus"] = json!(
             focus
@@ -1565,6 +1648,7 @@ async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Re
         "不自动分料"
     );
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/5").await?;
     let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
     assert_eq!(
         studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
@@ -1637,7 +1721,13 @@ async fn white_model_fixed_view_isolates_the_chosen_occurrence() -> Result {
     // 白模和固定机位只用于局部图，整机概览在排队前就被拒。
     let mut overview = detail.clone();
     overview["order"]["purpose"] = json!("overview");
-    studio.tool("render", overview, false).await?;
+    studio.confirm_focus(TARGET, "3/6").await?;
+    let rejected = studio.tool("render", overview, false).await?;
+    assert!(
+        rejected
+            .as_str()
+            .is_some_and(|message| message.contains("仅适用于局部图"))
+    );
     assert!(!studio.dir.path().join("rpc.jsonl").exists());
     assert_eq!(
         studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
@@ -1689,6 +1779,7 @@ async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -
     assert_eq!(sop_ingest::file_sha256(&step)?, controlled_hash);
     let studio = Studio::new(Some((&exe, &step)))?;
     studio.recipe(TARGET, 2).await?;
+    studio.confirm_focus(TARGET, "2/5").await?;
     let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
     let mut photos: Vec<Vec<u8>> = Vec::new();
     let presets = [
@@ -1881,7 +1972,11 @@ async fn check_stop_boundary(studio: Studio, native: bool) -> Result {
     .await??;
     // 通过实际 MCP 路由提交工作，模型替身负责 ACP 的停止确认。
     live.token = state.open_seat(&cid, "main", SeatRole::Main)?;
-    let queued = live.tool("render", order(TARGET, &["2/6"]), true).await?;
+    let occurrence = if native { "2/5" } else { "2/6" };
+    live.confirm_focus(TARGET, occurrence).await?;
+    let queued = live
+        .tool("render", order(TARGET, &[occurrence]), true)
+        .await?;
     let id = queued["jobId"].as_str().ok_or("missing job id")?.to_owned();
     if native {
         // 进入这个阶段意味着真实 SolidCraft 已完成初始化、打开归档 STEP。

@@ -377,7 +377,7 @@ pub enum ActivityStage {
     ToolPermissionDenied,
 }
 
-/// 单件工序从同一来料行的多个可靠 STEP 实例中选一个。选项顺序与 Answer 索引一致。
+/// 从同一来料行的多个可靠 STEP 实例中指认出图焦点，不改变工序用量。选项顺序与 Answer 索引一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -387,6 +387,10 @@ pub struct CadSelectionQuestion {
     pub page_id: String,
     pub material_seq: u32,
     pub bom_row: u32,
+    /// 提问时本页的分料件数。省略表示一件，包括早期单件选件问题。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub allocated_count: Option<u32>,
     /// 归档的解析行及原件摘要（已登记时）；历史项目不猜测 BOM 的归档角色。
     pub bom_evidence_sha256: String,
     pub step_sha256: String,

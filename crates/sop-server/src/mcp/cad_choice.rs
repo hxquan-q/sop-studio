@@ -1,6 +1,12 @@
+use std::collections::HashSet;
+
+use serde::Serialize;
+use sop_ingest::BomLine;
+
 use super::{archived_material, ingest, ranked_candidates};
 use sop_model::{
-    Actor, AnswerChoice, AskOption, CadSelectionQuestion, ChatEvent, EventBody, Page, Quantity,
+    Actor, AnswerChoice, AskOption, CadSelectionQuestion, ChatEvent, EventBody, MaterialLine, Page,
+    Quantity,
 };
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
@@ -14,13 +20,37 @@ pub(super) fn scope(
     let Some(material) = page.materials.iter().find(|m| m.seq == material_seq) else {
         return Ok(None);
     };
-    if material.qty_page != (Quantity::Count { value: 1 }) || !material.occurrences.is_empty() {
+    let Quantity::Count { value: count } = material.qty_page else {
+        return Ok(None);
+    };
+    if count == 0 || !material.occurrences.is_empty() {
         return Ok(None);
     }
     let Some(bom_line) = archived_material(record, material) else {
         return Ok(None);
     };
-    let mut occurrences: Vec<_> = ranked_candidates(record, bom_line.row)
+    let occurrences = credible_occurrences(record, bom_line.row);
+    if occurrences.len() < 2 {
+        return Ok(None);
+    }
+    let sha = match store.step_source(project_id) {
+        Ok((_, file)) => file.sha256,
+        Err(StoreError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(selection_scope(
+        project_id,
+        page,
+        record,
+        material,
+        bom_line,
+        sha,
+        occurrences,
+    )?))
+}
+
+fn credible_occurrences(record: &IngestRecord, bom_row: u32) -> Vec<String> {
+    let mut occurrences: Vec<_> = ranked_candidates(record, bom_row)
         .into_iter()
         .filter(|(c, contested)| {
             c.body_count > 0
@@ -33,31 +63,40 @@ pub(super) fn scope(
                     } | sop_ingest::MatchBasis::ControlledAlias { .. }
                 )
         })
-        .map(|(c, _)| c.occurrence_id.clone())
+        .filter_map(|(c, _)| sop_render::canonical_occurrence_path(&c.occurrence_id).ok())
         .collect();
     occurrences.sort_unstable();
     occurrences.dedup();
-    if occurrences.len() < 2 {
-        return Ok(None);
-    }
-    let sha = match store.step_source(project_id) {
-        Ok((_, file)) => file.sha256,
-        Err(StoreError::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
+    occurrences
+}
+
+fn selection_scope(
+    project_id: &str,
+    page: &Page,
+    record: &IngestRecord,
+    material: &MaterialLine,
+    bom_line: &BomLine,
+    step_sha256: String,
+    occurrences: Vec<String>,
+) -> Result<CadSelectionQuestion> {
+    let allocated_count = match material.qty_page {
+        Quantity::Count { value } if value > 1 => Some(value),
+        _ => None,
     };
-    Ok(Some(CadSelectionQuestion {
+    Ok(CadSelectionQuestion {
         project_id: project_id.to_owned(),
         operation_id: page.operation_id.clone(),
         page_id: page.id.clone(),
-        material_seq,
+        material_seq: material.seq,
         bom_row: bom_line.row,
+        allocated_count,
         bom_evidence_sha256: sop_store::sha256_hex(&serde_json::to_vec(&(
             bom_line,
             record.bom_source.as_ref().map(|source| &source.sha256),
         ))?),
-        step_sha256: sha,
+        step_sha256,
         occurrences,
-    }))
+    })
 }
 
 pub(super) fn options(scope: &CadSelectionQuestion) -> Vec<AskOption> {
@@ -146,19 +185,31 @@ pub(crate) fn is_latest(
         .is_some_and(|(id, scope, _)| id == question_id && scope == expected)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ConfirmedOccurrence {
+    question_id: String,
+    occurrence: String,
+}
+
 pub(super) fn confirmed(
     store: &Store,
     cid: &str,
     expected: &CadSelectionQuestion,
-) -> Result<Option<serde_json::Value>> {
-    let events = store.events(cid, 0)?;
-    let Some((question, scope, asked_at)) = latest_question(&events, expected) else {
-        return Ok(None);
-    };
+) -> Result<Option<ConfirmedOccurrence>> {
+    Ok(recorded_choice(&store.events(cid, 0)?, expected)
+        .filter(|_| source_matches(store, expected)))
+}
+
+fn recorded_choice(
+    events: &[ChatEvent],
+    expected: &CadSelectionQuestion,
+) -> Option<ConfirmedOccurrence> {
+    let (question, scope, asked_at) = latest_question(events, expected)?;
     if scope != expected {
-        return Ok(None);
+        return None;
     }
-    let selected = events.iter().find_map(|event| match &event.body {
+    events.iter().find_map(|event| match &event.body {
         EventBody::Answer {
             question_id,
             answer: AnswerChoice::Choice { index },
@@ -166,20 +217,203 @@ pub(super) fn confirmed(
             && question_id == question
             && matches!(event.actor, Actor::Engineer { .. }) =>
         {
-            usize::try_from(*index)
-                .ok()
-                .and_then(|index| scope.occurrences.get(index))
+            let index = usize::try_from(*index).ok()?;
+            Some(ConfirmedOccurrence {
+                question_id: question.to_owned(),
+                occurrence: scope.occurrences.get(index)?.clone(),
+            })
         }
         _ => None,
-    });
-    Ok(selected
-        .filter(|_| source_matches(store, expected))
-        .map(|occurrence| serde_json::json!({"questionId":question,"occurrence":occurrence})))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderedMaterial {
+    scope: CadSelectionQuestion,
+    registered: Vec<String>,
+    confirmed: Option<ConfirmedOccurrence>,
+}
+
+/// 队列与挂图使用同一个检查，不能用图位或焦点的变化掩盖过期依据。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenderSelectionProof(Vec<RenderedMaterial>);
+
+impl RenderSelectionProof {
+    pub(crate) fn needs_publish_digest(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|row| row.confirmed.is_none())
+    }
+
+    pub(crate) fn sources(&self) -> impl Iterator<Item = sop_model::Source> + '_ {
+        self.0.iter().filter_map(|row| {
+            row.confirmed.as_ref().map(|choice| sop_model::Source {
+                kind: sop_model::SourceKind::Engineer,
+                reference: format!("工序选件 {}：{}", choice.question_id, choice.occurrence),
+                note: Some(format!("归档 BOM 第 {} 行", row.scope.bom_row)),
+            })
+        })
+    }
+}
+
+pub(crate) fn check_render(
+    store: &Store,
+    cid: &str,
+    project_id: &str,
+    page: &Page,
+    step_sha256: &str,
+    focus: &[sop_render::FocusTarget],
+    hidden: &[String],
+) -> Result<RenderSelectionProof> {
+    if store.conversation(cid)?.project_id.as_deref() != Some(project_id) {
+        return Err(StoreError::Conflict(
+            "对话已不在这个项目，请重新核对工序".into(),
+        ));
+    }
+    if focus.is_empty() {
+        return Ok(RenderSelectionProof::default());
+    }
+    let Some(record) = ingest(store, project_id)? else {
+        return Ok(RenderSelectionProof::default());
+    };
+    let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
+    let mut allowed = HashSet::new();
+    let mut ambiguous = Vec::new();
+    for material in &page.materials {
+        let mut registered: Vec<_> = material
+            .occurrences
+            .iter()
+            .filter_map(|path| sop_render::canonical_occurrence_path(path).ok())
+            .collect();
+        registered.sort_unstable();
+        registered.dedup();
+        allowed.extend(registered.iter().cloned());
+        let Some(line) = archived_material(&record, material) else {
+            continue;
+        };
+        let occurrences = credible_occurrences(&record, line.row);
+        allowed.extend(occurrences.iter().cloned());
+        let Quantity::Count { value: count } = material.qty_page else {
+            continue;
+        };
+        if count > 0 && occurrences.len() > 1 {
+            let scope = selection_scope(
+                project_id,
+                page,
+                &record,
+                material,
+                line,
+                step_sha256.to_owned(),
+                occurrences,
+            )?;
+            ambiguous.push(RenderedMaterial {
+                scope,
+                registered,
+                confirmed: None,
+            });
+        }
+    }
+    if ambiguous.is_empty() {
+        return Ok(RenderSelectionProof::default());
+    }
+    if targets.iter().any(|&target| !allowed.contains(target)) {
+        return Err(StoreError::Invalid(
+            "焦点不在本工序已登记或归档 BOM 的可靠 STEP 实例中；参照件用 context，其他焦点请工程师在工序页指认".into(),
+        ));
+    }
+    let mut events = None;
+    for row in &mut ambiguous {
+        let selected: Vec<_> = row
+            .scope
+            .occurrences
+            .iter()
+            .filter(|path| targets.contains(path.as_str()))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        if selected.iter().any(|path| {
+            hidden.iter().any(|hide| {
+                path.as_str() == hide
+                    || path
+                        .strip_prefix(hide.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        }) {
+            return Err(StoreError::Invalid(
+                "选中的焦点不能用 hidden 隐藏，也不能隐藏其上级装配".into(),
+            ));
+        }
+        let count = row.scope.allocated_count.unwrap_or(1) as usize;
+        if resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count) {
+            continue;
+        }
+        if !row.registered.is_empty() || selected.len() != 1 {
+            return Err(StoreError::Invalid(
+                "这张图的实例组合未确定；请工程师在工序页明确指认后出图，不能按候选顺序选取部分实体".into(),
+            ));
+        }
+        if events.is_none() {
+            events = Some(store.events(cid, 0)?);
+        }
+        let choice = events
+            .as_deref()
+            .and_then(|events| recorded_choice(events, &row.scope))
+            .filter(|choice| choice.occurrence.as_str() == selected[0].as_str());
+        if choice.is_none() {
+            return Err(StoreError::Invalid(format!(
+                "工序物料第 {} 项有多个可靠实例；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
+                row.scope.material_seq,
+            )));
+        }
+        row.confirmed = choice;
+    }
+    if let Some(row) = ambiguous.iter().find(|row| row.confirmed.is_some())
+        && !source_matches(store, &row.scope)
+    {
+        return Err(StoreError::Conflict(
+            "归档 STEP 与指认依据不一致，请恢复原件后核对选件".into(),
+        ));
+    }
+    ambiguous.sort_unstable_by_key(|row| row.scope.material_seq);
+    Ok(RenderSelectionProof(ambiguous))
+}
+
+fn resolved_without_choice(
+    possibilities: &[String],
+    registered: &[String],
+    selected: &[&String],
+    count: usize,
+) -> bool {
+    if !registered.is_empty() {
+        return selected.len() <= count && selected.iter().all(|path| registered.contains(path));
+    }
+    selected.len() == possibilities.len() && count == possibilities.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_allocated_is_not_the_same_as_focusing_on_all_instances() {
+        let a = "2/4".to_owned();
+        let b = "2/5".to_owned();
+        let candidates = [a.clone(), b.clone()];
+        assert!(resolved_without_choice(&candidates, &[], &[&a, &b], 2));
+        assert!(!resolved_without_choice(&candidates, &[], &[&a], 2));
+        assert!(!resolved_without_choice(&candidates, &[], &[&a, &b], 1));
+        assert!(resolved_without_choice(
+            &candidates,
+            std::slice::from_ref(&b),
+            &[&b],
+            1
+        ));
+        assert!(!resolved_without_choice(
+            &candidates,
+            std::slice::from_ref(&b),
+            &[&a],
+            2
+        ));
+    }
 
     #[test]
     fn a_newer_scoped_question_supersedes_only_its_own_page_and_material() {
@@ -189,6 +423,7 @@ mod tests {
             page_id: "a".into(),
             material_seq: 1,
             bom_row: 2,
+            allocated_count: None,
             bom_evidence_sha256: "original-bom".into(),
             step_sha256: "original-step".into(),
             occurrences: vec!["2/4".into(), "2/5".into()],
