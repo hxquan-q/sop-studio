@@ -1,5 +1,5 @@
 import { FolderOpen, RotateCcw, Upload } from "lucide-react";
-import { useCallback, useRef, useState, type DragEvent } from "react";
+import { useCallback, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { WorkbenchSection, WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -8,8 +8,11 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { FolderState } from "../model/FolderState";
+import type { Project } from "../model/Project";
+import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { FolderView } from "../shell/useFolder";
 import { SourceInventory } from "./SourceInventory";
+import { SourceReferenceReview, type ReferencePanelMode } from "./SourceReferenceReview";
 import { SourceUploadQueue } from "./SourceUploadQueue";
 
 function FolderStatus({ state }: { state: FolderState }) {
@@ -23,11 +26,14 @@ function FolderStatus({ state }: { state: FolderState }) {
   return <WorkbenchStatus tone={state.truncated ? "warning" : "neutral"}>等待导入</WorkbenchStatus>;
 }
 
-function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolean }) {
+function FolderFeedback({ folder, locked, managedFailure }: {
+  folder: FolderView; locked: boolean; managedFailure?: boolean;
+}) {
   const state = folder.state;
   const status = state?.import;
   const available = state && !state.missing;
-  if (!folder.error && !folder.actionError && !folder.scanning && status?.kind !== "failed" &&
+  const failed = status?.kind === "failed" && !managedFailure;
+  if (!folder.error && !folder.actionError && !folder.scanning && !failed &&
     !(available && (state.truncated || status?.kind === "running" ||
         (folder.busy && !folder.intake.pending) || (status?.kind === "imported" && status.changed.length > 0)))) return null;
   return (
@@ -47,7 +53,7 @@ function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolea
         {available && status?.kind === "running" && (
           <p role="status" className="flex items-center gap-2 text-primary"><Spinner aria-hidden="true" />{status.stage}</p>
         )}
-        {available && status?.kind === "failed" && <div className="flex flex-wrap items-center justify-between gap-2">
+        {available && failed && <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="alert" className="min-w-0 wrap-anywhere text-destructive">{status.reason}</p>
           <Button size="sm" variant="outline" disabled={locked} onClick={folder.importNow}>
             <RotateCcw data-icon="inline-start" />重新导入
@@ -64,8 +70,8 @@ function FolderFeedback({ folder, locked }: { folder: FolderView; locked: boolea
   );
 }
 
-export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
-  folder?: FolderView; archived: boolean; onRelocate: () => void; disabled: boolean;
+export function SourceWorkbench({ folder, project, archived, referenceDecision, onRelocate, disabled }: {
+  folder?: FolderView; project?: Pick<Project, "id" | "folder">; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -73,6 +79,8 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
   const [dragging, setDragging] = useState(false);
   const state = folder?.state;
   const available = Boolean(state && !state.missing);
+  const reviewScope = state && project?.folder && state.projectId === project.id && state.folder === project.folder
+    ? project.id : undefined;
   const locked = disabled || !available || Boolean(folder?.busy || folder?.scanning) || state?.import.kind === "running";
 
   function dragOver(event: DragEvent<HTMLElement>) {
@@ -91,11 +99,12 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
     if (!locked) folder?.intake.add([...event.dataTransfer.files]);
   }
 
-  return (
-    <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
-      className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
+  function section(mode: ReferencePanelMode = "idle", reference?: ReactNode) {
+    return (
       <WorkbenchSection title="受控原件" className="overflow-hidden" bodyClassName="-mx-4 -mb-4"
-        meta={state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
+        meta={mode === "review" ? <WorkbenchStatus tone="warning">待核对原件</WorkbenchStatus>
+          : mode === "unavailable" ? <WorkbenchStatus tone="warning">核对状态未确认</WorkbenchStatus>
+            : state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
         actions={available && folder ? (
           <>
             <Tooltip>
@@ -129,15 +138,28 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
           </div>
         )}
         {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹" />}
+        {reference}
         {available && state && folder ? (
-          <SourceInventory state={state} folder={folder} locked={locked} beforeFiles={
+          <SourceInventory state={state} folder={folder} locked={locked} referenceDecision={referenceDecision} beforeFiles={
             <>
-              <FolderFeedback folder={folder} locked={locked} />
+              <FolderFeedback folder={folder} locked={locked} managedFailure={mode !== "idle"} />
               <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker} />
             </>
           } />
         ) : folder ? <FolderFeedback folder={folder} locked={locked} /> : null}
       </WorkbenchSection>
+    );
+  }
+
+  return (
+    <div onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
+      className={cn(dragging && !locked && "rounded-lg outline-2 outline-primary")}>
+      {project?.folder && folder ? (
+        <SourceReferenceReview key={JSON.stringify([project.id, project.folder])}
+          projectId={project.id}
+          snapshot={reviewScope && available && state?.import.kind === "failed" && !state.truncated && !folder.error ? state : undefined}
+          locked={locked} approve={folder.omitReference} reScan={folder.reload} renderPanel={section} />
+      ) : section()}
     </div>
   );
 }

@@ -140,6 +140,10 @@ impl AppState {
             )
             .route("/projects/{id}/folder/roles", put(folders::roles))
             .route("/projects/{id}/folder/import", post(folders::import))
+            .route(
+                "/projects/{id}/folder/reference-review",
+                get(folders::reference_review).post(folders::omit_reference),
+            )
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/pages", get(pages))
             .route("/projects/{id}/pages/{page}", get(page))

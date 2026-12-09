@@ -69,7 +69,7 @@ pub struct ImportPlan {
     /// 几何原件是 STEP；否则是实例清单。
     pub step: bool,
     /// 文件夹里恰好一份成品 SOP 时是它，用来认版式。
-    pub sop: Option<PathBuf>,
+    pub sop: Option<PlanFile>,
     pub stamp: Stamp,
 }
 
@@ -470,14 +470,16 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
                 rel: f.path.clone(),
                 path: root.join(&f.path),
             };
+            let sop = (sops.len() == 1).then(|| sops[0]);
             ScanOutcome::Ready(ImportPlan {
                 route: file(route),
                 bom: file(bom),
                 geometry: file(geometry),
                 step: !steps.is_empty(),
-                sop: (sops.len() == 1).then(|| root.join(&sops[0].path)),
-                stamp: [route, bom, geometry]
-                    .iter()
+                sop: sop.map(file),
+                stamp: [*route, *bom, *geometry]
+                    .into_iter()
+                    .chain(sop)
                     .map(|f| (f.path.clone(), f.size, f.modified.clone()))
                     .collect(),
             })

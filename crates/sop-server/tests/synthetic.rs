@@ -916,6 +916,11 @@ async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult
     fs::write(folder.join("成品.xlsx"), &bytes)?;
     let (second, state) = open_and_import(&app, &folder).await?;
     assert_eq!(state["import"]["kind"], "imported", "{state}");
+    let receipt = send(&app, get(&format!("/api/projects/{second}/ingest"))?)
+        .await?
+        .json()?;
+    assert_eq!(receipt["referenceAssessment"]["comparison"], "unknown");
+    assert_eq!(receipt["referenceAssessment"]["decision"], "layoutOnly");
     assert_eq!(layout_of(pages(second).await?), "from-sop");
 
     // 没有成品 SOP、公司库有好几个版式时用内置版式，不再要求选择。
@@ -923,6 +928,172 @@ async fn folder_import_takes_the_layout_the_finished_sop_matches() -> TestResult
     assert_eq!(state["import"]["kind"], "imported", "{state}");
     assert_eq!(layout_of(pages(third).await?), BUILTIN);
     assert_eq!(side.library()?.layouts.len(), 2, "内置版式不重复写入");
+    Ok(())
+}
+
+fn declare_variant(
+    bytes: &[u8],
+    variant: &str,
+    has_cover: bool,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut pkg = sop_writer::Package::from_bytes(bytes)?;
+    let sheet = if has_cover {
+        "sheet1.xml"
+    } else {
+        let book = "xl/workbook.xml";
+        let rels = "xl/_rels/workbook.xml.rels";
+        pkg.set(
+            book,
+            pkg.text(book)?
+                .replace(
+                    "</sheets>",
+                    r#"<sheet name="封面" sheetId="2" r:id="rId2"/></sheets>"#,
+                )
+                .into_bytes(),
+        );
+        pkg.set(
+            rels,
+            pkg.text(rels)?.replace("</Relationships>", r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#).into_bytes(),
+        );
+        "sheet2.xml"
+    };
+    pkg.set(
+        format!("xl/worksheets/{sheet}"),
+        format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="inlineStr"><is><t>修订号</t></is></c><c r="B1" t="inlineStr"><is><t>R01</t></is></c></row>
+        <row r="3"><c r="A3" t="inlineStr"><is><t>工艺变体</t></is></c><c r="B3" t="inlineStr"><is><t>{variant}</t></is></c></row>
+        </sheetData></worksheet>"#).into_bytes(),
+    );
+    Ok(pkg.to_bytes()?)
+}
+
+#[tokio::test]
+async fn different_workbook_variants_need_explicit_reference_omission() -> TestResult {
+    let dir = TempDir::new()?;
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let folder = stocked(dir.path(), "mismatched-declarations")?;
+    fs::write(
+        folder.join("bom.xlsx"),
+        declare_variant(&bom_xlsx()?, "表面处理甲", false)?,
+    )?;
+    let reference = folder.join("reference.xlsx");
+    let suggested_sop = finished::book()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let draft = store.create_layout_draft("参考.xlsx", &suggested_sop)?;
+    let mut layout = draft.layout;
+    finished::assign(&mut layout);
+    layout.id = "from-reference".into();
+    store.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: draft.sheet,
+            layout,
+            checkboxes: finished::checkboxes(),
+        },
+    )?;
+    store.commit_layout_draft(&draft.id, "测试工程师")?;
+    assert_eq!(store.library()?.layouts.len(), 1);
+    fs::write(
+        &reference,
+        declare_variant(&suggested_sop, "表面处理乙", true)?,
+    )?;
+    let (id, state) = open_and_import(&app, &folder).await?;
+    assert_eq!(state["import"]["kind"], "failed", "{state}");
+    let review_uri = format!("/api/projects/{id}/folder/reference-review");
+    let review_reply = send(&app, get(&review_uri)?).await?;
+    assert_eq!(review_reply.status, StatusCode::OK);
+    let review = review_reply.json()?;
+    assert_eq!(review["bom"]["declarations"]["revision"]["value"], "R01");
+    assert_eq!(
+        review["reference"]["declarations"]["revision"]["value"],
+        "R01"
+    );
+    assert_eq!(
+        review["reference"]["declarations"]["processVariant"]["cell"],
+        "B3"
+    );
+    assert_eq!(review["comparison"], "different");
+    assert!(!String::from_utf8_lossy(&review_reply.body).contains(folder.to_str().ok_or("dir")?));
+    let approval_for = |review: &Value| {
+        json!({
+            "jobId":review["jobId"], "reviewId":review["reviewId"],
+            "bomSha256":review["bom"]["sha256"], "referenceSha256":review["reference"]["sha256"]
+        })
+    };
+    let approve = approval_for(&review);
+    let pages = format!("/api/projects/{id}/pages");
+    assert_eq!(send(&app, get(&pages)?).await?.json()?, json!([]));
+    let wrong = "/api/projects/not-this-project/folder/reference-review";
+    assert_eq!(
+        send(&app, post_json(wrong, &approve)?).await?.status,
+        StatusCode::CONFLICT
+    );
+
+    drop(app);
+    let app = router(Store::open(dir.path().join("data"))?, None, None)?;
+    let (_, reopened) = open_and_import(&app, &folder).await?;
+    assert_eq!(reopened["import"]["kind"], "failed");
+    let review = send(&app, get(&review_uri)?).await?.json()?;
+    assert_eq!(review["jobId"], approve["jobId"]);
+    assert_ne!(review["reviewId"], approve["reviewId"]);
+    assert_eq!(
+        send(&app, post_json(&review_uri, &approve)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    let approve = approval_for(&review);
+
+    // 即使新原件也写了不同声明，旧确认也不能跳过重新核对。
+    fs::write(
+        &reference,
+        declare_variant(&suggested_sop, "表面处理丙", true)?,
+    )?;
+    let stale = send(&app, post_json(&review_uri, &approve)?).await?;
+    assert_eq!(stale.status, StatusCode::OK);
+    let stale_id = stale.json()?["import"]["jobId"]
+        .as_str()
+        .ok_or("job id")?
+        .to_owned();
+    for _ in 0..100 {
+        let stale_job = send(&app, get(&format!("/api/imports/{stale_id}"))?)
+            .await?
+            .json()?;
+        if stale_job["state"]["kind"] != "running" {
+            assert_eq!(stale_job["state"]["kind"], "failed");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(send(&app, get(&pages)?).await?.json()?, json!([]));
+    let review = send(&app, get(&review_uri)?).await?.json()?;
+    assert_ne!(review["jobId"], approve["jobId"]);
+    assert_ne!(review["reference"]["sha256"], approve["referenceSha256"]);
+    assert_eq!(
+        send(&app, post_json(&review_uri, &approve)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    let approve = approval_for(&review);
+    assert_eq!(
+        send(&app, post_json(&review_uri, &approve)?).await?.status,
+        StatusCode::OK
+    );
+    let (_, state) = open_and_import(&app, &folder).await?;
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    let record = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        record["referenceAssessment"]["decision"],
+        "omittedByEngineer"
+    );
+    assert_eq!(
+        record["referenceAssessment"]["reference"]["sha256"],
+        approve["referenceSha256"]
+    );
+    assert_eq!(record["sources"].as_array().ok_or("sources")?.len(), 4);
+    let pages = send(&app, get(&pages)?).await?.json()?;
+    let pages = pages.as_array().ok_or("pages")?;
+    assert!(!pages.is_empty());
+    assert!(pages.iter().all(|p| p["layoutId"] == "a3-landscape"));
     Ok(())
 }
 

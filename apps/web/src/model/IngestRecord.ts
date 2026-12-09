@@ -3,6 +3,7 @@ import type { BomLine } from "./BomLine";
 import type { Finding } from "./Finding";
 import type { MatchReport } from "./MatchReport";
 import type { OperationAllocation } from "./OperationAllocation";
+import type { ReferenceAssessment } from "./ReferenceAssessment";
 import type { StoredFile } from "./StoredFile";
 
 /**
@@ -16,4 +17,4 @@ sources: Array<StoredFile>, bom: Array<BomLine>, matches: MatchReport,
 /**
  * 已确认的工序分料；导入时为空。
  */
-allocations: Array<OperationAllocation>, findings: Array<Finding>, };
+allocations: Array<OperationAllocation>, findings: Array<Finding>, referenceAssessment?: ReferenceAssessment, };

@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { Comment } from "../model/Comment";
 import type { Page } from "../model/Page";
+import type { ReferenceImportDecision } from "../model/ReferenceImportDecision";
 import type { Project } from "../model/Project";
 import type { View } from "../model/View";
 import { StateBadge, stateIcons, stateSummary } from "../components/StateBadge";
@@ -115,7 +116,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   pages: Page[];
   assetUrl?: (path: string) => string;
   comments?: Comment[];
-  sources?: { folder?: FolderView; archived: boolean; onRelocate: () => void; disabled: boolean };
+  sources?: { folder?: FolderView; archived: boolean; referenceDecision?: ReferenceImportDecision; onRelocate: () => void; disabled: boolean };
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [query, setQuery] = useState("");
@@ -141,7 +142,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
         actions={activeRoute && <Button asChild size="sm">
           <a href={routeHref({ page: "operation" })}>进入工序 <ArrowRight data-icon="inline-end" /></a>
         </Button>} />
-      {sources && <SourceWorkbench {...sources} />}
+      {sources && <SourceWorkbench {...sources} project={project} />}
       <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2">
         <TabsList variant="line" aria-label="项目内容" className="max-w-full">
           <TabsTrigger value="route">工艺路线 <span>{project.route.length}</span></TabsTrigger>

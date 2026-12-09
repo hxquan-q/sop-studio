@@ -9,7 +9,8 @@ use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
+    Actor, FolderImport, FolderState, OmitReference, OpenFolder, Project, ProjectPatch,
+    ReferenceReview, RoleAssignment,
 };
 use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan_folder};
 
@@ -57,6 +58,39 @@ pub(crate) async fn import(
     Path(id): Path<String>,
 ) -> ApiResult<Json<FolderState>> {
     folder_state(&state, &id, Trigger::Explicit).await.map(Json)
+}
+
+/// `GET /api/projects/{id}/folder/reference-review`：只向本机工程师送出来源声明。
+pub(crate) async fn reference_review(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ReferenceReview>> {
+    imports::reference_review(&state, &id)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("没有待核对的参考工作簿"))
+}
+
+/// `POST /api/projects/{id}/folder/reference-review`：排除明确核对过的参考文件，另起导入。
+pub(crate) async fn omit_reference(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(approval): Json<OmitReference>,
+) -> ApiResult<Json<FolderState>> {
+    let review = imports::reference_review(&state, &id)
+        .filter(|review| {
+            review.job_id == approval.job_id
+                && review.review_id == approval.review_id
+                && review.assessment.bom.sha256 == approval.bom_sha256
+                && review.assessment.reference.sha256 == approval.reference_sha256
+        })
+        .ok_or_else(reference_changed)?;
+    folder_state_with_review(&state, &id, Trigger::Explicit, Some(review))
+        .await
+        .map(Json)
+}
+
+fn reference_changed() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, imports::STALE_REFERENCE_REVIEW)
 }
 
 /// `PUT /api/projects/{id}/folder/roles`。
@@ -172,6 +206,15 @@ pub(crate) async fn folder_state(
     id: &str,
     trigger: Trigger,
 ) -> ApiResult<FolderState> {
+    folder_state_with_review(state, id, trigger, None).await
+}
+
+async fn folder_state_with_review(
+    state: &AppState,
+    id: &str,
+    trigger: Trigger,
+    review: Option<ReferenceReview>,
+) -> ApiResult<FolderState> {
     let explicit = trigger == Trigger::Explicit;
     // 导入可能恰好在取快照和排作业之间完成，这时重读一次。
     for _ in 0..2 {
@@ -211,7 +254,8 @@ pub(crate) async fn folder_state(
             }
             ScanOutcome::Settled(settled) => settled,
             ScanOutcome::Ready(plan) => {
-                match auto_import(state, &project, selection, plan, trigger).await? {
+                match auto_import(state, &project, selection, plan, trigger, review.clone()).await?
+                {
                     Some(import) => import,
                     None => continue,
                 }
@@ -251,6 +295,7 @@ async fn auto_import(
     selection: SourceSelection,
     plan: ImportPlan,
     trigger: Trigger,
+    review: Option<ReferenceReview>,
 ) -> ApiResult<Option<FolderImport>> {
     let explicit = trigger == Trigger::Explicit;
     {
@@ -263,6 +308,9 @@ async fn auto_import(
             let same = !explicit && entry.stamp == plan.stamp && entry.selection == selection;
             match &entry.job.state {
                 ImportState::Running { .. } | ImportState::Done => {
+                    if review.is_some() {
+                        return Err(reference_changed());
+                    }
                     return Ok(job_import(&entry.job.id, &entry.job.state));
                 }
                 ImportState::Failed { .. } | ImportState::Cancelled if same => {
@@ -297,6 +345,7 @@ async fn auto_import(
     } else {
         (None, Some(geometry))
     };
+    let confirmed = review.is_some();
     let new = ImportInputs {
         meta: ProjectMeta {
             id: project.id.clone(),
@@ -314,9 +363,13 @@ async fn auto_import(
         },
         step,
         assembly,
-        sop,
+        sop: sop.map(|file| Upload {
+            name: file.rel,
+            path: file.path,
+        }),
         stamp,
         selection,
+        omit_reference: review,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {
@@ -331,6 +384,7 @@ async fn auto_import(
     .await;
     match started {
         Ok(job) => Ok(job_import(&job.id, &job.state)),
+        Err(e) if confirmed => Err(e),
         // 检查时可能已导入，或工程师刚改了绑定、用途：重读。
         Err(e) if e.status == StatusCode::CONFLICT => Ok(None),
         Err(e) => Ok(Some(FolderImport::Failed { reason: e.message })),
