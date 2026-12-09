@@ -257,13 +257,20 @@ it("选件只链接同工程中的精确续页，从公开实例路径取选项�
   const { rerender } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
   const link = screen.getByRole("link", { name: "查看工序页 010 · 合成装配 · 配料续页" });
   expect(link).toHaveAttribute("href", "/?project=p#/operation/op/extra");
+  expect(screen.getByRole("button", { name: "查看候选位置" })).toBeVisible();
   expect(screen.getByRole("button", { name: "STEP 实例 12/3/5" })).toHaveAttribute("aria-pressed", "false");
   expect(screen.queryByText("泛化选项二")).toBeNull();
   fireEvent.click(link);
   expect(onNavigateReference).toHaveBeenCalledExactlyOnceWith({
     origin: link, projectId: "p", destination: { page: "operation", operationId: "op", pageId: "extra" },
   });
+  for (const lost of [{ feedAvailable: false }, { stopping: true }, { hasCadConflict: () => true },
+    { conversationLoaded: false }, { activeProjectId: "other" }]) {
+    rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, ...lost }} /></MessageScrollerProvider>);
+    expect(screen.queryByRole("button", { name: "查看候选位置" })).toBeNull();
+  }
   const moved = { projectId: "p", project, pages: [{ ...page, operationId: "different" }] };
   rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, ws: moved }} /></MessageScrollerProvider>);
   expect(screen.queryByRole("link", { name: /查看工序页/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "查看候选位置" })).toBeNull();
 });
