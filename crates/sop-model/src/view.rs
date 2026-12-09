@@ -46,8 +46,8 @@ pub enum ViewPurpose {
 )]
 #[ts(export)]
 pub enum ViewSource {
-    /// 由三维模型按配方渲染，可重出。
-    Cad { recipe: CadRecipe },
+    /// 由三维模型按配方渲染，可重出。配方比其余来源大得多，装箱存放；JSON 形状不变。
+    Cad { recipe: Box<CadRecipe> },
     /// 沿用历史文件中的图，缺少重出所需的参数。
     Historical { asset: String, reason: String },
     /// 由图卡模板填值生成，不经过三维模型。
@@ -78,6 +78,12 @@ pub struct CadRecipe {
     pub side: Side,
     /// 已核对过这张图的依据。
     pub verified: Vec<Source>,
+    /// 爆炸图实际用到的位移：单位方向和距离。视图的锚点是移开后的位置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explode: Option<Explode>,
+    /// 剖视图的剖切平面，法向为单位向量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<SectionPlane>,
 }
 
 /// 按装配实例路径选中的零件。
@@ -150,6 +156,31 @@ pub enum Side {
     Back,
     /// 双面工序，正反各出一张。
     Both,
+}
+
+/// 爆炸图：出图前把焦点件沿同一方向临时移开，出图后复原。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct Explode {
+    /// 世界坐标中的移动方向，按单位向量使用。不填时从参照件包围盒中心指向焦点件包围盒中心；
+    /// 以后可填由孔轴、配合轴算出的装配方向。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f64; 3]>,
+    /// 移开的距离，单位毫米。不填时取焦点件中最大的包围盒对角线长。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+}
+
+/// 剖视图的剖切平面，世界坐标，单位毫米。法向一侧的材料不显示。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SectionPlane {
+    /// 平面上的一点。
+    pub origin: [f64; 3],
+    /// 指向被剖掉的一侧。
+    pub normal: [f64; 3],
 }
 
 /// 三维锚点。

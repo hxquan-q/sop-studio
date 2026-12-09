@@ -37,6 +37,8 @@ fn request(side: Side) -> ViewRequest {
             cx: 7_200_000,
             cy: 5_400_000,
         },
+        explode: None,
+        section: None,
     }
 }
 

@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraftStep;
-use sop_model::{Finding, Side, ViewPurpose};
+use sop_model::{Explode, Finding, SectionPlane, Side, ViewPurpose};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
@@ -40,6 +40,10 @@ pub struct ViewOrder {
     /// 这张图要让操作员看清什么，记入视图配方。
     pub intent: String,
     pub side: Side,
+    /// 爆炸图：把焦点件沿装配方向移开后出图，出图后复原。
+    pub explode: Option<Explode>,
+    /// 剖视图：剖开后出图，出图后清除剖切。
+    pub section: Option<SectionPlane>,
 }
 
 /// 一次出图作业。
@@ -264,6 +268,8 @@ pub(crate) async fn queue(
             side,
             intent: order.intent.clone(),
             rect,
+            explode: order.explode,
+            section: order.section,
         })
         .collect();
     for request in &requests {

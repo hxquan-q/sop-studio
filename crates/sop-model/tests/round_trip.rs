@@ -236,7 +236,7 @@ fn views_round_trip() -> TestResult {
             id: "view-cad".into(),
             purpose: ViewPurpose::LocalAssembly,
             source: ViewSource::Cad {
-                recipe: CadRecipe {
+                recipe: Box::new(CadRecipe {
                     selectors: vec![Selector {
                         occurrence_path: "/root/cover".into(),
                         role: SelectorRole::Focus,
@@ -259,7 +259,15 @@ fn views_round_trip() -> TestResult {
                     intent: "盖板四角螺钉位置".into(),
                     side: Side::Both,
                     verified: vec![],
-                },
+                    explode: Some(Explode {
+                        direction: Some([0.0, 0.0, 1.0]),
+                        distance: Some(25.0),
+                    }),
+                    section: Some(SectionPlane {
+                        origin: [0.0, 0.0, 5.0],
+                        normal: [0.0, 0.0, 1.0],
+                    }),
+                }),
             },
             datum_id: Some("datum-mid".into()),
             anchors: vec![Anchor3d {
@@ -299,6 +307,25 @@ fn views_round_trip() -> TestResult {
         value[0]["source"]["recipe"]["selectors"][0]["occurrencePath"],
         "/root/cover"
     );
+    let recipe = &value[0]["source"]["recipe"];
+    assert_eq!(
+        recipe["explode"],
+        json!({ "direction": [0.0, 0.0, 1.0], "distance": 25.0 })
+    );
+    assert_eq!(
+        recipe["section"],
+        json!({ "origin": [0.0, 0.0, 5.0], "normal": [0.0, 0.0, 1.0] })
+    );
+    // 没有爆炸和剖切的旧配方照样能读，两项为空，写出时也不带。
+    let mut plain = recipe.clone();
+    if let Some(fields) = plain.as_object_mut() {
+        fields.remove("explode");
+        fields.remove("section");
+    }
+    let old: CadRecipe = serde_json::from_value(plain)?;
+    assert_eq!((old.explode, old.section), (None, None));
+    let written = serde_json::to_value(&old)?;
+    assert!(written.get("explode").is_none() && written.get("section").is_none());
     assert_eq!(value[1]["source"]["kind"], "historical");
     assert_eq!(value[2]["source"]["kind"], "figureCard");
     Ok(())

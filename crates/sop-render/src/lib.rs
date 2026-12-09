@@ -2,6 +2,7 @@
 //!
 //! 一个 [`Renderer`] 持有一个已打开模型的 SolidCraft 子进程。每次出图临时隔离、隐藏和着色
 //! 相关零件，截图后在同一显示状态下用视线拾取确认标注落在可见表面上，最后恢复模型的显示。
+//! 爆炸图在检查点之后解开刚性组、移开焦点件，剖视图临时剖切；出图后撤回并核对模型已复原。
 
 mod camera;
 mod plan;
@@ -11,7 +12,7 @@ mod session;
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use sop_model::{Callout, Finding, Rect, Side, View, ViewPurpose};
+use sop_model::{Callout, Explode, Finding, Rect, SectionPlane, Side, View, ViewPurpose};
 use thiserror::Error;
 use ts_rs::TS;
 
@@ -48,6 +49,10 @@ pub struct ViewRequest {
     pub intent: String,
     /// 面板在工作表上的位置，单位 EMU。
     pub rect: Rect,
+    /// 出图前把焦点件临时移开。
+    pub explode: Option<Explode>,
+    /// 剖开后出图，锚点只取保留一侧的命中。
+    pub section: Option<SectionPlane>,
 }
 
 /// 出图结果：带配方的视图、图片、排好的标注和需要工程师核对的问题。

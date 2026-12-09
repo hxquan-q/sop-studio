@@ -173,6 +173,13 @@ impl Bounds {
         norm(sub(self.max, self.min))
     }
 
+    pub fn shifted(self, offset: Vec3) -> Self {
+        Self {
+            min: add(self.min, offset),
+            max: add(self.max, offset),
+        }
+    }
+
     pub fn corners(&self) -> [Vec3; 8] {
         std::array::from_fn(|k| {
             std::array::from_fn(|i| {
@@ -218,7 +225,7 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
     ]
 }
 
-fn norm(a: Vec3) -> f64 {
+pub(crate) fn norm(a: Vec3) -> f64 {
     dot(a, a).sqrt()
 }
 

@@ -3,18 +3,19 @@
 pub(crate) mod viewer;
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sop_model::{
-    Anchor3d, CadRecipe, FieldRef, Finding, LengthUnit, Rect, Selector, SelectorRole, Severity,
-    Side, Source, SourceKind, View, ViewPurpose, ViewSource,
+    Anchor3d, CadRecipe, Explode, FieldRef, Finding, LengthUnit, Rect, SectionPlane, Selector,
+    SelectorRole, Severity, Side, Source, SourceKind, View, ViewPurpose, ViewSource,
 };
 
-use crate::camera::{Bounds, Orbit, Vec3, add, dot, scale, sub};
-use crate::plan::{self, Mark};
-use crate::session::Session;
+use crate::camera::{Bounds, Orbit, Vec3, add, dot, norm, scale, sub};
+use crate::plan::{self, Mark, panel_finding};
+use crate::session::{Link, Session};
 use crate::{RenderError, RenderedView, ViewRequest};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -59,9 +60,20 @@ const DIRECTIONS: [[f64; 2]; 8] = [
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// 剖切面上的命中点允许的误差，单位毫米。
+const CUT_TOLERANCE: f64 = 1e-6;
+/// 爆炸图复原后包围盒与原位的允许误差，按对角线长的比例。
+const RESTORE_TOLERANCE: f64 = 1e-6;
+/// 出图自检：算作画面内容的像素低于这个占比，视为空帧或纯色帧。
+const MIN_CONTENT_SHARE: f64 = 0.005;
+/// 与所在行两端像素的色差（三个通道差的和）超过它才算画面内容。
+const CONTENT_DELTA: u32 = 24;
+/// 出图自检：焦点件可见部分低于这个画面占比，提示可能看不清。
+const MIN_FOCUS_SHARE: f64 = 0.002;
+
 /// 持有一个已打开模型的 SolidCraft 子进程。
 pub struct Renderer {
-    session: Session,
+    session: Box<dyn Link>,
     version: String,
     work_dir: PathBuf,
     shots: u64,
@@ -75,25 +87,85 @@ struct Part {
     bounds: Bounds,
 }
 
-/// 出图时对模型显示状态做过的改动，出图后据此恢复。
+/// 出图时对模型和显示状态做过的改动，出图后据此恢复。
 #[derive(Default)]
 struct Changes {
     isolated: bool,
     hidden: Vec<Vec<u64>>,
     colored: Vec<String>,
+    /// 爆炸图移动前存的检查点。
+    checkpoint: Option<u64>,
+    /// 解锁前的刚性组，复原后据此核对锁定状态。
+    locks: Option<Value>,
+    /// 移动前的焦点件，复原后据此核对位置。
+    moved: Vec<Part>,
+    sectioned: bool,
 }
 
 struct Shot {
     orbit: Orbit,
     png: Vec<u8>,
-    /// 每个焦点件第一条落在自身可见表面上的拾取结果。
-    hits: Vec<Option<Hit>>,
+    /// 出图时的焦点件；爆炸图里是移开后的位置。
+    focus: Vec<Part>,
+    sights: Vec<Sight>,
+    /// 实际用到的爆炸位移和剖切平面，记入配方。
+    explode: Option<Explode>,
+    section: Option<SectionPlane>,
+}
+
+/// 一个焦点件的拾取结果。
+#[derive(Clone, Default)]
+struct Sight {
+    /// 第一条落在自身可见表面上的命中。
+    hit: Option<Hit>,
+    /// 第一个可见命中落在自身上的射线数。
+    seen: usize,
 }
 
 #[derive(Clone)]
 struct Hit {
     point: Vec3,
     path: Vec<u64>,
+}
+
+/// 剖切平面，法向为单位向量，指向被剖掉的一侧。
+#[derive(Clone, Copy)]
+struct Cut {
+    origin: Vec3,
+    normal: Vec3,
+}
+
+impl Cut {
+    /// 法向已由 `validate` 确认非零。
+    fn new(plane: &SectionPlane) -> Self {
+        Self {
+            origin: plane.origin,
+            normal: scale(plane.normal, 1.0 / norm(plane.normal)),
+        }
+    }
+
+    fn removes(&self, point: Vec3) -> bool {
+        dot(sub(point, self.origin), self.normal) > CUT_TOLERANCE
+    }
+
+    /// 相机在被剖掉的一侧，才看得到剖面。
+    fn faces(&self, orbit: Orbit) -> bool {
+        dot(orbit.forward(), self.normal) <= 0.0
+    }
+
+    /// 起点在被剖掉的一侧、朝保留一侧走的射线，从剖切面起算：横跨剖切面的零件，
+    /// 剖面也能挡住后面的焦点件。
+    fn clip(&self, origin: Vec3, dir: Vec3) -> Vec3 {
+        let along = dot(dir, self.normal);
+        if along < 0.0 && self.removes(origin) {
+            add(
+                origin,
+                scale(dir, dot(sub(self.origin, origin), self.normal) / along),
+            )
+        } else {
+            origin
+        }
+    }
 }
 
 struct Paths {
@@ -125,7 +197,7 @@ impl Renderer {
             .to_owned();
         session.tool("open", json!({ "path": step_text }), OPEN_TIMEOUT)?;
         Ok(Self {
-            session,
+            session: Box::new(session),
             version,
             work_dir,
             shots: 0,
@@ -141,7 +213,7 @@ impl Renderer {
         self.session.is_broken()
     }
 
-    /// 按要求出一张图。模型的显示状态在返回前恢复；恢复失败时会话标记为中断。
+    /// 按要求出一张图。模型和显示状态在返回前恢复并核对；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
@@ -169,7 +241,7 @@ impl Renderer {
                 return Err(staged.err().unwrap_or(restore));
             }
         };
-        Ok(self.assemble(request, &paths, &focus, size, shot))
+        Ok(self.assemble(request, &paths, size, shot))
     }
 
     fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
@@ -264,6 +336,27 @@ impl Renderer {
         changes.colored.sort();
         changes.colored.dedup();
 
+        // 着色之后再移开焦点件；取景、拾取和标注都按移开后的位置。
+        let explode = request
+            .explode
+            .as_ref()
+            .map(|explode| resolve_explode(explode, focus, context))
+            .transpose()?;
+        let focus = match explode {
+            Some(explode) => self.explode(focus, explode, changes)?,
+            None => focus.to_vec(),
+        };
+        let focus = &focus[..];
+        let cut = request.section.as_ref().map(Cut::new);
+        if let Some(cut) = cut {
+            changes.sectioned = true;
+            self.session.command(
+                "inspect.section",
+                json!({ "plane": { "origin": cut.origin, "normal": cut.normal } }),
+                STEP_TIMEOUT,
+            )?;
+        }
+
         let aspect = f64::from(size[0]) / f64::from(size[1]);
         let fill = if is_detail { FILL_DETAIL } else { FILL_LOCAL };
         let isolated_bounds = if isolate {
@@ -299,6 +392,9 @@ impl Renderer {
         if request.side == Side::Back {
             orbit = orbit.flipped();
         }
+        if cut.is_some_and(|cut| !cut.faces(orbit)) {
+            orbit = orbit.flipped();
+        }
 
         let visible_scope = isolate.then_some(&shown[..]);
         let probe = probe_sample(focus, 6);
@@ -307,14 +403,17 @@ impl Renderer {
         } else {
             focus
         };
-        let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope)?;
-        let mut best_hits = initial_probe.iter().filter(|h| h.is_some()).count();
+        let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope, cut)?;
+        let mut best_hits = initial_probe.iter().filter(|s| s.hit.is_some()).count();
         let mut winning_probe = Some(initial_probe);
         if !probe_slice.is_empty() && best_hits < probe_slice.len() {
-            for candidate in fallback_orbits(orbit, isolated_bounds, aspect, fill) {
+            let candidates = fallback_orbits(orbit, isolated_bounds, aspect, fill)
+                .into_iter()
+                .filter(|candidate| cut.is_none_or(|cut| cut.faces(*candidate)));
+            for candidate in candidates {
                 let candidate_hits =
-                    self.pick(candidate, probe_slice, &paths.hidden, visible_scope)?;
-                let count = candidate_hits.iter().filter(|h| h.is_some()).count();
+                    self.pick(candidate, probe_slice, &paths.hidden, visible_scope, cut)?;
+                let count = candidate_hits.iter().filter(|s| s.hit.is_some()).count();
                 if count > best_hits {
                     orbit = candidate;
                     winning_probe = Some(candidate_hits);
@@ -325,13 +424,131 @@ impl Renderer {
                 }
             }
         }
-        let hits = if probe_slice.len() == focus.len() {
+        let sights = if probe_slice.len() == focus.len() {
             winning_probe.unwrap_or_default()
         } else {
-            self.pick(orbit, focus, &paths.hidden, visible_scope)?
+            self.pick(orbit, focus, &paths.hidden, visible_scope, cut)?
         };
         let png = self.screenshot(orbit, size)?;
-        Ok(Shot { orbit, png, hits })
+        Ok(Shot {
+            orbit,
+            png,
+            focus: focus.to_vec(),
+            sights,
+            explode,
+            section: cut.map(|cut| SectionPlane {
+                origin: cut.origin,
+                normal: cut.normal,
+            }),
+        })
+    }
+
+    /// 存检查点，解开刚性组，再把焦点件沿世界坐标平移，返回移开后重查的焦点件。导入的装配由
+    /// 刚性组整体固定，不解锁时内层实例移动会被拒。检查点之后的改动由 `restore` 一并撤回并核对。
+    fn explode(
+        &mut self,
+        focus: &[Part],
+        explode: Explode,
+        changes: &mut Changes,
+    ) -> Result<Vec<Part>, RenderError> {
+        let offset = offset_of(explode);
+        let checkpoint = self
+            .session
+            .command("edit.checkpoint", json!({}), STEP_TIMEOUT)?
+            .get("checkpoint")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| RenderError::Protocol("edit.checkpoint 没有返回编号".to_owned()))?;
+        changes.checkpoint = Some(checkpoint);
+        changes.moved = focus.to_vec();
+        let locks = self.rigid_groups()?;
+        let components: Vec<Value> = locks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|group| group["component"].clone())
+            .collect();
+        changes.locks = Some(locks);
+        for component in components {
+            self.session.command(
+                "component.unlock",
+                json!({ "component": component }),
+                STEP_TIMEOUT,
+            )?;
+        }
+        let refused = |part: &Part, why: &str| RenderError::Command {
+            name: "occurrence.move".to_owned(),
+            message: format!("焦点件 {} {why}，无法爆炸", join(&part.path)),
+        };
+        for part in movable(focus) {
+            let reply = self.session.command(
+                "occurrence.move",
+                json!({
+                    "occurrence": part.path.last().copied().unwrap_or_default(),
+                    "path": part.path,
+                    "space": "world",
+                    "translate": offset,
+                    "move_grounded": true,
+                }),
+                STEP_TIMEOUT,
+            )?;
+            // 被关节固定的零件，SolidCraft 放回原处并回 `reverted: true`，不报错。
+            if reply.get("reverted").and_then(Value::as_bool) == Some(true) {
+                return Err(refused(part, "被关节固定"));
+            }
+        }
+        // 全部焦点件都核对，包括随上级移动、没有单独移的下级，预期都是原位置加位移。
+        let mut moved = Vec::with_capacity(focus.len());
+        for part in focus {
+            let now = self.part(&part.path)?;
+            if !same_place(now.bounds, part.bounds.shifted(offset)) {
+                return Err(refused(part, "移动后不在预期位置"));
+            }
+            moved.push(now);
+        }
+        Ok(moved)
+    }
+
+    /// 设计里的刚性组，每个导入一行。
+    fn rigid_groups(&mut self) -> Result<Value, RenderError> {
+        self.session
+            .command(
+                "joint.list",
+                json!({ "exclude_rigid_groups": true }),
+                STEP_TIMEOUT,
+            )?
+            .get("rigid_groups")
+            .filter(|groups| groups.is_array())
+            .cloned()
+            .ok_or_else(|| RenderError::Protocol("joint.list 没有返回 rigid_groups".to_owned()))
+    }
+
+    /// 还原爆炸图前的检查点，核对焦点件回到原位、刚性组与解锁前相同。
+    fn undo_explode(&mut self, checkpoint: u64, changes: &Changes) -> Result<(), RenderError> {
+        let reply = self.session.command(
+            "edit.restore_checkpoint",
+            json!({ "checkpoint": checkpoint }),
+            STEP_TIMEOUT,
+        )?;
+        if reply.get("restored").and_then(Value::as_bool) != Some(true) {
+            return Err(RenderError::Restore("爆炸图的检查点没有还原".to_owned()));
+        }
+        for part in &changes.moved {
+            let now = self.part(&part.path)?;
+            if !same_place(now.bounds, part.bounds) {
+                return Err(RenderError::Restore(format!(
+                    "爆炸图移开的实例 {} 没有回到原位",
+                    join(&part.path)
+                )));
+            }
+        }
+        if let Some(locks) = &changes.locks
+            && self.rigid_groups()? != *locks
+        {
+            return Err(RenderError::Restore(
+                "爆炸图复原后刚性组与解锁前不同".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn visibility(&mut self, params: Value) -> Result<(), RenderError> {
@@ -368,14 +585,16 @@ impl Renderer {
         Ok(png)
     }
 
-    /// 沿视线向每个焦点件发一束射线，取第一条落在该零件可见表面上的命中。
+    /// 沿视线向每个焦点件发一束射线，记下第一条落在该零件可见表面上的命中，以及看到它的射线数。
+    /// 有剖切时，射线从剖切面起算，被剖掉一侧的命中不算。
     fn pick(
         &mut self,
         orbit: Orbit,
         focus: &[Part],
         hidden: &[Vec<u64>],
         shown: Option<&[Vec<u64>]>,
-    ) -> Result<Vec<Option<Hit>>, RenderError> {
+        cut: Option<Cut>,
+    ) -> Result<Vec<Sight>, RenderError> {
         if focus.is_empty() {
             return Ok(Vec::new());
         }
@@ -390,16 +609,7 @@ impl Renderer {
         let mut rays = Vec::with_capacity(focus.len() * RAYS_PER_FOCUS);
         for part in focus {
             let center = part.bounds.center();
-            let (half_width, half_height) = part.bounds.corners().iter().fold(
-                (0.0_f64, 0.0_f64),
-                |(width, height), &corner| {
-                    let offset = sub(corner, center);
-                    (
-                        width.max(dot(offset, right).abs()),
-                        height.max(dot(offset, up).abs()),
-                    )
-                },
-            );
+            let (half_width, half_height) = half_extent(part.bounds, right, up);
             let mut targets = vec![center];
             for ring in RING {
                 for [dx, dy] in DIRECTIONS {
@@ -410,9 +620,11 @@ impl Renderer {
                     targets.push(add(center, shift));
                 }
             }
-            rays.extend(targets.into_iter().map(
-                |target| json!({ "origin": sub(target, scale(forward, reach)), "dir": forward }),
-            ));
+            rays.extend(targets.into_iter().map(|target| {
+                let origin = sub(target, scale(forward, reach));
+                let origin = cut.map_or(origin, |cut| cut.clip(origin, forward));
+                json!({ "origin": origin, "dir": forward })
+            }));
         }
         let value = self.session.command(
             "view.pick",
@@ -427,46 +639,53 @@ impl Renderer {
                 RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned())
             })?;
 
-        let mut hits = Vec::with_capacity(focus.len());
+        let mut sights = Vec::with_capacity(focus.len());
         for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
-            let mut found = None;
+            let mut sight = Sight::default();
             for entry in chunk {
-                let first = first_visible(entry, hidden, shown)?;
+                let first = first_visible(entry, hidden, shown, cut)?;
                 if let Some(hit) = first.filter(|hit| hit.path.starts_with(&part.path)) {
-                    found = Some(hit);
-                    break;
+                    sight.seen += 1;
+                    sight.hit.get_or_insert(hit);
                 }
             }
-            hits.push(found);
+            sights.push(sight);
         }
-        Ok(hits)
+        Ok(sights)
     }
 
-    /// 尝试恢复全部改动，返回第一个失败。
+    /// 尝试恢复全部改动，返回第一个失败。先撤剖切和爆炸，再撤显示上的改动。
     fn restore(&mut self, changes: &Changes) -> Result<(), RenderError> {
         let mut results = Vec::new();
+        if changes.sectioned {
+            results.push(
+                self.session
+                    .command("inspect.section", json!({ "clear": true }), STEP_TIMEOUT)
+                    .map(drop),
+            );
+        }
+        if let Some(checkpoint) = changes.checkpoint {
+            results.push(self.undo_explode(checkpoint, changes));
+        }
         if changes.isolated {
-            results.push(self.session.command(
-                "browser.visibility",
-                json!({ "visible": true, "unisolate": true }),
-                STEP_TIMEOUT,
-            ));
+            results.push(self.visibility(json!({ "visible": true, "unisolate": true })));
         }
         if !changes.hidden.is_empty() {
-            results.push(self.session.command(
-                "browser.visibility",
-                json!({ "visible": true, "paths": changes.hidden }),
-                STEP_TIMEOUT,
-            ));
+            results.push(self.visibility(json!({ "visible": true, "paths": changes.hidden })));
         }
         if !changes.colored.is_empty() {
-            results.push(self.session.command(
-                "appearance.assign",
-                json!({ "components": changes.colored, "color": null }),
-                STEP_TIMEOUT,
-            ));
+            results.push(
+                self.session
+                    .command(
+                        "appearance.assign",
+                        json!({ "components": changes.colored, "color": null }),
+                        STEP_TIMEOUT,
+                    )
+                    .map(drop),
+            );
         }
         match results.into_iter().find_map(Result::err) {
+            Some(error @ RenderError::Restore(_)) => Err(error),
             Some(error) => Err(RenderError::Restore(error.to_string())),
             None => Ok(()),
         }
@@ -476,18 +695,22 @@ impl Renderer {
         &self,
         request: &ViewRequest,
         paths: &Paths,
-        focus: &[Part],
         size: [u32; 2],
         shot: Shot,
     ) -> RenderedView {
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
         let mut findings = Vec::new();
-        let mut marks = Vec::with_capacity(focus.len());
-        for (index, (part, target)) in focus.iter().zip(&request.focus).enumerate() {
+        let mut marks = Vec::with_capacity(shot.focus.len());
+        let picked = if shot.explode.is_some() {
+            "爆炸位移后视线拾取命中可见表面"
+        } else {
+            "视线拾取命中可见表面"
+        };
+        for (index, (part, target)) in shot.focus.iter().zip(&request.focus).enumerate() {
             let k = index + 1;
             let id = format!("{}{k}", request.callout_prefix);
-            let hit = shot.hits.get(index).cloned().flatten();
+            let hit = shot.sights.get(index).and_then(|sight| sight.hit.clone());
             let point = hit
                 .as_ref()
                 .map_or_else(|| part.bounds.center(), |hit| hit.point);
@@ -501,7 +724,7 @@ impl Renderer {
                 verified.push(Source {
                     kind: SourceKind::Cad,
                     reference: path,
-                    note: Some(format!("SolidCraft {} 视线拾取命中可见表面", self.version)),
+                    note: Some(format!("SolidCraft {} {picked}", self.version)),
                 });
             } else {
                 findings.push(Finding {
@@ -533,6 +756,7 @@ impl Renderer {
             &marks,
         );
         findings.extend(layout.findings);
+        findings.extend(self_check(request, &shot, size));
 
         let selectors = [
             (&paths.focus, SelectorRole::Focus),
@@ -556,12 +780,16 @@ impl Renderer {
             intent: request.intent.clone(),
             side: request.side,
             verified,
+            explode: shot.explode,
+            section: shot.section,
         };
         RenderedView {
             view: View {
                 id: request.view_id.clone(),
                 purpose: request.purpose,
-                source: ViewSource::Cad { recipe },
+                source: ViewSource::Cad {
+                    recipe: Box::new(recipe),
+                },
                 datum_id: None,
                 anchors,
             },
@@ -580,6 +808,12 @@ impl ViewRequest {
 }
 
 fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
+    // 剖视图的观察方向由剖切面决定，背面和双面都会被悄悄改掉。
+    if request.section.is_some() && request.side != Side::Front {
+        return Err(RenderError::Invalid(
+            "剖视图从剖掉的一侧看，side 只能为 front".to_owned(),
+        ));
+    }
     if request.side == Side::Both {
         return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));
     }
@@ -596,6 +830,32 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
             "一张图最多标注 {} 个焦点件",
             MAX_RAYS / RAYS_PER_FOCUS
         )));
+    }
+    if let Some(explode) = &request.explode {
+        if request.focus.is_empty() {
+            return Err(RenderError::Invalid("爆炸图至少需要一个焦点件".to_owned()));
+        }
+        match explode.direction {
+            Some(direction) if !nonzero(direction) => {
+                return Err(RenderError::Invalid("爆炸方向无效".to_owned()));
+            }
+            None if request.context.is_empty() => {
+                return Err(RenderError::Invalid(
+                    "爆炸图不给方向时需要参照件".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(distance) = explode.distance
+            && (!distance.is_finite() || distance <= 0.0)
+        {
+            return Err(RenderError::Invalid("爆炸距离要大于 0".to_owned()));
+        }
+    }
+    if let Some(section) = &request.section
+        && (!section.origin.iter().all(|v| v.is_finite()) || !nonzero(section.normal))
+    {
+        return Err(RenderError::Invalid("剖切平面无效".to_owned()));
     }
     Ok(Paths {
         focus: parse_all(
@@ -652,11 +912,183 @@ fn display_name(name: &str) -> &str {
     }
 }
 
-/// 一条射线由近到远的命中里，第一个在当前显示状态下可见的。
+fn nonzero(v: Vec3) -> bool {
+    v.iter().all(|x| x.is_finite()) && norm(v) > 1e-9
+}
+
+/// 解析出实际用到的单位方向和距离。方向不给时从参照件包围盒中心指向焦点件包围盒中心，以后可改填
+/// 由孔轴、配合轴算出的装配方向；距离不给时取焦点件中最大的包围盒对角线长。
+fn resolve_explode(
+    explode: &Explode,
+    focus: &[Part],
+    context: &[Part],
+) -> Result<Explode, RenderError> {
+    let union = |parts: &[Part]| parts.iter().map(|part| part.bounds).reduce(Bounds::union);
+    let direction = match (explode.direction, union(focus), union(context)) {
+        (Some(direction), _, _) => direction,
+        (None, Some(focus), Some(context)) => sub(focus.center(), context.center()),
+        _ => {
+            return Err(RenderError::Invalid(
+                "爆炸图不给方向时需要参照件".to_owned(),
+            ));
+        }
+    };
+    if !nonzero(direction) {
+        return Err(RenderError::Invalid(
+            "焦点件与参照件的包围盒中心重合，请给出爆炸方向".to_owned(),
+        ));
+    }
+    let distance = explode.distance.unwrap_or_else(|| {
+        focus
+            .iter()
+            .map(|part| part.bounds.diag())
+            .fold(0.0, f64::max)
+    });
+    Ok(Explode {
+        direction: Some(scale(direction, 1.0 / norm(direction))),
+        distance: Some(distance),
+    })
+}
+
+/// 爆炸图要单独移动的焦点件：同一路径只移一次；焦点件里已有它的上级时不移，上级会带着它走。
+/// 路径按段比较，`2/1` 不是 `2/16` 的上级。
+fn movable(focus: &[Part]) -> Vec<&Part> {
+    let mut roots: Vec<&Part> = Vec::new();
+    for part in focus {
+        let under_another = focus
+            .iter()
+            .any(|other| other.path.len() < part.path.len() && part.path.starts_with(&other.path));
+        if !under_another && !roots.iter().any(|root| root.path == part.path) {
+            roots.push(part);
+        }
+    }
+    roots
+}
+
+/// 解析后的爆炸参数对应的平移量。
+fn offset_of(explode: Explode) -> Vec3 {
+    scale(
+        explode.direction.unwrap_or_default(),
+        explode.distance.unwrap_or_default(),
+    )
+}
+
+fn same_place(a: Bounds, b: Bounds) -> bool {
+    let tolerance = RESTORE_TOLERANCE * (1.0 + b.diag());
+    (0..3).all(|i| {
+        (a.min[i] - b.min[i]).abs() <= tolerance && (a.max[i] - b.max[i]).abs() <= tolerance
+    })
+}
+
+/// 包围盒在画面向右、向上两个方向上投影的半宽和半高。
+fn half_extent(bounds: Bounds, right: Vec3, up: Vec3) -> (f64, f64) {
+    let center = bounds.center();
+    bounds
+        .corners()
+        .iter()
+        .fold((0.0_f64, 0.0_f64), |(width, height), &corner| {
+            let offset = sub(corner, center);
+            (
+                width.max(dot(offset, right).abs()),
+                height.max(dot(offset, up).abs()),
+            )
+        })
+}
+
+/// 出图自检，不阻断出图：截图是不是空帧或纯色帧，焦点件可见部分占画面多少。
+fn self_check(request: &ViewRequest, shot: &Shot, size: [u32; 2]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let blank = match content_share(&shot.png) {
+        Ok(share) => {
+            (share < MIN_CONTENT_SHARE).then_some("截图几乎是纯色，模型可能没有画出来，请核对")
+        }
+        Err(_) => Some("截图无法解码，请核对图片"),
+    };
+    if let Some(message) = blank {
+        findings.push(panel_finding(&request.view_id, "blank", message));
+    }
+    // 整机图里焦点件本来就小；全被挡住时已有逐个焦点件的待核项。
+    if request.purpose != ViewPurpose::Overview && shot.sights.iter().any(|s| s.seen > 0) {
+        let share = focus_share(shot, size);
+        if share < MIN_FOCUS_SHARE {
+            findings.push(panel_finding(
+                &request.view_id,
+                "focus-share",
+                &format!(
+                    "焦点件可见部分约占画面 {:.2}%，可能看不清，请核对取景或加放大图",
+                    share * 100.0
+                ),
+            ));
+        }
+    }
+    findings
+}
+
+/// 截图里算作内容的像素占比：与所在行最左、最右两个像素都有明显色差的像素。背景是纯色
+/// 或上下渐变时，空帧和纯色帧接近 0。
+fn content_share(png: &[u8]) -> Result<f64, png::DecodingError> {
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size().unwrap_or_default()];
+    let info = reader.next_frame(&mut buf)?;
+    let samples = info.color_type.samples();
+    let channels = samples.min(3);
+    let (width, height) = (info.width as usize, info.height as usize);
+    let delta = |a: &[u8], b: &[u8]| -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+            .sum()
+    };
+    let mut content = 0_usize;
+    for row in buf.chunks_exact(info.line_size).take(height) {
+        let pixels: Vec<&[u8]> = row
+            .chunks_exact(samples)
+            .take(width)
+            .map(|pixel| &pixel[..channels])
+            .collect();
+        let (Some(&left), Some(&right)) = (pixels.first(), pixels.last()) else {
+            continue;
+        };
+        content += pixels
+            .iter()
+            .filter(|&&pixel| {
+                delta(pixel, left) > CONTENT_DELTA && delta(pixel, right) > CONTENT_DELTA
+            })
+            .count();
+    }
+    Ok(content as f64 / (width * height).max(1) as f64)
+}
+
+/// 焦点件可见部分占画面的比例：各焦点件投影矩形落在画面内的面积，乘以射线看到它的比例。
+fn focus_share(shot: &Shot, [width, height]: [u32; 2]) -> f64 {
+    let orbit = shot.orbit;
+    let (right, up) = (orbit.right(), orbit.up());
+    let scale = orbit.pixels_per_unit(height);
+    let (w, h) = (f64::from(width), f64::from(height));
+    let visible: f64 = shot
+        .focus
+        .iter()
+        .zip(&shot.sights)
+        .map(|(part, sight)| {
+            let [x, y] = orbit.project(part.bounds.center(), width, height);
+            let (half_width, half_height) = half_extent(part.bounds, right, up);
+            let (dx, dy) = (half_width * scale, half_height * scale);
+            let across = ((x + dx).min(w) - (x - dx).max(0.0)).max(0.0);
+            let down = ((y + dy).min(h) - (y - dy).max(0.0)).max(0.0);
+            across * down * sight.seen as f64 / RAYS_PER_FOCUS as f64
+        })
+        .sum();
+    visible / (w * h)
+}
+
+/// 一条射线由近到远的命中里，第一个在当前显示状态下可见的；被剖掉一侧的命中不算。
 fn first_visible(
     entry: &Value,
     hidden: &[Vec<u64>],
     shown: Option<&[Vec<u64>]>,
+    cut: Option<Cut>,
 ) -> Result<Option<Hit>, RenderError> {
     let items = match entry {
         Value::Null => return Ok(None),
@@ -684,7 +1116,8 @@ fn first_visible(
         let is_hidden = hidden.iter().any(|prefix| path.starts_with(prefix));
         let outside =
             shown.is_some_and(|shown| !shown.iter().any(|prefix| path.starts_with(prefix)));
-        if !is_hidden && !outside {
+        let cut_away = cut.is_some_and(|cut| cut.removes(point));
+        if !is_hidden && !outside && !cut_away {
             return Ok(Some(Hit { point, path }));
         }
     }
@@ -803,11 +1236,18 @@ mod tests {
         ]);
         let hidden = [vec![2, 3]];
         let shown = [vec![2, 6]];
-        let hit = first_visible(&entry, &hidden, Some(&shown))?;
+        let hit = first_visible(&entry, &hidden, Some(&shown), None)?;
         assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 6]));
-        let hit = first_visible(&entry, &hidden, None)?;
+        let hit = first_visible(&entry, &hidden, None, None)?;
         assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 7, 1]));
-        assert!(first_visible(&Value::Null, &hidden, None)?.is_none());
+        assert!(first_visible(&Value::Null, &hidden, None, None)?.is_none());
+        // 剖掉 z > 3 的一侧：z 为 5 的命中不算，取 z 为 1 的。
+        let cut = Cut::new(&SectionPlane {
+            origin: [0.0, 0.0, 3.0],
+            normal: [0.0, 0.0, 2.0],
+        });
+        let hit = first_visible(&entry, &[], None, Some(cut))?;
+        assert_eq!(hit.map(|hit| hit.path), Some(vec![2, 6]));
         Ok(())
     }
 
@@ -828,6 +1268,784 @@ mod tests {
         assert_eq!(sampled.first().map(|part| part.path.clone()), Some(vec![0]));
         assert_eq!(sampled.last().map(|part| part.path.clone()), Some(vec![19]));
         assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
+        Ok(())
+    }
+
+    mod fake {
+        //! 脚本化的假会话：记下调用顺序，按实例路径保存平移量和刚性组状态，检查点可还原。
+
+        use std::collections::HashMap;
+        use std::error::Error;
+        use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+        use super::*;
+
+        pub type TestResult = Result<(), Box<dyn Error>>;
+
+        pub const FOCUS: [u64; 2] = [1, 2];
+        pub const CONTEXT: [u64; 2] = [1, 3];
+        /// 焦点件下面的子实例。
+        pub const CHILD: [u64; 3] = [1, 2, 5];
+
+        #[derive(Default)]
+        pub struct World {
+            pub calls: Vec<String>,
+            pub offsets: HashMap<Vec<u64>, Vec3>,
+            pub moves: Vec<Vec3>,
+            pub locked: bool,
+            pub saved: Option<(HashMap<Vec<u64>, Vec3>, bool)>,
+            pub sectioned: bool,
+            pub rays: Vec<Value>,
+        }
+
+        impl World {
+            pub fn locked() -> Arc<Mutex<Self>> {
+                Arc::new(Mutex::new(Self {
+                    locked: true,
+                    ..Self::default()
+                }))
+            }
+
+            pub fn restored(&self) -> bool {
+                self.locked && self.offsets.values().all(|offset| *offset == [0.0; 3])
+            }
+
+            pub fn index(&self, call: &str) -> Option<usize> {
+                self.calls.iter().position(|c| c == call)
+            }
+        }
+
+        pub fn see(world: &Arc<Mutex<World>>) -> MutexGuard<'_, World> {
+            world.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// 模拟 SolidCraft 不报错却没做到位的回复。
+        #[derive(Default, Clone, Copy)]
+        pub struct Quirks {
+            /// 还原检查点时不撤回移动。
+            pub keep_moves: bool,
+            /// 还原检查点时不恢复刚性组。
+            pub keep_unlocked: bool,
+            /// 还原检查点回 `restored: false`，什么都不撤回。
+            pub refuse_restore: bool,
+            /// 只有清除剖切失败。
+            pub fail_clear: bool,
+            /// 移动时回 `reverted: true`，零件留在原处。
+            pub revert_moves: bool,
+            /// 移动时照常回复，零件却没动。
+            pub stuck: bool,
+        }
+
+        pub struct Fake {
+            pub world: Arc<Mutex<World>>,
+            pub broken: bool,
+            /// 这个命令或工具一律失败。
+            pub fail: Option<&'static str>,
+            pub quirks: Quirks,
+            pub png: Vec<u8>,
+            /// 按射线给出由近到远的命中。
+            pub pick: fn(&Value) -> Value,
+        }
+
+        impl Fake {
+            pub fn new(world: &Arc<Mutex<World>>, png: Vec<u8>, pick: fn(&Value) -> Value) -> Self {
+                Self {
+                    world: Arc::clone(world),
+                    broken: false,
+                    fail: None,
+                    quirks: Quirks::default(),
+                    png,
+                    pick,
+                }
+            }
+
+            pub fn renderer(self, work_dir: &Path) -> Renderer {
+                Renderer {
+                    session: Box::new(self),
+                    version: "test".to_owned(),
+                    work_dir: work_dir.to_path_buf(),
+                    shots: 0,
+                }
+            }
+        }
+
+        fn base(path: &[u64]) -> Bounds {
+            if path == FOCUS {
+                Bounds {
+                    min: [-5.0, -5.0, 0.0],
+                    max: [5.0, 5.0, 10.0],
+                }
+            } else if path == CHILD {
+                Bounds {
+                    min: [-1.0, -1.0, 2.0],
+                    max: [1.0, 1.0, 4.0],
+                }
+            } else {
+                Bounds {
+                    min: [-50.0, -50.0, -20.0],
+                    max: [50.0, 50.0, 0.0],
+                }
+            }
+        }
+
+        fn vec3(value: &Value) -> Vec3 {
+            std::array::from_fn(|i| value[i].as_f64().unwrap_or_default())
+        }
+
+        impl Link for Fake {
+            fn tool(
+                &mut self,
+                name: &str,
+                arguments: Value,
+                _timeout: Duration,
+            ) -> Result<Value, RenderError> {
+                let (id, params) = if name == "call_command" {
+                    let id = arguments["id"].as_str().unwrap_or_default().to_owned();
+                    (id, arguments["params"].clone())
+                } else {
+                    (name.to_owned(), arguments)
+                };
+                let mut world = see(&self.world);
+                world.calls.push(id.clone());
+                let refuse = |message: &str| RenderError::Command {
+                    name: name.to_owned(),
+                    message: message.to_owned(),
+                };
+                if self.fail == Some(id.as_str()) {
+                    return Err(refuse("模拟故障"));
+                }
+                let path: Vec<u64> = params["path"]
+                    .as_array()
+                    .map(|steps| steps.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                Ok(match id.as_str() {
+                    "occurrence.properties" => {
+                        // 移动上级时下面的实例一起平移：累加自身和各级上级的位移。
+                        let offset = world
+                            .offsets
+                            .iter()
+                            .filter(|(moved, _)| path.starts_with(moved))
+                            .fold([0.0; 3], |sum, (_, offset)| add(sum, *offset));
+                        let bounds = base(&path).shifted(offset);
+                        json!({ "name": "件:1", "bodies": [{ "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                    }
+                    "edit.checkpoint" => {
+                        world.saved = Some((world.offsets.clone(), world.locked));
+                        json!({ "checkpoint": 7 })
+                    }
+                    "edit.restore_checkpoint" => {
+                        let quirks = self.quirks;
+                        if quirks.refuse_restore {
+                            return Ok(json!({ "checkpoint": 7, "restored": false }));
+                        }
+                        if let Some((offsets, locked)) = world.saved.clone() {
+                            if !quirks.keep_moves {
+                                world.offsets = offsets;
+                            }
+                            if !quirks.keep_unlocked {
+                                world.locked = locked;
+                            }
+                        }
+                        json!({ "checkpoint": 7, "restored": true })
+                    }
+                    "joint.list" => {
+                        let groups = if world.locked {
+                            json!([{ "id": 9, "name": "装配", "component": 4, "members": 3 }])
+                        } else {
+                            json!([])
+                        };
+                        json!({ "joints": [], "rigid_groups": groups })
+                    }
+                    "component.unlock" => {
+                        world.locked = false;
+                        json!({ "component": 4, "joints": [], "rigid_group": 9 })
+                    }
+                    "occurrence.move" => {
+                        if world.locked && path.len() > 1 {
+                            return Err(refuse("held in 装配 by a rigid group"));
+                        }
+                        let translate = vec3(&params["translate"]);
+                        world.moves.push(translate);
+                        if self.quirks.revert_moves {
+                            return Ok(
+                                json!({ "occurrence": 2, "pending": false, "reverted": true }),
+                            );
+                        }
+                        if !self.quirks.stuck {
+                            let offset = world.offsets.entry(path).or_insert([0.0; 3]);
+                            *offset = add(*offset, translate);
+                        }
+                        json!({ "occurrence": 2, "pending": false })
+                    }
+                    "inspect.section" => {
+                        let clear = params.get("clear").is_some();
+                        if clear && self.quirks.fail_clear {
+                            return Err(refuse("模拟清除失败"));
+                        }
+                        world.sectioned = !clear;
+                        json!({ "planes": [] })
+                    }
+                    "view.pick" => {
+                        let rays = params["rays"].as_array().cloned().unwrap_or_default();
+                        let hits: Vec<Value> = rays.iter().map(self.pick).collect();
+                        world.rays = rays;
+                        json!({ "frame": "rays", "hits": hits })
+                    }
+                    "screenshot" => {
+                        let target = params["path"].as_str().unwrap_or_default();
+                        fs::write(target, &self.png)?;
+                        json!({ "renderer": "cpu" })
+                    }
+                    _ => json!({}),
+                })
+            }
+
+            fn is_broken(&self) -> bool {
+                self.broken
+            }
+
+            fn mark_broken(&mut self) {
+                self.broken = true;
+            }
+        }
+
+        /// 每条射线都先碰到焦点件。
+        pub fn focus_first(_ray: &Value) -> Value {
+            json!([{ "point": [0.0, 0.0, 5.0], "occurrence": FOCUS }])
+        }
+
+        /// 每条射线都先碰到焦点件下面的子实例，算作上下两级各自的命中。
+        pub fn child_first(_ray: &Value) -> Value {
+            json!([{ "point": [0.0, 0.0, 4.0], "occurrence": CHILD }])
+        }
+
+        /// 参照件在 z 为 8 处挡在焦点件前面，焦点件在 z 为 2 处。
+        pub fn context_in_front(_ray: &Value) -> Value {
+            json!([
+                { "point": [0.0, 0.0, 8.0], "occurrence": CONTEXT },
+                { "point": [0.0, 0.0, 2.0], "occurrence": FOCUS }
+            ])
+        }
+
+        /// 竖直渐变的背景，`model` 时中间画一块橙色。
+        pub fn png(model: bool) -> Result<Vec<u8>, png::EncodingError> {
+            let (width, height) = (64_u32, 48_u32);
+            let mut data = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let inside = model && (17..47).contains(&x) && (14..34).contains(&y);
+                    let shade = u8::try_from(180 + y).unwrap_or(u8::MAX);
+                    data.extend(if inside {
+                        [232, 89, 12]
+                    } else {
+                        [shade, shade, shade]
+                    });
+                }
+            }
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&data)?;
+            writer.finish()?;
+            Ok(out)
+        }
+
+        pub fn request(explode: Option<Explode>, section: Option<SectionPlane>) -> ViewRequest {
+            ViewRequest {
+                view_id: "Panel_T_0".to_owned(),
+                callout_prefix: "Callout_T_0_".to_owned(),
+                purpose: ViewPurpose::LocalAssembly,
+                focus: vec![crate::FocusTarget {
+                    occurrence: "1/2".to_owned(),
+                    label: None,
+                }],
+                context: vec!["1/3".to_owned()],
+                hidden: Vec::new(),
+                side: Side::Front,
+                intent: "测试".to_owned(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cx: 609_600,
+                    cy: 457_200,
+                },
+                explode,
+                section,
+            }
+        }
+    }
+
+    use fake::{
+        CHILD, CONTEXT, FOCUS, Fake, Quirks, TestResult, World, child_first, context_in_front,
+        focus_first, png, request, see,
+    };
+
+    const AUTO: Explode = Explode {
+        direction: None,
+        distance: None,
+    };
+
+    #[test]
+    fn explode_unlocks_moves_and_restores() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+        let view = renderer.render(&request(Some(AUTO), None))?;
+
+        let world = see(&world);
+        assert!(world.restored(), "移动和解锁都应撤回");
+        assert!(!renderer.is_broken());
+        let order: Vec<Option<usize>> = [
+            "edit.checkpoint",
+            "component.unlock",
+            "occurrence.move",
+            "screenshot",
+            "edit.restore_checkpoint",
+        ]
+        .iter()
+        .map(|call| world.index(call))
+        .collect();
+        assert!(order.iter().all(Option::is_some), "{:?}", world.calls);
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "{:?}",
+            world.calls
+        );
+        // 还原后重新核对了焦点件位置和刚性组。
+        let restored_at = world.index("edit.restore_checkpoint").unwrap_or_default();
+        let after = &world.calls[restored_at..];
+        assert!(after.iter().any(|c| c == "occurrence.properties"));
+        assert!(after.iter().any(|c| c == "joint.list"));
+        // 不给方向：参照件中心 (0,0,-10) 指向焦点件中心 (0,0,5)；不给距离：焦点件对角线长。
+        let expected = 300.0_f64.sqrt();
+        assert_eq!(world.moves.len(), 1);
+        let moved = world.moves[0];
+        assert!(
+            moved[0].abs() < 1e-9 && moved[1].abs() < 1e-9 && (moved[2] - expected).abs() < 1e-9
+        );
+        // 每个焦点件的第一条射线是中心射线，应穿过移开后的焦点件中心 (0,0,5+√300)。
+        let ray = world.rays.first().ok_or("应发出拾取射线")?;
+        let (origin, dir) = (vec3_of(&ray["origin"]), vec3_of(&ray["dir"]));
+        let center = [0.0, 0.0, 5.0 + expected];
+        let along = dot(sub(center, origin), dir);
+        let miss = norm(sub(sub(center, origin), scale(dir, along)));
+        assert!(miss < 1e-6, "中心射线离移开后的中心 {miss} mm");
+
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        let explode = recipe.explode.ok_or("配方应记下爆炸位移")?;
+        let direction = explode.direction.ok_or("配方应记下解析后的方向")?;
+        assert!(norm(sub(direction, [0.0, 0.0, 1.0])) < 1e-12);
+        assert!(
+            explode
+                .distance
+                .is_some_and(|d| (d - expected).abs() < 1e-9)
+        );
+        assert!(recipe.section.is_none());
+        assert!(recipe.verified.iter().all(|source| {
+            source
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("爆炸位移后"))
+        }));
+        assert_eq!(view.view.anchors.len(), 1);
+        assert!(view.findings.iter().all(|f| !f.id.ends_with(":blank")));
+        Ok(())
+    }
+
+    fn vec3_of(value: &Value) -> Vec3 {
+        std::array::from_fn(|i| value[i].as_f64().unwrap_or_default())
+    }
+
+    fn focus_target(path: &[u64]) -> crate::FocusTarget {
+        crate::FocusTarget {
+            occurrence: join(path),
+            label: None,
+        }
+    }
+
+    #[test]
+    fn explode_moves_only_the_topmost_focus_once() -> TestResult {
+        // 上下级同时作为焦点件，以及同一路径出现两次。
+        let cases: [&[&[u64]]; 2] = [&[&FOCUS, &CHILD], &[&FOCUS, &FOCUS]];
+        for focus in cases {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, child_first).renderer(dir.path());
+            let mut request = request(Some(AUTO), None);
+            request.focus = focus.iter().map(|path| focus_target(path)).collect();
+            let view = renderer.render(&request)?;
+
+            let world = see(&world);
+            assert_eq!(world.moves.len(), 1, "{focus:?}：只移最上级一次");
+            assert!(world.restored(), "{focus:?}：移动和解锁都应撤回");
+            assert!(!renderer.is_broken(), "{focus:?}");
+            assert_eq!(view.view.anchors.len(), 2, "{focus:?}：两个标注都有锚点");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn movable_skips_duplicates_and_parts_under_another_focus() {
+        let part = |path: &[u64]| Part {
+            path: path.to_vec(),
+            name: "件:1".to_owned(),
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+        };
+        let focus = [
+            part(&[2, 16, 22]),
+            part(&[2, 1]),
+            part(&[2, 16]),
+            part(&[2, 16]),
+            part(&[2, 1, 7]),
+        ];
+        let paths: Vec<&[u64]> = movable(&focus)
+            .into_iter()
+            .map(|part| part.path.as_slice())
+            .collect();
+        assert_eq!(paths, [&[2, 1][..], &[2, 16][..]]);
+    }
+
+    #[test]
+    fn refused_moves_fail_and_restore() -> TestResult {
+        let cases = [
+            (
+                Quirks {
+                    revert_moves: true,
+                    ..Quirks::default()
+                },
+                "被关节固定",
+            ),
+            (
+                Quirks {
+                    stuck: true,
+                    ..Quirks::default()
+                },
+                "不在预期位置",
+            ),
+        ];
+        for (quirks, expected) in cases {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.quirks = quirks;
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(Some(AUTO), None));
+            assert!(
+                matches!(&result, Err(RenderError::Command { message, .. }) if message.contains(expected)),
+                "{expected}：{:?}",
+                result.err()
+            );
+            let world = see(&world);
+            assert!(world.index("screenshot").is_none(), "{expected}：不应出图");
+            assert!(world.restored(), "{expected}：解锁应撤回");
+            assert!(!renderer.is_broken(), "{expected}：复原核对通过");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explode_failures_still_restore() -> TestResult {
+        for fail in [
+            "component.unlock",
+            "occurrence.move",
+            "view.pick",
+            "screenshot",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.fail = Some(fail);
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(Some(AUTO), None));
+            assert!(
+                matches!(result, Err(RenderError::Command { .. })),
+                "{fail}：应返回原来的错误"
+            );
+            let world = see(&world);
+            assert!(
+                world.index("edit.restore_checkpoint").is_some(),
+                "{fail}：应还原检查点"
+            );
+            assert!(world.restored(), "{fail}：移动和解锁都应撤回");
+            assert!(!renderer.is_broken(), "{fail}：复原核对通过，会话可继续用");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_restore_breaks_the_session() -> TestResult {
+        let quirk = |set: fn(&mut Quirks)| {
+            let mut quirks = Quirks::default();
+            set(&mut quirks);
+            quirks
+        };
+        let cases = [
+            ("还原后没撤回移动", quirk(|q| q.keep_moves = true), None),
+            (
+                "还原后刚性组没恢复",
+                quirk(|q| q.keep_unlocked = true),
+                None,
+            ),
+            (
+                "restored 为 false",
+                quirk(|q| q.refuse_restore = true),
+                None,
+            ),
+            (
+                "restore_checkpoint 报错",
+                Quirks::default(),
+                Some("edit.restore_checkpoint"),
+            ),
+        ];
+        for (case, quirks, fail) in cases {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.quirks = quirks;
+            fake.fail = fail;
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(Some(AUTO), None));
+            assert!(
+                matches!(result, Err(RenderError::Restore(_))),
+                "{case}：{:?}",
+                result.err()
+            );
+            assert!(renderer.is_broken(), "{case}：会话应标为中断");
+            assert!(matches!(
+                renderer.render(&request(None, None)),
+                Err(RenderError::Broken)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn section_skips_cut_away_hits_and_clears() -> TestResult {
+        let plane = SectionPlane {
+            origin: [0.0, 0.0, 5.0],
+            normal: [0.0, 0.0, 2.0],
+        };
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, context_in_front).renderer(dir.path());
+        let view = renderer.render(&request(None, Some(plane)))?;
+        {
+            let world = see(&world);
+            assert!(!world.sectioned, "出图后应清除剖切");
+            assert_eq!(
+                world
+                    .calls
+                    .iter()
+                    .filter(|c| *c == "inspect.section")
+                    .count(),
+                2
+            );
+            // 射线起点挪到剖切面上，不在被剖掉的一侧。
+            assert!(
+                world
+                    .rays
+                    .iter()
+                    .all(|ray| vec3_of(&ray["origin"])[2] <= 5.0 + 1e-6)
+            );
+        }
+        let anchor = view.view.anchors.first().ok_or("焦点件应有锚点")?;
+        assert_eq!(anchor.point, [0.0, 0.0, 2.0]);
+        assert_eq!(anchor.occurrence_path.as_deref(), Some("1/2"));
+        assert!(!renderer.is_broken());
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        // 配方记下单位法向的剖切平面。
+        assert_eq!(
+            recipe.section,
+            Some(SectionPlane {
+                origin: [0.0, 0.0, 5.0],
+                normal: [0.0, 0.0, 1.0],
+            })
+        );
+        assert!(recipe.explode.is_none());
+
+        // 不剖切时参照件挡在前面，焦点件没有锚点。
+        let plain = renderer.render(&request(None, None))?;
+        assert!(plain.view.anchors.is_empty());
+
+        // 剖掉下方时相机翻到下方往上看。
+        let below = SectionPlane {
+            normal: [0.0, 0.0, -1.0],
+            ..plane
+        };
+        let view = renderer.render(&request(None, Some(below)))?;
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        assert!(recipe.camera.eye[2] < recipe.camera.target[2]);
+        assert!(
+            see(&world)
+                .rays
+                .iter()
+                .all(|ray| vec3_of(&ray["origin"])[2] >= 5.0 - 1e-6)
+        );
+        Ok(())
+    }
+
+    const SIDEWAYS: SectionPlane = SectionPlane {
+        origin: [0.0; 3],
+        normal: [1.0, 0.0, 0.0],
+    };
+
+    #[test]
+    fn failed_section_clear_breaks_the_session() -> TestResult {
+        // 设剖切和清除都失败。
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, focus_first);
+        fake.fail = Some("inspect.section");
+        let mut renderer = fake.renderer(dir.path());
+        assert!(renderer.render(&request(None, Some(SIDEWAYS))).is_err());
+        assert!(renderer.is_broken());
+
+        // 只有清除失败：出图本身成功，也要报恢复失败并中断会话。
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, focus_first);
+        fake.quirks.fail_clear = true;
+        let mut renderer = fake.renderer(dir.path());
+        let result = renderer.render(&request(None, Some(SIDEWAYS)));
+        assert!(matches!(result, Err(RenderError::Restore(_))));
+        assert!(see(&world).index("screenshot").is_some());
+        assert!(renderer.is_broken());
+        Ok(())
+    }
+
+    #[test]
+    fn section_is_cleared_when_a_later_step_fails() -> TestResult {
+        for fail in ["view.pick", "screenshot"] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut fake = Fake::new(&world, png(true)?, focus_first);
+            fake.fail = Some(fail);
+            let mut renderer = fake.renderer(dir.path());
+            let result = renderer.render(&request(None, Some(SIDEWAYS)));
+            assert!(matches!(result, Err(RenderError::Command { .. })), "{fail}");
+            let world = see(&world);
+            assert_eq!(
+                world
+                    .calls
+                    .iter()
+                    .filter(|c| *c == "inspect.section")
+                    .count(),
+                2,
+                "{fail}：设过剖切就要清除"
+            );
+            assert!(!world.sectioned, "{fail}：剖切应已清除");
+            assert!(!renderer.is_broken(), "{fail}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explode_and_section_requests_are_checked() {
+        let mut no_context = request(Some(AUTO), None);
+        no_context.context.clear();
+        assert!(no_context.check().is_err());
+        let zero = Explode {
+            direction: Some([0.0; 3]),
+            distance: None,
+        };
+        assert!(request(Some(zero), None).check().is_err());
+        let negative = Explode {
+            direction: None,
+            distance: Some(-1.0),
+        };
+        assert!(request(Some(negative), None).check().is_err());
+        let flat = SectionPlane {
+            origin: [0.0; 3],
+            normal: [0.0; 3],
+        };
+        assert!(request(None, Some(flat)).check().is_err());
+        // 剖视图只出正面：背面和双面会被剖切面的朝向悄悄改掉。
+        assert!(request(None, Some(SIDEWAYS)).check().is_ok());
+        for side in [Side::Back, Side::Both] {
+            let mut flipped = request(None, Some(SIDEWAYS));
+            flipped.side = side;
+            assert!(flipped.check().is_err(), "{side:?}");
+        }
+        let given = Explode {
+            direction: Some([0.0, 2.0, 0.0]),
+            distance: Some(30.0),
+        };
+        let part = |path: [u64; 2]| Part {
+            path: path.to_vec(),
+            name: "件:1".to_owned(),
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+        };
+        let resolved = resolve_explode(&given, &[part(FOCUS)], &[part(CONTEXT)]).ok();
+        assert_eq!(
+            resolved,
+            Some(Explode {
+                direction: Some([0.0, 1.0, 0.0]),
+                distance: Some(30.0),
+            })
+        );
+        assert_eq!(resolved.map(offset_of), Some([0.0, 30.0, 0.0]));
+        // 焦点件和参照件中心重合时无法定方向。
+        assert!(resolve_explode(&AUTO, &[part(FOCUS)], &[part(CONTEXT)]).is_err());
+    }
+
+    #[test]
+    fn self_check_flags_blank_frames_and_tiny_focus() -> TestResult {
+        assert!(content_share(&png(false)?)? < MIN_CONTENT_SHARE);
+        assert!(content_share(&png(true)?)? > 0.1);
+
+        let part = Part {
+            path: FOCUS.to_vec(),
+            name: "件:1".to_owned(),
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+        };
+        let shot = |png: Vec<u8>, distance: f64| Shot {
+            orbit: Orbit {
+                target: [0.5; 3],
+                yaw: DEFAULT_YAW,
+                pitch: DEFAULT_PITCH,
+                distance,
+            },
+            png,
+            focus: vec![part.clone()],
+            sights: vec![Sight {
+                hit: None,
+                seen: RAYS_PER_FOCUS,
+            }],
+            explode: None,
+            section: None,
+        };
+        let request = request(None, None);
+        let ids = |shot: &Shot| -> Vec<String> {
+            self_check(&request, shot, [128, 96])
+                .into_iter()
+                .map(|finding| finding.id)
+                .collect()
+        };
+        assert!(ids(&shot(png(true)?, 2.0)).is_empty());
+        assert_eq!(ids(&shot(png(false)?, 2.0)), ["render:Panel_T_0:blank"]);
+        assert_eq!(
+            ids(&shot(png(true)?, 1000.0)),
+            ["render:Panel_T_0:focus-share"]
+        );
+        let mut broken = PNG_SIGNATURE.to_vec();
+        broken.extend_from_slice(b"not a png");
+        assert_eq!(ids(&shot(broken, 2.0)), ["render:Panel_T_0:blank"]);
         Ok(())
     }
 }
