@@ -1,4 +1,5 @@
 import { FileBox, FileSpreadsheet, FileText, ScanSearch, X } from "lucide-react";
+import { useRef } from "react";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia, AttachmentTitle,
 } from "@/components/ui/attachment";
@@ -12,18 +13,50 @@ export type DraftFile = {
   file: File;
   kind: "unchecked" | "attachment" | "finished";
   receipt?: UploadedAttachment;
-  error?: { action: FileAction; message: string };
+  error?: { action: FileAction; message: string; replaceable?: boolean };
 };
 
 export type FileAction = "check" | "upload" | "workbook";
 
-export function DraftAttachments({ files, active, locked, localLocked, canReturn, check, useAsAttachment, workbook, remove }: {
+function WorkbookCheckActions({ entry, action, locked, check, replace }: {
+  entry: DraftFile;
+  action?: FileAction;
+  locked: boolean;
+  check: (entry: DraftFile) => void;
+  replace: (id: number, file: File) => boolean;
+}) {
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const replacement = useRef<HTMLInputElement>(null);
+  const { file, error } = entry;
+  return (
+    <>
+      {error?.replaceable && (
+        <>
+          <Button type="button" size="xs" variant="outline" disabled={locked} aria-label={`更换 XLSX：${file.name}`}
+            onClick={() => replacement.current?.click()}>更换 XLSX</Button>
+          <input ref={replacement} type="file" accept=".xlsx" hidden onChange={(event) => {
+            const next = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (next && replace(entry.id, next)) checkButton.current?.focus({ preventScroll: true });
+          }} />
+        </>
+      )}
+      <Button ref={checkButton} size="xs" variant="outline" aria-disabled={locked} aria-busy={action === "check" || undefined}
+        className="aria-disabled:opacity-50" aria-label={`${error ? "重新检查" : "检查"} XLSX：${file.name}`} onClick={() => { if (!locked) check(entry); }}>
+        <ScanSearch data-icon="inline-start" />{error ? "重新检查" : "检查 XLSX"}
+      </Button>
+    </>
+  );
+}
+
+export function DraftAttachments({ files, active, locked, localLocked, canReturn, check, replace, useAsAttachment, workbook, remove }: {
   files: readonly DraftFile[];
   active?: { id: number; action: FileAction };
   locked: boolean;
   localLocked: boolean;
   canReturn: boolean;
   check: (entry: DraftFile) => void;
+  replace: (id: number, file: File) => boolean;
   useAsAttachment: (entry: DraftFile) => void;
   workbook: (entry: DraftFile, action: "layout" | "return") => void;
   remove: (id: number) => void;
@@ -43,6 +76,7 @@ export function DraftAttachments({ files, active, locked, localLocked, canReturn
           const description = action === "upload" ? "正在上传" : action === "check" ? "正在检查 XLSX"
             : action === "workbook" ? "正在处理工作簿"
             : error?.action === "upload" ? "上传未确认"
+            : error?.action === "check" ? "XLSX 检查未完成"
             : kind === "finished" ? "成品 SOP · 待选择用途"
             : kind === "unchecked" ? "待检查 XLSX" : receipt ? "已上传 · 待发送" : "本地附件";
           return <div role="listitem" key={id} className="min-w-0">
@@ -59,10 +93,7 @@ export function DraftAttachments({ files, active, locked, localLocked, canReturn
               {kind !== "attachment" && (
                 <div className="flex w-full min-w-0 flex-wrap gap-1 px-1 pb-1">
                   {kind === "unchecked" ? (
-                    <Button size="xs" variant="outline" aria-disabled={locked} aria-busy={action === "check" || undefined}
-                      className="aria-disabled:opacity-50" aria-label={`${error ? "重新检查" : "检查"} XLSX：${file.name}`} onClick={() => { if (!locked) check(entry); }}>
-                      <ScanSearch data-icon="inline-start" />{error ? "重新检查" : "检查 XLSX"}
-                    </Button>
+                    <WorkbookCheckActions entry={entry} action={action} locked={locked} check={check} replace={replace} />
                   ) : <>
                     <Button size="xs" variant="outline" disabled={locked} onClick={() => workbook(entry, "layout")}>抽取版式</Button>
                     {canReturn && <Button size="xs" variant="outline" disabled={locked} onClick={() => workbook(entry, "return")}>回传复审</Button>}
