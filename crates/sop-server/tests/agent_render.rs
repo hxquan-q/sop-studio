@@ -1342,6 +1342,124 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
     .await
 }
 
+#[tokio::test]
+#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+async fn native_agent_auto_callouts_distinguish_reviewed_same_name_paths() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
+    );
+    let studio = Studio::new(Some((&exe, &step)))?;
+    studio.recipe(TARGET, 2).await?;
+    studio.recipe(OTHER, 0).await?;
+    let material = studio.targets(TARGET).await?["materials"]["items"][0].clone();
+    assert_eq!(material["candidateCount"], 2);
+    let candidates = studio
+        .tool(
+            "render_targets",
+            json!({"pageId":TARGET,"materialSeq":material["seq"]}),
+            true,
+        )
+        .await?;
+    let paths = ["2/4", "2/5"]; // explicitly chosen; neither guess nor list index
+    for path in paths {
+        assert!(
+            candidates["candidates"]["items"]
+                .as_array()
+                .ok_or("候选")?
+                .iter()
+                .any(|candidate| candidate["occurrence"] == path
+                    && candidate["basis"] == "exactDrawing"),
+            "{candidates}",
+        );
+    }
+    let named = studio
+        .tool("render", order(TARGET, &["cylinder_twice"]), false)
+        .await?;
+    assert!(
+        named
+            .as_str()
+            .is_some_and(|message| message.contains("实例路径")),
+        "{named}"
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
+        json!([])
+    );
+    let other = studio.api(&format!("pages/{OTHER}"), None).await?;
+    for (paths, manual) in [
+        (paths, false),
+        (["2/5", "2/4"], false),
+        (["2/5", "2/4"], true),
+    ] {
+        let mut render = order(TARGET, &paths);
+        if manual {
+            render["order"]["focus"][0]["label"] = json!("cylinder_twice");
+        }
+        let queued = studio.tool("render", render, true).await?;
+        assert_eq!(
+            studio.finish(&queued["jobId"], 40).await?["state"]["kind"],
+            "done"
+        );
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        let (status, bytes) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let project: Value = serde_json::from_slice(&bytes)?;
+        let view = project["views"]
+            .as_array()
+            .ok_or("项目视图")?
+            .iter()
+            .find(|view| view["id"] == PANEL)
+            .ok_or("工序视图")?;
+        let callouts = page["callouts"].as_array().ok_or("工序标注")?;
+        assert_eq!(callouts.len(), 2);
+        for (index, path) in paths.into_iter().enumerate() {
+            let anchor = view["anchors"]
+                .as_array()
+                .ok_or("原生锚点")?
+                .iter()
+                .find(|anchor| anchor["occurrencePath"] == path)
+                .ok_or("未拾取选定实例")?;
+            let label = callouts
+                .iter()
+                .find(|callout| callout["anchorId"] == anchor["id"])
+                .ok_or("标注未连接到原生锚点")?;
+            let expected = if manual && index == 0 {
+                "cylinder_twice".to_owned()
+            } else {
+                format!("[{path}] cylinder_twice")
+            };
+            assert_eq!(label["panelId"], PANEL);
+            assert_eq!(label["text"], expected);
+        }
+        let image = page["panels"][0]["image"].as_str().ok_or("图片")?;
+        let (status, png) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}/files/{image}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(studio.api(&format!("pages/{OTHER}"), None).await?, other);
+    }
+    Ok(())
+}
+
 #[test]
 fn legacy_bom_scanner_reads_only_the_production_sheet() -> Result {
     let legacy = Path::new(LEGACY_BOM);

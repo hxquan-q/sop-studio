@@ -833,7 +833,8 @@ impl Renderer {
         } else {
             "视线拾取命中可见表面"
         };
-        for (index, (part, target)) in shot.focus.iter().zip(&request.focus).enumerate() {
+        let labels = callout_labels(&shot.focus, &request.focus);
+        for (index, (part, text)) in shot.focus.iter().zip(labels).enumerate() {
             let id = callout_id(&request.callout_prefix, &part.path);
             let hit = shot.sights.get(index).and_then(|sight| sight.hit.clone());
             let point = hit
@@ -865,10 +866,7 @@ impl Renderer {
             }
             marks.push(Mark {
                 id,
-                text: target
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| display_name(&part.name).to_owned()),
+                text,
                 tip: shot.orbit.project(point, size[0], size[1]),
                 anchored: hit.is_some(),
             });
@@ -1088,6 +1086,34 @@ fn image_size(rect: Rect) -> [u32; 2] {
     let shrink = (MAX_SIDE / width.max(height)).min(1.0);
     let side = |value: f64| (value * shrink).round().max(MIN_SIDE) as u32;
     [side(width), side(height)]
+}
+
+fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String> {
+    let selected: Vec<_> = parts
+        .iter()
+        .zip(targets)
+        .map(|(part, target)| {
+            let label = target
+                .label
+                .as_deref()
+                .unwrap_or_else(|| display_name(&part.name));
+            (part, target.label.is_some(), label)
+        })
+        .collect();
+    let mut counts = BTreeMap::new();
+    for (_, _, label) in &selected {
+        *counts.entry(*label).or_insert(0_usize) += 1;
+    }
+    selected
+        .into_iter()
+        .map(|(part, manual, label)| {
+            if !manual && counts.get(label).is_some_and(|&count| count > 1) {
+                format!("[{}] {label}", join(&part.path))
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// 去掉组件名末尾的实例序号，如「密封圈:1」显示为「密封圈」。
@@ -2356,5 +2382,33 @@ mod tests {
         broken.extend_from_slice(b"not a png");
         assert_eq!(ids(&shot(broken, 2.0)), ["render:Panel_T_0:blank"]);
         Ok(())
+    }
+
+    #[test]
+    fn only_colliding_default_callouts_are_qualified_by_the_full_path() {
+        let fixture = |path, name: &str| Part {
+            path,
+            name: name.into(),
+            definitions: Vec::new(),
+            bounds: Bounds {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+        };
+        let parts = [
+            fixture(vec![2, 4, 6], "支架:1"),
+            fixture(vec![2, 7, 6], "支架:1"),
+            fixture(vec![2, 7, 9], "垫圈:1"),
+        ];
+        let mut targets: Vec<_> = parts.iter().map(|part| focus_target(&part.path)).collect();
+        assert_eq!(
+            callout_labels(&parts, &targets),
+            ["[2/4/6] 支架", "[2/7/6] 支架", "垫圈"]
+        );
+        targets[0].label = Some("支架".into());
+        assert_eq!(
+            callout_labels(&parts, &targets),
+            ["支架", "[2/7/6] 支架", "垫圈"]
+        );
     }
 }
