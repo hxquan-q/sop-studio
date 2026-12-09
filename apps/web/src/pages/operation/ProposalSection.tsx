@@ -1,8 +1,9 @@
 import { ArrowRight } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
 import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { errorText } from "../../lib/api";
@@ -14,46 +15,77 @@ import type { DraftSource } from "./usePageDrafts";
 
 type Decision = "accept" | "reject";
 
-/** 项目里落在本页的修改建议；决定后重读建议，采纳会改写页面，还要重读项目。 */
+type ProposalRead = { projectId: string; attempt: number; list: Proposal[]; error: string };
+
+/** 建议清单按项目读取；工程师的精确回执不用等下一次读取成功才能显示。 */
 export function usePageProposals(source: DraftSource | undefined, pageId: string) {
   const projectId = source?.projectId;
-  const [proposals, setProposals] = useState<Proposal[]>([]);
-  const [error, setError] = useState("");
+  const [result, setResult] = useState<ProposalRead>();
   const [attempt, setAttempt] = useState(0);
+  const readVersion = useRef(0);
+  const current = result?.projectId === projectId ? result : undefined;
   useEffect(() => {
+    setResult((previous) => previous?.projectId === projectId ? previous : undefined);
     if (!projectId) return;
     const controller = new AbortController();
+    const stillCurrent = () => !controller.signal.aborted && readVersion.current === attempt;
     listProposals(projectId, controller.signal).then(
       (list) => {
-        if (controller.signal.aborted) return;
-        setProposals(list);
-        setError("");
+        if (stillCurrent()) setResult({ projectId, attempt, list, error: "" });
       },
       (failure: unknown) => {
-        if (!controller.signal.aborted) setError(errorText(failure));
+        if (!stillCurrent()) return;
+        setResult((previous) => ({
+          projectId, attempt,
+          list: previous?.projectId === projectId ? previous.list : [],
+          error: errorText(failure),
+        }));
       },
     );
     return () => controller.abort();
   }, [projectId, attempt]);
-  const decided = (decision: Decision) => {
-    if (decision === "accept") source?.refresh();
-    setAttempt((value) => value + 1);
+
+  const retry = () => setAttempt(++readVersion.current);
+  const decided = (receipt: Proposal) => {
+    setResult((previous) => {
+      if (!previous || previous.projectId !== receipt.projectId) return previous;
+      return { ...previous, list: previous.list.map((item) =>
+        item.id === receipt.id && item.pageId === receipt.pageId ? receipt : item) };
+    });
+    if (receipt.state.kind === "accepted") source?.refresh();
+    retry();
   };
-  return { proposals: proposals.filter((item) => item.pageId === pageId), error, decided };
+  return {
+    proposals: (current?.list ?? []).filter((item) => item.projectId === projectId && item.pageId === pageId),
+    error: current?.error ?? "",
+    loading: Boolean(projectId && current?.attempt !== attempt),
+    retry,
+    decided,
+  };
 }
 
-export function ProposalSection({ projectId, proposals, error, decided }: {
+export function ProposalSection({ projectId, proposals, error, loading, retry, decided }: {
   projectId: string;
   proposals: Proposal[];
   error: string;
-  decided: (decision: Decision) => void;
+  loading: boolean;
+  retry: () => void;
+  decided: (receipt: Proposal) => void;
 }) {
   return (
     <Section title="修改建议" count={proposals.length}>
-      {error && <p className={alertClass} role="alert">{error}</p>}
+      {loading && <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+        <Spinner aria-hidden="true" />正在读取修改建议
+      </p>}
+      {error && <div className="flex flex-wrap items-center gap-2">
+        {!loading && <p className={alertClass} role="alert">{error}</p>}
+        <Button type="button" size="sm" variant="outline" aria-disabled={loading} className="aria-disabled:opacity-50"
+          onClick={() => { if (!loading) retry(); }}>重试读取建议</Button>
+      </div>}
       <div className="flex flex-col gap-2">
         {proposals.map((proposal) => (
-          <ProposalCard key={proposal.id} projectId={projectId} proposal={proposal} decided={decided} />
+          <ProposalCard key={JSON.stringify([projectId, proposal.pageId, proposal.id])}
+            projectId={projectId} proposal={proposal} decided={decided} />
         ))}
       </div>
     </Section>
@@ -63,7 +95,7 @@ export function ProposalSection({ projectId, proposals, error, decided }: {
 function ProposalCard({ projectId, proposal, decided }: {
   projectId: string;
   proposal: Proposal;
-  decided: (decision: Decision) => void;
+  decided: (receipt: Proposal) => void;
 }) {
   const id = useId();
   const [by, setBy] = useState("");
@@ -80,10 +112,15 @@ function ProposalCard({ projectId, proposal, decided }: {
     setSubmitting(true);
     setError("");
     try {
-      await decideProposal(projectId, proposal.id, decision, { by: by.trim(), reason: reason.trim() || undefined });
-      decided(decision);
+      const receipt = await decideProposal(projectId, proposal.id, decision, { by: by.trim(), reason: reason.trim() || undefined });
+      if (receipt.projectId !== projectId || receipt.pageId !== proposal.pageId || receipt.id !== proposal.id
+          || receipt.state.kind !== (decision === "accept" ? "accepted" : "rejected")) {
+        throw new Error("建议处理回执不匹配，请重读后核对。");
+      }
+      decided(receipt);
     } catch (failure) {
       setError(errorText(failure));
+    } finally {
       setSubmitting(false);
     }
   }
@@ -112,7 +149,7 @@ function ProposalCard({ projectId, proposal, decided }: {
         <Button type="button" size="sm" onClick={() => void decide("accept")} disabled={submitting}>采纳</Button>
         <Button type="button" size="sm" variant="outline" onClick={() => void decide("reject")} disabled={submitting}>拒绝</Button>
       </div>
-    </div> : <p className="text-xs text-muted-foreground wrap-anywhere">
+    </div> : <p className="text-xs text-muted-foreground wrap-anywhere" role="status">
       {state.kind === "accepted" ? "已采纳" : "已拒绝"} · {state.by} · {formatDateTime(state.at)}
       {state.kind === "rejected" && state.reason && `：${state.reason}`}
     </p>}
