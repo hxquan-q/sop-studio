@@ -144,18 +144,18 @@ it("从续页返回默认工序页后，切到项目再回来仍显示默认页"
   });
   window.history.replaceState(null, "", "/#/operation");
   render(<App />);
-  expect(await screen.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+  expect(await screen.findByRole("link", { name: "样品首表", current: "page" })).toBeInTheDocument();
   const canvas = within(screen.getByRole("region", { name: "产物画布" }));
 
-  fireEvent.keyDown(canvas.getByRole("tab", { name: "样品续页" }), { key: "Enter" });
-  expect(await canvas.findByRole("tab", { name: "样品续页", selected: true })).toBeInTheDocument();
+  fireEvent.click(canvas.getByRole("link", { name: "样品续页" }));
+  expect(await canvas.findByRole("link", { name: "样品续页", current: "page" })).toBeInTheDocument();
   window.history.back();
-  expect(await canvas.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+  expect(await canvas.findByRole("link", { name: "样品首表", current: "page" })).toBeInTheDocument();
 
-  fireEvent.keyDown(canvas.getByRole("tab", { name: /^项目$/ }), { key: "Enter" });
-  expect(await canvas.findByRole("tab", { name: /^项目$/, selected: true })).toBeInTheDocument();
-  fireEvent.keyDown(canvas.getByRole("tab", { name: "工序页" }), { key: "Enter" });
-  expect(await canvas.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "资料" }), { key: "Enter" });
+  expect(await canvas.findByRole("tab", { name: "资料", selected: true })).toBeInTheDocument();
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "工序" }), { key: "Enter" });
+  expect(await canvas.findByRole("link", { name: "样品首表", current: "page" })).toBeInTheDocument();
   expect(window.location.hash).toBe("#/operation");
 });
 

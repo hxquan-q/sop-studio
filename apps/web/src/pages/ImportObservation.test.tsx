@@ -63,6 +63,6 @@ it("labels a cached observation as stale, preserves long detail, and returns key
   } })));
   const panel = within(screen.getByRole("region", { name: "应用观察到的导入状态" }));
   expect(panel.getByRole("status")).toHaveTextContent("整理工艺路线与 BOM");
-  expect(panel.getByRole("status")).toHaveFocus();
+  expect(screen.getByText("正在导入").closest("[tabindex]")).toHaveFocus();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });

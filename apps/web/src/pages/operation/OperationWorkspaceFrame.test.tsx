@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Page } from "../../model/Page";
@@ -44,8 +44,8 @@ it("keeps the operation navigation and continuation tabs outside the focusable p
   const paper = screen.getByRole("region", { name: "作业指导书纸面" });
   expect(within(paper).getByText("检查装配方向")).toBeInTheDocument();
   expect(paper).not.toContainElement(screen.getByRole("navigation", { name: "工序" }));
-  expect(paper).not.toContainElement(screen.getByRole("tab", { name: "首表", selected: true }));
-  expect(screen.getByRole("tab", { name: "续页", selected: false })).toBeInTheDocument();
+  expect(paper).not.toContainElement(screen.getByRole("link", { name: "首表", current: "page" }));
+  expect(screen.getByRole("link", { name: "续页", current: false })).toBeInTheDocument();
   paper.focus();
   expect(paper).toHaveFocus();
 });
@@ -58,15 +58,15 @@ it("does not put a different sheet into the workspace for an explicitly missing 
     </TooltipProvider>,
   );
   expect(screen.queryByRole("region", { name: "作业指导书纸面" })).not.toBeInTheDocument();
-  expect(screen.getByText("未找到指定工序页")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "打开工序" })).toHaveAttribute("href", "#/operation/operation");
+  expect(screen.getByText("找不到这张工序页")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "查看工序" })).toHaveAttribute("href", "#/operation/operation");
 });
 
-it("restores the field focus and paper position after closing the compact inspector", () => {
+it("restores the field focus and paper position after closing the compact inspector", async () => {
   const visible = [new DOMRect(0, 0, 390, 200)] as unknown as DOMRectList;
   const hidden = [] as unknown as DOMRectList;
   const rects = vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains("@max-[768px]/opmain:hidden") ? hidden : visible;
+    return this.classList.contains("@max-[54rem]/opmain:hidden") ? hidden : visible;
   });
   try {
     render(
@@ -80,12 +80,12 @@ it("restores the field focus and paper position after closing the compact inspec
     field.focus();
     paper.scrollTop = 72;
     fireEvent.keyDown(field, { key: "Enter" });
-    const detail = screen.getByRole("complementary", { name: "检查器内容" });
+    const detail = screen.getByRole("complementary", { name: "工序检查器" });
     expect(detail).toHaveFocus();
     paper.scrollTop = 0;
 
     fireEvent.keyDown(detail, { key: "Escape" });
-    expect(field).toHaveFocus();
+    await waitFor(() => expect(field).toHaveFocus());
     expect(paper.scrollTop).toBe(72);
   } finally {
     rects.mockRestore();

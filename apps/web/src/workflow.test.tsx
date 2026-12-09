@@ -230,15 +230,17 @@ it("重新定位后立即读取新目录，忽略仍在路上的旧扫描", asyn
   fireEvent.change(within(dialog).getByLabelText("文件夹"), { target: { value: moved } });
   fireEvent.click(within(dialog).getByRole("button", { name: "定位" }));
 
-  expect(await within(sources).findByText("新目录.step")).toBeVisible();
+  await waitFor(() => expect(currentFolder).toBe(moved));
+  await waitFor(() => expect(within(screen.getByRole("region", { name: "受控原件" })).getByText("新目录.step")).toBeVisible());
+  const relocated = within(screen.getByRole("region", { name: "受控原件" }));
   await act(async () => {
     finishOld(Response.json({
       ...folderSnapshot(true), files: [file("旧目录.step", ["step"])],
     }));
   });
-  expect(within(sources).getByText("新目录.step")).toBeVisible();
-  expect(within(sources).queryByText("旧目录.step")).not.toBeInTheDocument();
-  expect(within(sources).queryByText("已导入")).not.toBeInTheDocument();
+  expect(relocated.getByText("新目录.step")).toBeVisible();
+  expect(relocated.queryByText("旧目录.step")).not.toBeInTheDocument();
+  expect(relocated.queryByText("已导入")).not.toBeInTheDocument();
 });
 
 it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", async () => {
@@ -354,7 +356,7 @@ it("上传放入文件不算归档：查询丢失、导入失败、工程师重�
   vi.stubGlobal("fetch", wrap);
   render(<App />);
   const source = within(await screen.findByRole("region", { name: "受控原件" }));
-  await source.findByText("等待导入");
+  expect(await source.findByText("缺少原件 · 2 项")).toBeVisible();
   fireEvent.change(source.getByLabelText("添加受控原件"), {
     target: { files: [new File(["route"], "路线.xlsx"), new File(["bom"], "bom.xlsx")] },
   });
@@ -366,9 +368,13 @@ it("上传放入文件不算归档：查询丢失、导入失败、工程师重�
   expect(source.queryByRole("button", { name: "重试上传" })).not.toBeInTheDocument();
   window.dispatchEvent(new Event("focus"));
   expect(await source.findByRole("alert")).toHaveTextContent("读取暂时中断");
-  expect(source.getByText("状态未核验")).toBeVisible();
+  expect(source.getByText("导入状态待核验")).toBeVisible();
   expect(screen.getByRole("button", { name: "项目资料 状态未核验" })).toBeVisible();
-  expect(source.queryByText("解析 STEP")).not.toBeInTheDocument();
+  const cached = within(source.getByRole("region", { name: "应用观察到的导入状态" }));
+  expect(cached.getByText("上次读取的阶段")).toBeVisible();
+  expect(cached.getByText("解析 STEP")).toBeVisible();
+  expect(cached.queryByRole("status")).not.toBeInTheDocument();
+  expect(cached.queryByText("应用记录的阶段")).not.toBeInTheDocument();
   expect(source.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
   const detail = source.getByRole("button", { name: "继续查询" });
   readFailure = false;
