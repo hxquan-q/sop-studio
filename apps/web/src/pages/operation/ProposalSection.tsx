@@ -1,12 +1,15 @@
-import { Button } from "@raystack/apsara";
 import { ArrowRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { errorText } from "../../lib/api";
 import { formatDateTime, refLabel } from "../../lib/labels";
 import { decideProposal, listProposals } from "../../lib/proposals";
 import type { Proposal } from "../../model/Proposal";
+import { alertClass } from "./form";
 import type { DraftSource } from "./usePageDrafts";
 
 type Decision = "accept" | "reject";
@@ -47,8 +50,8 @@ export function ProposalSection({ projectId, proposals, error, decided }: {
 }) {
   return (
     <Section title="修改建议" count={proposals.length}>
-      {error && <p className="flow-error" role="alert">{error}</p>}
-      <div className="op-proposals">
+      {error && <p className={alertClass} role="alert">{error}</p>}
+      <div className="flex flex-col gap-2">
         {proposals.map((proposal) => (
           <ProposalCard key={proposal.id} projectId={projectId} proposal={proposal} decided={decided} />
         ))}
@@ -62,6 +65,7 @@ function ProposalCard({ projectId, proposal, decided }: {
   proposal: Proposal;
   decided: (decision: Decision) => void;
 }) {
+  const id = useId();
   const [by, setBy] = useState("");
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -84,25 +88,31 @@ function ProposalCard({ projectId, proposal, decided }: {
     }
   }
 
-  return <div className="agent-proposal">
-    <p className="agent-target">{refLabel(proposal.target)}</p>
-    <div className="agent-change">
-      <span className="agent-before">{proposal.before || "（空）"}</span>
-      <ArrowRight size={14} aria-label="改为" />
-      <span className="agent-after">{proposal.after}</span>
+  return <div className="flex flex-col gap-1.5 rounded-md bg-muted/50 p-2.5">
+    <p className="font-semibold">{refLabel(proposal.target)}</p>
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-muted-foreground line-through wrap-anywhere">{proposal.before || "（空）"}</span>
+      <ArrowRight className="size-3.5 text-muted-foreground" aria-label="改为" />
+      <span className="font-semibold wrap-anywhere">{proposal.after}</span>
     </div>
     <p>{proposal.rationale}</p>
     <SourceList sources={proposal.sources} />
-    <p className="agent-meta">{proposal.author} · {formatDateTime(proposal.createdAt)}</p>
-    {state.kind === "open" ? <div className="flow-fields agent-decision">
-      <label>处理人<input value={by} onChange={(event) => setBy(event.target.value)} autoComplete="name" /></label>
-      <label>理由（可选）<input value={reason} onChange={(event) => setReason(event.target.value)} /></label>
-      {error && <p className="flow-error" role="alert">{error}</p>}
-      <div className="flow-actions">
-        <Button type="button" size="small" onClick={() => void decide("accept")} disabled={submitting}>采纳</Button>
-        <Button type="button" size="small" variant="outline" onClick={() => void decide("reject")} disabled={submitting}>拒绝</Button>
+    <p className="text-xs text-muted-foreground wrap-anywhere">{proposal.author} · {formatDateTime(proposal.createdAt)}</p>
+    {state.kind === "open" ? <div className="mt-1 flex flex-col gap-2.5">
+      <Field>
+        <FieldLabel htmlFor={`${id}-by`}>处理人</FieldLabel>
+        <Input id={`${id}-by`} value={by} onChange={(event) => setBy(event.target.value)} autoComplete="name" />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={`${id}-reason`}>理由（可选）</FieldLabel>
+        <Input id={`${id}-reason`} value={reason} onChange={(event) => setReason(event.target.value)} />
+      </Field>
+      {error && <p className={alertClass} role="alert">{error}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" onClick={() => void decide("accept")} disabled={submitting}>采纳</Button>
+        <Button type="button" size="sm" variant="outline" onClick={() => void decide("reject")} disabled={submitting}>拒绝</Button>
       </div>
-    </div> : <p className="agent-meta">
+    </div> : <p className="text-xs text-muted-foreground wrap-anywhere">
       {state.kind === "accepted" ? "已采纳" : "已拒绝"} · {state.by} · {formatDateTime(state.at)}
       {state.kind === "rejected" && state.reason && `：${state.reason}`}
     </p>}

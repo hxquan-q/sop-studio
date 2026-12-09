@@ -1,4 +1,4 @@
-import { Badge } from "@raystack/apsara";
+import { Badge } from "@/components/ui/badge";
 import type { Finding } from "../model/Finding";
 import type { FieldRef } from "../model/FieldRef";
 import { refLabel } from "../lib/labels";
@@ -11,28 +11,30 @@ type FindingListProps = {
 };
 
 export function FindingList({ findings, onPick }: FindingListProps) {
-  if (findings.length === 0) return <p className="sop-none">无发现</p>;
+  if (findings.length === 0) return <p className="text-xs text-muted-foreground">无发现</p>;
   return (
-    <ul className="sop-findings">
+    <ul className="flex flex-col gap-2">
       {[...findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking")).map((finding) => {
         const body = (
           <>
-            <span className="sop-finding-target">
-              {finding.pageId && <code>{finding.pageId}</code>}
+            <span className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              {finding.pageId && <code className="font-mono">{finding.pageId}</code>}
               {refLabel(finding.target)}
-              {finding.severity === "blocking" && <Badge variant="danger" size="micro">阻断</Badge>}
+              {finding.severity === "blocking" && (
+                <Badge variant="outline" className="bg-destructive-soft text-destructive">阻断</Badge>
+              )}
             </span>
-            <span className="sop-finding-message">{finding.message}</span>
+            <span className="font-semibold group-hover/finding:text-primary">{finding.message}</span>
             {(finding.expected !== undefined || finding.actual !== undefined) && (
-              <span className="sop-finding-values">
+              <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs">
                 {finding.expected !== undefined && (
                   <span>
-                    依据 <b>{finding.expected || "（空）"}</b>
+                    依据 <b className="font-mono">{finding.expected || "（空）"}</b>
                   </span>
                 )}
                 {finding.actual !== undefined && (
                   <span>
-                    文件 <b>{finding.actual || "（空）"}</b>
+                    文件 <b className="font-mono text-destructive">{finding.actual || "（空）"}</b>
                   </span>
                 )}
               </span>
@@ -40,13 +42,14 @@ export function FindingList({ findings, onPick }: FindingListProps) {
           </>
         );
         return (
-          <li key={`${finding.pageId ?? ""}:${finding.id}`} className="sop-finding">
+          <li key={`${finding.pageId ?? ""}:${finding.id}`} className="flex flex-col gap-2 rounded-lg border bg-card px-3 py-2.5">
             {onPick ? (
-              <button type="button" className="sop-finding-main" onClick={() => onPick(finding.target, finding)}>
+              <button type="button" className="group/finding flex w-full cursor-pointer flex-col gap-1 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+                onClick={() => onPick(finding.target, finding)}>
                 {body}
               </button>
             ) : (
-              <div className="sop-finding-main">{body}</div>
+              <div className="flex flex-col gap-1">{body}</div>
             )}
             {finding.sources.length > 0 && <SourceList sources={finding.sources} />}
           </li>

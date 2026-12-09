@@ -1,7 +1,7 @@
 //! 对话运行时：用假 Rebon 走一轮的推进、插话、立即插话、停止、出错、防空转、
 //! 派子 Agent、主 Agent 进程的复用、换模型重启和空闲回收，以及重启应用时收尾未结束的轮次。
 //! 再经 `/api` 走模型服务设置和测试连接、新建对话和事件流、传附件、回答提问、确认计划，
-//! 主 Agent 用附件新建项目，以及没启用运行时的情形。
+//! 主 Agent 打开项目文件夹并放进附件，以及没启用运行时的情形。
 //!
 //! 运行：`cargo test -p sop-server --test chat`
 
@@ -12,6 +12,7 @@ mod support;
 
 use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,16 +21,19 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::routing::get;
 use futures_util::StreamExt;
-use sample::{ROUTE, assembly, bom_xlsx, form};
+use sample::{ROUTE, assembly, bom_xlsx, bom_xlsx_with_drawing, form};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_model::{
-    Actor, ChatEvent, ChatMode, CompanyLibrary, EventBody, FlowStep, ModelRef, Page, Project,
-    SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
+    Actor, ChatEvent, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FlowStep, ModelRef, Page,
+    Project, SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig};
-use sop_store::{NewTask, Store};
-use support::{layout, page, tools};
+use sop_store::{NewTask, Store, sha256_hex};
+use sop_writer::drawing::Drawing;
+use sop_writer::package::{parse_rels, rels_path, resolve_target};
+use sop_writer::{BookView, SourceBook};
+use support::{layout, page, template, tools};
 use tempfile::TempDir;
 use tokio::time::Instant;
 use tower::ServiceExt;
@@ -95,6 +99,14 @@ struct Harness {
 
 /// 带项目 demo 的存储、两种模型的设置、在本机端口上服务的应用，以及一个归到 demo 的新对话。
 async fn harness(idle: Duration, stall: Duration) -> Result<Harness, Box<dyn Error>> {
+    harness_with_solidcraft(idle, stall, None).await
+}
+
+async fn harness_with_solidcraft(
+    idle: Duration,
+    stall: Duration,
+    solidcraft: Option<PathBuf>,
+) -> Result<Harness, Box<dyn Error>> {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;
     store.put_library(&library()?)?;
@@ -119,7 +131,7 @@ async fn harness(idle: Duration, stall: Duration) -> Result<Harness, Box<dyn Err
     let mut config = ChatConfig::new(Arc::new(fake.clone()), root, base_url);
     config.idle = idle;
     config.stall = stall;
-    let state = AppState::new(store, None, None)?.with_chat(config)?;
+    let state = AppState::new(store, None, solidcraft)?.with_chat(config)?;
     tokio::spawn(sop_server::serve(listener, state.router()));
 
     let side = Store::open(dir.path().join("data"))?;
@@ -133,6 +145,237 @@ async fn harness(idle: Duration, stall: Duration) -> Result<Harness, Box<dyn Err
         fake,
         cid,
     })
+}
+
+async fn scripted_tool(h: &Harness, text: &str) -> Result<(Turn, Value), Box<dyn Error>> {
+    let (status, result) = h
+        .http(
+            Method::POST,
+            &format!("/api/conversations/{}/messages", h.cid),
+            Some(json!({"message": message(text), "mode": "dispatch", "model": model("m")})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let turn: Turn = serde_json::from_value(result)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let output = h
+        .events()?
+        .into_iter()
+        .rev()
+        .filter(|e| e.turn_id.as_deref() == Some(&turn.id))
+        .find_map(|e| match e.body {
+            EventBody::ToolResult {
+                outcome, output, ..
+            } => Some((outcome, output)),
+            _ => None,
+        })
+        .ok_or("没有 MCP 工具结果")?;
+    assert_eq!(output.0, ToolOutcome::Ok, "{}", output.1);
+    Ok((turn, serde_json::from_str(&output.1)?))
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> TestResult {
+    let solidcraft =
+        PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
+    let step = fs::read(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
+    // https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step
+    assert_eq!(
+        sha256_hex(&step),
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let mut h = harness_with_solidcraft(LONG, LONG, Some(solidcraft)).await?;
+    let mut library = library()?;
+    let first = &mut library.layouts[0];
+    first.map.panel_slots.push("E6:H8".into());
+    let tpl = h.side.root().join("library").join(&first.template_file);
+    fs::create_dir_all(tpl.parent().ok_or("没有母版目录")?)?;
+    fs::write(
+        &tpl,
+        template(first)?.to_package("模板", first)?.to_bytes()?,
+    )?;
+    h.side.put_library(&library)?;
+    h.cid = h
+        .side
+        .create_conversation("公开样件", None, ChatMode::Dispatch, model("m"))?
+        .id;
+    let mut attachments = Vec::new();
+    for (name, bytes) in [
+        ("路线.csv", ROUTE.as_bytes().to_vec()),
+        ("bom.xlsx", bom_xlsx_with_drawing(Some("cylinder_twice"))?),
+        ("公开样件.step", step),
+    ] {
+        let (status, item) = h.attach(&h.cid, name, bytes).await?;
+        assert_eq!(status, StatusCode::OK, "{item}");
+        attachments.push(item["id"].as_str().ok_or("没有附件编号")?.to_owned());
+    }
+    let folder = h.dir.path().join("公开样件");
+    let (_, opened) = scripted_tool(
+        &h,
+        &format!(
+            "项目放在 {}\n!tool open_folder {}",
+            folder.display(),
+            json!({"path": folder, "attachments": attachments})
+        ),
+    )
+    .await?;
+    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{pid}");
+    let (status, imported) = h
+        .http(Method::GET, &format!("{project}/ingest"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(
+        imported["matches"]["lines"][0]["candidates"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{imported}"
+    );
+    let pages = h.side.pages(pid)?;
+    let page = pages
+        .iter()
+        .find(|p| p.header.operation_code == "A01")
+        .ok_or("没有装配工序页")?;
+    let other = pages
+        .iter()
+        .find(|p| p.header.operation_code == "A02")
+        .ok_or("没有检验工序页")?;
+    let (status, saved) = h.http(Method::POST, &format!("{project}/pages/{}/recipe", page.id), Some(json!({
+        "by": "工程师", "basis": "合成工序依据", "kind": "assembly", "hsf": false, "esd": false,
+        "noNewMaterial": false, "steps": ["确认指定装配位置"], "parameters": [],
+        "materials": [{"kind": "bom", "bomRow": 2, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "合成分料"}}]
+    }))).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, targets) = scripted_tool(
+        &h,
+        &format!("!tool render_targets {}", json!({"pageId": page.id})),
+    )
+    .await?;
+    assert_eq!(targets["stepAvailable"], true);
+    assert_eq!(targets["slots"][1]["range"], "E6:H8");
+    assert_eq!(targets["materials"]["items"][0]["occurrences"], json!([]));
+    assert_eq!(targets["materials"]["items"][0]["bomRow"], 2, "{targets}");
+    assert_eq!(targets["materials"]["items"][0]["candidateCount"], 2);
+    let (_, detail) = scripted_tool(
+        &h,
+        &format!(
+            "!tool render_targets {}",
+            json!({"pageId": page.id, "materialSeq": 1})
+        ),
+    )
+    .await?;
+    let choices = detail["candidates"]["items"].as_array().ok_or("没有候选")?;
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().all(|c| c["basis"] == "exactDrawing" && c["bodyCount"].as_u64().is_some_and(|b| b > 0)));
+    // 这个选择由工程师消息给出；模拟 ACP 对端只调用相应 Studio 工具。
+    let occurrence = "2/5";
+    assert!(
+        choices.iter().any(|c| c["occurrence"] == occurrence),
+        "{choices:?}"
+    );
+    let (turn, queued) = scripted_tool(&h, &format!("工程师确认画实例 {occurrence}，放第二个图位。\n!tool render {}", json!({"pageId": page.id, "order": {"purpose": "localAssembly", "slot": 1, "side": "front", "intent": "看清指定装配位置", "focus": [{"occurrence": occurrence}]}}))).await?;
+    let job = queued["jobId"].as_str().ok_or("没有出图作业编号")?;
+    let (status, result) = h
+        .http(Method::GET, &format!("/api/renders/{job}"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    assert!(h.side.page(pid, &other.id)?.panels.is_empty());
+    let actual = h.side.page(pid, &page.id)?;
+    assert_eq!(actual.panels.len(), 1);
+    let panel = &actual.panels[0];
+    let png = fs::read(h.side.project_file(pid, &panel.image)?)?;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let (_, writes) = h
+        .http(Method::GET, &format!("/api/turns/{}/writes", turn.id), None)
+        .await?;
+    assert!(
+        writes.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["after"] == panel.image && row["sources"][0]["reference"] == occurrence
+            })
+        }),
+        "{writes}"
+    );
+    let (status, revision) = h
+        .http(
+            Method::POST,
+            &format!("{project}/generate"),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{revision}");
+    let file = h
+        .state
+        .router()
+        .oneshot(
+            Request::get(format!("{project}/revisions/1/file"))
+                .header(header::HOST, "127.0.0.1:5180")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(file.status(), StatusCode::OK);
+    let workbook = to_bytes(file.into_body(), usize::MAX).await?;
+    assert_eq!(revision["file"]["sha256"], sha256_hex(&workbook));
+    let view = BookView::open(&workbook)?;
+    let sheet = view.sheet(&page.sheet_name)?;
+    let picture = sheet.shape(&panel.id).ok_or("Excel 缺少指定图位的图")?;
+    let from = picture.from.ok_or("Excel 图没有锚点")?;
+    assert_eq!((from.col, from.row), (4, 5), "该图锚在第二图位 E6");
+    assert_eq!(sheet.text("A5")?.as_deref(), Some("PART-1"));
+    assert!(
+        sheet
+            .text("B2")?
+            .is_some_and(|text| text.contains(DRAFT_LABEL))
+    );
+    assert!(view.sheet(&other.sheet_name)?.shape(&panel.id).is_none());
+    assert_eq!(
+        picture_sha256(&workbook, &page.sheet_name, &panel.id)?,
+        sha256_hex(&png)
+    );
+    let (status, _) = h
+        .http(
+            Method::POST,
+            &format!("{project}/revisions/1/sign"),
+            Some(
+                json!({"sha256": revision["file"]["sha256"], "name": "工程师", "role": "drafter"}),
+            ),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "保留 Agent 草稿时不能署名");
+    Ok(())
+}
+
+/// 沿指定工作表、图形锚点和 OOXML 关系定位最终图片，不能把任意包内媒体当成该图位的图。
+fn picture_sha256(workbook: &[u8], sheet: &str, panel: &str) -> Result<String, Box<dyn Error>> {
+    let book = SourceBook::open(workbook)?;
+    let package = book.package();
+    let sheet = &book
+        .sheets()
+        .iter()
+        .find(|entry| entry.name == sheet)
+        .ok_or("没有工作表")?
+        .part;
+    let drawing = parse_rels(&package.text(&rels_path(sheet))?)?
+        .into_iter()
+        .find(|r| r.kind() == "drawing" && !r.external)
+        .ok_or("没有绘图关系")?;
+    let part = resolve_target(sheet, &drawing.target);
+    let anchor = Drawing::parse(&package.text(&part)?)?
+        .anchors()?
+        .into_iter()
+        .find(|anchor| anchor.name == panel)
+        .ok_or("没有指定绘图锚点")?;
+    let image = parse_rels(&package.text(&rels_path(&part))?)?
+        .into_iter()
+        .find(|r| r.kind() == "image" && !r.external && anchor.embeds.contains(&r.id))
+        .ok_or("图位没有图片关系")?;
+    let bytes = package
+        .get(&resolve_target(&part, &image.target))
+        .ok_or("缺少图片")?;
+    Ok(sha256_hex(bytes))
 }
 
 impl Harness {
@@ -941,7 +1184,7 @@ async fn attachment_is_stored_and_described() -> TestResult {
 }
 
 #[tokio::test]
-async fn create_project_imports_the_files_and_binds_the_conversation() -> TestResult {
+async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     h.cid = h
         .side
@@ -950,26 +1193,29 @@ async fn create_project_imports_the_files_and_binds_the_conversation() -> TestRe
     let mut ids = Vec::new();
     for (name, content) in [
         ("路线.csv", ROUTE.as_bytes().to_vec()),
+        ("bom.xlsx", bom_xlsx()?),
         ("实例.json", serde_json::to_vec(&assembly())?),
     ] {
         let (status, attached) = h.attach(&h.cid, name, content).await?;
         assert_eq!(status, StatusCode::OK, "{attached}");
         ids.push(attached["id"].as_str().ok_or("附件没有编号")?.to_owned());
     }
-    // BOM 按本机绝对路径给。
-    let bom = h.dir.path().join("bom.xlsx");
-    fs::write(&bom, bom_xlsx()?)?;
-    let args = |route: &str| {
-        json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
-               "route": route, "bom": bom, "assembly": ids[1]})
-    };
+    let folder = h.dir.path().join("新产品");
+    let args = |attachments: &[String]| json!({"path": folder, "attachments": attachments});
+    // 路径要在工程师的消息里出现，Agent 照抄。
     let turn = h
         .send(&format!(
-            "!tool create_project {}\n!tool create_project {}",
-            args("nope"),
-            args(&ids[0])
+            "项目放在 {}\n!tool open_folder {}",
+            folder.display(),
+            args(&["nope".to_owned()])
         ))
         .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    assert!(
+        h.side.projects()?.iter().all(|p| p.folder.is_none()) && !folder.exists(),
+        "附件不对时不建项目"
+    );
+    let turn = h.send(&format!("!tool open_folder {}", args(&ids))).await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
 
     let events = h.events()?;
@@ -987,45 +1233,114 @@ async fn create_project_imports_the_files_and_binds_the_conversation() -> TestRe
         "{results:?}"
     );
     let Some((ToolOutcome::Ok, output)) = results.get(1) else {
-        return Err(format!("新建项目没有排上：{results:?}").into());
+        return Err(format!("打开文件夹没成：{results:?}").into());
     };
-    let queued: Value = serde_json::from_str(output)?;
-    assert_eq!(queued["projectId"], "new-1");
+    let opened: Value = serde_json::from_str(output)?;
+    assert_eq!(opened["project"]["name"], "新产品");
+    assert_eq!(opened["import"]["kind"], "running", "{opened}");
     // 导入完成的通知交给主 Agent 后，它又答了一段。
     assert_eq!(replies(&events, agent), "好的。");
+    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
     assert_eq!(
         h.side.conversation(&h.cid)?.project_id.as_deref(),
-        Some("new-1")
+        Some(pid)
     );
-    assert_eq!(h.side.project("new-1")?.route.len(), 2);
+    assert_eq!(h.side.project(pid)?.route.len(), 2);
+    for name in ["路线.csv", "bom.xlsx", "实例.json"] {
+        assert!(folder.join(name).is_file(), "{name} 没复制进文件夹");
+    }
+
+    // 已归属的对话不能换到别的文件夹。
+    let other = h.dir.path().join("另一个");
+    let turn = h
+        .send(&format!(
+            "换到 {}\n!tool open_folder {}",
+            other.display(),
+            json!({"path": other})
+        ))
+        .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    assert!(matches!(
+        h.events()?.iter().rev().find_map(|e| match &e.body {
+            EventBody::ToolResult { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        }),
+        Some(ToolOutcome::Blocked { reason }) if reason.contains("另开对话")
+    ));
+    assert!(!other.exists());
     Ok(())
 }
 
 #[tokio::test]
-async fn drafting_sub_agent_cannot_create_a_project() -> TestResult {
+async fn a_read_only_turn_neither_imports_nor_waits_for_an_import() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let folder = h.dir.path().join("新产品");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(folder.join("bom.xlsx"), bom_xlsx()?)?;
+    fs::write(folder.join("实例.json"), serde_json::to_vec(&assembly())?)?;
+    let pid = h.side.open_folder(&folder.to_string_lossy())?.id;
+    h.cid = h
+        .side
+        .create_conversation("问", Some(&pid), ChatMode::Ask, model("m"))?
+        .id;
+    let ask = |text: &str| {
+        h.state
+            .send_message(&h.cid, message(text), ChatMode::Ask, model("m"), false)
+    };
+
+    let turn = api(ask("!tool files {}").await)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let (_, jobs) = h.http(Method::GET, "/api/imports", None).await?;
+    assert_eq!(jobs, json!([]), "问答模式读文件夹不导入");
+
+    // 工程师在界面上读文件夹排上导入：问答的这一轮不等它，也不收导入的通知。
+    let turn = api(ask("!sleep 1000\n!say 看完了").await)?;
+    let uri = format!("/api/projects/{pid}/folder");
+    let (_, mut state) = h.http(Method::GET, &uri, None).await?;
+    assert_eq!(state["import"]["kind"], "running", "{state}");
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = h.http(Method::GET, &uri, None).await?.1;
+    }
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    let events: Vec<ChatEvent> = h
+        .events()?
+        .into_iter()
+        .filter(|e| e.turn_id.as_deref() == Some(turn.id.as_str()))
+        .collect();
+    assert_eq!(replies(&events, agent), "看完了");
+    Ok(())
+}
+
+#[tokio::test]
+async fn drafting_sub_agent_cannot_open_a_folder() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     let task = h.task("补齐用量")?;
-    let create = json!({"id": "new-1", "name": "新产品", "model": "N-2", "revision": "V1",
-                        "route": "a1", "bom": "a2", "assembly": "a3"});
+    let open = json!({"path": h.dir.path().join("新产品")});
     let args = json!({"taskId": task, "scope": "draft", "operationIds": ["OP2"],
-                      "brief": format!("!tool create_project {create}\n!say 建不了")});
+                      "brief": format!("!tool open_folder {open}\n!say 开不了")});
     let turn = h.send(&format!("!tool dispatch {args}")).await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
 
     let allow = h.fake.allow_lists();
-    assert!(allow[0].contains("create_project"));
+    assert!(allow[0].contains("open_folder"));
     assert!(
-        !allow[1].contains("create_project"),
-        "起草的子 Agent 不能新建项目"
+        !allow[1].contains("open_folder"),
+        "起草的子 Agent 不能打开文件夹"
     );
     let events = h.events()?;
     assert!(
-        !events.iter().any(
-            |e| matches!(&e.body, EventBody::ToolCall { tool, .. } if tool == "create_project")
-        ),
+        !events
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::ToolCall { tool, .. } if tool == "open_folder")),
         "许可被拒，没有调到 Studio"
     );
     let sub = |a: &Actor| matches!(a, Actor::SubAgent { .. });
-    assert_eq!(replies(&events, sub), "建不了");
+    assert_eq!(replies(&events, sub), "开不了");
     Ok(())
 }

@@ -1,19 +1,16 @@
-import { Badge } from "@raystack/apsara";
 import { BadgeCheck, CircleDashed, CircleQuestionMark, Eye, GitMerge, LoaderCircle, OctagonX, type LucideIcon } from "lucide-react";
-import type { ComponentProps } from "react";
+import { Badge } from "@/components/ui/badge";
 import type { WorkState } from "../model/WorkState";
 import { stateLabels, type StateKind } from "../lib/labels";
 
-type BadgeVariant = NonNullable<ComponentProps<typeof Badge>["variant"]>;
-
-const variants: Record<StateKind, BadgeVariant> = {
-  generating: "accent",
-  failed: "danger",
-  conflict: "danger",
-  needsConfirmation: "warning",
-  readyForReview: "accent",
-  signed: "success",
-  draft: "neutral",
+const tones: Record<StateKind, string> = {
+  generating: "bg-primary-soft text-primary",
+  failed: "bg-destructive-soft text-destructive",
+  conflict: "bg-conflict-soft text-conflict",
+  needsConfirmation: "bg-warning-soft text-warning",
+  readyForReview: "bg-review-soft text-review",
+  signed: "bg-success-soft text-success",
+  draft: "bg-muted text-muted-foreground",
 };
 
 export const stateIcons: Record<StateKind, LucideIcon> = {
@@ -29,7 +26,8 @@ export const stateIcons: Record<StateKind, LucideIcon> = {
 export function StateBadge({ state }: { state: WorkState }) {
   const Icon = stateIcons[state.kind];
   return (
-    <Badge variant={variants[state.kind]} size="small" icon={<Icon size={12} strokeWidth={2.2} />}>
+    <Badge variant="outline" className={tones[state.kind]}>
+      <Icon data-icon="inline-start" />
       {stateLabels[state.kind]}
     </Badge>
   );

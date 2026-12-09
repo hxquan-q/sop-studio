@@ -321,6 +321,9 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         Command::Generate { store, project } => {
             let mut store = store.open()?;
             let revision = store.generate(&project)?;
+            if let Some(reason) = &revision.output_skipped {
+                eprintln!("修订没有复制进项目文件夹：{reason}");
+            }
             print_gate(&store, &project, revision.number)?;
         }
         Command::Upload {

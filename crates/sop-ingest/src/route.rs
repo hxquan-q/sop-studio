@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use crate::{
     IngestError,
-    table::{Row, cell, column, sheet_rows, workbook, workbook_error},
+    table::{Row, cell, column, is_workbook, sheet_rows, workbook, workbook_error},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -153,16 +153,21 @@ fn parse_rows(rows: &[Row], label: &str) -> Result<Option<RouteDraft>, IngestErr
     }))
 }
 
-fn read_csv(path: &Path) -> Result<Option<RouteDraft>, IngestError> {
+fn csv_reader() -> csv::ReaderBuilder {
+    let mut builder = csv::ReaderBuilder::new();
+    builder.has_headers(false).flexible(true);
+    builder
+}
+
+/// `path` 用在出错说明里。
+fn read_csv<R: std::io::Read>(
+    mut reader: csv::Reader<R>,
+    path: &str,
+) -> Result<Option<RouteDraft>, IngestError> {
     let fault = |source| IngestError::Csv {
-        path: path.display().to_string(),
+        path: path.to_owned(),
         source,
     };
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_path(path)
-        .map_err(fault)?;
     let mut rows = Vec::new();
     let mut record = csv::StringRecord::new();
     while reader.read_record(&mut record).map_err(fault)? {
@@ -175,11 +180,17 @@ fn read_csv(path: &Path) -> Result<Option<RouteDraft>, IngestError> {
     parse_rows(&rows, "")
 }
 
-/// 读取 xls、xlsx 或 UTF-8 CSV，按列名查找路线表。
+/// 读取 xls、xlsx 或 UTF-8 CSV，按列名查找路线表。格式按文件头判断，不看扩展名。
 pub fn read_route(path: &Path) -> Result<RouteDraft, IngestError> {
-    let extension = path.extension().and_then(|ext| ext.to_str());
-    let draft = if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("csv")) {
-        read_csv(path)?
+    let draft = if !is_workbook(path)? {
+        let label = path.display().to_string();
+        let reader = csv_reader()
+            .from_path(path)
+            .map_err(|source| IngestError::Csv {
+                path: label.clone(),
+                source,
+            })?;
+        read_csv(reader, &label)?
     } else {
         let mut book = workbook(path)?;
         let mut draft = None;
@@ -198,5 +209,14 @@ pub fn read_route(path: &Path) -> Result<RouteDraft, IngestError> {
         }
         draft
     };
+    found(draft)
+}
+
+/// 把一段内容（如文件开头）当 UTF-8 CSV 查找路线表，用来按内容认出路线文件。
+pub fn read_route_csv(bytes: &[u8]) -> Result<RouteDraft, IngestError> {
+    found(read_csv(csv_reader().from_reader(bytes), "（内容）")?)
+}
+
+fn found(draft: Option<RouteDraft>) -> Result<RouteDraft, IngestError> {
     draft.ok_or_else(|| IngestError::Invalid("找不到工艺路线表头：工序号、工序名称".into()))
 }

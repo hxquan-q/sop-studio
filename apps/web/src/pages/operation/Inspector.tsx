@@ -1,6 +1,7 @@
-import { IconButton } from "@raystack/apsara";
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
@@ -13,6 +14,7 @@ import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { StateBadge } from "../../components/StateBadge";
 import { emuToMm } from "../../lib/emu";
+import { fixtureUrl } from "../../data/fixtures";
 import { findingsFor } from "../../lib/fieldRef";
 import {
   documentFieldLabels,
@@ -32,6 +34,8 @@ import { cellFor, roundsLabel, type DraftCell } from "./drafts";
 import { protectionNeedsDecision } from "./protection";
 
 type Inspected = { title: string; rows: FieldRow[]; sources: Source[] | null };
+
+export const inspectorClass = "grid content-start gap-5 p-4";
 
 function rectMm(rect: Rect): string {
   return `${emuToMm(rect.x)}, ${emuToMm(rect.y)} · ${emuToMm(rect.cx)} × ${emuToMm(rect.cy)} mm`;
@@ -55,7 +59,7 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
       const part = library?.standardParts.find((item) => item.partNo === line.partNo);
       const rows: FieldRow[] = [
         { label: "序号", value: line.seq },
-        { label: materialAttrLabels.partNo, value: <code>{line.partNo}</code>, emphasis: ref.attr === "partNo" },
+        { label: materialAttrLabels.partNo, value: <code className="font-mono text-xs">{line.partNo}</code>, emphasis: ref.attr === "partNo" },
         { label: materialAttrLabels.name, value: line.name, emphasis: ref.attr === "name" },
         { label: "身份", value: roleLabel(line.role) ?? "直接投料" },
         { label: materialAttrLabels.qtyPage, value: formatQuantity(line.qtyPage), emphasis: ref.attr === "qtyPage" },
@@ -101,9 +105,9 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
         rows: [
           { label: "名称", value: tool.name, emphasis: true },
           { label: "数量", value: formatQuantity(tool.qty) },
-          { label: "公司库", value: entry ? <code>{entry.id}</code> : "" },
+          { label: "公司库", value: entry ? <code className="font-mono text-xs">{entry.id}</code> : "" },
           { label: "规格", value: entry?.spec ?? "" },
-          { label: "工装图号", value: entry?.drawingNo ? <code>{entry.drawingNo}</code> : "" },
+          { label: "工装图号", value: entry?.drawingNo ? <code className="font-mono text-xs">{entry.drawingNo}</code> : "" },
         ],
         sources: null,
       };
@@ -115,8 +119,8 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
         title: "标注",
         rows: [
           { label: "文字", value: callout.text, emphasis: true },
-          { label: "编号", value: <code>{callout.id}</code> },
-          { label: "所在图", value: <code>{callout.panelId}</code> },
+          { label: "编号", value: <code className="font-mono text-xs">{callout.id}</code> },
+          { label: "所在图", value: <code className="font-mono text-xs">{callout.panelId}</code> },
           { label: "标注框", value: rectMm(callout.rect) },
           { label: "指针尖端", value: `${emuToMm(callout.tip.x)}, ${emuToMm(callout.tip.y)} mm` },
           { label: "三维锚点", value: callout.anchorId ?? "" },
@@ -129,14 +133,14 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
       if (!panel) return null;
       const view = project.views.find((item) => item.id === panel.viewId);
       const rows: FieldRow[] = [
-        { label: "编号", value: <code>{panel.id}</code> },
-        { label: "视图", value: <code>{panel.viewId}</code> },
+        { label: "编号", value: <code className="font-mono text-xs">{panel.id}</code> },
+        { label: "视图", value: <code className="font-mono text-xs">{panel.viewId}</code> },
         { label: "用途", value: view ? viewPurposeLabels[view.purpose] : "" },
         { label: "来源", value: view ? viewSourceLabels[view.source.kind] : "", emphasis: true },
       ];
       if (view?.source.kind === "historical") rows.push({ label: "不能重出", value: view.source.reason });
       rows.push(
-        { label: "图片", value: <code>{panel.image}</code> },
+        { label: "图片", value: <code className="font-mono text-xs">{panel.image}</code> },
         { label: "位置", value: rectMm(panel.rect) },
         { label: "标注", value: page.callouts.filter((item) => item.panelId === panel.id).length },
       );
@@ -159,7 +163,7 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
       return {
         title: refLabel(ref),
         rows: [
-          { label: "版本", value: <code>{entry.version}</code>, emphasis: true },
+          { label: "版本", value: <code className="font-mono text-xs">{entry.version}</code>, emphasis: true },
           { label: "记录", value: entry.description },
           { label: "日期", value: entry.date },
         ],
@@ -184,27 +188,60 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
-function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: FieldRef) => void }) {
+/** 图位草稿的一侧：前后都是项目目录里的图片路径，空表示没有图。 */
+function DraftImage({ label, alt, path, assetUrl }: {
+  label: string;
+  alt: string;
+  path: string;
+  assetUrl: (path: string) => string;
+}) {
   return (
-    <ul className="sop-findings">
+    <span className="flex min-w-0 flex-col gap-1">
+      <span className="text-muted-foreground">{label}</span>
+      {path ? (
+        <img src={assetUrl(path)} alt={alt} className="aspect-4/3 w-full rounded-sm border bg-muted object-contain" />
+      ) : (
+        <span className="grid aspect-4/3 place-items-center rounded-sm border border-dashed border-input bg-muted/30 text-muted-foreground">
+          无图
+        </span>
+      )}
+    </span>
+  );
+}
+
+function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
+  cells: DraftCell[];
+  onPick?: (target: FieldRef) => void;
+  assetUrl?: (path: string) => string;
+}) {
+  return (
+    <ul className="flex flex-col gap-2">
       {cells.map((cell, index) => {
         const body = (
           <>
-            <span className="sop-finding-target">{refLabel(cell.target)}</span>
-            <span className="sop-finding-message">{cell.rationale}</span>
-            <span className="sop-finding-values">
-              <span>原 <b>{cell.before || "（空）"}</b></span>
-              <span>改为 <b>{cell.after || "（空）"}</b></span>
-            </span>
-            <span className="sop-finding-by">Agent · 第 {cell.round} 轮</span>
+            <span className="text-xs text-muted-foreground">{refLabel(cell.target)}</span>
+            <span className="font-semibold group-hover/change:text-primary">{cell.rationale}</span>
+            {cell.target.kind === "panel" ? (
+              <span className="grid grid-cols-2 gap-2 text-xs">
+                <DraftImage label="原" alt="原图" path={cell.before} assetUrl={assetUrl} />
+                <DraftImage label="改为" alt="草稿图" path={cell.after} assetUrl={assetUrl} />
+              </span>
+            ) : (
+              <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs">
+                <span>原 <b className="font-mono text-muted-foreground line-through">{cell.before || "（空）"}</b></span>
+                <span>改为 <b className="font-mono text-review">{cell.after || "（空）"}</b></span>
+              </span>
+            )}
+            <span className="text-xs text-muted-foreground">Agent · 第 {cell.round} 轮</span>
           </>
         );
         return (
-          <li key={index} className="sop-finding is-change">
+          <li key={index} className="flex flex-col gap-2 rounded-lg border bg-card px-3 py-2.5">
             {onPick ? (
-              <button type="button" className="sop-finding-main" onClick={() => onPick(cell.target)}>{body}</button>
+              <button type="button" className="group/change flex w-full cursor-pointer flex-col gap-1 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+                onClick={() => onPick(cell.target)}>{body}</button>
             ) : (
-              <div className="sop-finding-main">{body}</div>
+              <div className="flex flex-col gap-1">{body}</div>
             )}
             <SourceList sources={cell.sources} />
           </li>
@@ -215,10 +252,14 @@ function ChangeList({ cells, onPick }: { cells: DraftCell[]; onPick?: (target: F
 }
 
 /** 本页 Agent 草稿逐格列出；点一格选中它。 */
-export function ChangeSection({ cells, onSelect }: { cells: DraftCell[]; onSelect: (ref: FieldRef) => void }) {
+export function ChangeSection({ cells, onSelect, assetUrl }: {
+  cells: DraftCell[];
+  onSelect: (ref: FieldRef) => void;
+  assetUrl?: (path: string) => string;
+}) {
   return (
     <Section title="本页改动" count={cells.length}>
-      <ChangeList cells={cells} onPick={onSelect} />
+      <ChangeList cells={cells} onPick={onSelect} assetUrl={assetUrl} />
     </Section>
   );
 }
@@ -234,7 +275,7 @@ export function FindingSection({ findings, onSelect }: { findings: Finding[]; on
 export function PageSection({ page, cells }: { page: Page; cells: DraftCell[] }) {
   const rows: FieldRow[] = [
     { label: "工作表", value: page.sheetName },
-    { label: "版式", value: <code>{page.layoutId}</code> },
+    { label: "版式", value: <code className="font-mono text-xs">{page.layoutId}</code> },
     { label: "物料", value: page.materials.length },
     { label: "图 / 标注", value: `${page.panels.length} / ${page.callouts.length}` },
     { label: "人工改写", value: page.overrides.length },
@@ -259,14 +300,15 @@ type InspectorProps = {
   cells: DraftCell[];
   /** 在线项目的修改建议。 */
   proposals?: ReactNode;
+  assetUrl?: (path: string) => string;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals }: InspectorProps) {
+export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals, assetUrl }: InspectorProps) {
   const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
   if (!selected || !inspected) {
     return (
-      <div className="inspector">
-        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} />}
+      <div className={inspectorClass}>
+        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} assetUrl={assetUrl} />}
         {proposals}
         <FindingSection findings={findings} onSelect={onSelect} />
         <PageSection page={page} cells={cells} />
@@ -276,17 +318,22 @@ export function Inspector({ page, project, library, findings, selected, onSelect
   const hits = findingsFor(selected, findings);
   const change = cellFor(cells, selected);
   return (
-    <div className="inspector">
-      <header className="inspector-head">
-        <h2>{inspected.title}</h2>
-        <IconButton size={2} aria-label="取消选择" onClick={() => onSelect(null)}>
-          <X size={16} />
-        </IconButton>
+    <div className={inspectorClass}>
+      <header className="flex items-center justify-between gap-2">
+        <h2 className="text-base font-semibold wrap-anywhere">{inspected.title}</h2>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="取消选择" onClick={() => onSelect(null)}>
+              <X />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>取消选择</TooltipContent>
+        </Tooltip>
       </header>
       <FieldList rows={inspected.rows} />
       {change && (
         <Section title="Agent 改动">
-          <ChangeList cells={[change]} />
+          <ChangeList cells={[change]} assetUrl={assetUrl} />
         </Section>
       )}
       <Section title="来源" count={inspected.sources?.length ?? 0}>

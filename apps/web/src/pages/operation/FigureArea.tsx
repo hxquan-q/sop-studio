@@ -1,12 +1,14 @@
 import type { CSSProperties } from "react";
+import { Badge } from "@/components/ui/badge";
 import type { Callout } from "../../model/Callout";
 import type { Panel } from "../../model/Panel";
 import type { Rect } from "../../model/Rect";
 import { figureBounds, leaderStart, toPercent } from "../../lib/emu";
 import { fixtureUrl } from "../../data/fixtures";
+import { cellFor } from "./drafts";
 import { Changed, Pick, usePreview } from "./preview";
 
-/** 表格里标注文字约 9pt（114300 EMU），按图区宽度换算成 cqw；cqw 要在 .figure 的子元素上解析，所以经自定义属性传下去。 */
+/** 表格里标注文字约 9pt（114300 EMU），按图区宽度换算成 cqw；cqw 要在图区的子元素上解析，所以经自定义属性传下去。 */
 const CALLOUT_FONT_EMU = 114300;
 
 function boxStyle(rect: Rect, bounds: Rect) {
@@ -15,14 +17,20 @@ function boxStyle(rect: Rect, bounds: Rect) {
 }
 
 export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string }) {
-  const { selected } = usePreview();
+  const { selected, drafts } = usePreview();
   const bounds = figureBounds(panels, callouts);
-  if (!bounds) return <div className="figure-empty">无图</div>;
+  if (!bounds) {
+    return (
+      <div className="grid place-items-center rounded-xs border border-dashed border-input bg-muted/30 px-4 py-10 text-xs text-muted-foreground">
+        无图
+      </div>
+    );
+  }
   const dot = bounds.cx / 260;
   const isSelected = (id: string) => selected?.kind === "callout" && selected.id === id;
   return (
     <div
-      className="figure"
+      className="@container relative w-full"
       style={
         {
           aspectRatio: `${bounds.cx} / ${bounds.cy}`,
@@ -31,32 +39,32 @@ export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels
       }
     >
       {panels.map((panel) => (
-        <Pick key={panel.id} target={{ kind: "panel", id: panel.id }} className="figure-panel" style={boxStyle(panel.rect, bounds)} label={panel.id}>
-          <img src={assetUrl(panel.image)} alt="" draggable={false} />
+        <Pick key={panel.id} target={{ kind: "panel", id: panel.id }} look="panel" style={boxStyle(panel.rect, bounds)} label={panel.id}>
+          <img src={assetUrl(panel.image)} alt="" draggable={false} className="pointer-events-none block size-full object-fill select-none" />
+          {cellFor(drafts, { kind: "panel", id: panel.id })?.after === panel.image && (
+            <Badge variant="outline" className="absolute top-1 left-1 z-2 bg-review-soft text-review">草稿</Badge>
+          )}
         </Pick>
       ))}
       {callouts.map((callout) => (
-        <Pick
-          key={callout.id}
-          target={{ kind: "callout", id: callout.id }}
-          className="figure-callout"
-          style={boxStyle(callout.rect, bounds)}
-        >
+        <Pick key={callout.id} target={{ kind: "callout", id: callout.id }} look="callout" style={boxStyle(callout.rect, bounds)}>
           <Changed target={{ kind: "callout", id: callout.id }}>{callout.text}</Changed>
         </Pick>
       ))}
       <svg
-        className="figure-leaders"
+        className="pointer-events-none absolute inset-0 z-2 size-full overflow-visible"
         viewBox={`${bounds.x} ${bounds.y} ${bounds.cx} ${bounds.cy}`}
         preserveAspectRatio="none"
         aria-hidden="true"
       >
         {callouts.map((callout) => {
           const start = leaderStart(callout.rect, callout.tip);
+          const active = isSelected(callout.id);
           return (
-            <g key={callout.id} className={isSelected(callout.id) ? "is-selected" : undefined}>
-              <line x1={start.x} y1={start.y} x2={callout.tip.x} y2={callout.tip.y} vectorEffect="non-scaling-stroke" />
-              <circle cx={callout.tip.x} cy={callout.tip.y} r={dot} />
+            <g key={callout.id}>
+              <line x1={start.x} y1={start.y} x2={callout.tip.x} y2={callout.tip.y} vectorEffect="non-scaling-stroke"
+                className={active ? "stroke-primary stroke-2" : "stroke-foreground stroke-[1.25]"} />
+              <circle cx={callout.tip.x} cy={callout.tip.y} r={dot} className={active ? "fill-primary" : "fill-foreground"} />
             </g>
           );
         })}

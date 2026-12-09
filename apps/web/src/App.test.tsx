@@ -1,11 +1,55 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 
+const desktopWidth = window.innerWidth;
+
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
+  localStorage.clear();
+  sessionStorage.clear();
   window.history.replaceState(null, "", "/");
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: desktopWidth });
 });
+
+const chatSettings = {
+  providers: [{
+    id: "p", name: "本地", baseUrl: "http://127.0.0.1:1", keySet: true,
+    models: [{ id: "m", contextWindow: 8192, maxOutputTokens: 1024, vision: false }],
+  }],
+  subAgents: 3,
+  limits: { maxRework: 3, subAgentsMin: 1, subAgentsMax: 8, subAgentsDefault: 3 },
+};
+
+type Route = (init?: RequestInit) => Response;
+
+/** 按地址应答的 fetch；对话设置一律给一个能用的模型，没列出的地址 404。 */
+function stubApi(routes: Record<string, Route>) {
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    const route = routes[url] ?? (url.startsWith("/api/chat/") ? () => Response.json(chatSettings) : undefined);
+    return route ? route(init) : new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+/** 只有一个项目 `p1` 的存储。 */
+function oneProject(project: Record<string, unknown>, extra: Record<string, Route> = {}) {
+  const full = { id: "p1", name: "样品", model: "", revision: "", route: [], ...project };
+  return stubApi({
+    "/api/projects": () => Response.json([full]),
+    "/api/projects/p1": () => Response.json(full),
+    "/api/projects/p1/pages": () => Response.json([]),
+    "/api/projects/p1/review": () => Response.json({ history: { revisions: [], audits: [], diffs: [], signatures: [], confirmations: [] }, gates: [] }),
+    "/api/render?projectId=p1": () => Response.json({ available: false }),
+    "/api/projects/p1/comments": () => Response.json([]),
+    "/api/conversations": () => Response.json([]),
+    ...extra,
+  });
+}
+
+const calls = (fetch: ReturnType<typeof stubApi>, url: string) => fetch.mock.calls.filter(([called]) => called === url).length;
 
 it("读不到夹具时显示空状态", async () => {
   window.history.replaceState(null, "", "/?demo=1");
@@ -14,10 +58,67 @@ it("读不到夹具时显示空状态", async () => {
   expect(await screen.findByText("未读取到项目数据")).toBeInTheDocument();
 });
 
-it("空存储先引导导入公司库", async () => {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => (
-    url === "/api/projects" ? Response.json([]) : new Response("", { status: 404 })
-  )));
+it("空存储直接打开文件夹建项目", async () => {
+  localStorage.setItem("sop-studio.canvas-open", "1");
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/projects") return Response.json([]);
+    if (url === "/api/folders/open" && init?.method === "POST") return new Response(JSON.stringify({ error: "停在这里" }), { status: 400 });
+    return new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
   render(<App />);
-  expect(await screen.findByRole("heading", { name: "导入公司库" })).toBeInTheDocument();
+  expect(await screen.findByText("还没有项目")).toBeInTheDocument();
+  fireEvent.click(within(screen.getByRole("complementary", { name: "导航" })).getByText("打开文件夹"));
+  expect(await screen.findByRole("heading", { name: "打开项目文件夹" })).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("文件夹"), { target: { value: "D:/项目/样品" } });
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
+  expect(await screen.findByText("停在这里")).toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledWith("/api/folders/open", expect.objectContaining({ body: JSON.stringify({ path: "D:/项目/样品" }) }));
+});
+
+it("窄屏下切到画布再切回，输入框里的字还在", async () => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
+  stubApi({ "/api/projects": () => Response.json([]), "/api/conversations": () => Response.json([]) });
+  render(<App />);
+  fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
+
+  fireEvent.click(screen.getByRole("button", { name: "画布" }));
+  expect(screen.queryByRole("combobox", { name: "消息" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "收起画布" }));
+
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("先别发");
+});
+
+it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
+  const fetch = oneProject({}, { "/api/folders/open": () => Response.json({ id: "p1" }) });
+  render(<App />);
+  const switcher = await screen.findByRole("button", { name: "切换项目" });
+  fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
+
+  fireEvent.keyDown(switcher, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "打开文件夹" }));
+  fireEvent.change(await screen.findByLabelText("文件夹"), { target: { value: "D:/项目/样品" } });
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
+
+  await waitFor(() => expect(screen.queryByRole("heading", { name: "打开项目文件夹" })).toBeNull());
+  expect(calls(fetch, "/api/folders/open")).toBe(1);
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("先别发");
+});
+
+it("文件夹首次导入完成时连同库一起重读", async () => {
+  let done = false;
+  const fetch = oneProject({ folder: "D:/项目/样品" }, {
+    "/api/projects/p1/folder": () => Response.json({
+      projectId: "p1", folder: "D:/项目/样品", missing: false, files: [], truncated: false, outputDir: "输出",
+      import: done ? { kind: "imported", changed: [] } : { kind: "running", jobId: "j1", stage: "读取 STEP" },
+    }),
+  });
+  render(<App />);
+  expect(await screen.findByText("读取 STEP")).toBeInTheDocument();
+  const before = calls(fetch, "/api/library");
+
+  done = true;
+  fireEvent(window, new Event("focus"));
+
+  await waitFor(() => expect(calls(fetch, "/api/library")).toBeGreaterThan(before));
 });

@@ -1,10 +1,8 @@
 //! 启动 `rebon --acp` 子进程的共用部分：隔离的环境变量、结束整棵进程树、工具许可的答复。
 
-use std::path::Path;
-use std::process::Stdio;
-
 use serde_json::{Value, json};
-use tokio::process::{Child, Command};
+use std::path::Path;
+use tokio::process::Child;
 
 use crate::profile::Profile;
 
@@ -80,10 +78,10 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) async fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
-        let _ = Command::new("taskkill")
+        let _ = tokio::process::Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .await;

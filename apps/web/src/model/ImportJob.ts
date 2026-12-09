@@ -2,6 +2,6 @@
 import type { ImportState } from "./ImportState";
 
 /**
- * 一次新建项目的作业。
+ * 一次导入作业。
  */
 export type ImportJob = { id: string, projectId: string, state: ImportState, };

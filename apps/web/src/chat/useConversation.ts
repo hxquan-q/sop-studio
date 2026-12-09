@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { errorText } from "../lib/api";
+import { ApiError, errorText } from "../lib/api";
 import { announceWrites, getConversation, subscribe } from "../lib/chat";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { ConversationView } from "../model/ConversationView";
@@ -35,6 +35,7 @@ export function useConversation(cid: string | undefined) {
   const [view, setView] = useState<ConversationView>();
   const [events, setEvents] = useState<ChatEvent[]>([]);
   const [error, setError] = useState("");
+  const [missing, setMissing] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
@@ -42,11 +43,14 @@ export function useConversation(cid: string | undefined) {
   useEffect(() => {
     setEvents([]);
     setError("");
+    setMissing(false);
     setView(undefined);
     if (!cid) return;
     const abort = new AbortController();
     getConversation(cid, abort.signal).then(setView, (e: unknown) => {
-      if (!abort.signal.aborted) setError(errorText(e));
+      if (abort.signal.aborted) return;
+      if (e instanceof ApiError && e.status === 404) setMissing(true);
+      else setError(errorText(e));
     });
     let pending: ChatEvent[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -83,5 +87,5 @@ export function useConversation(cid: string | undefined) {
   }, [cid, attempt]);
 
   const state = useMemo(() => replay(events), [events]);
-  return { view, state, error, reload };
+  return { view, state, error, missing, reload };
 }

@@ -10,7 +10,7 @@
 //! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
 use std::collections::HashMap;
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
@@ -23,19 +23,22 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sop_ingest::ProjectMeta;
+use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, Finding, FlowStep,
-    OperationKind, Severity, Source, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome,
-    WorkState,
+    Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef,
+    Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole, OperationKind,
+    ProjectPatch, Severity, Source, SourceKind, SubAgentInfo, SubAgentScope, TaskState,
+    ToolOutcome, WorkState,
 };
 use sop_store::{
-    ConversationUpdate, DraftCell, IngestRecord, NewTask, OperationDraft, RecipeMaterial, Store,
-    StoreError, TaskChange, editable_fields, finding_operation,
+    ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
+    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
 };
 
+use sop_writer::template::PANEL_PREFIX;
+
 use crate::error::ApiError;
-use crate::imports::{self, NewProject, Upload};
+use crate::folders::{self, Trigger};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
@@ -48,6 +51,10 @@ const RESULT_TOKENS: usize = 6000;
 const CHUNK_TOKENS: usize = 4500;
 /// 能交给模型看的图片大小上限。
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// 文件夹状态里认不准的文件列到多少 token 为止，其余只给总数。
+const AMBIGUOUS_TOKENS: usize = 400;
+/// 导入失败原因最多留多少 token。
+const REASON_TOKENS: usize = 300;
 
 /// 一条 MCP 通道属于谁。
 #[derive(Debug, Clone)]
@@ -138,14 +145,24 @@ const TOOLS: &[ToolDef] = &[
         description: "把本对话归到一个项目，之后的查询和写入都针对它。已归属的对话不能换项目。",
     },
     ToolDef {
-        name: "create_project",
+        name: "open_folder",
         access: Access::Main,
-        description: "用工程师给的工艺路线、BOM 和 STEP（或 SolidCraft 实例清单）新建项目。导入在后台进行，完成后本对话自动归到新项目，Studio 会发通知。route、bom、step、assembly 各填本对话附件的编号或本机文件的绝对路径；step 与 assembly 二选一，读 STEP 要本机配有 SolidCraft。公司库有多个版式时 layoutId 必填，用 library 查版式、请工程师选。id、name、model、revision 必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已归属项目的对话不能再新建。",
+        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能来自工程师，没给就先用 ask 问，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
+    },
+    ToolDef {
+        name: "files",
+        access: Access::All,
+        description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
+    },
+    ToolDef {
+        name: "update_project",
+        access: Access::Main,
+        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已有工序页时名称和型号会改到每页页眉，只能由工程师在项目信息里改，这里会被拒绝。",
     },
     ToolDef {
         name: "project",
         access: Access::All,
-        description: "读取项目概况和工艺路线：每道工序的状态、所在页、页面版本和页上未解决的评论数、最新修订号、有没有导入记录。",
+        description: "读取项目概况和工艺路线：项目文件夹、每道工序的状态、所在页、页面版本和页上未解决的评论数、最新修订号、有没有导入记录。",
     },
     ToolDef {
         name: "bom",
@@ -193,6 +210,11 @@ const TOOLS: &[ToolDef] = &[
         description: "读取本对话的任务账本。",
     },
     ToolDef {
+        name: "render_targets",
+        access: Access::All,
+        description: "读取工序页的版本、版式图位（slot 从 0 起，draft 是尚未确认的草稿图）和本页已分料的物料。occurrences 是已登记的实例；用 materialSeq 指定本页物料序号，按 offset 翻查归档 BOM 行的候选。候选不是工序归属；有重名、争用、图号不全、多个实例不能定位或没有几何时先问工程师，不要猜。stepAvailable 为 false 时没有 STEP 原件。",
+    },
+    ToolDef {
         name: "render_status",
         access: Access::All,
         description: "查出图作业的进度和结果。",
@@ -215,7 +237,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render",
         access: Access::Drafter,
-        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
+        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。出好的图挂到页上，是待工程师确认的草稿。先用 render_targets 看图位和本页物料的 STEP 实例。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
     },
     ToolDef {
         name: "reply_comment",
@@ -298,26 +320,23 @@ fn input_schema(name: &str) -> Value {
     );
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
-        "list_projects" | "project" | "tasks" => object(json!({"offset": offset}), &[]),
+        "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
         "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
-        "create_project" => {
-            let file =
-                |what: &str| text(&format!("{what}：本对话附件的编号，或本机文件的绝对路径"));
-            object(
-                json!({
-                    "id": text("项目编号，由工程师给出"),
-                    "name": text("项目名称，由工程师给出"),
-                    "model": text("机型，由工程师给出"),
-                    "revision": text("版本，由工程师给出"),
-                    "route": file("工艺路线"),
-                    "bom": file("BOM"),
-                    "step": file("STEP 装配"),
-                    "assembly": file("SolidCraft 实例清单 JSON，与 step 二选一"),
-                    "layoutId": text("新页面用的版式编号，由工程师选"),
-                }),
-                &["id", "name", "model", "revision", "route", "bom"],
-            )
-        }
+        "open_folder" => object(
+            json!({
+                "path": text("项目文件夹的绝对路径，由工程师给出"),
+                "attachments": ids("要复制进文件夹的本对话附件编号"),
+            }),
+            &["path"],
+        ),
+        "update_project" => object(
+            json!({
+                "name": text("项目名称，由工程师给出"),
+                "model": text("型号，由工程师给出"),
+                "revision": text("版本，由工程师给出"),
+            }),
+            &[],
+        ),
         "bom" | "occurrences" => object(json!({"query": query, "offset": offset}), &[]),
         "import_findings" => object(
             json!({"operationId": text("只看这道工序"), "offset": offset}),
@@ -339,6 +358,14 @@ fn input_schema(name: &str) -> Value {
         ),
         "page" => object(
             json!({"pageId": text("页编号"), "offset": offset}),
+            &["pageId"],
+        ),
+        "render_targets" => object(
+            json!({
+                "pageId": text("页编号"),
+                "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq；填写时按候选实例翻页，否则按物料翻页"},
+                "offset": offset,
+            }),
             &["pageId"],
         ),
         "review" => object(
@@ -475,7 +502,9 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
     match name {
         "list_projects" => "列出项目".into(),
         "open_project" => format!("打开项目 {}", s("projectId")),
-        "create_project" => format!("新建项目 {}", s("id")),
+        "open_folder" => format!("打开文件夹 {}", s("path")),
+        "files" => "查看项目文件夹".into(),
+        "update_project" => "改项目信息".into(),
         "project" => "读取项目和路线".into(),
         "bom" => with_query("查 BOM"),
         "occurrences" => with_query("查 STEP 实例"),
@@ -493,6 +522,7 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         },
         "reply_comment" => format!("回复评论 {}", s("commentId")),
         "tasks" => "读取任务账本".into(),
+        "render_targets" => format!("查 {} 的图位和出图零件", s("pageId")),
         "render_status" => format!("查出图作业 {}", s("jobId")),
         "view_image" => format!("看图 {}", s("path")),
         "write_page" => format!("写 {} 的草稿", s("pageId")),
@@ -638,7 +668,7 @@ impl Ctx {
     fn project(&self) -> sop_store::Result<&str> {
         self.project_id.as_deref().ok_or_else(|| {
             StoreError::Invalid(
-                "对话还没归到项目，先用 list_projects 和 open_project 选定项目，或用 create_project 新建".into(),
+                "对话还没归到项目，先用 list_projects 和 open_project 选定项目，或用 open_folder 打开项目文件夹".into(),
             )
         })
     }
@@ -715,6 +745,11 @@ impl Ctx {
             _ => Ok(()),
         }
     }
+}
+
+/// 对话正在进行的一轮里主 Agent 能不能写：问答模式和计划还没确认时不能。
+pub(crate) fn main_may_write(store: &Store, cid: &str) -> bool {
+    Ctx::resolve(store, cid, SeatRole::Main).is_ok_and(|ctx| ctx.may_write().is_ok())
 }
 
 /// 计划确认情况：最近交的计划是否已确认，以及历次确认过的计划里的任务。
@@ -864,23 +899,32 @@ struct ProjectArgs {
 }
 
 #[derive(Deserialize)]
-struct CreateProjectArgs {
-    id: String,
-    name: String,
-    model: String,
-    revision: String,
-    route: String,
-    bom: String,
-    step: Option<String>,
-    assembly: Option<String>,
-    #[serde(rename = "layoutId")]
-    layout_id: Option<String>,
+struct OpenFolderArgs {
+    path: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ProjectInfoArgs {
+    name: Option<String>,
+    model: Option<String>,
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageArgs {
     page_id: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderTargetsArgs {
+    page_id: String,
+    material_seq: Option<u32>,
     #[serde(default)]
     offset: usize,
 }
@@ -1114,7 +1158,8 @@ fn refused(message: &str) -> Value {
 async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
     match name {
         "render" => render(state, ctx, args).await,
-        "create_project" => create_project(state, ctx, args).await,
+        "open_folder" => open_folder(state, ctx, args).await,
+        "files" => files(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
@@ -1123,7 +1168,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&a.job_id)
-                .cloned()
+                .map(|entry| entry.job.clone())
                 .filter(|job| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
                 .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
             Ok(Output::json(
@@ -1131,9 +1176,13 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             ))
         }
         _ => {
+            let jobs = Arc::clone(&state.renders);
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
+                if name == "generate" {
+                    renders::check_idle(&jobs, ctx.project()?)?;
+                }
                 run(store, &ctx, &name, args)
             })
             .await
@@ -1144,6 +1193,10 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
 async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: RenderArgs = parse(args)?;
     ctx.may_write()?;
+    // 挂图时它是草稿的理由，空着要等出完图才被拒。
+    if a.order.intent.trim().is_empty() {
+        return Err(ApiError::bad_request("intent 要写这张图让操作员看清什么"));
+    }
     let pid = ctx.project()?.to_owned();
     let (id, page_id, open) = (pid.clone(), a.page_id.clone(), ctx.clone());
     let operation = with_store(state, move |store| {
@@ -1157,130 +1210,242 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         (SeatRole::Main, Some(chat)) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
         _ => None,
     };
-    let job = renders::queue(state, pid, a.page_id, a.order, done).await?;
+    let draft = RenderDraft {
+        turn_id: ctx.turn_id.clone(),
+        actor: ctx.actor.clone(),
+        rationale: a.order.intent.clone(),
+        sources: a
+            .order
+            .focus
+            .iter()
+            .map(|f| Source {
+                kind: SourceKind::Cad,
+                reference: f.occurrence.clone(),
+                note: f.label.clone(),
+            })
+            .collect(),
+    };
+    let job = renders::queue(state, pid, a.page_id, a.order, done, Some(draft)).await?;
     Ok(Output::json(json!({
         "jobId": job.id,
         "state": job.state,
-        "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
+        "note": "出图在后台进行，用 render_status 查结果；出好的图挂到页上，是待工程师确认的草稿。首次打开整机模型可能很慢",
     })))
 }
 
-/// 排上新建项目，立即返回作业号。这一轮等导入结束：成功时先把本对话归到新项目，再通知主 Agent。
-async fn create_project(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
-    let a: CreateProjectArgs = parse(args)?;
+/// 打开或新建文件夹项目，把附件复制进去，返回文件夹状态（资料齐了随之排上导入）。
+/// 路径要照抄工程师在本对话里发过的消息，Agent 不能自己选位置；本对话已归到别的项目时
+/// 不建也不改。
+async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: OpenFolderArgs = parse(args)?;
     ctx.may_write()?;
-    if let Some(bound) = &ctx.project_id {
-        return Err(ApiError::bad_request(format!(
-            "本对话已归到项目 {bound}，不能再新建项目；新项目请工程师另开对话"
-        )));
-    }
-    let chat = state.chat()?;
-    let dir = chat.attachments(&ctx.cid);
-    let step = match &a.step {
-        Some(v) => Some(source_file(&dir, v, "step").await?),
-        None => None,
-    };
-    let assembly = match &a.assembly {
-        Some(v) => Some(source_file(&dir, v, "assembly").await?),
-        None => None,
-    };
-    let new = NewProject {
-        meta: ProjectMeta {
-            id: a.id,
-            name: a.name,
-            model: a.model,
-            revision: a.revision,
-        },
-        // 受控别名直接算匹配证据、不经草稿确认，Agent 不能填。
-        aliases: Vec::new(),
-        route: source_file(&dir, &a.route, "route").await?,
-        bom: source_file(&dir, &a.bom, "bom").await?,
-        step,
-        assembly,
-        layout_id: a
-            .layout_id
-            .map(|l| l.trim().to_owned())
-            .filter(|l| !l.is_empty()),
-    };
-    let open = ctx.clone();
-    with_store(state, move |store| open.still_open(store)).await?;
-    let watch = chat.job_watch(state, &ctx.cid, &ctx.turn_id)?;
-    let (cid, pid) = (ctx.cid.clone(), new.meta.id.clone());
-    let job = imports::start(state, new, move |store, outcome| {
-        let note = match outcome {
-            Ok(()) => match bind(store, &cid, &pid) {
-                Ok(()) => {
-                    format!("- 新建项目 {pid} 已完成，本对话已归到这个项目，可用 project 查看。")
-                }
-                Err(reason) => format!("- 新建项目 {pid} 已完成，但没能把本对话归过去：{reason}"),
-            },
-            Err(reason) => format!("- 新建项目 {pid} 失败：{reason}"),
-        };
-        watch.finish(note);
+    let (cid, path) = (ctx.cid.clone(), a.path.trim().to_owned());
+    let given = with_store(state, move |s| {
+        let events = s.events(&cid, 0)?;
+        Ok(!path.is_empty() && engineer_texts(&events).any(|text| names_path(text, &path)))
     })
     .await?;
-    Ok(Output::json(json!({
-        "jobId": job.id,
-        "projectId": job.project_id,
-        "state": job.state,
-        "note": "导入在后台进行，读整机 STEP 可能要十几分钟；完成后 Studio 会通知你，不用查询",
-    })))
+    if !given {
+        return Err(ApiError::bad_request(
+            "文件夹路径要照抄工程师在本对话里给的路径（消息、问题的答复或选中的选项）；工程师还没给时先用 ask 问",
+        ));
+    }
+    let mut incoming = Vec::with_capacity(a.attachments.len());
+    if !a.attachments.is_empty() {
+        let dir = state.chat()?.attachments(&ctx.cid);
+        for id in &a.attachments {
+            let (name, path) = attachment(&dir, id).await?;
+            incoming.push(Incoming { rel: name, path });
+        }
+    }
+    let open = ctx.clone();
+    let project = with_store(state, move |s| {
+        open.still_open(s)?;
+        if let Some(bound) = &open.project_id {
+            return match s.folder_project(&a.path)? {
+                Some(id) if id == *bound => s.project(&id),
+                _ => Err(StoreError::Invalid(format!(
+                    "本对话已归到项目 {bound}，不能换到别的文件夹；新文件夹请工程师另开对话"
+                ))),
+            };
+        }
+        let project = s.open_folder(&a.path)?;
+        s.update_conversation(
+            &open.cid,
+            ConversationUpdate {
+                project_id: Some(project.id.clone()),
+                ..ConversationUpdate::default()
+            },
+        )?;
+        Ok(project)
+    })
+    .await?;
+    if !incoming.is_empty() {
+        let folder = PathBuf::from(project.folder.clone().unwrap_or_default());
+        tokio::task::spawn_blocking(move || place_files(&folder, &incoming, false))
+            .await
+            .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+    }
+    let folder = folders::folder_state(state, &project.id, Trigger::Auto).await?;
+    let mut out = folder_json(&folder, 0)?;
+    out["project"] = json!({
+        "id": project.id,
+        "name": project.name,
+        "model": project.model,
+        "revision": project.revision,
+    });
+    Ok(Output::json(out))
 }
 
-/// create_project 的一份文件：本对话的附件编号，或本机文件的绝对路径。`key` 是参数名，用在出错说明里。
-async fn source_file(attachments: &FsPath, value: &str, key: &str) -> ApiResult<Upload> {
-    let path = FsPath::new(value);
-    if path.is_absolute() {
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| ApiError::bad_request(format!("{key} 读不到 {value}：{e}")))?;
-        return match path.file_name() {
-            Some(name) if meta.is_file() => Ok(Upload {
-                name: name.to_string_lossy().into_owned(),
-                path: path.to_owned(),
-            }),
-            _ => Err(ApiError::bad_request(format!("{key} 的 {value} 不是文件"))),
-        };
+/// 工程师在对话里写下或选定的文字：发的消息、问题的另填答复和选中的选项。回答问题时代发的
+/// 那句话带着 Agent 写的问题原文，不算，答复本身从回答记录里取。
+fn engineer_texts(events: &[ChatEvent]) -> impl Iterator<Item = &str> {
+    let mut asked: HashMap<&str, &[AskOption]> = HashMap::new();
+    let mut relayed: Vec<String> = Vec::new();
+    events.iter().filter_map(move |e| match &e.body {
+        EventBody::Ask {
+            question_id,
+            prompt,
+            options,
+            ..
+        } => {
+            asked.insert(question_id, options);
+            relayed.push(crate::chat_api::answer_prefix(question_id, prompt));
+            None
+        }
+        _ if !matches!(e.actor, Actor::Engineer { .. }) => None,
+        EventBody::TurnStarted { message, .. } | EventBody::Steer { message } => {
+            let text = message.text.as_str();
+            (!relayed
+                .iter()
+                .any(|prefix| text.starts_with(prefix.as_str())))
+            .then_some(text)
+        }
+        EventBody::Answer {
+            question_id,
+            answer,
+        } => match answer {
+            AnswerChoice::Other { text } => Some(text.as_str()),
+            AnswerChoice::Choice { index } => asked
+                .get(question_id.as_str())
+                .and_then(|options| options.get(usize::try_from(*index).ok()?))
+                .map(|option| option.label.as_str()),
+            AnswerChoice::Skipped => None,
+        },
+        _ => None,
+    })
+}
+
+/// `text` 里有完整的 `path`：前面不接着路径字符，后面到此为止（末尾最多多一个分隔符）。
+/// 上级目录和截短的名字都不算。
+fn names_path(text: &str, path: &str) -> bool {
+    let ends = |c: Option<char>| {
+        c.is_none_or(|c| {
+            c.is_whitespace() || "\"'“”‘’「」『』《》<>()（）[]【】,，。;；：:!！?？、".contains(c)
+        })
+    };
+    let joins =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || r"\/._-:".contains(c));
+    text.match_indices(path).any(|(at, _)| {
+        let mut after = text[at + path.len()..].chars();
+        let mut next = after.next();
+        if matches!(next, Some('\\' | '/')) {
+            next = after.next();
+        }
+        !joins(text[..at].chars().next_back()) && ends(next)
+    })
+}
+
+async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    let a: Listing = parse(args)?;
+    let pid = ctx.project()?.to_owned();
+    let open = ctx.clone();
+    with_store(state, move |s| open.still_open(s)).await?;
+    // 自动导入会写项目：只读的轮次和子 Agent 读取时不排。
+    let trigger = if matches!(ctx.role, SeatRole::Main) && ctx.may_write().is_ok() {
+        Trigger::Auto
+    } else {
+        Trigger::Never
+    };
+    let folder = folders::folder_state(state, &pid, trigger).await?;
+    let mut out = folder_json(&folder, a.offset)?;
+    if trigger == Trigger::Never
+        && !folder.truncated
+        && matches!(&folder.import, FolderImport::Waiting { missing, duplicated, ambiguous }
+            if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty())
+    {
+        out["note"] =
+            json!("资料已齐，还没有开始导入：只有派活模式或计划已确认的主 Agent 读取时才导入");
     }
-    let missing =
-        || ApiError::bad_request(format!("{key}：本对话没有附件 {value}，也不是本机绝对路径"));
+    Ok(Output::json(out))
+}
+
+/// 文件夹状态交给模型，文件按预算分片。
+fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> {
+    let files = folder
+        .files
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+    Ok(json!({
+        "projectId": folder.project_id,
+        "folder": folder.folder,
+        "missing": folder.missing,
+        "truncated": folder.truncated,
+        "import": import_json(&folder.import)?,
+        "files": chunk(files, offset),
+    }))
+}
+
+/// 导入状态里认不准的文件只列前面一部分并给总数，失败原因截短，整份结果才不会被从中间截断。
+fn import_json(import: &FolderImport) -> sop_store::Result<Value> {
+    let mut value = serde_json::to_value(import)?;
+    match import {
+        FolderImport::Waiting { ambiguous, .. } => {
+            let mut used = 0;
+            let shown: Vec<&String> = ambiguous
+                .iter()
+                .take_while(|path| {
+                    used += tokens(path) + 2;
+                    used <= AMBIGUOUS_TOKENS
+                })
+                .collect();
+            if shown.len() < ambiguous.len() {
+                value["ambiguous"] = json!(shown);
+                value["ambiguousTotal"] = json!(ambiguous.len());
+            }
+        }
+        FolderImport::Failed { reason } => {
+            value["reason"] = json!(clip(reason, REASON_TOKENS, "…（原因过长已截断）"));
+        }
+        FolderImport::Imported { .. } | FolderImport::Running { .. } => {}
+    }
+    Ok(value)
+}
+
+/// 本对话的一份附件：文件名和位置。
+async fn attachment(attachments: &FsPath, id: &str) -> ApiResult<(String, PathBuf)> {
+    let missing = || ApiError::bad_request(format!("本对话没有附件 {id}"));
     // 附件编号只有字母和数字，挡住拼进目录的相对路径。
-    if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(missing());
     }
-    let dir = attachments.join(value);
+    let dir = attachments.join(id);
     let mut entries = match tokio::fs::read_dir(&dir).await {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
-        Err(e) => return Err(ApiError::internal(format!("读附件 {value} 失败：{e}"))),
+        Err(e) => return Err(ApiError::internal(format!("读附件 {id} 失败：{e}"))),
     };
-    let failed = |e: std::io::Error| ApiError::internal(format!("读附件 {value} 失败：{e}"));
+    let failed = |e: std::io::Error| ApiError::internal(format!("读附件 {id} 失败：{e}"));
     while let Some(entry) = entries.next_entry().await.map_err(failed)? {
         if entry.file_type().await.map_err(failed)?.is_file() {
-            return Ok(Upload {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path(),
-            });
+            return Ok((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
         }
     }
     Err(missing())
-}
-
-/// 把对话归到刚建好的项目。
-fn bind(store: &Mutex<Store>, cid: &str, pid: &str) -> Result<(), String> {
-    let store = store
-        .lock()
-        .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
-    store
-        .update_conversation(
-            cid,
-            ConversationUpdate {
-                project_id: Some(pid.to_owned()),
-                ..ConversationUpdate::default()
-            },
-        )
-        .map(drop)
-        .map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -1340,9 +1505,60 @@ fn ingest(store: &Store, pid: &str) -> sop_store::Result<Option<IngestRecord>> {
 fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
     ingest(store, pid)?.ok_or_else(|| {
         StoreError::Invalid(format!(
-            "项目 {pid} 没有导入记录：它是从成品 SOP 导入的，没有 BOM 和 STEP"
+            "项目 {pid} 没有导入记录：文件夹里的资料还没导入（用 files 查看），或项目是从成品 SOP 导入的，没有 BOM 和 STEP"
         ))
     })
+}
+
+fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> Option<&'a BomLine> {
+    if !matches!(material.role, MaterialRole::Direct) {
+        return None;
+    }
+    // 必须能回到已分料的唯一 BOM 来源；相同料号、名称或显示顺序不构成关联。
+    let mut matches = record
+        .bom
+        .iter()
+        .filter(|line| line.part_no == material.part_no && material.sources.contains(&line.source));
+    let line = matches.next()?;
+    matches.next().is_none().then_some(line)
+}
+
+fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
+    let mut best_other = HashMap::new();
+    for c in record
+        .matches
+        .lines
+        .iter()
+        .filter(|line| line.row != row)
+        .flat_map(|line| &line.candidates)
+    {
+        best_other
+            .entry(c.occurrence_id.as_str())
+            .and_modify(|rank: &mut u32| *rank = (*rank).min(c.rank))
+            .or_insert(c.rank);
+    }
+    record
+        .matches
+        .lines
+        .iter()
+        .filter(|line| line.row == row)
+        .flat_map(|line| &line.candidates)
+        .map(|c| {
+            let basis = match c.basis {
+                MatchBasis::Drawing { needs_confirmation: false, .. } => "exactDrawing",
+                MatchBasis::Drawing { needs_confirmation: true, .. } => "partialDrawing",
+                MatchBasis::ControlledAlias { .. } => "controlledAlias",
+                MatchBasis::Name { .. } => "nameOnly",
+            };
+            json!({
+                "occurrence": c.occurrence_id,
+                "label": c.path.last().map(|label| clip(label, 120, "…")),
+                "bodyCount": c.body_count,
+                "basis": basis,
+                "contested": best_other.get(c.occurrence_id.as_str()).is_some_and(|&rank| rank <= c.rank),
+            })
+        })
+        .collect()
 }
 
 fn state_json(state: &WorkState) -> sop_store::Result<Value> {
@@ -1393,6 +1609,7 @@ fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Resul
         "name": project.name,
         "model": project.model,
         "revision": project.revision,
+        "folder": project.folder,
         "imported": ingest(store, pid)?.is_some(),
         "latestRevision": store.latest_revision(pid)?.map(|r| r.number),
         "operations": chunk(items, offset),
@@ -1417,6 +1634,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         "name": p.name,
                         "model": p.model,
                         "revision": p.revision,
+                        "folder": p.folder,
                         "operations": p.route.len(),
                     })
                 })
@@ -1440,6 +1658,27 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "project" => {
             let a: Listing = parse(args)?;
             project_overview(store, ctx.project()?, a.offset)
+        }
+        "update_project" => {
+            let a: ProjectInfoArgs = parse(args)?;
+            ctx.may_write()?;
+            let project = store.update_project_meta(
+                ctx.project()?,
+                Some(&ctx.turn_id),
+                &ctx.actor,
+                ProjectPatch {
+                    name: a.name,
+                    model: a.model,
+                    revision: a.revision,
+                    folder: None,
+                },
+            )?;
+            Ok(Output::json(json!({
+                "id": project.id,
+                "name": project.name,
+                "model": project.model,
+                "revision": project.revision,
+            })))
         }
         "bom" => {
             let a: Listing = parse(args)?;
@@ -1593,7 +1832,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     KINDS.join("、")
                 )));
             }
-            let lib = store.library()?;
+            let lib = store.library_or_empty()?;
             let want = |kind: &str| a.kind.as_deref().is_none_or(|k| k == kind);
             let mut items = Vec::new();
             if want("layout") {
@@ -1651,6 +1890,97 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "panels": page.panels.iter().map(|p| json!({"id": p.id, "image": p.image})).collect::<Vec<_>>(),
                 "fields": chunk(items, a.offset),
             })))
+        }
+        "render_targets" => {
+            let a: RenderTargetsArgs = parse(args)?;
+            let pid = ctx.project()?;
+            let current = store.versioned_page(pid, &a.page_id)?;
+            let page = &current.page;
+            let drafts = store.page_drafts(pid, &a.page_id)?;
+            let step_available = match store.step_source(pid) {
+                Ok(_) => true,
+                Err(StoreError::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            let library = store.library()?;
+            let ranges = library
+                .layouts
+                .iter()
+                .find(|l| l.id == page.layout_id)
+                .map_or(&[][..], |l| l.map.panel_slots.as_slice());
+            let slots: Vec<Value> = ranges
+                .iter()
+                .enumerate()
+                .map(|(n, range)| {
+                    let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
+                    let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
+                    // 之后又出过图时，旧草稿挂的图已不在位上。
+                    let draft = drafts.iter().any(|w| {
+                        matches!(&w.target, FieldRef::Panel { id: p } if *p == id)
+                            && image == Some(&w.after)
+                    });
+                    json!({"slot": n, "range": range, "image": image, "draft": draft})
+                })
+                .collect();
+            let record = ingest(store, pid)?;
+            let material_row = |material| {
+                record
+                    .as_ref()
+                    .and_then(|record| archived_material(record, material))
+            };
+            let mut out = json!({
+                "pageId": page.id,
+                "version": current.version,
+                "stepAvailable": step_available,
+                "slots": slots,
+            });
+            if let Some(seq) = a.material_seq {
+                let material = page
+                    .materials
+                    .iter()
+                    .find(|m| m.seq == seq)
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("工序页 {} 的物料序号 {seq}", page.id))
+                    })?;
+                let line = material_row(material);
+                let candidates = match (step_available, record.as_ref(), line) {
+                    (true, Some(record), Some(line)) => material_candidates(record, line.row),
+                    _ => Vec::new(),
+                };
+                out["materialSeq"] = json!(seq);
+                out["bomRow"] = json!(line.map(|line| line.row));
+                out["candidates"] = chunk(candidates, a.offset);
+            } else {
+                let materials = page
+                    .materials
+                    .iter()
+                    .map(|m| {
+                        let line = material_row(m);
+                        let candidate_count = match (step_available, record.as_ref(), line) {
+                            (true, Some(record), Some(line)) => Some(
+                                record
+                                    .matches
+                                    .lines
+                                    .iter()
+                                    .filter(|entry| entry.row == line.row)
+                                    .map(|entry| entry.candidates.len())
+                                    .sum::<usize>(),
+                            ),
+                            _ => None,
+                        };
+                        json!({
+                            "seq": m.seq,
+                            "partNo": m.part_no,
+                            "name": m.name,
+                            "occurrences": m.occurrences,
+                            "bomRow": line.map(|line| line.row),
+                            "candidateCount": candidate_count,
+                        })
+                    })
+                    .collect();
+                out["materials"] = chunk(materials, a.offset);
+            }
+            Ok(Output::json(out))
         }
         "review" => {
             let a: Listing = parse(args)?;
@@ -1888,7 +2218,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let count = |s: Severity| {
                 audit.map_or(0, |x| x.findings.iter().filter(|f| f.severity == s).count())
             };
-            Ok(Output::json(json!({
+            let mut out = json!({
                 "revision": rev.number,
                 "verdict": audit.map(|x| x.verdict),
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
@@ -1896,7 +2226,11 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "review": count(Severity::Review),
                 "verified": verified,
                 "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
-            })))
+            });
+            if let Some(reason) = rev.output_skipped {
+                out["outputSkipped"] = json!(reason);
+            }
+            Ok(Output::json(out))
         }
         "add_task" => {
             let a: TaskArgs = parse(args)?;
@@ -2058,6 +2392,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_paths_come_only_from_what_the_engineer_wrote_or_chose() {
+        let event = |actor: Actor, body: EventBody| ChatEvent {
+            conversation_id: "c1".into(),
+            seq: 0,
+            turn_id: None,
+            actor,
+            at: String::new(),
+            body,
+        };
+        let engineer = || Actor::Engineer { name: None };
+        let option = |label: &str| AskOption {
+            label: label.into(),
+            sources: Vec::new(),
+        };
+        let events = [
+            event(
+                Actor::Agent {
+                    model: sop_model::ModelRef {
+                        provider_id: "p".into(),
+                        model: "m".into(),
+                    },
+                },
+                EventBody::Reply {
+                    text: "放在 D:/agent-guess".into(),
+                },
+            ),
+            event(
+                Actor::Studio,
+                EventBody::Ask {
+                    question_id: "q1".into(),
+                    prompt: "放在哪".into(),
+                    options: vec![option("D:/a"), option("D:/b")],
+                    findings: Vec::new(),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q1".into(),
+                    answer: AnswerChoice::Choice { index: 1 },
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q2".into(),
+                    answer: AnswerChoice::Other {
+                        text: "D:/typed".into(),
+                    },
+                },
+            ),
+        ];
+        let texts: Vec<&str> = engineer_texts(&events).collect();
+        assert_eq!(texts, ["D:/b", "D:/typed"]);
+
+        let said = |text: String| sop_model::UserMessage {
+            text,
+            mentions: Vec::new(),
+            focus: None,
+            attachments: Vec::new(),
+        };
+        let prompt = "放在 D:/agent-guess 行吗";
+        let events = [
+            event(
+                Actor::Studio,
+                EventBody::Ask {
+                    question_id: "q3".into(),
+                    prompt: prompt.into(),
+                    options: Vec::new(),
+                    findings: Vec::new(),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q3".into(),
+                    answer: AnswerChoice::Skipped,
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Steer {
+                    message: said(format!(
+                        "{}先跳过，先做不依赖它的事",
+                        crate::chat_api::answer_prefix("q3", prompt)
+                    )),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Steer {
+                    message: said("项目放在 D:/real".into()),
+                },
+            ),
+        ];
+        let texts: Vec<&str> = engineer_texts(&events).collect();
+        assert_eq!(texts, ["项目放在 D:/real"]);
+    }
+
+    #[test]
+    fn a_folder_path_counts_only_when_written_out_in_full() {
+        for (text, path) in [
+            ("项目放在 D:/a/b", "D:/a/b"),
+            ("放 D:/a/b/ 下", "D:/a/b"),
+            (r"「D:\a\b」", r"D:\a\b"),
+            ("就 D:/a/b。", "D:/a/b"),
+        ] {
+            assert!(names_path(text, path), "{text} 写出了 {path}");
+        }
+        for (text, path) in [
+            ("项目放在 D:/a/b", "D:/a"),
+            ("项目放在 D:/a/bc", "D:/a/b"),
+            ("项目放在 D:/a/b", "a/b"),
+            ("项目放在 D:/a/b.txt", "D:/a/b"),
+            ("项目放在 D:/a/b/c", "D:/a/b"),
+        ] {
+            assert!(!names_path(text, path), "{text} 没有写出 {path}");
+        }
+    }
+
+    #[test]
     fn chunk_pages_by_budget_and_reports_next_offset() {
         let items: Vec<Value> = (0..400)
             .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(3)}))
@@ -2072,12 +2527,163 @@ mod tests {
     }
 
     #[test]
+    fn render_evidence_is_source_scoped_and_candidate_pages_keep_exact_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sop_ingest::{BomMatch, MatchCandidate, MatchReport};
+
+        let source = Source {
+            kind: SourceKind::Bom,
+            reference: "生产物料清单!B2".into(),
+            note: None,
+        };
+        let mut bom: BomLine = serde_json::from_value(json!({
+            "row": 2, "sequence": "1", "partNo": "SYN-1", "name": "示例件",
+            "unit": "PC", "keyMaterial": false, "source": source,
+        }))?;
+        let mut material: MaterialLine = serde_json::from_value(json!({
+            "seq": 1, "partNo": "SYN-1", "name": "示例件", "occurrences": [],
+            "role": {"kind": "direct"}, "qtyPage": {"kind": "count", "value": 1},
+            "sources": [],
+        }))?;
+        let candidate = |n: usize, rank, basis, body_count| MatchCandidate {
+            occurrence_id: format!("2/{n}"),
+            path: vec!["同名实例".repeat(100)],
+            body_count,
+            basis,
+            rank,
+        };
+        let exact = || MatchBasis::Drawing {
+            drawing_no: "SYN-PART".into(),
+            needs_confirmation: false,
+        };
+        let same_name = || MatchBasis::Name {
+            name: "示例件".into(),
+        };
+        let first = BomMatch {
+            row: 2,
+            candidates: (0..350)
+                .map(|n| candidate(n, 1, exact(), 1))
+                .chain([candidate(350, 4, same_name(), 0)])
+                .collect(),
+        };
+        let competing = BomMatch {
+            row: 3,
+            candidates: vec![candidate(0, 1, exact(), 1), candidate(1, 4, same_name(), 1)],
+        };
+        let mut record = IngestRecord {
+            sources: Vec::new(),
+            bom: vec![bom.clone()],
+            allocations: Vec::new(),
+            findings: Vec::new(),
+            matches: MatchReport {
+                lines: vec![first, competing],
+                unmatched_occurrences: Vec::new(),
+            },
+        };
+        assert!(
+            archived_material(&record, &material).is_none(),
+            "料号和名字都一样也不能认作同一来源"
+        );
+        material.sources.push(source.clone());
+        assert_eq!(
+            archived_material(&record, &material).map(|line| line.row),
+            Some(2)
+        );
+        bom.row = 3;
+        bom.source.reference = "生产物料清单!B3".into();
+        record.bom.push(bom.clone());
+        material.sources.push(bom.source);
+        assert!(
+            archived_material(&record, &material).is_none(),
+            "不能随意择一行"
+        );
+
+        let details = material_candidates(&record, 2);
+        assert_eq!(details[0]["contested"], true);
+        assert_eq!(
+            details[1]["contested"], false,
+            "不同等级的重名不压过精确图号"
+        );
+        assert_eq!(details[350]["basis"], "nameOnly");
+        assert_eq!(details[350]["bodyCount"], 0);
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let slice = chunk(details.clone(), offset);
+            assert!(tokens(&slice.to_string()) <= RESULT_TOKENS);
+            for item in slice["items"].as_array().ok_or("没有候选分片")? {
+                seen.push(
+                    item["occurrence"]
+                        .as_str()
+                        .ok_or("实例编号不应被截断")?
+                        .to_owned(),
+                );
+            }
+            let Some(next) = slice["nextOffset"].as_u64() else {
+                break;
+            };
+            let next = usize::try_from(next)?;
+            assert!(next > offset && next < details.len());
+            offset = next;
+        }
+        assert!(offset > 0, "测试需实际翻页");
+        assert_eq!(seen, (0..351).map(|n| format!("2/{n}")).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
     fn cap_cuts_long_text_under_the_limit() {
         let long = "工".repeat(10_000);
         let out = cap(&long);
         assert!(tokens(&out) <= RESULT_TOKENS);
         assert!(out.ends_with("请缩小范围再查）"));
         assert_eq!(cap("短"), "短");
+    }
+
+    #[test]
+    fn folder_state_fits_one_result() -> Result<(), Box<dyn std::error::Error>> {
+        let path = |n: usize| format!("资料/第{n}批/认不准的工作簿-{n:04}.xlsx");
+        let state = |import| FolderState {
+            project_id: "p1".into(),
+            folder: "D:/项目/新产品".into(),
+            missing: false,
+            files: Vec::new(),
+            truncated: false,
+            output_dir: "输出".into(),
+            import,
+        };
+        let waiting = folder_json(
+            &state(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: (0..500).map(path).collect(),
+            }),
+            0,
+        )?;
+        assert!(tokens(&waiting.to_string()) <= RESULT_TOKENS);
+        assert_eq!(waiting["import"]["ambiguousTotal"], 500);
+        assert_eq!(waiting["import"]["ambiguous"][0], path(0));
+
+        let failed = folder_json(
+            &state(FolderImport::Failed {
+                reason: "读取 STEP 失败：".repeat(2000),
+            }),
+            0,
+        )?;
+        assert!(tokens(&failed.to_string()) <= RESULT_TOKENS);
+        let reason = failed["import"]["reason"].as_str().unwrap_or_default();
+        assert!(reason.ends_with("已截断）"), "{reason}");
+
+        let few = folder_json(
+            &state(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: vec![path(1)],
+            }),
+            0,
+        )?;
+        assert!(few["import"].get("ambiguousTotal").is_none());
+        Ok(())
     }
 
     #[test]
@@ -2127,7 +2733,8 @@ mod tests {
             "add_task",
             "ask",
             "open_project",
-            "create_project",
+            "open_folder",
+            "update_project",
             "propose_plan",
             "dispatch",
         ] {

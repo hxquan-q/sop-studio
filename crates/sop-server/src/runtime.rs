@@ -227,7 +227,7 @@ impl Chat {
         .await
     }
 
-    /// 主 Agent 在 `turn_id` 这一轮安排的一件后台作业（出图、新建项目）：这一轮等它结束，
+    /// 在 `turn_id` 这一轮里等的一件后台作业（出图、导入）：这一轮等它结束，
     /// 结束后告诉主 Agent。
     pub(crate) fn job_watch(
         self: &Arc<Self>,
@@ -738,6 +738,16 @@ impl Driver {
         if prompting {
             turn.stopping = Some(Instant::now() + STOP_GRACE);
         }
+        // 等主 Agent 停下的这段时间里，本轮还没出完的图也不再挂到页上。
+        let (jobs, stop_id) = (Arc::clone(&self.state.renders), id.clone());
+        let cancelled = with_store(&self.state, move |_| {
+            crate::renders::cancel_for_turn(&jobs, &stop_id);
+            Ok(())
+        })
+        .await;
+        if let Err(e) = cancelled {
+            eprintln!("对话 {} 第 {id} 轮的出图未能取消：{}", self.cid, e.message);
+        }
         for sub in subs.into_values() {
             self.end_sub(&id, sub, engineer(), SubAgentState::Stopped)
                 .await;
@@ -909,7 +919,14 @@ impl Driver {
                 .await;
         }
         let id = turn.id.clone();
-        let finished = with_store(&self.state, move |s| s.finish_turn(&id, outcome)).await;
+        let jobs = Arc::clone(&self.state.renders);
+        let finished = with_store(&self.state, move |s| {
+            if outcome != TurnOutcome::Completed {
+                crate::renders::cancel_for_turn(&jobs, &id);
+            }
+            s.finish_turn(&id, outcome)
+        })
+        .await;
         if let Err(e) = finished
             && e.status != StatusCode::CONFLICT
         {
@@ -1480,7 +1497,7 @@ fn turn_context(
             lines.push(format!("项目：{} {}", project.id, project.name));
         }
         None => lines
-            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定，或用 create_project 新建".into()),
+            .push("项目：本对话还没归到项目，需要时用 list_projects 和 open_project 选定，或用 open_folder 打开项目文件夹".into()),
     }
     let open: Vec<String> = store.tasks(cid)?.iter().filter_map(task_line).collect();
     if !open.is_empty() {

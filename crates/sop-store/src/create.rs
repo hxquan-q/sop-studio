@@ -1,4 +1,5 @@
-//! 由导入草稿新建项目：归档原件，保存导入记录，为每道工序建一张空白草稿页。
+//! 导入产品资料：归档原件，保存导入记录，为每道工序建一张空白草稿页。新建项目（命令行和
+//! 新建表单）与导入进已有的文件夹项目共用这一套写入。
 //!
 //! 导入记录原样保存 BOM、实例匹配和发现项。图号带版次的候选和几何体个数只作参考，
 //! 不写进页面物料；缺省的数量保持为空，等工程师分料。
@@ -18,11 +19,13 @@ use sop_model::{
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError, io_at};
-use crate::store::{Store, from_json, hex, safe_rel, to_json};
+use crate::layout_draft::{TEMPLATE_SHEET, template_rel};
+use crate::store::{Store, from_json, hex, safe_rel, save_library, to_json};
 
 const RECORD: &str = "ingest.json";
 
-/// 一份要归档的原件：存到项目 `sources/` 下的文件名，以及它现在所在的位置。
+/// 一份要归档的原件：存到项目 `sources/` 下的相对路径（以 `/` 分隔），以及它现在所在的位置。
+/// 导入文件夹项目时，相对路径就是原件在项目文件夹里的位置。
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFile<'a> {
     pub name: &'a str,
@@ -43,13 +46,16 @@ pub struct IngestRecord {
     pub findings: Vec<Finding>,
 }
 
-/// 出图用的原件角色只留在本地归档，不改变导入记录的 API。
+/// 出图用的原件角色和原件在项目文件夹里的位置只留在本地归档，不改变导入记录的 API。
 #[derive(Serialize, Deserialize)]
 struct ArchivedIngest {
     #[serde(flatten)]
     record: IngestRecord,
     #[serde(default)]
     geometry: Option<ArchivedGeometry>,
+    /// 从项目文件夹导入时各原件在文件夹里的相对路径，与 `record.sources` 一一对应。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,8 +65,19 @@ enum ArchivedGeometry {
     NoStep,
 }
 
+/// 导入结果里除项目之外的部分。
+struct Ingested {
+    bom: Vec<BomLine>,
+    matches: MatchReport,
+    allocations: Vec<OperationAllocation>,
+    findings: Vec<Finding>,
+}
+
+/// 新页面用的版式；用内置版式且公司库里还没有时附上要写进去的母版字节。
+type ChosenLayout = (Layout, Option<Vec<u8>>);
+
 impl Store {
-    /// 新建项目。项目编号已存在时报冲突，不覆盖已有项目。
+    /// 新建项目并导入。项目编号已存在时报冲突，不覆盖已有项目。用上内置版式时先把它写进公司库。
     /// `step_index` 是 `sources` 中经过 STEP 导入的原件位置；仅有实例清单时为 `None`。
     pub fn create_project(
         &mut self,
@@ -69,22 +86,72 @@ impl Store {
         step_index: Option<usize>,
         layout_id: Option<&str>,
     ) -> Result<Project> {
+        let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
+        let layout = self.new_project_layout(&draft.project.id, &names, layout_id)?;
+        let (project, ingested) = split(draft);
+        self.write_ingest(project, ingested, sources, step_index, layout)
+    }
+
+    /// 把导入结果写进还没导入过的已有项目（文件夹项目）。项目的编号、名称、型号、版本和文件夹
+    /// 保留，只取导入结果里的路线、视图、坐标基准和料号替代。没指定版式时按
+    /// [`Store::check_new_project`] 选，只是公司库有好几个版式时用内置版式。
+    pub fn import_into(
+        &mut self,
+        id: &str,
+        draft: ProductDraft,
+        sources: &[SourceFile<'_>],
+        step_index: Option<usize>,
+        layout_id: Option<&str>,
+    ) -> Result<Project> {
+        let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
+        let mut project = self.import_target(id, &names)?;
+        let layout = self.resolve_layout(layout_id, true)?;
+        let (imported, ingested) = split(draft);
+        project.route = imported.route;
+        project.views = imported.views;
+        project.datums = imported.datums;
+        project.substitutions = imported.substitutions;
+        self.write_ingest(project, ingested, sources, step_index, layout)
+    }
+
+    /// 导入进已有项目前的检查：项目在、还没导入过，原件路径合法且不重复。只读，不落盘。
+    pub fn check_import(&self, id: &str, source_names: &[&str]) -> Result<()> {
+        self.import_target(id, source_names).map(drop)
+    }
+
+    fn import_target(&self, id: &str, source_names: &[&str]) -> Result<Project> {
+        let project = self.project(id)?;
+        if self.imported(&project)? {
+            return Err(StoreError::Conflict(format!("项目 {id} 已导入过资料")));
+        }
+        check_names(source_names)?;
+        Ok(project)
+    }
+
+    /// 项目有了路线或导入记录就算导入过。
+    pub(crate) fn imported(&self, project: &Project) -> Result<bool> {
+        Ok(!project.route.is_empty() || self.project_file(&project.id, RECORD)?.exists())
+    }
+
+    /// 归档原件、写导入记录、为每道工序建空白页，整体写入项目。项目目录是本次新建的时，
+    /// 任何一步失败都整个删掉；否则删掉本次写的文件。删除失败不影响报告原错误。
+    fn write_ingest(
+        &mut self,
+        mut project: Project,
+        ingested: Ingested,
+        sources: &[SourceFile<'_>],
+        step_index: Option<usize>,
+        (layout, builtin): ChosenLayout,
+    ) -> Result<Project> {
         let geometry = match step_index {
             Some(index) if index < sources.len() => ArchivedGeometry::Step { index },
             Some(_) => return Err(StoreError::Invalid("STEP 原件不在归档列表中".into())),
             None => ArchivedGeometry::NoStep,
         };
-        let ProductDraft {
-            mut project,
-            bom,
-            matches,
-            allocations,
-            findings,
-        } = draft;
-        let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
-        let layout = self.check_new_project(&project.id, &names, layout_id)?;
+        if let Some(template) = builtin {
+            self.add_builtin_layout(&layout, &template)?;
+        }
         let dir = self.project_dir(&project.id)?;
-
         let pages: Vec<Page> = project
             .route
             .iter()
@@ -99,46 +166,71 @@ impl Store {
                 hidden: false,
             })
             .collect();
+        let folder = project
+            .folder
+            .is_some()
+            .then(|| sources.iter().map(|s| s.name.to_owned()).collect());
 
-        // 项目目录是本次新建的；任何一步失败都整个删掉，可以原样重试。
-        let written = (|| {
-            let archived = sources
-                .iter()
-                .map(|s| archive(&dir, s))
-                .collect::<Result<Vec<_>>>()?;
+        let fresh = !dir.exists();
+        let mut written: Vec<PathBuf> = Vec::new();
+        let result = (|| {
+            let mut archived = Vec::with_capacity(sources.len());
+            for source in sources {
+                let (stored, path) = archive(&dir, source)?;
+                written.push(path);
+                archived.push(stored);
+            }
             let record = IngestRecord {
                 sources: archived,
-                bom,
-                matches,
-                allocations,
-                findings,
+                bom: ingested.bom,
+                matches: ingested.matches,
+                allocations: ingested.allocations,
+                findings: ingested.findings,
             };
             let path = dir.join(RECORD);
             fs::create_dir_all(&dir).map_err(io_at(&dir))?;
             let archived = ArchivedIngest {
                 record,
                 geometry: Some(geometry),
+                folder,
             };
+            written.push(path.clone());
             fs::write(&path, to_json(&archived)?).map_err(io_at(&path))?;
             self.put_project(&project, &pages)
         })();
-        if let Err(e) = written {
-            // 删除失败不影响报告原错误；残留目录会让重试报"已存在"，由使用者清理。
-            let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = result {
+            if fresh {
+                let _ = fs::remove_dir_all(&dir);
+            } else {
+                for path in written {
+                    let _ = fs::remove_file(path);
+                }
+            }
             return Err(e);
         }
         Ok(project)
     }
 
-    /// 新建前的检查：编号未被占用、公司库有版式、原件文件名合法且不重复。
+    /// 新建前的检查：编号未被占用、原件文件名合法且不重复、版式定得下来。只读，不落盘。
     /// 读装配要十几分钟，界面在开始前先调用一次，避免白等。返回新页面要用的版式：
-    /// 指定了就用指定的；没指定时公司库只能有一个版式。
+    /// 指定了就用公司库里指定的；没指定时公司库只能有一个版式，一个都没有（或还没有公司库）
+    /// 就用内置的通用版式。
     pub fn check_new_project(
         &self,
         id: &str,
         source_names: &[&str],
         layout_id: Option<&str>,
     ) -> Result<Layout> {
+        Ok(self.new_project_layout(id, source_names, layout_id)?.0)
+    }
+
+    /// [`Store::check_new_project`] 的检查和版式。
+    fn new_project_layout(
+        &self,
+        id: &str,
+        source_names: &[&str],
+        layout_id: Option<&str>,
+    ) -> Result<ChosenLayout> {
         let dir = self.project_dir(id)?;
         match self.project(id) {
             Err(StoreError::NotFound(_)) if !dir.exists() => {}
@@ -147,33 +239,71 @@ impl Store {
             }
             Err(e) => return Err(e),
         }
-        for (i, name) in source_names.iter().enumerate() {
-            source_name(name)?;
-            if source_names[..i]
-                .iter()
-                .any(|prior| prior.eq_ignore_ascii_case(name))
-            {
-                return Err(StoreError::Invalid(format!("原件文件名「{name}」重复")));
-            }
-        }
-        let mut layouts = self.library()?.layouts;
-        match layout_id {
-            Some(wanted) => layouts
+        check_names(source_names)?;
+        self.resolve_layout(layout_id, false)
+    }
+
+    /// 新页面用的版式。指定了就用公司库里指定的；没指定时公司库只有一个版式就用它，一个都没有
+    /// 就用内置版式。有好几个时，文件夹项目用内置版式（公司库里已有就用那份），其余要指定。
+    fn resolve_layout(&self, layout_id: Option<&str>, folder: bool) -> Result<ChosenLayout> {
+        let mut layouts = self.library_or_empty()?.layouts;
+        if let Some(wanted) = layout_id {
+            return layouts
                 .into_iter()
                 .find(|l| l.id == wanted)
-                .ok_or_else(|| StoreError::Invalid(format!("公司库里没有版式「{wanted}」"))),
-            None if layouts.len() > 1 => Err(StoreError::Invalid(
-                "公司库有多个版式，请选择新项目用哪一个".into(),
-            )),
-            None => layouts
-                .pop()
-                .ok_or_else(|| StoreError::Invalid("公司库还没有版式，请先导入版式模板".into())),
+                .map(|layout| (layout, None))
+                .ok_or_else(|| StoreError::Invalid(format!("公司库里没有版式「{wanted}」")));
         }
+        if layouts.len() == 1
+            && let Some(only) = layouts.pop()
+        {
+            return Ok((only, None));
+        }
+        if layouts.len() > 1 && !folder {
+            return Err(StoreError::Invalid(
+                "公司库有多个版式，请选择新项目用哪一个".into(),
+            ));
+        }
+        let (mut layout, template) = sop_writer::builtin_layout(TEMPLATE_SHEET)?;
+        if let Some(present) = layouts.into_iter().find(|l| l.id == layout.id) {
+            return Ok((present, None));
+        }
+        layout.template_file = template_rel(&layout.id, &template);
+        Ok((layout, Some(template)))
+    }
+
+    /// 把内置版式和它的母版写进公司库；还没有公司库时新建。
+    fn add_builtin_layout(&mut self, layout: &Layout, template: &[u8]) -> Result<()> {
+        let mut library = self.library_or_empty()?;
+        library.layouts.push(layout.clone());
+        let path = self.library_file(&layout.template_file)?;
+        let created = self.put_library_file(&layout.template_file, template)?;
+        if let Err(e) = save_library(&self.db, &library) {
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 新建项目时保存的导入记录。
     pub fn ingest_record(&self, id: &str) -> Result<IngestRecord> {
         Ok(self.archived_ingest(id)?.record)
+    }
+
+    /// 当前导入里从项目文件夹来的原件：在文件夹里的相对路径和归档记录。没有导入记录或
+    /// 不是从文件夹导入的时为空。
+    pub(crate) fn folder_sources(&self, id: &str) -> Result<Vec<(String, StoredFile)>> {
+        match self.archived_ingest(id) {
+            Ok(ArchivedIngest {
+                record,
+                folder: Some(paths),
+                ..
+            }) => Ok(paths.into_iter().zip(record.sources).collect()),
+            Ok(_) | Err(StoreError::NotFound(_)) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     fn archived_ingest(&self, id: &str) -> Result<ArchivedIngest> {
@@ -203,7 +333,9 @@ impl Store {
     /// 当前导入的 STEP 原件及归档时记录的摘要。已替换的导入和实例清单不是出图来源。
     pub fn step_source(&self, id: &str) -> Result<(PathBuf, StoredFile)> {
         let missing = || StoreError::NotFound(format!("项目 {id} 的 STEP 原件"));
-        let ArchivedIngest { record, geometry } = self.archived_ingest(id)?;
+        let ArchivedIngest {
+            record, geometry, ..
+        } = self.archived_ingest(id)?;
         match geometry {
             Some(ArchivedGeometry::Step { index }) => {
                 let source = record.sources.into_iter().nth(index).ok_or_else(|| {
@@ -232,6 +364,25 @@ impl Store {
     }
 }
 
+fn split(draft: ProductDraft) -> (Project, Ingested) {
+    let ProductDraft {
+        project,
+        bom,
+        matches,
+        allocations,
+        findings,
+    } = draft;
+    (
+        project,
+        Ingested {
+            bom,
+            matches,
+            allocations,
+            findings,
+        },
+    )
+}
+
 fn has_step_header(path: &Path) -> Result<bool> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -242,8 +393,35 @@ fn has_step_header(path: &Path) -> Result<bool> {
     file.take(256)
         .read_to_end(&mut header)
         .map_err(io_at(path))?;
-    let text = header.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&header);
-    Ok(text.trim_ascii_start().starts_with(b"ISO-10303-21;"))
+    Ok(is_step(&header))
+}
+
+/// 文件开头是不是 STEP（ISO 10303-21）的文件头。
+pub(crate) fn is_step(head: &[u8]) -> bool {
+    let text = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    text.trim_ascii_start().starts_with(b"ISO-10303-21;")
+}
+
+/// 原件路径各段都要合法，且（不分大小写）不重复。
+fn check_names(names: &[&str]) -> Result<()> {
+    for (i, name) in names.iter().enumerate() {
+        source_path(name)?;
+        if names[..i]
+            .iter()
+            .any(|prior| prior.eq_ignore_ascii_case(name))
+        {
+            return Err(StoreError::Invalid(format!("原件文件名「{name}」重复")));
+        }
+    }
+    Ok(())
+}
+
+/// 以 `/` 分隔的相对路径，每一段都是合法的文件名。
+pub(crate) fn source_path(rel: &str) -> Result<&Path> {
+    for part in rel.split('/') {
+        source_name(part)?;
+    }
+    safe_rel(rel)
 }
 
 /// 原件文件名只能是一个普通文件名。
@@ -277,12 +455,13 @@ fn source_name(name: &str) -> Result<()> {
     }
 }
 
-/// 边复制边算摘要，写完再改名，中途失败不留半个文件。
-fn archive(dir: &Path, source: &SourceFile<'_>) -> Result<StoredFile> {
-    let sources = dir.join("sources");
-    fs::create_dir_all(&sources).map_err(io_at(&sources))?;
-    let target = sources.join(source.name);
-    let tmp = sources.join(format!(".{}.tmp", source.name));
+/// 边复制边算摘要，写完再改名，中途失败不留半个文件。返回归档记录和写到的位置。
+fn archive(dir: &Path, source: &SourceFile<'_>) -> Result<(StoredFile, PathBuf)> {
+    let target = dir.join("sources").join(source_path(source.name)?);
+    let parent = target.parent().unwrap_or(dir);
+    fs::create_dir_all(parent).map_err(io_at(parent))?;
+    let file_name = source.name.rsplit('/').next().unwrap_or(source.name);
+    let tmp = parent.join(format!(".{file_name}.tmp"));
     let mut input = File::open(source.path).map_err(io_at(source.path))?;
     let mut output = File::create(&tmp).map_err(io_at(&tmp))?;
     let mut hasher = Sha256::new();
@@ -302,26 +481,33 @@ fn archive(dir: &Path, source: &SourceFile<'_>) -> Result<StoredFile> {
     let size = u32::try_from(size)
         .map_err(|_| StoreError::Invalid(format!("原件 {} 超过 4 GB", source.name)))?;
     fs::rename(&tmp, &target).map_err(io_at(&target))?;
-    Ok(StoredFile {
-        path: format!("sources/{}", source.name),
-        sha256: hex(&hasher.finalize()),
-        size,
-    })
+    Ok((
+        StoredFile {
+            path: format!("sources/{}", source.name),
+            sha256: hex(&hasher.finalize()),
+            size,
+        },
+        target,
+    ))
 }
 
-fn blank_page(project: &Project, op: &Operation, layout: &Layout) -> Page {
-    let product = [project.name.trim(), project.model.trim()]
+/// 工序页页眉的产品栏：名称和型号，以空格相连。
+pub(crate) fn product_label(project: &Project) -> String {
+    [project.name.trim(), project.model.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+fn blank_page(project: &Project, op: &Operation, layout: &Layout) -> Page {
     Page {
         id: op.id.clone(),
         operation_id: op.id.clone(),
         sheet_name: op.code.clone(),
         layout_id: layout.id.clone(),
         header: PageHeader {
-            product,
+            product: product_label(project),
             operation_code: op.code.clone(),
             operation_name: op.name.clone(),
             hsf: false,

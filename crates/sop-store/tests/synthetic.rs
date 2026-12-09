@@ -22,8 +22,8 @@ use sop_model::{
     Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
-    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
-    Store, StoreError, TaskChange, sha256_hex,
+    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft, RenderedPanel,
+    SourceFile, Store, StoreError, TaskChange, sha256_hex,
 };
 use sop_writer::{
     BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
@@ -836,6 +836,286 @@ fn running_turn(store: &mut Store) -> Result<(String, String), Box<dyn Error>> {
     Ok((conversation.id, turn.id))
 }
 
+#[test]
+fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let original = store.page(ID, "OP2")?;
+    let view: View = serde_json::from_value(json!({
+        "id": "Panel_OP2_1", "purpose": "localAssembly",
+        "source": { "kind": "cad", "recipe": {
+            "selectors": [], "camera": {
+                "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+                "projection": "orthographic", "scale": 1.0
+            },
+            "resolution": [1, 1], "units": "millimeter", "intent": "装配位置",
+            "side": "front", "verified": []
+        }},
+        "anchors": []
+    }))?;
+    let rect = original.panels[0].rect;
+    let render = |png: Vec<u8>| RenderedPanel {
+        view: view.clone(),
+        rect,
+        callouts: Vec::new(),
+        png,
+    };
+    let image = |png: Vec<u8>| format!("media/{}.png", &sha256_hex(&png)[..16]);
+    let (_cid, turn) = running_turn(&mut store)?;
+    let draft = RenderDraft {
+        turn_id: turn.clone(),
+        actor: agent(),
+        rationale: "看清装入位置".into(),
+        sources: Vec::new(),
+    };
+
+    let drafted = store.attach_view_draft(ID, "OP2", render(pixel(false)), &draft)?;
+    assert_eq!(drafted.panels[1].image, image(pixel(false)));
+    let drafts = store.page_drafts(ID, "OP2")?;
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(
+        drafts[0].target,
+        FieldRef::Panel {
+            id: view.id.clone()
+        }
+    );
+    assert_eq!(drafts[0].before, "");
+    assert_eq!(drafts[0].after, image(pixel(false)));
+    assert_eq!(drafts[0].actor, agent());
+    let rev = store.generate(ID)?;
+    assert!(
+        store
+            .sign(
+                ID,
+                rev.number,
+                &rev.file.sha256,
+                "批准人",
+                SignRole::Approver
+            )
+            .is_err(),
+        "Agent 的图没确认前不能署名"
+    );
+
+    // 撤回换回挂图前的样子。
+    store.revert_page_drafts(ID, "OP2", "工程师")?;
+    let reverted = store.page(ID, "OP2")?;
+    assert_eq!(reverted.panels, original.panels);
+    assert_eq!(reverted.callouts, original.callouts);
+    assert!(store.project(ID)?.views.is_empty());
+
+    // 确认后图留在页上，草稿清空。
+    store.attach_view_draft(ID, "OP2", render(pixel(true)), &draft)?;
+    let confirmed = store.confirm_page_drafts(ID, "OP2", "工程师")?;
+    assert!(matches!(confirmed[0].state, WriteState::Confirmed { .. }));
+    assert_eq!(store.page(ID, "OP2")?.panels[1].image, image(pixel(true)));
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+
+    // 这一轮停止后才出完的图不再挂。
+    store.finish_turn(&turn, TurnOutcome::Stopped)?;
+    assert!(matches!(
+        store.attach_view_draft(ID, "OP2", render(pixel(false)), &draft),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.page(ID, "OP2")?.panels[1].image, image(pixel(true)));
+    Ok(())
+}
+
+fn completed_panel_draft(
+    store: &mut Store,
+    conversation: &str,
+    warm: bool,
+) -> Result<(String, Page), Box<dyn Error>> {
+    let turn = store.start_turn(
+        conversation,
+        message("出一张装配位置图"),
+        ChatMode::Dispatch,
+        model(),
+    )?;
+    let before = store.page(ID, "OP2")?;
+    let view: View = serde_json::from_value(json!({
+        "id": "Panel_OP2_1", "purpose": "localAssembly",
+        "source": { "kind": "cad", "recipe": {
+            "selectors": [], "camera": {
+                "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0],
+                "up": [0.0, 0.0, 1.0], "projection": "orthographic",
+                "scale": if warm { 2.0 } else { 1.0 }
+            },
+            "resolution": [1, 1], "units": "millimeter", "intent": "装配位置",
+            "side": "front", "verified": []
+        }},
+        "anchors": []
+    }))?;
+    let mut callout = before.callouts[0].clone();
+    callout.id = "Callout_OP2_1_0".into();
+    callout.text = if warm { "右侧装入" } else { "左侧装入" }.into();
+    let after = store.attach_view_draft(
+        ID,
+        "OP2",
+        RenderedPanel {
+            view,
+            rect: before.panels[0].rect,
+            callouts: vec![callout],
+            png: pixel(warm),
+        },
+        &RenderDraft {
+            turn_id: turn.id.clone(),
+            actor: agent(),
+            rationale: "定位装入方向".into(),
+            sources: Vec::new(),
+        },
+    )?;
+    store.finish_turn(&turn.id, TurnOutcome::Completed)?;
+    Ok((turn.id, after))
+}
+
+fn revert_two_panel_drafts(older_first: bool, legacy: bool) -> TestResult {
+    let (_dir, mut store) = store()?;
+    let baseline = store.page(ID, "OP2")?;
+    let baseline_views = store.project(ID)?.views;
+    let c = store.create_conversation("核对图位", Some(ID), ChatMode::Dispatch, model())?;
+    let (older, old_page) = completed_panel_draft(&mut store, &c.id, false)?;
+    let (newer, new_page) = completed_panel_draft(&mut store, &c.id, true)?;
+    if legacy {
+        let db = rusqlite::Connection::open(store.root().join("studio.sqlite"))?;
+        assert_eq!(
+            db.execute(
+                "UPDATE panel_writes SET body = json_remove(body, '$.origin') WHERE project_id = ?1",
+                [ID],
+            )?,
+            2
+        );
+    }
+    let (rejected, pending, expected_page) = if older_first {
+        (&older, &newer, &new_page)
+    } else {
+        (&newer, &older, &old_page)
+    };
+
+    let first = store.revert_turn(rejected, "合成核对人")?;
+    assert!(matches!(first[0].state, WriteState::Reverted { .. }));
+    let current = store.page(ID, "OP2")?;
+    assert_eq!(current.panels, expected_page.panels);
+    assert_eq!(current.callouts, expected_page.callouts);
+    let drafts = store.page_drafts(ID, "OP2")?;
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(&drafts[0].turn_id, pending);
+    let draft = store.generate(ID)?;
+    let review = store.review_state(ID)?;
+    assert!(review.history.audits.iter().any(|audit| {
+        audit.revision == draft.number
+            && audit
+                .findings
+                .iter()
+                .any(|finding| finding.id == "agent-draft:OP2")
+    }));
+
+    let second = store.revert_turn(pending, "合成核对人")?;
+    assert!(matches!(second[0].state, WriteState::Reverted { .. }));
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    let restored = store.page(ID, "OP2")?;
+    assert_eq!(restored.panels, baseline.panels, "已经拒绝的图不能重回版面");
+    assert_eq!(restored.callouts, baseline.callouts);
+    assert_eq!(store.project(ID)?.views, baseline_views);
+    let restored_book = store.generate(ID)?;
+    let (_, bytes) = store.revision_bytes(ID, restored_book.number)?;
+    assert!(
+        BookView::open(&bytes)?
+            .sheet("工序二")?
+            .shape("Panel_OP2_1")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_render_drafts_restore_the_baseline_in_older_first_order() -> TestResult {
+    revert_two_panel_drafts(true, false)
+}
+
+#[test]
+fn rejected_render_drafts_restore_the_baseline_in_newer_first_order() -> TestResult {
+    revert_two_panel_drafts(false, false)
+}
+
+#[test]
+fn rejected_render_drafts_restore_the_legacy_contiguous_baseline() -> TestResult {
+    revert_two_panel_drafts(true, true)
+}
+
+#[test]
+fn rejected_render_drafts_preserve_a_confirmed_predecessor() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let c = store.create_conversation("核对图位", Some(ID), ChatMode::Dispatch, model())?;
+    let (_, approved) = completed_panel_draft(&mut store, &c.id, false)?;
+    let approved_views = store.project(ID)?.views;
+    let decisions = store.confirm_page_drafts(ID, "OP2", "合成核对人")?;
+    assert!(matches!(decisions[0].state, WriteState::Confirmed { .. }));
+
+    let (replacement, _) = completed_panel_draft(&mut store, &c.id, true)?;
+    store.revert_turn(&replacement, "合成核对人")?;
+    let restored = store.page(ID, "OP2")?;
+    assert_eq!(restored.panels, approved.panels);
+    assert_eq!(restored.callouts, approved.callouts);
+    assert_eq!(store.project(ID)?.views, approved_views);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejected_render_drafts_follow_the_restored_predecessor_not_the_latest_old_attempt() -> TestResult
+{
+    let (_dir, mut store) = store()?;
+    let baseline = store.page(ID, "OP2")?;
+    let c = store.create_conversation("核对图位", Some(ID), ChatMode::Dispatch, model())?;
+    let (older, first) = completed_panel_draft(&mut store, &c.id, false)?;
+    let (middle, _) = completed_panel_draft(&mut store, &c.id, true)?;
+    store.revert_turn(&middle, "合成核对人")?;
+    assert_eq!(store.page(ID, "OP2")?.panels, first.panels);
+    let (newest, last) = completed_panel_draft(&mut store, &c.id, true)?;
+    store.revert_turn(&older, "合成核对人")?;
+    assert_eq!(store.page(ID, "OP2")?.panels, last.panels);
+    store.revert_turn(&newest, "合成核对人")?;
+    let restored = store.page(ID, "OP2")?;
+    assert_eq!(restored.panels, baseline.panels);
+    assert_eq!(restored.callouts, baseline.callouts);
+    assert!(store.project(ID)?.views.is_empty());
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejected_render_drafts_do_not_infer_a_predecessor_from_matching_engineer_media() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let c = store.create_conversation("核对图位", Some(ID), ChatMode::Dispatch, model())?;
+    let (old, drafted) = completed_panel_draft(&mut store, &c.id, false)?;
+    let old_view = store.project(ID)?.views.remove(0);
+    let old_panel = drafted.panels.last().ok_or("草稿图位")?;
+    store.revert_turn(&old, "合成核对人")?;
+
+    let baseline = store.attach_view(
+        ID,
+        "OP2",
+        RenderedPanel {
+            view: old_view.clone(),
+            rect: old_panel.rect,
+            callouts: drafted
+                .callouts
+                .iter()
+                .filter(|label| label.panel_id == old_panel.id)
+                .cloned()
+                .collect(),
+            png: pixel(false),
+        },
+    )?;
+    let (new, _) = completed_panel_draft(&mut store, &c.id, true)?;
+    store.revert_turn(&new, "合成核对人")?;
+    let restored = store.page(ID, "OP2")?;
+    assert_eq!(restored.panels, baseline.panels);
+    assert_eq!(restored.callouts, baseline.callouts);
+    assert_eq!(store.project(ID)?.views, vec![old_view]);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    Ok(())
+}
+
 fn qty_target() -> FieldRef {
     FieldRef::Material {
         part_no: "M-002".into(),
@@ -1348,6 +1628,9 @@ fn schema_v4_store_drops_agent_turns() -> TestResult {
              PRIMARY KEY (project_id, id)
          );
          INSERT INTO agent_turns VALUES ('demo', 't1', 'OP2', '{}');
+         DROP INDEX projects_folder;
+         ALTER TABLE projects DROP COLUMN folder;
+         DROP TABLE folder_roles;
          UPDATE meta SET value = '4' WHERE key = 'schema';",
     )?;
     drop(db);
@@ -1363,7 +1646,7 @@ fn schema_v4_store_drops_agent_turns() -> TestResult {
     let schema: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get(0)
     })?;
-    assert_eq!(schema, "5");
+    assert_eq!(schema, "6");
     assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
     let (_cid, turn) = running_turn(&mut store)?;
     store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
@@ -1384,6 +1667,9 @@ fn schema_v3_store_gains_page_versions_and_chat_tables() -> TestResult {
          ALTER TABLE pages DROP COLUMN version;
          ALTER TABLE pages DROP COLUMN writer;
          ALTER TABLE pages DROP COLUMN writer_turn;
+         DROP INDEX projects_folder;
+         ALTER TABLE projects DROP COLUMN folder;
+         DROP TABLE folder_roles;
          UPDATE meta SET value = '3' WHERE key = 'schema';",
     )?;
     drop(db);

@@ -27,7 +27,7 @@ use crate::api::{
 use crate::error::ApiError;
 use crate::imports::{bad_form, write_field};
 use crate::mcp::random_hex;
-use crate::routes::{ApiResult, AppState, NEW_PROJECT_LIMIT, with_store};
+use crate::routes::{ApiResult, AppState, SOURCE_LIMIT, with_store};
 use crate::runtime::{DEFAULT_TITLE, Record};
 
 /// 事件流没有新事件时隔这么久再查，与 Agent 回复片段的攒批间隔一致。
@@ -50,7 +50,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}/messages", post(send))
         .route(
             "/conversations/{cid}/attachments",
-            post(attach).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
+            post(attach).layer(DefaultBodyLimit::max(SOURCE_LIMIT)),
         )
         .route("/conversations/{cid}/stop", post(stop))
         .route("/conversations/{cid}/resume", post(resume))
@@ -182,7 +182,7 @@ async fn attach(
 }
 
 /// 附件的存盘名：只取最后一段，去掉 Windows 文件名不许用的字符和首尾的点、空格。
-fn attachment_name(raw: &str) -> Option<String> {
+pub(crate) fn attachment_name(raw: &str) -> Option<String> {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let kept: String = last
         .chars()
@@ -421,7 +421,12 @@ fn answer_text(
         }
         AnswerChoice::Skipped => "先跳过，先做不依赖它的事".to_owned(),
     };
-    Ok(format!("回答 {qid}「{prompt}」：{said}"))
+    Ok(format!("{}{said}", answer_prefix(qid, prompt)))
+}
+
+/// 回答问题时代工程师交给 Agent 的那句话的开头，含 Agent 自己写的问题原文。
+pub(crate) fn answer_prefix(qid: &str, prompt: &str) -> String {
+    format!("回答 {qid}「{prompt}」：")
 }
 
 /// 记下回答，让等它的账本项接着做。写之前再核对一遍，同时答两次时后到的报冲突。

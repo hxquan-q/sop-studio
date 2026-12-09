@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraftStep;
 use sop_model::{Finding, Side, ViewPurpose};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
-use sop_store::{RenderedPanel, Store, StoreError};
+use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
 use ts_rs::TS;
@@ -82,7 +82,14 @@ pub struct RenderStatus {
 }
 
 /// 本次运行中提交过的作业，按作业号查。
-pub(crate) type Jobs = Arc<Mutex<HashMap<String, RenderJob>>>;
+pub(crate) type Jobs = Arc<Mutex<HashMap<String, Queued>>>;
+
+/// 一件出图作业和它占的图位；Agent 安排的还记着所在的轮次，这一轮停止时随之取消。
+pub(crate) struct Queued {
+    pub(crate) job: RenderJob,
+    slots: Vec<usize>,
+    turn_id: Option<String>,
+}
 /// 常驻的模型会话；同一时刻只有一张图在出。
 pub(crate) type SessionSlot = Arc<Mutex<Option<Session>>>;
 
@@ -102,7 +109,11 @@ struct Work {
     project_id: String,
     page_id: String,
     requests: Vec<ViewRequest>,
+    draft: Option<RenderDraft>,
 }
+
+/// 排队等前一张图出完时的阶段。
+const WAITING: &str = "等待前一张图完成";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +149,7 @@ pub(crate) async fn cancel(
     let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
     let job = jobs
         .get_mut(&id)
+        .map(|entry| &mut entry.job)
         .ok_or_else(|| ApiError::not_found(format!("出图作业 {id}")))?;
     if !matches!(job.state, RenderJobState::Running { .. }) {
         return Err(ApiError::new(
@@ -157,18 +169,19 @@ pub(crate) async fn order(
     Path((project_id, page_id)): Path<(String, String)>,
     Json(order): Json<ViewOrder>,
 ) -> ApiResult<(StatusCode, Json<RenderJob>)> {
-    let job = queue(&state, project_id, page_id, order, None).await?;
+    let job = queue(&state, project_id, page_id, order, None, None).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
-/// 检查委托并排队出图，立即返回作业；出完后挂到该页。界面和 Agent 共用。
-/// `watch` 在作业结束时收到最终状态，排队失败时随之丢弃。
+/// 检查委托并排队出图，立即返回作业；出完后挂到该页。界面和 Agent 共用：`draft` 是 Agent
+/// 的出图，挂图时记成该页的草稿。`watch` 在作业结束时收到最终状态，排队失败时随之丢弃。
 pub(crate) async fn queue(
     state: &AppState,
     project_id: String,
     page_id: String,
     order: ViewOrder,
     watch: Option<JobWatch>,
+    draft: Option<RenderDraft>,
 ) -> ApiResult<RenderJob> {
     let exe = state
         .solidcraft
@@ -179,7 +192,7 @@ pub(crate) async fn queue(
         side => vec![(side, order.slot)],
     };
     let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
-    let (id, page) = (project_id.clone(), page_id.clone());
+    let (id, page, wanted) = (project_id.clone(), page_id.clone(), slots.clone());
     let (step, sha256, rects, cache) = with_store(state, move |store| {
         let layout_id = store.page(&id, &page)?.layout_id;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
@@ -193,7 +206,7 @@ pub(crate) async fn queue(
             .find(|layout| layout.id == layout_id)
             .ok_or_else(|| StoreError::Integrity(format!("公司库里没有版式 {layout_id}")))?;
         let grid = Grid::new(&layout.map.grid)?;
-        let rects = slots
+        let rects = wanted
             .iter()
             .map(|&slot| {
                 let range = layout.map.panel_slots.get(slot).ok_or_else(|| {
@@ -231,17 +244,18 @@ pub(crate) async fn queue(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
-    let view_ids: Vec<String> = requests.iter().map(|r| r.view_id.clone()).collect();
+    // 登记作业和启动后台任务之间不等待：请求中途断开也不会留下永远在等的作业。
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
         // 同一页同一图位若已有排队中的旧作业，直接标为被替代，避免串行队列重复空跑。
         for existing in jobs.values_mut() {
-            if existing.project_id == project_id
-                && existing.page_id == page_id
-                && matches!(&existing.state, RenderJobState::Running { stage } if stage == "等待前一张图完成")
+            if existing.job.project_id == project_id
+                && existing.job.page_id == page_id
+                && existing.slots.iter().any(|slot| slots.contains(slot))
+                && matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
             {
-                existing.state = RenderJobState::Failed {
-                    reason: "已被同一页的新出图请求替代".into(),
+                existing.job.state = RenderJobState::Failed {
+                    reason: "已被同一图位的新出图请求替代".into(),
                 };
             }
         }
@@ -250,13 +264,19 @@ pub(crate) async fn queue(
             project_id: project_id.clone(),
             page_id: page_id.clone(),
             state: RenderJobState::Running {
-                stage: "等待前一张图完成".into(),
+                stage: WAITING.into(),
             },
         };
-        jobs.insert(job.id.clone(), job.clone());
+        jobs.insert(
+            job.id.clone(),
+            Queued {
+                job: job.clone(),
+                slots,
+                turn_id: draft.as_ref().map(|d| d.turn_id.clone()),
+            },
+        );
         job
     };
-    let _ = view_ids;
     let work = Work {
         exe,
         step,
@@ -265,6 +285,7 @@ pub(crate) async fn queue(
         project_id,
         page_id,
         requests,
+        draft,
     };
     let (store, session, jobs, job_id, page) = (
         Arc::clone(&state.store),
@@ -276,7 +297,7 @@ pub(crate) async fn queue(
     tokio::task::spawn_blocking(move || {
         let cancelled_reason = || {
             let jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            match jobs.get(&job_id).map(|j| &j.state) {
+            match jobs.get(&job_id).map(|entry| &entry.job.state) {
                 Some(RenderJobState::Failed { reason }) => Some(reason.clone()),
                 _ => None,
             }
@@ -287,10 +308,13 @@ pub(crate) async fn queue(
             }
             return;
         }
+        // 已取消的作业不再改回进行中或完成。
         let set = |next: RenderJobState| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(job) = jobs.get_mut(&job_id) {
-                job.state = next;
+            if let Some(entry) = jobs.get_mut(&job_id)
+                && matches!(entry.job.state, RenderJobState::Running { .. })
+            {
+                entry.job.state = next;
             }
         };
         let outcome = run(work, &store, &session, &cancelled_reason, &|stage| {
@@ -306,10 +330,16 @@ pub(crate) async fn queue(
             ),
             Err(reason) => format!("- 出图 {job_id}（页 {page}）失败：{reason}"),
         };
-        set(match outcome {
-            Ok(findings) => RenderJobState::Done { findings },
-            Err(reason) => RenderJobState::Failed { reason },
-        });
+        match outcome {
+            // 图已挂上：取消请求来晚了，如实记为完成。
+            Ok(findings) => {
+                let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = jobs.get_mut(&job_id) {
+                    entry.job.state = RenderJobState::Done { findings };
+                }
+            }
+            Err(reason) => set(RenderJobState::Failed { reason }),
+        }
         if let Some(watch) = watch {
             watch.finish(note);
         }
@@ -358,6 +388,10 @@ fn run(
         let mut store = store
             .lock()
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
+        // 取消也在存储锁内进行（见 `cancel_for_turn`），这里看到没取消就能挂。
+        if let Some(reason) = cancelled_reason() {
+            return Err(reason);
+        }
         match store.step_source(&work.project_id) {
             Ok((_, file)) if file.sha256 == work.sha256 => {}
             Ok(_) | Err(StoreError::NotFound(_)) => {
@@ -365,18 +399,17 @@ fn run(
             }
             Err(e) => return Err(e.to_string()),
         }
-        store
-            .attach_view(
-                &work.project_id,
-                &work.page_id,
-                RenderedPanel {
-                    view: rendered.view,
-                    rect: request.rect,
-                    callouts: rendered.callouts,
-                    png: rendered.png,
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        let panel = RenderedPanel {
+            view: rendered.view,
+            rect: request.rect,
+            callouts: rendered.callouts,
+            png: rendered.png,
+        };
+        match &work.draft {
+            Some(draft) => store.attach_view_draft(&work.project_id, &work.page_id, panel, draft),
+            None => store.attach_view(&work.project_id, &work.page_id, panel),
+        }
+        .map_err(|e| e.to_string())?;
         findings.extend(rendered.findings.into_iter().map(|mut finding| {
             finding.page_id.get_or_insert_with(|| work.page_id.clone());
             finding
@@ -385,10 +418,42 @@ fn run(
     Ok(findings)
 }
 
+/// 取消一轮里还没挂到页上的出图。调用方先拿存储锁，和挂图互斥。
+pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
+    let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in jobs.values_mut() {
+        if entry.turn_id.as_deref() == Some(turn_id)
+            && matches!(entry.job.state, RenderJobState::Running { .. })
+        {
+            entry.job.state = RenderJobState::Failed {
+                reason: "这一轮已停止".into(),
+            };
+        }
+    }
+}
+
+/// 生成前确认项目没有没出完的图，否则修订会漏掉它们。在存储锁内调用：挂图也要这把锁。
+pub(crate) fn check_idle(jobs: &Jobs, project_id: &str) -> sop_store::Result<()> {
+    let busy = jobs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .any(|entry| {
+            entry.job.project_id == project_id
+                && matches!(entry.job.state, RenderJobState::Running { .. })
+        });
+    if busy {
+        return Err(StoreError::Conflict(
+            "还有出图没完成，等它出完或取消后再生成".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `GET /api/renders`：本次运行中提交过的出图作业，新的在前。
 pub(crate) async fn jobs(State(state): State<AppState>) -> Json<Vec<RenderJob>> {
     let jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut list: Vec<RenderJob> = jobs.values().cloned().collect();
+    let mut list: Vec<RenderJob> = jobs.values().map(|entry| entry.job.clone()).collect();
     list.sort_by_key(|job| std::cmp::Reverse(job_number(&job.id)));
     Json(list)
 }
@@ -400,7 +465,87 @@ pub(crate) async fn job(
 ) -> ApiResult<Json<RenderJob>> {
     let jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
     jobs.get(&id)
-        .cloned()
-        .map(Json)
+        .map(|entry| Json(entry.job.clone()))
         .ok_or_else(|| ApiError::not_found(format!("没有作业 {id}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jobs(entries: &[(&str, &str, Option<&str>, RenderJobState)]) -> Jobs {
+        let jobs = Jobs::default();
+        {
+            let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            for (id, project, turn, state) in entries {
+                map.insert(
+                    (*id).into(),
+                    Queued {
+                        job: RenderJob {
+                            id: (*id).into(),
+                            project_id: (*project).into(),
+                            page_id: "OP2".into(),
+                            state: state.clone(),
+                        },
+                        slots: vec![0],
+                        turn_id: turn.map(str::to_owned),
+                    },
+                );
+            }
+        }
+        jobs
+    }
+
+    fn state_of(jobs: &Jobs, id: &str) -> Option<RenderJobState> {
+        let map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(id).map(|entry| entry.job.state.clone())
+    }
+
+    fn waiting() -> RenderJobState {
+        RenderJobState::Running {
+            stage: WAITING.into(),
+        }
+    }
+
+    #[test]
+    fn stopping_a_turn_cancels_only_its_unfinished_renders() {
+        let done = RenderJobState::Done {
+            findings: Vec::new(),
+        };
+        let jobs = jobs(&[
+            ("render-1", "p1", Some("t1"), waiting()),
+            ("render-2", "p1", Some("t1"), done.clone()),
+            ("render-3", "p1", Some("t2"), waiting()),
+            ("render-4", "p1", None, waiting()),
+        ]);
+        cancel_for_turn(&jobs, "t1");
+        assert!(matches!(
+            state_of(&jobs, "render-1"),
+            Some(RenderJobState::Failed { .. })
+        ));
+        assert_eq!(state_of(&jobs, "render-2"), Some(done));
+        assert_eq!(state_of(&jobs, "render-3"), Some(waiting()));
+        assert_eq!(state_of(&jobs, "render-4"), Some(waiting()));
+    }
+
+    #[test]
+    fn generation_waits_for_the_projects_unfinished_renders() {
+        let jobs = jobs(&[
+            ("render-1", "p1", None, waiting()),
+            (
+                "render-2",
+                "p2",
+                None,
+                RenderJobState::Failed {
+                    reason: "已手动取消".into(),
+                },
+            ),
+        ]);
+        assert!(matches!(
+            check_idle(&jobs, "p1"),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(check_idle(&jobs, "p2").is_ok());
+        assert!(check_idle(&jobs, "p3").is_ok());
+    }
 }

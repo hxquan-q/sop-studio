@@ -1,0 +1,804 @@
+//! 文件夹项目的存储流程：打开文件夹、按内容认出原件、资料齐没齐、导入进空项目、原件变了标出、
+//! 改项目信息同步页眉、指认用处、生成的修订写进文件夹，以及 v5 库迁移。
+//!
+//! 运行：`cargo test -p sop-store --test folder`
+
+use std::error::Error;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use sop_ingest::{ProductDraft, ProjectMeta, import_project};
+use sop_model::{Actor, FileRole, FolderImport, ProjectPatch, SourceState};
+use sop_store::{
+    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError,
+    require_listed, scan_folder,
+};
+use tempfile::TempDir;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const BUILTIN: &str = "a3-landscape";
+const ENGINEER: Actor = Actor::Engineer { name: None };
+
+/// 两道工序的工艺路线 CSV。
+const ROUTE: &str = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\nA02,检验,否\n";
+
+fn text(cell: &str, value: &str) -> String {
+    format!(r#"<c r="{cell}" t="inlineStr"><is><t>{value}</t></is></c>"#)
+}
+
+fn row(n: u32, cells: &[String]) -> String {
+    format!(r#"<row r="{n}">{}</row>"#, cells.concat())
+}
+
+fn route_sheet() -> String {
+    [
+        row(1, &[text("A1", "工序号"), text("B1", "工序名称")]),
+        row(2, &[text("A2", "A01"), text("B2", "装配支架")]),
+    ]
+    .concat()
+}
+
+fn bom_sheet() -> String {
+    let header = [
+        "SAP新物料编码",
+        "序号",
+        "物料描述（名称＋规格）",
+        "数量",
+        "单位",
+    ];
+    let line = ["PART-1", "1", "支架", "2", "PC"];
+    let cells = |n: u32, values: &[&str]| -> Vec<String> {
+        values
+            .iter()
+            .zip(["B", "C", "D", "E", "F"])
+            .map(|(v, col)| text(&format!("{col}{n}"), v))
+            .collect()
+    };
+    [row(1, &cells(1, &header)), row(2, &cells(2, &line))].concat()
+}
+
+/// xlsx 工作簿：每张表的表名和 sheetData 内容。
+fn workbook(sheets: &[(&str, String)]) -> Result<Vec<u8>, Box<dyn Error>> {
+    const SHEET_TYPE: &str =
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+    let numbered = 1..=sheets.len();
+    let overrides: String = numbered
+        .clone()
+        .map(|n| {
+            format!(
+                r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="{SHEET_TYPE}"/>"#
+            )
+        })
+        .collect();
+    let manifest = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>{overrides}</Types>"#
+    );
+    let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_owned();
+    let entries: String = sheets
+        .iter()
+        .zip(numbered.clone())
+        .map(|((name, _), n)| format!(r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#))
+        .collect();
+    let book = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{entries}</sheets></workbook>"#
+    );
+    let rels: String = numbered
+        .map(|n| format!(r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#))
+        .collect();
+    let rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#
+    );
+    let mut parts = vec![
+        ("[Content_Types].xml".to_owned(), manifest),
+        ("_rels/.rels".to_owned(), root),
+        ("xl/workbook.xml".to_owned(), book),
+        ("xl/_rels/workbook.xml.rels".to_owned(), rels),
+    ];
+    for (i, (_, data)) in sheets.iter().enumerate() {
+        parts.push((
+            format!("xl/worksheets/sheet{}.xml", i + 1),
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{data}</sheetData></worksheet>"#
+            ),
+        ));
+    }
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in parts {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(content.as_bytes())?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+/// SolidCraft 实例清单：根装配下一个对上 BOM 料号的实例。
+fn assembly() -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(serde_json::to_vec(&json!([{"components": [
+        {"id": 0, "parent": null, "name": "Root", "bodies": [], "children": [
+            {"id": 2, "component": 90, "name": "PART-1:1"}
+        ]},
+        {"id": 90, "parent": 0, "name": "PART-1", "bodies": ["solid"], "children": []}
+    ]}, {"rows": []}]))?)
+}
+
+fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
+    path.to_str()
+        .ok_or_else(|| "临时路径不是合法 Unicode".into())
+}
+
+/// `dir` 下放好路线、BOM（在子文件夹里）和实例清单的项目文件夹 `新产品`。
+fn stocked(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let folder = dir.join("新产品");
+    fs::create_dir_all(folder.join("资料"))?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(
+        folder.join("资料").join("清单.xlsx"),
+        workbook(&[("生产物料清单", bom_sheet())])?,
+    )?;
+    fs::write(folder.join("实例.json"), assembly()?)?;
+    Ok(folder)
+}
+
+fn scan(store: &Store, cache: &FolderCache, id: &str) -> Result<FolderScan, Box<dyn Error>> {
+    Ok(scan_folder(&store.folder_snapshot(id)?, cache)?)
+}
+
+fn ready(scan: FolderScan) -> Result<ImportPlan, Box<dyn Error>> {
+    match scan.outcome {
+        ScanOutcome::Ready(plan) => Ok(plan),
+        ScanOutcome::Settled(import) => Err(format!("资料应已齐全：{import:?}").into()),
+    }
+}
+
+fn waiting(scan: &FolderScan) -> Option<(&[FileRole], &[FileRole], &[String])> {
+    match &scan.outcome {
+        ScanOutcome::Settled(FolderImport::Waiting {
+            missing,
+            duplicated,
+            ambiguous,
+        }) => Some((missing, duplicated, ambiguous)),
+        _ => None,
+    }
+}
+
+fn roles<'a>(scan: &'a FolderScan, path: &str) -> Option<&'a [FileRole]> {
+    scan.files
+        .iter()
+        .find(|f| f.path == path)
+        .map(|f| f.recognized.as_slice())
+}
+
+/// 照服务端自动导入的做法读出导入结果。
+fn draft(store: &Store, id: &str, plan: &ImportPlan) -> Result<ProductDraft, Box<dyn Error>> {
+    let project = store.project(id)?;
+    let meta = ProjectMeta {
+        id: project.id,
+        name: project.name,
+        model: project.model,
+        revision: project.revision,
+    };
+    Ok(import_project(
+        meta,
+        &plan.route.path,
+        &plan.bom.path,
+        &fs::read(&plan.geometry.path)?,
+        &[],
+    )?)
+}
+
+fn import(store: &mut Store, id: &str, plan: &ImportPlan) -> TestResult {
+    let draft = draft(store, id, plan)?;
+    let sources = [&plan.route, &plan.bom, &plan.geometry].map(|f| SourceFile {
+        name: &f.rel,
+        path: &f.path,
+    });
+    store.import_into(id, draft, &sources, None, None)?;
+    Ok(())
+}
+
+#[test]
+fn opening_a_folder_twice_gives_the_same_project() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("新产品");
+    let path = path_str(&folder)?;
+
+    let opened = store.open_folder(path)?;
+    assert_eq!(
+        (
+            opened.id.as_str(),
+            opened.name.as_str(),
+            opened.model.as_str(),
+            opened.revision.as_str()
+        ),
+        ("p1", "新产品", "", "")
+    );
+    assert_eq!(opened.folder.as_deref(), Some(path));
+    assert!(folder.is_dir(), "文件夹不存在时新建");
+    assert!(opened.route.is_empty() && opened.book.is_empty());
+    assert!(store.pages("p1")?.is_empty());
+    assert!(matches!(
+        store.ingest_record("p1"),
+        Err(StoreError::NotFound(_))
+    ));
+
+    assert_eq!(store.open_folder(&format!("{path}/"))?, opened);
+    #[cfg(windows)]
+    assert_eq!(
+        store.open_folder(&path.to_uppercase())?,
+        opened,
+        "Windows 上路径不分大小写"
+    );
+    assert_eq!(store.folder_project(path)?.as_deref(), Some("p1"));
+    let other = dir.path().join("另一个");
+    assert_eq!(store.open_folder(path_str(&other)?)?.id, "p2");
+    assert!(matches!(
+        store.open_folder("相对/路径"),
+        Err(StoreError::Invalid(_))
+    ));
+
+    // 文件夹挪走后重新定位；不能定到别的项目的文件夹。
+    let moved = dir.path().join("挪过去");
+    fs::rename(&folder, &moved)?;
+    let relocate = |to: &Path| -> Result<ProjectPatch, Box<dyn Error>> {
+        Ok(ProjectPatch {
+            folder: Some(path_str(to)?.to_owned()),
+            ..ProjectPatch::default()
+        })
+    };
+    assert!(matches!(
+        store.update_project_meta("p1", None, &ENGINEER, relocate(&other)?),
+        Err(StoreError::Conflict(_))
+    ));
+    let relocated = store.update_project_meta("p1", None, &ENGINEER, relocate(&moved)?)?;
+    assert_eq!(relocated.folder.as_deref(), Some(path_str(&moved)?));
+    assert_eq!(store.open_folder(path_str(&moved)?)?.id, "p1");
+    Ok(())
+}
+
+#[test]
+fn drive_roots_and_the_store_are_not_project_folders() -> TestResult {
+    let dir = TempDir::new()?;
+    let data = dir.path().join("data");
+    let mut store = Store::open(&data)?;
+    let drive = dir.path().ancestors().last().ok_or("临时目录没有根")?;
+    for refused in [
+        drive.to_path_buf(),
+        data.clone(),
+        data.join("projects").join("新产品"),
+    ] {
+        assert!(
+            matches!(
+                store.open_folder(path_str(&refused)?),
+                Err(StoreError::Invalid(_))
+            ),
+            "{}",
+            refused.display()
+        );
+    }
+    assert!(!data.join("projects").join("新产品").exists());
+    assert!(store.projects()?.is_empty());
+
+    let id = store.open_folder(path_str(&dir.path().join("新产品"))?)?.id;
+    assert!(matches!(
+        store.update_project_meta(
+            &id,
+            None,
+            &ENGINEER,
+            ProjectPatch {
+                folder: Some(path_str(&data)?.to_owned()),
+                ..ProjectPatch::default()
+            }
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn files_are_recognized_by_content() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("资料夹");
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    // 文件名和扩展名都不说明用处。
+    fs::write(folder.join("甲"), ROUTE)?;
+    fs::write(
+        folder.join("乙.dat"),
+        workbook(&[("生产物料清单", bom_sheet())])?,
+    )?;
+    fs::write(
+        folder.join("丙.txt"),
+        "\u{feff}ISO-10303-21;\nHEADER;\nENDSEC;\n",
+    )?;
+    fs::write(folder.join("丁"), assembly()?)?;
+    fs::write(folder.join("说明.txt"), "随资料附的说明")?;
+    fs::write(folder.join(".隐藏.csv"), ROUTE)?;
+    fs::write(folder.join("~$乙.xlsx"), "锁")?;
+    let cache = FolderCache::default();
+
+    let scanned = scan(&store, &cache, &id)?;
+    let listed: Vec<(&str, &[FileRole])> = scanned
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.recognized.as_slice()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("丁", &[FileRole::Assembly][..]),
+            ("丙.txt", &[FileRole::Step][..]),
+            ("乙.dat", &[FileRole::Bom][..]),
+            ("甲", &[FileRole::Route][..]),
+            ("说明.txt", &[][..]),
+        ]
+    );
+    assert_eq!(
+        waiting(&scanned),
+        Some((&[][..], &[FileRole::Step, FileRole::Assembly][..], &[][..])),
+        "STEP 和实例清单合起来只能有一份"
+    );
+
+    fs::remove_file(folder.join("丙.txt"))?;
+    let plan = ready(scan(&store, &cache, &id)?)?;
+    assert_eq!(
+        [
+            plan.route.rel.as_str(),
+            plan.bom.rel.as_str(),
+            plan.geometry.rel.as_str()
+        ],
+        ["甲", "乙.dat", "丁"]
+    );
+    assert!(!plan.step && plan.sop.is_none());
+
+    // 一份工作簿里既有路线表又有生产物料清单：两种用处都认出，没指认前算认不准。
+    fs::write(
+        folder.join("两用.xlsx"),
+        workbook(&[("路线", route_sheet()), ("生产物料清单", bom_sheet())])?,
+    )?;
+    let scanned = scan(&store, &cache, &id)?;
+    assert_eq!(
+        roles(&scanned, "两用.xlsx"),
+        Some(&[FileRole::Route, FileRole::Bom][..])
+    );
+    assert_eq!(
+        waiting(&scanned),
+        Some((&[][..], &[][..], &["两用.xlsx".to_owned()][..]))
+    );
+
+    // 指认优先于识别；指认成路线后路线有两份。
+    store.assign_file_role(&id, &ENGINEER, "两用.xlsx", Some(FileRole::Route))?;
+    let scanned = scan(&store, &cache, &id)?;
+    assert_eq!(
+        scanned
+            .files
+            .iter()
+            .find(|f| f.path == "两用.xlsx")
+            .and_then(|f| f.assigned),
+        Some(FileRole::Route)
+    );
+    assert_eq!(
+        waiting(&scanned),
+        Some((&[][..], &[FileRole::Route][..], &[][..]))
+    );
+    fs::remove_file(folder.join("甲"))?;
+    assert_eq!(ready(scan(&store, &cache, &id)?)?.route.rel, "两用.xlsx");
+
+    // 撤销指认后又认不准，路线跟着缺。
+    store.assign_file_role(&id, &ENGINEER, "两用.xlsx", None)?;
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(scanned.files.iter().all(|f| f.assigned.is_none()));
+    assert_eq!(
+        waiting(&scanned),
+        Some((
+            &[FileRole::Route][..],
+            &[][..],
+            &["两用.xlsx".to_owned()][..]
+        ))
+    );
+    assert!(matches!(
+        store.assign_file_role(&id, &ENGINEER, "没有.csv", Some(FileRole::Route)),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.assign_file_role(&id, &ENGINEER, "../外面.csv", Some(FileRole::Route)),
+        Err(StoreError::Invalid(_))
+    ));
+    // 只认扫描列出的写法。
+    fs::create_dir(folder.join("子"))?;
+    fs::write(folder.join("子").join("附注.txt"), "随资料附的说明")?;
+    require_listed(&folder, "子/附注.txt")?;
+    for unlisted in [
+        "子/./附注.txt",
+        "子//附注.txt",
+        "子/附注.TXT",
+        "子/附注.txt/",
+    ] {
+        assert!(
+            matches!(
+                require_listed(&folder, unlisted),
+                Err(StoreError::NotFound(_))
+            ),
+            "{unlisted}"
+        );
+    }
+    fs::remove_dir_all(folder.join("子"))?;
+
+    // 再放一份 BOM：多份的列出来。
+    fs::write(
+        folder.join("BOM 备份.xlsx"),
+        workbook(&[("生产物料清单", bom_sheet())])?,
+    )?;
+    fs::remove_file(folder.join("两用.xlsx"))?;
+    assert_eq!(
+        waiting(&scan(&store, &cache, &id)?),
+        Some((&[FileRole::Route][..], &[FileRole::Bom][..], &[][..]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_long_route_is_recognized_from_its_head() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("长路线");
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let mut route = String::from("工序号,工序名称\n");
+    for n in 0..40_000 {
+        route.push_str(&format!("B{n:05},装配第{n}步\n"));
+    }
+    assert!(route.len() > 512 * 1024);
+    fs::write(folder.join("路线.csv"), route)?;
+
+    let scanned = scan(&store, &FolderCache::default(), &id)?;
+    assert_eq!(roles(&scanned, "路线.csv"), Some(&[FileRole::Route][..]));
+    Ok(())
+}
+
+#[test]
+fn listing_stops_at_four_levels() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("深");
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let third = folder.join("一").join("二").join("三");
+    fs::create_dir_all(third.join("四"))?;
+    fs::write(third.join("第四层.txt"), "在")?;
+    fs::write(third.join("四").join("第五层.txt"), "不列")?;
+
+    let scanned = scan(&store, &FolderCache::default(), &id)?;
+    let listed: Vec<&str> = scanned.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(listed, ["一/二/三/第四层.txt"]);
+    assert!(scanned.truncated);
+    assert_eq!(
+        waiting(&scanned),
+        Some((
+            &[FileRole::Route, FileRole::Bom, FileRole::Step][..],
+            &[][..],
+            &[][..]
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_truncated_listing_does_not_import() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    // 第 5 层还有一份 BOM：列出的部分各恰好一份，整个文件夹里却有两份。
+    let deep = folder.join("一").join("二").join("三").join("四");
+    fs::create_dir_all(&deep)?;
+    fs::write(
+        deep.join("清单副本.xlsx"),
+        workbook(&[("生产物料清单", bom_sheet())])?,
+    )?;
+    let cache = FolderCache::default();
+
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(scanned.truncated);
+    assert_eq!(waiting(&scanned), Some((&[][..], &[][..], &[][..])));
+
+    fs::remove_dir_all(folder.join("一"))?;
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(!scanned.truncated);
+    ready(scanned)?;
+    Ok(())
+}
+
+#[test]
+fn imports_into_the_empty_project_and_marks_changed_sources() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+
+    let plan = ready(scan(&store, &cache, &id)?)?;
+    assert_eq!(
+        [
+            plan.route.rel.as_str(),
+            plan.bom.rel.as_str(),
+            plan.geometry.rel.as_str()
+        ],
+        ["路线.csv", "资料/清单.xlsx", "实例.json"]
+    );
+    import(&mut store, &id, &plan)?;
+
+    let project = store.project(&id)?;
+    assert_eq!(
+        (project.id.as_str(), project.name.as_str()),
+        (id.as_str(), "新产品")
+    );
+    assert_eq!(project.folder.as_deref(), Some(path_str(&folder)?));
+    assert_eq!(project.route.len(), 2);
+    let pages = store.pages(&id)?;
+    assert_eq!(
+        pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["A01", "A02"]
+    );
+    assert!(pages.iter().all(|p| p.layout_id == BUILTIN));
+    assert_eq!(pages[0].header.product, "新产品");
+    let record = store.ingest_record(&id)?;
+    assert_eq!(
+        record
+            .sources
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "sources/路线.csv",
+            "sources/资料/清单.xlsx",
+            "sources/实例.json"
+        ]
+    );
+    assert_eq!(record.bom.len(), 1);
+    assert_eq!(
+        fs::read(store.project_file(&id, "sources/资料/清单.xlsx")?)?,
+        fs::read(folder.join("资料").join("清单.xlsx"))?,
+        "原件复制进存储"
+    );
+
+    // 已导入过的项目不能再导入。
+    let again = draft(&store, &id, &plan)?;
+    assert!(matches!(
+        store.import_into(&id, again, &[], None, None),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.check_import(&id, &["路线.csv"]),
+        Err(StoreError::Conflict(_))
+    ));
+
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(matches!(
+        &scanned.outcome,
+        ScanOutcome::Settled(FolderImport::Imported { changed }) if changed.is_empty()
+    ));
+    assert_eq!(
+        scanned
+            .files
+            .iter()
+            .filter(|f| f.source == Some(SourceState::Current))
+            .count(),
+        3
+    );
+
+    // 改了路线、删了实例清单：只标出，不重新导入。
+    fs::write(folder.join("路线.csv"), format!("{ROUTE}A03,包装,否\n"))?;
+    fs::remove_file(folder.join("实例.json"))?;
+    let scanned = scan(&store, &cache, &id)?;
+    let ScanOutcome::Settled(FolderImport::Imported { changed }) = &scanned.outcome else {
+        return Err("应是已导入".into());
+    };
+    assert_eq!(changed, &["路线.csv", "实例.json"]);
+    assert_eq!(
+        scanned
+            .files
+            .iter()
+            .find(|f| f.path == "路线.csv")
+            .and_then(|f| f.source),
+        Some(SourceState::Changed)
+    );
+    assert_eq!(store.project(&id)?.route.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let plan = ready(scan(&store, &cache, &id)?)?;
+    import(&mut store, &id, &plan)?;
+    let before = store.versioned_page(&id, "A01")?.version;
+    let model = store.project(&id)?.model;
+    // 有工序页以后，Agent 改名称或型号会改到页眉，不是草稿，只由工程师改。
+    let agent = Actor::SubAgent {
+        agent_id: "sub-1".into(),
+    };
+    let refused = store.update_project_meta(
+        &id,
+        None,
+        &agent,
+        ProjectPatch {
+            model: Some("N-9".into()),
+            ..ProjectPatch::default()
+        },
+    );
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(store.project(&id)?.model, model);
+    assert_eq!(store.versioned_page(&id, "A01")?.version, before);
+
+    let first = store.generate(&id)?;
+    assert_eq!(first.output_skipped, None);
+    let output = folder.join("输出");
+    let (stored, bytes) = store.revision_bytes(&id, first.number)?;
+    assert_eq!(stored, first);
+    assert_eq!(fs::read(output.join("新产品_R1.xlsx"))?, bytes);
+    let scanned = scan(&store, &cache, &id)?;
+    assert!(
+        roles(&scanned, "输出/新产品_R1.xlsx").is_some_and(|r| r.contains(&FileRole::Revision))
+    );
+
+    let updated = store.update_project_meta(
+        &id,
+        None,
+        &ENGINEER,
+        ProjectPatch {
+            name: Some("新产品/样机".into()),
+            model: Some("N-2".into()),
+            revision: Some("V1".into()),
+            folder: None,
+        },
+    )?;
+    assert_eq!(
+        (
+            updated.name.as_str(),
+            updated.model.as_str(),
+            updated.revision.as_str()
+        ),
+        ("新产品/样机", "N-2", "V1")
+    );
+    for page_id in ["A01", "A02"] {
+        let page = store.versioned_page(&id, page_id)?;
+        assert_eq!(page.page.header.product, "新产品/样机 N-2");
+        assert_eq!(page.version, before + 1);
+    }
+    store.update_project_meta(
+        &id,
+        None,
+        &ENGINEER,
+        ProjectPatch {
+            revision: Some("V2".into()),
+            ..ProjectPatch::default()
+        },
+    )?;
+    assert_eq!(
+        store.versioned_page(&id, "A01")?.version,
+        before + 1,
+        "只改版本不动页面"
+    );
+    assert!(matches!(
+        store.update_project_meta(
+            &id,
+            None,
+            &ENGINEER,
+            ProjectPatch {
+                name: Some(" ".into()),
+                ..ProjectPatch::default()
+            }
+        ),
+        Err(StoreError::Invalid(_))
+    ));
+
+    // 工程师正在 Excel 里改的同名文件不覆盖。
+    let edited = output.join("新产品_样机_R2.xlsx");
+    fs::write(&edited, "工程师的改动")?;
+    let second = store.generate(&id)?;
+    assert_eq!(second.number, 2);
+    assert!(
+        second
+            .output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("已有同名文件")),
+        "{second:?}"
+    );
+    assert_eq!(fs::read_to_string(&edited)?, "工程师的改动");
+    assert_eq!(fs::read_dir(&output)?.count(), 2, "没留下临时文件");
+    assert_eq!(
+        store.revision_bytes(&id, 2)?.0.output_skipped,
+        None,
+        "原因不随修订保存"
+    );
+    Ok(())
+}
+
+#[test]
+fn output_is_not_written_into_a_moved_folder() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
+    import(&mut store, &id, &plan)?;
+
+    fs::rename(&folder, dir.path().join("挪走了"))?;
+    let rev = store.generate(&id)?;
+    assert_eq!(rev.number, 1);
+    assert!(
+        rev.output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("不在原位置")),
+        "{rev:?}"
+    );
+    assert!(!folder.exists(), "旧位置不重建");
+    Ok(())
+}
+
+#[test]
+fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let plan = ready(scan(&store, &FolderCache::default(), &id)?)?;
+    import(&mut store, &id, &plan)?;
+
+    // 「输出」被一份普通文件占着，写不进去。
+    fs::write(folder.join("输出"), "不是文件夹")?;
+    let rev = store.generate(&id)?;
+    assert!(
+        rev.output_skipped
+            .as_deref()
+            .is_some_and(|r| r.contains("失败")),
+        "{rev:?}"
+    );
+    assert_eq!(store.revisions(&id)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_version_5_store_migrates_to_version_6() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("data");
+    let project: sop_model::Project = serde_json::from_value(json!({
+        "id": "old", "name": "旧项目", "model": "M-1", "revision": "V1.00",
+        "route": [], "book": [], "views": [], "datums": [], "substitutions": []
+    }))?;
+    Store::open(&root)?.put_project(&project, &[])?;
+    // 退回 v5 的结构：没有文件夹列、索引和指认表。
+    let db = rusqlite::Connection::open(root.join("studio.sqlite"))?;
+    db.execute_batch(
+        "DROP INDEX projects_folder;
+         ALTER TABLE projects DROP COLUMN folder;
+         DROP TABLE folder_roles;
+         UPDATE meta SET value = '5' WHERE key = 'schema';",
+    )?;
+    drop(db);
+
+    let mut store = Store::open(&root)?;
+    assert_eq!(store.project("old")?, project);
+    let folder = dir.path().join("新产品");
+    let opened = store.open_folder(path_str(&folder)?)?;
+    assert_eq!(store.open_folder(path_str(&folder)?)?.id, opened.id);
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    store.assign_file_role(&opened.id, &ENGINEER, "路线.csv", Some(FileRole::Route))?;
+    drop(store);
+    let db = rusqlite::Connection::open(root.join("studio.sqlite"))?;
+    let version: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(version, "6");
+    Ok(())
+}

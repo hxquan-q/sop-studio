@@ -1,0 +1,497 @@
+//! 扫描项目文件夹：列出文件，按内容认出每份文件的用处，判断资料齐没齐、导入后原件变没变。
+//! 识别结果和摘要按（路径、大小、修改时间）缓存，同一份文件不重读。扫描不占用存储，
+//! 调用方先在存储锁内取 [`FolderSnapshot`]。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
+
+use sop_model::{FileRole, FolderFile, FolderImport, Layout, SourceState, StoredFile};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::create::is_step;
+use crate::error::{Result, StoreError, io_at};
+use crate::folder::{FolderSnapshot, digest, ingest_error};
+
+/// 往下最多列到第几层（文件夹本身是第 1 层）。
+const MAX_DEPTH: usize = 4;
+/// 最多列多少个条目（文件和子文件夹）。
+const MAX_ENTRIES: usize = 2000;
+/// 认路线 CSV 时最多读文件开头多少字节。
+const ROUTE_HEAD: usize = 256 * 1024;
+
+/// 识别结果和摘要的缓存，跨请求共用。
+#[derive(Default)]
+pub struct FolderCache(Mutex<HashMap<PathBuf, Known>>);
+
+#[derive(Clone)]
+struct Known {
+    size: u64,
+    modified: SystemTime,
+    recognition: Option<Recognition>,
+    digest: Option<String>,
+}
+
+#[derive(Clone)]
+struct Recognition {
+    roles: Vec<FileRole>,
+    /// ZIP 包：可能是 xlsx 修订文件，要比摘要。
+    zip: bool,
+}
+
+/// 一组导入原件的路径、大小和修改时间。导入失败后同一组文件不再自动重试。
+pub type Stamp = Vec<(String, u32, String)>;
+
+/// 扫描结果。
+pub struct FolderScan {
+    pub files: Vec<FolderFile>,
+    pub truncated: bool,
+    pub missing: bool,
+    pub outcome: ScanOutcome,
+}
+
+pub enum ScanOutcome {
+    /// 已导入或资料还不齐。
+    Settled(FolderImport),
+    /// 资料齐了，可以导入。
+    Ready(ImportPlan),
+}
+
+/// 资料齐了时要导入的原件。
+pub struct ImportPlan {
+    pub route: PlanFile,
+    pub bom: PlanFile,
+    pub geometry: PlanFile,
+    /// 几何原件是 STEP；否则是实例清单。
+    pub step: bool,
+    /// 文件夹里恰好一份成品 SOP 时是它，用来认版式。
+    pub sop: Option<PathBuf>,
+    pub stamp: Stamp,
+}
+
+pub struct PlanFile {
+    /// 在项目文件夹里的相对路径。
+    pub rel: String,
+    pub path: PathBuf,
+}
+
+struct Entry {
+    rel: String,
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl FolderCache {
+    fn get(&self, path: &Path, size: u64, modified: SystemTime) -> Known {
+        let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(path)
+            .filter(|k| k.size == size && k.modified == modified)
+            .cloned()
+            .unwrap_or(Known {
+                size,
+                modified,
+                recognition: None,
+                digest: None,
+            })
+    }
+
+    fn put(&self, path: &Path, known: Known) {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.insert(path.to_owned(), known);
+    }
+
+    /// 文件的识别结果；`want_digest` 时 ZIP 包附上摘要。文件已不在时为 `None`。
+    fn known(
+        &self,
+        path: &Path,
+        size: u64,
+        modified: SystemTime,
+        want_digest: bool,
+    ) -> Result<Option<(Recognition, Option<String>)>> {
+        let mut known = self.get(path, size, modified);
+        let mut fresh = false;
+        let recognition = match known.recognition.take() {
+            Some(r) => r,
+            None => match recognize(path) {
+                Ok(r) => {
+                    fresh = true;
+                    r
+                }
+                // Excel 保存时会建了又删临时文件。
+                Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        if want_digest && recognition.zip && known.digest.is_none() {
+            known.digest = Some(digest(path)?);
+            fresh = true;
+        }
+        known.recognition = Some(recognition.clone());
+        let digest = known.digest.clone();
+        if fresh {
+            self.put(path, known);
+        }
+        Ok(Some((recognition, digest)))
+    }
+
+    /// 文件内容的摘要。
+    fn digest(&self, path: &Path, size: u64, modified: SystemTime) -> Result<String> {
+        let mut known = self.get(path, size, modified);
+        if let Some(d) = &known.digest {
+            return Ok(d.clone());
+        }
+        let d = digest(path)?;
+        known.digest = Some(d.clone());
+        self.put(path, known);
+        Ok(d)
+    }
+}
+
+/// 扫描项目文件夹。导入过的项目对比原件，没导入的判断资料齐没齐。
+pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<FolderScan> {
+    let root = &snapshot.folder;
+    let missing = !root.is_dir();
+    let (entries, truncated) = if missing {
+        (Vec::new(), false)
+    } else {
+        list(root)?
+    };
+    let want_digest = !snapshot.revisions.is_empty();
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (recognition, digest) =
+            match cache.known(&entry.path, entry.size, entry.modified, want_digest) {
+                Ok(Some(known)) => known,
+                Ok(None) => continue,
+                // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
+                Err(_) => (
+                    Recognition {
+                        roles: Vec::new(),
+                        zip: false,
+                    },
+                    None,
+                ),
+            };
+        let mut recognized = recognition.roles;
+        if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
+            recognized.push(FileRole::Revision);
+        }
+        let assigned = snapshot
+            .assigned
+            .iter()
+            .find(|(path, _)| *path == entry.rel)
+            .map(|(_, role)| *role);
+        files.push(FolderFile {
+            path: entry.rel,
+            size: u32::try_from(entry.size).unwrap_or(u32::MAX),
+            modified: rfc3339(entry.modified)?,
+            recognized,
+            assigned,
+            source: None,
+        });
+    }
+    let outcome = if snapshot.imported {
+        let mut changed = Vec::new();
+        for (rel, stored) in &snapshot.sources {
+            let state = source_state(cache, root, rel, stored)?;
+            if state != Some(SourceState::Current) {
+                changed.push(rel.clone());
+            }
+            if let Some(file) = files.iter_mut().find(|f| f.path == *rel) {
+                file.source = Some(state.unwrap_or(SourceState::Changed));
+            }
+        }
+        ScanOutcome::Settled(FolderImport::Imported { changed })
+    } else {
+        match plan(root, &files) {
+            // 列出的部分各恰好一份，不说明没列出的部分里没有别的。
+            ScanOutcome::Ready(_) if truncated => ScanOutcome::Settled(FolderImport::Waiting {
+                missing: Vec::new(),
+                duplicated: Vec::new(),
+                ambiguous: Vec::new(),
+            }),
+            outcome => outcome,
+        }
+    };
+    Ok(FolderScan {
+        files,
+        truncated,
+        missing,
+        outcome,
+    })
+}
+
+/// 文件夹里唯一的成品 SOP 对上公司库里恰好一个版式时返回它。
+pub fn finished_sop_layout(path: &Path, layouts: &[Layout]) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let book = sop_writer::SourceBook::open(&bytes).ok()?;
+    let sheets = sop_writer::recognize(&book, layouts).ok()?;
+    let mut ids: BTreeSet<&str> = sheets
+        .iter()
+        .filter(|s| s.sop)
+        .flat_map(|s| s.matches.iter().map(String::as_str))
+        .collect();
+    if ids.len() == 1 {
+        ids.pop_first().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+/// 指认前核对 `rel` 是扫描列出的写法：大小写不同、`a/./b` 这类写法在 Windows 上也指到同一份
+/// 文件，但扫描按列出的路径对指认，那样的指认永远不生效。要列目录，在存储锁外调用。
+pub fn require_listed(root: &Path, rel: &str) -> Result<()> {
+    if root.is_dir() && list(root)?.0.iter().any(|e| e.rel == rel) {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound(format!("项目文件夹里的 {rel}")))
+    }
+}
+
+/// 广度优先列出文件，浅层的先列，超出层数或条目数时停下并标出没列全。
+fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut truncated = false;
+    let mut queue = VecDeque::from([(String::new(), 1usize)]);
+    // 出错的子文件夹和条目跳过，不让整次扫描失败；列出后被删的不算，其余算没列全。
+    'walk: while let Some((rel, depth)) = queue.pop_front() {
+        let dir = root.join(&rel);
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) if rel.is_empty() => return Err(io_at(&dir)(e)),
+            Err(e) => {
+                truncated |= e.kind() != io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        let mut entries = Vec::new();
+        for entry in read {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(_) => truncated = true,
+            }
+        }
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            // 不是合法 Unicode 的文件名无法用 `/` 路径指认，不列。
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') || name.starts_with("~$") {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                truncated = true;
+                break 'walk;
+            }
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    queue.push_back((child, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            } else if kind.is_file()
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+            {
+                out.push(Entry {
+                    rel: child,
+                    path: entry.path(),
+                    size: meta.len(),
+                    modified,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok((out, truncated))
+}
+
+/// 按内容识别，不看扩展名和文件名：STEP 看文件头；路线、BOM 用导入时的解析试读；
+/// 成品 SOP 看有没有像作业指导书的工作表；JSON 试读成 SolidCraft 实例清单。
+fn recognize(path: &Path) -> Result<Recognition> {
+    let mut head = Vec::with_capacity(512);
+    File::open(path)
+        .and_then(|f| f.take(512).read_to_end(&mut head))
+        .map_err(io_at(path))?;
+    if is_step(&head) {
+        return Ok(Recognition {
+            roles: vec![FileRole::Step],
+            zip: false,
+        });
+    }
+    let zip = head.starts_with(b"PK\x03\x04");
+    let mut roles = Vec::new();
+    if sop_ingest::is_workbook(path).map_err(ingest_error)? {
+        if sop_ingest::read_route(path).is_ok() {
+            roles.push(FileRole::Route);
+        }
+        if sop_ingest::read_bom(path).is_ok() {
+            roles.push(FileRole::Bom);
+        }
+        if zip && finished_sop(path) {
+            roles.push(FileRole::FinishedSop);
+        }
+    } else if json_like(&head) {
+        if fs::read(path).is_ok_and(|bytes| sop_ingest::read_occurrences(&bytes).is_ok()) {
+            roles.push(FileRole::Assembly);
+        }
+    } else if route_head(path)? {
+        roles.push(FileRole::Route);
+    }
+    Ok(Recognition { roles, zip })
+}
+
+/// 只读开头一段认路线 CSV，任意大的文本文件也不整份读进内存。读不完时截到最后一个换行，
+/// 免得半行被当成坏行。
+fn route_head(path: &Path) -> Result<bool> {
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(ROUTE_HEAD as u64 + 1).read_to_end(&mut head))
+        .map_err(io_at(path))?;
+    if head.len() > ROUTE_HEAD {
+        head.truncate(ROUTE_HEAD);
+        let Some(end) = head.iter().rposition(|&b| b == b'\n') else {
+            return Ok(false);
+        };
+        head.truncate(end + 1);
+    }
+    Ok(sop_ingest::read_route_csv(&head).is_ok())
+}
+
+fn json_like(head: &[u8]) -> bool {
+    let text = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    matches!(text.trim_ascii_start().first(), Some(b'{' | b'['))
+}
+
+fn finished_sop(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| sop_writer::SourceBook::open(&bytes).ok())
+        .and_then(|book| sop_writer::recognize(&book, &[]).ok())
+        .is_some_and(|sheets| sheets.iter().any(|s| s.sop))
+}
+
+/// 归档时的原件现在怎样：不见了为 `None`。
+fn source_state(
+    cache: &FolderCache,
+    root: &Path,
+    rel: &str,
+    stored: &StoredFile,
+) -> Result<Option<SourceState>> {
+    let path = root.join(rel);
+    let meta = match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_at(&path)(e)),
+    };
+    if meta.len() != u64::from(stored.size) {
+        return Ok(Some(SourceState::Changed));
+    }
+    let modified = meta.modified().map_err(io_at(&path))?;
+    let same = cache.digest(&path, meta.len(), modified)? == stored.sha256;
+    Ok(Some(if same {
+        SourceState::Current
+    } else {
+        SourceState::Changed
+    }))
+}
+
+/// 按「指认优先、否则识别」数每种用处的文件。路线、BOM 各恰好一份，STEP 和实例清单合起来
+/// 恰好一份，且没有认不准的文件时就绪。
+fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
+    let mut ambiguous = Vec::new();
+    let mut by_role: BTreeMap<FileRole, Vec<&FolderFile>> = BTreeMap::new();
+    for file in files {
+        let role = match (file.assigned, file.recognized.as_slice()) {
+            (Some(role), _) => role,
+            (None, [role]) => *role,
+            (None, []) => continue,
+            (None, _) => {
+                ambiguous.push(file.path.clone());
+                continue;
+            }
+        };
+        by_role.entry(role).or_default().push(file);
+    }
+    let of = |role: FileRole| by_role.get(&role).map_or(&[][..], Vec::as_slice);
+    let mut missing = Vec::new();
+    let mut duplicated = Vec::new();
+    for role in [FileRole::Route, FileRole::Bom] {
+        match of(role).len() {
+            0 => missing.push(role),
+            1 => {}
+            _ => duplicated.push(role),
+        }
+    }
+    let (steps, assemblies) = (of(FileRole::Step), of(FileRole::Assembly));
+    match steps.len() + assemblies.len() {
+        0 => missing.push(FileRole::Step),
+        1 => {}
+        _ => {
+            for (role, found) in [(FileRole::Step, steps), (FileRole::Assembly, assemblies)] {
+                if !found.is_empty() {
+                    duplicated.push(role);
+                }
+            }
+        }
+    }
+    let sops = of(FileRole::FinishedSop);
+    match (
+        of(FileRole::Route).first(),
+        of(FileRole::Bom).first(),
+        steps.first().or(assemblies.first()),
+    ) {
+        (Some(route), Some(bom), Some(geometry))
+            if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty() =>
+        {
+            let file = |f: &FolderFile| PlanFile {
+                rel: f.path.clone(),
+                path: root.join(&f.path),
+            };
+            ScanOutcome::Ready(ImportPlan {
+                route: file(route),
+                bom: file(bom),
+                geometry: file(geometry),
+                step: !steps.is_empty(),
+                sop: (sops.len() == 1).then(|| root.join(&sops[0].path)),
+                stamp: [route, bom, geometry]
+                    .iter()
+                    .map(|f| (f.path.clone(), f.size, f.modified.clone()))
+                    .collect(),
+            })
+        }
+        _ => ScanOutcome::Settled(FolderImport::Waiting {
+            missing,
+            duplicated,
+            ambiguous,
+        }),
+    }
+}
+
+fn rfc3339(at: SystemTime) -> Result<String> {
+    OffsetDateTime::from(at)
+        .format(&Rfc3339)
+        .map_err(|e| StoreError::Invalid(format!("时间格式化失败：{e}")))
+}

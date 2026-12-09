@@ -1,6 +1,10 @@
-import { Button } from "@raystack/apsara";
 import { MessageSquare } from "lucide-react";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { actorName } from "../../chat/Thread";
 import { Section } from "../../components/Section";
 import { errorText } from "../../lib/api";
@@ -12,7 +16,7 @@ import type { Comment } from "../../model/Comment";
 import type { CommentTarget } from "../../model/CommentTarget";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Page } from "../../model/Page";
-import "./comments.css";
+import { alertClass, selectClass } from "./form";
 
 /** 未解决的评论数；给了 `pageIds` 时只数这些页上的。 */
 export function openCount(comments: readonly Comment[], pageIds?: readonly string[]) {
@@ -21,7 +25,12 @@ export function openCount(comments: readonly Comment[], pageIds?: readonly strin
 
 export function CommentCount({ count }: { count: number }) {
   if (count === 0) return null;
-  return <span className="op-comment-count"><MessageSquare size={12} aria-label="未解决评论" />{count}</span>;
+  return (
+    <span className="ml-1.5 inline-flex items-center gap-0.5 text-xs text-warning">
+      <MessageSquare className="size-3" aria-label="未解决评论" />
+      {count}
+    </span>
+  );
 }
 
 /** 评论框里还没提交的文字和署名。侧栏和窄屏弹出层共用一份，切换时不丢。 */
@@ -72,7 +81,7 @@ export function CommentSection({ projectId, pageId, comments, slots, selected, d
 }) {
   return (
     <Section title="评论" count={openCount(comments)}>
-      <div className="op-proposals">
+      <div className="flex flex-col gap-2">
         {comments.map((comment) => (
           <CommentCard key={comment.id} projectId={projectId} comment={comment} draft={draft} />
         ))}
@@ -90,12 +99,12 @@ export function ProjectComments({ projectId, comments, pages }: { projectId: str
   if (shown.length === 0) return null;
   return (
     <Section title="评论" count={openCount(comments)}>
-      <div className="op-proposals">
+      <div className="flex flex-col gap-2">
         {shown.map((comment) => {
           const page = pages.find((item) => item.id === comment.pageId);
           const where = page
-            ? <a href={routeHref({ page: "operation", operationId: page.operationId })}>{page.sheetName}</a>
-            : <>{comment.pageId}<span className="op-comment-gone">页已删除</span></>;
+            ? <a href={routeHref({ page: "operation", operationId: page.operationId })} className="text-primary hover:underline">{page.sheetName}</a>
+            : <>{comment.pageId}<span className="ml-1.5 text-xs font-medium text-muted-foreground">页已删除</span></>;
           return <CommentCard key={comment.id} projectId={projectId} comment={comment} draft={draft} where={where} />;
         })}
       </div>
@@ -105,10 +114,12 @@ export function ProjectComments({ projectId, comments, pages }: { projectId: str
 }
 
 function SignerField({ draft }: { draft: CommentDraft }) {
+  const id = useId();
   return (
-    <div className="flow-fields op-comment-by">
-      <label>署名<input value={draft.by} onChange={(event) => draft.setBy(event.target.value)} autoComplete="name" /></label>
-    </div>
+    <Field className="mt-1">
+      <FieldLabel htmlFor={id}>署名</FieldLabel>
+      <Input id={id} value={draft.by} onChange={(event) => draft.setBy(event.target.value)} autoComplete="name" />
+    </Field>
   );
 }
 
@@ -145,6 +156,7 @@ function CommentCard({ projectId, comment, draft, where }: {
   draft: CommentDraft;
   where?: ReactNode;
 }) {
+  const id = useId();
   const { submitting, error, submit } = useSubmit(draft.by);
   const open = comment.state === "open";
   const text = draft.reply(comment.id);
@@ -157,31 +169,34 @@ function CommentCard({ projectId, comment, draft, where }: {
     }
   }
 
-  return <article className="agent-proposal op-comment" data-state={comment.state}>
-    <p className="agent-target">
+  return <article className="flex flex-col gap-2 rounded-md bg-muted/50 p-2.5" data-state={comment.state}>
+    <p className="font-semibold">
       {where && <>{where} · </>}
       {targetLabel(comment.target)}
-      <span className="op-comment-state">{open ? "未解决" : "已解决"}</span>
+      <Badge variant="outline" className={open ? "ml-2 bg-warning-soft text-warning" : "ml-2 bg-muted text-muted-foreground"}>
+        {open ? "未解决" : "已解决"}
+      </Badge>
     </p>
-    <ol className="op-comment-thread">
+    <ol className="flex flex-col gap-2 wrap-anywhere">
       {comment.thread.map((entry, index) => (
         <li key={index}>
-          <p className="agent-meta">{actorName(entry.actor)} · {formatDateTime(entry.at)}</p>
+          <p className="text-xs text-muted-foreground">{actorName(entry.actor)} · {formatDateTime(entry.at)}</p>
           {entry.body.kind === "note" ? <>
             <p>{entry.body.text}</p>
-            {entry.body.pages.length > 0 && <p className="agent-meta">{entry.body.pages.join("、")}</p>}
-          </> : <p className="agent-meta">{entry.body.kind === "resolved" ? "已解决" : "重新打开"}</p>}
+            {entry.body.pages.length > 0 && <p className="text-xs text-muted-foreground">{entry.body.pages.join("、")}</p>}
+          </> : <p className="text-xs text-muted-foreground">{entry.body.kind === "resolved" ? "已解决" : "重新打开"}</p>}
         </li>
       ))}
     </ol>
-    <form className="flow-fields agent-decision" onSubmit={(event) => void reply(event)}>
-      {open && <label>回复
-        <textarea rows={2} value={text} onChange={(event) => draft.setReply(comment.id, event.target.value)} required />
-      </label>}
-      {error && <p className="flow-error" role="alert">{error}</p>}
-      <div className="flow-actions">
-        {open && <Button type="submit" size="small" variant="outline" disabled={submitting}>回复</Button>}
-        <Button type="button" size="small" variant={open ? undefined : "outline"} disabled={submitting}
+    <form className="mt-1 flex flex-col gap-2.5" onSubmit={(event) => void reply(event)}>
+      {open && <Field>
+        <FieldLabel htmlFor={id}>回复</FieldLabel>
+        <Textarea id={id} rows={2} value={text} onChange={(event) => draft.setReply(comment.id, event.target.value)} required />
+      </Field>}
+      {error && <p className={alertClass} role="alert">{error}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        {open && <Button type="submit" size="sm" variant="outline" disabled={submitting}>回复</Button>}
+        <Button type="button" size="sm" variant={open ? "default" : "outline"} disabled={submitting}
           onClick={() => void submit((name) => settleComment(projectId, comment.id, open ? "resolve" : "reopen", { by: name }))}>
           {open ? "解决" : "重新打开"}
         </Button>
@@ -197,6 +212,7 @@ function NewCommentForm({ projectId, pageId, slots, selected, draft }: {
   selected: FieldRef | null;
   draft: CommentDraft;
 }) {
+  const id = useId();
   const picked = panelSlot(selected, pageId, slots);
   const field = picked === undefined ? selected : null;
   const preferred = picked !== undefined ? `slot:${picked}` : field ? "field" : "page";
@@ -216,16 +232,22 @@ function NewCommentForm({ projectId, pageId, slots, selected, draft }: {
     if (await submit((name) => addComment(projectId, { ...comment, by: name }))) draft.setText("");
   }
 
-  return <form className="flow-fields op-comment-new" onSubmit={(event) => void pin(event)}>
-    <label>位置<select value={where} onChange={(event) => setWhere(event.target.value)}>
-      <option value="page">整页</option>
-      {field && <option value="field">{refLabel(field)}</option>}
-      {slots.map((range, slot) => <option key={range} value={`slot:${slot}`}>图位 {slot + 1} · {range}</option>)}
-    </select></label>
-    <label>评论<textarea rows={3} value={draft.text} onChange={(event) => draft.setText(event.target.value)} required /></label>
-    {error && <p className="flow-error" role="alert">{error}</p>}
-    <div className="flow-actions">
-      <Button type="submit" size="small" disabled={submitting}>钉评论</Button>
+  return <form className="mt-1 flex flex-col gap-2.5" onSubmit={(event) => void pin(event)}>
+    <Field>
+      <FieldLabel htmlFor={`${id}-where`}>位置</FieldLabel>
+      <select id={`${id}-where`} className={selectClass} value={where} onChange={(event) => setWhere(event.target.value)}>
+        <option value="page">整页</option>
+        {field && <option value="field">{refLabel(field)}</option>}
+        {slots.map((range, slot) => <option key={range} value={`slot:${slot}`}>图位 {slot + 1} · {range}</option>)}
+      </select>
+    </Field>
+    <Field>
+      <FieldLabel htmlFor={`${id}-text`}>评论</FieldLabel>
+      <Textarea id={`${id}-text`} rows={3} value={draft.text} onChange={(event) => draft.setText(event.target.value)} required />
+    </Field>
+    {error && <p className={alertClass} role="alert">{error}</p>}
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="submit" size="sm" disabled={submitting}>钉评论</Button>
     </div>
   </form>;
 }

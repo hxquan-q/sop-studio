@@ -1,5 +1,7 @@
 //! 统一表格的物理行号和列名查询。
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use calamine::{Data, Range, Sheets, open_workbook_auto};
@@ -7,6 +9,21 @@ use calamine::{Data, Range, Sheets, open_workbook_auto};
 use crate::IngestError;
 
 pub(crate) type Row = (u32, Vec<String>);
+
+/// 按文件头判断是不是工作簿：xlsx 等是 ZIP 包，xls 是 OLE 复合文档。
+pub fn is_workbook(path: &Path) -> Result<bool, IngestError> {
+    let io = |source| IngestError::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let mut head = Vec::with_capacity(8);
+    File::open(path)
+        .map_err(io)?
+        .take(8)
+        .read_to_end(&mut head)
+        .map_err(io)?;
+    Ok(head.starts_with(b"PK\x03\x04") || head.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
+}
 
 pub(crate) fn workbook(
     path: &Path,

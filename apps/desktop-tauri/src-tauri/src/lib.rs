@@ -18,6 +18,7 @@ const DEV_API_PORT: u16 = 5180;
 /// 启动桌面应用。
 pub fn run() -> Result<(), Box<dyn Error>> {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| start(app.handle()))
         .run(tauri::generate_context!())?;
     Ok(())
