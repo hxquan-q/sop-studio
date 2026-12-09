@@ -318,9 +318,18 @@ fn only_the_selected_finished_sop_changes_the_import_stamp() -> TestResult {
     assert!(selected.stamp != none.stamp);
     fs::write(folder.join(reference), "重新保存参考工作簿")?;
     let changed = ready(scan(&store, &cache, &id)?)?;
-    assert!(changed.stamp != selected.stamp);
+    assert!(changed.sop.is_none(), "新版内容不能继承人工指认");
+    assert!(changed.stamp == none.stamp);
+    store.assign_file_role(&id, &ENGINEER, reference, Some(FileRole::FinishedSop))?;
+    let rebound = ready(scan(&store, &cache, &id)?)?;
+    assert_eq!(
+        rebound.sop.as_ref().map(|file| file.rel.as_str()),
+        Some(reference)
+    );
+    assert!(rebound.stamp != selected.stamp);
     let another = "另一份参考.xlsx";
     fs::write(folder.join(another), "另一个参考")?;
+    assert!(ready(scan(&store, &cache, &id)?)?.stamp == rebound.stamp);
     store.assign_file_role(&id, &ENGINEER, another, Some(FileRole::FinishedSop))?;
     let ambiguous = ready(scan(&store, &cache, &id)?)?;
     assert!(ambiguous.sop.is_none());

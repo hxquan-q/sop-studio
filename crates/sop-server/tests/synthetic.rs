@@ -2015,7 +2015,18 @@ async fn folder_import_keeps_the_finished_sop_used_for_layout() -> TestResult {
     let ingest = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
         .await?
         .json()?;
-    assert_eq!(ingest["sources"].as_array().map(Vec::len), Some(3));
+    let sources = ingest["sources"].as_array().ok_or("没有导入原件")?;
+    assert_eq!(sources.len(), 4, "{ingest}");
+    let original = sha256_hex(&bytes);
+    assert!(
+        sources.iter().any(|source| source["sha256"] == original),
+        "{ingest}"
+    );
+    assert_eq!(
+        ingest["referenceAssessment"]["reference"]["sha256"],
+        original
+    );
+    assert_eq!(ingest["referenceAssessment"]["decision"], "layoutOnly");
     Ok(())
 }
 
