@@ -26,7 +26,7 @@ import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
-import { waitingQuestion } from "./replay";
+import { runningTurnActivity, waitingQuestion } from "./replay";
 import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator";
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
@@ -248,6 +248,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
   const stopping = controlPending(stop.phase);
   const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
+  const activity = runningTurnActivity(state);
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
@@ -398,7 +399,9 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
                 : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
                 : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
                 : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
-                : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+                : activity === "working" ? <WorkbenchStatus tone="info">执行中</WorkbenchStatus>
+                : activity === "toolRequested" ? <WorkbenchStatus tone="info">工具已请求</WorkbenchStatus>
+                : activity === "accepted" && <WorkbenchStatus tone="neutral">已接收</WorkbenchStatus>}
             </div>
           </div>
           <ChatProjectContext cid={cid} conversation={view?.conversation} workspace={headerWorkspace} projectNames={projectNames} />

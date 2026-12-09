@@ -4,7 +4,7 @@ import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { PageWrite } from "../model/PageWrite";
-import { changedPages, replay, waitingQuestion } from "./replay";
+import { changedPages, replay, runningTurnActivity, waitingQuestion } from "./replay";
 
 const model = { providerId: "p1", model: "qwen3" };
 const agent: Actor = { kind: "agent", model };
@@ -189,4 +189,33 @@ it("新 activity 只承认已定义的公开阶段，不把未知新事件显示
   ));
   const item = r.items[0];
   expect(item?.kind === "turn" && item.turn.parts.map(({ kind }) => kind)).toEqual(["thought", "permissionDenied"]);
+});
+
+it("当前轮仅收到请求、私有 activity 或工程师补充时不宣称执行", () => {
+  expect(runningTurnActivity(replay([]))).toBeUndefined();
+  const state = replay(events(
+    started,
+    [agent, { kind: "thought", text: "legacy-note-not-public" }],
+    [agent, { kind: "activity", stage: "modelWorking" } as unknown as EventBody],
+    [engineer, { kind: "steer", message: message("补充材料") }],
+    [agent, { kind: "reply", text: " " }],
+    [studio, { kind: "job", jobId: "not-a-current-job", title: "旧工序", done: 0, total: 1, state: { kind: "running" } }, "old"],
+  ));
+  expect(runningTurnActivity(state)).toBe("accepted");
+  expect(JSON.stringify(state)).not.toContain("legacy-note-not-public");
+});
+
+it("工具请求未确认不算执行；匹配本轮的结果或真实作业才推进", () => {
+  const call: EventBody = { kind: "toolCall", callId: "c", tool: "page", title: "读取工序", input: "{}" };
+  const result: EventBody = { kind: "toolResult", callId: "c", outcome: { kind: "ok" }, output: "", pages: [] };
+  expect(runningTurnActivity(replay(events(started, [agent, call])))).toBe("toolRequested");
+  expect(runningTurnActivity(replay(events(started, [agent, call],
+    [agent, { ...result, outcome: { kind: "blocked", reason: "未执行" } }],
+  )))).toBe("accepted");
+  expect(runningTurnActivity(replay(events(started, [studio, result])))).toBe("accepted");
+  expect(runningTurnActivity(replay(events(started, [agent, call], [studio, result])))).toBe("working");
+  const job: EventBody = { kind: "job", jobId: "render-synthetic", title: "出图", done: 0, total: 1, state: { kind: "running" } };
+  expect(runningTurnActivity(replay(events(started, [studio, job])))).toBe("working");
+  expect(runningTurnActivity(replay(events(started, [studio, { ...job, state: { kind: "cancelled" } }])))).toBe("accepted");
+  expect(runningTurnActivity(replay(events(started, [agent, { kind: "reply", text: "合成公开回复" }])))).toBe("working");
 });

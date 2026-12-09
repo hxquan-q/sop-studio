@@ -178,3 +178,19 @@ it("停止请求失败只出现通用提示，必须由工程师再次选择停�
   await act(async () => f.stop());
   expect(await screen.findByText("停止请求已受理，等待本轮结束")).toBeVisible();
 });
+
+it("顶部等待和正文一致；工具请求和实际执行分开，插话不重显示首次等待", async () => {
+  const f = fixture([start]);
+  expect(await screen.findByText("已接收", { exact: true })).toBeVisible();
+  expect(screen.getByText("已接收，等待执行")).toBeVisible();
+  expect(screen.queryByText("执行中", { exact: true })).not.toBeInTheDocument();
+  f.emit(call);
+  expect(await screen.findByText("工具已请求")).toBeVisible();
+  f.emit(result);
+  expect(await screen.findByText("执行中", { exact: true })).toBeVisible();
+  f.emit({ kind: "steer", message: { text: "合成补充事项", mentions: [], attachments: [] } });
+  expect(await screen.findByText("合成补充事项")).toBeVisible();
+  expect(screen.queryByText("已接收，等待执行")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "排队发送" })).toBeVisible();
+  expect(f.writes()).toHaveLength(0);
+});
