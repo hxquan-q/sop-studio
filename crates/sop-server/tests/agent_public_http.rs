@@ -3,7 +3,14 @@
 #[allow(dead_code, reason = "这里只复用合成 BOM 和真实上传表单")]
 mod sample;
 
-use std::{env, error::Error, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::body::to_bytes;
 use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Policy};
@@ -16,7 +23,7 @@ use sop_model::{
     RevisionReceipt, SelectorRole, ShapeKind, SignGate, TextSection, ToolOutcome, Turn,
     TurnOutcome, UserMessage, ViewSource, WorkbookArtifact, WriteState,
 };
-use sop_server::{AppState, ChatConfig, ConversationView, serve};
+use sop_server::{AppState, ChatConfig, ConversationView};
 use sop_store::{IngestRecord, Store, sha256_hex};
 use sop_writer::{
     BookView, SourceBook,
@@ -26,7 +33,9 @@ use sop_writer::{
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
-    time::{Instant, sleep},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -34,14 +43,76 @@ const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本页配图核对";
 
+struct Running {
+    origin: Url,
+    close: oneshot::Sender<()>,
+    done: JoinHandle<std::io::Result<()>>,
+}
+
+impl Running {
+    async fn open(root: &Path, solidcraft: &Path, fake: &FakeLauncher) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let config = ChatConfig::new(
+            Arc::new(fake.clone()),
+            root.join("chat"),
+            origin.origin().ascii_serialization(),
+        );
+        let app = AppState::new(
+            Store::open(root.join("store"))?,
+            None,
+            Some(solidcraft.to_owned()),
+        )?
+        .with_chat(config)?;
+        let (close, signal) = oneshot::channel();
+        let done = tokio::spawn(async move {
+            axum::serve(listener, app.router())
+                .with_graceful_shutdown(async {
+                    let _ = signal.await;
+                })
+                .await
+        });
+        Ok(Self {
+            origin,
+            close,
+            done,
+        })
+    }
+
+    async fn stop(self) -> Result {
+        let _ = self.close.send(());
+        timeout(Duration::from_secs(10), self.done).await???;
+        Ok(())
+    }
+}
+
 struct Studio {
     client: Client,
+    runtime: Option<Running>,
+    fake: FakeLauncher,
+    solidcraft: PathBuf,
+    root: PathBuf,
     origin: Url,
     conversation: String,
     model: ModelRef,
 }
 
 impl Studio {
+    async fn stop(&mut self) -> Result {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.stop().await?;
+        }
+        Ok(())
+    }
+
+    async fn reopen(&mut self) -> Result {
+        self.stop().await?;
+        let service = Running::open(&self.root, &self.solidcraft, &self.fake).await?;
+        self.origin = service.origin.clone();
+        self.runtime = Some(service);
+        Ok(())
+    }
+
     async fn get(&self, path: &str) -> Result<Response> {
         Ok(self.client.get(self.origin.join(path)?).send().await?)
     }
@@ -52,15 +123,19 @@ impl Studio {
         )?)
     }
 
-    async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
-        let response = self
+    async fn post_response(&self, path: &str, body: Value) -> Result<Response> {
+        Ok(self
             .client
             .request(Method::POST, self.origin.join(path)?)
             .header(header::ORIGIN, self.origin.origin().ascii_serialization())
             .header(header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&body)?)
             .send()
-            .await?;
+            .await?)
+    }
+
+    async fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        let response = self.post_response(path, body).await?;
         let status = response.status();
         let bytes = response.bytes().await?;
         assert_eq!(
@@ -120,18 +195,25 @@ impl Studio {
         self.read(&self.conversation).await
     }
 
-    /// 从实际界面消费的 SSE 公开投影读取事件，不解析已屏蔽的工具原文或内部参数。
-    async fn finish(&self, turn: &Turn) -> Result<Vec<ChatEvent>> {
-        let mut response = self
-            .get(&format!("{}/events", self.conversation))
-            .await?
-            .error_for_status()?;
+    /// 从实际界面消费的 SSE 公开投影读事件；重连用同一公开游标协议，不触发 Agent 调用。
+    async fn events_until(
+        &self,
+        after: Option<u64>,
+        done: impl Fn(&ChatEvent) -> bool,
+    ) -> Result<Vec<ChatEvent>> {
+        let mut request = self
+            .client
+            .get(self.origin.join(&format!("{}/events", self.conversation))?);
+        if let Some(seq) = after {
+            request = request.header("last-event-id", seq.to_string());
+        }
+        let mut response = request.send().await?.error_for_status()?;
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
             "text/event-stream"
         );
         let mut frame = Vec::new();
-        let mut events = Vec::new();
+        let mut events = Vec::<ChatEvent>::new();
         while let Some(chunk) = response.chunk().await? {
             for byte in chunk {
                 if byte != b'\n' {
@@ -140,26 +222,41 @@ impl Studio {
                 }
                 if let Some(body) = frame.strip_prefix(b"data: ") {
                     let event: ChatEvent = serde_json::from_slice(body)?;
-                    if event.turn_id.as_deref() == Some(&turn.id)
-                        || matches!(event.body, EventBody::Answer { .. })
-                    {
-                        let finished = match &event.body {
-                            EventBody::TurnFinished { outcome, .. } => {
-                                assert_eq!(*outcome, TurnOutcome::Completed);
-                                true
-                            }
-                            _ => false,
-                        };
-                        events.push(event);
-                        if finished {
-                            return Ok(events);
-                        }
+                    let previous = events.last().map(|e| e.seq).or(after).unwrap_or(0);
+                    assert_eq!(event.seq, previous + 1, "重连不能重发游标已读事件或漏事件");
+                    let reached = done(&event);
+                    events.push(event);
+                    if reached {
+                        return Ok(events);
                     }
                 }
                 frame.clear();
             }
         }
-        Err(format!("事件流没收到第 {} 轮的结束卡片", turn.seq).into())
+        Err("SSE 结束前没有收到指定事件".into())
+    }
+
+    async fn finish(&self, turn: &Turn) -> Result<Vec<ChatEvent>> {
+        let events = self
+            .events_until(None, |event| {
+                event.turn_id.as_deref() == Some(&turn.id)
+                    && matches!(event.body, EventBody::TurnFinished { .. })
+            })
+            .await?;
+        assert!(matches!(
+            events.last().map(|event| &event.body),
+            Some(EventBody::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                ..
+            })
+        ));
+        Ok(events
+            .into_iter()
+            .filter(|event| {
+                event.turn_id.as_deref() == Some(&turn.id)
+                    || matches!(event.body, EventBody::Answer { .. })
+            })
+            .collect())
     }
 
     async fn tool(&self, tool: &str, args: Value) -> Result<(Turn, Vec<ChatEvent>)> {
@@ -197,6 +294,16 @@ fn successful_tool<'a>(events: &'a [ChatEvent], name: &str) -> Result<&'a EventB
 #[tokio::test]
 #[ignore = "需要 SOP_PUBLIC_STEP 的公开原件及 SOP_SOLIDCRAFT 的仓库当前版本"]
 async fn agent_asks_before_binding_a_repeated_step_part_and_exports_actual_xlsx() -> Result {
+    run(false).await
+}
+
+#[tokio::test]
+#[ignore = "需要 SOP_PUBLIC_STEP 的公开原件及 SOP_SOLIDCRAFT 的仓库当前版本"]
+async fn unanswered_agent_question_resumes_after_restart_and_replay_is_read_only() -> Result {
+    run(true).await
+}
+
+async fn run(restart: bool) -> Result {
     let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
         .canonicalize()?;
     let version = sop_ingest::SolidCraft::new(&solidcraft).version()?;
@@ -220,17 +327,9 @@ async fn agent_asks_before_binding_a_repeated_step_part_and_exports_actual_xlsx(
             "subAgents":1
         }))?,
     )?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
     let fake = FakeLauncher::default();
-    let config = ChatConfig::new(
-        Arc::new(fake.clone()),
-        chat,
-        origin.origin().ascii_serialization(),
-    );
-    let data = temp.path().join("store");
-    let app = AppState::new(Store::open(&data)?, None, Some(solidcraft))?.with_chat(config)?;
-    let server = tokio::spawn(serve(listener, app.router()));
+    let runtime = Running::open(temp.path(), &solidcraft, &fake).await?;
+    let origin = runtime.origin.clone();
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
@@ -238,6 +337,10 @@ async fn agent_asks_before_binding_a_repeated_step_part_and_exports_actual_xlsx(
         .build()?;
     let mut studio = Studio {
         client,
+        runtime: Some(runtime),
+        solidcraft,
+        fake,
+        root: temp.path().to_owned(),
         origin,
         conversation: String::new(),
         model: ModelRef {
@@ -245,15 +348,15 @@ async fn agent_asks_before_binding_a_repeated_step_part_and_exports_actual_xlsx(
             model: "fixture".into(),
         },
     };
-    let result = exercise(&mut studio, &temp, step).await;
-    server.abort();
-    let _ = server.await;
+    let result = exercise(&mut studio, &temp, step, restart).await;
+    let stopped = studio.stop().await;
     result?;
-    assert!(fake.launches() > 0, "必须实际经过 ACP 连接");
+    stopped?;
+    assert!(studio.fake.launches() > 0, "必须实际经过 ACP 连接");
     Ok(())
 }
 
-async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result {
+async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: bool) -> Result {
     studio.create_conversation().await?;
     let folder = temp.path().join("public-agent-workspace");
     let mut attachments = Vec::new();
@@ -319,8 +422,10 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result 
         .find(|p| p.header.operation_code == "A02")
         .ok_or("缺 A02")?;
     let page_uri = format!("{project}/pages/{}", page.id);
-    let observer = Store::open(temp.path().join("store"))?;
-    let version = || Ok::<_, Box<dyn Error>>(observer.versioned_page(&pid, &page.id)?.version);
+    let version = || {
+        let observer = Store::open(temp.path().join("store"))?;
+        Ok::<_, Box<dyn Error>>(observer.versioned_page(&pid, &page.id)?.version)
+    };
     let reason = json!({"kind":"engineer","reference":"合成验收明确指示 A01 只装一件"});
     studio.tool("draft_operation", json!({
         "pageId": page.id, "baseVersion": version()?, "kind": "assembly",
@@ -335,7 +440,7 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result 
         format!("首个候选 {}", first.occurrence_id),
         format!("另一个候选 {}", chosen.occurrence_id),
     ];
-    let (_, asked) = studio
+    let (ask_turn, asked) = studio
         .tool(
             "ask",
             json!({
@@ -344,33 +449,68 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result 
             }),
         )
         .await?;
-    let question_id = asked
+    let (ask_seq, question_id) = asked
         .iter()
         .find_map(|e| match &e.body {
             EventBody::Ask {
                 question_id,
                 options,
                 ..
-            } if options.iter().map(|o| &o.label).eq(labels.iter()) => Some(question_id),
+            } if options.iter().map(|o| &o.label).eq(labels.iter()) => Some((e.seq, question_id)),
             _ => None,
         })
         .ok_or("有两个真实候选的提问没有出现在界面事件中")?;
-    assert!(studio.read::<Page>(&page_uri).await?.panels.is_empty());
-    assert!(
-        studio
-            .read::<ReviewState>(&format!("{project}/review"))
-            .await?
-            .history
-            .revisions
-            .is_empty()
-    );
-    let answer_turn: Turn = studio
-        .post(
-            &format!("{}/questions/{question_id}/answer", studio.conversation),
-            json!({"answer":{"kind":"choice","index":1}}),
-        )
-        .await?;
+    let review_uri = format!("{project}/review");
+    assert_waiting(studio, &page_uri, &review_uri).await?;
+    let ask_end = asked.last().ok_or("没有提问轮结束事件")?.seq;
+    let before_launches = studio.fake.launches();
+    if restart {
+        // 关闭实际监听与运行时，重用磁盘项目、对话和测试对端保存的 ACP 会话。
+        studio.reopen().await?;
+        assert_eq!(
+            studio.view().await?.conversation.project_id.as_deref(),
+            Some(pid.as_str())
+        );
+        assert_eq!(
+            studio.view().await?.turns.last().map(|t| t.id.as_str()),
+            Some(ask_turn.id.as_str())
+        );
+        let replay = studio
+            .events_until(Some(ask_seq - 1), |event| event.seq == ask_end)
+            .await?;
+        assert_eq!(
+            replay,
+            asked
+                .iter()
+                .filter(|e| e.seq >= ask_seq)
+                .cloned()
+                .collect::<Vec<_>>(),
+            "重启后只有原提问，不能造一个新的提问或提前出图"
+        );
+        assert_waiting(studio, &page_uri, &review_uri).await?;
+    }
+    let answer_uri = format!("{}/questions/{question_id}/answer", studio.conversation);
+    let choice = json!({"answer":{"kind":"choice","index":1}});
+    let answer_turn: Turn = studio.post(&answer_uri, choice.clone()).await?;
     let answer_events = studio.finish(&answer_turn).await?;
+    if restart {
+        assert!(
+            studio.fake.launches() > before_launches,
+            "必须有新 ACP 连接而不是沿用内存中的旧运行时"
+        );
+        assert!(
+            studio.fake.loads() > 0,
+            "支持的 ACP session/load 应恢复会话"
+        );
+        let turns = studio.view().await?.turns;
+        // 模拟答复已保存、客户端没收到回执而普通重发。同一个问题不能再开一轮。
+        assert_eq!(
+            studio.post_response(&answer_uri, choice).await?.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(studio.view().await?.turns, turns);
+        assert_waiting(studio, &page_uri, &review_uri).await?;
+    }
     assert!(answer_events.iter().any(|event| matches!(&event.body,
         EventBody::Answer { question_id: id, answer: AnswerChoice::Choice { index: 1 } } if id == question_id)));
     assert!(answer_events.iter().any(|event| matches!(&event.body,
@@ -530,7 +670,7 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result 
     assert_eq!(receipt.source_binding, ReceiptSourceBinding::NotRecorded);
     let ReceiptWorkbook::Observed {
         embedded_pictures, ..
-    } = receipt.workbook
+    } = &receipt.workbook
     else {
         return Err("归档回执未观察到图片".into());
     };
@@ -539,10 +679,124 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>) -> Result 
     assert_eq!(embedded_pictures[0].drawing_name, panel.id);
     assert_eq!(embedded_pictures[0].from_cell.as_deref(), Some("O4"));
     assert_eq!(embedded_pictures[0].sha256, sha256_hex(&png));
+    if restart {
+        let end = generated.last().ok_or("没有生成轮结束事件")?.seq;
+        let replay = studio
+            .events_until(Some(ask_end), |event| event.seq == end)
+            .await?;
+        let again = studio
+            .events_until(Some(ask_end), |event| event.seq == end)
+            .await?;
+        assert_eq!(replay, again, "客户端两次重连只重读同一批公开事件");
+        assert_eq!(
+            replay
+                .iter()
+                .filter(|e| matches!(&e.body,
+            EventBody::Answer { question_id: id, .. } if id == question_id))
+                .count(),
+            1
+        );
+        assert_eq!(
+            replay
+                .iter()
+                .filter(|e| matches!(
+                    &e.body,
+                    EventBody::ToolResult {
+                        render_job_id: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            replay
+                .iter()
+                .filter(|e| matches!(
+                    &e.body,
+                    EventBody::ToolResult {
+                        workbook: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(studio.read::<Page>(&page_uri).await?, output);
+        assert_eq!(studio.read::<ReviewState>(&review_uri).await?, review);
+        // 再重开服务，从持久归档而不是运行中的图片缓存复核同一份 R1。
+        let turns = studio.view().await?.turns;
+        studio.reopen().await?;
+        assert_eq!(studio.view().await?.turns, turns);
+        assert_eq!(
+            studio
+                .events_until(Some(ask_end), |event| event.seq == end)
+                .await?,
+            replay
+        );
+        assert_eq!(studio.read::<Page>(&page_uri).await?, output);
+        assert_eq!(
+            studio
+                .read::<Vec<PageWrite>>(&format!("/api/turns/{}/writes", step_turn.id))
+                .await?,
+            step_writes
+        );
+        assert_eq!(
+            studio
+                .read::<Vec<PageWrite>>(&format!("/api/turns/{}/writes", render_turn.id))
+                .await?,
+            writes
+        );
+        let after: ReviewState = studio.read(&review_uri).await?;
+        assert_eq!(after.history.revisions.len(), 1);
+        assert_eq!(after, review);
+        assert_eq!(
+            studio
+                .read::<RevisionReceipt>(&format!("{project}/revisions/1/receipt"))
+                .await?,
+            receipt
+        );
+        assert_eq!(
+            studio
+                .get(&format!("{project}/revisions/1/file"))
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?,
+            xlsx
+        );
+        assert_eq!(
+            studio
+                .get(&format!("{project}/revisions/2/file"))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        eprintln!(
+            "restart: one saved answer, figure job and workbook receipt; replay twice left draft R1 intact"
+        );
+    }
     eprintln!(
         "confirmed candidate {selected}: A01/O4 PNG {}; XLSX {}",
         sha256_hex(&png),
         sha256
+    );
+    Ok(())
+}
+
+async fn assert_waiting(studio: &Studio, page: &str, review: &str) -> Result {
+    assert!(
+        studio.read::<Page>(page).await?.panels.is_empty(),
+        "未回答时不能先放图"
+    );
+    assert!(
+        studio
+            .read::<ReviewState>(review)
+            .await?
+            .history
+            .revisions
+            .is_empty(),
+        "未回答时不能先生成工作簿"
     );
     Ok(())
 }
