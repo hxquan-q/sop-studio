@@ -138,9 +138,7 @@ async fn open_and_import(app: &Router, folder: &Path) -> Result<(String, Value),
     Ok((id, state))
 }
 
-#[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
-async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render() -> TestResult {
+fn stage_public_cylinders(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
     let solidcraft =
         PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
     let step = fs::read(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
@@ -148,9 +146,7 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
         sha256_hex(&step),
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
     );
-    let (dir, store) = seeded()?;
-    let root = store.root().to_owned();
-    let folder = dir.path().join("公开样件");
+    let folder = dir.join("公开样件");
     fs::create_dir(&folder)?;
     fs::write(folder.join("路线.csv"), ROUTE)?;
     fs::write(
@@ -158,6 +154,15 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
         bom_xlsx_with_drawing(Some("cylinder_twice"))?,
     )?;
     fs::write(folder.join("公开样件.step"), step)?;
+    Ok((folder, solidcraft))
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render() -> TestResult {
+    let (dir, store) = seeded()?;
+    let root = store.root().to_owned();
+    let (folder, solidcraft) = stage_public_cylinders(dir.path())?;
     let importer = router(store, None, Some(solidcraft.clone()))?;
     let (pid, imported) = open_and_import(&importer, &folder).await?;
     assert_eq!(imported["import"]["kind"], "imported", "{imported}");
@@ -227,6 +232,174 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
     assert!(
         fs::read(observer.project_file(&pid, &pan[0].image)?)?.starts_with(b"\x89PNG\r\n\x1a\n")
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_slots() -> TestResult
+{
+    let (dir, store) = seeded()?;
+    let mut library = library()?;
+    let layout = &mut library.layouts[0];
+    layout.map.panel_slots.push("E6:H8".into());
+    fs::write(
+        store.root().join("library").join(&layout.template_file),
+        template(layout)?.to_package("模板", layout)?.to_bytes()?,
+    )?;
+    store.put_library(&library)?;
+    let observer = Store::open(store.root())?;
+    let (folder, solidcraft) = stage_public_cylinders(dir.path())?;
+    let app = router(store, None, Some(solidcraft))?;
+    let (pid, imported) = open_and_import(&app, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    let page = observer
+        .pages(&pid)?
+        .into_iter()
+        .find(|p| p.header.operation_code == "A01")
+        .ok_or("没有装配工序")?;
+    let record = observer.ingest_record(&pid)?;
+    let candidates = &record.matches.lines[0].candidates;
+    assert_eq!(candidates.len(), 2);
+    let checked = "2/5";
+    assert!(candidates.iter().any(|c| c.occurrence_id == checked));
+    let other = candidates
+        .iter()
+        .find(|c| c.occurrence_id != checked)
+        .ok_or("没有另一实例")?
+        .occurrence_id
+        .as_str();
+    let project = format!("/api/projects/{pid}");
+    let uri = format!("{project}/pages/{}/views", page.id);
+    let order = |selected, side, intent, context| json!({"purpose": "localAssembly", "slot": 0, "side": side, "intent": intent, "focus": [{"occurrence": selected}], "context": context});
+    let original_job =
+        wait_for_render(&app, &uri, &order(checked, "front", "原工序图", vec![])).await?;
+    assert_eq!(original_job["state"]["kind"], "done", "{original_job}");
+    let original = observer.page(&pid, &page.id)?;
+    assert_eq!(original.panels.len(), 1);
+    let original_views = observer.project(&pid)?.views;
+    let revision = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(revision.status, StatusCode::OK);
+    assert_eq!(revision.json()?["number"], 1);
+    let download = |n| format!("{project}/revisions/{n}/file");
+    let before = send(&app, get(&download(1))?).await?;
+    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(revision.json()?["file"]["sha256"], sha256_hex(&before.body));
+
+    // 操作者在第二面仍在出图时叫停。用真实引擎的阶段，不用暂停脚本或假截图。
+    let wrong = order(other, "both", "尚未核对的图", vec![checked]);
+    let queued = send(&app, post_json(&uri, &wrong)?).await?;
+    assert_eq!(queued.status, StatusCode::ACCEPTED);
+    let queued = queued.json()?;
+    let job_url = format!(
+        "/api/renders/{}",
+        queued["id"].as_str().ok_or("没有作业编号")?
+    );
+    let wait_back = async {
+        loop {
+            let status = send(&app, get(&job_url)?).await?.json()?;
+            if status["state"]["stage"] == "生成背面图" {
+                return Ok::<_, Box<dyn Error>>(());
+            }
+            assert_eq!(
+                status["state"]["kind"], "running",
+                "背面阶段尚未被观察：{status}"
+            );
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait_back).await??;
+    let cancel = || {
+        Request::delete(&job_url)
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())
+    };
+    let stopped = send(&app, cancel()?).await?;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.json()?);
+    assert_eq!(stopped.json()?["state"]["reason"], "已手动取消");
+    let during = observer.page(&pid, &page.id)?;
+    assert_eq!(
+        during.panels, original.panels,
+        "取消后不能把临时正面图写成最新图"
+    );
+    assert_eq!(during.callouts, original.callouts);
+    assert_eq!(observer.project(&pid)?.views, original_views);
+    let after_cancel = send(&app, get(&download(1))?).await?;
+    assert_eq!(after_cancel.status, StatusCode::OK);
+    assert_eq!(after_cancel.body, before.body);
+
+    // 操作者更正焦点和上下文后显式重试；串行引擎结束上一作业后才会处理这次。
+    let corrected = order(checked, "both", "更正后核对正反视角", vec![other]);
+    let retry = wait_for_render(&app, &uri, &corrected).await?;
+    assert_ne!(retry["id"], queued["id"]);
+    assert_eq!(retry["state"]["kind"], "done", "{retry}");
+    let finished_job = retry["id"].as_str().ok_or("没有重试作业编号")?;
+    let too_late = send(
+        &app,
+        Request::delete(format!("/api/renders/{finished_job}"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(
+        too_late.status,
+        StatusCode::CONFLICT,
+        "已发布的图不能答复已取消"
+    );
+    assert_eq!(
+        send(&app, get(&job_url)?).await?.json()?["state"]["reason"],
+        "已手动取消"
+    );
+    let result = observer.page(&pid, &page.id)?;
+    assert_eq!(result.panels.len(), 2);
+    let project_data = observer.project(&pid)?;
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    assert_eq!(generated.json()?["number"], 2);
+    let workbook = send(&app, get(&download(2))?).await?;
+    assert_eq!(workbook.status, StatusCode::OK);
+    assert_eq!(
+        generated.json()?["file"]["sha256"],
+        sha256_hex(&workbook.body)
+    );
+    let sheet = sop_writer::BookView::open(&workbook.body)?.sheet(&page.sheet_name)?;
+    for (slot, side, col) in [
+        (0, sop_model::Side::Front, 0),
+        (1, sop_model::Side::Back, 4),
+    ] {
+        let id = format!("Panel_{}_{slot}", page.id);
+        let panel = result
+            .panels
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("没有重试图位")?;
+        let png = fs::read(observer.project_file(&pid, &panel.image)?)?;
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let view = project_data
+            .views
+            .iter()
+            .find(|v| v.id == panel.view_id)
+            .ok_or("没有重试视图")?;
+        let sop_model::ViewSource::Cad { recipe } = &view.source else {
+            return Err("重试视图缺少 CAD 配方".into());
+        };
+        assert_eq!(recipe.side, side);
+        assert!(
+            recipe
+                .selectors
+                .iter()
+                .any(|selector| selector.occurrence_path == checked
+                    && selector.role == sop_model::SelectorRole::Focus)
+        );
+        let anchor = sheet
+            .shape(&id)
+            .and_then(|shape| shape.from)
+            .ok_or("工作簿缺少图位锚点")?;
+        assert_eq!((anchor.col, anchor.row), (col, 5));
+    }
+    let retained = send(&app, get(&download(1))?).await?;
+    assert_eq!(retained.status, StatusCode::OK);
+    assert_eq!(retained.body, before.body);
     Ok(())
 }
 
