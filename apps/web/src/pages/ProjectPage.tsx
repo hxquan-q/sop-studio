@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { WorkbenchPageHeader, WorkbenchState, WorkbenchStatus } from "@/components/workbench";
-import { Input } from "@/components/ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -152,19 +152,18 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           {activeRoute ? <>
           <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
             <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} /></div>
-            <label className="relative mx-1 my-0.5 w-full @min-[40rem]/canvas:w-52">
-              <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input aria-label="查找工序号或名称" placeholder="查找工序号或名称" className="h-8 pl-8" value={query} onChange={(e) => setQuery(e.target.value)} />
-            </label>
+            <InputGroup className="mx-1 my-0.5 w-full @min-[40rem]/canvas:w-52">
+              <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
+              <InputGroupInput aria-label="查找工序号或名称" placeholder="查找工序号或名称" value={query} onChange={(e) => setQuery(e.target.value)} />
+            </InputGroup>
           </div>
           <Separator />
           <Table aria-label="工艺路线">
             <TableHeader>
               <TableRow>
-                <TableHead>工序号</TableHead>
-                <TableHead>名称</TableHead>
-                <TableHead className="@max-[720px]/canvas:hidden">类别</TableHead>
-                <TableHead>状态</TableHead>
+                <TableHead scope="col">工序号 / 名称</TableHead>
+                <TableHead scope="col" className="@max-[720px]/canvas:hidden">类别</TableHead>
+                <TableHead scope="col">状态</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -174,31 +173,31 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                   className="cursor-pointer"
                   onClick={() => navigate({ page: "operation", operationId: operation.id })}
                 >
-                  <TableCell>
-                    <a
-                      className="inline-flex rounded-sm font-mono text-xs font-semibold text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-                      aria-label={`打开工序 ${operation.code} ${operation.name}`}
-                      href={routeHref({ page: "operation", operationId: operation.id })}
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      {operation.code}
-                    </a>
-                  </TableCell>
-                  <TableCell className="max-w-0 w-full whitespace-normal">
-                    <span className="block truncate" title={operation.name}>{operation.name}</span>
-                    {(operation.keyStation || operation.noNewMaterial) && <div className="mt-0.5 flex flex-wrap gap-1">
-                      {operation.keyStation && <WorkbenchStatus tone="info">关键工位</WorkbenchStatus>}
-                      {operation.noNewMaterial && <WorkbenchStatus>不投料</WorkbenchStatus>}
-                    </div>}
-                    {stateSummary(operation.state) && (
-                      <span className={cn("block truncate text-xs", stateTones[operation.state.kind])}>
-                        {stateSummary(operation.state)}
-                      </span>
-                    )}
+                  <TableCell className="w-full max-w-0 whitespace-normal">
+                    <div className="grid min-w-0 gap-1 @min-[34rem]/canvas:grid-cols-[5rem_minmax(0,1fr)]">
+                      <a
+                        className="col-span-full grid min-w-0 items-baseline gap-x-1 gap-y-0.5 rounded-sm hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring @min-[34rem]/canvas:grid-cols-subgrid"
+                        aria-label={`打开工序 ${operation.code} ${operation.name}`}
+                        href={routeHref({ page: "operation", operationId: operation.id })}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <code className="text-xs font-semibold text-primary wrap-anywhere">{operation.code}</code>
+                        <span className="font-medium wrap-anywhere">{operation.name}</span>
+                      </a>
+                      {(operation.keyStation || operation.noNewMaterial) && <div className="flex flex-wrap gap-1 @min-[34rem]/canvas:col-start-2">
+                        {operation.keyStation && <WorkbenchStatus tone="info">关键工位</WorkbenchStatus>}
+                        {operation.noNewMaterial && <WorkbenchStatus>不投料</WorkbenchStatus>}
+                      </div>}
+                      {stateSummary(operation.state) && (
+                        <span className={cn("text-xs wrap-anywhere @min-[34rem]/canvas:col-start-2", stateTones[operation.state.kind])}>
+                          {stateSummary(operation.state)}
+                        </span>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="text-muted-foreground @max-[720px]/canvas:hidden">{operationKindLabels[operation.kind]}</TableCell>
                   <TableCell>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-col items-start gap-1.5 @min-[34rem]/canvas:flex-row @min-[34rem]/canvas:items-center">
                       <StateBadge state={operation.state} />
                       <CommentCount count={openCount(comments, pageIds.get(operation.id) ?? [])} />
                     </div>

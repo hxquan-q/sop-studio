@@ -65,6 +65,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
-    testTimeout: 15_000,
+    // 整个工作台走完一条流程的测试，在全部文件并行时要 10–15 秒。
+    testTimeout: 30_000,
   },
 });

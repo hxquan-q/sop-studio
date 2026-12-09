@@ -92,7 +92,7 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   expect(within(detail).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(window.location.hash).toBe("#/review/1");
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
-}, 12000);
+});
 
 it("历史图片或文件摘要不一致时不提供入口，旧图位链接也不打开替代图", async () => {
   serve({ version: "media/ffffffffffffffff.png", book: { ...wb, sha256: "c".repeat(64) } });
@@ -103,7 +103,7 @@ it("历史图片或文件摘要不一致时不提供入口，旧图位链接也�
   window.location.hash = routeHref({ page: "operation", operationId: "op", pageId, panelFocus: { id: panelId, projectId: pid, image } });
   expect(await screen.findByText("找不到此版本的工序配图")).toBeVisible();
   expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
-}, 12000);
+});
 
 it("已打开其他项目的对话时不显示产物操作，也不读取那段对话的图", async () => {
   serve({ owner: "another-project" });

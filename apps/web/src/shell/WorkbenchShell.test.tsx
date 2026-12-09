@@ -63,7 +63,7 @@ it("桌面默认不给未启用的 Agent 留空栏，且可以手动并排", asy
   expect(screen.getByRole("region", { name: "产物画布" })).toBeVisible();
   expect(screen.getByRole("separator", { name: "调整 Agent 和画布宽度" })).toBeInTheDocument();
   expect(localStorage.getItem("sop-studio.workbench-mode")).toBe("split");
-}, 12000);
+});
 
 it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => {
   width(390);
@@ -80,7 +80,7 @@ it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => 
   fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
   expect(within(await screen.findByRole("region", { name: "对话" })).getByLabelText("消息")).toBe(input);
   expect(input).toHaveValue("核对待签工序");
-}, 12000);
+});
 
 it("从 Agent 用键盘搜索可打开真实工序，设置返回时保留该路由", async () => {
   width(1440);
@@ -103,4 +103,4 @@ it("从 Agent 用键盘搜索可打开真实工序，设置返回时保留该路
   fireEvent.click(await screen.findByRole("button", { name: "返回工作区" }));
   expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
   expect(window.location.hash).toBe("#/operation/measure");
-}, 12000);
+});

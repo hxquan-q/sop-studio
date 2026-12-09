@@ -469,6 +469,67 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
     Ok(())
 }
 
+async fn engineer_render(studio: &Studio, slot: usize) -> Result {
+    let path = format!("/api/projects/{PROJECT}/pages/{TARGET}/views");
+    let order = json!({"slot": slot, "side":"front", "purpose":"localAssembly", "intent":"人工核对装配面",
+        "focus":[{"occurrence":"2/6"}]});
+    let (status, body) = studio
+        .request(Method::POST, &path, Some(&order), false)
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let queued: Value = serde_json::from_slice(&body)?;
+    let job = studio.finish(&queued["id"], 10).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn engineer_renders_beside_a_pending_agent_panel_and_supersedes_it_on_the_same_slot() -> Result
+{
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let queued = studio.tool("render", order(TARGET, &["2/6"]), true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let before = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let drafts_path = format!("pages/{TARGET}/drafts");
+    let pending = studio.api(&drafts_path, None).await?;
+    assert_eq!(pending.as_array().ok_or("drafts")?.len(), 1);
+
+    engineer_render(&studio, 0).await?;
+    let beside = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let panels = beside["panels"].as_array().ok_or("panels")?;
+    assert_eq!(panels.len(), 2);
+    assert!(panels.contains(&before["panels"][0]));
+    assert_eq!(studio.api(&drafts_path, None).await?, pending);
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+
+    // 人工在同一图位重出后，Agent 的图不在页上了，确认时记为撤回。
+    engineer_render(&studio, SLOT).await?;
+    let replaced = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let confirmed = studio
+        .api(
+            &format!("{drafts_path}/confirm"),
+            Some(&json!({"by":"测试工程师"})),
+        )
+        .await?;
+    assert_eq!(confirmed[0]["state"]["kind"], "reverted", "{confirmed}");
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        replaced
+    );
+    assert_eq!(studio.api(&drafts_path, None).await?, json!([]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
     check_workflow(Studio::new(None)?, &["2/6", "3/6"], false, DraftEnd::Revert).await
