@@ -1,6 +1,6 @@
 //! SolidCraft MCP 子进程：按行收发 JSON-RPC，超时或断流后整个会话作废。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -43,9 +43,7 @@ impl Session {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RenderError::Spawn(format!("{}：{e}", exe.display())))?;
+        let mut child = cmd.spawn().map_err(|e| spawn_failure(e.kind()))?;
         let (Some(stdin), Some(stdout), Some(mut stderr_pipe)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -261,6 +259,16 @@ impl Session {
     }
 }
 
+fn spawn_failure(kind: ErrorKind) -> RenderError {
+    let message = match kind {
+        ErrorKind::NotFound => "找不到可运行的出图引擎，请修复安装或更新 CLI 配置后重试",
+        ErrorKind::PermissionDenied => "没有权限运行出图引擎，请检查执行权限后重试",
+        _ => "出图引擎未能运行，请检查安装是否完整并与当前系统匹配后重试",
+    };
+    // 作业状态会返回给界面与 Agent，不返回系统错误中的本机安装位置。
+    RenderError::Spawn(message.into())
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -275,4 +283,24 @@ fn brief(value: &Value) -> String {
         other => other.to_string(),
     };
     text.chars().take(600).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_diagnostics_choose_recovery_from_os_error_kind() {
+        for (kind, action) in [
+            (ErrorKind::NotFound, "修复安装或更新 CLI 配置"),
+            (ErrorKind::PermissionDenied, "检查执行权限"),
+            (ErrorKind::Other, "与当前系统匹配"),
+        ] {
+            let reason = spawn_failure(kind).to_string();
+            assert!(
+                reason.contains(action) && reason.contains("重试"),
+                "{reason}"
+            );
+        }
+    }
 }
