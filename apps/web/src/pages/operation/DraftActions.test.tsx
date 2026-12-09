@@ -28,7 +28,8 @@ it("已记名时先确认具体工作表，取消不发请求；仅明确撤回�
   const first = screen.getByRole("alertdialog", { name: "撤回本页草稿？" });
   expect(first).toHaveTextContent("A05");
   expect(first).toHaveTextContent("合成工序续页");
-  expect(first).toHaveTextContent("其他工作表和已确认内容不受影响");
+  expect(within(first).getByText("本页待确认草稿", { selector: "dd" })).toBeVisible();
+  expect(within(first).getByText("其他工作表、已确认内容", { selector: "dd" })).toBeVisible();
   fireEvent.click(within(first).getByRole("button", { name: "取消" }));
   expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   expect(fetch).not.toHaveBeenCalled();

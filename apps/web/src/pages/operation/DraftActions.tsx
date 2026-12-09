@@ -102,8 +102,13 @@ export function DraftActions({ projectId, pageId, operationCode, sheetName, comp
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>撤回本页草稿？</AlertDialogTitle>
-          <AlertDialogDescription className="wrap-anywhere">
-            工序 {operationCode} · 工作表「{sheetName}」的待确认草稿将被撤回。其他工作表和已确认内容不受影响。
+          <AlertDialogDescription asChild>
+            <dl className="grid w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-left">
+              <dt>工序</dt><dd className="font-mono text-foreground">{operationCode}</dd>
+              <dt>工作表</dt><dd className="wrap-anywhere text-foreground">{sheetName}</dd>
+              <dt>撤回</dt><dd>本页待确认草稿</dd>
+              <dt>保留</dt><dd>其他工作表、已确认内容</dd>
+            </dl>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <form onSubmit={(event) => void submitRevert(event)} className="flex flex-col gap-4">
