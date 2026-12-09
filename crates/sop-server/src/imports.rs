@@ -105,92 +105,101 @@ pub(crate) async fn start(
         Arc::clone(&state.imports),
     );
     let cancel = CancelToken::new();
-    let token = cancel.clone();
-    // 检查和登记作业在同一把存储锁内，同一项目不会同时起两件导入。
-    let (job, cache, fresh) = with_store(state, move |s| {
+    let (store, runtime) = (Arc::clone(&state.store), tokio::runtime::Handle::current());
+    // 检查、登记和启动作业都在同一把存储锁内：同一项目不会同时起两件导入；请求中途断开时
+    // 这一段照样做完，不会留下登记了却没人做的作业。
+    with_store(state, move |s| {
         s.check_import(&id, &names.each_ref().map(String::as_str))?;
-        let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(running) = jobs
+        let mut entries = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = entries
             .values()
             .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
         {
-            return Ok((running.job.clone(), s.solidcraft_cache(), false));
+            return Ok(running.job.clone());
         }
         let job = ImportJob {
-            id: format!("import-{}", jobs.len() + 1),
+            id: format!("import-{}", entries.len() + 1),
             project_id: id,
             state: ImportState::Running {
                 stage: "准备".into(),
             },
         };
-        jobs.insert(
+        entries.insert(
             job.id.clone(),
             ImportEntry {
                 job: job.clone(),
-                cancel: token,
+                cancel: cancel.clone(),
                 stamp,
             },
         );
-        Ok((job, s.solidcraft_cache(), true))
+        drop(entries);
+        let (cache, job_id) = (s.solidcraft_cache(), job.id.clone());
+        runtime.spawn_blocking(move || {
+            work(new, geometry, &cache, &store, &jobs, &job_id, &cancel, then)
+        });
+        Ok(job)
     })
-    .await?;
-    if !fresh {
-        return Ok(job);
-    }
-    let (store, jobs, job_id) = (
-        Arc::clone(&state.store),
-        Arc::clone(&state.imports),
-        job.id.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        let is_cancelled = || {
-            cancel.is_cancelled()
-                || matches!(
-                    jobs.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&job_id)
-                        .map(|e| &e.job.state),
-                    Some(ImportState::Cancelled)
-                )
-        };
-        let set_stage = |stage: &str| {
-            let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = jobs.get_mut(&job_id)
-                && matches!(entry.job.state, ImportState::Running { .. })
-            {
-                entry.job.state = ImportState::Running {
-                    stage: stage.into(),
-                };
-            }
-        };
-        let outcome = run(
-            new,
-            geometry,
-            &cache,
-            &store,
-            &jobs,
-            &job_id,
-            &cancel,
-            &is_cancelled,
-            &set_stage,
-        );
+    .await
+}
+
+/// 后台跑一件导入，结束时记下结果再调 `then`。
+#[allow(clippy::too_many_arguments)]
+fn work(
+    new: ImportInputs,
+    geometry: Geometry,
+    cache: &FsPath,
+    store: &Mutex<Store>,
+    jobs: &Jobs,
+    job_id: &str,
+    cancel: &CancelToken,
+    then: impl FnOnce(&Mutex<Store>, &Result<(), String>),
+) {
+    let is_cancelled = || {
+        cancel.is_cancelled()
+            || matches!(
+                jobs.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(job_id)
+                    .map(|e| &e.job.state),
+                Some(ImportState::Cancelled)
+            )
+    };
+    let set_stage = |stage: &str| {
+        let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = jobs.get_mut(job_id)
+            && matches!(entry.job.state, ImportState::Running { .. })
         {
-            let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = jobs.get_mut(&job_id)
-                && matches!(entry.job.state, ImportState::Running { .. })
-            {
-                entry.job.state = match &outcome {
-                    Ok(()) => ImportState::Done,
-                    Err(_) if cancel.is_cancelled() => ImportState::Cancelled,
-                    Err(reason) => ImportState::Failed {
-                        reason: reason.clone(),
-                    },
-                };
-            }
+            entry.job.state = ImportState::Running {
+                stage: stage.into(),
+            };
         }
-        then(&store, &outcome);
-    });
-    Ok(job)
+    };
+    let outcome = run(
+        new,
+        geometry,
+        cache,
+        store,
+        jobs,
+        job_id,
+        cancel,
+        &is_cancelled,
+        &set_stage,
+    );
+    {
+        let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = jobs.get_mut(job_id)
+            && matches!(entry.job.state, ImportState::Running { .. })
+        {
+            entry.job.state = match &outcome {
+                Ok(()) => ImportState::Done,
+                Err(_) if cancel.is_cancelled() => ImportState::Cancelled,
+                Err(reason) => ImportState::Failed {
+                    reason: reason.clone(),
+                },
+            };
+        }
+    }
+    then(store, &outcome);
 }
 
 /// 读装配、整理路线和 BOM、写进项目。读装配和认版式期间不占用存储。
