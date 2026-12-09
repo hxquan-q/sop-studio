@@ -143,6 +143,7 @@ pub(crate) fn safe_job_failure(message: &str) -> &str {
     let known = [
         Code::SourceUnavailable,
         Code::SourceChanged,
+        Code::SourceMismatch,
         Code::PageChanged,
         Code::SlotConflict,
         Code::EngineUnavailable,
@@ -766,6 +767,16 @@ mod tests {
         RenderJobState::Running {
             stage: WAITING.into(),
         }
+    }
+
+    #[test]
+    fn public_jobs_keep_exact_archive_recovery_guidance_only() {
+        let trusted = RenderFailureCode::SourceMismatch.reason();
+        assert_eq!(safe_job_failure(trusted), trusted);
+        assert_eq!(
+            safe_job_failure(&format!("{trusted}: /fixture/engine-detail")),
+            "后台出图未完成，请检查工序状态后重试",
+        );
     }
 
     #[test]
