@@ -1911,8 +1911,8 @@ mod tests {
 
     #[test]
     fn explode_moves_only_the_topmost_focus_once() -> TestResult {
-        // 上下级同时作为焦点件，以及同一路径出现两次。
-        let cases: [&[&[u64]]; 2] = [&[&FOCUS, &CHILD], &[&FOCUS, &FOCUS]];
+        // 上下级都是合法焦点，顺序不能决定移动哪个实例。
+        let cases: [&[&[u64]]; 2] = [&[&FOCUS, &CHILD], &[&CHILD, &FOCUS]];
         for focus in cases {
             let dir = tempfile::tempdir()?;
             let world = World::locked();
@@ -1926,7 +1926,46 @@ mod tests {
             assert!(world.restored(), "{focus:?}：移动和解锁都应撤回");
             assert!(!renderer.is_broken(), "{focus:?}");
             assert_eq!(view.view.anchors.len(), 2, "{focus:?}：两个标注都有锚点");
+            let ids: Vec<_> = view
+                .callouts
+                .iter()
+                .map(|callout| callout.id.clone())
+                .collect();
+            assert_eq!(
+                ids,
+                focus
+                    .iter()
+                    .map(|path| callout_id(&request.callout_prefix, path))
+                    .collect::<Vec<_>>()
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn explode_rejects_repeated_occurrence_before_calling_engine() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, child_first).renderer(dir.path());
+        for duplicate in ["1/2", " 01 / 002 "] {
+            let mut order = request(Some(AUTO), None);
+            order.focus.push(crate::FocusTarget {
+                occurrence: duplicate.into(),
+                label: None,
+            });
+            assert!(
+                matches!(order.check(), Err(RenderError::Invalid(reason)) if reason.contains("只需标注一次")),
+                "{duplicate}",
+            );
+            assert!(
+                matches!(renderer.render(&order), Err(RenderError::Invalid(reason)) if reason.contains("只需标注一次")),
+                "{duplicate}",
+            );
+        }
+        let world = see(&world);
+        assert!(world.calls.is_empty(), "{:?}", world.calls);
+        assert!(world.restored());
+        assert!(!renderer.is_broken());
         Ok(())
     }
 
