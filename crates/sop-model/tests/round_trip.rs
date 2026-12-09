@@ -346,6 +346,7 @@ fn review_history_round_trips() -> TestResult {
                 },
                 created_at: "2026-12-01T08:00:00+08:00".into(),
                 parent: None,
+                output_skipped: None,
             },
             Revision {
                 number: 2,
@@ -359,6 +360,7 @@ fn review_history_round_trips() -> TestResult {
                 },
                 created_at: "2026-12-02T08:00:00+08:00".into(),
                 parent: Some(1),
+                output_skipped: None,
             },
         ],
         diffs: vec![FileDiff {

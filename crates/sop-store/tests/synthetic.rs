@@ -1348,6 +1348,9 @@ fn schema_v4_store_drops_agent_turns() -> TestResult {
              PRIMARY KEY (project_id, id)
          );
          INSERT INTO agent_turns VALUES ('demo', 't1', 'OP2', '{}');
+         DROP INDEX projects_folder;
+         ALTER TABLE projects DROP COLUMN folder;
+         DROP TABLE folder_roles;
          UPDATE meta SET value = '4' WHERE key = 'schema';",
     )?;
     drop(db);
@@ -1363,7 +1366,7 @@ fn schema_v4_store_drops_agent_turns() -> TestResult {
     let schema: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get(0)
     })?;
-    assert_eq!(schema, "5");
+    assert_eq!(schema, "6");
     assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
     let (_cid, turn) = running_turn(&mut store)?;
     store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
@@ -1384,6 +1387,9 @@ fn schema_v3_store_gains_page_versions_and_chat_tables() -> TestResult {
          ALTER TABLE pages DROP COLUMN version;
          ALTER TABLE pages DROP COLUMN writer;
          ALTER TABLE pages DROP COLUMN writer_turn;
+         DROP INDEX projects_folder;
+         ALTER TABLE projects DROP COLUMN folder;
+         DROP TABLE folder_roles;
          UPDATE meta SET value = '3' WHERE key = 'schema';",
     )?;
     drop(db);

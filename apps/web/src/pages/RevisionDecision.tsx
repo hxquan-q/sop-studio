@@ -1,5 +1,9 @@
-import { Button, Dialog } from "@raystack/apsara";
 import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { confirmRevision, errorText, signRevision } from "../lib/api";
 import { signRoleLabels } from "../lib/labels";
 import type { Revision } from "../model/Revision";
@@ -43,26 +47,32 @@ export function RevisionDecision({ projectId, action, close, onSaved }: {
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
-      <Dialog.Content showCloseButton={false}>
-        <Dialog.Header>
-          <Dialog.Title>修订 {revision.number} · {isConfirmation ? "确认改动" : `${signRoleLabels[action.role]}署名`}</Dialog.Title>
-        </Dialog.Header>
-        <form onSubmit={submit}>
-          <Dialog.Body>
-            <fieldset className="flow-fields" disabled={busy}>
-              <label>{isConfirmation ? "确认人姓名" : "署名人姓名"}<input value={name} onChange={(event) => setName(event.target.value)} required /></label>
-              {isConfirmation && <label>确认说明（选填）<textarea value={note} onChange={(event) => setNote(event.target.value)} /></label>}
-              {error && <p className="flow-error" role="alert">{error}</p>}
-            </fieldset>
-          </Dialog.Body>
-          <Dialog.Footer>
+      <DialogContent showCloseButton={false} aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>修订 {revision.number} · {isConfirmation ? "确认改动" : `${signRoleLabels[action.role]}署名`}</DialogTitle>
+        </DialogHeader>
+        <form className="grid gap-4" onSubmit={submit}>
+          <FieldSet className="min-w-0 gap-3" disabled={busy}>
+            <Field>
+              <FieldLabel htmlFor="revision-decision-name">{isConfirmation ? "确认人姓名" : "署名人姓名"}</FieldLabel>
+              <Input id="revision-decision-name" value={name} onChange={(event) => setName(event.target.value)} required />
+            </Field>
+            {isConfirmation && (
+              <Field>
+                <FieldLabel htmlFor="revision-decision-note">确认说明（选填）</FieldLabel>
+                <Textarea id="revision-decision-note" value={note} onChange={(event) => setNote(event.target.value)} />
+              </Field>
+            )}
+            {error && <p className="text-destructive wrap-anywhere" role="alert">{error}</p>}
+          </FieldSet>
+          <DialogFooter>
             <Button type="submit" disabled={busy || !name.trim()}>
               {busy ? "正在提交…" : isConfirmation ? "确认此修订" : "确认署名"}
             </Button>
             <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
-          </Dialog.Footer>
+          </DialogFooter>
         </form>
-      </Dialog.Content>
+      </DialogContent>
     </Dialog>
   );
 }

@@ -1,151 +1,64 @@
-import { Button, Chat, EmptyState, IconButton, Input, Kbd, Spinner, type PromptInputActions } from "@raystack/apsara";
-import { ChevronDown, ChevronRight, FileCheck2, FileText, FolderKanban, FolderOpen, Layers, LayoutGrid, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plug, Plus, Search, Settings, Sparkles, SquarePen, Trash2, Unplug, X } from "lucide-react";
+import { ArrowRight, FolderKanban, FolderOpen, Layers, PanelRight, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ApiError, errorText } from "../lib/api";
-import { createConversation, deleteConversation, getChatSettings, listConversations, onChatSettings, sendMessage, stopTurn, updateConversation } from "../lib/chat";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Kbd } from "@/components/ui/kbd";
+import {
+  MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerProvider, MessageScrollerViewport,
+} from "@/components/ui/message-scroller";
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
+import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { errorText } from "../lib/api";
+import { createConversation, deleteConversation, listConversations, sendMessage, stopTurn, updateConversation } from "../lib/chat";
 import { navigate } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
-import type { ChatSettings } from "../model/ChatSettings";
 import type { Conversation } from "../model/Conversation";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
-import "./chat.css";
-import { Composer, usableModels } from "./Composer";
-import { relativeTime, type Workspace } from "./labels";
+import { Composer } from "./Composer";
+import { groupByProject, History } from "./History";
+import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
+import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
 const CONVERSATION_KEY = "sop-studio.conversation";
-const RAIL_OPEN_KEY = "sop-studio.rail-open";
-const EXTRACT_STARTER = "把成品 SOP 抽取为公司模板";
-const STARTERS = [
-  "从 STEP、BOM 和工艺路线新建项目",
-  "起草工序分料、正文与白模细节配图",
-  "生成新修订并执行独立复审",
-  EXTRACT_STARTER,
-];
+const EXTRACT_STARTER = "从成品 SOP 抽取版式";
+const BLANK_STARTERS = ["用 STEP、BOM 和工艺路线建项目", EXTRACT_STARTER];
+const PROJECT_STARTERS = ["起草工序分料、正文与白模细节配图", "生成新修订并执行独立复审", EXTRACT_STARTER];
 
-type SettingsState =
-  | { status: "loading" }
-  | { status: "off" }
-  | { status: "error"; error: string }
-  | { status: "ready"; settings: ChatSettings };
-
-/** 对话设置。设置页改了直接换上；回到窗口或换页时重读，不再显示读取中。 */
-function useChatSettings(): SettingsState {
-  const [state, setState] = useState<SettingsState>({ status: "loading" });
-  useEffect(() => {
-    let abort = new AbortController();
-    const unsubscribe = onChatSettings((settings) => {
-      abort.abort();
-      setState({ status: "ready", settings });
-    });
-    const load = () => {
-      abort.abort();
-      abort = new AbortController();
-      const { signal } = abort;
-      getChatSettings(signal).then(
-        (settings) => {
-          if (!signal.aborted) setState({ status: "ready", settings });
-        },
-        (e: unknown) => {
-          if (signal.aborted) return;
-          setState(e instanceof ApiError && e.status === 503 ? { status: "off" } : { status: "error", error: errorText(e) });
-        },
-      );
-    };
-    load();
-    window.addEventListener("focus", load);
-    window.addEventListener("hashchange", load);
-    return () => {
-      abort.abort();
-      unsubscribe();
-      window.removeEventListener("focus", load);
-      window.removeEventListener("hashchange", load);
-    };
-  }, []);
-  return state;
-}
-
-/** 新对话用的模型：设置里的默认模型能用就用它，否则用第一个能用的。 */
-function defaultModel(settings: ChatSettings | undefined): ModelRef | undefined {
-  const providers = usableModels(settings);
-  const preferred = settings?.defaultModel;
-  if (preferred && providers.some((p) => p.id === preferred.providerId)) return preferred;
-  const first = providers[0];
-  const spec = first?.models[0];
-  return first && spec ? { providerId: first.id, model: spec.id } : undefined;
-}
-
-type Group = { id: string; name: string; items: Conversation[] };
-
-/** 按项目分组，未归项目的放最后。 */
-function groupByProject(list: readonly Conversation[], names: ReadonlyMap<string, string>): Group[] {
-  const groups = new Map<string, Conversation[]>();
-  for (const c of list) {
-    const key = c.projectId ?? "";
-    groups.set(key, [...(groups.get(key) ?? []), c]);
-  }
-  return [...groups]
-    .map(([id, items]) => ({ id, name: id ? names.get(id) ?? id : "未归项目", items }))
-    .sort((a, b) => Number(!a.id) - Number(!b.id));
-}
-
-/** Agent Desktop 主工作台：左侧项目工作区与对话导航 + 中央对话主页/线程。 */
+/** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
-  ws,
-  focus,
-  currentOperation,
-  projects,
-  currentProjectId,
-  onSelectProject,
-  onNewProject,
-  onOpenProject,
-  onOpenCanvasView,
-  onSelectOperation,
-  canvasOpen,
-  onToggleCanvas,
-  onSettings,
-  settingsActive,
+  ws, focus, currentOperation, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
 }: {
   ws?: Workspace;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
   currentOperation?: string;
-  projects?: readonly { id: string; name: string }[];
-  currentProjectId?: string;
-  onSelectProject?: (projectId: string) => void;
-  onNewProject?: () => void;
+  settings: SettingsState;
+  projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   onOpenCanvasView?: (view: "project" | "operation" | "review") => void;
-  onSelectOperation?: (operationId: string) => void;
   canvasOpen: boolean;
   onToggleCanvas: () => void;
-  onSettings: () => void;
-  settingsActive: boolean;
 }) {
-  const settings = useChatSettings();
   const ready = settings.status === "ready" ? settings.settings : undefined;
+  const { open: sidebarOpen, isMobile } = useSidebar();
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
-  const [railOpen, setRailOpen] = useState(() => localStorage.getItem(RAIL_OPEN_KEY) !== "0");
-  const [opsOpen, setOpsOpen] = useState(false);
-  const { view, state, error, reload } = useConversation(cid);
+  const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState("");
   const [actionError, setActionError] = useState("");
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
-  const actions = useRef<PromptInputActions | null>(null);
+  const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
   const creating = useRef<Promise<string> | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
   const sessionRef = useRef(0);
-
-  useEffect(() => {
-    localStorage.setItem(RAIL_OPEN_KEY, railOpen ? "1" : "0");
-  }, [railOpen]);
 
   useEffect(() => {
     if (cid) localStorage.setItem(CONVERSATION_KEY, cid);
@@ -196,9 +109,14 @@ export function ChatPanel({
 
   const newChat = useCallback(() => open(undefined), [open]);
 
+  // 记着的对话已不在这个存储里，按没有对话处理。
+  useEffect(() => {
+    if (missing) newChat();
+  }, [missing, newChat]);
+
   // 换对话后输入框是新建的，等它挂上再聚焦。
   useEffect(() => {
-    if (session) actions.current?.focus();
+    if (session) input.current?.focus();
   }, [session]);
 
   useEffect(() => {
@@ -251,297 +169,178 @@ export function ChatPanel({
     if (cid) void run(() => updateConversation(cid, { model: next }));
   }
 
-  const names = new Map((projects ?? []).map((p) => [p.id, p.name]));
-  if (ws) names.set(ws.projectId, ws.project.name);
-  const groups = groupByProject(conversations.list, names);
+  const groups = groupByProject(conversations.list, projectNames);
 
   const ctx: ThreadContext = {
     ws, cid, state, turns: view?.turns ?? [], currentOperation, run,
     resend: (message) => void send(message, false),
-    editPlan: () => actions.current?.focus(),
+    editPlan: () => input.current?.focus(),
   };
 
   const owner = view?.conversation.projectId;
   const alert = (
     <>
       {owner && owner !== ws?.projectId && (
-        <div className="chat-banner" role="status">
-          <FolderOpen size={14} strokeWidth={2} />
-          <span>{`这段对话属于项目「${names.get(owner) ?? owner}」`}</span>
-          {onOpenProject && (
-            <Button size="small" variant="outline" color="neutral" onClick={() => onOpenProject(owner)}>打开</Button>
-          )}
+        <div role="status" className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
+          <FolderOpen className="size-4 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">{`这段对话属于项目「${projectNames.get(owner) ?? owner}」`}</span>
+          {onOpenProject && <Button size="sm" variant="outline" onClick={() => onOpenProject(owner)}>打开</Button>}
         </div>
       )}
       {actionError && (
-        <p className="chat-alert" role="alert">
-          <span>{actionError}</span>
-          <button type="button" aria-label="关闭提示" onClick={() => setActionError("")}><X size={12} strokeWidth={2} /></button>
+        <p role="alert" className="flex items-start gap-2 rounded-lg bg-destructive-soft px-3 py-2 text-sm text-destructive">
+          <span className="min-w-0 flex-1 break-all">{actionError}</span>
+          <Button size="icon-xs" variant="ghost" aria-label="关闭提示" className="text-destructive hover:text-destructive"
+            onClick={() => setActionError("")}>
+            <X />
+          </Button>
         </p>
       )}
     </>
   );
 
   let body: ReactNode;
-  if (settings.status === "loading" || (cid && !view && !error)) {
-    body = <div className="chat-empty"><Spinner size={3} aria-label="读取中" /></div>;
+  if (settings.status === "loading" || missing || (cid && !view && !error)) {
+    body = <Centered><Spinner aria-label="读取中" className="size-5 text-muted-foreground" /></Centered>;
   } else if (settings.status === "off") {
-    body = (
-      <div className="chat-empty">
-        <EmptyState icon={<Unplug size={20} strokeWidth={2} />} heading="对话没有启用" />
-      </div>
-    );
+    body = <Notice icon={<Unplug />} title="对话没有启用" />;
   } else if (settings.status === "error") {
-    body = (
-      <div className="chat-empty">
-        <EmptyState icon={<Unplug size={20} strokeWidth={2} />} heading="读不到对话设置" subHeading={settings.error} />
-      </div>
-    );
+    body = <Notice icon={<Unplug />} title="读不到对话设置" description={settings.error} />;
   } else if (error) {
     body = (
-      <div className="chat-empty">
-        <EmptyState icon={<Unplug size={20} strokeWidth={2} />} heading="读不到这段对话" subHeading={error}
-          primaryAction={<Button size="small" onClick={reload}>重试</Button>}
-          secondaryAction={<Button size="small" variant="outline" color="neutral" onClick={newChat}>新对话</Button>} />
-      </div>
+      <Notice icon={<Unplug />} title="读不到这段对话" description={error}>
+        <div className="flex gap-2">
+          <Button size="sm" onClick={reload}>重试</Button>
+          <Button size="sm" variant="outline" onClick={newChat}>新对话</Button>
+        </div>
+      </Notice>
     );
   } else if (!state.items.length && !usable) {
     body = (
-      <div className="chat-empty">
-        <EmptyState icon={<Plug size={20} strokeWidth={2} />} heading="先添加模型服务"
-          primaryAction={<Button size="small" onClick={() => navigate({ page: "settings" })}>去设置</Button>} />
-      </div>
+      <Notice icon={<Plug />} title="先添加模型服务">
+        <Button size="sm" onClick={() => navigate({ page: "settings" })}>去设置</Button>
+      </Notice>
     );
   } else if (!state.items.length) {
     body = (
-      <div className="chat-new">
-        <div className="chat-hero">
-          <div className="chat-hero-mark"><Sparkles size={20} strokeWidth={2} /></div>
-          <h2>SOP Studio</h2>
-          {ws && (
-            <button type="button" className="chat-hero-project" onClick={() => onOpenCanvasView?.("project")}>
-              <FolderKanban size={13} strokeWidth={2} />
-              <span>{ws.project.name}</span>
-              <code>{ws.projectId}</code>
-              <ChevronRight size={13} strokeWidth={2} />
-            </button>
-          )}
+      <Centered>
+        <div className="flex w-full max-w-xl flex-col gap-6 px-4">
+          <div className="flex flex-col items-center gap-3">
+            <span className="flex size-10 items-center justify-center rounded-xl bg-primary-soft text-primary">
+              <Layers className="size-5" />
+            </span>
+            <h2 className="text-base font-semibold">SOP Studio</h2>
+            {ws && (
+              <Button size="sm" variant="outline" className="max-w-full" onClick={() => onOpenCanvasView?.("project")}>
+                <FolderKanban />
+                <span className="truncate">{ws.project.name}</span>
+                <code className="font-mono text-xs text-muted-foreground">{ws.project.model}</code>
+              </Button>
+            )}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(ws ? PROJECT_STARTERS : BLANK_STARTERS).map((text) => (
+              <button type="button" key={text} onClick={() => {
+                if (text === EXTRACT_STARTER) {
+                  pick.current?.();
+                  return;
+                }
+                setDraft(text);
+                input.current?.focus();
+              }}
+                className="group/starter flex items-center gap-2 rounded-lg border bg-card px-3 py-2.5 text-left text-sm transition-colors outline-none hover:border-primary/40 hover:bg-primary-soft/50 focus-visible:ring-3 focus-visible:ring-ring/50 sm:[&:last-child:nth-child(odd)]:col-span-2">
+                <span className="min-w-0 flex-1">{text}</span>
+                <ArrowRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/starter:translate-x-0.5" />
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="chat-starters">
-          {STARTERS.map((text) => (
-            <button type="button" className="chat-starter" key={text} onClick={() => {
-              if (text === EXTRACT_STARTER) {
-                pick.current?.();
-                return;
-              }
-              setDraft(text);
-              actions.current?.focus();
-            }}>
-              <span>{text}</span>
-              <ChevronRight size={14} strokeWidth={2} className="chat-chev" />
-            </button>
-          ))}
-        </div>
-      </div>
+      </Centered>
     );
   } else {
-    body = <Thread ctx={ctx} />;
+    body = (
+      <MessageScrollerProvider autoScroll>
+        <MessageScroller className="min-h-0 flex-1">
+          <MessageScrollerViewport aria-label="对话记录">
+            <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-5 px-4 pt-6 pb-10">
+              <Thread ctx={ctx} />
+            </MessageScrollerContent>
+          </MessageScrollerViewport>
+          <MessageScrollerButton aria-label="滚到最新" />
+        </MessageScroller>
+      </MessageScrollerProvider>
+    );
   }
 
-  const activeModelLabel = model?.model?.split("/").pop() ?? (usable ? "已就绪" : "未配置模型");
-
   return (
-    <div className="harness-primary">
-      {railOpen && (
-        <aside className="harness-rail" aria-label="导航">
-          <div className="rail-brand">
-            <div className="rail-brand-title">
-              <Layers size={16} strokeWidth={2.2} />
-              <span>SOP Studio</span>
-            </div>
-            <IconButton size={2} aria-label="收起侧栏" onClick={() => setRailOpen(false)}>
-              <PanelLeftClose size={15} strokeWidth={2} />
-            </IconButton>
-          </div>
-          <div className="rail-new-chat">
-            <Button size="small" variant="outline" color="neutral" className="rail-new-btn"
-              leadingIcon={<SquarePen size={14} strokeWidth={2} />} trailingIcon={<Kbd>Ctrl N</Kbd>}
-              onClick={newChat}>新任务</Button>
-          </div>
-          <div className="rail-scroll">
-            <section className="rail-section" aria-label="项目工作区">
-              <div className="rail-section-head">
-                <h3>项目</h3>
-                {onNewProject && (
-                  <IconButton size={2} aria-label="新建项目" onClick={onNewProject}>
-                    <Plus size={14} strokeWidth={2} />
-                  </IconButton>
-                )}
-              </div>
-              {projects && projects.length > 0 ? (
-                <ul className="rail-projects">
-                  {projects.map((proj) => {
-                    const isActive = proj.id === (currentProjectId ?? ws?.projectId);
-                    return (
-                      <li key={proj.id} className={isActive ? "rail-proj-item is-active" : "rail-proj-item"}>
-                        <button type="button" className="rail-proj-btn" onClick={() => onSelectProject?.(proj.id)}>
-                          <FolderKanban size={14} strokeWidth={1.9} className="rail-proj-icon" />
-                          <span className="rail-proj-name">{proj.name}</span>
-                          <code className="rail-proj-id">{proj.id}</code>
-                        </button>
-                        {isActive && ws && (
-                          <div className="rail-proj-links">
-                            <button type="button" className="rail-chip" onClick={() => onOpenCanvasView?.("project")}>
-                              <LayoutGrid size={12} strokeWidth={2} />总览
-                            </button>
-                            <button type="button" className={opsOpen ? "rail-chip is-open" : "rail-chip"} onClick={() => setOpsOpen((v) => !v)}>
-                              {opsOpen ? <ChevronDown size={12} strokeWidth={2} /> : <ChevronRight size={12} strokeWidth={2} />}
-                              工序 {ws.project.route.length}
-                            </button>
-                            <button type="button" className="rail-chip" onClick={() => onOpenCanvasView?.("review")}>
-                              <FileCheck2 size={12} strokeWidth={2} />签审
-                            </button>
-                          </div>
-                        )}
-                        {isActive && ws && opsOpen && ws.project.route.length > 0 && (
-                          <ul className="rail-ops-list">
-                            {ws.project.route.map((op) => {
-                              const page = ws.pages.find((p) => p.operationId === op.id);
-                              const hasContent = Boolean(page && (page.panels.length > 0 || page.materials.length > 0));
-                              const active = currentOperation === op.id;
-                              return (
-                                <li key={op.id}>
-                                  <button type="button" className={active ? "rail-op is-current" : "rail-op"}
-                                    aria-current={active ? "true" : undefined}
-                                    onClick={() => onSelectOperation?.(op.id)}>
-                                    <FileText size={12} strokeWidth={1.8} className="rail-op-icon" />
-                                    <code className="rail-op-code">{op.code}</code>
-                                    <span className="rail-op-name">{op.name}</span>
-                                    {hasContent && <span className="rail-op-dot" aria-hidden="true" />}
-                                  </button>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <button type="button" className="rail-empty-proj" onClick={onNewProject}>
-                  <Plus size={13} strokeWidth={2} />新建项目
-                </button>
-              )}
-            </section>
-            {enabled && (
-              <Threads
-                groups={groups}
-                error={conversations.error}
-                current={cid}
-                onOpen={open}
-                onDelete={(id) => {
-                  void deleteConversation(id).then(() => {
-                    if (id === cid) newChat();
-                    setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
-                  }).catch((e: unknown) => setActionError(errorText(e)));
-                }}
-              />
-            )}
-          </div>
-          <div className="rail-footer">
-            <button type="button" className={settingsActive ? "rail-model-btn is-active" : "rail-model-btn"} onClick={onSettings}>
-              <span className={usable ? "rail-model-dot is-ok" : "rail-model-dot"} aria-hidden="true" />
-              <span className="rail-model-name">{activeModelLabel}</span>
-              <Settings size={14} strokeWidth={2} className="rail-model-gear" />
-            </button>
-          </div>
-        </aside>
-      )}
-      <section className="harness-stage" aria-label="对话">
-        <header className="stage-header">
-          <div className="stage-header-left">
-            {!railOpen && (
-              <IconButton size={3} aria-label="展开侧栏" onClick={() => setRailOpen(true)}>
-                <PanelLeftOpen size={16} strokeWidth={2} />
-              </IconButton>
-            )}
-            <h1 className="stage-title">{cid ? view?.conversation.title ?? "对话" : "新对话"}</h1>
-            {state.running && <span className="stage-live-dot" aria-label="运行中" />}
-          </div>
-          <div className="stage-header-right">
-            {!railOpen && (
-              <IconButton size={3} aria-label="新对话" onClick={newChat}>
-                <SquarePen size={15} strokeWidth={2} />
-              </IconButton>
-            )}
-            <Button size="small" variant={canvasOpen ? "outline" : "ghost"} color="neutral"
-              leadingIcon={canvasOpen ? <PanelRightClose size={14} strokeWidth={2} /> : <PanelRightOpen size={14} strokeWidth={2} />}
-              trailingIcon={<Kbd>Ctrl L</Kbd>}
-              onClick={onToggleCanvas}>画布</Button>
-          </div>
-        </header>
-        <div className="stage-chat">
-          <Chat>
-            <Chat.Messages aria-label="对话记录">{body}</Chat.Messages>
-            {enabled && (
-              <Chat.Composer>
-                <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
-                  focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-                  running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} actionsRef={actions} pickRef={pick}
-                  ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
-                  ensureConversation={ensure} onSend={send} onStop={() => {
-                    if (cid) void run(() => stopTurn(cid));
-                  }} run={run} />
-              </Chat.Composer>
-            )}
-          </Chat>
+    <section aria-label="对话" className="flex h-full w-full min-w-0 flex-col bg-background">
+      <header className="flex h-12 shrink-0 items-center gap-1 border-b px-3">
+        {(!sidebarOpen || isMobile) && <SidebarTrigger aria-label="展开侧栏" className="text-muted-foreground" />}
+        <h1 className="min-w-0 truncate px-1 text-sm font-medium">{cid ? view?.conversation.title ?? "对话" : "新对话"}</h1>
+        {state.running && <span aria-label="运行中" role="img" className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />}
+        <div className="ml-auto flex items-center gap-0.5">
+          {enabled && (
+            <History groups={groups} error={conversations.error} current={cid} onOpen={open}
+              onDelete={(id) => {
+                void deleteConversation(id).then(() => {
+                  if (id === cid) newChat();
+                  setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
+                }).catch((e: unknown) => setActionError(errorText(e)));
+              }} />
+          )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="icon-sm" variant="ghost" aria-label="新对话" onClick={newChat}><SquarePen /></Button>
+            </TooltipTrigger>
+            <TooltipContent>新对话 <Kbd>Ctrl N</Kbd></TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="icon-sm" variant={canvasOpen ? "secondary" : "ghost"} aria-label="画布" aria-pressed={canvasOpen}
+                onClick={onToggleCanvas}>
+                <PanelRight />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>画布 <Kbd>Ctrl L</Kbd></TooltipContent>
+          </Tooltip>
         </div>
-      </section>
-    </div>
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col">{body}</div>
+      {enabled && (
+        <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
+          <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
+            focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
+            running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
+            ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
+            ensureConversation={ensure} onSend={send} onStop={() => {
+              if (cid) void run(() => stopTurn(cid));
+            }} run={run} />
+        </div>
+      )}
+    </section>
   );
 }
 
-/** 左侧对话列表。 */
-function Threads({ groups, error, current, onOpen, onDelete }: {
-  groups: Group[];
-  error: string;
-  current?: string;
-  onOpen: (cid: string) => void;
-  onDelete: (cid: string) => void;
+function Centered({ children }: { children: ReactNode }) {
+  return <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto py-8">{children}</div>;
+}
+
+function Notice({ icon, title, description, children }: {
+  icon: ReactNode;
+  title: string;
+  description?: string;
+  children?: ReactNode;
 }) {
-  const [query, setQuery] = useState("");
-  const q = query.trim().toLowerCase();
-  const shown = groups
-    .map((g) => ({ ...g, items: g.items.filter((c) => !q || c.title.toLowerCase().includes(q)) }))
-    .filter((g) => g.items.length > 0);
   return (
-    <nav className="chat-threads" aria-label="对话列表">
-      <div className="chat-threads-search">
-        <Input size="small" placeholder="搜索对话" leadingIcon={<Search size={12} strokeWidth={2} />} aria-label="搜索对话"
-          value={query} onChange={(e) => setQuery(e.currentTarget.value)} />
-      </div>
-      {error && <p className="chat-threads-error" role="alert">{error}</p>}
-      {shown.map((group) => (
-        <section className="chat-threads-group" key={group.id}>
-          <h3>{group.name}</h3>
-          <ul>
-            {group.items.map((c) => (
-              <li key={c.id} className="chat-thread-row">
-                <button type="button" className={c.id === current ? "is-current" : undefined}
-                  aria-current={c.id === current ? "true" : undefined} onClick={() => onOpen(c.id)}>
-                  <span className="chat-threads-title">{c.title}</span>
-                  <span className="chat-threads-when">{relativeTime(c.updatedAt)}</span>
-                </button>
-                <button type="button" className="chat-thread-del" aria-label={`删除对话 ${c.title}`}
-                  onClick={(e) => { e.stopPropagation(); onDelete(c.id); }}>
-                  <Trash2 size={12} strokeWidth={2} />
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))}
-    </nav>
+    <Centered>
+      <Empty className="border-0">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">{icon}</EmptyMedia>
+          <EmptyTitle>{title}</EmptyTitle>
+          {description && <EmptyDescription className="break-all">{description}</EmptyDescription>}
+        </EmptyHeader>
+        {children && <EmptyContent>{children}</EmptyContent>}
+      </Empty>
+    </Centered>
   );
 }

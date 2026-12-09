@@ -1,33 +1,37 @@
-import { Badge } from "@raystack/apsara";
 import { CircleCheck, CircleDashed, CircleDot, CircleQuestionMark, MessageSquare, OctagonX, type LucideIcon } from "lucide-react";
-import type { ComponentProps } from "react";
+import { Badge } from "@/components/ui/badge";
 import type { SignGate } from "../model/SignGate";
 import type { Verdict } from "../model/Verdict";
 import { signGateLabels, verdictLabels } from "../lib/labels";
 
-type BadgeVariant = NonNullable<ComponentProps<typeof Badge>["variant"]>;
-type Look = { variant: BadgeVariant; icon: LucideIcon };
+type Look = { tone: string; icon: LucideIcon };
+
+const success = "bg-success-soft text-success";
+const waiting = "bg-warning-soft text-warning";
+const blocking = "bg-destructive-soft text-destructive";
+const neutral = "bg-muted text-muted-foreground";
 
 const verdictLooks: Record<Verdict, Look> = {
-  pass: { variant: "success", icon: CircleCheck },
-  draft: { variant: "neutral", icon: CircleDashed },
-  blocked: { variant: "danger", icon: OctagonX },
-  needsReview: { variant: "warning", icon: CircleQuestionMark },
+  pass: { tone: success, icon: CircleCheck },
+  draft: { tone: waiting, icon: CircleDashed },
+  blocked: { tone: blocking, icon: OctagonX },
+  needsReview: { tone: waiting, icon: CircleQuestionMark },
 };
 
 const gateLooks: Record<SignGate, Look> = {
-  ready: { variant: "success", icon: CircleCheck },
-  needsConfirmation: { variant: "warning", icon: CircleQuestionMark },
-  draft: { variant: "neutral", icon: CircleDashed },
-  blocked: { variant: "danger", icon: OctagonX },
-  unaudited: { variant: "neutral", icon: CircleDot },
-  openComments: { variant: "warning", icon: MessageSquare },
+  ready: { tone: success, icon: CircleCheck },
+  needsConfirmation: { tone: waiting, icon: CircleQuestionMark },
+  draft: { tone: waiting, icon: CircleDashed },
+  blocked: { tone: blocking, icon: OctagonX },
+  unaudited: { tone: neutral, icon: CircleDot },
+  openComments: { tone: waiting, icon: MessageSquare },
 };
 
 function LookBadge({ look, label }: { look: Look; label: string }) {
   const Icon = look.icon;
   return (
-    <Badge variant={look.variant} size="small" icon={<Icon size={12} strokeWidth={2.2} />}>
+    <Badge variant="outline" className={look.tone}>
+      <Icon data-icon="inline-start" />
       {label}
     </Badge>
   );

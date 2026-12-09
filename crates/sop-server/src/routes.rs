@@ -8,24 +8,24 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sop_model::{
     CompanyLibrary, Confirmation, Page, Project, Proposal, ReviewState, Revision, Signature,
 };
-use sop_store::{ImportReport, ProposalDraft, RecipeUpdate, Store};
+use sop_store::{FolderCache, ImportReport, ProposalDraft, RecipeUpdate, Store};
 
 use crate::api::{ConfirmRequest, DecisionRequest, ImportRequest, SignRequest};
 use crate::assets::{WebAssets, XLSX, mime_for};
 use crate::error::ApiError;
 use crate::runtime::{self, ChatConfig};
-use crate::{chat_api, comments, imports, layouts, mcp, renders};
+use crate::{chat_api, comments, folders, imports, layouts, mcp, renders};
 
 /// 上传工作簿的大小上限。受控 SOP 带配图，整书在十余 MB。
 const UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
-/// 新建项目的整机 STEP 可达数百 MB。
-pub(crate) const NEW_PROJECT_LIMIT: usize = 1024 * 1024 * 1024;
+/// 放进项目文件夹或对话附件的原件上传上限：整机 STEP 可达数百 MB。
+pub(crate) const SOURCE_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// 路由共享的状态。存储是单机 SQLite，同一时刻只让一个请求使用。
 #[derive(Clone)]
@@ -34,6 +34,8 @@ pub struct AppState {
     assets: Option<Arc<dyn WebAssets>>,
     pub(crate) solidcraft: Option<PathBuf>,
     pub(crate) imports: imports::Jobs,
+    /// 项目文件夹里各文件的识别结果。
+    pub(crate) folders: Arc<FolderCache>,
     pub(crate) renders: renders::Jobs,
     pub(crate) render_session: renders::SessionSlot,
     pub(crate) seats: mcp::Seats,
@@ -60,7 +62,7 @@ where
 }
 
 /// 组装全部路由。`assets` 为空时只提供 `/api`；`solidcraft`（SolidCraft 命令行程序）
-/// 为空时新建项目只收实例清单，不收 STEP。其余功能不受影响。
+/// 为空时文件夹项目只能从实例清单导入，不读 STEP。其余功能不受影响。
 pub fn router(
     store: Store,
     assets: Option<Arc<dyn WebAssets>>,
@@ -82,6 +84,7 @@ impl AppState {
             assets,
             solidcraft,
             imports: imports::Jobs::default(),
+            folders: Arc::default(),
             renders: renders::Jobs::default(),
             render_session: renders::SessionSlot::default(),
             seats: mcp::Seats::default(),
@@ -100,10 +103,6 @@ impl AppState {
         let state = self.clone();
         let api = Router::new()
             .route("/library", get(library))
-            .route(
-                "/library/import",
-                post(imports::import_library).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
-            )
             .route(
                 "/library/recognize",
                 post(layouts::recognize).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
@@ -129,13 +128,17 @@ impl AppState {
             )
             .route("/import", post(import))
             .route("/projects", get(projects))
-            .route(
-                "/projects/new",
-                post(imports::new_project).layer(DefaultBodyLimit::max(NEW_PROJECT_LIMIT)),
-            )
             .route("/imports", get(imports::jobs))
             .route("/imports/{id}", get(imports::job).delete(imports::cancel))
-            .route("/projects/{id}", get(project))
+            .route("/folders/open", post(folders::open))
+            .route("/projects/{id}", get(project).patch(folders::update))
+            .route("/projects/{id}/folder", get(folders::folder))
+            .route(
+                "/projects/{id}/folder/files",
+                post(folders::upload).layer(DefaultBodyLimit::max(SOURCE_LIMIT)),
+            )
+            .route("/projects/{id}/folder/roles", put(folders::roles))
+            .route("/projects/{id}/folder/import", post(folders::import))
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/pages", get(pages))
             .route("/projects/{id}/pages/{page}", get(page))

@@ -287,13 +287,12 @@ impl Store {
 
     /// 修订、差异、复审、确认和署名的全部记录。
     pub fn review(&self, id: &str) -> Result<ReviewHistory> {
-        let project = self.project(id)?;
+        self.project(id)?;
         let subject = self
             .pages(id)?
             .first()
-            .map(|p| p.document.number.clone())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or(project.id);
+            .map(|p| p.document.number.trim().to_owned())
+            .unwrap_or_default();
         let diffs: Vec<FileDiff> = self.bodies(
             "SELECT body FROM diffs WHERE project_id = ?1 ORDER BY to_rev",
             id,
@@ -341,11 +340,26 @@ pub(crate) fn save_library(db: &Connection, library: &CompanyLibrary) -> Result<
 
 pub(crate) fn save_project(db: &Connection, project: &Project) -> Result<()> {
     db.execute(
-        "INSERT INTO projects (id, body, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
-        params![project.id, to_json(project)?, now()?],
+        "INSERT INTO projects (id, body, updated_at, folder) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at,
+             folder = excluded.folder",
+        params![
+            project.id,
+            to_json(project)?,
+            now()?,
+            project.folder.as_deref().map(folder_key)
+        ],
     )?;
     Ok(())
+}
+
+/// 比较项目文件夹用的键：Windows 的路径不分大小写。
+pub(crate) fn folder_key(folder: &str) -> String {
+    if cfg!(windows) {
+        folder.to_lowercase()
+    } else {
+        folder.to_owned()
+    }
 }
 
 /// 整体换掉项目的工序页。留下的页版本加一，新列表里没有的页删掉。

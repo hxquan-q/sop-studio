@@ -1,6 +1,11 @@
-import { Button, IconButton } from "@raystack/apsara";
 import { Plus, Trash2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../../lib/api";
 import { formatQuantity, operationKindLabels, sourceKindLabels } from "../../lib/labels";
 import type { IngestRecord } from "../../model/IngestRecord";
@@ -12,19 +17,36 @@ import type { RecipeMaterial } from "../../model/RecipeMaterial";
 import type { RecipeUpdate } from "../../model/RecipeUpdate";
 import type { Source } from "../../model/Source";
 import type { SourceKind } from "../../model/SourceKind";
+import { alertClass, selectClass } from "./form";
 import { protectionNeedsDecision } from "./protection";
 
 type MaterialRow = { id: number; kind: RecipeMaterial["kind"]; reference: string; name?: string; amount?: Quantity; source?: Source };
 type ParameterRow = { id: number; name?: string; value?: string; unit?: string; sources?: Source[]; inheritedFrom?: string };
 
 function SourceField({ name, source }: { name: string; source?: Source }) {
-  return <div className="recipe-source">
-    <label>证据类型<select name={name + "-type"} required defaultValue={source?.kind ?? ""}>
-      <option value="">选择类型</option>
-      {Object.entries(sourceKindLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-    </select></label>
-    <label>出处<input name={name} defaultValue={source?.reference} required /></label>
+  const id = useId();
+  return <div className="grid grid-cols-2 gap-3">
+    <Field>
+      <FieldLabel htmlFor={`${id}-type`}>证据类型</FieldLabel>
+      <select id={`${id}-type`} className={selectClass} name={name + "-type"} required defaultValue={source?.kind ?? ""}>
+        <option value="">选择类型</option>
+        {Object.entries(sourceKindLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
+    </Field>
+    <Field>
+      <FieldLabel htmlFor={`${id}-reference`}>出处</FieldLabel>
+      <Input id={`${id}-reference`} name={name} defaultValue={source?.reference} required />
+    </Field>
   </div>;
+}
+
+function RemoveButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return <Tooltip>
+    <TooltipTrigger asChild>
+      <Button type="button" variant="ghost" size="icon-sm" aria-label={label} onClick={onClick}><Trash2 /></Button>
+    </TooltipTrigger>
+    <TooltipContent>{label}</TooltipContent>
+  </Tooltip>;
 }
 
 export function RecipeEditor({ page, operation, route, ingest, locked, save, close }: {
@@ -36,6 +58,7 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
   save: (recipe: RecipeUpdate) => Promise<void>;
   close: () => void;
 }) {
+  const fieldId = useId();
   const prior = route.slice(0, route.findIndex((item) => item.id === operation.id));
   const lastDecision = page.overrides.findLast((entry) => entry.field.kind === "operation" && entry.basis.kind === "engineer");
   const awaitingKind = !lastDecision && ingest.findings.some((finding) => finding.id === `operation:${operation.code}:kind`);
@@ -100,81 +123,122 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
     }
   }
 
-  return <form className="recipe-form" onSubmit={submit}>
-    <h2>工序配方</h2>
-    <fieldset className="flow-fields" disabled={locked}>
-      <legend>作业要求</legend>
-      <label>工序类别<select name="kind" required defaultValue={awaitingKind ? "" : operation.kind}>
-        <option value="">待确认</option>
-        {Object.entries(operationKindLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-      </select></label>
-      <div className="flow-grid">
-        {(["hsf", "esd"] as const).map((flag) => <label key={flag}>{flag === "hsf" ? "HSF" : "静电防护"}
-          <select name={flag} required defaultValue={protectionNeedsDecision(page, flag) ? "" : page.header[flag] ? "yes" : "no"}>
+  return <form className="flex flex-col gap-5 p-4" onSubmit={submit}>
+    <h2 className="text-base font-semibold">工序配方</h2>
+    <FieldSet className="gap-3" disabled={locked}>
+      <FieldLegend variant="label">作业要求</FieldLegend>
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-kind`}>工序类别</FieldLabel>
+        <select id={`${fieldId}-kind`} className={selectClass} name="kind" required defaultValue={awaitingKind ? "" : operation.kind}>
+          <option value="">待确认</option>
+          {Object.entries(operationKindLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </Field>
+      <div className="grid grid-cols-2 gap-3">
+        {(["hsf", "esd"] as const).map((flag) => <Field key={flag}>
+          <FieldLabel htmlFor={`${fieldId}-${flag}`}>{flag === "hsf" ? "HSF" : "静电防护"}</FieldLabel>
+          <select id={`${fieldId}-${flag}`} className={selectClass} name={flag} required
+            defaultValue={protectionNeedsDecision(page, flag) ? "" : page.header[flag] ? "yes" : "no"}>
             <option value="">待确认</option>
             <option value="yes">有</option>
             <option value="no">无</option>
-          </select></label>)}
+          </select>
+        </Field>)}
       </div>
-      <label>作业步骤（每行一步）<textarea name="steps" rows={4} defaultValue={page.steps.join("\n")} required /></label>
-    </fieldset>
-    <fieldset className="flow-fields" disabled={locked}>
-      <legend>工序用料</legend>
-      <label className="flow-check"><input type="checkbox" checked={noNew} disabled={material.some((row) => row.kind === "bom")}
-        onChange={(event) => setNoNew(event.currentTarget.checked)} />无新增投料</label>
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-steps`}>作业步骤（每行一步）</FieldLabel>
+        <Textarea id={`${fieldId}-steps`} name="steps" rows={4} defaultValue={page.steps.join("\n")} required />
+      </Field>
+    </FieldSet>
+    <FieldSet className="gap-3" disabled={locked}>
+      <FieldLegend variant="label">工序用料</FieldLegend>
+      <Field orientation="horizontal">
+        <Checkbox id={`${fieldId}-no-new`} checked={noNew} disabled={material.some((row) => row.kind === "bom")}
+          onCheckedChange={(checked) => setNoNew(checked === true)} />
+        <FieldLabel htmlFor={`${fieldId}-no-new`}>无新增投料</FieldLabel>
+      </Field>
       {material.map((row, index) => {
         const bom = row.kind === "bom" ? ingest.bom.find((item) => item.row === Number(row.reference)) : undefined;
         const discretion = bom !== undefined && !bom.qtyProduct;
-        return <div className="recipe-row" key={row.id}>
-          <header><h3>{row.kind === "bom" ? "BOM 用料" : "前序预制件"}</h3>
-            <IconButton type="button" size={2} aria-label={`移除第 ${index + 1} 行用料`}
-              onClick={() => setMaterial(material.filter((item) => item.id !== row.id))}><Trash2 size={15} /></IconButton></header>
-          <label>{row.kind === "bom" ? "BOM 物料" : "前序工序"}<select required value={row.reference} onChange={(event) => {
-            const reference = event.currentTarget.value;
-            setMaterial(material.map((item) => item.id === row.id ? { ...item, reference } : item));
-          }}>
-            <option value="">请选择</option>
-            {row.kind === "bom" ? ingest.bom.map((item) => <option value={item.row} key={item.row}>
-              {item.partNo} · {item.name}（第 {item.row} 行）
-            </option>) : prior.map((item) => <option value={item.id} key={item.id}>{item.code} · {item.name}</option>)}
-          </select></label>
-          <label>{row.kind === "bom" ? "页面显示名称（选填）" : "预制件名称"}
-            <input name={`m-name-${row.id}`} defaultValue={row.name} required={row.kind === "restated"} /></label>
-          <label>本工序用量{bom ? `（${bom.unit}）` : ""}
-            <input key={row.reference} name={`m-amount-${row.id}`} required
+        const rowId = `${fieldId}-m-${row.id}`;
+        return <div className="flex flex-col gap-2 rounded-md border p-2.5" key={row.id}>
+          <header className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-medium">{row.kind === "bom" ? "BOM 用料" : "前序预制件"}</h3>
+            <RemoveButton label={`移除第 ${index + 1} 行用料`} onClick={() => setMaterial(material.filter((item) => item.id !== row.id))} />
+          </header>
+          <Field>
+            <FieldLabel htmlFor={`${rowId}-reference`}>{row.kind === "bom" ? "BOM 物料" : "前序工序"}</FieldLabel>
+            <select id={`${rowId}-reference`} className={selectClass} required value={row.reference} onChange={(event) => {
+              const reference = event.currentTarget.value;
+              setMaterial(material.map((item) => item.id === row.id ? { ...item, reference } : item));
+            }}>
+              <option value="">请选择</option>
+              {row.kind === "bom" ? ingest.bom.map((item) => <option value={item.row} key={item.row}>
+                {item.partNo} · {item.name}（第 {item.row} 行）
+              </option>) : prior.map((item) => <option value={item.id} key={item.id}>{item.code} · {item.name}</option>)}
+            </select>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor={`${rowId}-name`}>{row.kind === "bom" ? "页面显示名称（选填）" : "预制件名称"}</FieldLabel>
+            <Input id={`${rowId}-name`} name={`m-name-${row.id}`} defaultValue={row.name} required={row.kind === "restated"} />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor={`${rowId}-amount`}>本工序用量{bom ? `（${bom.unit}）` : ""}</FieldLabel>
+            <Input id={`${rowId}-amount`} key={row.reference} name={`m-amount-${row.id}`} required
               defaultValue={row.amount?.kind === "asNeeded" ? "适量" : row.amount?.value}
               type={discretion ? "text" : "number"} min="0" step={!bom || bom.unit.toUpperCase() === "PC" ? "1" : "any"}
-              pattern={discretion ? "(?:[0-9]+(?:\\.[0-9]+)?|适量)" : undefined} /></label>
-          {bom && <div className="recipe-total">BOM 整机用量 <strong>{formatQuantity(bom.qtyProduct ?? undefined) || "未定额"}</strong></div>}
+              pattern={discretion ? "(?:[0-9]+(?:\\.[0-9]+)?|适量)" : undefined} />
+          </Field>
+          {bom && <div className="flex items-center justify-between gap-2 text-sm">BOM 整机用量 <strong>{formatQuantity(bom.qtyProduct ?? undefined) || "未定额"}</strong></div>}
           <SourceField name={`m-source-${row.id}`} source={row.source} />
         </div>;
       })}
-      <div className="recipe-add">
-        <Button type="button" variant="outline" disabled={noNew} onClick={() => add("bom")}><Plus size={14} />从 BOM 分料</Button>
-        {prior.length > 0 && <Button type="button" variant="outline" onClick={() => add("restated")}><Plus size={14} />引用预制件</Button>}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" disabled={noNew} onClick={() => add("bom")}><Plus data-icon="inline-start" />从 BOM 分料</Button>
+        {prior.length > 0 && <Button type="button" variant="outline" onClick={() => add("restated")}><Plus data-icon="inline-start" />引用预制件</Button>}
       </div>
-    </fieldset>
-    <fieldset className="flow-fields" disabled={locked}>
-      <legend>工艺参数</legend>
-      {parameters.map((row, index) => <div className="recipe-row" key={row.id}>
-        <header><h3>参数</h3><IconButton type="button" size={2} aria-label={`移除参数 ${index + 1}`}
-          onClick={() => setParameters(parameters.filter((item) => item.id !== row.id))}><Trash2 size={15} /></IconButton></header>
-        <label>参数名<input name={`p-name-${row.id}`} defaultValue={row.name} required /></label>
-        <div className="flow-grid">
-          <label>数值与公差<input name={`p-value-${row.id}`} defaultValue={row.value} required /></label>
-          <label>单位<input name={`p-unit-${row.id}`} defaultValue={row.unit} /></label>
-        </div>
-        <SourceField name={`p-source-${row.id}`} source={row.sources?.[0]} />
-      </div>)}
-      <Button type="button" variant="outline" onClick={() => add("parameter")}><Plus size={14} />添加参数</Button>
-    </fieldset>
-    <fieldset className="flow-fields" disabled={locked}>
-      <legend>编制记录</legend>
-      <label>工程师姓名<input name="by" defaultValue={lastDecision?.basis.reference} required /></label>
-      <label>工序与步骤依据<input name="basis" defaultValue={lastDecision?.basis.note} required /></label>
-    </fieldset>
-    {error && <p className="flow-error" role="alert">{error}</p>}
-    <div className="flow-actions">
+    </FieldSet>
+    <FieldSet className="gap-3" disabled={locked}>
+      <FieldLegend variant="label">工艺参数</FieldLegend>
+      {parameters.map((row, index) => {
+        const rowId = `${fieldId}-p-${row.id}`;
+        return <div className="flex flex-col gap-2 rounded-md border p-2.5" key={row.id}>
+          <header className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-medium">参数</h3>
+            <RemoveButton label={`移除参数 ${index + 1}`} onClick={() => setParameters(parameters.filter((item) => item.id !== row.id))} />
+          </header>
+          <Field>
+            <FieldLabel htmlFor={`${rowId}-name`}>参数名</FieldLabel>
+            <Input id={`${rowId}-name`} name={`p-name-${row.id}`} defaultValue={row.name} required />
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field>
+              <FieldLabel htmlFor={`${rowId}-value`}>数值与公差</FieldLabel>
+              <Input id={`${rowId}-value`} name={`p-value-${row.id}`} defaultValue={row.value} required />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${rowId}-unit`}>单位</FieldLabel>
+              <Input id={`${rowId}-unit`} name={`p-unit-${row.id}`} defaultValue={row.unit} />
+            </Field>
+          </div>
+          <SourceField name={`p-source-${row.id}`} source={row.sources?.[0]} />
+        </div>;
+      })}
+      <Button type="button" variant="outline" className="self-start" onClick={() => add("parameter")}><Plus data-icon="inline-start" />添加参数</Button>
+    </FieldSet>
+    <FieldSet className="gap-3" disabled={locked}>
+      <FieldLegend variant="label">编制记录</FieldLegend>
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-by`}>工程师姓名</FieldLabel>
+        <Input id={`${fieldId}-by`} name="by" defaultValue={lastDecision?.basis.reference} required />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-basis`}>工序与步骤依据</FieldLabel>
+        <Input id={`${fieldId}-basis`} name="basis" defaultValue={lastDecision?.basis.note} required />
+      </Field>
+    </FieldSet>
+    {error && <p className={alertClass} role="alert">{error}</p>}
+    <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" disabled={locked}>{locked ? "正在保存…" : "保存工序"}</Button>
       <Button type="button" variant="outline" disabled={locked} onClick={close}>返回检查</Button>
     </div>

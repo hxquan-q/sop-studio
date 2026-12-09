@@ -1,6 +1,15 @@
-import { Button, EmptyState, IconButton, Input, Kbd, NumberField, Spinner, Switch } from "@raystack/apsara";
 import { Circle, CircleCheck, Keyboard, OctagonAlert, Plug, Plus, Trash2, Users } from "lucide-react";
 import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Kbd } from "@/components/ui/kbd";
+import { Label } from "@/components/ui/label";
+import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiError, errorText } from "../../lib/api";
 import { getChatSettings, removeProvider, saveProvider, testProvider, updateChatSettings } from "../../lib/chat";
 import { useResource } from "../../lib/useResource";
@@ -11,7 +20,6 @@ import type { ModelProvider } from "../../model/ModelProvider";
 import type { ModelRef } from "../../model/ModelRef";
 import type { ModelSpec } from "../../model/ModelSpec";
 import { formatTokens, providerPresets, testSummary } from "./providers";
-import "./settings.css";
 
 /** 服务端没有启用对话 Agent 时设置接口回 503，页面显示空状态。 */
 type Loaded = { kind: "ready"; settings: ChatSettings } | { kind: "off"; message: string };
@@ -39,22 +47,41 @@ const shortcuts: [string, string[]][] = [
   ["停止", ["Esc"]],
 ];
 
+const ERROR = "text-destructive wrap-anywhere";
+const sectionClass = "scroll-mt-6 border-t py-6 first:border-t-0 first:pt-0";
+const headClass = "mb-3 flex items-center justify-between gap-4";
+const titleClass = "text-base font-semibold";
+const captionClass = "font-normal text-muted-foreground";
+/** 读图、默认、移除三列居中。 */
+const centerClass = "w-16 text-center";
+
 export function SettingsPage() {
   const { result, retry } = useResource(loadSettings);
-  if (result.status === "loading") return <div className="sop-loading"><Spinner size={3} aria-label="读取中" /></div>;
+  if (result.status === "loading") return <div className="grid h-full place-items-center"><Spinner className="size-6" aria-label="读取中" /></div>;
   if (result.status === "error") {
-    return <div className="flow-empty">
-      <p className="flow-error" role="alert">{result.error}</p>
+    return <div className="grid h-full content-start justify-items-center gap-5 overflow-auto px-5 py-[clamp(24px,6vh,68px)]">
+      <p className={ERROR} role="alert">{result.error}</p>
       <Button type="button" variant="outline" onClick={retry}>重试</Button>
     </div>;
   }
-  if (result.data.kind === "off") return <EmptyState className="sop-empty" icon={<Plug size={28} />} heading={result.data.message} />;
+  if (result.data.kind === "off") {
+    return (
+      <Empty className="h-full">
+        <EmptyHeader>
+          <EmptyMedia variant="icon"><Plug /></EmptyMedia>
+          <EmptyTitle>{result.data.message}</EmptyTitle>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
   return <Settings initial={result.data.settings} />;
 }
 
 function TestIcon({ test }: { test?: ConnectionTest }) {
-  if (!test) return <Circle size={16} className="settings-none" />;
-  return test.kind === "ok" ? <CircleCheck size={16} className="settings-ok" /> : <OctagonAlert size={16} className="settings-bad" />;
+  if (!test) return <Circle className="size-4 text-muted-foreground" />;
+  return test.kind === "ok"
+    ? <CircleCheck className="size-4 text-success" />
+    : <OctagonAlert className="size-4 text-destructive" />;
 }
 
 function Settings({ initial }: { initial: ChatSettings }) {
@@ -64,6 +91,7 @@ function Settings({ initial }: { initial: ChatSettings }) {
   const [current, setCurrent] = useState("settings-models");
   const [agentError, setAgentError] = useState("");
   const provider = settings.providers.find((item) => item.id === selected);
+  const { subAgentsMin, subAgentsMax } = settings.limits;
 
   function saved(next: ChatSettings) {
     if (!provider) setSelected(next.providers.find((item) => !settings.providers.some((old) => old.id === item.id))?.id);
@@ -91,35 +119,51 @@ function Settings({ initial }: { initial: ChatSettings }) {
     document.getElementById(id)?.scrollIntoView({ block: "start" });
   }
 
+  /** 失焦时提交；超出上下限的数按上下限算，空值不提交。 */
+  function commitSubAgents(input: HTMLInputElement) {
+    if (input.value === "" || !Number.isFinite(input.valueAsNumber)) return;
+    const value = Math.min(subAgentsMax, Math.max(subAgentsMin, input.valueAsNumber));
+    input.value = String(value);
+    if (value === settings.subAgents) return;
+    setAgentError("");
+    patch({ subAgents: value }).catch((error: unknown) => setAgentError(errorText(error)));
+  }
+
   return (
-    <div className="settings">
-      <nav className="settings-nav" aria-label="设置">
+    <div className="flex h-full min-h-0 flex-1 bg-card @max-[880px]/canvas:flex-col">
+      <nav className="grid w-55 flex-none content-start gap-0.5 border-r bg-sidebar px-2 py-3 @max-[880px]/canvas:flex @max-[880px]/canvas:w-auto @max-[880px]/canvas:overflow-x-auto @max-[880px]/canvas:border-r-0 @max-[880px]/canvas:border-b @max-[880px]/canvas:px-3 @max-[880px]/canvas:py-2"
+        aria-label="设置">
         {sections.map(({ id, label, icon: Icon }) => (
-          <button key={id} type="button" aria-current={id === current ? "true" : undefined} onClick={() => jump(id)}>
-            <Icon size={15} />{label}
-          </button>
+          <Button key={id} type="button" variant="ghost"
+            className="justify-start gap-2 px-2.5 font-normal text-muted-foreground aria-[current=true]:bg-primary-soft aria-[current=true]:font-medium aria-[current=true]:text-primary @max-[880px]/canvas:h-7 @max-[880px]/canvas:flex-none"
+            aria-current={id === current ? "true" : undefined} onClick={() => jump(id)}>
+            <Icon />{label}
+          </Button>
         ))}
       </nav>
-      <div className="settings-main">
-        <div className="settings-inner">
-          <section className="settings-section" id="settings-models">
-            <div className="settings-head">
-              <h2>模型服务</h2>
-              <Button type="button" variant="outline" color="neutral" size="small" leadingIcon={<Plus size={14} />}
-                disabled={!provider} onClick={() => setSelected(undefined)}>添加服务</Button>
+      <div className="min-w-0 flex-1 overflow-auto px-8 pt-6 pb-12 @max-[880px]/canvas:px-4 @max-[880px]/canvas:pt-5 @max-[880px]/canvas:pb-10">
+        <div className="max-w-220">
+          <section className={sectionClass} id="settings-models">
+            <div className={headClass}>
+              <h2 className={titleClass}>模型服务</h2>
+              <Button type="button" variant="outline" size="sm" disabled={!provider} onClick={() => setSelected(undefined)}>
+                <Plus data-icon="inline-start" />添加服务
+              </Button>
             </div>
-            {settings.providers.length > 0 && <ul className="settings-services">
+            {settings.providers.length > 0 && <ul className="overflow-hidden rounded-lg border">
               {settings.providers.map((item) => (
-                <li key={item.id} className={item.id === selected ? "is-current" : undefined}>
-                  <button type="button" aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
+                <li key={item.id} className={cn("border-t first:border-t-0", item.id === selected && "bg-primary-soft")}>
+                  <button type="button"
+                    className="grid h-11 w-full cursor-pointer grid-cols-[16px_112px_minmax(0,1fr)_auto_minmax(0,max-content)] items-center gap-2.5 px-3.5 text-left *:truncate"
+                    aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
                     <TestIcon test={item.lastTest} />
                     <span>{item.name}</span>
-                    <code>{item.baseUrl}</code>
-                    <span className="settings-status">{item.keySet ? "密钥已保存" : "未填密钥"}</span>
+                    <code className="font-mono text-xs text-muted-foreground">{item.baseUrl}</code>
+                    <span className="text-xs text-muted-foreground">{item.keySet ? "密钥已保存" : "未填密钥"}</span>
                     {item.lastTest ? (
-                      <span className={item.lastTest.kind === "ok" ? "settings-status" : "settings-status settings-bad"}
+                      <span className={cn("max-w-65 text-xs", item.lastTest.kind === "ok" ? "text-muted-foreground" : "text-destructive")}
                         title={testSummary(item.lastTest)}>{testSummary(item.lastTest)}</span>
-                    ) : <span className="settings-status">未测试</span>}
+                    ) : <span className="max-w-65 text-xs text-muted-foreground">未测试</span>}
                   </button>
                 </li>
               ))}
@@ -127,27 +171,22 @@ function Settings({ initial }: { initial: ChatSettings }) {
             <ProviderForm key={provider?.id ?? "new"} provider={provider} defaultModel={settings.defaultModel}
               saved={saved} removed={removed} tested={tested} patch={patch} />
           </section>
-          <section className="settings-section" id="settings-agents">
-            <div className="settings-head"><h2>子 Agent</h2></div>
-            <div className="settings-row">
-              <label htmlFor="settings-sub-agents">同时运行上限</label>
-              <NumberField id="settings-sub-agents" className="settings-number" defaultValue={settings.subAgents}
-                min={settings.limits.subAgentsMin} max={settings.limits.subAgentsMax}
-                onValueCommitted={(value) => {
-                  if (value === null || value === settings.subAgents) return;
-                  setAgentError("");
-                  patch({ subAgents: value }).catch((error: unknown) => setAgentError(errorText(error)));
-                }} />
-              {agentError && <span className="flow-error" role="alert">{agentError}</span>}
+          <section className={sectionClass} id="settings-agents">
+            <div className={headClass}><h2 className={titleClass}>子 Agent</h2></div>
+            <div className="flex flex-wrap items-center gap-4">
+              <Label htmlFor="settings-sub-agents" className={captionClass}>同时运行上限</Label>
+              <Input id="settings-sub-agents" type="number" className="w-28" defaultValue={settings.subAgents}
+                min={subAgentsMin} max={subAgentsMax} onBlur={(event) => commitSubAgents(event.currentTarget)} />
+              {agentError && <span className={ERROR} role="alert">{agentError}</span>}
             </div>
           </section>
-          <section className="settings-section" id="settings-keys">
-            <div className="settings-head"><h2>快捷键</h2></div>
-            <dl className="settings-keys">
+          <section className={sectionClass} id="settings-keys">
+            <div className={headClass}><h2 className={titleClass}>快捷键</h2></div>
+            <dl className="grid max-w-110 grid-cols-[200px_auto]">
               {shortcuts.map(([label, keys]) => (
-                <div key={label}>
-                  <dt>{label}</dt>
-                  <dd>{keys.map((key) => <Kbd key={key}>{key}</Kbd>)}</dd>
+                <div key={label} className="contents *:flex *:h-9 *:items-center *:border-b">
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className="gap-1">{keys.map((key) => <Kbd key={key}>{key}</Kbd>)}</dd>
                 </div>
               ))}
             </dl>
@@ -214,13 +253,13 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
 
   const test = provider?.lastTest;
   return (
-    <form className="settings-provider" aria-label={provider ? provider.name : "添加服务"} onSubmit={submit}>
-      <div className="settings-form">
+    <form aria-label={provider ? provider.name : "添加服务"} onSubmit={submit}>
+      <div className="mt-5 grid grid-cols-[88px_minmax(0,440px)] items-center gap-x-4 gap-y-2.5 @max-[880px]/canvas:grid-cols-1">
         {!provider && <>
-          <span className="settings-label">预设</span>
-          <div className="settings-presets">
+          <span className="text-muted-foreground">预设</span>
+          <div className="flex flex-wrap items-center gap-2.5">
             {providerPresets.map((preset) => (
-              <Button key={preset.label} type="button" variant="outline" color="neutral" size="small" onClick={() => {
+              <Button key={preset.label} type="button" variant="outline" size="sm" onClick={() => {
                 setName(preset.name);
                 setBaseUrl(preset.baseUrl);
                 setModels(preset.models);
@@ -228,86 +267,98 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
             ))}
           </div>
         </>}
-        <label htmlFor="settings-provider-name">名称</label>
-        <Input size="small" id="settings-provider-name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
-        <label htmlFor="settings-provider-url">地址</label>
-        <Input size="small" id="settings-provider-url" value={baseUrl} onChange={(event) => setBaseUrl(event.currentTarget.value)} />
+        <Label htmlFor="settings-provider-name" className={captionClass}>名称</Label>
+        <Input id="settings-provider-name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
+        <Label htmlFor="settings-provider-url" className={captionClass}>地址</Label>
+        <Input id="settings-provider-url" value={baseUrl} onChange={(event) => setBaseUrl(event.currentTarget.value)} />
         {replacing ? <>
-          <label htmlFor="settings-provider-key">密钥</label>
-          <Input size="small" id="settings-provider-key" type="password" autoComplete="off" value={apiKey}
+          <Label htmlFor="settings-provider-key" className={captionClass}>密钥</Label>
+          <Input id="settings-provider-key" type="password" autoComplete="off" value={apiKey}
             onChange={(event) => setApiKey(event.currentTarget.value)} />
         </> : <>
-          <span className="settings-label">密钥</span>
-          <div className="settings-key">
+          <span className="text-muted-foreground">密钥</span>
+          <div className="flex flex-wrap items-center gap-2.5 text-muted-foreground">
             已保存在本机
-            <Button type="button" variant="outline" color="neutral" size="small" onClick={() => setReplacing(true)}>替换</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setReplacing(true)}>替换</Button>
           </div>
         </>}
         {provider && <>
           <span />
-          <div className="settings-test">
-            <Button type="button" variant="outline" color="neutral" size="small" disabled={busy}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => void run(async () => tested(provider.id, await testProvider(provider.id)))}>测试连接</Button>
-            {test && <span role="status" className={test.kind === "ok" ? "settings-ok" : "settings-bad"}>
+            {test && <span role="status"
+              className={cn("inline-flex items-center gap-1.5 text-xs wrap-anywhere [&_svg]:size-3.5", test.kind === "ok" ? "text-success" : "text-destructive")}>
               <TestIcon test={test} />{testSummary(test)}
             </span>}
           </div>
         </>}
       </div>
-      <h3>模型</h3>
-      <table className="settings-models">
-        <thead>
-          <tr><th>模型</th><th>上下文窗口</th><th>最大输出</th><th>读图</th><th>默认</th><th aria-label="移除" /></tr>
-        </thead>
-        <tbody>
+      <h3 className="mt-6 mb-2 text-sm font-semibold text-muted-foreground">模型</h3>
+      <Table>
+        <TableHeader>
+          <TableRow className="hover:bg-transparent">
+            <TableHead className="h-8 text-xs font-medium text-muted-foreground">模型</TableHead>
+            <TableHead className="h-8 text-xs font-medium text-muted-foreground">上下文窗口</TableHead>
+            <TableHead className="h-8 text-xs font-medium text-muted-foreground">最大输出</TableHead>
+            <TableHead className={cn("h-8 text-xs font-medium text-muted-foreground", centerClass)}>读图</TableHead>
+            <TableHead className={cn("h-8 text-xs font-medium text-muted-foreground", centerClass)}>默认</TableHead>
+            <TableHead className={cn("h-8", centerClass)} aria-label="移除" />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {models.map((model, index) => {
             const isSaved = provider?.models.some((item) => item.id === model.id) ?? false;
             return (
-              <tr key={index}>
-                <td>{model.id}</td>
-                <td>{formatTokens(model.contextWindow)}</td>
-                <td>{formatTokens(model.maxOutputTokens)}</td>
-                <td>
-                  <Switch size="small" checked={model.vision} aria-label={`${model.id} 读图`}
+              <TableRow key={index}>
+                <TableCell className="font-mono text-xs">{model.id}</TableCell>
+                <TableCell className="text-muted-foreground">{formatTokens(model.contextWindow)}</TableCell>
+                <TableCell className="text-muted-foreground">{formatTokens(model.maxOutputTokens)}</TableCell>
+                <TableCell className={centerClass}>
+                  <Switch size="sm" checked={model.vision} aria-label={`${model.id} 读图`}
                     onCheckedChange={(vision) => setModels(models.map((item, at) => at === index ? { ...item, vision } : item))} />
-                </td>
-                <td>
-                  <input type="radio" name="settings-default-model" aria-label={`${model.id} 设为默认`}
-                    disabled={!isSaved || busy}
+                </TableCell>
+                <TableCell className={centerClass}>
+                  <input type="radio" name="settings-default-model" className="size-4 align-middle accent-primary"
+                    aria-label={`${model.id} 设为默认`} disabled={!isSaved || busy}
                     checked={defaultModel?.providerId === provider?.id && defaultModel?.model === model.id}
                     onChange={() => {
                       if (provider) void run(() => patch({ defaultModel: { providerId: provider.id, model: model.id } }));
                     }} />
-                </td>
-                <td>
-                  <IconButton type="button" size={2} aria-label={`移除 ${model.id}`}
-                    onClick={() => setModels(models.filter((_, at) => at !== index))}><Trash2 size={14} /></IconButton>
-                </td>
-              </tr>
+                </TableCell>
+                <TableCell className={centerClass}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button type="button" variant="ghost" size="icon-sm" aria-label={`移除 ${model.id}`}
+                        onClick={() => setModels(models.filter((_, at) => at !== index))}><Trash2 className="size-3.5" /></Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{`移除 ${model.id}`}</TooltipContent>
+                  </Tooltip>
+                </TableCell>
+              </TableRow>
             );
           })}
-        </tbody>
-        <tfoot>
-          <tr onKeyDown={addOnEnter}>
-            <td><Input size="small" aria-label="模型名称" value={draft.id}
-              onChange={(event) => setDraft({ ...draft, id: event.currentTarget.value })} /></td>
-            <td><Input size="small" type="number" min={1} aria-label="上下文窗口（token）" value={draft.contextWindow}
-              onChange={(event) => setDraft({ ...draft, contextWindow: event.currentTarget.value })} /></td>
-            <td><Input size="small" type="number" min={1} aria-label="最大输出（token）" value={draft.maxOutputTokens}
-              onChange={(event) => setDraft({ ...draft, maxOutputTokens: event.currentTarget.value })} /></td>
-            <td><Switch size="small" checked={draft.vision} aria-label="新模型读图"
-              onCheckedChange={(vision) => setDraft({ ...draft, vision })} /></td>
-            <td colSpan={2}>
-              <Button type="button" variant="outline" color="neutral" size="small" disabled={!draft.id.trim()}
-                onClick={addModel}>添加</Button>
-            </td>
-          </tr>
-        </tfoot>
-      </table>
-      {error && <p className="flow-error" role="alert">{error}</p>}
-      <div className="settings-actions">
-        <Button type="submit" size="small" disabled={busy}>保存</Button>
-        {provider && <Button type="button" variant="outline" color="danger" size="small" disabled={busy}
+        </TableBody>
+        <TableFooter className="bg-transparent font-normal">
+          <TableRow className="border-b-0 hover:bg-transparent" onKeyDown={addOnEnter}>
+            <TableCell><Input className="h-7" aria-label="模型名称" value={draft.id}
+              onChange={(event) => setDraft({ ...draft, id: event.currentTarget.value })} /></TableCell>
+            <TableCell><Input className="h-7" type="number" min={1} aria-label="上下文窗口（token）" value={draft.contextWindow}
+              onChange={(event) => setDraft({ ...draft, contextWindow: event.currentTarget.value })} /></TableCell>
+            <TableCell><Input className="h-7" type="number" min={1} aria-label="最大输出（token）" value={draft.maxOutputTokens}
+              onChange={(event) => setDraft({ ...draft, maxOutputTokens: event.currentTarget.value })} /></TableCell>
+            <TableCell className={centerClass}><Switch size="sm" checked={draft.vision} aria-label="新模型读图"
+              onCheckedChange={(vision) => setDraft({ ...draft, vision })} /></TableCell>
+            <TableCell colSpan={2}>
+              <Button type="button" variant="outline" size="sm" disabled={!draft.id.trim()} onClick={addModel}>添加</Button>
+            </TableCell>
+          </TableRow>
+        </TableFooter>
+      </Table>
+      {error && <p className={cn("mt-4", ERROR)} role="alert">{error}</p>}
+      <div className="mt-5 flex flex-wrap items-center gap-2.5">
+        <Button type="submit" size="sm" disabled={busy}>保存</Button>
+        {provider && <Button type="button" variant="destructive" size="sm" disabled={busy}
           onClick={() => void run(async () => removed(await removeProvider(provider.id)))}>删除服务</Button>}
       </div>
     </form>

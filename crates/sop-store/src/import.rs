@@ -4,7 +4,6 @@
 //! `review.json`（可无）、`templates/`、`media/`、`revisions/`。先核对全部内容，
 //! 有冲突就什么都不写；同一目录重复导入不会产生新记录。
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -232,89 +231,6 @@ fn found_or_planned(path: &Path, copies: &[(PathBuf, PathBuf)]) -> bool {
 }
 
 impl Store {
-    /// 只初始化或扩充公司库，不导入项目。受控母版不由安装包分发。
-    pub fn import_library(
-        &mut self,
-        incoming: CompanyLibrary,
-        templates: BTreeMap<String, Vec<u8>>,
-    ) -> Result<CompanyLibrary> {
-        let mut library = match self.library() {
-            Ok(library) => library,
-            Err(StoreError::NotFound(_)) => empty_library(),
-            Err(e) => return Err(e),
-        };
-        merge_library(&mut library, &incoming)?;
-        if library.layouts.is_empty() {
-            return Err(StoreError::Invalid("公司库中没有版式".into()));
-        }
-        let mut copies = Vec::new();
-        let mut checked = BTreeSet::new();
-        for layout in &incoming.layouts {
-            let name = layout.template_file.as_str();
-            let valid_name = name
-                .strip_prefix("templates/")
-                .and_then(|relative| relative.strip_suffix(".xlsx"))
-                .is_some_and(|without_extension| {
-                    !without_extension.is_empty() && !without_extension.contains('\\')
-                });
-            if !valid_name {
-                return Err(StoreError::Invalid(format!(
-                    "母版「{name}」须放在 templates/ 中，且为 .xlsx 文件"
-                )));
-            }
-            let path = self.library_file(name)?;
-            if !checked.insert(name) {
-                continue;
-            }
-            match (templates.get(name), path.exists()) {
-                (Some(bytes), true) => {
-                    if fs::read(&path).map_err(io_at(&path))? != *bytes {
-                        return Err(StoreError::Conflict(format!(
-                            "已有母版「{name}」的内容与导入文件不同"
-                        )));
-                    }
-                }
-                (Some(bytes), false) => {
-                    sop_writer::Template::open(bytes)
-                        .map_err(|e| StoreError::Invalid(format!("母版「{name}」无法打开：{e}")))?;
-                    copies.push((path, bytes));
-                }
-                (None, false) => {
-                    return Err(StoreError::Invalid(format!(
-                        "缺少版式「{}」的母版「{name}」",
-                        layout.name
-                    )));
-                }
-                (None, true) => {}
-            }
-        }
-        // 先验完所有文件。记录提交失败时只清理本次新写的母版。
-        let mut written = Vec::new();
-        let saved: Result<()> = (|| {
-            let tx = self
-                .db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for (path, bytes) in copies {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(io_at(parent))?;
-                }
-                let mut file = fs::File::create_new(&path).map_err(io_at(&path))?;
-                written.push(path.clone());
-                std::io::Write::write_all(&mut file, bytes).map_err(io_at(&path))?;
-            }
-            save_library(&tx, &library)?;
-            tx.commit()?;
-            Ok(())
-        })();
-        if saved.is_err() {
-            for path in written {
-                let _ = fs::remove_file(path);
-            }
-        }
-        saved?;
-        Ok(library)
-    }
-
     /// 检查工作表中的候选形状与版式登记勾选框的匹配情况。
     pub fn inspect_layout_template_shapes(
         &self,

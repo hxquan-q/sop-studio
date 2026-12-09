@@ -1,6 +1,9 @@
-import { Button, IconButton } from "@raystack/apsara";
 import { Plus, Trash2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../../lib/api";
 import { viewPurposeLabels } from "../../lib/labels";
 import type { IngestRecord } from "../../model/IngestRecord";
@@ -8,6 +11,7 @@ import type { Page } from "../../model/Page";
 import type { Side } from "../../model/Side";
 import type { ViewOrder } from "../../model/ViewOrder";
 import type { ViewPurpose } from "../../model/ViewPurpose";
+import { alertClass, selectClass } from "./form";
 
 export function focusGroups(page: Page, ingest: IngestRecord) {
   return page.materials.flatMap((material) => {
@@ -42,6 +46,7 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
   close: () => void;
   fill?: FocusFill;
 }) {
+  const fieldId = useId();
   const groups = focusGroups(page, ingest);
   const [purpose, setPurpose] = useState<ViewPurpose>(groups.length ? "localAssembly" : "overview");
   const [side, setSide] = useState<Side>("front");
@@ -102,57 +107,81 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
     }
   }
 
-  return <form className="recipe-form" onSubmit={submit}>
-    <h2>生成工序图</h2>
-    <fieldset className="flow-fields" disabled={submitting}>
-      <div className="flow-grid">
-        <label>图示用途<select value={purpose} onChange={(event) => setPurpose(event.target.value as ViewPurpose)}>
-          {Object.entries(viewPurposeLabels).map(([value, label]) => <option key={value} value={value}
-            disabled={value !== "overview" && !groups.length}>{label}</option>)}
-        </select></label>
-        <label>观察方向<select name="side" value={side} onChange={(event) => setSide(event.target.value as Side)}>
-          <option value="front">正面</option>
-          <option value="back">背面</option>
-          <option value="both" disabled={slots.length < 2}>正反两面</option>
-        </select></label>
+  return <form className="flex flex-col gap-5 p-4" onSubmit={submit}>
+    <h2 className="text-base font-semibold">生成工序图</h2>
+    <FieldSet className="gap-3" disabled={submitting}>
+      <div className="grid grid-cols-2 gap-3">
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-purpose`}>图示用途</FieldLabel>
+          <select id={`${fieldId}-purpose`} className={selectClass} value={purpose}
+            onChange={(event) => setPurpose(event.target.value as ViewPurpose)}>
+            {Object.entries(viewPurposeLabels).map(([value, label]) => <option key={value} value={value}
+              disabled={value !== "overview" && !groups.length}>{label}</option>)}
+          </select>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-side`}>观察方向</FieldLabel>
+          <select id={`${fieldId}-side`} className={selectClass} name="side" value={side} onChange={(event) => setSide(event.target.value as Side)}>
+            <option value="front">正面</option>
+            <option value="back">背面</option>
+            <option value="both" disabled={slots.length < 2}>正反两面</option>
+          </select>
+        </Field>
       </div>
-      <label>工作表图位<select key={side} name="slot" defaultValue={Math.max(0, freeSlot)}>
-        {slotOptions.map((slot, index) => <option key={slot} value={index}>
-          {slotLabel(index)}{side === "both" ? ` / ${slotLabel(index + 1)}` : ""}
-        </option>)}
-      </select></label>
-      <label>图示说明<input name="intent" required defaultValue={page.header.operationName} /></label>
-    </fieldset>
-    {!groups.length && <div className="flow-status">未找到本工序用料的装配实例，仅可生成整机图</div>}
-    {purpose !== "overview" && <fieldset className="flow-fields" disabled={submitting}>
-      <legend>焦点零件</legend>
-      {rows.map((row, index) => <div className="recipe-row" key={row}>
-        <header>
-          <h3>零件 {index + 1}</h3>
-          {rows.length > 1 && <IconButton type="button" size={2} aria-label={`移除零件 ${index + 1}`}
-            onClick={() => setRows(rows.filter((value) => value !== row))}><Trash2 size={15} /></IconButton>}
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-slot`}>工作表图位</FieldLabel>
+        <select id={`${fieldId}-slot`} className={selectClass} key={side} name="slot" defaultValue={Math.max(0, freeSlot)}>
+          {slotOptions.map((slot, index) => <option key={slot} value={index}>
+            {slotLabel(index)}{side === "both" ? ` / ${slotLabel(index + 1)}` : ""}
+          </option>)}
+        </select>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={`${fieldId}-intent`}>图示说明</FieldLabel>
+        <Input id={`${fieldId}-intent`} name="intent" required defaultValue={page.header.operationName} />
+      </Field>
+    </FieldSet>
+    {!groups.length && <div className="text-sm text-muted-foreground">未找到本工序用料的装配实例，仅可生成整机图</div>}
+    {purpose !== "overview" && <FieldSet className="gap-3" disabled={submitting}>
+      <FieldLegend variant="label">焦点零件</FieldLegend>
+      {rows.map((row, index) => <div className="flex flex-col gap-2 rounded-md border p-2.5" key={row}>
+        <header className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">零件 {index + 1}</h3>
+          {rows.length > 1 && <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-sm" aria-label={`移除零件 ${index + 1}`}
+                onClick={() => setRows(rows.filter((value) => value !== row))}><Trash2 /></Button>
+            </TooltipTrigger>
+            <TooltipContent>移除零件 {index + 1}</TooltipContent>
+          </Tooltip>}
         </header>
-        <label>装配实例<select name={`focus-${row}`} required value={chosen[row] ?? ""}
-          onChange={(event) => setChosen({ ...chosen, [row]: event.target.value })}>
-          <option value="">选择实例</option>
-          {groups.map(({ row: bomRow, material, candidates }) => <optgroup key={bomRow} label={`${material.name} · ${material.partNo}`}>
-            {candidates.map((candidate) => <option key={candidate.occurrenceId} value={`${bomRow}:${candidate.occurrenceId}`}>
-              {candidate.path.slice(1).join(" / ") || candidate.path[0]} · {candidate.occurrenceId}
-              {candidate.basis.kind === "name" ? "（仅名称匹配）"
-                : candidate.basis.kind === "drawing" && candidate.basis.needsConfirmation ? "（核对版次）" : ""}
-            </option>)}
-          </optgroup>)}
-        </select></label>
-        <label>标注文字<input name={`label-${row}`} placeholder="默认使用物料名称" /></label>
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-focus-${row}`}>装配实例</FieldLabel>
+          <select id={`${fieldId}-focus-${row}`} className={selectClass} name={`focus-${row}`} required
+            value={chosen[row] ?? ""} onChange={(event) => setChosen({ ...chosen, [row]: event.target.value })}>
+            <option value="">选择实例</option>
+            {groups.map(({ row: bomRow, material, candidates }) => <optgroup key={bomRow} label={`${material.name} · ${material.partNo}`}>
+              {candidates.map((candidate) => <option key={candidate.occurrenceId} value={`${bomRow}:${candidate.occurrenceId}`}>
+                {candidate.path.slice(1).join(" / ") || candidate.path[0]} · {candidate.occurrenceId}
+                {candidate.basis.kind === "name" ? "（仅名称匹配）"
+                  : candidate.basis.kind === "drawing" && candidate.basis.needsConfirmation ? "（核对版次）" : ""}
+              </option>)}
+            </optgroup>)}
+          </select>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-label-${row}`}>标注文字</FieldLabel>
+          <Input id={`${fieldId}-label-${row}`} name={`label-${row}`} placeholder="默认使用物料名称" />
+        </Field>
       </div>)}
-      <div className="recipe-add">
+      <div className="flex flex-wrap items-center gap-2">
         <Button type="button" variant="outline" onClick={() => { setRows([...rows, nextId]); setNextId(nextId + 1); }}>
-          <Plus size={14} />添加焦点零件
+          <Plus data-icon="inline-start" />添加焦点零件
         </Button>
       </div>
-    </fieldset>}
-    {error && <p className="flow-error" role="alert">{error}</p>}
-    <div className="flow-actions">
+    </FieldSet>}
+    {error && <p className={alertClass} role="alert">{error}</p>}
+    <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" disabled={submitting}>{submitting ? "正在提交…" : "开始出图"}</Button>
       <Button type="button" variant="outline" onClick={close} disabled={submitting}>返回工序</Button>
     </div>

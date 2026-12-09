@@ -1,6 +1,10 @@
-import { Table, Tabs } from "@raystack/apsara";
 import { EyeOff, Star } from "lucide-react";
 import { useMemo, useState } from "react";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Toggle } from "@/components/ui/toggle";
 import type { Comment } from "../model/Comment";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
@@ -22,6 +26,21 @@ import { CommentCount, openCount } from "./operation/CommentSection";
 /** 只列出少量工序时直接给出工序号，多了只计数。 */
 const LIST_CODES_UP_TO = 4;
 
+/** 每种状态的色对：进度条、图标与工序号、按下的统计、表格里的摘要。 */
+const stateTones: Record<StateKind, { bar: string; text: string; pressed: string; detail: string }> = {
+  generating: { bar: "bg-primary", text: "text-primary", pressed: "data-[state=on]:bg-primary-soft", detail: "text-primary" },
+  failed: { bar: "bg-destructive", text: "text-destructive", pressed: "data-[state=on]:bg-destructive-soft", detail: "text-destructive" },
+  conflict: { bar: "bg-conflict", text: "text-conflict", pressed: "data-[state=on]:bg-conflict-soft", detail: "text-conflict" },
+  needsConfirmation: { bar: "bg-warning", text: "text-warning", pressed: "data-[state=on]:bg-warning-soft", detail: "text-warning" },
+  readyForReview: { bar: "bg-review", text: "text-review", pressed: "data-[state=on]:bg-review-soft", detail: "text-muted-foreground" },
+  signed: { bar: "bg-success", text: "text-success", pressed: "data-[state=on]:bg-success-soft", detail: "text-muted-foreground" },
+  draft: { bar: "bg-muted-foreground/50", text: "text-muted-foreground", pressed: "data-[state=on]:bg-muted", detail: "text-muted-foreground" },
+};
+
+const statClass = "h-auto w-full flex-col items-stretch gap-0.5 border border-transparent px-2.5 py-2 text-left font-normal disabled:opacity-100 data-[state=on]:border-input";
+const statLabelClass = "flex items-center gap-1.5 text-muted-foreground";
+const statCountClass = "text-base font-semibold text-foreground";
+
 function StateOverview({
   project,
   filter,
@@ -37,45 +56,45 @@ function StateOverview({
   }));
   const total = project.route.length;
   return (
-    <section className="state-overview" aria-label="工序状态">
-      <div className="state-bar">
+    <section className="rounded-lg border bg-card p-4" aria-label="工序状态">
+      <div className="flex h-2.5 gap-0.5 overflow-hidden rounded-full">
         {groups
           .filter((group) => group.operations.length > 0)
           .map((group) => (
             <span
               key={group.kind}
-              className={`state-seg state-${group.kind}`}
+              className={cn("min-w-1.5", stateTones[group.kind].bar)}
               style={{ flexGrow: group.operations.length }}
               title={`${stateLabels[group.kind]} ${group.operations.length}`}
             />
           ))}
       </div>
-      <div className="state-legend">
-        <button type="button" className="state-stat" aria-pressed={filter === null} onClick={() => onFilter(null)}>
-          <span className="state-stat-label">全部</span>
-          <span className="state-stat-count">{total}</span>
-        </button>
+      <div className="mt-3.5 grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-1.5">
+        <Toggle className={cn(statClass, "data-[state=on]:bg-muted")} pressed={filter === null} onPressedChange={() => onFilter(null)}>
+          <span className={statLabelClass}>全部</span>
+          <span className={statCountClass}>{total}</span>
+        </Toggle>
         {groups.map(({ kind, operations }) => {
           const Icon = stateIcons[kind];
+          const tone = stateTones[kind];
           return (
-            <div key={kind} className={`state-stat-wrap state-${kind}`} data-empty={operations.length === 0 || undefined}>
-              <button
-                type="button"
-                className="state-stat"
-                aria-pressed={filter === kind}
+            <div key={kind} className="grid content-start gap-1.5 data-empty:opacity-45 @max-[560px]/canvas:data-empty:hidden" data-empty={operations.length === 0 || undefined}>
+              <Toggle
+                className={cn(statClass, tone.pressed)}
+                pressed={filter === kind}
                 disabled={operations.length === 0}
-                onClick={() => onFilter(filter === kind ? null : kind)}
+                onPressedChange={() => onFilter(filter === kind ? null : kind)}
               >
-                <span className="state-stat-label">
-                  <Icon size={13} strokeWidth={2.2} className="state-icon" />
+                <span className={statLabelClass}>
+                  <Icon className={cn("size-3.5", tone.text)} />
                   {stateLabels[kind]}
                 </span>
-                <span className="state-stat-count">{operations.length}</span>
-              </button>
+                <span className={statCountClass}>{operations.length}</span>
+              </Toggle>
               {operations.length > 0 && operations.length <= LIST_CODES_UP_TO && (
-                <span className="state-codes">
+                <span className="flex flex-wrap gap-x-2 gap-y-1 px-2.5 font-mono text-xs">
                   {operations.map((operation) => (
-                    <a key={operation.id} href={routeHref({ page: "operation", operationId: operation.id })}>
+                    <a key={operation.id} className={cn("hover:underline", tone.text)} href={routeHref({ page: "operation", operationId: operation.id })}>
                       {operation.code}
                     </a>
                   ))}
@@ -90,9 +109,9 @@ function StateOverview({
 }
 
 function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
-  if (views.length === 0) return <p className="sop-none">无视图</p>;
+  if (views.length === 0) return <p className="text-sm text-muted-foreground">无视图</p>;
   return (
-    <ul className="view-list">
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-3">
       {views.map((view) => {
         const uses = pages.flatMap((page) =>
           page.panels.filter((panel) => panel.viewId === view.id).map((panel) => ({ page, panel })),
@@ -100,19 +119,23 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
         const asset =
           view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
         return (
-          <li key={view.id} className="view-item">
-            <div className="view-thumb">{asset ? <img src={assetUrl(asset)} alt="" loading="lazy" /> : null}</div>
-            <div className="view-body">
-              <div className="view-title">
-                <code>{view.id}</code>
+          <li key={view.id} className="grid gap-2.5 rounded-lg border bg-card p-3">
+            <div className="grid h-35 place-items-center rounded-md bg-muted">
+              {asset ? <img className="max-h-35 max-w-full object-contain" src={assetUrl(asset)} alt="" loading="lazy" /> : null}
+            </div>
+            <div className="grid gap-1.5 text-sm">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <code className="font-mono text-xs font-semibold">{view.id}</code>
                 <span>{viewPurposeLabels[view.purpose]}</span>
-                <span className={`view-source view-source--${view.source.kind}`}>{viewSourceLabels[view.source.kind]}</span>
+                <Badge variant="outline" className={view.source.kind === "historical" ? "bg-warning-soft text-warning" : "text-muted-foreground"}>
+                  {viewSourceLabels[view.source.kind]}
+                </Badge>
               </div>
-              {view.source.kind === "historical" && <p className="view-reason">{view.source.reason}</p>}
+              {view.source.kind === "historical" && <p className="text-muted-foreground">{view.source.reason}</p>}
               {uses.length > 0 && (
-                <div className="view-uses">
+                <div className="flex flex-wrap gap-2">
                   {uses.map(({ page, panel }) => (
-                    <a key={panel.id} href={routeHref({ page: "operation", operationId: page.operationId })}>
+                    <a key={panel.id} className="text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId })}>
                       {page.sheetName}
                     </a>
                   ))}
@@ -133,98 +156,114 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   comments?: Comment[];
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
-  const [sideTab, setSideTab] = useState("book");
+  const [tab, setTab] = useState("route");
   const rows = useMemo(
     () => (filter ? project.route.filter((operation) => operation.state.kind === filter) : project.route),
     [project.route, filter],
   );
+  const pickFilter = (kind: StateKind | null) => {
+    setFilter(kind);
+    setTab("route");
+  };
   return (
-    <div className="project-layout">
-      <div className="project-main">
-        <StateOverview project={project} filter={filter} onFilter={setFilter} />
-        <Table className="route-table">
-          <Table.Header>
-            <Table.Row>
-              <Table.Head>工序号</Table.Head>
-              <Table.Head>名称</Table.Head>
-              <Table.Head>类别</Table.Head>
-              <Table.Head className="col-flag">关键</Table.Head>
-              <Table.Head className="col-flag">不投料</Table.Head>
-              <Table.Head>状态</Table.Head>
-              <Table.Head>详情</Table.Head>
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {rows.map((operation) => (
-              <Table.Row
-                key={operation.id}
-                interactive
-                onClick={() => navigate({ page: "operation", operationId: operation.id })}
-              >
-                <Table.Cell>
-                  <a
-                    className="route-code"
-                    href={routeHref({ page: "operation", operationId: operation.id })}
-                    onClick={(event) => event.stopPropagation()}
-                  >
-                    {operation.code}
-                  </a>
-                </Table.Cell>
-                <Table.Cell>{operation.name}</Table.Cell>
-                <Table.Cell className="muted">{operationKindLabels[operation.kind]}</Table.Cell>
-                <Table.Cell className="col-flag">
-                  {operation.keyStation && <Star size={14} className="op-star" aria-label="关键工位" />}
-                </Table.Cell>
-                <Table.Cell className="col-flag">{operation.noNewMaterial && <span className="flag-dot" aria-label="不投料" />}</Table.Cell>
-                <Table.Cell>
-                  <StateBadge state={operation.state} />
-                  <CommentCount count={openCount(comments, pages.filter((page) => page.operationId === operation.id).map((page) => page.id))} />
-                </Table.Cell>
-                <Table.Cell className={`route-detail state-${operation.state.kind}`}>{stateSummary(operation.state)}</Table.Cell>
-              </Table.Row>
-            ))}
-          </Table.Body>
-        </Table>
-      </div>
-      <aside className="project-side">
-        <Tabs value={sideTab} onValueChange={(value) => setSideTab(String(value))} variant="segmented" size="small">
-          <Tabs.List>
-            <Tabs.Tab value="book">工作簿 {project.book.length}</Tabs.Tab>
-            <Tabs.Tab value="views">视图 {project.views.length}</Tabs.Tab>
-          </Tabs.List>
-          <Tabs.Content value="book">
-            <table className="book-table">
-              <thead>
-                <tr>
-                  <th className="col-seq">#</th>
-                  <th>工作表</th>
-                  <th>类型</th>
-                  <th className="col-flag">隐藏</th>
-                </tr>
-              </thead>
-              <tbody>
-                {project.book.map((sheet, index) => (
-                  <tr key={sheet.sheetName} className={sheet.hidden ? "is-hidden" : undefined}>
-                    <td className="col-seq">{index + 1}</td>
-                    <td>
-                      {sheet.operationId ? (
-                        <a href={routeHref({ page: "operation", operationId: sheet.operationId })}>{sheet.sheetName}</a>
-                      ) : (
-                        sheet.sheetName
-                      )}
-                    </td>
-                    <td className="muted">{sheetKindLabels[sheet.kind]}</td>
-                    <td className="col-flag">{sheet.hidden && <EyeOff size={14} aria-label="隐藏" />}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Tabs.Content>
-          <Tabs.Content value="views">
-            <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
-          </Tabs.Content>
-        </Tabs>
-      </aside>
+    <div className="flex min-h-full flex-col gap-4 bg-canvas px-6 pt-5 pb-8 @max-[560px]/canvas:px-3">
+      <StateOverview project={project} filter={filter} onFilter={pickFilter} />
+      <Tabs value={tab} onValueChange={setTab} className="gap-3">
+        <TabsList>
+          <TabsTrigger value="route">工序 <span className="tabular-nums">{rows.length}</span></TabsTrigger>
+          <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
+          <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
+        </TabsList>
+        <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>工序号</TableHead>
+                <TableHead>名称</TableHead>
+                <TableHead className="@max-[720px]/canvas:hidden">类别</TableHead>
+                <TableHead className="w-12 text-center">关键</TableHead>
+                <TableHead className="w-12 text-center">不投料</TableHead>
+                <TableHead>状态</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((operation) => (
+                <TableRow
+                  key={operation.id}
+                  className="cursor-pointer"
+                  onClick={() => navigate({ page: "operation", operationId: operation.id })}
+                >
+                  <TableCell>
+                    <a
+                      className="font-mono font-semibold text-foreground hover:text-primary"
+                      href={routeHref({ page: "operation", operationId: operation.id })}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      {operation.code}
+                    </a>
+                  </TableCell>
+                  <TableCell className="max-w-0 w-full whitespace-normal">
+                    <span className="block truncate">{operation.name}</span>
+                    {stateSummary(operation.state) && (
+                      <span className={cn("block truncate text-xs", stateTones[operation.state.kind].detail)}>
+                        {stateSummary(operation.state)}
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground @max-[720px]/canvas:hidden">{operationKindLabels[operation.kind]}</TableCell>
+                  <TableCell className="w-12 text-center">
+                    {operation.keyStation && <Star className="inline size-3.5 fill-current text-foreground" aria-label="关键工位" />}
+                  </TableCell>
+                  <TableCell className="w-12 text-center">
+                    {operation.noNewMaterial && <span className="inline-block size-1.75 rounded-full bg-foreground/80" aria-label="不投料" />}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-1.5">
+                      <StateBadge state={operation.state} />
+                      <CommentCount count={openCount(comments, pages.filter((page) => page.operationId === operation.id).map((page) => page.id))} />
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TabsContent>
+        <TabsContent value="book" className="overflow-hidden rounded-lg border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-12 text-center">#</TableHead>
+                <TableHead>工作表</TableHead>
+                <TableHead>类型</TableHead>
+                <TableHead className="w-12 text-center">隐藏</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {project.book.map((sheet, index) => (
+                <TableRow key={sheet.sheetName} className={sheet.hidden ? "text-muted-foreground" : undefined}>
+                  <TableCell className="w-12 text-center text-muted-foreground tabular-nums">{index + 1}</TableCell>
+                  <TableCell>
+                    {sheet.operationId ? (
+                      <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: sheet.operationId })}>
+                        {sheet.sheetName}
+                      </a>
+                    ) : (
+                      sheet.sheetName
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{sheetKindLabels[sheet.kind]}</TableCell>
+                  <TableCell className="w-12 text-center text-muted-foreground">
+                    {sheet.hidden && <EyeOff className="inline size-3.5" aria-label="隐藏" />}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TabsContent>
+        <TabsContent value="views">
+          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

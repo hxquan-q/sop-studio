@@ -1,4 +1,5 @@
-import { Button, Spinner } from "@raystack/apsara";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { useEffect, useRef, useState } from "react";
 import {
   Box3,
@@ -327,14 +328,14 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
 
   return <section className="model-viewer" aria-label="三维模型">
     <div className="model-viewer-bar">
-      {running && job?.state.kind === "running" && <span className="flow-status" role="status"><Spinner size={2} />{job.state.stage}</span>}
-      {!running && job?.state.kind === "failed" && <span className="flow-error" role="alert">{job.state.reason}</span>}
-      {busy && <span className="flow-status" role="status"><Spinner size={2} />SolidCraft 正忙</span>}
-      {view.loading && <span className="flow-status" role="status"><Spinner size={2} />载入模型</span>}
-      {picking && <span className="flow-status" role="status"><Spinner size={2} />拾取中</span>}
-      {(error || view.error || pickError) && <span className="flow-error" role="alert">{error || view.error || pickError}</span>}
+      {running && job?.state.kind === "running" && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />{job.state.stage}</span>}
+      {!running && job?.state.kind === "failed" && <span className="text-sm text-destructive" role="alert">{job.state.reason}</span>}
+      {busy && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />SolidCraft 正忙</span>}
+      {view.loading && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />载入模型</span>}
+      {picking && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />拾取中</span>}
+      {(error || view.error || pickError) && <span className="text-sm text-destructive" role="alert">{error || view.error || pickError}</span>}
       <span className="model-viewer-spacer" />
-      {status && !running && !busy && !ready && <Button type="button" size="small" variant="outline" onClick={() => void prepare()}>打开三维模型</Button>}
+      {status && !running && !busy && !ready && <Button type="button" size="sm" variant="outline" onClick={() => void prepare()}>打开三维模型</Button>}
     </div>
     {url && <div className="model-viewer-body">
       <div className="model-viewer-stage" ref={view.host} data-pickable={pickable ? "true" : undefined} />
@@ -345,7 +346,7 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
       <strong>{hit.name ?? hit.occurrence}</strong>
       <code>{hit.occurrence}</code>
       {hit.body && <span>{hit.body}</span>}
-      <Button type="button" size="small" disabled={!option} onClick={() => option && onFill(option)}>填入焦点件</Button>
+      <Button type="button" size="sm" disabled={!option} onClick={() => option && onFill(option)}>填入焦点件</Button>
     </div>}
   </section>;
 }

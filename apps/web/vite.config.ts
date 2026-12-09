@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
@@ -50,12 +51,15 @@ function fixtures(): Plugin {
 
 export default defineConfig({
   base: "./",
-  plugins: [react(), fixtures()],
+  plugins: [react(), tailwindcss(), fixtures()],
+  resolve: {
+    alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
+  },
   server: {
     host: "127.0.0.1",
     port: 5179,
     strictPort: true,
-    proxy: { "/api": "http://127.0.0.1:5180" },
+    proxy: { "/api": process.env.SOP_API ?? "http://127.0.0.1:5180" },
   },
   build: { outDir: "dist", emptyOutDir: true },
   test: {

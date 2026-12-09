@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "5";
+const VERSION: &str = "6";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS comment_entries (
     PRIMARY KEY (project_id, comment_id, seq),
     FOREIGN KEY (project_id, comment_id) REFERENCES comments(project_id, id)
 );
+CREATE TABLE IF NOT EXISTS folder_roles (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    path TEXT NOT NULL,
+    role TEXT NOT NULL,
+    assigned_by TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
 ";
 
 /// v4 给页面加版本号和最后写入者，对话写入靠它发现并发修改。
@@ -137,6 +144,12 @@ const PAGE_VERSION: &str = "
 ALTER TABLE pages ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE pages ADD COLUMN writer TEXT;
 ALTER TABLE pages ADD COLUMN writer_turn TEXT;
+";
+
+/// v6 给项目加文件夹：列里存比较用的键，同一文件夹只对应一个项目。
+const PROJECT_FOLDER: &str = "
+ALTER TABLE projects ADD COLUMN folder TEXT;
+CREATE UNIQUE INDEX projects_folder ON projects (folder);
 ";
 
 /// 建表并核对库版本。
@@ -149,11 +162,12 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         })
         .optional()?;
     // v2 加导入归属停用标记；v3 曾加逐页问答表 agent_turns；v4 新增对话各表并给页面加版本；
-    // v5 删去 agent_turns。新增的表已由上面的建表语句补齐，这里只补旧表的列、删旧表。
+    // v5 删去 agent_turns；v6 加项目文件夹和指认的文件用处。新增的表已由上面的建表语句补齐，
+    // 这里只补旧表的列、删旧表。
     let (needs_ingest_column, needs_page_version) = match found.as_deref() {
         None | Some("1") => (true, true),
         Some("2") | Some("3") => (false, true),
-        Some("4") => (false, false),
+        Some("4") | Some("5") => (false, false),
         Some(VERSION) => return Ok(()),
         Some(other) => {
             return Err(StoreError::Invalid(format!(
@@ -170,6 +184,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     if needs_page_version {
         tx.execute_batch(PAGE_VERSION)?;
     }
+    tx.execute_batch(PROJECT_FOLDER)?;
     tx.execute_batch("DROP TABLE IF EXISTS agent_turns;")?;
     set_version(&tx)?;
     tx.commit()?;

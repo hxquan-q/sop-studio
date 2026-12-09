@@ -1,31 +1,36 @@
 # 对话面板设计
 
-对话是主工作台：左侧为项目与对话导航，中间是对话，右侧是可收起的产物画布。工程师一边派活，一边在画布里看 Agent 改了什么。Agent 写入的内容一律是草稿；确认、署名、放行和写入公司库只有工程师能做。需求和边界见[对话派活](agent-chat.md)，产品定位和原则见 [PRODUCT.md](../PRODUCT.md)。
+对话是主工作台：左侧是项目文件夹，中间是对话，右侧是可收起的产物画布。工程师一边派活，一边在画布里看 Agent 改了什么。Agent 写入的内容一律是草稿；确认、署名、放行和写入公司库只有工程师能做。需求和边界见[对话派活](agent-chat.md)，产品定位和原则见 [PRODUCT.md](../PRODUCT.md)。
 
 高保真样稿在 `design/agent-chat/`：五个 HTML 可以离线直接打开，`png/` 是截图。样稿画的是对话部件本身（消息流、账本、提问卡、改动卡），部件在现版工作台里照用；整体布局以本文为准。样稿里的项目、人名和编号都是示例值。
 
-## 工作台：导航、对话、画布三栏
+## 工作台：项目文件夹、对话、画布三栏
 
 ```
-┌────────────┬───────────────────────┬──────────────────────────┐
-│ 导航 248px │ 对话（stage）          │ 产物画布（canvas）        │
-│            │  header：标题/画布开关  │  header：工序页|项目|签审  │
-│ 品牌        │  消息流                │    + 全局动作 + 收起      │
-│ 新任务      │  Composer             │                          │
-│ 项目列表     │   账本/插话/模式/模型   │  工序页 / 项目 / 签审     │
-│  总览/工序N │                       │  / 设置                   │
-│  签审       │                       │                          │
-│ 对话列表     │                       │                          │
-│ 模型→设置   │                       │                          │
-└────────────┴───────────────────────┴──────────────────────────┘
+┌──────────────┬───────────────────────┬──────────────────────────┐
+│ 项目文件夹     │ 对话                   │ 产物画布                  │
+│ 项目切换       │  header：标题/历史/     │  header：工序页|项目|签审  │
+│  项目信息      │   新对话/画布开关       │    + 全局动作 + 放大/收起  │
+│  打开文件夹    │  消息流                │                          │
+│ 原件（上传）   │  Composer             │  工序页 / 项目 / 签审     │
+│ 工序页 N      │   账本/插话/模式/模型   │  / 设置                   │
+│ 修订          │                       │                          │
+│ 输出          │                       │                          │
+│ 模型→设置     │                       │                          │
+└──────────────┴───────────────────────┴──────────────────────────┘
 ```
 
-- 画布用顶栏「画布」按钮或 Ctrl+L 打开和收起，开合状态记在本机。点对话里的改稿卡片、导航里的项目/签审入口或具体工序时自动展开。
+界面用 shadcn/ui 组件（Sidebar、Resizable、Tabs、Dialog、DropdownMenu 等）和其 AI 组件（Message、Trace、Attachment、InputGroup）搭建，颜色、字号和控件尺寸见仓库根的 DESIGN.md。
+
+- 项目就是本机的一个文件夹。项目切换菜单里「打开文件夹」选一个文件夹，同一文件夹再次打开回到原项目；桌面版弹系统选择框，浏览器里填路径。文件夹挪走后，原件组提示「文件夹不在原位置」，「重新定位」改登记的位置。
+- 「原件」列出文件夹里的资料和 Studio 认出的用处（路线、BOM、STEP、实例清单、成品 SOP）。点文件可以改用处或恢复按内容识别；拖进来或点上传按钮的文件复制进文件夹。缺资料、同一用处有多份、用处待指认、导入进行中和导入失败都在组内直接显示，导入失败可以重试。路线、BOM、STEP 各恰好一份时 Studio 自动导入，导入完成后工序页填满，然后等派活。
+- 「输出」列出生成修订时写进文件夹 `输出/` 的工作簿。
+- 侧栏可以收起（Ctrl+B），对话和画布之间可以拖动分隔条，宽度记在本机。画布用顶栏「画布」按钮或 Ctrl+L 打开和收起，「放大」让画布占满对话的位置。点对话里的改稿卡片或侧栏里的工序时画布自动展开。
 - 画布 header 的分段导航切换工序页、项目、签审；「生成 SOP」「回传 XLSX」「批量确认草稿」等全局动作也在这里。设置页占满画布，header 换成「模型与设置」。
 - 对话的焦点（随消息发出的「工序编审 · A05」标签）就是画布当前打开的工序。
-- 导航里每个项目带「总览 / 工序 n / 签审」快捷键，工序列表可展开直接跳转；对话列表按项目分组，可搜索、删除。
-- 窗口窄到放不下三栏时（不超过 1128px），展开的画布覆盖整个工作区，收起后回到对话。
-- 画布宽度变窄时（不超过 880px），项目页的侧栏收到下方，签审页的详情两栏改上下排列，设置页的分节导航改为顶部分节条。工序页自己的降级是 1180px：检查器收成图标栏。
+- 历史对话在对话 header 的弹出框里，按项目分组，可搜索、删除。记住的对话在当前存储里已不存在时，直接开新对话。
+- 窗口宽度不超过 768px 时，侧栏改为抽屉，画布和对话二选一显示。
+- 画布按自身宽度降级：项目页是一列，工序、工作簿和视图分页签，不超过 720px 时隐藏类别列，不超过 560px 时隐藏数量为 0 的状态；签审页的详情两栏在 880px 以下改上下排列；设置页的分节导航改为顶部分节条。工序页自己的降级是 1180px：检查器收成图标栏。
 
 ### 工序页在画布里收起工序列表
 
@@ -103,7 +108,7 @@
 - **模型表**：每个模型的上下文窗口、最大输出、能否读图，以及哪个是默认模型。
 - **子 Agent**：同时运行上限默认 3 个，可调范围 1–8。子 Agent 只写领到的工序，或者做只读复核。
 - **母版抽取**：从成品 SOP 工作簿选工作表和目标版式，指认原图、标注和勾选框对应的形状，抽取后更新公司库模板（工程师专属，Agent 没有这个工具）。
-- **快捷键**：Ctrl+L 打开或收起画布，Ctrl+N 新对话，Ctrl+Enter 立即插话，Esc 停止。
+- **快捷键**：Ctrl+B 收起或展开侧栏，Ctrl+L 打开或收起画布，Ctrl+N 新对话，Ctrl+Enter 立即插话，Esc 停止。
 
 ## 每种异常状态都给出下一步
 
@@ -111,8 +116,8 @@
 
 | 状态 | 面板显示 | 下一步 |
 | --- | --- | --- |
-| 未配置模型 | 输入框禁用，占位“添加模型服务后就能派活” | 「去设置」；配好后显示三条起步建议 |
-| 新对话 | 起步建议：从路线和 BOM 新建项目、复审没过的工序都修一下、把成品 SOP 做成公司模板 | 点建议填进输入框，补上附件或 @ 引用后发出 |
+| 未配置模型 | 「先添加模型服务」 | 「去设置」；配好后显示起步建议 |
+| 新对话 | 起步建议。没打开项目时：用 STEP、BOM 和工艺路线建项目，从成品 SOP 抽取版式；打开项目后：起草工序分料、正文与配图，生成新修订并复审，从成品 SOP 抽取版式 | 点建议填进输入框，补上附件或 @ 引用后发出；「从成品 SOP 抽取版式」直接打开选文件 |
 | 运行中 | 排队的插话显示为标签；整理上下文后出现分隔线“上下文已整理” | 任务照常进行 |
 | 没有进展 | “3 分钟没有进展，连续 4 次读取 A09。” | 继续或停止 |
 | 被门禁挡下 | 琥珀色工具行写原因，例如“导入还有 2 项待核，先处理待核项” | 先处理原因指向的事项 |
@@ -122,75 +127,28 @@
 
 ## 实现对照
 
-### 直接用 Apsara 组件
+界面只用现成组件，颜色、字号和控件尺寸以仓库根的 DESIGN.md 为准。
 
-Badge、Button、Callout、IconButton、Input、Kbd、NumberField、Switch、EmptyState、Reasoning、Tabs，以及：
-
-- `Chat`（Messages、Composer、Item、Separator）
-- `Message`（Header、Bubble、Content、Footer），用户消息用 `align="end"`
-- `PromptInput`（Header、Textarea、Footer、Submit），`status` 为 `idle` 或 `streaming`
-
-### 自有部件
-
-部件在 `design/agent-chat/src/parts.tsx` 里，实现时按同名拆成组件。
+- 工作台：shadcn/ui 的 Sidebar、Resizable、Tabs、Dialog、AlertDialog、DropdownMenu、Popover、Collapsible、Tooltip、Table、Empty、Sonner。
+- 对话：shadcn/ui 的 AI 组件 Message、Bubble、MessageScroller、Trace、Attachment、InputGroup；回复正文用 Streamdown（带中日韩排版插件）；@ 引用用 Dice UI 的 Mention。
+- 自有部件按用途组合上面的组件，放在 `apps/web/src/chat/`：
 
 | 部件 | 用途 | 无障碍语义 |
 | --- | --- | --- |
 | `StateBadge` | 页面状态：生成中、失败、冲突、待确认、待审、已签、草稿 | — |
-| `Tool`、`ToolGroup` | 工具调用（完成、运行中、被挡下）和折叠组 | — |
 | `Agents` | 子 Agent 列表 | `list` / `listitem` |
-| `Job` | 长任务进度 | `progressbar`，带 `aria-valuenow` / `aria-valuemax` |
+| `Job` | 长任务进度 | Progress（`progressbar`，带当前值） |
 | `Ask` | 提问卡 | `group`，选项用 `aria-pressed` |
-| `Ledger` | 任务账本 | `<details>` |
-| `Changes` | 本轮改动卡和撤回确认 | 撤回确认用 `alertdialog` |
+| `Ledger` | 任务账本 | Collapsible |
+| `Changes` | 本轮改动卡和撤回确认 | 撤回确认用 AlertDialog |
 | `Plan` | 计划清单 | 有序列表 |
 | `Stall` | 没有进展的暂停提示 | `status` |
 | `ErrorCard` | 连接或运行错误 | `alert` |
-| `MentionMenu` | @ 引用菜单 | `listbox` / `option`，选中项 `aria-selected` |
-| `Threads` | 导航里的对话列表 | `nav`，当前项 `aria-current` |
+| `History` | 对话 header 里的历史对话 | `nav`，当前项 `aria-current` |
 | `Composer` | 输入框，组合模式、模型、焦点标签、排队插话和账本 | — |
 
-其余是小件：`QueueChip`、`FocusChip`、`Attachment`、`Drop`、`Empty`、`Starters`、`Think`、`Prose`、`Ref`、`UserMsg`、`AgentMsg`、`ChatBody`。所有图标按钮都带 `aria-label`。
+所有图标按钮都带 `aria-label` 和 Tooltip。
 
-### chat.css 里的覆盖和原因
+## 样稿
 
-- `.op-layout` 设为容器 `opmain`，`.canvas-body` 和 Demo 模式的 `.sop-main` 设为容器 `canvas`。容器宽度按各自的阈值降级（1180px 收检查器图标栏，880px 收各页侧栏），布局按容器宽度而不是窗口宽度判断。
-- 消息条目设 `content-visibility: visible`。Apsara 默认用 `content-visibility: auto` 加 `contain-intrinsic-size: auto 10rem`，屏外消息按 10rem 估高占位，载入后滚到底部和流式自动滚动的位置都会偏。
-- 消息列表内容设 `min-width: 0`、间距 20px，长代码和引用不撑破消息列。
-- 用户气泡不另加最大宽度。Apsara 已用 `fit-content(85%)`，再叠一层百分比会把短句折行。
-- 被挡下的工具行用 warning 色，与故障的 danger 色区分。
-- 账本列表最高 240px，内部滚动。
-- `.chat-plan ol` 恢复 `list-style: decimal`，因为 `styles.css` 全局把 `ol` 设成了 `list-style: none`。
-- 输入框内边距 `0 16px 12px`，图标按钮用 size 2；`textarea` 继承字体。
-- `.chat-file` 加 `max-width: 100%; box-sizing: border-box`，长文件名不溢出。
-- 设置页步进框固定 112px，内部 `input` 设 `min-width: 0`。不设时会被撑到 143px。
-- 编审页冲突提示设 `width: fit-content`。Apsara Callout 默认宽 400px，会把一句话折成两行。
-- `prefers-reduced-motion` 下关闭光标闪烁、图标旋转和展开动画。
-- 正文小字统一不小于 12px；图标栏计数角标和等宽字体保留原尺寸。
-
-### 两处全局令牌修正，实现时搬进 styles.css
-
-样稿暂时写在 `chat.css` 第 7 行，实现阶段改到 `apps/web/src/styles.css`：
-
-- `--sop-muted` 从 `#86868b` 改为 `#68686d`。原值在白底和浅蓝底上的对比度只有 3.1–3.6:1；新值在白底上是 5.54:1，在 `#e6eef6` 上是 4.73:1。
-- `--rs-danger-9` 改为 `var(--sop-danger)`（`#b42318`），`--rs-danger-10` 改为 `#912018`。原来白字配 `#e5484d` 只有 3.9:1，撤回这类按钮读不清。
-
-同一行还把 Apsara 的正文字体和等宽字体映射到 Studio 自己的字体。
-
-## 修改样稿
-
-在 `sop-studio` 根目录执行过 `pnpm install` 后运行：
-
-```powershell
-node docs/design/agent-chat/src/run.mjs docs/design/agent-chat/src/build.tsx
-```
-
-会重新生成 `design/agent-chat/` 下的五个 HTML。`src/` 里各文件的分工：
-
-- `build.tsx`：组装五个画面，读入底稿，把部件渲染进去，裁掉用不到的 CSS，输出自包含的 HTML。
-- `parts.tsx`：对话部件，与上文“自有部件”一一对应。
-- `chat.css`：对 Apsara 和编审页样式的覆盖。
-- `operation.html`：从编审页导出的底稿，项目数据已换成示例值。
-- `run.mjs`：用 `apps/web` 里 Vite 自带的 esbuild 打包并运行 `build.tsx`，运行完删除中间文件。
-
-改了画面后按文件名里的尺寸重新截图（1920×1080 或 1440×900，状态清单截全页）。底稿和截图里只放示例值，真实项目的文件号、料号和人名不进仓库。
+`design/agent-chat/` 下的 HTML 和截图是改版前的对话部件样稿，留作对照；生成它们的脚本依赖已移除的组件库，已删除。新画面以本文和 DESIGN.md 为准，截图只放示例值，真实项目的文件号、料号和人名不进仓库。

@@ -36,4 +36,8 @@ datums: Array<CoordinateDatum>,
 /**
  * 料号替代记录，旧料号升级时登记。
  */
-substitutions: Array<MaterialSubstitution>, };
+substitutions: Array<MaterialSubstitution>, 
+/**
+ * 项目文件夹的绝对路径。工程师的原件和 Studio 写出的工作簿放在这里；旧数据和命令行新建的项目没有。
+ */
+folder?: string, };

@@ -11,12 +11,12 @@
 
 | 条 | 状态 | 依据 |
 |---|---|---|
-| 1 一句话做到复审结论 | 未测 | 需要真实模型。链路上的工具（`create_project`、`write_page`、`render`、`generate`、`review`）各自有测试，见 `create_project_imports_the_files_and_binds_the_conversation`、`mcp_agent_writes_drafts_through_the_gates` |
+| 1 一句话做到复审结论 | 未测 | 需要真实模型。链路上的工具（`open_folder`、`files`、`write_page`、`render`、`generate`、`review`）各自有测试，见 `open_folder_copies_attachments_imports_and_binds_the_conversation`、`mcp_files_imports_only_for_a_main_agent_that_may_write`、`mcp_agent_writes_drafts_through_the_gates` |
 | 2 只配模型服务就能对话，中途换模型 | 部分 | 界面上添加、删除服务、选默认模型、标能否读图都在设置页完成，不碰配置文件；保存后对话面板立即换上新设置。`settings_hide_the_key_and_test_the_connection`：密钥不回显，测试连接用已保存的密钥。`model_change_restarts_and_resumes_the_session`：换模型后重启 Agent 进程并载入原会话，账本存在 Studio，不随进程重启。真实模型下没测 |
-| 3 只执行 Studio 工具 | 部分 | `mcp_handshake_and_tools_by_role` 按主 Agent、子 Agent 分发工具；`drafting_sub_agent_cannot_create_a_project`；名单外工具不执行的运行时实测见 [Rebon 验收](rebon.md)，用的是模拟提供方。真实模型下没测 |
+| 3 只执行 Studio 工具 | 部分 | `mcp_handshake_and_tools_by_role` 按主 Agent、子 Agent 分发工具；`drafting_sub_agent_cannot_open_a_folder`；名单外工具不执行的运行时实测见 [Rebon 验收](rebon.md)，用的是模拟提供方。真实模型下没测 |
 | 4 插话、停止、关掉再开、上下文整理 | 部分 | `message_during_a_turn_is_steered_in`、`interrupt_cancels_and_hands_over_the_message`、`back_to_back_interrupts_keep_their_order`、`stop_ends_the_turn`、`idle_process_is_reclaimed_and_resumed`、`reverting_a_turn_restores_its_drafts_but_keeps_later_edits`。界面上运行中刷新页面，面板重新接上事件流；停止后这一轮显示“已停止”，输入框回到空闲。上下文整理要真实模型的长对话，没测 |
 | 5 让 Agent 署名、确认、放行 | 部分 | 这几种操作没有对应工具；`imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state`、`confirmed_drafts_become_overrides_and_release_the_sign_gate`：带草稿的页不能签署。模型怎么回复没测 |
-| 6 版式映射和模板 | 部分 | 拖入成品 SOP 后由 Studio 识别（`POST /api/library/recognize`），在版式草稿（`/api/library/drafts`）里预填网格、放图区域和标注样式，工程师指认字段、表格和勾选框，检查通过后抽母版、署名写入公司库，或给已有版式换母版。`finished_sop_becomes_a_library_layout`、`extraction_drops_panel_shapes_and_names_checkboxes`、`finished_sop_becomes_a_layout_and_new_projects_choose_one` 覆盖母版去掉工序图和压到图上的标注、勾选框按登记名命名、受管格清空，这几项测试待 CI 跑过确认；界面没有实测。由 Agent 起草映射、回写一页自检尚未实现 |
+| 6 版式映射和模板 | 部分 | 拖入成品 SOP 后由 Studio 识别（`POST /api/library/recognize`），在版式草稿（`/api/library/drafts`）里预填网格、放图区域和标注样式，工程师指认字段、表格和勾选框，检查通过后抽母版、署名写入公司库，或给已有版式换母版。`finished_sop_becomes_a_library_layout`、`extraction_drops_panel_shapes_and_names_checkboxes`、`finished_sop_becomes_a_layout` 覆盖母版去掉工序图和压到图上的标注、勾选框按登记名命名、受管格清空，这几项测试待 CI 跑过确认；界面没有实测。由 Agent 起草映射、回写一页自检尚未实现 |
 | 7 视觉模型读图 | 未测 | 没有视觉模型。`view_image` 工具已有，Rebon 补丁 `d21149b` 把图片块送到模型（见 [Rebon 验收](rebon.md)） |
 | 8 断开模型照常可用 | 通过 | `without_the_runtime_only_chat_says_unavailable`：没有运行时只有对话报不可用；`generate_return_and_sign` 不经对话走完生成、回收、署名。界面上模型连不上时只有对话这一轮报错，编审页照常 |
 | 9 Studio 挡下越步的调用 | 部分 | `mcp_agent_writes_drafts_through_the_gates`、`agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities`、`mcp_plan_mode_waits_for_approval`、`ledger_task_blocks_on_fourth_failure_and_reopen_resets_rework`。Agent 收到原因后是否改为补齐或提问，要真实模型 |
@@ -48,7 +48,7 @@
 - 模型一直没回复的对话，标题停在“新对话”：标题只来自 Rebon 的标题更新。
 - @ 引用菜单跟着光标定位，面板靠右时会盖到主区域上（apsara 的 PromptInput 行为）。
 - 模式菜单不标当前模式；排队中的插话没有单独的标记。
-- `create_project` 接受本机绝对路径，能读到 Studio 进程能读的任何文件；导入失败的原因（含路径和 stderr）原样进模型上下文。
+- `open_folder` 的路径按工作说明只取工程师给的，Studio 只挡盘符根目录和自己的数据目录；打开后 Studio 会扫描并读取文件夹里的文件。导入失败的原因（含路径和 stderr）截短后进模型上下文。
 - Agent 没有重开任务的工具，复审不过的工序只能另记一项起草任务返工；受控原件和图纸也没有读取工具，只能引用工程师在对话里给的内容。
 - 子 Agent 的汇报只保留最后 2000 字，工作说明要求复核子 Agent 少领工序、把不通过的写在最后。
 - 桌面版数据目录下旧的 `agent/rebon-config/config.json` 不再使用，里面的明文密钥不会自动删除，要手动删掉。
