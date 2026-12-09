@@ -3,7 +3,6 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { Comment } from "../../model/Comment";
@@ -30,6 +29,7 @@ import { alertClass } from "./form";
 import { ChangeSection, FindingSection, Inspector, inspectorClass, PageSection } from "./Inspector";
 import { InspectorRail, type RailItem } from "./InspectorRail";
 import { OperationStatus } from "./OperationStatus";
+import { OperationSheetTabs } from "./OperationSheetTabs";
 import { OperationWorkspaceFrame } from "./OperationWorkspaceFrame";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
@@ -386,16 +386,13 @@ export function OperationPage({ project, library, review, pages, operationId, pa
             hasDrafts={pageDrafts.cells.length > 0} retry={pageDrafts.reload} />
           <span className="flex-1" />
           {operationPages.length > 1 ? (
-            <Tabs value={page?.id ?? ""} onValueChange={(id) => navigate({ page: "operation", operationId: operation.id, pageId: id })}>
-              <TabsList className="group-data-horizontal/tabs:h-7">
-                {operationPages.map((item) => (
-                  <TabsTrigger key={item.id} value={item.id}>
-                    {item.sheetName}
-                    <CommentCount count={openCount(comments, [item.id])} />
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
+            <OperationSheetTabs
+              items={operationPages.map((item) => ({
+                id: item.id, name: item.sheetName, openComments: openCount(comments, [item.id]),
+              }))}
+              activeId={page?.id}
+              onSelect={(id) => navigate({ page: "operation", operationId: operation.id, pageId: id })}
+            />
           ) : (
             page && (
               <span className="text-sm whitespace-nowrap text-muted-foreground">
