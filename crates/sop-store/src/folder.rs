@@ -126,6 +126,7 @@ impl Store {
     ) -> Result<Project> {
         let mut project = self.project(id)?;
         let before = product_label(&project);
+        let named = (project.name.clone(), project.model.clone());
         if let Some(name) = patch.name {
             let name = name.trim();
             if name.is_empty() {
@@ -152,18 +153,22 @@ impl Store {
             }
             project.folder = Some(folder);
         }
+        // 改页眉不是 Agent 草稿，署名前查不出来：有工序页以后，名称和型号只由工程师改。
+        // 按字段比，拼成的页眉碰巧不变的改法也拦下。
+        if (project.name != named.0 || project.model != named.1)
+            && !matches!(by, Actor::Engineer { .. })
+            && !self.pages(id)?.is_empty()
+        {
+            return Err(StoreError::Conflict(
+                "项目已有工序页，名称和型号会改到每页页眉，请工程师在项目信息里改".into(),
+            ));
+        }
         let product = product_label(&project);
         let pages = if product == before {
             Vec::new()
         } else {
             self.pages(id)?
         };
-        // 改页眉不是 Agent 草稿，署名前查不出来：有工序页以后，名称和型号只由工程师改。
-        if !pages.is_empty() && !matches!(by, Actor::Engineer { .. }) {
-            return Err(StoreError::Conflict(
-                "项目已有工序页，名称和型号会改到每页页眉，请工程师在项目信息里改".into(),
-            ));
-        }
         let tx = self.db.transaction()?;
         save_project(&tx, &project)?;
         for mut page in pages {

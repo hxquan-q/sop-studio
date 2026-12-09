@@ -313,21 +313,26 @@ impl Store {
             .is_current(project, page, id))
     }
 
-    /// 撤回一条图位草稿：它挂上的图还在时换回挂图前的样子，返回是否改了页。
+    /// 撤回一条图位草稿：它挂上的图还在时换回 `origin` 挂图前的样子，返回是否改了页。
+    /// `origin` 是要退回到的那次写入：前面被撤回的草稿挂的图不会再挂回来。
     pub(crate) fn revert_panel_draft(
         &self,
         write: &PageWrite,
+        origin: &PageWrite,
         project: &mut Project,
         page: &mut Page,
     ) -> Result<bool> {
         let FieldRef::Panel { id } = &write.target else {
             return Ok(false);
         };
-        let PanelChange { before, after } = self.panel_change(write)?;
-        if !after.is_current(project, page, id) {
+        if !self
+            .panel_change(write)?
+            .after
+            .is_current(project, page, id)
+        {
             return Ok(false);
         }
-        before.apply(project, page, id);
+        self.panel_change(origin)?.before.apply(project, page, id);
         Ok(true)
     }
 

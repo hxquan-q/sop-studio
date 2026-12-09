@@ -9,10 +9,12 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, OperationKind, PageWrite,
-    Revision, Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, Turn,
-    TurnOutcome, UserMessage, WriteState,
+    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, Operation, OperationKind,
+    PageWrite, Revision, Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState,
+    Turn, TurnOutcome, UserMessage, WriteState,
 };
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::author::{RecipeMaterial, build_materials, check_kind_change};
 use crate::edit::{apply_value, editable_fields, field_value};
@@ -393,6 +395,18 @@ impl Store {
         self.conversation(id)?;
         if last_turn(&self.db, id)?.is_some_and(|t| t.outcome.is_none()) {
             return Err(StoreError::Conflict("对话正在运行，请先停止再删除".into()));
+        }
+        // 确认和撤回草稿要找它所在的轮次；轮次删了，草稿就一直挡着署名。
+        let drafts: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM page_writes WHERE state = 'draft'
+             AND turn_id IN (SELECT id FROM turns WHERE conversation_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if drafts > 0 {
+            return Err(StoreError::Conflict(
+                "对话里还有待确认的草稿，先确认或撤回再删除".into(),
+            ));
         }
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM events WHERE conversation_id = ?1", [id])?;
@@ -1133,7 +1147,7 @@ impl Store {
                         operation_id: page.operation_id.clone(),
                     },
                     before: String::new(),
-                    after: "无新增投料".to_owned(),
+                    after: NO_NEW_MATERIAL.to_owned(),
                     rationale: rationale.clone(),
                     sources: draft.sources.clone(),
                     base_version,
@@ -1322,7 +1336,12 @@ impl Store {
                 continue;
             };
             let holds = match &last.target {
-                FieldRef::Operation { .. } => !last.after.trim().is_empty(),
+                FieldRef::Operation { operation_id } => self
+                    .project(id)?
+                    .route
+                    .iter()
+                    .find(|o| o.id == *operation_id)
+                    .is_some_and(|op| operation_holds(op, &last.after)),
                 FieldRef::Panel { .. } => {
                     self.panel_draft_holds(last, &self.project(id)?, &page)?
                 }
@@ -1332,7 +1351,8 @@ impl Store {
                 let ids: Vec<&str> = group.iter().map(|w| w.id.as_str()).collect();
                 page.overrides.push(FieldOverride {
                     field: last.target.clone(),
-                    before: first.before.clone(),
+                    // 之前被撤回、又被这组盖掉的草稿值不算原值。
+                    before: self.revert_origin(first)?.before,
                     after: last.after.clone(),
                     basis: Source {
                         kind: SourceKind::Engineer,
@@ -1397,6 +1417,32 @@ impl Store {
         Ok(out)
     }
 
+    /// 撤回 `w` 时退回到哪次写入之前。`w` 盖掉的是同一格上一条还没确认的草稿、那条草稿后来
+    /// 被撤回了，`w` 写入前的值就已被否掉，接着往前退。上一条在 `w` 写入前就撤回了的，
+    /// `w` 写入前的值是撤回之后别人改的，到此为止；新增物料行的草稿也到此为止。
+    fn revert_origin(&self, w: &PageWrite) -> Result<PageWrite> {
+        let earlier: Vec<PageWrite> = list(
+            &self.db,
+            "SELECT body FROM page_writes WHERE project_id = ?1 AND page_id = ?2
+             AND rowid < (SELECT rowid FROM page_writes WHERE project_id = ?1 AND id = ?3)
+             ORDER BY rowid DESC",
+            [w.project_id.as_str(), w.page_id.as_str(), w.id.as_str()],
+        )?;
+        let mut origin = w.clone();
+        for prior in earlier.into_iter().filter(|p| p.target == w.target) {
+            let WriteState::Reverted { at, .. } = &prior.state else {
+                break;
+            };
+            let added =
+                matches!(prior.target, FieldRef::Material { .. }) && prior.before.is_empty();
+            if !not_earlier(at, &origin.at) || added || prior.after != origin.before {
+                break;
+            }
+            origin = prior;
+        }
+        Ok(origin)
+    }
+
     fn revert_writes(
         &mut self,
         id: &str,
@@ -1423,15 +1469,19 @@ impl Store {
             for w in writes.iter().rev().filter(|w| w.page_id == *page_id) {
                 match &w.target {
                     FieldRef::Panel { .. } => {
-                        changed |= self.revert_panel_draft(w, &mut project, &mut page)?;
+                        let origin = self.revert_origin(w)?;
+                        changed |= self.revert_panel_draft(w, &origin, &mut project, &mut page)?;
                     }
                     FieldRef::Operation { operation_id } => {
-                        if let Some(op) = project.route.iter_mut().find(|o| o.id == *operation_id) {
-                            if let Some(kind) = parse_operation_kind_label(&w.before) {
-                                op.kind = kind;
-                                changed = true;
-                            } else if w.after == "无新增投料" {
+                        let origin = self.revert_origin(w)?;
+                        if let Some(op) = project.route.iter_mut().find(|o| o.id == *operation_id)
+                            && operation_holds(op, &w.after)
+                        {
+                            if w.after == NO_NEW_MATERIAL {
                                 op.no_new_material = false;
+                                changed = true;
+                            } else if let Some(kind) = parse_operation_kind_label(&origin.before) {
+                                op.kind = kind;
                                 changed = true;
                             }
                         }
@@ -1448,7 +1498,8 @@ impl Store {
                     }
                     _ => {
                         if field_value(&page, &w.target, &f).as_deref() == Some(w.after.as_str()) {
-                            apply_value(&mut page, &w.target, &w.before, &f)?;
+                            let origin = self.revert_origin(w)?;
+                            apply_value(&mut page, &w.target, &origin.before, &f)?;
                             changed = true;
                         }
                     }
@@ -1501,6 +1552,24 @@ impl Store {
         tx.commit()?;
         Ok(writes)
     }
+}
+
+/// 工序草稿写“无新增投料”时的新值；其余工序草稿写的是类别名。
+const NO_NEW_MATERIAL: &str = "无新增投料";
+
+/// 工序现在还是 `after` 这条草稿写成的样子。
+fn operation_holds(op: &Operation, after: &str) -> bool {
+    if after == NO_NEW_MATERIAL {
+        op.no_new_material
+    } else {
+        operation_kind_label(op.kind) == after.trim()
+    }
+}
+
+/// RFC 3339 时间 `a` 不早于 `b`；读不出时间时按早于算。
+fn not_earlier(a: &str, b: &str) -> bool {
+    let parse = |s: &str| OffsetDateTime::parse(s, &Rfc3339).ok();
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a >= b)
 }
 
 fn operation_kind_label(kind: OperationKind) -> &'static str {

@@ -73,6 +73,39 @@ it("对话面板重建后，这段对话没发出的文字还在；换到别的�
   expect(await screen.findByRole("combobox", { name: "消息" })).toHaveValue("");
 });
 
+it("重试出错的那一轮不会清掉输入框里还没发的内容", async () => {
+  localStorage.setItem("sop-studio.conversation", "c1");
+  vi.stubGlobal("EventSource", FakeSource);
+  const fetch = vi.fn(async (url: string) => {
+    if (url === "/api/conversations") return Response.json([]);
+    if (url === "/api/conversations/c1") return Response.json({ conversation, turns: [], tasks: [] });
+    if (url === "/api/conversations/c1/messages") return Response.json({ id: "c1-t2" });
+    return new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const panel = () => (
+    <TooltipProvider>
+      <SidebarProvider>
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
+          onToggleCanvas={() => {}} />
+      </SidebarProvider>
+    </TooltipProvider>
+  );
+
+  const first = render(panel());
+  emit({ kind: "turnStarted", message: { text: "改 A05", mentions: [], attachments: [] }, mode: "dispatch", model });
+  emit({ kind: "error", message: "连不上" });
+  emit({ kind: "turnFinished", outcome: { kind: "failed", message: "连不上" }, pages: [], cells: 0 });
+  fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
+  fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+  await vi.waitFor(() => expect(fetch.mock.calls.some(([url]) => url === "/api/conversations/c1/messages")).toBe(true));
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+
+  first.unmount();
+  render(panel());
+  expect(await screen.findByRole("combobox", { name: "消息" })).toHaveValue("先别发");
+});
+
 it("停止发出后到这一轮结束前显示正在停止，不能再停；停止失败时可以再点", async () => {
   localStorage.setItem("sop-studio.conversation", "c1");
   vi.stubGlobal("EventSource", FakeSource);

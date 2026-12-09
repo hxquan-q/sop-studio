@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraftStep;
-use sop_model::{Finding, Side, ViewPurpose};
+use sop_model::{Finding, Side, Source, SourceKind, ViewPurpose};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
@@ -193,7 +193,7 @@ pub(crate) async fn queue(
     };
     let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
     let (id, page, wanted) = (project_id.clone(), page_id.clone(), slots.clone());
-    let (step, sha256, rects, cache) = with_store(state, move |store| {
+    let (step, file, rects, cache) = with_store(state, move |store| {
         let layout_id = store.page(&id, &page)?.layout_id;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
@@ -219,9 +219,22 @@ pub(crate) async fn queue(
                 Ok(grid.area(range)?)
             })
             .collect::<sop_store::Result<Vec<_>>>()?;
-        Ok((step, file.sha256, rects, store.solidcraft_cache()))
+        Ok((step, file, rects, store.solidcraft_cache()))
     })
     .await?;
+    // 草稿的依据从这次出图用的 STEP 原件记起；挂图前原件换了，作业会失败，不会记错。
+    let draft = draft.map(|mut draft| {
+        draft.sources.insert(
+            0,
+            Source {
+                kind: SourceKind::Cad,
+                reference: file.path.clone(),
+                note: Some(format!("SHA-256 {}", file.sha256)),
+            },
+        );
+        draft
+    });
+    let sha256 = file.sha256;
 
     let requests: Vec<ViewRequest> = sides
         .into_iter()

@@ -22,8 +22,8 @@ use sop_model::{
     Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
-    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft, RenderedPanel,
-    SourceFile, Store, StoreError, TaskChange, sha256_hex,
+    DraftCell, NewTask, OperationDraft, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft,
+    RenderedPanel, SourceFile, Store, StoreError, TaskChange, sha256_hex,
 };
 use sop_writer::{
     BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
@@ -836,11 +836,9 @@ fn running_turn(store: &mut Store) -> Result<(String, String), Box<dyn Error>> {
     Ok((conversation.id, turn.id))
 }
 
-#[test]
-fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
-    let (_dir, mut store) = store()?;
-    let original = store.page(ID, "OP2")?;
-    let view: View = serde_json::from_value(json!({
+/// 工序二第二个图位的视图。
+fn op2_view() -> Result<View, serde_json::Error> {
+    serde_json::from_value(json!({
         "id": "Panel_OP2_1", "purpose": "localAssembly",
         "source": { "kind": "cad", "recipe": {
             "selectors": [], "camera": {
@@ -851,7 +849,174 @@ fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
             "side": "front", "verified": []
         }},
         "anchors": []
-    }))?;
+    }))
+}
+
+fn render_draft(turn: &str) -> RenderDraft {
+    RenderDraft {
+        turn_id: turn.into(),
+        actor: agent(),
+        rationale: "看清装入位置".into(),
+        sources: Vec::new(),
+    }
+}
+
+#[test]
+fn undoing_agent_drafts_oldest_first_does_not_bring_back_a_withdrawn_value() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let original = store.page(ID, "OP2")?;
+    let rect = original.panels[0].rect;
+    let render = |png: Vec<u8>| -> Result<RenderedPanel, serde_json::Error> {
+        Ok(RenderedPanel {
+            view: op2_view()?,
+            rect,
+            callouts: Vec::new(),
+            png,
+        })
+    };
+    let version = |store: &Store| store.versioned_page(ID, "OP2").map(|p| p.version);
+    let (cid, first) = running_turn(&mut store)?;
+    store.attach_view_draft(ID, "OP2", render(pixel(false))?, &render_draft(&first))?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &first,
+        &agent(),
+        version(&store)?,
+        vec![qty("5")],
+    )?;
+    store.finish_turn(&first, TurnOutcome::Completed)?;
+    let second = store
+        .start_turn(&cid, message("换个角度"), ChatMode::Dispatch, model())?
+        .id;
+    store.attach_view_draft(ID, "OP2", render(pixel(true))?, &render_draft(&second))?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &second,
+        &agent(),
+        version(&store)?,
+        vec![qty("6")],
+    )?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+
+    store.revert_turn(&first, "工程师")?;
+    assert_eq!(
+        store.page(ID, "OP2")?.panels[1].image,
+        format!("media/{}.png", &sha256_hex(&pixel(true))[..16]),
+        "后一轮的图还在"
+    );
+    store.revert_turn(&second, "工程师")?;
+    let page = store.page(ID, "OP2")?;
+    assert_eq!(page.panels, original.panels, "前一轮撤回的图不再挂回来");
+    assert!(store.project(ID)?.views.is_empty());
+    assert_eq!(
+        page.materials, original.materials,
+        "前一轮撤回的用量也不回来"
+    );
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn undoing_a_draft_keeps_a_value_the_engineer_set_after_an_earlier_withdrawal() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let version = |store: &Store| store.versioned_page(ID, "OP2").map(|p| p.version);
+    let (cid, first) = running_turn(&mut store)?;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &first,
+        &agent(),
+        version(&store)?,
+        vec![qty("5")],
+    )?;
+    store.finish_turn(&first, TurnOutcome::Completed)?;
+    store.revert_turn(&first, "工程师")?;
+    store.generate(ID)?;
+    let proposal = store.add_proposal(
+        ID,
+        ProposalDraft {
+            page_id: "OP2".into(),
+            target: qty_target(),
+            after: "5".into(),
+            rationale: "BOM 每台用 5 件".into(),
+            sources: Vec::new(),
+            author: "工艺员".into(),
+        },
+    )?;
+    store.accept_proposal(ID, &proposal.id, "主管")?;
+    let second = store
+        .start_turn(&cid, message("再核对一次"), ChatMode::Dispatch, model())?
+        .id;
+    store.write_drafts(
+        ID,
+        "OP2",
+        &second,
+        &agent(),
+        version(&store)?,
+        vec![qty("6")],
+    )?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+
+    store.revert_turn(&second, "工程师")?;
+    assert_eq!(
+        store.page(ID, "OP2")?.materials[1].qty_page,
+        Quantity::Count { value: 5 },
+        "退回主管采纳的值，不退到更早被撤回的草稿之前"
+    );
+    Ok(())
+}
+
+#[test]
+fn undoing_operation_kind_drafts_oldest_first_restores_the_original_kind() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let op = store.page(ID, "OP2")?.operation_id;
+    let kind_of = |store: &Store| -> Result<OperationKind, StoreError> {
+        store
+            .project(ID)?
+            .route
+            .iter()
+            .find(|o| o.id == op)
+            .map(|o| o.kind)
+            .ok_or_else(|| StoreError::Invalid("没有工序二".into()))
+    };
+    let original = kind_of(&store)?;
+    let [a, b] = if original == OperationKind::Inspection {
+        [OperationKind::Testing, OperationKind::Packing]
+    } else {
+        [OperationKind::Inspection, OperationKind::Testing]
+    };
+    let kind = |kind: OperationKind| OperationDraft {
+        kind: Some(kind),
+        no_new_material: None,
+        materials: None,
+        rationale: "按工艺路线改类别".into(),
+        sources: Vec::new(),
+    };
+    let version = |store: &Store| store.versioned_page(ID, "OP2").map(|p| p.version);
+    let (cid, first) = running_turn(&mut store)?;
+    store.draft_operation(ID, "OP2", &first, &agent(), version(&store)?, kind(a))?;
+    store.finish_turn(&first, TurnOutcome::Completed)?;
+    let second = store
+        .start_turn(&cid, message("再改类别"), ChatMode::Dispatch, model())?
+        .id;
+    store.draft_operation(ID, "OP2", &second, &agent(), version(&store)?, kind(b))?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+
+    store.revert_turn(&first, "工程师")?;
+    assert_eq!(kind_of(&store)?, b, "后一轮的类别还在");
+    store.revert_turn(&second, "工程师")?;
+    assert_eq!(kind_of(&store)?, original);
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let original = store.page(ID, "OP2")?;
+    let view = op2_view()?;
     let rect = original.panels[0].rect;
     let render = |png: Vec<u8>| RenderedPanel {
         view: view.clone(),
@@ -861,12 +1026,7 @@ fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
     };
     let image = |png: Vec<u8>| format!("media/{}.png", &sha256_hex(&png)[..16]);
     let (_cid, turn) = running_turn(&mut store)?;
-    let draft = RenderDraft {
-        turn_id: turn.clone(),
-        actor: agent(),
-        rationale: "看清装入位置".into(),
-        sources: Vec::new(),
-    };
+    let draft = render_draft(&turn);
 
     let drafted = store.attach_view_draft(ID, "OP2", render(pixel(false)), &draft)?;
     assert_eq!(drafted.panels[1].image, image(pixel(false)));
@@ -1403,6 +1563,11 @@ fn confirm_all_drafts_and_delete_conversation_work() -> TestResult {
     // 运行中的对话不能删除
     assert!(store.delete_conversation(&cid).is_err());
     store.finish_turn(&turn, TurnOutcome::Completed)?;
+    // 还有待确认的草稿时也不能：删了轮次，草稿就确认不了也撤不回
+    assert!(matches!(
+        store.delete_conversation(&cid),
+        Err(StoreError::Conflict(_))
+    ));
 
     // 批量确认全部待确认草稿
     let confirmed = store.confirm_all_drafts(ID, "工艺工程师")?;

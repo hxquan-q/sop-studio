@@ -27,7 +27,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 sha2 = "0.11.3"
-time = { version = "0.3.55", features = ["formatting"] }
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tempfile = "3.27.0"
 axum = "0.8.9"
 base64 = "0.23.1"

@@ -675,6 +675,22 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
         assert_eq!(page.page.header.product, "新产品/样机 N-2");
         assert_eq!(page.version, before + 1);
     }
+    // 拼出的页眉不变也不行：名称和型号各自是工程师给的值。
+    let same_header = store.update_project_meta(
+        &id,
+        None,
+        &agent,
+        ProjectPatch {
+            name: Some("新产品/样机 N-2".into()),
+            model: Some(String::new()),
+            ..ProjectPatch::default()
+        },
+    );
+    assert!(
+        matches!(same_header, Err(StoreError::Conflict(_))),
+        "{same_header:?}"
+    );
+    assert_eq!(store.project(&id)?.model, "N-2");
     store.update_project_meta(
         &id,
         None,

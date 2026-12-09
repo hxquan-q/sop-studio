@@ -145,7 +145,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "open_folder",
         access: Access::Main,
-        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能来自工程师，没给就先用 ask 问，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
+        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能照抄工程师写出的完整路径（引号括起或写在一行末尾的、问题的答复或选中的选项），只在句中提到或没给时先用 ask 把路径列成选项请工程师选，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
     },
     ToolDef {
         name: "files",
@@ -1186,11 +1186,13 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     })
     .await?;
     ctx.may_touch(&operation)?;
-    // 主 Agent 安排的出图：完成时由对话运行时告诉它，这一轮等它出完再结束。
-    let done = match (&ctx.role, &state.chat) {
-        (SeatRole::Main, Some(chat)) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
-        _ => None,
+    // 出完时由对话运行时告诉主 Agent，这一轮等它出完再结束。子 Agent 出的图也一样：
+    // 没出完时生成会被拒，主 Agent 要等到这个通知才能接着生成。
+    let done = match &state.chat {
+        Some(chat) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
+        None => None,
     };
+    // 出图用的 STEP 原件由排队时记到依据最前面。
     let draft = RenderDraft {
         turn_id: ctx.turn_id.clone(),
         actor: ctx.actor.clone(),
@@ -1228,7 +1230,7 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
     .await?;
     if !given {
         return Err(ApiError::bad_request(
-            "文件夹路径要照抄工程师在本对话里给的路径（消息、问题的答复或选中的选项）；工程师还没给时先用 ask 问",
+            "文件夹路径要照抄工程师在本对话里给的完整路径：消息里用引号括起或写在一行末尾的、问题的答复或选中的选项。路径只在句中提到、后面还接着字，或工程师还没给时，先用 ask 把路径列成选项请工程师选",
         ));
     }
     let mut incoming = Vec::with_capacity(a.attachments.len());
@@ -1317,23 +1319,30 @@ fn engineer_texts(events: &[ChatEvent]) -> impl Iterator<Item = &str> {
     })
 }
 
-/// `text` 里有完整的 `path`：前面不接着路径字符，后面到此为止（末尾最多多一个分隔符）。
-/// 上级目录和截短的名字都不算。
+/// `text` 里写出了完整的 `path`：用引号括着，或前面不接路径字符、写到一行末尾（都允许末尾
+/// 多一个分隔符）。名字里可以有空格和标点，句中提到、后面还接着字时分不清路径到哪为止，不算。
 fn names_path(text: &str, path: &str) -> bool {
-    let ends = |c: Option<char>| {
-        c.is_none_or(|c| {
-            c.is_whitespace() || "\"'“”‘’「」『』《》<>()（）[]【】,，。;；：:!！?？、".contains(c)
+    const QUOTES: [(char, char); 7] = [
+        ('`', '`'),
+        ('"', '"'),
+        ('\'', '\''),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    let path_char = |c: char| c.is_ascii_alphanumeric() || r"\/._-:".contains(c);
+    text.lines().any(|line| {
+        line.match_indices(path).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = &line[at + path.len()..];
+            let after = after.strip_prefix(['\\', '/']).unwrap_or(after);
+            // 路径里不能有这对引号，否则能从一段引号跨到另一段。
+            let quoted = QUOTES.iter().any(|&(open, close)| {
+                before == Some(open) && after.starts_with(close) && !path.contains([open, close])
+            });
+            quoted || (!before.is_some_and(path_char) && after.trim().is_empty())
         })
-    };
-    let joins =
-        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || r"\/._-:".contains(c));
-    text.match_indices(path).any(|(at, _)| {
-        let mut after = text[at + path.len()..].chars();
-        let mut next = after.next();
-        if matches!(next, Some('\\' | '/')) {
-            next = after.next();
-        }
-        !joins(text[..at].chars().next_back()) && ends(next)
     })
 }
 
@@ -2385,9 +2394,10 @@ mod tests {
     fn a_folder_path_counts_only_when_written_out_in_full() {
         for (text, path) in [
             ("项目放在 D:/a/b", "D:/a/b"),
-            ("放 D:/a/b/ 下", "D:/a/b"),
-            (r"「D:\a\b」", r"D:\a\b"),
-            ("就 D:/a/b。", "D:/a/b"),
+            ("项目放在D:/a/b/ ", "D:/a/b"),
+            ("项目放在\nD:/my project\n资料都在里面", "D:/my project"),
+            (r"「D:\a\b」里有资料", r"D:\a\b"),
+            ("放在 `D:/my project/` 下面", "D:/my project"),
         ] {
             assert!(names_path(text, path), "{text} 写出了 {path}");
         }
@@ -2395,8 +2405,12 @@ mod tests {
             ("项目放在 D:/a/b", "D:/a"),
             ("项目放在 D:/a/bc", "D:/a/b"),
             ("项目放在 D:/a/b", "a/b"),
-            ("项目放在 D:/a/b.txt", "D:/a/b"),
             ("项目放在 D:/a/b/c", "D:/a/b"),
+            ("项目放在 D:/my project", "D:/my"),
+            ("项目放在 D:/a (1)", "D:/a"),
+            ("项目放在 D:/a/b，资料在里面", "D:/a/b"),
+            ("项目放在 `D:/a/b c`", "D:/a/b"),
+            ("项目放「D:/工艺」，型号「X-1」", "D:/工艺」，型号「X-1"),
         ] {
             assert!(!names_path(text, path), "{text} 没有写出 {path}");
         }
