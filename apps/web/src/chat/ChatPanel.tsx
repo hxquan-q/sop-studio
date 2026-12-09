@@ -247,6 +247,14 @@ export function ChatPanel({
         </div>
       </Notice>
     );
+  } else if (view?.conversation.id === cid && view?.turns.length && !state.items.length) {
+    body = (
+      <Centered>
+        <div role="status" aria-label="读取对话记录" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Spinner aria-hidden="true" />读取对话记录
+        </div>
+      </Centered>
+    );
   } else if (!state.items.length && !usable) {
     body = (
       <Notice icon={<Plug />} title="先添加模型服务">
