@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { recognizeWorkbook } from "../lib/api";
+import { ApiError, recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
 import type { Attachment } from "../model/Attachment";
 import type { UserMessage } from "../model/UserMessage";
@@ -85,7 +85,9 @@ it("XLSX 检查失败不会暗中转成普通附件，保留原件和文字等�
   vi.mocked(recognizeWorkbook).mockResolvedValueOnce({ sheets: [{ name: "S1", sop: false, matches: [] }] });
   drop(workbook);
   fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("检查暂时超时");
+  expect(await screen.findByRole("alert")).toHaveTextContent("未完成 XLSX 检查，请重试。");
+  expect(screen.queryByText("检查暂时超时")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /更换 XLSX/ })).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("复核工序");
   expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-disabled", "true");
   expect(ensure).not.toHaveBeenCalled();
@@ -93,6 +95,65 @@ it("XLSX 检查失败不会暗中转成普通附件，保留原件和文字等�
   expect(uploadAttachment).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: `重新检查 XLSX：${workbook.name}` }));
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-disabled", "false"));
+  expect(uploadAttachment).not.toHaveBeenCalled();
+});
+
+it("被拒的 XLSX 可逐件更换，仍需明确检查和发送，其他附件及文字不变", async () => {
+  const corrected = new File(["xlsx2"], "corrected.xlsx", { type: workbook.type });
+  const { drop, onSend } = renderComposer();
+  const privateError = "工作簿无法打开：/private/local/sample.xlsx";
+  vi.mocked(recognizeWorkbook).mockRejectedValueOnce(new ApiError(privateError, 400))
+    .mockResolvedValueOnce({ sheets: [{ name: "S1", sop: false, matches: [] }] });
+  vi.mocked(uploadAttachment).mockImplementation(async (_cid, file) => receipt(file, file.name));
+  drop(step, bom, workbook);
+
+  fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
+  const action = await screen.findByRole("button", { name: `更换 XLSX：${workbook.name}` });
+  const row = action.closest('[role="listitem"]')!;
+  const input = row.querySelector<HTMLInputElement>('input[type="file"][accept=".xlsx"]')!;
+  expect(within(row as HTMLElement).getByRole("alert")).toHaveTextContent("Studio 无法检查此 XLSX");
+  expect(within(row as HTMLElement).getByText(/XLSX 检查未完成/)).toBeVisible();
+  expect(screen.queryByText(privateError)).not.toBeInTheDocument();
+
+  fireEvent.change(input, { target: { files: [bom] } });
+  expect(within(row as HTMLElement).getByRole("alert")).toHaveTextContent("原附件未更换");
+  expect(within(row as HTMLElement).getByText(workbook.name)).toBeVisible();
+  fireEvent.change(input, { target: { files: [corrected] } });
+  const check = screen.getByRole("button", { name: `检查 XLSX：${corrected.name}` });
+  expect(check).toHaveFocus();
+  expect(screen.queryByText(workbook.name)).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("复核工序");
+  expect(screen.getByText(step.name)).toBeVisible();
+  expect(screen.getByText(bom.name)).toBeVisible();
+  expect(recognizeWorkbook).toHaveBeenCalledExactlyOnceWith(workbook);
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  const send = screen.getByRole("button", { name: "发送" });
+  expect(send).toHaveAttribute("aria-disabled", "true");
+
+  fireEvent.click(check);
+  await waitFor(() => expect(send).toHaveAttribute("aria-disabled", "false"));
+  expect(recognizeWorkbook).toHaveBeenNthCalledWith(2, corrected);
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.click(send);
+  await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "复核工序", attachments: [step, bom, corrected].map((file) => receipt(file, file.name)),
+  }), false));
+});
+
+it("离开原会话后文件选择器的迟到回执不能更换草稿", async () => {
+  let active = true;
+  const { drop } = renderComposer({ stillActive: () => active });
+  vi.mocked(recognizeWorkbook).mockRejectedValueOnce(new ApiError("无法打开", 400));
+  drop(workbook);
+  fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
+  const action = await screen.findByRole("button", { name: `更换 XLSX：${workbook.name}` });
+  const input = action.closest('[role="listitem"]')!.querySelector('input[type="file"][accept=".xlsx"]')!;
+  active = false;
+  const stale = new File(["xlsx2"], "later.xlsx", { type: workbook.type });
+  fireEvent.change(input, { target: { files: [stale] } });
+  expect(screen.getByText(workbook.name)).toBeVisible();
+  expect(screen.queryByText(stale.name)).not.toBeInTheDocument();
   expect(uploadAttachment).not.toHaveBeenCalled();
 });
 

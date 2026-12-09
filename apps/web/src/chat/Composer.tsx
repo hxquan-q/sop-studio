@@ -12,7 +12,7 @@ import { Mention, MentionContent, MentionInput, MentionItem } from "@/components
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
-import { createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
+import { ApiError, createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { navigate, type Route } from "../lib/route";
 import type { Attachment as AttachmentFile } from "../model/Attachment";
@@ -300,6 +300,18 @@ export function Composer({
     setFiles((previous) => previous.filter((entry) => entry.id !== id));
   }
 
+  function replaceRejectedWorkbook(id: number, file: File) {
+    if (filesLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return false;
+    const entry = draftFiles.getSnapshot().find((item) => item.id === id);
+    if (entry?.kind !== "unchecked" || !entry.error?.replaceable) return false;
+    if (!WORKBOOK.test(file.name)) {
+      patchFile(id, { error: { ...entry.error, message: "请选择 .xlsx 工作簿；原附件未更换。" } });
+      return false;
+    }
+    patchFile(id, { file, error: undefined });
+    return true;
+  }
+
   async function act(entry: DraftFile, action: "check" | "layout" | "return") {
     if (filesLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return;
     if (action === "return" && !projectId) return;
@@ -327,7 +339,14 @@ export function Composer({
         onNavigate({ page: "review", revision: revision.number });
       }
     } catch (error) {
-      if (inScope()) patchFile(entry.id, { error: { action: action === "check" ? "check" : "workbook", message: errorText(error) } });
+      if (!ownsFiles()) return;
+      if (action === "check") {
+        const rejected = error instanceof ApiError && (error.status === 400 || error.status === 413);
+        patchFile(entry.id, { error: { action: "check", replaceable: rejected,
+          message: rejected ? "Studio 无法检查此 XLSX。更换后请重新检查。" : "未完成 XLSX 检查，请重试。" } });
+      } else {
+        patchFile(entry.id, { error: { action: "workbook", message: errorText(error) } });
+      }
     } finally {
       fileBusy.current = false;
       if (inScope()) setFileAction(undefined);
@@ -418,7 +437,7 @@ export function Composer({
               removeFocus={() => { setDismissed(focusKey); inputRef.current?.focus(); }}
               remove={(value) => { setMentions(mentions.filter((item) => item !== value)); inputRef.current?.focus(); }} />
             <DraftAttachments files={files} active={fileAction} locked={filesLocked} localLocked={preparing || sending} canReturn={Boolean(projectId)}
-              check={(file) => { void act(file, "check"); }}
+              check={(file) => { void act(file, "check"); }} replace={replaceRejectedWorkbook}
               workbook={(file, action) => { void act(file, action); }}
               useAsAttachment={(entry) => {
                 if (fileBusy.current || sendingNow.current || !ownsFiles()) return;
