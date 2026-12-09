@@ -8,7 +8,13 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -16,7 +22,7 @@ use axum::body::to_bytes;
 use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Policy};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sop_agent::fake::FakeLauncher;
+use sop_agent::{AgentError, LaunchSpec, Launched, Launcher, fake::FakeLauncher};
 use sop_model::{
     AnswerChoice, Attachment, ChatEvent, ChatMode, Conversation, EventBody, FieldRef, JobState,
     ModelRef, Page, PageWrite, Project, ReceiptSourceBinding, ReceiptWorkbook, ReviewState,
@@ -32,9 +38,9 @@ use sop_writer::{
 };
 use tempfile::TempDir;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::oneshot,
-    task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
 
@@ -43,45 +49,148 @@ const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本页配图核对";
 
+/// Reader 和 writer 各持一份租约。退出时检查两者确实已被旧 Driver 释放。
+struct Pipe<T> {
+    inner: T,
+    live: Arc<AtomicUsize>,
+}
+
+impl<T> Pipe<T> {
+    fn new(inner: T, live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner,
+            live: Arc::clone(live),
+        }
+    }
+}
+
+impl<T> Drop for Pipe<T> {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Pipe<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Pipe<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct TrackedLauncher {
+    fake: FakeLauncher,
+    live: Arc<AtomicUsize>,
+}
+
+impl Launcher for TrackedLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> std::result::Result<Launched, AgentError> {
+        let Launched {
+            reader,
+            writer,
+            child,
+        } = self.fake.launch(spec)?;
+        Ok(Launched {
+            reader: Box::new(Pipe::new(reader, &self.live)),
+            writer: Box::new(Pipe::new(writer, &self.live)),
+            child,
+        })
+    }
+}
+
 struct Running {
     origin: Url,
     close: oneshot::Sender<()>,
-    done: JoinHandle<std::io::Result<()>>,
+    retired: oneshot::Receiver<()>,
+    owner: JoinHandle<std::result::Result<(), String>>,
+    live: Arc<AtomicUsize>,
 }
 
 impl Running {
     async fn open(root: &Path, solidcraft: &Path, fake: &FakeLauncher) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
-        let config = ChatConfig::new(
-            Arc::new(fake.clone()),
-            root.join("chat"),
-            origin.origin().ascii_serialization(),
-        );
-        let app = AppState::new(
-            Store::open(root.join("store"))?,
-            None,
-            Some(solidcraft.to_owned()),
-        )?
-        .with_chat(config)?;
+        let root = root.to_owned();
+        let solidcraft = solidcraft.to_owned();
+        let live = Arc::new(AtomicUsize::new(0));
+        let launcher = TrackedLauncher {
+            fake: fake.clone(),
+            live: Arc::clone(&live),
+        };
+        let (ready, address) = oneshot::channel();
         let (close, signal) = oneshot::channel();
-        let done = tokio::spawn(async move {
-            axum::serve(listener, app.router())
-                .with_graceful_shutdown(async {
-                    let _ = signal.await;
-                })
-                .await
-        });
+        let (retired, exited) = oneshot::channel();
+        // 不把服务任务留在测试客户端的 Tokio 上。只有独占运行时已销毁，
+        // 它拥有的 Driver 和其他异步任务均已取消后，才通知客户端可重新开库。
+        let owner = std::thread::Builder::new()
+            .name("sop-test-service".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let result: Result = runtime.block_on(async move {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+                    let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+                    let config = ChatConfig::new(
+                        Arc::new(launcher),
+                        root.join("chat"),
+                        origin.origin().ascii_serialization(),
+                    );
+                    let app =
+                        AppState::new(Store::open(root.join("store"))?, None, Some(solidcraft))?
+                            .with_chat(config)?;
+                    ready.send(origin).map_err(|_| "测试客户端没等到服务地址")?;
+                    axum::serve(listener, app.router())
+                        .with_graceful_shutdown(async {
+                            let _ = signal.await;
+                        })
+                        .await?;
+                    Ok(())
+                });
+                drop(runtime);
+                let _ = retired.send(());
+                result.map_err(|e| e.to_string())
+            })?;
+        let origin = timeout(Duration::from_secs(10), address).await??;
         Ok(Self {
             origin,
             close,
-            done,
+            retired: exited,
+            owner,
+            live,
         })
     }
 
     async fn stop(self) -> Result {
         let _ = self.close.send(());
-        timeout(Duration::from_secs(10), self.done).await???;
+        timeout(Duration::from_secs(15), self.retired).await??;
+        self.owner.join().map_err(|_| "服务线程未能正常退出")??;
+        assert_eq!(
+            self.live.load(Ordering::SeqCst),
+            0,
+            "旧 ACP 读写连接必须全部释放"
+        );
         Ok(())
     }
 }
@@ -106,6 +215,12 @@ impl Studio {
     }
 
     async fn reopen(&mut self) -> Result {
+        let running = self.runtime.as_ref().ok_or("服务还没有打开")?;
+        assert_eq!(
+            running.live.load(Ordering::SeqCst),
+            2,
+            "必须先观察到旧 ACP 的两个连接端"
+        );
         self.stop().await?;
         let service = Running::open(&self.root, &self.solidcraft, &self.fake).await?;
         self.origin = service.origin.clone();
