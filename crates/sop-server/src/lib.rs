@@ -13,6 +13,7 @@ mod mcp;
 mod renders;
 mod routes;
 mod runtime;
+mod viewer;
 
 pub use api::{
     AnswerRequest, ByRequest, ChatSettingsPatch, ConfirmRequest, ConversationPatch,
