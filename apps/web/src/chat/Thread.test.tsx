@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { MessageScrollerProvider } from "@/components/ui/message-scroller";
 import type { ChatEvent } from "../model/ChatEvent";
@@ -149,4 +149,31 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
   expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
   rerender(view({ ...current, turns: [] }));
   expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
+});
+
+it("单次工具调用的文字状态从真实回执变化，调用成功不把出图作业当成完成", () => {
+  const initial = [
+    event(1, { kind: "turnStarted", message: { text: "安排配图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, { kind: "toolCall", callId: "c", tool: "render", title: "安排合成配图", input: "{}" }),
+  ];
+  const ctx = (tail: ChatEvent[] = []): ThreadContext => ({
+    state: replay([...initial, ...tail]), turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
+  });
+  const view = (context: ThreadContext) => <MessageScrollerProvider><Thread ctx={context} /></MessageScrollerProvider>;
+  const { rerender } = render(view(ctx()));
+  expect(screen.getByRole("button", { name: /安排合成配图.*调用中/ })).toBeVisible();
+  rerender(view(ctx([
+    event(3, { kind: "toolResult", callId: "c", outcome: { kind: "ok" }, output: "", pages: [] }),
+    event(4, { kind: "job", jobId: "render-synthetic", title: "合成配图作业", done: 0, total: 1, state: { kind: "running" } }),
+  ])));
+  expect(screen.getByRole("button", { name: /安排合成配图.*调用成功/ })).toBeVisible();
+  expect(screen.getByRole("progressbar", { name: "合成配图作业" })).toHaveAttribute("aria-valuenow", "0");
+  expect(screen.getByRole("button", { name: "取消合成配图作业" })).toBeVisible();
+
+  rerender(view(ctx([
+    event(3, { kind: "toolResult", callId: "c", outcome: { kind: "blocked", reason: "仍待人工确认" }, output: "", pages: [] }),
+  ])));
+  const blocked = screen.getByRole("button", { name: /安排合成配图.*已阻止/ });
+  expect(within(blocked).getByText("已阻止")).toBeVisible();
+  expect(screen.getByText("仍待人工确认")).toBeVisible();
 });
