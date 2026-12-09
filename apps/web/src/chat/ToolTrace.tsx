@@ -28,31 +28,33 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
   calls: ToolCall[]; phase: ToolPhase; jobs?: Record<string, JobView>; connected: boolean; anchor?: string;
 }) {
   if (!calls.length) return null;
-  const counts = new Map<ToolState, number>();
-  for (const call of calls) {
-    const state = toolState(call, phase);
-    counts.set(state, (counts.get(state) ?? 0) + 1);
+  const rows = calls.map((call) => ({ call, state: toolState(call, phase), render: renderEvidence(call, jobs, connected) }));
+  const counts = new Map<string, number>();
+  for (const { state, render } of rows) {
+    const label = render?.label ?? STATES[state].label;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   return (
     <Trace className="gap-0 divide-y border-y bg-card" role="group" aria-label="工具调用">
       {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">工具调用 {calls.length} 次</span>
-        {(Object.keys(STATES) as ToolState[]).map((state) => counts.has(state)
-          ? <span className="whitespace-nowrap" key={state}>{STATES[state].label} {counts.get(state)}</span> : null)}
+        {[...counts].map(([label, count]) =>
+          <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
       </div>}
-      {calls.map((call, index) => <Tool key={`${call.callId}:${index}`} call={call} phase={phase}
-        jobs={jobs} connected={connected} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
+      {rows.map(({ call, state, render }, index) => <Tool key={`${call.callId}:${index}`} call={call} state={state}
+        render={render} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
     </Trace>
   );
 }
 
-function Tool({ call, phase, jobs, connected, id }: {
-  call: ToolCall; phase: ToolPhase; jobs?: Record<string, JobView>; connected: boolean; id?: string;
+function Tool({ call, state, render, id }: {
+  call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>; id?: string;
 }) {
-  const state = toolState(call, phase);
   const { label, tone, icon: StatusIcon } = STATES[state];
-  const Icon = state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
-  const render = renderEvidence(call, jobs, connected);
+  const Icon = render?.kind === "pending" || render?.kind === "missing" ? Clock3
+    : render?.kind === "running" ? LoaderCircle : render?.kind === "failed" ? OctagonX
+    : render?.kind === "cancelled" || render?.kind === "unsynced" ? CircleDashed
+    : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
   const nextStep = state === "blocked" ? "核对前置条件或工程师审批。"
     : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined;
   const important = render?.tone === "danger" || state === "failed";
@@ -63,7 +65,7 @@ function Tool({ call, phase, jobs, connected, id }: {
       <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 px-2.5 py-1.5 hover:bg-muted/45 focus-visible:ring-inset"
         aria-describedby={nextStep ? nextStepId : undefined}>
         <TraceLine className="grid w-full flex-1 grid-cols-[1rem_minmax(0,1fr)] items-start gap-2">
-          <TraceIcon className="mt-0.5"><Icon className={cn(state === "running" && "text-primary motion-safe:animate-spin",
+          <TraceIcon className="mt-0.5"><Icon className={cn((render?.kind === "running" || state === "running") && "text-primary motion-safe:animate-spin",
             important && "text-destructive", state === "blocked" && "text-warning")} /></TraceIcon>
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
@@ -86,7 +88,7 @@ function Tool({ call, phase, jobs, connected, id }: {
           : "border-warning/45 bg-warning-soft/40 text-foreground")}>{nextStep}</p>}
       <TraceCollapsibleContent className="mx-2.5! ml-[2.125rem]! mt-0! pb-1">
         {state === "unknown" && <p className="mb-1 text-xs wrap-anywhere">这一轮已结束，没有收到此调用的结果。</p>}
-        {render?.label === "出图失败" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}
+        {render?.kind === "failed" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}
         <dl className="flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-xs">
           <div className="min-w-0"><dt>调用</dt><dd className="font-mono text-foreground wrap-anywhere">{call.tool}</dd></div>
           {typeof duration === "number" && Number.isFinite(duration) && duration >= 0 && (

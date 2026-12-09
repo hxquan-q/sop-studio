@@ -222,6 +222,27 @@ it("出图入队不是完成，失败后只从同一轮把请求取回为草稿"
   expect(within(trace).getByText("出图失败")).toBeVisible();
 });
 
+it("出图摘要与各工具行使用同一公开状态，零进度不声称开始", async () => {
+  const preflight: EventBody = { kind: "toolCall", tool: "render_targets", callId: "targets", title: "核对出图依据", input: "" };
+  const f = fixture([start, preflight, { kind: "toolResult", callId: "targets", outcome: { kind: "ok" }, pages: [], output: "" },
+    renderCall, runningJob, renderReceipt]);
+  const trace = await screen.findByRole("group", { name: "工具调用" });
+  const summary = within(trace).getByRole("status");
+  expect(summary).toHaveTextContent("调用完成 1");
+  expect(summary).toHaveTextContent("已入队，等待结果 1");
+  expect(within(trace).getByRole("button", { name: /生成局部图.*已入队，等待结果/ })).toBeVisible();
+  expect(within(screen.getByRole("group", { name: "工序出图" })).getByRole("status")).toHaveTextContent("已入队，等待结果");
+  expect(screen.queryByRole("group", { name: /工序配图/ })).not.toBeInTheDocument();
+
+  f.emit({ ...runningJob, state: { kind: "failed", message: "private-job-path" } });
+  await waitFor(() => expect(summary).toHaveTextContent("出图失败 1"));
+  expect(summary).toHaveTextContent("调用完成 1");
+  expect(summary).not.toHaveTextContent("调用完成 2");
+  expect(summary).not.toHaveTextContent("已入队");
+  expect(within(trace).getByRole("button", { name: /生成局部图.*出图失败/ })).toBeVisible();
+  expect(screen.queryByText("private-job-path")).not.toBeInTheDocument();
+});
+
 it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无法证明的进度", async () => {
   const oldResult: EventBody = { kind: "toolResult", callId: "request-image", outcome: { kind: "ok" }, pages: [], output: '{"jobId":"render-123"}' };
   const f = fixture([start, renderCall, oldResult, completedTurn, otherTurn("t2", start),
@@ -231,12 +252,12 @@ it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无�
   expect(within(oldTrace!).getByText("调用完成")).toBeVisible();
   expect(within(oldTrace!).queryByText("出图完成")).toBeNull();
   expect(within(oldTrace!).queryByText("提交出图请求")).toBeNull();
-  expect(within(newTrace!).getByText("出图中")).toBeVisible();
+  expect(within(newTrace!).getByText("已入队，等待结果")).toBeVisible();
   expect(within(newTrace!).getByText("工具调用 2 次")).toBeVisible();
   expect(within(newTrace!).queryByText(/8\/2/)).toBeNull();
 
   f.emit(otherTurn("wrong-turn", { ...runningJob, done: 2, total: 2, state: { kind: "completed" } }));
-  expect(within(newTrace!).getByText("出图中")).toBeVisible();
+  expect(within(newTrace!).getByText("已入队，等待结果")).toBeVisible();
   f.emit(otherTurn("t2", { ...runningJob, done: 1, total: 2 }));
   expect(await within(newTrace!).findByText("已报告 1/2")).toBeVisible();
   f.disconnect();
