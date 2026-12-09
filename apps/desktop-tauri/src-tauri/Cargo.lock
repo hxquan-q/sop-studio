@@ -3578,6 +3578,7 @@ name = "sop-audit"
 version = "0.1.0"
 dependencies = [
  "quick-xml",
+ "sha2 0.11.3",
  "sop-model",
  "thiserror 2.0.21",
  "zip",

@@ -902,6 +902,200 @@ fn render_draft(turn: &str) -> RenderDraft {
 }
 
 #[test]
+fn repeated_excel_saves_do_not_clear_unreviewed_replacement_of_a_recorded_operation_image()
+-> TestResult {
+    use sop_model::{Selector, SelectorRole, ViewSource};
+    use sop_writer::grid::Grid;
+
+    let (_dir, mut store) = store()?;
+    let template_path = store.root().join("library/templates/test.xlsx");
+    let mut template_file = Package::from_bytes(&fs::read(&template_path)?)?;
+    let logo = template_file
+        .names()
+        .find(|name| template_file.get(name) == Some(b"logo"))
+        .ok_or("missing template logo")?
+        .to_owned();
+    template_file.set(logo, pixel(true));
+    fs::write(template_path, template_file.to_bytes()?)?;
+    let mut project = project()?;
+    let mut op3 = project.route[0].clone();
+    op3.id = "OP3".into();
+    op3.code = "OP3".into();
+    project.route.push(op3);
+    let mut sheet3 = project.book[0].clone();
+    sheet3.sheet_name = "工序三".into();
+    sheet3.operation_id = Some("OP3".into());
+    project.book.push(sheet3);
+    let mut first = recipe()?;
+    let mut second = page("OP3", "工序三", 2, tools())?;
+    first.materials[1].occurrences = vec!["2/4".into()];
+    second.materials[1].part_no = "M-003".into();
+    // 文字相同，但这行没有预设的 STEP 实例；图来自显式选择，而不是用同名料回填。
+    assert_eq!(first.materials[1].name, second.materials[1].name);
+    assert!(second.materials[1].occurrences.is_empty());
+    for page in [&mut first, &mut second] {
+        page.panels.clear();
+        page.callouts.clear();
+    }
+    store.put_project(&project, &[first.clone(), second.clone()])?;
+    let (_, turn) = running_turn(&mut store)?;
+    let rect = Grid::new(&layout()?.map.grid)?.area("A6:D8")?;
+    let mut draft = render_draft(&turn);
+    let first_png = pixel(false);
+    let second_png = pixel(true);
+    for (page, selection, png) in [(&first, "2/4", &first_png), (&second, "2/5", &second_png)] {
+        let mut view = op2_view()?;
+        view.id = format!("Panel_{}_0", page.id);
+        let ViewSource::Cad { recipe } = &mut view.source else {
+            return Err("expected CAD recipe".into());
+        };
+        recipe.selectors = vec![Selector {
+            occurrence_path: selection.into(),
+            role: SelectorRole::Focus,
+        }];
+        draft.sources = vec![Source {
+            kind: SourceKind::Cad,
+            reference: selection.into(),
+            note: None,
+        }];
+        let before = store.versioned_page(ID, &page.id)?;
+        store.attach_view_draft(
+            ID,
+            &page.id,
+            RenderedPanel {
+                view: view.clone(),
+                rect,
+                callouts: Vec::new(),
+                png: png.clone(),
+            },
+            &draft,
+        )?;
+        let after = store.versioned_page(ID, &page.id)?;
+        assert_eq!(after.version, before.version + 1);
+        assert_eq!(after.page.materials, page.materials);
+        let saved = store.project(ID)?;
+        assert!(saved.views.contains(&view), "精确的 CAD 选件应随配图保存");
+        let writes = store.page_drafts(ID, &page.id)?;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].base_version, before.version);
+        assert_eq!(writes[0].actor, draft.actor);
+        assert_eq!(writes[0].sources, draft.sources);
+    }
+    assert!(store.review(ID)?.signatures.is_empty());
+    assert_eq!(store.confirm_all_drafts(ID, "现场工程师")?.len(), 2);
+    let r1 = store.generate(ID)?;
+    let original_signature = store.sign(
+        ID,
+        r1.number,
+        &r1.file.sha256,
+        "现场复审",
+        SignRole::Reviewer,
+    )?;
+    let (_, original) = store.revision_bytes(ID, r1.number)?;
+    let xlsx = BookView::open(&original)?;
+    let independent = Workbook::open_for_receipt(&original)?;
+    let pictures = independent.receipt_pictures()?;
+    for (page, part, png) in [
+        (&first, "M-002", &first_png),
+        (&second, "M-003", &second_png),
+    ] {
+        let sheet = xlsx.sheet(&page.sheet_name)?;
+        assert_eq!(
+            sheet.text("D2")?.as_deref(),
+            Some(page.operation_id.as_str())
+        );
+        assert_eq!(sheet.text("A6")?.as_deref(), Some(part));
+        let id = format!("Panel_{}_0", page.id);
+        let picture = pictures
+            .iter()
+            .find(|pic| pic.sheet == page.sheet_name && pic.name == id)
+            .ok_or("missing embedded picture")?;
+        assert_eq!(picture.from_cell.as_deref(), Some("A6"));
+        assert_eq!(picture.bytes, png);
+    }
+
+    // Excel 的替换图片保留形状名和锚点，只替换第二道工序的内嵌图片。
+    let other_part = pictures
+        .iter()
+        .find(|pic| pic.name == "Panel_OP3_0")
+        .ok_or("missing OP3 picture")?;
+    let mut package = Package::from_bytes(&original)?;
+    package.set(&other_part.media_part, first_png.clone());
+    let returned = package.to_bytes()?;
+    let r2 = store.upload(ID, "换过图片.xlsx", &returned)?;
+    // 同一份图再另存一次。自己的上一版也已是错图，不能靠版本差异确认其身份。
+    let rebound_xml = format!("{}\n", package.text("xl/workbook.xml")?);
+    package.set("xl/workbook.xml", rebound_xml.into_bytes());
+    let saved_again = package.to_bytes()?;
+    assert_ne!(saved_again, returned);
+    if let Some(out) = std::env::var_os("SOP_CAD_BINDING_TEST_EXPORT") {
+        let out = std::path::PathBuf::from(out);
+        fs::write(out.join("original.xlsx"), &original)?;
+        fs::write(out.join("returned-again.xlsx"), &saved_again)?;
+    }
+    let r3 = store.upload(ID, "再次另存.xlsx", &saved_again)?;
+    assert_eq!(r3.parent, Some(r2.number));
+    let returned_book = Workbook::open_for_receipt(&saved_again)?;
+    let returned_pictures = returned_book.receipt_pictures()?;
+    let replaced = returned_pictures
+        .iter()
+        .find(|pic| pic.name == "Panel_OP3_0")
+        .ok_or("missing replaced embedded picture")?;
+    assert_eq!(replaced.sheet, second.sheet_name);
+    assert_eq!(replaced.from_cell.as_deref(), Some("A6"));
+    assert_eq!(replaced.bytes, first_png);
+    assert_eq!(
+        [
+            store.gate(ID, r2.number)?.gate,
+            store.gate(ID, r3.number)?.gate
+        ],
+        [SignGate::NeedsConfirmation; 2],
+        "同名同槽并不表示与原选件图相同"
+    );
+    let state = store.review(ID)?;
+    let audit = &state
+        .audits
+        .iter()
+        .find(|audit| audit.revision == r3.number)
+        .ok_or("missing return audit")?;
+    let images: Vec<_> = audit
+        .findings
+        .iter()
+        .filter(|finding| matches!(finding.target, FieldRef::Panel { .. }))
+        .collect();
+    assert_eq!(images.len(), 1, "{audit:?}");
+    assert_eq!(images[0].page_id.as_deref(), Some("OP3"));
+    assert_eq!(
+        images[0].target,
+        FieldRef::Panel {
+            id: "Panel_OP3_0".into()
+        }
+    );
+    assert_eq!(images[0].severity, Severity::Review);
+    assert_eq!(store.revision_bytes(ID, r1.number)?.1, original);
+    assert_eq!(state.signatures, [original_signature]);
+    assert!(matches!(
+        store.sign(
+            ID,
+            r3.number,
+            &r3.file.sha256,
+            "现场复审",
+            SignRole::Reviewer
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    store.confirm(
+        ID,
+        r3.number,
+        &r3.file.sha256,
+        "现场复审",
+        Some("已核对返稿配图"),
+    )?;
+    assert_eq!(store.gate(ID, r3.number)?.gate, SignGate::Ready);
+    Ok(())
+}
+
+#[test]
 fn undoing_agent_drafts_oldest_first_does_not_bring_back_a_withdrawn_value() -> TestResult {
     let (_dir, mut store) = store()?;
     let original = store.page(ID, "OP2")?;

@@ -18,7 +18,6 @@ use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
-use crate::views::panel_archive_digest;
 
 /// 每个修订能否署名，顺序与修订一致。
 ///
@@ -879,7 +878,8 @@ impl Store {
                     .map_err(|_| image_error("引用无效"))?;
                 let bytes = fs::read(path).map_err(|_| image_error("读不到"))?;
                 let digest = sha256_hex(&bytes);
-                if panel_archive_digest(&panel.image)
+                if panel
+                    .archived_image_digest()
                     .is_some_and(|prefix| !digest.starts_with(prefix))
                 {
                     return Err(image_error("与归档摘要不符"));
