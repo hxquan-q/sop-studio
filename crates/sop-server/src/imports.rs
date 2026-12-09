@@ -480,11 +480,19 @@ pub(crate) async fn ingest_record(
 mod tests {
     use super::*;
 
+    /// 取消应失败时取出错误；意外成功转成内部错误，让断言以状态码不符失败。
+    fn expect_error(result: ApiResult<(ImportJob, CancelToken)>) -> ApiError {
+        match result {
+            Ok(_) => ApiError::internal("取消本应失败"),
+            Err(error) => error,
+        }
+    }
+
     #[test]
-    fn cancel_import_transitions_and_guards_completed_or_duplicate() {
+    fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), ApiError> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
         {
-            let mut map = jobs.lock().unwrap();
+            let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             map.insert(
                 "import-1".into(),
                 ImportEntry {
@@ -512,22 +520,22 @@ mod tests {
         }
 
         // 1. Cancel running -> Cancelled
-        let (cancelled, token) =
-            cancel_in_map(&jobs, "import-1").expect("running job should cancel");
+        let (cancelled, token) = cancel_in_map(&jobs, "import-1")?;
         assert_eq!(cancelled.state, ImportState::Cancelled);
         token.cancel();
         assert!(token.is_cancelled());
 
         // 2. Duplicate cancel -> 409 Conflict
-        let dup = cancel_in_map(&jobs, "import-1").unwrap_err();
+        let dup = expect_error(cancel_in_map(&jobs, "import-1"));
         assert_eq!(dup.status, StatusCode::CONFLICT);
 
         // 3. Cancel completed -> 409 Conflict
-        let done = cancel_in_map(&jobs, "import-2").unwrap_err();
+        let done = expect_error(cancel_in_map(&jobs, "import-2"));
         assert_eq!(done.status, StatusCode::CONFLICT);
 
         // 4. Cancel unknown -> 404 Not Found
-        let missing = cancel_in_map(&jobs, "import-99").unwrap_err();
+        let missing = expect_error(cancel_in_map(&jobs, "import-99"));
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        Ok(())
     }
 }

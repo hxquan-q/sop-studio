@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_sample_caps_and_spans_endpoints() {
+    fn probe_sample_caps_and_spans_endpoints() -> Result<(), RenderError> {
         let parts: Vec<Part> = (0..20)
             .map(|i| Part {
                 path: vec![i],
@@ -823,8 +823,9 @@ mod tests {
             .collect();
         let sampled = probe_sample(&parts, 6);
         assert_eq!(sampled.len(), 6);
-        assert_eq!(sampled.first().unwrap().path, vec![0]);
-        assert_eq!(sampled.last().unwrap().path, vec![19]);
+        assert_eq!(sampled.first().map(|part| part.path.clone()), Some(vec![0]));
+        assert_eq!(sampled.last().map(|part| part.path.clone()), Some(vec![19]));
         assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
+        Ok(())
     }
 }
