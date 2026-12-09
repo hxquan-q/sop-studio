@@ -1,3 +1,4 @@
+import { importWasCancelled } from "@/lib/folder";
 import { ChevronDown, FileSpreadsheet, FolderOpen, Settings } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -44,9 +45,11 @@ function NavigationGroup({ title, count, children }: { title: string; count: num
   );
 }
 
-function SourceFlag({ folder }: { folder?: FolderState }) {
+function SourceFlag({ folder, statusUnknown }: { folder?: FolderState; statusUnknown?: boolean }) {
+  if (statusUnknown) return <Badge variant="outline" className="bg-warning-soft text-warning">状态未核验</Badge>;
   if (!folder) return null;
   if (folder.missing) return <Badge variant="outline" className="bg-warning-soft text-warning">待定位</Badge>;
+  if (folder.truncated) return <Badge variant="outline" className="bg-warning-soft text-warning">扫描未列全</Badge>;
   switch (folder.import.kind) {
     case "waiting": {
       const status = waitingSourceStatus(folder.import);
@@ -58,18 +61,21 @@ function SourceFlag({ folder }: { folder?: FolderState }) {
     case "running":
       return <Badge variant="outline" className="bg-primary-soft text-primary">导入中</Badge>;
     case "failed":
-      return <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
+      return importWasCancelled(folder.import)
+        ? <Badge variant="outline" className="bg-muted text-muted-foreground">已取消</Badge>
+        : <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
     case "imported":
       return folder.import.changed.length ? <Badge variant="outline" className="bg-warning-soft text-warning">有改动</Badge> : null;
   }
 }
 
 export function ProjectSidebar({
-  project, folder, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
+  project, folder, folderStatusUnknown, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
   revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings,
 }: {
   project?: Project;
   folder?: FolderState;
+  folderStatusUnknown?: boolean;
   onOpenFolder: () => void;
   onSources: () => void;
   sourcesActive: boolean;
@@ -110,7 +116,7 @@ export function ProjectSidebar({
                     onClick={() => choose(onSources)}>
                     <FolderOpen className="text-muted-foreground" />
                     <span className="flex-1">项目资料</span>
-                    <SourceFlag folder={folder} />
+                    <SourceFlag folder={folder} statusUnknown={folderStatusUnknown} />
                   </SidebarMenuButton>
                 ) : (
                   <SidebarMenuButton onClick={() => choose(onOpenFolder)}>

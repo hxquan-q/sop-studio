@@ -1,7 +1,10 @@
 import type { FileRole } from "../model/FileRole";
 import type { FolderImport } from "../model/FolderImport";
 import type { FolderFile } from "../model/FolderFile";
+import type { FolderImport } from "../model/FolderImport";
 import type { FolderState } from "../model/FolderState";
+
+export const importWasCancelled = (status?: FolderImport) => status?.kind === "failed" && status.reason === "已手动取消";
 
 export const roleLabels: Record<FileRole, string> = {
   route: "工艺路线",

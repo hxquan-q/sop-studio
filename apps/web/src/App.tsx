@@ -110,14 +110,15 @@ function Demo() {
 
 type ProjectSelector = {
   projects: Project[];
-  selectProject: (id: string) => void;
+  selectProject: (id: string, restoreSwitcherFocus?: boolean) => void;
 };
 
-function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog }: ProjectSelector & {
+function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog }: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
   onOpenFolder: () => void;
   openProject: (id: string) => void;
+  onProjectSwitcherMount: WorkbenchProject["onProjectSwitcherMount"];
   refreshCatalog: () => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
@@ -129,8 +130,9 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     refresh();
     refreshCatalog();
   }, [refresh, refreshCatalog]);
-  const folder = useFolder(projectId, Boolean(loaded?.folder), onImported);
+  const folder = useFolder(projectId, loaded?.folder, onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
+  const infoInvoker = useRef<HTMLButtonElement | null>(null);
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [workbookError, setWorkbookError] = useState("");
@@ -200,9 +202,14 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
           folder: loaded?.folder ? folder.state : undefined,
-          onSelectProject: selectProject,
+          folderStatusUnknown: Boolean(loaded?.folder && folder.error),
+          onSelectProject: (id) => selectProject(id, id !== projectId),
+          onProjectSwitcherMount,
           onOpenFolder,
-          onEditProject: loaded && (() => setDialog("info")),
+          onEditProject: loaded && ((invoker) => {
+            infoInvoker.current = invoker;
+            setDialog("info");
+          }),
           onOpenProject: openProject,
         }}
       >
@@ -285,13 +292,14 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
             title={loaded.folder ? "重新定位项目文件夹" : "绑定项目文件夹"} action={loaded.folder ? "定位" : "绑定"} initialPath={loaded.folder}
             onSubmit={async (path) => {
-              await updateProject(projectId, { folder: path });
+              const updated = await updateProject(projectId, { folder: path });
               setDialog(undefined);
               refresh();
               refreshCatalog();
-              if (loaded.folder) folder.reload();
+              if (updated.folder === loaded.folder) folder.reload();
             }} />
-          {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
+          {dialog === "info" && <ProjectInfoDialog project={loaded} open returnFocusTo={infoInvoker.current}
+            onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {
               refresh();
               refreshCatalog();
@@ -315,14 +323,26 @@ function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(selectedProjectId);
+  const pendingSwitcherFocus = useRef<string | undefined>(undefined);
   useEffect(() => {
-    const restore = () => setSelected(selectedProjectId());
+    const restore = () => {
+      pendingSwitcherFocus.current = undefined;
+      setSelected(selectedProjectId());
+    };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
   }, []);
   const [opening, setOpening] = useState(false);
 
-  const selectProject = useCallback((id: string) => {
+  const onProjectSwitcherMount = useCallback((projectId: string, button: HTMLButtonElement) => {
+    if (pendingSwitcherFocus.current !== projectId) return;
+    pendingSwitcherFocus.current = undefined;
+    button.focus();
+  }, []);
+
+  const selectProject = useCallback((id: string, restoreSwitcherFocus = false) => {
+    // The old project (including its menu trigger) unmounts on a project switch.
+    pendingSwitcherFocus.current = restoreSwitcherFocus ? id : undefined;
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
@@ -367,7 +387,7 @@ function Live() {
     const projectId = selected === null ? firstProject?.id : projects.find((project) => project.id === selected)?.id;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
+        selectProject={selectProject} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
     ) : (
       <Shell chat={chat}>
         {() => (
