@@ -19,6 +19,7 @@ import { OperationPage } from "./pages/operation/OperationPage";
 import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
 import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
+import { ReviewReadFailure } from "./pages/review/ReviewReadFailure";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
 import { WorkbookReturnFeedback, returnFailure, type WorkbookReturnState } from "./pages/review/WorkbookReturnFeedback";
 import { FolderDialog } from "./shell/FolderDialog";
@@ -138,6 +139,27 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const [returnFeedback, setReturnFeedback] = useState<WorkbookReturnState>();
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
+  const [reviewReading, setReviewReading] = useState(false);
+  const reviewReadPending = useRef(false);
+  const reviewReadFocus = useRef<{ revision?: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    reviewReadPending.current = false;
+    setReviewReading(false);
+  }, [result]);
+
+  function retryReview(revision: number | undefined, focused: boolean) {
+    if (reviewReadPending.current) return;
+    reviewReadPending.current = true;
+    reviewReadFocus.current = focused ? { revision } : undefined;
+    setReviewReading(true);
+    refresh();
+  }
+
+  function restoreReviewFocus(revision?: number) {
+    const request = reviewReadFocus.current;
+    reviewReadFocus.current = undefined;
+    return Boolean(request && request.revision === revision);
+  }
   const active = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
@@ -213,7 +235,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
       >
         {(route) => {
           if (result.status === "loading") return <Loading />;
-          if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
+          if (result.status === "error") return route.page === "review"
+            ? <ReviewReadFailure projectName={projects.find((item) => item.id === projectId)?.name} revision={route.revision}
+                error={result.error} cause={result.cause} reading={reviewReading} onRetry={(focused) => retryReview(route.revision, focused)} />
+            : <LoadError error={result.error} retry={retry} />;
           const { project, pages, review, ingest, canRender, comments } = result.data;
           const latest = review.history.revisions.reduce<number | undefined>((max, item) => Math.max(max ?? 0, item.number), undefined);
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
@@ -229,6 +254,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} projectName={project.name} comments={comments}
+                  restoreFocus={() => restoreReviewFocus(route.revision)}
                   onSign={workLocked ? undefined : (number, role) => {
                     const revision = review.history.revisions.find((item) => item.number === number);
                     if (revision) setDecision({ kind: "sign", revision, role });

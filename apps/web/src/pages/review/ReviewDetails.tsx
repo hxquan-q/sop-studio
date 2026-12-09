@@ -21,8 +21,8 @@ import type { SignGate } from "../../model/SignGate";
 import type { SignRole } from "../../model/SignRole";
 import { ProjectComments } from "../operation/CommentSection";
 import { isDraftFinding } from "../operation/drafts";
+import { countVerifiedArchiveSignatures, signOrder } from "./archiveSignatures";
 
-const signOrder: readonly SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
 const muted = "text-xs text-muted-foreground";
 
 export type SignHandler = (revision: number, role: SignRole) => void;
@@ -144,10 +144,10 @@ function SigningLedger({
   const drafts = audit?.findings.filter(isDraftFinding) ?? [];
   const draftPages = [...new Set(drafts.flatMap((finding) => finding.pageId ?? []))];
   const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
-  const verified = signOrder.filter((role) => signatures.some((item) => item.role === role && item.sha256 === revision.file.sha256));
+  const verified = countVerifiedArchiveSignatures(revision, signatures);
   const needsConfirmation = isLatest && gate?.gate === "needsConfirmation";
   return (
-    <WorkbenchSection title="人工签审" meta={`已核验 ${verified.length} / ${signOrder.length} 个角色`}>
+    <WorkbenchSection title="人工签审" meta={`已核验 ${verified} / ${signOrder.length} 个角色`}>
       {isLatest && nextRole && <div className="mb-3 flex min-w-0 flex-col items-start gap-2 rounded-md border bg-muted/30 px-3 py-2.5">
         <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" disabled={gate?.gate !== "ready" || drafts.length > 0 || !onSign}
