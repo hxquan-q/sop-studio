@@ -1,9 +1,11 @@
 import type { CSSProperties } from "react";
+import { Badge } from "@/components/ui/badge";
 import type { Callout } from "../../model/Callout";
 import type { Panel } from "../../model/Panel";
 import type { Rect } from "../../model/Rect";
 import { figureBounds, leaderStart, toPercent } from "../../lib/emu";
 import { fixtureUrl } from "../../data/fixtures";
+import { cellFor } from "./drafts";
 import { Changed, Pick, usePreview } from "./preview";
 
 /** 表格里标注文字约 9pt（114300 EMU），按图区宽度换算成 cqw；cqw 要在图区的子元素上解析，所以经自定义属性传下去。 */
@@ -15,7 +17,7 @@ function boxStyle(rect: Rect, bounds: Rect) {
 }
 
 export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels: Panel[]; callouts: Callout[]; assetUrl?: (path: string) => string }) {
-  const { selected } = usePreview();
+  const { selected, drafts } = usePreview();
   const bounds = figureBounds(panels, callouts);
   if (!bounds) {
     return (
@@ -39,6 +41,9 @@ export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels
       {panels.map((panel) => (
         <Pick key={panel.id} target={{ kind: "panel", id: panel.id }} look="panel" style={boxStyle(panel.rect, bounds)} label={panel.id}>
           <img src={assetUrl(panel.image)} alt="" draggable={false} className="pointer-events-none block size-full object-fill select-none" />
+          {cellFor(drafts, { kind: "panel", id: panel.id }) && (
+            <Badge variant="outline" className="absolute top-1 left-1 z-2 bg-review-soft text-review">草稿</Badge>
+          )}
         </Pick>
       ))}
       {callouts.map((callout) => (
