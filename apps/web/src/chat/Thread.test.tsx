@@ -177,3 +177,25 @@ it("单次工具调用的文字状态从真实回执变化，调用成功不把�
   expect(within(blocked).getByText("已阻止")).toBeVisible();
   expect(screen.getByText("仍待人工确认")).toBeVisible();
 });
+
+it("同名工具的按钮各自描述真实原因，展开折叠不会改变归属", () => {
+  const state = replay([
+    event(1, { kind: "turnStarted", message: { text: "核对工艺清单", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, { kind: "toolCall", callId: "left", title: "读取工艺清单", tool: "bom", input: "{}" }),
+    event(3, { kind: "toolResult", callId: "left", outcome: { kind: "blocked", reason: "缺少工位范围" }, output: "", pages: [] }),
+    event(4, { kind: "toolCall", callId: "right", title: "读取工艺清单", tool: "bom", input: "{}" }),
+    event(5, { kind: "toolResult", callId: "right", outcome: { kind: "blocked", reason: "尚未确认资料" }, output: "", pages: [] }),
+  ]);
+  const ctx: ThreadContext = { state, turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false };
+  render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
+  const [first, second] = screen.getAllByRole("button", { name: /读取工艺清单.*已阻止/ });
+  expect(first).toHaveAccessibleDescription("缺少工位范围");
+  expect(second).toHaveAccessibleDescription("尚未确认资料");
+  expect(first?.getAttribute("aria-describedby")).not.toBe(second?.getAttribute("aria-describedby"));
+  fireEvent.click(first!);
+  expect(first).toHaveAttribute("aria-expanded", "true");
+  expect(second).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(first!);
+  expect(first).toHaveAccessibleDescription("缺少工位范围");
+  expect(second).toHaveAccessibleDescription("尚未确认资料");
+});

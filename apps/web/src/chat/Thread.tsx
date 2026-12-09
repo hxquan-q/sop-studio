@@ -3,7 +3,7 @@ import {
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { useState, type MouseEvent } from "react";
+import { useId, useState, type MouseEvent } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -277,9 +277,10 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
     : state === "interrupted" ? CircleMinus : TOOL_ICONS[call.tool] ?? Wrench;
   const meta = toolStatus[state];
   const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : "";
+  const reasonId = useId();
   return (
     <TraceCollapsible data-state-kind={state} className="border-b border-border/70">
-      <TraceCollapsibleTrigger className="w-full gap-2 px-2 py-2">
+      <TraceCollapsibleTrigger className="w-full gap-2 px-2 py-2" aria-describedby={reason ? reasonId : undefined}>
         <TraceLine status={state === "running" ? "running" : state === "failed" ? "error" : undefined}
           className={cn("w-full gap-2", state === "blocked" && "text-warning")}>
           <TraceIcon><C className={cn(state === "running" && "motion-safe:animate-spin")} /></TraceIcon>
@@ -288,7 +289,7 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
         </TraceLine>
       </TraceCollapsibleTrigger>
       {reason && (
-        <p className={cn("min-w-0 wrap-anywhere pb-2 pl-8 pr-2 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
+        <p id={reasonId} className={cn("min-w-0 wrap-anywhere pb-2 pl-8 pr-2 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
       )}
       <TraceCollapsibleContent>
         <dl className="flex flex-col gap-2 text-xs">
