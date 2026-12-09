@@ -2,6 +2,7 @@ import type { Comment } from "../model/Comment";
 import type { CompanyLibrary } from "../model/CompanyLibrary";
 import type { Confirmation } from "../model/Confirmation";
 import type { ConfirmRequest } from "../model/ConfirmRequest";
+import type { EditReferenceRole } from "../model/EditReferenceRole";
 import type { ErrorBody } from "../model/ErrorBody";
 import type { FileRole } from "../model/FileRole";
 import type { FolderState } from "../model/FolderState";
@@ -13,6 +14,9 @@ import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
 import type { ProjectPatch } from "../model/ProjectPatch";
 import type { RecipeUpdate } from "../model/RecipeUpdate";
+import type { ReferenceRoleCatalog } from "../model/ReferenceRoleCatalog";
+import type { ReferenceRoleDecision } from "../model/ReferenceRoleDecision";
+import type { RegisterReferenceRole } from "../model/RegisterReferenceRole";
 import type { RenderJob } from "../model/RenderJob";
 import type { RenderStatus } from "../model/RenderStatus";
 import type { Revision } from "../model/Revision";
@@ -229,6 +233,36 @@ export function saveLayoutDraft(id: string, update: LayoutDraftUpdate) {
 
 export function layoutDraftPreview(id: string, signal?: AbortSignal) {
   return request<SheetPreview>(`${draftPath(id)}/preview`, { signal });
+}
+
+export function referenceWorkbookUrl(id: string) {
+  return `/api${draftPath(id)}/reference`;
+}
+
+export function referenceSheetPreview(id: string, sheet: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ sheet });
+  return request<SheetPreview>(`${draftPath(id)}/reference-sheet?${query}`, { signal });
+}
+
+export function getReferenceRoles(id: string, signal?: AbortSignal) {
+  return request<ReferenceRoleCatalog>(`${draftPath(id)}/reference-roles`, { signal });
+}
+
+export function getReferenceRoleHistory(id: string, sheetIndex: number, signal?: AbortSignal) {
+  const query = new URLSearchParams({ sheetIndex: String(sheetIndex) });
+  return request<ReferenceRoleDecision[]>(`${draftPath(id)}/reference-roles/history?${query}`, { signal });
+}
+
+export function registerReferenceRole(id: string, update: RegisterReferenceRole) {
+  return request<ReferenceRoleDecision>(`${draftPath(id)}/reference-roles`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(update),
+  });
+}
+
+export function editReferenceRole(id: string, update: EditReferenceRole) {
+  return request<ReferenceRoleDecision>(`${draftPath(id)}/reference-roles`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(update),
+  });
 }
 
 export function checkLayoutDraft(id: string) {

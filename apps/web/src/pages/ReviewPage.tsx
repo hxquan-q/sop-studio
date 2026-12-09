@@ -10,7 +10,7 @@ import { fixtureUrl } from "../data/fixtures";
 import { routeHref } from "../lib/route";
 import { ProjectComments } from "./operation/CommentSection";
 import { isDraftFinding } from "./operation/drafts";
-import { ReviewDetails, type SignHandler } from "./review/ReviewDetails";
+import { ReviewDetails, type ConfirmHandler, type SignHandler } from "./review/ReviewDetails";
 import { countVerifiedArchiveSignatures } from "./review/archiveSignatures";
 import { WorkbookRevision } from "./review/WorkbookRevision";
 
@@ -19,7 +19,7 @@ type ReviewPageProps = {
   pages: Page[];
   revision?: number;
   onSign?: SignHandler;
-  onConfirm?: (revision: Revision) => void;
+  onConfirm?: ConfirmHandler;
   fileUrl?: (revision: Revision) => string;
   /** 当前修订的项目操作；历史修订只读。 */
   actions?: ReactNode;
@@ -52,6 +52,7 @@ export function ReviewPage({
   const audit = history.audits.find((item) => item.revision === number);
   const freshness = review.workbookFreshness?.find((item) => item.revision === number)?.state ?? "unknown";
   const verdicts = new Map(history.audits.map((item) => [item.revision, item.verdict]));
+  const filesEvidence = useRef<HTMLDivElement>(null);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
@@ -62,8 +63,9 @@ export function ReviewPage({
           <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
             verifiedSignatureCount={countVerifiedArchiveSignatures(current, signatures)}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
-            projectId={projectId} href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions} />
-          <ReviewDetails revision={current} diff={diff} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
+            projectId={projectId} href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions}
+            onViewChanges={diff?.changes.length ? () => filesEvidence.current?.focus() : undefined} />
+          <ReviewDetails revision={current} diff={diff} changesRef={filesEvidence} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
             signatures={signatures}
             confirmations={history.confirmations.filter((item) => item.revision === number)}
             projectId={projectId} comments={comments} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />

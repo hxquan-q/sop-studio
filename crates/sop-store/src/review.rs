@@ -7,8 +7,8 @@ use rusqlite::{OptionalExtension, params};
 use sop_ingest::BomLine;
 use sop_model::{
     Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, Operation, Page, Project,
-    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SignGate,
-    SignRole, Signature, Verdict, WorkState, WorkbookFreshness,
+    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetKind,
+    SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -258,6 +258,97 @@ pub(crate) fn required(value: &str, what: &str) -> Result<String> {
 
 /// 写入器或快照规则有兼容性变更时递增，旧快照不作推断。
 const WORKBOOK_INPUT_VERSION: &str = "1";
+
+/// 将已存在的真实工序页按项目装订顺序写入；参考目录及流程不自动变成可渲染页。
+fn order_workbook_pages(project: &Project, mut pages: Vec<Page>) -> Result<Vec<Page>> {
+    let mut index = BTreeMap::new();
+    for (position, sheet) in project.book.iter().enumerate() {
+        if index
+            .insert(sheet.sheet_name.as_str(), (position, sheet))
+            .is_some()
+        {
+            return Err(StoreError::Invalid("项目装订顺序有重复工作表".into()));
+        }
+    }
+    let by_id: BTreeMap<&str, &Page> = pages.iter().map(|page| (page.id.as_str(), page)).collect();
+    for page in &pages {
+        if let Some((_, sheet)) = index.get(page.sheet_name.as_str()) {
+            let matching_kind = match sheet.kind {
+                SheetKind::Operation => page.continuation.is_none(),
+                SheetKind::Continuation => {
+                    page.continuation.is_some()
+                        && sheet.operation_id.as_deref() == Some(page.operation_id.as_str())
+                }
+                _ => false,
+            };
+            if !matching_kind
+                || sheet
+                    .operation_id
+                    .as_ref()
+                    .is_some_and(|id| id != &page.operation_id)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "工作表 {} 的工序或续页归属与装订记录不符",
+                    page.sheet_name
+                )));
+            }
+        }
+        let Some(link) = &page.continuation else {
+            continue;
+        };
+        let parent = by_id
+            .get(link.parent_page.as_str())
+            .filter(|main| main.continuation.is_none() && main.operation_id == page.operation_id);
+        let acknowledged = matches!(
+            link.basis.kind,
+            SourceKind::Engineer | SourceKind::ControlledSop
+        ) && !link.basis.reference.trim().is_empty()
+            && project
+                .route
+                .iter()
+                .filter(|op| op.id == page.operation_id)
+                .count()
+                == 1;
+        let ordered = parent.is_some_and(|main| {
+            match (
+                index.get(main.sheet_name.as_str()),
+                index.get(page.sheet_name.as_str()),
+            ) {
+                (Some((parent_pos, _)), Some((child_pos, _))) => parent_pos < child_pos,
+                _ => true,
+            }
+        });
+        if !acknowledged || !ordered {
+            return Err(StoreError::Invalid(format!(
+                "续页 {} 缺少已核对的同工序主页或装订顺序不正确",
+                page.sheet_name
+            )));
+        }
+        if link.image_only
+            && (!page.materials.is_empty()
+                || !page.parameters.is_empty()
+                || !page.tools.is_empty()
+                || page.standard.is_some()
+                || !page.steps.is_empty()
+                || !page.notes.is_empty()
+                || !page.mutual_check.is_empty()
+                || !page.self_check.is_empty()
+                || !page.technical_requirements.is_empty())
+        {
+            return Err(StoreError::Invalid(format!(
+                "续页 {} 已标记只放图，请把工艺文字和物料留在主页",
+                page.sheet_name
+            )));
+        }
+    }
+    // 未登记装订顺序的旧表保留原来的相对次序。
+    pages.sort_by_key(|page| {
+        index
+            .get(page.sheet_name.as_str())
+            .map_or(usize::MAX, |(i, _)| *i)
+    });
+    Ok(pages)
+}
 
 struct WorkbookInput {
     template: Vec<u8>,
@@ -717,7 +808,7 @@ impl Store {
     /// XLSX 写入器使用的输入一起读取，图片摘要和实际写入始终来自同一份字节。
     fn book_input(&self, id: &str) -> Result<WorkbookInput> {
         let project = self.project(id)?;
-        let pages = self.pages(id)?;
+        let pages = order_workbook_pages(&project, self.pages(id)?)?;
         let Some(first) = pages.first() else {
             return Err(StoreError::Invalid("项目还没有工序页，无法生成".into()));
         };

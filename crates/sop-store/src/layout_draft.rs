@@ -84,6 +84,19 @@ fn check(
     draft: &LayoutDraft,
     library: &CompanyLibrary,
 ) -> Result<(LayoutCheck, Option<Extracted>)> {
+    if !book.allows_operation_template(&draft.sheet) {
+        return Ok((
+            LayoutCheck {
+                issues: vec![LayoutIssue {
+                    at: None,
+                    message: "该参考工作表不能作为工序母版".into(),
+                }],
+                removed: Vec::new(),
+                template: None,
+            },
+            None,
+        ));
+    }
     let preview = draft_preview(book, &draft.sheet, &draft.layout)?;
     let taken: Vec<String> = library.layouts.iter().map(|l| l.id.clone()).collect();
     let mut layout = draft.layout.clone();
@@ -163,7 +176,7 @@ impl Store {
     }
 
     /// 草稿原件的字节；读出后重算摘要，与记录不符即报错。
-    fn draft_source(&self, draft: &LayoutDraft) -> Result<Vec<u8>> {
+    pub(crate) fn draft_source(&self, draft: &LayoutDraft) -> Result<Vec<u8>> {
         let path = self.library_file(&draft.source.path)?;
         let bytes = fs::read(&path).map_err(io_at(&path))?;
         if sha256_hex(&bytes) != draft.source.sha256 {
@@ -198,7 +211,7 @@ impl Store {
             .collect();
         let sheet = recognized
             .iter()
-            .find(|r| r.sop && visible.contains(&r.name.as_str()))
+            .find(|r| book.operation_template_candidate(r))
             .map(|r| r.name.clone())
             .or_else(|| visible.first().map(|s| (*s).to_owned()))
             .or_else(|| book.sheets().first().map(|s| s.name.clone()))
@@ -300,10 +313,24 @@ impl Store {
         draft_preview(&book, &draft.sheet, &draft.layout)
     }
 
+    /// 只读留存原件；不转换为模板或生成的 SOP。
+    pub fn reference_workbook(&self, id: &str) -> Result<Vec<u8>> {
+        self.draft_source(&self.layout_draft(id)?)
+    }
+
+    /// 浏览参考原件的一个工作表，不改版式草稿、工作表选择或审阅状态。
+    pub fn reference_sheet(&self, id: &str, sheet: &str) -> Result<SheetPreview> {
+        let book = open_book(&self.reference_workbook(id)?)?;
+        if !book.sheets().iter().any(|entry| entry.name == sheet) {
+            return Err(StoreError::NotFound("参考工作表".into()));
+        }
+        sop_writer::sheet_preview(&book, sheet, None, None).map_err(invalid("读取参考工作表失败"))
+    }
+
     /// 检查草稿能不能写入公司库；没有问题时附上抽出的空白母版。
     pub fn check_layout_draft(&self, id: &str) -> Result<LayoutCheck> {
         let draft = self.layout_draft(id)?;
-        let book = open_book(&self.draft_source(&draft)?)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let library = self.library_or_empty()?;
         Ok(check(&book, &draft, &library)?.0)
     }
@@ -318,7 +345,7 @@ impl Store {
         if draft.committed.is_some() {
             return Err(StoreError::Conflict("草稿已写入公司库".into()));
         }
-        let book = open_book(&self.draft_source(&draft)?)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let mut library = self.library_or_empty()?;
         let layout_id = draft.layout.id.trim();
         if library.layouts.iter().any(|l| l.id == layout_id) {
@@ -401,12 +428,12 @@ impl Store {
         replace: &TemplateReplace,
     ) -> Result<CompanyLibrary> {
         let draft = self.layout_draft(id)?;
-        let bytes = self.draft_source(&draft)?;
+        let book = self.reviewed_reference_book(&draft)?;
         let mapping: Vec<(u32, String)> = replace
             .mapping
             .iter()
             .map(|m| (m.id, m.target.clone()))
             .collect();
-        self.extract_layout_template(&replace.layout_id, &draft.sheet, &bytes, &mapping)
+        self.extract_layout_template_from_book(&replace.layout_id, &draft.sheet, &book, &mapping)
     }
 }

@@ -260,17 +260,27 @@ impl Store {
         workbook_bytes: &[u8],
         mapping: &[(u32, String)],
     ) -> Result<CompanyLibrary> {
+        let book = sop_writer::SourceBook::open(workbook_bytes)
+            .map_err(|e| StoreError::Invalid(format!("工作簿无法打开：{e}")))?;
+        self.extract_layout_template_from_book(layout_id, sheet_name, &book, mapping)
+    }
+
+    pub(crate) fn extract_layout_template_from_book(
+        &mut self,
+        layout_id: &str,
+        sheet_name: &str,
+        book: &sop_writer::SourceBook,
+        mapping: &[(u32, String)],
+    ) -> Result<CompanyLibrary> {
         let mut library = self.library()?;
         let layout = library
             .layouts
             .iter_mut()
             .find(|l| l.id == layout_id)
             .ok_or_else(|| StoreError::NotFound(format!("版式 {layout_id}")))?;
-        let book = sop_writer::SourceBook::open(workbook_bytes)
-            .map_err(|e| StoreError::Invalid(format!("工作簿无法打开：{e}")))?;
         let width = layout.map.grid.max_digit_width_px;
         let preview = sop_writer::sheet_preview(
-            &book,
+            book,
             sheet_name,
             (width > 0).then_some(width),
             Some(layout.map.print_area.as_str()),
@@ -287,7 +297,7 @@ impl Store {
             .collect();
         let removed = sop_writer::panel_shapes(layout, &keep, &preview);
         let template =
-            sop_writer::extract_template_removing(&book, sheet_name, layout, mapping, &removed)
+            sop_writer::extract_template_removing(book, sheet_name, layout, mapping, &removed)
                 .map_err(|e| StoreError::Invalid(format!("抽取母版失败：{e}")))?;
         let bytes = template
             .to_package(TEMPLATE_SHEET, layout)

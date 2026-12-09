@@ -2,14 +2,17 @@
 
 use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sop_model::{
-    CompanyLibrary, LayoutCheck, LayoutDraft, LayoutDraftUpdate, SheetPreview, TemplateReplace,
-    TemplateShapes, WorkbookRecognition,
+    CompanyLibrary, EditReferenceRole, LayoutCheck, LayoutDraft, LayoutDraftUpdate,
+    ReferenceRoleCatalog, ReferenceRoleDecision, RegisterReferenceRole, SheetPreview,
+    TemplateReplace, TemplateShapes, WorkbookRecognition,
 };
 
 use crate::api::ByRequest;
+use crate::assets::XLSX;
 use crate::error::ApiError;
 use crate::imports::bad_form;
 use crate::routes::{ApiResult, AppState, with_store};
@@ -81,6 +84,89 @@ pub(crate) async fn preview(
     with_store(&state, move |s| s.layout_draft_preview(&id))
         .await
         .map(Json)
+}
+
+/// 下载只读参考原件，保持包括目录、两种流程和图片在内的工作簿字节不变。
+pub(crate) async fn reference_workbook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let bytes = with_store(&state, move |s| s.reference_workbook(&id)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, XLSX),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"reference.xlsx\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReferenceSheetQuery {
+    sheet: String,
+}
+
+/// 预览原件中的一个表，不改变草稿正在编审的表。
+pub(crate) async fn reference_sheet(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReferenceSheetQuery>,
+) -> ApiResult<Json<SheetPreview>> {
+    with_store(&state, move |s| s.reference_sheet(&id, &query.sheet))
+        .await
+        .map(Json)
+}
+
+/// 精确列出本草稿参考原件的工作表用途，不写入工序或签审。
+pub(crate) async fn reference_roles(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ReferenceRoleCatalog>> {
+    with_store(&state, move |s| s.reference_role_catalog(&id))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn register_reference_role(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RegisterReferenceRole>,
+) -> ApiResult<(StatusCode, Json<ReferenceRoleDecision>)> {
+    let decision = with_store(&state, move |s| s.register_reference_role(&id, input)).await?;
+    Ok((StatusCode::CREATED, Json(decision)))
+}
+
+pub(crate) async fn edit_reference_role(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<EditReferenceRole>,
+) -> ApiResult<Json<ReferenceRoleDecision>> {
+    with_store(&state, move |s| s.edit_reference_role(&id, input))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReferenceRoleHistoryQuery {
+    sheet_index: u32,
+}
+
+pub(crate) async fn reference_role_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReferenceRoleHistoryQuery>,
+) -> ApiResult<Json<Vec<ReferenceRoleDecision>>> {
+    with_store(&state, move |s| {
+        s.reference_role_history(&id, query.sheet_index)
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/library/drafts/{id}/check`：检查能否写入公司库，通过时附空白母版预览。

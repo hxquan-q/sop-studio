@@ -18,6 +18,7 @@ import { tableOrder, type TableKey } from "./labels";
 import { LayoutForm } from "./LayoutForm";
 import { cellRange, indexSheet, mergeAt, parseCell, parseRange, rangeName, tableColumns } from "./sheet";
 import { SheetView, type Mark, type PickMode, type ShapeTone } from "./SheetView";
+import { ReferenceRoleReview } from "./ReferenceRoleReview";
 import { TemplateSwap } from "./TemplateSwap";
 import { useLayoutDraft } from "./useLayoutDraft";
 
@@ -230,6 +231,8 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
             {draft.sheets.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
           </SelectContent>
         </Select>
+        <ReferenceRoleReview draftId={draft.id} name={draft.fileName} sha={draft.source.sha256} defaultSheet={work.sheet}
+          readOnly={readOnly} disabled={busy !== undefined || switching} />
         {!readOnly && layouts.length > 0 && (
           <Tabs value={mode} onValueChange={(value) => {
             setMode(value === "replace" ? "replace" : "new");

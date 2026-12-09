@@ -6,7 +6,10 @@ mod finished;
 
 use std::error::Error;
 
-use sop_model::{CellField, Orientation, Paper, ShapeKind, SheetField, SheetPreview};
+use sop_model::{
+    CellField, Orientation, Paper, ReferenceSheetClassification, ShapeKind, SheetField, SheetKind,
+    SheetPreview,
+};
 use sop_writer::{
     BookView, SourceBook, check_layout, default_callout_style, default_formats,
     extract_template_removing, panel_shapes, prefill_layout, recognize, register_checkboxes,
@@ -86,6 +89,69 @@ fn recognizes_the_sop_sheet_and_matching_layouts() -> TestResult {
     };
     assert_eq!(matches(finished::SHEET)?, ["new-a3"]);
     assert!(matches("封面")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reference_roles_use_local_named_constants_not_sheet_titles_or_images() -> TestResult {
+    use ReferenceSheetClassification::{Declared, InvalidDeclaration, NotDeclared};
+    let fixture = [
+        ("工序样式的索引", Some("contents")),
+        ("生产流程", Some("productionFlow")),
+        ("维修流程", Some("repairFlow")),
+        ("另附图页", Some("continuation")),
+        ("目录", Some("operation")),
+        ("维修工序 A13", None),
+    ];
+    let book = SourceBook::open(&finished::mixed_reference(&fixture)?)?;
+    let results = recognize(&book, &[])?;
+    assert!(
+        results.iter().all(|s| s.sop),
+        "旧识别不能区分图片与合并区相同的工作表"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .map(|s| s.classification.ok_or("missing classification"))
+            .collect::<Result<Vec<_>, _>>()?,
+        [
+            Declared {
+                sheet_kind: SheetKind::Contents
+            },
+            Declared {
+                sheet_kind: SheetKind::FlowChart
+            },
+            Declared {
+                sheet_kind: SheetKind::RepairFlow
+            },
+            Declared {
+                sheet_kind: SheetKind::Continuation
+            },
+            Declared {
+                sheet_kind: SheetKind::Operation
+            },
+            NotDeclared,
+        ]
+    );
+
+    let mut pkg = sop_writer::Package::from_bytes(&finished::mixed_reference(&fixture)?)?;
+    let manifest = "xl/workbook.xml";
+    let manifest_xml = pkg.text(manifest)?.replace(
+        "</definedNames>",
+        r#"<definedName name="sop_sheetrole" localSheetId="0">"operation"</definedName>
+           <definedName name="SOP_SheetRole" localSheetId="5">IF(TRUE,"operation","cover")</definedName>
+           <definedName name="SOP_SheetRole">"operation"</definedName></definedNames>"#,
+    );
+    pkg.set(manifest, manifest_xml.into_bytes());
+    let results = recognize(&SourceBook::from_package(pkg)?, &[])?;
+    assert_eq!(results[0].classification, Some(InvalidDeclaration));
+    assert_eq!(results[5].classification, Some(InvalidDeclaration));
+    assert_eq!(
+        results[2].classification,
+        Some(Declared {
+            sheet_kind: SheetKind::RepairFlow
+        })
+    );
     Ok(())
 }
 

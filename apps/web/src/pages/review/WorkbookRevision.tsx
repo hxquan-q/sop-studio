@@ -74,11 +74,12 @@ function RevisionHistory({ revisions, current, verdicts }: {
 
 export function WorkbookRevision({
   verifiedSignatureCount,
-  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions,
+  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions, onViewChanges,
 }: {
   verifiedSignatureCount: number;
   current: Revision; latest: Revision; revisions: readonly Revision[]; verdicts: ReadonlyMap<number, Verdict>;
   gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; projectId?: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
+  onViewChanges?: () => void;
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const focusAfterReturn = useRef(false);
@@ -134,7 +135,11 @@ export function WorkbookRevision({
         <ReviewFact label="签审门禁">{!isLatest ? <WorkbenchStatus>只读</WorkbenchStatus>
           : archiveSigned && displayedGate === "ready" ? <WorkbenchStatus>无待签角色</WorkbenchStatus>
             : displayedGate ? <GateBadge gate={displayedGate} /> : <WorkbenchStatus>状态未知</WorkbenchStatus>}</ReviewFact>
-        <ReviewFact label="文件差异">{current.parent === undefined ? "初始修订" : diff ? `${diff.changes.length} 项` : "无对比记录"}</ReviewFact>
+        <ReviewFact label="文件差异">{current.parent === undefined ? "初始修订" : diff ? onViewChanges ? (
+          <Button type="button" variant="link" size="xs" className="h-auto px-0 text-start" onClick={onViewChanges}>
+            查看证据 · {diff.changes.length} 项 <ArrowUpRight aria-hidden="true" data-icon="inline-end" />
+          </Button>
+        ) : `${diff.changes.length} 项` : "无对比记录"}</ReviewFact>
       </dl>
 
       <Separator />

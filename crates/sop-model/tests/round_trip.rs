@@ -488,6 +488,7 @@ fn chat_events_round_trip() -> TestResult {
                 },
                 output: String::new(),
                 workbook: None,
+                render_job_id: None,
                 pages: vec![],
             },
         ),

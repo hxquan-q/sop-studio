@@ -72,12 +72,13 @@ pub fn router(
 }
 
 impl AppState {
-    /// 参数同 [`router`]。上次退出时没跑完的对话轮次在这里记为失败。
+    /// 参数同 [`router`]。启动时收尾上次未确认的出图状态和未结束的轮次。
     pub fn new(
         mut store: Store,
         assets: Option<Arc<dyn WebAssets>>,
         solidcraft: Option<PathBuf>,
     ) -> sop_store::Result<Self> {
+        store.reconcile_render_events_after_restart()?;
         store.fail_running_chat_turns()?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
@@ -116,6 +117,24 @@ impl AppState {
                 get(layouts::draft).put(layouts::save),
             )
             .route("/library/drafts/{id}/preview", get(layouts::preview))
+            .route(
+                "/library/drafts/{id}/reference",
+                get(layouts::reference_workbook),
+            )
+            .route(
+                "/library/drafts/{id}/reference-sheet",
+                get(layouts::reference_sheet),
+            )
+            .route(
+                "/library/drafts/{id}/reference-roles",
+                get(layouts::reference_roles)
+                    .post(layouts::register_reference_role)
+                    .patch(layouts::edit_reference_role),
+            )
+            .route(
+                "/library/drafts/{id}/reference-roles/history",
+                get(layouts::reference_role_history),
+            )
             .route("/library/drafts/{id}/check", post(layouts::check))
             .route("/library/drafts/{id}/commit", post(layouts::commit))
             .route(

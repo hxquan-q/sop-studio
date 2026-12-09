@@ -9,15 +9,16 @@ publish = false
 
 [dependencies]
 sop-model.workspace = true
+crc32fast.workspace = true
 png = "0.18.1"
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
 sop-ingest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

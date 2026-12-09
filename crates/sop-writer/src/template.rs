@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sop_model::{Layout, SheetMap};
+use sop_model::{Layout, RecognizedSheet, ReferenceSheetClassification, SheetKind, SheetMap};
 
 use crate::cellref::{self, CellRef};
 use crate::drawing::Drawing;
@@ -61,6 +61,8 @@ pub struct SourceBook {
     sheets: Vec<SheetEntry>,
     /// 工作表名到打印区域（如 `A1:AD47`）。
     print_areas: BTreeMap<String, String>,
+    reference_roles: BTreeMap<String, ReferenceSheetClassification>,
+    reviewed_roles: BTreeMap<String, Option<SheetKind>>,
     shared_raw: Vec<String>,
     shared_text: Vec<String>,
     styles: Vec<u8>,
@@ -105,6 +107,7 @@ impl SourceBook {
             sheets.push(SheetEntry { name, part, hidden });
         }
         let print_areas = print_areas(&wb, &sheets)?;
+        let reference_roles = reference_roles(&wb, &sheets)?;
 
         let (shared_raw, shared_text) = match by_kind("sharedStrings") {
             Some(p) => shared_strings(&pkg.text(&p)?)?,
@@ -118,6 +121,8 @@ impl SourceBook {
             pkg,
             sheets,
             print_areas,
+            reference_roles,
+            reviewed_roles: BTreeMap::new(),
             shared_raw,
             shared_text,
             styles,
@@ -136,6 +141,59 @@ impl SourceBook {
     /// 工作簿给这张表登记的打印区域，只取第一段，如 `A1:AD47`。
     pub fn print_area(&self, sheet: &str) -> Option<&str> {
         self.print_areas.get(sheet).map(String::as_str)
+    }
+
+    pub fn reference_classification(&self, sheet: &str) -> ReferenceSheetClassification {
+        self.reference_roles
+            .get(sheet)
+            .copied()
+            .unwrap_or(ReferenceSheetClassification::NotDeclared)
+    }
+
+    /// 单独附上本机对同一已核验原件的用途决定，不改原文件或本书自身声明。
+    pub fn with_reviewed_reference_roles(
+        mut self,
+        roles: BTreeMap<String, Option<SheetKind>>,
+    ) -> Self {
+        self.reviewed_roles = roles;
+        self
+    }
+
+    /// 受控混合工作簿只允许由明确的可见工序表抽母版；完全没有角色的旧书保持原判读。
+    pub fn allows_operation_template(&self, sheet: &str) -> bool {
+        self.entry(sheet).is_ok_and(|entry| {
+            if self.reference_roles.is_empty() && self.reviewed_roles.is_empty() {
+                return true;
+            }
+            let human = self.reviewed_roles.get(sheet).copied().flatten();
+            !entry.hidden
+                && matches!(
+                    (self.reference_classification(sheet), human),
+                    (
+                        ReferenceSheetClassification::Declared {
+                            sheet_kind: SheetKind::Operation,
+                        },
+                        Some(SheetKind::Operation) | None
+                    ) | (
+                        ReferenceSheetClassification::NotDeclared,
+                        Some(SheetKind::Operation)
+                    )
+                )
+        })
+    }
+
+    /// 判断是否可自动选用。带声明时只接受工序；旧书仍须有图片与合并区的视觉信号。
+    pub fn operation_template_candidate(&self, sheet: &RecognizedSheet) -> bool {
+        self.entry(&sheet.name).is_ok_and(|entry| !entry.hidden)
+            && self.allows_operation_template(&sheet.name)
+            && if self.reference_roles.is_empty() && self.reviewed_roles.is_empty() {
+                sheet.sop
+            } else {
+                !matches!(
+                    sheet.classification,
+                    Some(ReferenceSheetClassification::UnreadableSheet)
+                )
+            }
     }
 
     /// 样式表原文。
@@ -443,12 +501,15 @@ pub fn extract_template_removing(
     mapping: &[(u32, String)],
     remove: &[u32],
 ) -> Result<Template> {
+    if !book.allows_operation_template(sheet_name) {
+        return Err(WriteError::Template("该参考工作表不能作为工序母版".into()));
+    }
     let mut t = book.template(sheet_name)?;
     let cells = managed_cells(&layout.map)?;
     let others = book
         .sheets()
         .iter()
-        .filter(|s| s.name != sheet_name)
+        .filter(|s| s.name != sheet_name && book.allows_operation_template(&s.name))
         .map(|s| book.sheet_xml(&s.name))
         .collect::<Result<Vec<_>>>()?;
     let styles: Vec<Option<u32>> = cells
@@ -824,6 +885,51 @@ fn print_areas(wb: &str, sheets: &[SheetEntry]) -> Result<BTreeMap<String, Strin
         if let Some(area) = first_area(&raw) {
             out.insert(sheet.name.clone(), area);
         }
+    }
+    Ok(out)
+}
+
+/// 只接受表局部的字面命名常量，不求值，也不通过页签或内容猜工艺。
+fn reference_roles(
+    wb: &str,
+    sheets: &[SheetEntry],
+) -> Result<BTreeMap<String, ReferenceSheetClassification>> {
+    use ReferenceSheetClassification::{Declared, InvalidDeclaration};
+    let mut out = BTreeMap::new();
+    let Some(inner) = xml::root(wb)?.inner else {
+        return Ok(out);
+    };
+    let Some(names) = xml::child(wb, inner, "definedNames")? else {
+        return Ok(out);
+    };
+    for name in xml::children(wb, names.inner.unwrap_or(0..0))? {
+        if name.local() != "definedName"
+            || !name
+                .attr("name")
+                .is_some_and(|v| v.eq_ignore_ascii_case("SOP_SheetRole"))
+        {
+            continue;
+        }
+        let Some(sheet) = name
+            .attr("localSheetId")
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|i| sheets.get(i))
+        else {
+            continue;
+        };
+        let raw = xml::unescape(xml::inner_text(wb, &name)).ok();
+        let kind = match raw.as_deref().map(str::trim) {
+            Some("\"cover\"") => Some(SheetKind::Cover),
+            Some("\"contents\"") => Some(SheetKind::Contents),
+            Some("\"productionFlow\"") => Some(SheetKind::FlowChart),
+            Some("\"repairFlow\"") => Some(SheetKind::RepairFlow),
+            Some("\"operation\"") => Some(SheetKind::Operation),
+            Some("\"continuation\"") => Some(SheetKind::Continuation),
+            _ => None,
+        };
+        out.entry(sheet.name.clone())
+            .and_modify(|value| *value = InvalidDeclaration)
+            .or_insert(kind.map_or(InvalidDeclaration, |sheet_kind| Declared { sheet_kind }));
     }
     Ok(out)
 }

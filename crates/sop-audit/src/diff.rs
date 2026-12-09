@@ -283,6 +283,18 @@ fn file_changes(
             note(&mut out, name, format!("新增工作表 {name}"));
         }
     }
+    // 插入或删除工作表另有记录；只对照保留下来的表，分清挪动与下标平移。
+    let before = from_names.iter().filter(|name| to_names.contains(name));
+    let after = to_names.iter().filter(|name| from_names.contains(name));
+    if let Some((i, (was, now))) = before.zip(after).enumerate().find(|(_, (a, b))| a != b) {
+        out.push(FileChange::FileOnly {
+            page_id: None,
+            description: format!(
+                "调整工作表装订顺序：保留表第 {} 位由「{was}」变为「{now}」",
+                i + 1
+            ),
+        });
+    }
     for name in to_names.iter().filter(|n| from_names.contains(n)) {
         let a = from.sheet(name)?;
         let b = to.sheet(name)?;

@@ -497,51 +497,58 @@ fn input_schema(name: &str) -> Value {
 }
 
 /// 工具卡片上给人看的一句话。
-pub(crate) fn title(name: &str, args: &Value) -> String {
-    let s = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
-    let with_query = |what: &str| match s("query") {
-        "" => what.to_owned(),
-        q => format!("{what}：{q}"),
-    };
+pub(crate) fn title(name: &str) -> &'static str {
     match name {
-        "list_projects" => "列出项目".into(),
-        "open_project" => format!("打开项目 {}", s("projectId")),
-        "open_folder" => format!("打开文件夹 {}", s("path")),
-        "files" => "查看项目文件夹".into(),
-        "update_project" => "改项目信息".into(),
-        "project" => "读取项目和路线".into(),
-        "bom" => with_query("查 BOM"),
-        "occurrences" => with_query("查 STEP 实例"),
-        "import_findings" => "查导入待核项".into(),
-        "library" => with_query("查公司库"),
-        "skill" => match s("name") {
-            "" => "查看内置技能".into(),
-            n => format!("读取技能 {n}"),
+        "list_projects" => "列出项目",
+        "open_project" => "打开项目",
+        "open_folder" => "打开文件夹",
+        "files" => "查看项目文件夹",
+        "update_project" => "改项目信息",
+        "project" => "读取项目和路线",
+        "bom" => "查 BOM",
+        "occurrences" => "查 STEP 实例",
+        "import_findings" => "查导入待核项",
+        "library" => "查公司库",
+        "skill" => "查看内置技能",
+        "page" => "读取工序页",
+        "review" => "读取复审结论",
+        "comments" => "查评论",
+        "reply_comment" => "回复评论",
+        "tasks" => "读取任务账本",
+        "render_targets" => "检查图位与出图依据",
+        "render_status" => "查出图作业",
+        "view_image" => "查看工序图片",
+        "write_page" => "写工序草稿",
+        "draft_operation" => "起草工序类别与分料",
+        "render" => "提交工序出图",
+        "generate" => "生成 XLSX 修订",
+        "add_task" => "记录任务",
+        "start_task" => "开始任务",
+        "submit_task" => "提交任务核验",
+        "cancel_task" => "取消任务",
+        "propose_plan" => "提交计划待确认",
+        "dispatch" => "派发子 Agent 任务",
+        "ask" => "向工程师提问",
+        _ => "工具活动",
+    }
+}
+
+pub(crate) fn public_tool(name: &str) -> &str {
+    TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .map_or("other", |tool| tool.name)
+}
+
+pub(crate) fn public_outcome(outcome: &ToolOutcome) -> ToolOutcome {
+    match outcome {
+        ToolOutcome::Ok => ToolOutcome::Ok,
+        ToolOutcome::Blocked { .. } => ToolOutcome::Blocked {
+            reason: "工具未获准或缺少所需条件，请核对工序状态".into(),
         },
-        "page" => format!("读取 {}", s("pageId")),
-        "review" => "读取复审结论".into(),
-        "comments" if !s("commentId").is_empty() => format!("读取评论 {}", s("commentId")),
-        "comments" => match s("pageId") {
-            "" => "查评论".into(),
-            p => format!("查 {p} 的评论"),
+        ToolOutcome::Failed { .. } => ToolOutcome::Failed {
+            message: "工具未完成，请核对项目状态后重试".into(),
         },
-        "reply_comment" => format!("回复评论 {}", s("commentId")),
-        "tasks" => "读取任务账本".into(),
-        "render_targets" => format!("查 {} 的图位和出图零件", s("pageId")),
-        "render_status" => format!("查出图作业 {}", s("jobId")),
-        "view_image" => format!("看图 {}", s("path")),
-        "write_page" => format!("写 {} 的草稿", s("pageId")),
-        "draft_operation" => format!("起草 {} 的类别与分料", s("pageId")),
-        "render" => format!("给 {} 安排出图", s("pageId")),
-        "generate" => "生成修订".into(),
-        "add_task" => format!("记任务：{}", s("title")),
-        "start_task" => format!("开始任务 {}", s("taskId")),
-        "submit_task" => format!("交任务 {} 核验", s("taskId")),
-        "cancel_task" => format!("取消任务 {}", s("taskId")),
-        "propose_plan" => "交计划给你确认".into(),
-        "dispatch" => format!("派子 Agent 做任务 {}", s("taskId")),
-        "ask" => "向你提问".into(),
-        other => other.to_owned(),
     }
 }
 
@@ -552,11 +559,14 @@ pub(crate) async fn serve(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let token = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok());
+    let token = headers
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     let role = {
         let seats = state.seats.lock().unwrap_or_else(PoisonError::into_inner);
-        match seats.get(&(cid.clone(), agent)) {
-            Some(seat) if Some(seat.token.as_str()) == token => seat.role.clone(),
+        match seats.get(&(cid.clone(), agent.clone())) {
+            Some(seat) if seat.token == token => seat.role.clone(),
             _ => {
                 return ApiError::new(StatusCode::UNAUTHORIZED, "这条 MCP 通道没有开，或令牌不对")
                     .into_response();
@@ -593,7 +603,7 @@ pub(crate) async fn serve(
                 }))
                 .collect::<Vec<_>>(),
         })),
-        Some("tools/call") => Ok(call(&state, &cid, role, params).await),
+        Some("tools/call") => Ok(call(&state, &cid, agent, token.to_owned(), role, params).await),
         Some(other) => Err((-32601, format!("不支持 {other}"))),
         None => Err((-32600, "缺少 method".to_owned())),
     };
@@ -653,6 +663,11 @@ impl Ctx {
                 (turn, actor)
             }
         };
+        if store.turn_stop_requested(&turn.id)? {
+            return Err(StoreError::Conflict(
+                "工程师正在停止这一轮，不再执行工具".into(),
+            ));
+        }
         let (plan_approved, approved_tasks) = if turn.mode == ChatMode::Plan {
             approvals(&store.events(cid, 0)?)
         } else {
@@ -734,7 +749,8 @@ impl Ctx {
 
     /// 解析之后这一轮可能已经结束（工程师停止或换了下一轮）；在存储锁内复查。
     fn still_open(&self, store: &Store) -> sop_store::Result<()> {
-        if store.turn(&self.turn_id)?.outcome.is_some() {
+        if store.turn_stop_requested(&self.turn_id)? || store.turn(&self.turn_id)?.outcome.is_some()
+        {
             return Err(StoreError::Conflict("这一轮已经结束，不再执行".into()));
         }
         Ok(())
@@ -786,6 +802,7 @@ struct Output {
     text: String,
     image: Option<(&'static str, String)>,
     workbook: Option<WorkbookArtifact>,
+    render_job_id: Option<String>,
     /// 这次调用写过的页。
     pages: Vec<String>,
 }
@@ -796,6 +813,7 @@ impl Output {
             text: value.to_string(),
             image: None,
             workbook: None,
+            render_job_id: None,
             pages: Vec::new(),
         }
     }
@@ -1005,7 +1023,14 @@ struct OptionArgs {
 }
 
 /// 执行一次 `tools/call`，结果按 MCP 的 `CallToolResult` 交回。
-async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Value {
+async fn call(
+    state: &AppState,
+    cid: &str,
+    agent: String,
+    token: String,
+    role: SeatRole,
+    params: Value,
+) -> Value {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1022,8 +1047,20 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
         return refused(&format!("没有工具 {name}"));
     };
 
-    let (cid_owned, input, card) = (cid.to_owned(), args.to_string(), title(tool.name, &args));
+    let (cid_owned, card) = (cid.to_owned(), title(tool.name));
+    let seats = Arc::clone(&state.seats);
     let opened = with_store(state, move |store| {
+        let key = (cid_owned.clone(), agent);
+        if seats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_none_or(|seat| seat.token != token)
+        {
+            return Err(StoreError::Conflict(
+                "这条 MCP 通道已关闭，请重新开始".into(),
+            ));
+        }
         let ctx = Ctx::resolve(store, &cid_owned, role)?;
         let call_id = random_hex(8).map_err(|e| StoreError::Io {
             path: "getrandom".into(),
@@ -1036,8 +1073,8 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
             EventBody::ToolCall {
                 call_id: call_id.clone(),
                 tool: name,
-                title: card,
-                input,
+                title: card.into(),
+                input: String::new(),
             },
         )?;
         Ok((ctx, call_id))
@@ -1067,13 +1104,14 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
                     text: e.message,
                     image: None,
                     workbook: None,
+                    render_job_id: None,
                     pages: Vec::new(),
                 },
             )
         }
     };
     let is_error = outcome != ToolOutcome::Ok;
-    let (text, pages, workbook) = (output.text.clone(), output.pages.clone(), output.workbook);
+    let (pages, workbook, render_job_id) = (output.pages, output.workbook, output.render_job_id);
     let recorded = with_store(state, move |store| {
         store.append_event(
             &ctx.cid,
@@ -1081,10 +1119,11 @@ async fn call(state: &AppState, cid: &str, role: SeatRole, params: Value) -> Val
             &ctx.actor,
             EventBody::ToolResult {
                 call_id,
-                outcome,
-                output: text,
+                outcome: public_outcome(&outcome),
+                output: String::new(),
                 pages,
                 workbook,
+                render_job_id,
             },
         )
     })
@@ -1178,11 +1217,14 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
             .collect(),
     };
     let job = renders::queue(state, pid, a.page_id, a.order, done, Some(draft)).await?;
-    Ok(Output::json(json!({
-        "jobId": job.id,
-        "state": job.state,
-        "note": "出图在后台进行，用 render_status 查结果；出好的图挂到页上，是待工程师确认的草稿。首次打开整机模型可能很慢",
-    })))
+    Ok(Output {
+        render_job_id: Some(job.id.clone()),
+        ..Output::json(json!({
+            "jobId": job.id,
+            "state": job.state,
+            "note": "出图在后台进行，用 render_status 查结果；出好的图挂到页上，是待工程师确认的草稿。首次打开整机模型可能很慢",
+        }))
+    })
 }
 
 /// 打开或新建文件夹项目，把附件复制进去，返回文件夹状态（资料齐了随之排上导入）。
@@ -2252,6 +2294,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
                 image: Some((mime, STANDARD.encode(bytes))),
                 workbook: None,
+                render_job_id: None,
                 pages: Vec::new(),
             })
         }

@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{
-    Explode, Finding, RenderStyle, SectionPlane, Side, Source, SourceKind, ViewDirection,
-    ViewPurpose,
+    Explode, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, SectionPlane, Side,
+    Source, SourceKind, ViewDirection, ViewPurpose,
 };
 use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -136,6 +136,26 @@ impl RenderFailureCode {
             code: Some(self),
         }
     }
+}
+
+pub(crate) fn safe_job_failure(message: &str) -> &str {
+    use RenderFailureCode as Code;
+    let known = [
+        Code::SourceUnavailable,
+        Code::SourceChanged,
+        Code::PageChanged,
+        Code::SlotConflict,
+        Code::EngineUnavailable,
+        Code::EngineTimeout,
+        Code::EngineRejected,
+        Code::StorageUnavailable,
+    ];
+    known
+        .into_iter()
+        .map(Code::reason)
+        .chain([RENDER_RESTART_UNCONFIRMED])
+        .find(|reason| *reason == message)
+        .unwrap_or("后台出图未完成，请检查工序状态后重试")
 }
 
 impl From<RenderError> for RenderFailureCode {
@@ -416,6 +436,9 @@ pub(crate) async fn queue(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
 
+    // 历史对话可重放上次启动的作业号，不能把它复用给新作业并错误取消。
+    let unique = crate::mcp::random_hex(12)
+        .map_err(|_| ApiError::internal("现在不能建立出图作业，请稍后重试"))?;
     // 登记作业和启动后台任务之间不等待：请求中途断开也不会留下永远在等的作业。
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
@@ -430,7 +453,7 @@ pub(crate) async fn queue(
             }
         }
         let job = RenderJob {
-            id: format!("render-{}", jobs.len() + 1),
+            id: format!("render-{unique}-{}", jobs.len() + 1),
             project_id: project_id.clone(),
             page_id: page_id.clone(),
             state: RenderJobState::Running {
@@ -464,6 +487,10 @@ pub(crate) async fn queue(
         job.id.clone(),
         job.page_id.clone(),
     );
+    let total = if order.side == Side::Both { 2 } else { 1 };
+    if let Some(watch) = &watch {
+        watch.progress(&job_id, 0, total, JobState::Running);
+    }
     tokio::task::spawn_blocking(move || {
         let cancelled_reason = || {
             let jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -476,6 +503,8 @@ pub(crate) async fn queue(
         };
         if let Some(code) = cancelled_reason() {
             if let Some(watch) = watch {
+                let (done, progress) = final_progress(Some(code), total);
+                watch.progress(&job_id, done, total, progress);
                 watch.finish(format!(
                     "- 出图 {job_id}（页 {page}）{}：{}",
                     code.caption(),
@@ -505,14 +534,34 @@ pub(crate) async fn queue(
                 code.reason()
             ),
         };
+        let (done, progress) = final_progress(outcome.as_ref().err().copied(), total);
         if let Err(code) = outcome {
             set(code.state());
         }
         if let Some(watch) = watch {
+            watch.progress(&job_id, done, total, progress);
             watch.finish(note);
         }
     });
     Ok(job)
+}
+
+/// 作业结束时交给对话的进度；`failure` 为空表示图已挂上。
+fn final_progress(failure: Option<RenderFailureCode>, total: u32) -> (u32, JobState) {
+    match failure {
+        None => (total, JobState::Completed),
+        Some(
+            RenderFailureCode::Cancelled
+            | RenderFailureCode::TurnStopped
+            | RenderFailureCode::Superseded,
+        ) => (0, JobState::Cancelled),
+        Some(code) => (
+            0,
+            JobState::Failed {
+                message: code.reason().into(),
+            },
+        ),
+    }
 }
 
 /// 必要时打开模型，把各面全部出完再挂图。出图期间不占用存储。

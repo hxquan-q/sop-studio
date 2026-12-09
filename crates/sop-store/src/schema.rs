@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS turns (
     body TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE TABLE IF NOT EXISTS stopped_work (
+    turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     seq INTEGER NOT NULL,
@@ -98,6 +101,11 @@ CREATE TABLE IF NOT EXISTS events (
     body TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE INDEX IF NOT EXISTS events_renders ON events (
+    conversation_id, turn_id, json_extract(body, '$.body.jobId'), seq DESC
+) WHERE turn_id IS NOT NULL
+    AND json_extract(body, '$.body.kind') = 'job'
+    AND json_extract(body, '$.body.jobId') GLOB 'render-*';
 CREATE TABLE IF NOT EXISTS ledger_tasks (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     id TEXT NOT NULL,
@@ -127,6 +135,23 @@ CREATE TABLE IF NOT EXISTS layout_drafts (
     id TEXT PRIMARY KEY,
     body TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reference_sheet_roles (
+    id INTEGER PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES layout_drafts(id) ON DELETE CASCADE,
+    workbook_sha256 TEXT NOT NULL,
+    sheet_index INTEGER NOT NULL,
+    sheet_name TEXT NOT NULL,
+    sheet_kind TEXT,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reference_sheet_roles_scope
+    ON reference_sheet_roles (draft_id, workbook_sha256, sheet_index, id);
+CREATE TABLE IF NOT EXISTS reference_sheet_role_parents (
+    decision_id INTEGER PRIMARY KEY REFERENCES reference_sheet_roles(id) ON DELETE CASCADE,
+    sheet_index INTEGER NOT NULL,
+    sheet_name TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS comments (
     project_id TEXT NOT NULL REFERENCES projects(id),

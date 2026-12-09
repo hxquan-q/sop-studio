@@ -9,9 +9,9 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, LedgerTask, MaterialAttr, ModelRef, Operation, OperationKind,
-    PageWrite, Revision, Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState,
-    Turn, TurnOutcome, UserMessage, WriteState,
+    FieldRef, Finding, FlowStep, JobState, LedgerTask, MaterialAttr, ModelRef, Operation,
+    OperationKind, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision, Severity, Source, SourceKind,
+    SubAgentInfo, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -475,6 +475,25 @@ impl Store {
     }
 
     /// 结束一轮，汇总本轮写过的页和格数。已写的草稿保留。
+    /// 在等待 ACP 停止确认之前，先禁止这一轮开始或发布新工作。
+    pub fn request_turn_stop(&self, turn_id: &str) -> Result<()> {
+        if self.turn(turn_id)?.outcome.is_none() {
+            self.db.execute(
+                "INSERT OR IGNORE INTO stopped_work (turn_id) VALUES (?1)",
+                [turn_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn turn_stop_requested(&self, turn_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stopped_work WHERE turn_id = ?1)",
+            [turn_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn finish_turn(&mut self, turn_id: &str, outcome: TurnOutcome) -> Result<Turn> {
         let mut turn = self.turn(turn_id)?;
         if turn.outcome.is_some() {
@@ -512,6 +531,39 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(turn)
+    }
+
+    /// 启动时只补齐失联的对话状态，不重跑内存作业，也不猜测图片是否已发布。
+    pub fn reconcile_render_events_after_restart(&mut self) -> Result<()> {
+        let tx = self.db.savepoint()?;
+        let abandoned: Vec<ChatEvent> = list(
+            &tx,
+            "SELECT e.body FROM (
+                SELECT conversation_id, MAX(seq) AS seq FROM events
+                WHERE turn_id IS NOT NULL AND json_extract(body, '$.body.kind') = 'job'
+                  AND json_extract(body, '$.body.jobId') GLOB 'render-*'
+                GROUP BY conversation_id, turn_id, json_extract(body, '$.body.jobId')
+            ) latest JOIN events e USING (conversation_id, seq)
+            WHERE json_extract(e.body, '$.body.state.kind') = 'running'
+            ORDER BY e.conversation_id, e.seq",
+            [],
+        )?;
+        for mut event in abandoned {
+            if let EventBody::Job { state, .. } = &mut event.body {
+                *state = JobState::Failed {
+                    message: RENDER_RESTART_UNCONFIRMED.into(),
+                };
+                push_event(
+                    &tx,
+                    &event.conversation_id,
+                    event.turn_id.as_deref(),
+                    &Actor::Studio,
+                    event.body,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 应用启动时把上次没跑完的对话轮次记为中断，其中还在运行的子 Agent 一并记为失败，

@@ -174,6 +174,46 @@ pub fn book() -> Result<Vec<u8>> {
     pkg.to_bytes()
 }
 
+/// 几个角色可有完全相同的合并区、图片和打印区域；唯一的用途证据是工作表范围内的声明。
+pub fn mixed_reference(sheets: &[(&str, Option<&str>)]) -> Result<Vec<u8>> {
+    let mut pkg = Package::from_bytes(&book()?)?;
+    let sheet = pkg.text("xl/worksheets/sheet2.xml")?;
+    let rels = pkg.text("xl/worksheets/_rels/sheet2.xml.rels")?;
+    let mut workbook_sheets = String::new();
+    let mut workbook_rels = String::new();
+    let mut names = String::new();
+    for (i, (title, role)) in sheets.iter().enumerate() {
+        let n = i + 10;
+        pkg.set(
+            format!("xl/worksheets/sheet{n}.xml"),
+            sheet.as_bytes().to_vec(),
+        );
+        pkg.set(
+            format!("xl/worksheets/_rels/sheet{n}.xml.rels"),
+            rels.as_bytes().to_vec(),
+        );
+        workbook_sheets.push_str(&format!(
+            r#"<sheet name="{title}" sheetId="{n}" r:id="rId{n}"/>"#
+        ));
+        workbook_rels.push_str(&format!(r#"<Relationship Id="rId{n}" Type="{REL_NS}/worksheet" Target="worksheets/sheet{n}.xml"/>"#));
+        names.push_str(&format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{i}">'{title}'!$A$1:$H$12</definedName>"#));
+        if let Some(role) = role {
+            names.push_str(&format!(
+                r#"<definedName name="SOP_SheetRole" localSheetId="{i}">"{role}"</definedName>"#
+            ));
+        }
+    }
+    pkg.set(
+        "xl/workbook.xml",
+        format!(r#"<workbook xmlns="{MAIN_NS}" xmlns:r="{REL_NS}"><sheets>{workbook_sheets}</sheets><definedNames>{names}</definedNames></workbook>"#).into_bytes(),
+    );
+    pkg.set(
+        "xl/_rels/workbook.xml.rels",
+        format!(r#"<Relationships xmlns="{PKG_REL_NS}">{workbook_rels}<Relationship Id="rIdStyles" Type="{REL_NS}/styles" Target="styles.xml"/><Relationship Id="rIdStrings" Type="{REL_NS}/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#).into_bytes(),
+    );
+    pkg.to_bytes()
+}
+
 fn column(attr: TableColumn, column: &str) -> ColumnMap {
     ColumnMap {
         attr,
