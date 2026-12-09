@@ -3,7 +3,7 @@ import {
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -24,7 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
-import { navigate, routeHref } from "../lib/route";
+import { navigate, routeHref, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
@@ -43,6 +43,8 @@ export type ThreadContext = {
   turns: Turn[];
   /** 编审页当前打开的工序，改动卡片里对应的那行高亮。 */
   currentOperation?: string;
+  currentPage?: string;
+  onRevealCanvas?: () => void;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   resend: (message: UserMessage) => void;
@@ -575,6 +577,17 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const record = ctx.turns.find((t) => t.id === turn.id && t.conversationId === ctx.cid);
   const previews = record && !turn.reverted ? panelPreviews(ctx.ws, ctx.conversationProject, turn.id, turn.writes) : [];
   const seq = record?.seq;
+  const workspace = record && ctx.ws?.projectId === ctx.conversationProject && ctx.ws?.project.id === ctx.ws?.projectId ? ctx.ws : undefined;
+  function exactPage(pageId: string): Extract<Route, { page: "operation" }> | undefined {
+    const page = workspace?.pages.find(({ id }) => id === pageId);
+    return page && workspace?.project.route.some(({ id }) => id === page.operationId)
+      ? { page: "operation", operationId: page.operationId, pageId } : undefined;
+  }
+  function revealIfSame(event: MouseEvent<HTMLAnchorElement>, href: string) {
+    if (window.location.hash === href && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      ctx.onRevealCanvas?.();
+    }
+  }
   const [confirming, setConfirming] = useState(false);
   const [name, setName] = useState(engineerName);
   const [busy, setBusy] = useState(false);
@@ -599,19 +612,31 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       </div>
       <ul className="flex flex-col p-1">
         {rows.map((row) => {
-          const op = pageOperation(ctx.ws, row.pageId);
+          const op = pageOperation(workspace, row.pageId);
+          const sheet = workspace?.pages.find(({ id }) => id === row.pageId)?.sheetName;
           const images = previews.filter(({ pageId }) => pageId === row.pageId);
-          const current = op.operationId !== undefined && op.operationId === ctx.currentOperation;
+          const target = turn.writes.some((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId &&
+            write.turnId === turn.id) ? exactPage(row.pageId) : undefined;
+          const href = target && routeHref(target);
+          const details = (
+            <>
+              <code className="font-mono text-xs">{op.code}</code>
+              <span className="min-w-0 flex-1">
+                {op.name && <span className="block truncate">{op.name}</span>}
+                {sheet && <span className="block truncate text-xs text-muted-foreground">{sheet}</span>}
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
+            </>
+          );
           return (
             <li key={row.pageId}>
-              <a href={op.operationId ? routeHref({ page: "operation", operationId: op.operationId }) : undefined}
-                aria-current={current ? "page" : undefined}
-                className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
-                <code className="font-mono text-xs">{op.code}</code>
-                <span className="min-w-0 flex-1 truncate">{op.name}</span>
-                <span className="text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
-                <ChevronRight className="size-4 text-muted-foreground" />
-              </a>
+              {href ? (
+                <a href={href} onClick={(event) => revealIfSame(event, href)}
+                  aria-current={row.pageId === ctx.currentPage ? "page" : undefined}
+                  className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
+                  {details}<ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                </a>
+              ) : <div className="flex items-center gap-2 px-2 py-1.5">{details}</div>}
               {images.length > 0 && (
                 <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
                   {images.map((entry) => (
@@ -623,16 +648,17 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
           );
         })}
         {turn.conflicts.map((conflict, i) => {
-          const op = pageOperation(ctx.ws, conflict.pageId);
+          const op = pageOperation(workspace, conflict.pageId);
+          const destination = exactPage(conflict.pageId);
           return (
             <li key={`conflict-${i}`} className="flex items-center gap-2 rounded-md bg-conflict-soft px-2 py-1.5 text-conflict">
               <GitMerge className="size-4 shrink-0" />
               <code className="font-mono text-xs">{op.code}</code>
               <span className="min-w-0 flex-1 truncate">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
-              {op.operationId && (
-                <Button size="xs" variant="outline" className="bg-background" onClick={() => {
-                  if (op.operationId) navigate({ page: "operation", operationId: op.operationId });
-                }}>看两边</Button>
+              {destination && (
+                <Button size="xs" variant="outline" className="bg-background" asChild>
+                  <a href={routeHref(destination)} onClick={(event) => revealIfSame(event, routeHref(destination))}>看两边</a>
+                </Button>
               )}
             </li>
           );

@@ -70,14 +70,14 @@ function Shell(props: ShellProps) {
 /** 记住最近打开的工序和修订，切页签时回到它们。 */
 function useCanvasNav() {
   const route = useRoute();
-  const lastOperation = useRef<string | undefined>(undefined);
+  const lastOperation = useRef<Extract<Route, { page: "operation" }>>({ page: "operation" });
   const lastRevision = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (route.page === "operation" && route.operationId) lastOperation.current = route.operationId;
+    if (route.page === "operation" && route.operationId) lastOperation.current = route;
     if (route.page === "review" && route.revision !== undefined) lastRevision.current = route.revision;
   }, [route]);
   const go = (page: string) => navigate(page === "operation"
-    ? { page, operationId: lastOperation.current }
+    ? lastOperation.current
     : page === "review"
       ? { page, revision: lastRevision.current }
       : { page: "project" });
@@ -124,6 +124,8 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   // 编审页正开着的工序，作为发消息时 Agent 的焦点。
   const ws = chat.workspace;
   const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
+  const shownPage = shown && route.page === "operation" && (!route.pageId || shown === route.operationId)
+    ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id : undefined;
 
   useEffect(() => {
     localStorage.setItem(CANVAS_OPEN_KEY, canvasOpen ? "1" : "0");
@@ -139,7 +141,8 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
     const prev = prevRoute.current;
     prevRoute.current = route;
     const changed = prev.page !== route.page
-      || (route.page === "operation" && prev.page === "operation" && prev.operationId !== route.operationId)
+      || (route.page === "operation" && prev.page === "operation" &&
+        (prev.operationId !== route.operationId || prev.pageId !== route.pageId))
       || (route.page === "review" && prev.page === "review" && prev.revision !== route.revision)
       || (route.page === "layout" && prev.page === "layout" && prev.draftId !== route.draftId);
     if (changed && route.page !== "project") setCanvasOpen(true);
@@ -181,6 +184,8 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
       ws={ws}
       focus={shown ? { kind: "operation", operationId: shown } : undefined}
       currentOperation={shown}
+      currentPage={shownPage}
+      onRevealCanvas={() => setCanvasOpen(true)}
       settings={settings}
       projectNames={names}
       onOpenProject={(id) => {
@@ -338,7 +343,7 @@ function Demo() {
         if (!project) return <EmptyCanvas title="未读取到项目数据" />;
         if (route.page === "operation") return <OperationPage
           project={project} library={fixtures.library} review={fixtures.review?.history ?? null} pages={fixtures.pages}
-          operationId={route.operationId} assetUrl={fixtureUrl}
+          operationId={route.operationId} pageId={route.pageId} assetUrl={fixtureUrl}
         />;
         if (route.page === "review") {
           return fixtures.review
@@ -459,7 +464,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
               <div className="min-h-0 flex-1">
                 {route.page === "operation" ? (
                   <OperationPage project={project} library={library} review={review.history} pages={pages}
-                    operationId={route.operationId} assetUrl={assetUrl} render={canRender ? render : undefined}
+                    operationId={route.operationId} pageId={route.pageId} assetUrl={assetUrl} render={canRender ? render : undefined}
                     authoring={ingest ? { ingest, save: updateRecipe, locked: Boolean(mutation) || render.busy } : undefined}
                     drafts={{ projectId, refresh }} comments={comments} hideList
                   />

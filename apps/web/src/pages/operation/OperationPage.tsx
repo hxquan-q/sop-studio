@@ -45,6 +45,7 @@ type OperationPageProps = {
   review: ReviewHistory | null;
   pages: Page[];
   operationId?: string;
+  pageId?: string;
   assetUrl?: (path: string) => string;
   render?: ReturnType<typeof useRenderJob>;
   authoring?: {
@@ -240,7 +241,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, comments = [],
+export function OperationPage({ project, library, review, pages, operationId, pageId, assetUrl, authoring, render, drafts, comments = [],
   hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
@@ -248,10 +249,10 @@ export function OperationPage({ project, library, review, pages, operationId, as
     return map;
   }, [pages]);
   const operation = shownOperation(project, pages, operationId);
-  const [pageIndex, setPageIndex] = useState(0);
-  useEffect(() => setPageIndex(0), [operation?.id]);
   const operationPages = (operation && pagesByOperation.get(operation.id)) ?? [];
-  const page = operationPages[pageIndex] ?? operationPages[0];
+  const page = pageId
+    ? (operationId === operation?.id ? operationPages.find(({ id }) => id === pageId) : undefined)
+    : operationPages[0];
   const pageDrafts = usePageDrafts(drafts, page?.id);
   const [compare, setCompare] = useState(false);
 
@@ -311,10 +312,10 @@ export function OperationPage({ project, library, review, pages, operationId, as
           {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
           <span className="flex-1" />
           {operationPages.length > 1 ? (
-            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))}>
+            <Tabs value={page?.id ?? ""} onValueChange={(id) => navigate({ page: "operation", operationId: operation.id, pageId: id })}>
               <TabsList className="group-data-horizontal/tabs:h-7">
-                {operationPages.map((item, index) => (
-                  <TabsTrigger key={item.id} value={String(index)}>
+                {operationPages.map((item) => (
+                  <TabsTrigger key={item.id} value={item.id}>
                     {item.sheetName}
                     <CommentCount count={openCount(comments, [item.id])} />
                   </TabsTrigger>
@@ -337,7 +338,16 @@ export function OperationPage({ project, library, review, pages, operationId, as
               }} />
           )}
         </div>
-        {page ? (
+        {pageId && !page ? (
+          <Empty className="col-span-full h-full">
+            <EmptyHeader>
+              <EmptyTitle>未找到指定工序页</EmptyTitle>
+            </EmptyHeader>
+            <Button size="sm" variant="outline" asChild>
+              <a href={routeHref({ page: "operation", operationId: operation.id })}>打开工序</a>
+            </Button>
+          </Empty>
+        ) : page ? (
           <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
             assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts}
             cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
