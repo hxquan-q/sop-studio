@@ -355,12 +355,19 @@ export function questionCanBeAnswered(state: Replay, questionId: string, recorde
   return Boolean(turn && ask && !ask.answer && !ask.superseded && ask.turnId === turn.id);
 }
 
-export function waitingQuestion(state: Replay, recordedTurns: readonly Turn[] = [],
-  unavailable?: (questionId: string) => boolean): string | undefined {
+export function waitingQuestionIds(state: Replay, recordedTurns: readonly Turn[] = [],
+  unavailable?: (questionId: string) => boolean): string[] {
   const turn = replyTurn(state, recordedTurns);
-  if (!turn) return undefined;
-  return Object.entries(state.asks).findLast(([id, ask]) =>
-    ask.turnId === turn.id && !ask.answer && !ask.superseded && !unavailable?.(id))?.[0];
+  if (!turn) return [];
+  const pending = new Set<string>();
+  for (let i = turn.parts.length - 1; i >= 0; i--) {
+    const part = turn.parts[i];
+    if (part?.kind !== "ask") continue;
+    const id = part.questionId;
+    const ask = state.asks[id];
+    if (ask?.turnId === turn.id && !ask.answer && !ask.superseded && !unavailable?.(id)) pending.add(id);
+  }
+  return [...pending];
 }
 
 /** 本轮每页改了几格：同一格改多次只算一格，页按第一次写入的先后。 */

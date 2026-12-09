@@ -6,7 +6,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, Di
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useMessageScroller } from "@/components/ui/message-scroller";
 import type { ThreadContext } from "./Thread";
-import { readDirectory, type DirectoryKind, type TranscriptDestination } from "./turnNavigation";
+import { questionDestination, readDirectory, type DirectoryEntry, type DirectoryKind, type TranscriptDestination } from "./turnNavigation";
 
 const GROUPS = [
   { id: "decision", title: "待处理", Icon: ShieldQuestionMark },
@@ -16,14 +16,20 @@ const GROUPS = [
 ] as const satisfies {id: DirectoryKind; title: string; Icon: typeof Wrench}[];
 
 export type TranscriptJump = (target: TranscriptDestination) => boolean;
+export type QuestionsOpener = (origin: HTMLButtonElement) => void;
 
-export function TranscriptNavigator({ ctx, jumpRef }: {
+export function TranscriptNavigator({ ctx, jumpRef, openQuestionsRef }: {
   ctx: ThreadContext;
   jumpRef: RefObject<TranscriptJump | null>;
+  openQuestionsRef: RefObject<QuestionsOpener | null>;
 }) {
   const { scrollToMessage } = useMessageScroller();
   const [open, setOpen] = useState(false);
-  const pending = useRef<TranscriptDestination | undefined>(undefined);
+  const [questionsOnly, setQuestionsOnly] = useState(false);
+  const pending = useRef<{ entry: DirectoryEntry; cid: string | undefined } | undefined>(undefined);
+  const returnTo = useRef<HTMLButtonElement | null>(null);
+  const latest = useRef(ctx);
+  latest.current = ctx;
   const searchRef = useRef<HTMLInputElement>(null);
 
   function jump({ messageId, focusId }: TranscriptDestination) {
@@ -31,14 +37,33 @@ export function TranscriptNavigator({ ctx, jumpRef }: {
     if (!target?.isConnected || !scrollToMessage(messageId, { align: "start", behavior: "instant" })) return false;
     if (target.getAttribute("data-message-id") !== messageId) target.scrollIntoView?.({ block: "nearest", behavior: "instant" });
     target.focus({ preventScroll: true });
-    return true;
+    return document.activeElement === target;
   }
 
   useImperativeHandle(jumpRef, () => jump, [scrollToMessage]);
+  useImperativeHandle(openQuestionsRef, () => (origin) => {
+    returnTo.current = origin;
+    setQuestionsOnly(true);
+    setOpen(true);
+  }, []);
+
+  function stillAvailable(entry: DirectoryEntry) {
+    if (entry.questionId === undefined) return true;
+    const current = latest.current;
+    if (!current.feedAvailable || current.stopping || current.conversationLoaded === false) return false;
+    const next = questionDestination(current.state, entry.questionId, current.turns, current.unavailableQuestion);
+    return next?.focusId === entry.focusId && next.messageId === entry.messageId;
+  }
 
   if (!ctx.state.items.some((item) => item.kind === "turn")) return null;
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={(shown) => {
+      if (shown) {
+        returnTo.current = null;
+        setQuestionsOnly(false);
+      }
+      setOpen(shown);
+    }}>
       <Tooltip>
         <TooltipTrigger asChild>
           <DialogTrigger asChild>
@@ -52,38 +77,52 @@ export function TranscriptNavigator({ ctx, jumpRef }: {
         onCloseAutoFocus={(event) => {
           const target = pending.current;
           pending.current = undefined;
-          if (target && jump(target)) event.preventDefault();
+          const origin = returnTo.current;
+          returnTo.current = null;
+          if (target && target.cid === latest.current.cid && stillAvailable(target.entry) && jump(target.entry)) {
+            event.preventDefault();
+          } else if (origin?.isConnected) {
+            event.preventDefault();
+            origin.focus({ preventScroll: true });
+          }
         }}>
         <DialogHeader className="flex flex-row items-start justify-between gap-2 px-2 pt-1">
           <div className="min-w-0">
-            <DialogTitle className="text-sm">对话目录</DialogTitle>
-            <DialogDescription className="mt-1 text-xs">在当前对话中定位请求、待处理事项和可查看的产物。</DialogDescription>
+            <DialogTitle className="text-sm">{questionsOnly ? "待答提问" : "对话目录"}</DialogTitle>
+            <DialogDescription className={questionsOnly ? "sr-only" : "mt-1 text-xs"}>{questionsOnly
+              ? "在当前对话中定位仍可回答的提问。" : "在当前对话中定位请求、待处理事项和可查看的产物。"}</DialogDescription>
           </div>
           <DialogClose asChild>
-            <Button size="icon-sm" variant="ghost" aria-label="关闭目录"><X /></Button>
+            <Button size="icon-sm" variant="ghost" aria-label={questionsOnly ? "关闭待答提问" : "关闭目录"}><X /></Button>
           </DialogClose>
         </DialogHeader>
-        {open && <DirectoryList ctx={ctx} searchRef={searchRef} onChoose={(target) => { pending.current = target; setOpen(false); }} />}
+        {open && <DirectoryList ctx={ctx} questionsOnly={questionsOnly} searchRef={searchRef} onChoose={(entry) => { pending.current = { entry, cid: ctx.cid }; setOpen(false); }} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-function DirectoryList({ ctx, searchRef, onChoose }: { ctx: ThreadContext; searchRef: RefObject<HTMLInputElement | null>; onChoose: (item: TranscriptDestination) => void }) {
+function DirectoryList({ ctx, questionsOnly, searchRef, onChoose }: {
+  ctx: ThreadContext; questionsOnly: boolean; searchRef: RefObject<HTMLInputElement | null>; onChoose: (item: DirectoryEntry) => void;
+}) {
   const [query, setQuery] = useState("");
   const entries = useMemo(() => readDirectory(ctx), [ctx.state, ctx.feedAvailable, ctx.stopping, ctx.cid, ctx.conversationProject, ctx.conversationLoaded, ctx.activeProjectId, ctx.ws, ctx.turns, ctx.unavailableQuestion]);
   const normalize = (value: string) => value.normalize("NFKC").toLocaleLowerCase();
   const normalized = normalize(query.trim()).split(/\s+/).filter(Boolean);
-  const matches = entries.filter(({ title, detail, search }) => {
+  const matches = entries.filter(({ questionId, title, detail, search }) => {
+    if (questionsOnly && questionId === undefined) return false;
     const text = normalize(`${title} ${detail} ${search ?? ""}`);
     return normalized.every((term) => text.includes(term));
   });
   const limit = normalized.length ? 24 : 8;
   return (
-    <Command label="搜索当前对话" loop shouldFilter={false}>
-      <CommandInput ref={searchRef} aria-label="搜索当前对话" placeholder="搜索请求、附件或修订号" value={query} onValueChange={setQuery} />
+    <Command label={questionsOnly ? "搜索待答提问" : "搜索当前对话"} loop shouldFilter={false}>
+      <CommandInput ref={searchRef} aria-label={questionsOnly ? "搜索待答提问" : "搜索当前对话"}
+        placeholder={questionsOnly ? "搜索待答提问" : "搜索请求、附件或修订号"} value={query} onValueChange={setQuery} />
       <CommandList className="max-h-[46dvh]">
-        <CommandEmpty>没有找到匹配位置</CommandEmpty>
+        <CommandEmpty>{questionsOnly && (!ctx.feedAvailable || ctx.conversationLoaded === false)
+          ? "待答状态未同步" : questionsOnly && !entries.some((entry) => entry.questionId !== undefined)
+            ? "没有仍可回答的提问" : "没有找到匹配位置"}</CommandEmpty>
         {GROUPS.map(({ id, title, Icon }) => {
           const group = matches.filter((item) => item.group === id);
           return group.length ? <CommandGroup key={id} heading={`${title} · ${group.length}`}>

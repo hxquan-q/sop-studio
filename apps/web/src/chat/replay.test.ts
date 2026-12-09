@@ -4,7 +4,7 @@ import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { PageWrite } from "../model/PageWrite";
-import { changedPages, questionCanBeAnswered, replay, runningTurnActivity, thoughtSeconds, waitingQuestion } from "./replay";
+import { changedPages, questionCanBeAnswered, replay, runningTurnActivity, thoughtSeconds, waitingQuestionIds } from "./replay";
 
 const model = { providerId: "p1", model: "qwen3" };
 const agent: Actor = { kind: "agent", model };
@@ -171,10 +171,10 @@ it("工具 ID 按 Agent 分开；终态不可被重复通知覆盖，也不保�
 it("仅将当前轮次未回答的提问暴露为待答入口", () => {
   const ask: EventBody = { kind: "ask", questionId: "q1", prompt: "用几件？", options: [], findings: [] };
   const base = [started, [agent, ask]] satisfies [Actor, EventBody, string?][];
-  expect(waitingQuestion(replay(events(...base)))).toBe("q1");
-  expect(waitingQuestion(replay(events(...base, [studio, {
+  expect(waitingQuestionIds(replay(events(...base)))).toEqual(["q1"]);
+  expect(waitingQuestionIds(replay(events(...base, [studio, {
     kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0,
-  }])))).toBeUndefined();
+  }])))).toEqual([]);
 });
 
 
@@ -235,5 +235,5 @@ it("只用 Studio 事件替代同工程同工序页同物料的旧选件，历�
   expect(questionCanBeAnswered(state, "q1", [])).toBe(false);
   expect(questionCanBeAnswered(state, "q2", [])).toBe(true);
   expect(questionCanBeAnswered(state, "q3", [])).toBe(true);
-  expect(waitingQuestion(state, [], (id) => id === "q4" || id === "q3")).toBe("q2");
+  expect(waitingQuestionIds(state, [], (id) => id === "q4" || id === "q3")).toEqual(["q2"]);
 });

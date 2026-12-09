@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
+import type { Page } from "../model/Page";
 import type { Workspace } from "./labels";
 import { replay } from "./replay";
 import { blockAnchorId, questionDestination, readDirectory, toolAnchorId, turnGroups } from "./turnNavigation";
@@ -96,4 +97,45 @@ it("目录附注只公开其它安全文件的数量和真实消息来源", () =
     { names: ["补充文件.xlsx"], only: true, source: "follow-up" },
   ]);
   expect(readDirectory({ ...ctx, activeProjectId: "another" }).map(({ attachments }) => attachments)).toEqual([undefined]);
+});
+
+it("同轮多个真正可答提问均按公开顺序定位，完成轮仍可去精确卡片", () => {
+  const cad = (questionId: string, id: string, bomRow = 4, projectId = "p"): EventBody => ({
+    kind: "ask", questionId, prompt: "同名选件", options: [], findings: [],
+    cadSelection: { projectId, operationId: "op", pageId: id, materialSeq: 3,
+      bomRow, bomEvidenceSha256: hash, stepSha256: hash, occurrences: ["2/4", "2/5"] },
+  });
+  // Emit an authoritative Studio actor for structured CAD asks, not a model-authored label.
+  const entries = [
+    [start, "prior"], [cad("previous", "page-a"), "prior"], [complete, "prior"],
+    [start, "now"], [cad("superseded", "page-a"), "now"], [cad("99", "page-b"), "now"], [cad("1", "page-a", 6), "now"],
+    [cad("answered", "page-c"), "now"], [{ kind: "answer", questionId: "answered", answer: { kind: "choice", index: 0 } }, "now"],
+    [cad("foreign", "page-d", 4, "other"), "now"], [complete, "now"],
+  ] satisfies [EventBody, string][];
+  const state = replay(entries.map(([body, turnId], i): ChatEvent => ({
+    body, turnId, conversationId: "c", seq: i + 1, at: date,
+    actor: body.kind === "ask" ? { kind: "studio" } : body.kind === "answer" ? { kind: "engineer" } : { kind: "agent", model },
+  })));
+  const unavailableQuestion = (id: string) => id === "foreign";
+  const page = (id: string, sheetName: string): Page => ({ id, sheetName, operationId: "op", layoutId: "synthetic",
+    header: { product: "", operationCode: "010", operationName: "", hsf: false, esd: false, keyStation: false },
+    document: { number: "", templateNo: "", page: 1, pages: 2 }, materials: [], steps: [], notes: [], mutualCheck: [], selfCheck: [],
+    technicalRequirements: [], parameters: [], tools: [], overrides: [], panels: [], signoff: {}, callouts: [], history: [] });
+  const directory = { state, feedAvailable: true, stopping: false, unavailableQuestion, cid: "c", conversationLoaded: true,
+    conversationProject: "p", ws: { ...ws, pages: [page("page-a", "合成主表"), page("page-b", "合成续表")] } };
+  expect(state.running).toBeUndefined();
+  expect(readDirectory(directory).filter((item) => item.group === "decision").map(({ questionId, detail }) => [questionId, detail]))
+    .toEqual([["1", "待回答 · 合成主表"], ["99", "待回答 · 合成续表"]]);
+  expect(questionDestination(state, "99", [], unavailableQuestion)).toEqual({
+    messageId: "turn:now:segment:initial", focusId: "ask-99",
+  });
+  for (const id of ["previous", "superseded", "answered", "foreign"]) {
+    expect(questionDestination(state, id, [], unavailableQuestion)).toBeUndefined();
+  }
+  expect(readDirectory({ ...directory, feedAvailable: false }).filter((entry) => entry.group === "decision")).toEqual([]);
+  expect(readDirectory({ ...directory, conversationLoaded: false }).filter((entry) => entry.group === "decision")).toEqual([]);
+  expect(readDirectory({ ...directory, turns: [
+    { id: "now", conversationId: "c", seq: 2, startedAt: date, mode: "dispatch", model },
+    { id: "not-yet-replayed", conversationId: "c", seq: 3, startedAt: date, mode: "dispatch", model },
+  ] }).filter((entry) => entry.group === "decision")).toEqual([]);
 });
