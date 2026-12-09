@@ -24,14 +24,16 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
-    Actor, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef, FileRole, Finding,
-    FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
-    SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+    Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef,
+    Finding, FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
+    SourceKind, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
-    Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
+    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
 };
+
+use sop_writer::template::PANEL_PREFIX;
 
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
@@ -151,11 +153,6 @@ const TOOLS: &[ToolDef] = &[
         description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
     },
     ToolDef {
-        name: "set_file_role",
-        access: Access::Main,
-        description: "指认项目文件夹里一份文件的用处，指认优先于识别；role 为 null 时撤销指认。只在工程师说明了这份文件是什么之后用，不要自己猜。",
-    },
-    ToolDef {
         name: "update_project",
         access: Access::Main,
         description: "改项目的名称、型号或版本，名称和型号会同步到各工序页页眉。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。",
@@ -211,6 +208,11 @@ const TOOLS: &[ToolDef] = &[
         description: "读取本对话的任务账本。",
     },
     ToolDef {
+        name: "render_targets",
+        access: Access::All,
+        description: "出图前读取一张工序页的版本、版式图位（slot 从 0 起，image 是已有的图，draft 表示是还没确认的 Agent 草稿图）和本页物料对应的 STEP 实例路径（materials 的 occurrences，可直接填 render 的 focus；为空时用 bom 或 occurrences 查候选，认不准就问工程师，不要猜）。stepAvailable 为 false 时没有 STEP，不能出图。",
+    },
+    ToolDef {
         name: "render_status",
         access: Access::All,
         description: "查出图作业的进度和结果。",
@@ -233,7 +235,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render",
         access: Access::Drafter,
-        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
+        description: "给一张工序页安排出图，立即返回作业号，用 render_status 查结果。出好的图挂到页上，是待工程师确认的草稿。先用 render_targets 看图位和本页物料的 STEP 实例。装配工序优先用 purpose=localAssembly（focus 填本工序装的零件实例路径，context 填腔体/基座实例路径），系统会自动隔离遮挡盖板并在焦点被挡时自动翻到开口侧视角；整机全貌才用 overview。slot 是版式图位序号（从 0 起）。",
     },
     ToolDef {
         name: "reply_comment",
@@ -325,17 +327,6 @@ fn input_schema(name: &str) -> Value {
             }),
             &["path"],
         ),
-        "set_file_role" => object(
-            json!({
-                "path": text("相对项目文件夹的路径，照抄 files 返回的 path"),
-                "role": {
-                    "type": ["string", "null"],
-                    "enum": ["route", "bom", "step", "assembly", "finishedSop", "revision", null],
-                    "description": "这份文件的用处；null 撤销指认",
-                },
-            }),
-            &["path", "role"],
-        ),
         "update_project" => object(
             json!({
                 "name": text("项目名称，由工程师给出"),
@@ -363,7 +354,7 @@ fn input_schema(name: &str) -> Value {
             }),
             &[],
         ),
-        "page" => object(
+        "page" | "render_targets" => object(
             json!({"pageId": text("页编号"), "offset": offset}),
             &["pageId"],
         ),
@@ -503,7 +494,6 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         "open_project" => format!("打开项目 {}", s("projectId")),
         "open_folder" => format!("打开文件夹 {}", s("path")),
         "files" => "查看项目文件夹".into(),
-        "set_file_role" => format!("指认 {} 的用处", s("path")),
         "update_project" => "改项目信息".into(),
         "project" => "读取项目和路线".into(),
         "bom" => with_query("查 BOM"),
@@ -522,6 +512,7 @@ pub(crate) fn title(name: &str, args: &Value) -> String {
         },
         "reply_comment" => format!("回复评论 {}", s("commentId")),
         "tasks" => "读取任务账本".into(),
+        "render_targets" => format!("查 {} 的图位和出图零件", s("pageId")),
         "render_status" => format!("查出图作业 {}", s("jobId")),
         "view_image" => format!("看图 {}", s("path")),
         "write_page" => format!("写 {} 的草稿", s("pageId")),
@@ -905,12 +896,6 @@ struct OpenFolderArgs {
 }
 
 #[derive(Deserialize)]
-struct RoleArgs {
-    path: String,
-    role: Option<FileRole>,
-}
-
-#[derive(Deserialize)]
 struct ProjectInfoArgs {
     name: Option<String>,
     model: Option<String>,
@@ -1156,7 +1141,6 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
         "render" => render(state, ctx, args).await,
         "open_folder" => open_folder(state, ctx, args).await,
         "files" => files(state, ctx, args).await,
-        "set_file_role" => set_file_role(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
@@ -1165,7 +1149,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&a.job_id)
-                .cloned()
+                .map(|entry| entry.job.clone())
                 .filter(|job| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
                 .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
             Ok(Output::json(
@@ -1173,9 +1157,13 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             ))
         }
         _ => {
+            let jobs = Arc::clone(&state.renders);
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
+                if name == "generate" {
+                    renders::check_idle(&jobs, ctx.project()?)?;
+                }
                 run(store, &ctx, &name, args)
             })
             .await
@@ -1199,19 +1187,46 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         (SeatRole::Main, Some(chat)) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
         _ => None,
     };
-    let job = renders::queue(state, pid, a.page_id, a.order, done).await?;
+    let draft = RenderDraft {
+        turn_id: ctx.turn_id.clone(),
+        actor: ctx.actor.clone(),
+        rationale: a.order.intent.clone(),
+        sources: a
+            .order
+            .focus
+            .iter()
+            .map(|f| Source {
+                kind: SourceKind::Cad,
+                reference: f.occurrence.clone(),
+                note: f.label.clone(),
+            })
+            .collect(),
+    };
+    let job = renders::queue(state, pid, a.page_id, a.order, done, Some(draft)).await?;
     Ok(Output::json(json!({
         "jobId": job.id,
         "state": job.state,
-        "note": "出图在后台进行，用 render_status 查结果；首次打开整机模型可能很慢",
+        "note": "出图在后台进行，用 render_status 查结果；出好的图挂到页上，是待工程师确认的草稿。首次打开整机模型可能很慢",
     })))
 }
 
 /// 打开或新建文件夹项目，把附件复制进去，返回文件夹状态（资料齐了随之排上导入）。
-/// 本对话已归到别的项目时不建也不改。
+/// 路径要照抄工程师在本对话里发过的消息，Agent 不能自己选位置；本对话已归到别的项目时
+/// 不建也不改。
 async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: OpenFolderArgs = parse(args)?;
     ctx.may_write()?;
+    let (cid, path) = (ctx.cid.clone(), a.path.trim().to_owned());
+    let given = with_store(state, move |s| {
+        let events = s.events(&cid, 0)?;
+        Ok(!path.is_empty() && engineer_texts(&events).any(|text| text.contains(&path)))
+    })
+    .await?;
+    if !given {
+        return Err(ApiError::bad_request(
+            "文件夹路径要照抄工程师在本对话里给的路径（消息、问题的答复或选中的选项）；工程师还没给时先用 ask 问",
+        ));
+    }
     let mut incoming = Vec::with_capacity(a.attachments.len());
     if !a.attachments.is_empty() {
         let dir = state.chat()?.attachments(&ctx.cid);
@@ -1259,6 +1274,37 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
     Ok(Output::json(out))
 }
 
+/// 工程师在对话里写下或选定的文字：发的消息、问题的另填答复和选中的选项。
+fn engineer_texts(events: &[ChatEvent]) -> impl Iterator<Item = &str> {
+    let mut asked: HashMap<&str, &[AskOption]> = HashMap::new();
+    events.iter().filter_map(move |e| match &e.body {
+        EventBody::Ask {
+            question_id,
+            options,
+            ..
+        } => {
+            asked.insert(question_id, options);
+            None
+        }
+        _ if !matches!(e.actor, Actor::Engineer { .. }) => None,
+        EventBody::TurnStarted { message, .. } | EventBody::Steer { message } => {
+            Some(message.text.as_str())
+        }
+        EventBody::Answer {
+            question_id,
+            answer,
+        } => match answer {
+            AnswerChoice::Other { text } => Some(text.as_str()),
+            AnswerChoice::Choice { index } => asked
+                .get(question_id.as_str())
+                .and_then(|options| options.get(usize::try_from(*index).ok()?))
+                .map(|option| option.label.as_str()),
+            AnswerChoice::Skipped => None,
+        },
+        _ => None,
+    })
+}
+
 async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: Listing = parse(args)?;
     let pid = ctx.project()?.to_owned();
@@ -1281,23 +1327,6 @@ async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
             json!("资料已齐，还没有开始导入：只有派活模式或计划已确认的主 Agent 读取时才导入");
     }
     Ok(Output::json(out))
-}
-
-async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
-    let a: RoleArgs = parse(args)?;
-    ctx.may_write()?;
-    let pid = ctx.project()?.to_owned();
-    if a.role.is_some() {
-        folders::require_listed(state, &pid, &a.path).await?;
-    }
-    let (open, id) = (ctx.clone(), pid.clone());
-    with_store(state, move |s| {
-        open.still_open(s)?;
-        s.assign_file_role(&id, &open.actor, &a.path, a.role)
-    })
-    .await?;
-    let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
-    Ok(Output::json(folder_json(&folder, 0)?))
 }
 
 /// 文件夹状态交给模型，文件按预算分片。
@@ -1760,6 +1789,55 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "fields": chunk(items, a.offset),
             })))
         }
+        "render_targets" => {
+            let a: PageArgs = parse(args)?;
+            let pid = ctx.project()?;
+            let current = store.versioned_page(pid, &a.page_id)?;
+            let page = &current.page;
+            let drafts = store.page_drafts(pid, &a.page_id)?;
+            let step_available = match store.step_source(pid) {
+                Ok(_) => true,
+                Err(StoreError::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            let library = store.library()?;
+            let ranges = library
+                .layouts
+                .iter()
+                .find(|l| l.id == page.layout_id)
+                .map_or(&[][..], |l| l.map.panel_slots.as_slice());
+            let slots: Vec<Value> = ranges
+                .iter()
+                .enumerate()
+                .map(|(n, range)| {
+                    let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
+                    let draft = drafts
+                        .iter()
+                        .any(|w| matches!(&w.target, FieldRef::Panel { id: p } if *p == id));
+                    let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
+                    json!({"slot": n, "range": range, "image": image, "draft": draft})
+                })
+                .collect();
+            let materials = page
+                .materials
+                .iter()
+                .map(|m| {
+                    json!({
+                        "seq": m.seq,
+                        "partNo": m.part_no,
+                        "name": m.name,
+                        "occurrences": m.occurrences,
+                    })
+                })
+                .collect();
+            Ok(Output::json(json!({
+                "pageId": page.id,
+                "version": current.version,
+                "stepAvailable": step_available,
+                "slots": slots,
+                "materials": chunk(materials, a.offset),
+            })))
+        }
         "review" => {
             let a: Listing = parse(args)?;
             let pid = ctx.project()?;
@@ -2170,6 +2248,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_paths_come_only_from_what_the_engineer_wrote_or_chose() {
+        let event = |actor: Actor, body: EventBody| ChatEvent {
+            conversation_id: "c1".into(),
+            seq: 0,
+            turn_id: None,
+            actor,
+            at: String::new(),
+            body,
+        };
+        let engineer = || Actor::Engineer { name: None };
+        let option = |label: &str| AskOption {
+            label: label.into(),
+            sources: Vec::new(),
+        };
+        let events = [
+            event(
+                Actor::Agent {
+                    model: sop_model::ModelRef {
+                        provider_id: "p".into(),
+                        model: "m".into(),
+                    },
+                },
+                EventBody::Reply {
+                    text: "放在 D:/agent-guess".into(),
+                },
+            ),
+            event(
+                Actor::Studio,
+                EventBody::Ask {
+                    question_id: "q1".into(),
+                    prompt: "放在哪".into(),
+                    options: vec![option("D:/a"), option("D:/b")],
+                    findings: Vec::new(),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q1".into(),
+                    answer: AnswerChoice::Choice { index: 1 },
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q2".into(),
+                    answer: AnswerChoice::Other {
+                        text: "D:/typed".into(),
+                    },
+                },
+            ),
+        ];
+        let texts: Vec<&str> = engineer_texts(&events).collect();
+        assert_eq!(texts, ["D:/b", "D:/typed"]);
+    }
+
+    #[test]
     fn chunk_pages_by_budget_and_reports_next_offset() {
         let items: Vec<Value> = (0..400)
             .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(3)}))
@@ -2286,7 +2421,6 @@ mod tests {
             "ask",
             "open_project",
             "open_folder",
-            "set_file_role",
             "update_project",
             "propose_plan",
             "dispatch",

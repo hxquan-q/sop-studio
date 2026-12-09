@@ -959,8 +959,13 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
     }
     let folder = h.dir.path().join("新产品");
     let args = |attachments: &[String]| json!({"path": folder, "attachments": attachments});
+    // 路径要在工程师的消息里出现，Agent 照抄。
     let turn = h
-        .send(&format!("!tool open_folder {}", args(&["nope".to_owned()])))
+        .send(&format!(
+            "项目放在 {}\n!tool open_folder {}",
+            folder.display(),
+            args(&["nope".to_owned()])
+        ))
         .await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
     assert!(
@@ -1005,7 +1010,11 @@ async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> 
     // 已归属的对话不能换到别的文件夹。
     let other = h.dir.path().join("另一个");
     let turn = h
-        .send(&format!("!tool open_folder {}", json!({"path": other})))
+        .send(&format!(
+            "换到 {}\n!tool open_folder {}",
+            other.display(),
+            json!({"path": other})
+        ))
         .await?;
     assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
     assert!(matches!(

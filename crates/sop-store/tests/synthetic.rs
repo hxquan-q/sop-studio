@@ -22,8 +22,8 @@ use sop_model::{
     Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
-    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderedPanel, SourceFile,
-    Store, StoreError, TaskChange, sha256_hex,
+    DraftCell, NewTask, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft, RenderedPanel,
+    SourceFile, Store, StoreError, TaskChange, sha256_hex,
 };
 use sop_writer::{
     BookSheetInput, BookView, DirMedia, Package, SourceBook, extract_template, write_book,
@@ -834,6 +834,89 @@ fn running_turn(store: &mut Store) -> Result<(String, String), Box<dyn Error>> {
         model(),
     )?;
     Ok((conversation.id, turn.id))
+}
+
+#[test]
+fn an_agent_render_is_a_page_draft_until_the_engineer_decides() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let original = store.page(ID, "OP2")?;
+    let view: View = serde_json::from_value(json!({
+        "id": "Panel_OP2_1", "purpose": "localAssembly",
+        "source": { "kind": "cad", "recipe": {
+            "selectors": [], "camera": {
+                "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+                "projection": "orthographic", "scale": 1.0
+            },
+            "resolution": [1, 1], "units": "millimeter", "intent": "装配位置",
+            "side": "front", "verified": []
+        }},
+        "anchors": []
+    }))?;
+    let rect = original.panels[0].rect;
+    let render = |png: Vec<u8>| RenderedPanel {
+        view: view.clone(),
+        rect,
+        callouts: Vec::new(),
+        png,
+    };
+    let image = |png: Vec<u8>| format!("media/{}.png", &sha256_hex(&png)[..16]);
+    let (_cid, turn) = running_turn(&mut store)?;
+    let draft = RenderDraft {
+        turn_id: turn.clone(),
+        actor: agent(),
+        rationale: "看清装入位置".into(),
+        sources: Vec::new(),
+    };
+
+    let drafted = store.attach_view_draft(ID, "OP2", render(pixel(false)), &draft)?;
+    assert_eq!(drafted.panels[1].image, image(pixel(false)));
+    let drafts = store.page_drafts(ID, "OP2")?;
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(
+        drafts[0].target,
+        FieldRef::Panel {
+            id: view.id.clone()
+        }
+    );
+    assert_eq!(drafts[0].before, "");
+    assert_eq!(drafts[0].after, image(pixel(false)));
+    assert_eq!(drafts[0].actor, agent());
+    let rev = store.generate(ID)?;
+    assert!(
+        store
+            .sign(
+                ID,
+                rev.number,
+                &rev.file.sha256,
+                "批准人",
+                SignRole::Approver
+            )
+            .is_err(),
+        "Agent 的图没确认前不能署名"
+    );
+
+    // 撤回换回挂图前的样子。
+    store.revert_page_drafts(ID, "OP2", "工程师")?;
+    let reverted = store.page(ID, "OP2")?;
+    assert_eq!(reverted.panels, original.panels);
+    assert_eq!(reverted.callouts, original.callouts);
+    assert!(store.project(ID)?.views.is_empty());
+
+    // 确认后图留在页上，草稿清空。
+    store.attach_view_draft(ID, "OP2", render(pixel(true)), &draft)?;
+    let confirmed = store.confirm_page_drafts(ID, "OP2", "工程师")?;
+    assert!(matches!(confirmed[0].state, WriteState::Confirmed { .. }));
+    assert_eq!(store.page(ID, "OP2")?.panels[1].image, image(pixel(true)));
+    assert!(store.page_drafts(ID, "OP2")?.is_empty());
+
+    // 这一轮停止后才出完的图不再挂。
+    store.finish_turn(&turn, TurnOutcome::Stopped)?;
+    assert!(matches!(
+        store.attach_view_draft(ID, "OP2", render(pixel(false)), &draft),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.page(ID, "OP2")?.panels[1].image, image(pixel(true)));
+    Ok(())
 }
 
 fn qty_target() -> FieldRef {

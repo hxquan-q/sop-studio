@@ -114,7 +114,8 @@ impl Store {
     }
 
     /// 改项目的名称、型号、版本或文件夹。名称或型号变了时，各工序页页眉的产品栏跟着改，
-    /// 按普通保存页面写入，页面版本加一，写入者记为 `by`（对话里的改动带上轮次 `turn`）。
+    /// 按普通保存页面写入，页面版本加一，写入者记为 `by`（对话里的改动带上轮次 `turn`）；
+    /// 已有工序页时这种改动只接受工程师。
     /// 新文件夹要存在，且不能是别的项目的文件夹，也不能是盘符根目录或 Studio 的数据目录。
     pub fn update_project_meta(
         &mut self,
@@ -157,6 +158,12 @@ impl Store {
         } else {
             self.pages(id)?
         };
+        // 改页眉不是 Agent 草稿，署名前查不出来：有工序页以后，名称和型号只由工程师改。
+        if !pages.is_empty() && !matches!(by, Actor::Engineer { .. }) {
+            return Err(StoreError::Conflict(
+                "项目已有工序页，名称和型号会改到每页页眉，请工程师在项目信息里改".into(),
+            ));
+        }
         let tx = self.db.transaction()?;
         save_project(&tx, &project)?;
         for mut page in pages {

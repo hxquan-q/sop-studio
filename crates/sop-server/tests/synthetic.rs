@@ -1145,7 +1145,7 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = drafter.tool_names().await?;
     assert!(names.iter().any(|n| n == "write_page"));
     assert!(!names.iter().any(|n| n == "generate" || n == "ask"));
-    for main_only in ["generate", "open_folder", "set_file_role", "update_project"] {
+    for main_only in ["generate", "open_folder", "update_project"] {
         let refused = drafter.blocked(main_only, json!({})).await?;
         assert!(refused.contains("没有工具"), "{refused}");
     }
@@ -1463,6 +1463,26 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_in_chunks() -> TestResult 
         fs::write(folder.join(format!("说明-{n:04}.txt")), "随资料附的说明")?;
     }
 
+    // 路径要来自工程师的消息，Agent 不能自己选。
+    let guessed = chat
+        .main
+        .blocked("open_folder", json!({"path": folder}))
+        .await?;
+    assert!(guessed.contains("照抄工程师"), "{guessed}");
+    assert!(chat.side.projects()?.iter().all(|p| p.folder.is_none()));
+    chat.side.append_event(
+        &chat.cid,
+        Some(&chat.turn),
+        &Actor::Engineer { name: None },
+        EventBody::Steer {
+            message: UserMessage {
+                text: format!("项目放在 {}", folder.display()),
+                mentions: Vec::new(),
+                focus: None,
+                attachments: Vec::new(),
+            },
+        },
+    )?;
     let opened = chat.main.ok("open_folder", json!({"path": folder})).await?;
     let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
     assert_eq!(opened["project"]["name"], "新产品");
@@ -1485,23 +1505,15 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_in_chunks() -> TestResult 
         format!("说明-{next:04}.txt")
     );
 
-    let assigned = chat
+    // 文件用处只由工程师指认。
+    let refused = chat
         .main
-        .ok(
+        .blocked(
             "set_file_role",
             json!({"path": "说明-0000.txt", "role": "route"}),
         )
         .await?;
-    assert_eq!(assigned["files"]["items"][0]["assigned"], "route");
-    assert_eq!(assigned["import"]["missing"], json!(["bom", "step"]));
-    let revoked = chat
-        .main
-        .ok(
-            "set_file_role",
-            json!({"path": "说明-0000.txt", "role": null}),
-        )
-        .await?;
-    assert!(revoked["files"]["items"][0].get("assigned").is_none());
+    assert!(refused.contains("没有工具"), "{refused}");
 
     let updated = chat
         .main

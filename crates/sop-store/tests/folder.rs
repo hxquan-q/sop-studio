@@ -619,6 +619,26 @@ fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestR
     let plan = ready(scan(&store, &cache, &id)?)?;
     import(&mut store, &id, &plan)?;
     let before = store.versioned_page(&id, "A01")?.version;
+    let model = store.project(&id)?.model;
+    // 有工序页以后，Agent 改名称或型号会改到页眉，不是草稿，只由工程师改。
+    let agent = Actor::SubAgent {
+        agent_id: "sub-1".into(),
+    };
+    let refused = store.update_project_meta(
+        &id,
+        None,
+        &agent,
+        ProjectPatch {
+            model: Some("N-9".into()),
+            ..ProjectPatch::default()
+        },
+    );
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(store.project(&id)?.model, model);
+    assert_eq!(store.versioned_page(&id, "A01")?.version, before);
 
     let first = store.generate(&id)?;
     assert_eq!(first.output_skipped, None);
