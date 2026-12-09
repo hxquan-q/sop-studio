@@ -2,7 +2,7 @@ import {
   Activity, ArrowUpRight, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -27,8 +27,10 @@ import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { projectRouteHref, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
+import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
+import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePreviewDialog";
 import { measuredProgress, renderEvidence, renderJobEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
@@ -493,8 +495,12 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
           <span className="wrap-anywhere">{operation.name}</span>
           <span className="text-muted-foreground wrap-anywhere">{sheet.sheetName}</span>
         </div>
-        <CadPageLink projectId={cad.projectId} operationId={operation.id} pageId={sheet.id}
-          label={[operation.code, operation.name, sheet.sheetName].filter(Boolean).join(" · ")} ctx={ctx} />
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {waiting && !pending && cid && <CadPreviewAction key={JSON.stringify([cid, questionId, cad])} card={card}
+            conversationId={cid} questionId={questionId} selection={cad} />}
+          <CadPageLink projectId={cad.projectId} operationId={operation.id} pageId={sheet.id}
+            label={[operation.code, operation.name, sheet.sheetName].filter(Boolean).join(" · ")} ctx={ctx} />
+        </div>
       </div>}
       {rejected && !ask.superseded && <p role="alert" className="text-xs text-destructive wrap-anywhere">
         此选件无法继续提交。请核对当前工序和后续提问。
@@ -538,6 +544,32 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
       )}
     </div>
   );
+}
+
+function CadPreviewAction({ card, conversationId, questionId, selection }: {
+  card: RefObject<HTMLDivElement | null>;
+  conversationId: string;
+  questionId: string;
+  selection: CadSelectionQuestion;
+}) {
+  const previewFocus = useRef<HTMLElement>(null);
+  useLayoutEffect(() => () => {
+    const previous = previewFocus.current;
+    const target = card.current;
+    const active = document.activeElement;
+    if (!previous || !target || (active !== previous && (active !== document.body || previous.isConnected))) return;
+    // SSE can remove the trigger while Radix is closing the portalled dialog.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body && target.isConnected && target.checkVisibility?.() !== false
+          && (selectedProjectId() ?? selection.projectId) === selection.projectId) target.focus({ preventScroll: true });
+    });
+  }, [card, selection.projectId]);
+
+  return <div className="contents" onFocusCapture={(event) => {
+    if (event.target instanceof HTMLElement) previewFocus.current = event.target;
+  }}>
+    <CadCandidatePreviewDialog conversationId={conversationId} questionId={questionId} selection={selection} />
+  </div>;
 }
 
 function CadPageLink({ ctx, projectId, operationId, pageId, label }: {
