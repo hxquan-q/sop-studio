@@ -157,13 +157,13 @@ export function ChatPanel({
     return creating.current;
   }
 
-  function send(message: UserMessage, interrupt: boolean) {
+  function send(message: UserMessage, interrupt: boolean, source: "composer" | "history") {
     return run(async () => {
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
       await sendMessage(id, message, mode, model, interrupt);
-      // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
-      saveDraft(id, { text: "", mentions: [], attachments: [] });
+      // 只有编辑器提交会消费草稿；回执到达时编辑器可能已经卸下。
+      if (source === "composer") saveDraft(id, { text: "", mentions: [], attachments: [] });
     });
   }
 
@@ -192,7 +192,7 @@ export function ChatPanel({
 
   const ctx: ThreadContext = {
     ws, cid, state, turns: view?.turns ?? [], currentOperation, run,
-    resend: (message) => void send(message, false),
+    resend: (message) => void send(message, false, "history"),
     editPlan: () => input.current?.focus(),
     stop,
     stopping,
@@ -333,7 +333,7 @@ export function ChatPanel({
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
             running={Boolean(state.running)} stopping={stopping} disabled={!usable} value={draft} onValue={setDraft}
             inputRef={input} pickRef={pick} ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
-            ensureConversation={ensure} onSend={send} onStop={stop} run={run} />
+            ensureConversation={ensure} onSend={(message, interrupt) => send(message, interrupt, "composer")} onStop={stop} run={run} />
         </div>
       )}
     </section>
