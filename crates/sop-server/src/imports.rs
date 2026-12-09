@@ -1,7 +1,7 @@
 //! 导入文件夹项目的资料：工艺路线、BOM 和 STEP（或已读出的实例清单），在后台读装配、整理后
 //! 写进项目。读整机装配可能要十几分钟，请求立即回作业号，界面按作业号查进度。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -55,6 +55,7 @@ const STALE_SELECTION: &str = "项目目录或原件用途已变更，请重新�
 pub(crate) struct SourceSelection {
     folder: PathBuf,
     assigned: Vec<(String, FileRole)>,
+    role_fingerprints: BTreeMap<String, String>,
 }
 
 impl SourceSelection {
@@ -62,12 +63,15 @@ impl SourceSelection {
         Self {
             folder: snapshot.folder.clone(),
             assigned: snapshot.assigned.clone(),
+            role_fingerprints: snapshot.role_fingerprints.clone(),
         }
     }
 
     fn is_current(&self, store: &Store, project_id: &str) -> sop_store::Result<bool> {
         let current = store.folder_snapshot(project_id)?;
-        Ok(self.folder == current.folder && self.assigned == current.assigned)
+        Ok(self.folder == current.folder
+            && self.assigned == current.assigned
+            && self.role_fingerprints == current.role_fingerprints)
     }
 }
 
@@ -81,6 +85,40 @@ pub(crate) struct ImportEntry {
 
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
+
+/// 在扫描后的快速查询和锁内登记共用同一规则。显式重试只绕过失败或取消的记录。
+pub(crate) fn current_job(
+    state: &AppState,
+    id: &str,
+    stamp: &Stamp,
+    selection: &SourceSelection,
+    explicit_retry: bool,
+) -> Option<ImportJob> {
+    let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
+    reusable_job(&jobs, id, stamp, selection, explicit_retry)
+}
+
+fn reusable_job(
+    jobs: &HashMap<String, ImportEntry>,
+    id: &str,
+    stamp: &Stamp,
+    selection: &SourceSelection,
+    explicit_retry: bool,
+) -> Option<ImportJob> {
+    let entry = jobs
+        .values()
+        .filter(|entry| entry.job.project_id == id)
+        .max_by_key(|entry| job_number(&entry.job.id))?;
+    match &entry.job.state {
+        ImportState::Running { .. } | ImportState::Done => Some(entry.job.clone()),
+        ImportState::Failed { .. } | ImportState::Cancelled
+            if !explicit_retry && &entry.stamp == stamp && &entry.selection == selection =>
+        {
+            Some(entry.job.clone())
+        }
+        ImportState::Failed { .. } | ImportState::Cancelled => None,
+    }
+}
 
 /// 一份原件：在项目文件夹里的相对路径（也是存档用的名字）和本机位置。
 pub(crate) struct Upload {
@@ -101,16 +139,17 @@ pub(crate) struct ImportInputs {
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
-    pub(crate) sop: Option<PathBuf>,
+    pub(crate) sop: Option<Upload>,
     pub(crate) stamp: Stamp,
     pub(crate) selection: SourceSelection,
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
-/// （失败时是原因）；没排上，或项目已有进行中的导入而直接返回那件时，`then` 随之丢弃。
+/// （失败时是原因）；没排上或返回已有作业时，`then` 随之丢弃。
 pub(crate) async fn start(
     state: &AppState,
     mut new: ImportInputs,
+    explicit_retry: bool,
     then: impl FnOnce(&Mutex<Store>, &Result<(), String>) + Send + 'static,
 ) -> ApiResult<ImportJob> {
     let geometry = match (new.step.take(), new.assembly.take()) {
@@ -124,7 +163,11 @@ pub(crate) async fn start(
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),
     };
 
-    let names = [&new.route, &new.bom, geometry.upload()].map(|u| u.name.clone());
+    let names: Vec<_> = [&new.route, &new.bom, geometry.upload()]
+        .into_iter()
+        .chain(new.sop.as_ref())
+        .map(|u| u.name.clone())
+        .collect();
     let (id, stamp, jobs) = (
         new.meta.id.clone(),
         new.stamp.clone(),
@@ -136,16 +179,15 @@ pub(crate) async fn start(
     // 检查、登记和启动作业都在同一把存储锁内：同一项目不会同时起两件导入；请求中途断开时
     // 这一段照样做完，不会留下登记了却没人做的作业。
     with_store(state, move |s| {
-        s.check_import(&id, &names.each_ref().map(String::as_str))?;
+        let source_names: Vec<_> = names.iter().map(String::as_str).collect();
+        s.check_import(&id, &source_names)?;
         if !selection.is_current(s, &id)? {
             return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
         }
         let mut entries = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(running) = entries
-            .values()
-            .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))
-        {
-            return Ok(running.job.clone());
+        // 从扫描到拿锁期间，另一个请求可能已经把同版本的作业跑到失败。
+        if let Some(existing) = reusable_job(&entries, &id, &stamp, &selection, explicit_retry) {
+            return Ok(existing);
         }
         let job = ImportJob {
             id: format!("import-{}", entries.len() + 1),
@@ -255,14 +297,17 @@ fn run(
             .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())
     };
     // 读装配要十几分钟，期间文件夹里的原件可能被换掉：先复制一份，解析和归档都用副本，
-    // 归档才和读出的数据对得上。
+    // 可选成品 SOP 也在此时复制，后面只用这份副本识别版式。
     stage("复制原件");
     let staged = tempfile::Builder::new()
         .prefix("sop-import-")
         .tempdir()
         .map_err(|e| format!("建暂存目录失败：{e}"))?;
-    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()] {
-        stage_copy(upload, staged.path())?;
+    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()]
+        .into_iter()
+        .chain(form.sop.as_mut())
+    {
+        stage_copy(upload, staged.path(), &form.stamp)?;
     }
     // 出错说明里的副本位置换回原件在项目文件夹里的相对路径。
     let prefix = format!("{}{}", staged.path().display(), std::path::MAIN_SEPARATOR);
@@ -294,7 +339,7 @@ fn run(
                 .library_or_empty()
                 .map_err(|e| e.to_string())?
                 .layouts;
-            finished_sop_layout(sop, &layouts)
+            finished_sop_layout(&sop.path, &layouts)
         }
         None => None,
     };
@@ -350,13 +395,28 @@ impl Geometry {
 
 /// 把原件按它在项目文件夹里的相对路径复制到 `dir` 下，之后改用副本。保留文件名：读表格时
 /// 按扩展名选格式。相对路径在登记作业前已检查过。
-fn stage_copy(upload: &mut Upload, dir: &FsPath) -> Result<(), String> {
+fn stage_copy(upload: &mut Upload, dir: &FsPath, stamp: &Stamp) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("复制原件 {} 失败：{e}", upload.name);
+    let source = std::fs::File::open(&upload.path).map_err(failed)?;
+    let check = || {
+        if stamp.matches_file(&upload.name, &source).map_err(failed)? {
+            Ok(())
+        } else {
+            Err(format!(
+                "原件「{}」在准备导入时已变更，请重新扫描再导入",
+                upload.name
+            ))
+        }
+    };
+    check()?;
     let copy = dir.join(&upload.name);
     if let Some(parent) = copy.parent() {
         std::fs::create_dir_all(parent).map_err(failed)?;
     }
-    std::fs::copy(&upload.path, &copy).map_err(failed)?;
+    let mut output = std::fs::File::create(&copy).map_err(failed)?;
+    // 对同一打开句柄前后核对，既不读另一个版本，也不保留复制时被改写的副本。
+    std::io::copy(&mut &source, &mut output).map_err(failed)?;
+    check()?;
     upload.path = copy;
     Ok(())
 }
@@ -445,6 +505,11 @@ pub(crate) async fn ingest_record(
 }
 
 #[cfg(test)]
+#[path = "../tests/sample/mod.rs"]
+#[allow(dead_code, reason = "合成资料共用，上传表单只在集成测试使用")]
+mod import_sample;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -456,12 +521,250 @@ mod tests {
         }
     }
 
+    fn prepared_inputs(
+        state: &AppState,
+        id: &str,
+    ) -> Result<ImportInputs, Box<dyn std::error::Error>> {
+        let snapshot = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned")?
+            .folder_snapshot(id)?;
+        let sop_store::ScanOutcome::Ready(plan) =
+            sop_store::scan_folder(&snapshot, &state.folders)?.outcome
+        else {
+            return Err("fixture must qualify for an automatic import".into());
+        };
+        let project = &snapshot.project;
+        let upload = |file: sop_store::PlanFile| Upload {
+            name: file.rel,
+            path: file.path,
+        };
+        let geometry = upload(plan.geometry);
+        let (step, assembly) = if plan.step {
+            (Some(geometry), None)
+        } else {
+            (None, Some(geometry))
+        };
+        Ok(ImportInputs {
+            meta: ProjectMeta {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                model: project.model.clone(),
+                revision: project.revision.clone(),
+            },
+            route: upload(plan.route),
+            bom: upload(plan.bom),
+            step,
+            assembly,
+            sop: plan.sop.map(upload),
+            stamp: plan.stamp,
+            selection: SourceSelection::from_snapshot(&snapshot),
+        })
+    }
+
+    #[tokio::test]
+    async fn import_does_not_stage_unclassified_replacement_under_a_previous_role()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::folders::{Trigger, folder_state};
+        use import_sample::{ROUTE, assembly, bom_xlsx};
+        use sop_model::{Actor, FolderImport};
+        use std::{fs, time::Duration};
+        use tokio::{sync::oneshot, time::timeout};
+
+        let dir = tempfile::TempDir::new()?;
+        let root = dir.path().join("sources");
+        let mut store = Store::open(dir.path().join("data"))?;
+        let project = store.open_folder(root.to_str().ok_or("non-UTF-8 fixture path")?)?;
+        let route = root.join("route.csv");
+        fs::write(&route, ROUTE)?;
+        fs::write(root.join("bom.xlsx"), bom_xlsx()?)?;
+        fs::write(root.join("geometry.json"), serde_json::to_vec(&assembly())?)?;
+        let actor = Actor::Engineer { name: None };
+        let assign = |store: &mut Store| -> sop_store::Result<()> {
+            let sha = sop_store::listed_file_sha256(&root, "route.csv")?;
+            store.assign_checked_file_role(
+                &project.id,
+                &actor,
+                &root,
+                "route.csv",
+                Some((FileRole::Route, sha)),
+            )
+        };
+        assign(&mut store)?;
+        let state = AppState::new(store, None, None)?;
+        let pending = prepared_inputs(&state, &project.id)?;
+
+        // A newly exported route contains a long preface. It is readable by the full parser,
+        // but a fresh folder scan will not infer a role for it from the bounded preview.
+        let replacement = root.join(".new-route.csv");
+        let route_name = "待重新指认的工序";
+        let new_route = ROUTE.replace("装配支架", route_name);
+        fs::write(
+            &replacement,
+            format!("{}{new_route}", "工艺说明\n".repeat(28_000)),
+        )?;
+        fs::rename(&replacement, &route)?;
+        assert_eq!(
+            sop_ingest::read_route(&route)?.operations[0].name,
+            route_name
+        );
+        let rescanned = folder_state(&state, &project.id, Trigger::Auto)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(
+            matches!(rescanned.import, FolderImport::Waiting { ref missing, .. } if missing.contains(&FileRole::Route))
+        );
+        assert!(
+            rescanned
+                .files
+                .iter()
+                .any(|file| file.path == "route.csv" && file.assigned.is_none())
+        );
+
+        async fn run_import(
+            state: &AppState,
+            inputs: ImportInputs,
+        ) -> Result<Result<(), String>, Box<dyn std::error::Error>> {
+            let (done, finished) = oneshot::channel();
+            start(state, inputs, false, move |_, outcome| {
+                let _ = done.send(outcome.clone());
+            })
+            .await
+            .map_err(|e| e.message)?;
+            Ok(timeout(Duration::from_secs(5), finished).await??)
+        }
+
+        let outcome = run_import(&state, pending).await?;
+        let reason = outcome
+            .err()
+            .ok_or("unclassified replacement was imported under stale role")?;
+        assert!(
+            reason.contains("route.csv") && reason.contains("重新扫描"),
+            "{reason}"
+        );
+        let refreshed = folder_state(&state, &project.id, Trigger::Auto)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(
+            matches!(refreshed.import, FolderImport::Waiting { ref missing, .. } if missing.contains(&FileRole::Route))
+        );
+        assert_eq!(
+            state
+                .imports
+                .lock()
+                .map_err(|_| "jobs lock poisoned")?
+                .len(),
+            1
+        );
+        {
+            let mut store = state.store.lock().map_err(|_| "store lock poisoned")?;
+            assert!(matches!(
+                store.ingest_record(&project.id),
+                Err(sop_store::StoreError::NotFound(_))
+            ));
+            assign(&mut store)?;
+        }
+        run_import(&state, prepared_inputs(&state, &project.id)?).await??;
+        let final_project = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned")?
+            .project(&project.id)?;
+        assert_eq!(final_project.route[0].name, route_name);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_admission_reuses_failure_settled_since_its_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sop_model::Actor;
+        use sop_store::listed_file_sha256;
+        use std::{fs, time::Duration};
+        use tokio::{sync::oneshot, time::timeout};
+
+        let dir = tempfile::TempDir::new()?;
+        let root = dir.path().join("sources");
+        let mut store = Store::open(dir.path().join("data"))?;
+        let project = store.open_folder(root.to_str().ok_or("non-UTF-8 fixture path")?)?;
+        let route = root.join("route.csv");
+        let route_text = "工序路线表\n工序号,工序名称,关键工序\nA01,装配支架,是\n";
+        fs::write(&route, route_text)?;
+        for (name, role) in [
+            ("bom.xlsx", FileRole::Bom),
+            ("geometry.json", FileRole::Assembly),
+        ] {
+            fs::write(root.join(name), b"incomplete fixture")?;
+            let sha = listed_file_sha256(&root, name)?;
+            store.assign_checked_file_role(
+                &project.id,
+                &Actor::Engineer { name: None },
+                &root,
+                name,
+                Some((role, sha)),
+            )?;
+        }
+        let state = AppState::new(store, None, None)?;
+        let prepare = || prepared_inputs(&state, &project.id);
+
+        // Both readers completed their scan while no previous job existed. Delay the second
+        // registration until the first has actually reached Failed; no polling or sleep needed.
+        let pending = prepare()?;
+        assert!(
+            state
+                .imports
+                .lock()
+                .map_err(|_| "jobs lock poisoned")?
+                .is_empty()
+        );
+        async fn fail(
+            state: &AppState,
+            inputs: ImportInputs,
+            explicit: bool,
+        ) -> Result<ImportJob, Box<dyn std::error::Error>> {
+            let (done, finished) = oneshot::channel();
+            let job = start(state, inputs, explicit, move |_, outcome| {
+                let _ = done.send(outcome.is_err());
+            })
+            .await
+            .map_err(|e| e.message)?;
+            assert!(timeout(Duration::from_secs(5), finished).await??);
+            Ok(job)
+        }
+
+        let first = fail(&state, prepare()?, false).await?;
+        let delayed = start(&state, pending, false, |_, _| {})
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(delayed.id, first.id, "duplicate fast failure was queued");
+        assert!(matches!(delayed.state, ImportState::Failed { .. }));
+
+        let explicit = fail(&state, prepare()?, true).await?;
+        assert_ne!(explicit.id, first.id, "manual retry must still run");
+        fs::write(&route, format!("{route_text}A02,检验,否\n"))?;
+        let changed = fail(&state, prepare()?, false).await?;
+        assert_ne!(
+            changed.id, explicit.id,
+            "a new source version must still run"
+        );
+        assert_eq!(
+            state
+                .imports
+                .lock()
+                .map_err(|_| "jobs lock poisoned")?
+                .len(),
+            3
+        );
+        Ok(())
+    }
+
     #[test]
     fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), ApiError> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
         let selection = SourceSelection {
             folder: PathBuf::new(),
             assigned: Vec::new(),
+            role_fingerprints: BTreeMap::new(),
         };
         {
             let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -476,7 +779,7 @@ mod tests {
                         },
                     },
                     cancel: CancelToken::new(),
-                    stamp: Vec::new(),
+                    stamp: Stamp::default(),
                     selection: selection.clone(),
                 },
             );
@@ -489,7 +792,7 @@ mod tests {
                         state: ImportState::Done,
                     },
                     cancel: CancelToken::new(),
-                    stamp: Vec::new(),
+                    stamp: Stamp::default(),
                     selection,
                 },
             );

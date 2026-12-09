@@ -1949,7 +1949,7 @@ fn schema_v4_store_drops_agent_turns() -> TestResult {
     let schema: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get(0)
     })?;
-    assert_eq!(schema, "6");
+    assert_eq!(schema, "7");
     assert_eq!(store.versioned_page(ID, "OP2")?.version, 1);
     let (_cid, turn) = running_turn(&mut store)?;
     store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;

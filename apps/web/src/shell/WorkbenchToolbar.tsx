@@ -1,5 +1,5 @@
 import { ArrowLeft, Check, ChevronsUpDown, Columns2, FolderKanban, FolderOpen, Layers, MessageSquare, PanelTop, PencilLine } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -19,25 +19,38 @@ const PANE_CHOICES = [
   { id: "agent", name: "Agent", label: "只看 Agent", icon: MessageSquare },
 ] as const;
 
-function ProjectSwitcher({ project, projects = [], onSelect, onOpenFolder, onEditProject }: {
+export type ProjectSwitcherMounted = (projectId: string, button: HTMLButtonElement) => void;
+
+function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFolder, onEditProject }: {
   project: Project;
   projects?: readonly Project[];
   onSelect: (id: string) => void;
+  onMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
 }) {
+  const trigger = useCallback((button: HTMLButtonElement | null) => {
+    if (button) onMount?.(project.id, button);
+  }, [onMount, project.id]);
   const version = [project.model, project.revision].filter(Boolean).join(" · ");
+  const infoTrigger = useRef<HTMLButtonElement>(null);
+  const handingOffFocus = useRef(false);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5">
+      <DropdownMenuTrigger asChild ref={infoTrigger}>
+        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5">
           <FolderKanban data-icon="inline-start" className="text-muted-foreground" />
           <span className="min-w-0 truncate">{project.name}</span>
           {version && <span className="hidden max-w-48 truncate font-mono text-xs text-muted-foreground lg:inline">{version}</span>}
           <ChevronsUpDown data-icon="inline-end" className="text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60">
+      <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60" onCloseAutoFocus={(event) => {
+        if (!handingOffFocus.current) return;
+        handingOffFocus.current = false;
+        // The modal is taking focus; do not let the closing menu move it back outside the modal.
+        event.preventDefault();
+      }}>
         <DropdownMenuLabel>项目</DropdownMenuLabel>
         <DropdownMenuGroup>
           {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => onSelect(item.id)}>
@@ -48,7 +61,11 @@ function ProjectSwitcher({ project, projects = [], onSelect, onOpenFolder, onEdi
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          {onEditProject && <DropdownMenuItem onSelect={onEditProject}><PencilLine />项目信息</DropdownMenuItem>}
+          {onEditProject && <DropdownMenuItem onSelect={() => {
+            if (!infoTrigger.current) return;
+            handingOffFocus.current = true;
+            onEditProject(infoTrigger.current);
+          }}><PencilLine />项目信息</DropdownMenuItem>}
           <DropdownMenuItem onSelect={onOpenFolder}><FolderOpen />打开文件夹</DropdownMenuItem>
         </DropdownMenuGroup>
       </DropdownMenuContent>
@@ -57,7 +74,7 @@ function ProjectSwitcher({ project, projects = [], onSelect, onOpenFolder, onEdi
 }
 
 export function WorkbenchToolbar({ project, projects, revisions, mode, compact, pinned, setMode, onBack, onOperation, onRevision,
-  onSelectProject, onOpenFolder, onEditProject }: {
+  onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject }: {
   project?: Project;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
@@ -69,8 +86,9 @@ export function WorkbenchToolbar({ project, projects, revisions, mode, compact, 
   onOperation: (id: string) => void;
   onRevision: (number: number) => void;
   onSelectProject: (id: string) => void;
+  onProjectSwitcherMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
 }) {
   const { open, isMobile, openMobile } = useSidebar();
   const navButton = useRef<HTMLButtonElement>(null);
@@ -102,7 +120,7 @@ export function WorkbenchToolbar({ project, projects, revisions, mode, compact, 
         </div>
         {project && <>
           <Separator orientation="vertical" className="h-4!" />
-          <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject}
+          <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject} onMount={onProjectSwitcherMount}
             onOpenFolder={onOpenFolder} onEditProject={onEditProject} />
         </>}
       </div>

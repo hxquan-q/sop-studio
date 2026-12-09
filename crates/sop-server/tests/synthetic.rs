@@ -1095,6 +1095,424 @@ async fn generate_return_and_sign() -> TestResult {
 }
 
 #[tokio::test]
+async fn excel_return_format_feedback_preserves_archive_and_signature() -> TestResult {
+    const OLD_EXCEL: &str = "application/vnd.ms-excel";
+    let (dir, app) = app()?;
+    let project = format!("/api/projects/{ID}");
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&generated.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256, "name":"编制人", "role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    let review_url = format!("{project}/review");
+    let baseline = send(&app, get(&review_url)?).await?.json()?;
+    let book_url = format!("{project}/revisions/{}/file", first.number);
+    let original = send(&app, get(&book_url)?).await?.body;
+    let store = Store::open(dir.path().join("data"))?;
+    let files = || {
+        fs::read_dir(store.project_dir(ID)?.join("revisions"))
+            .map(|items| items.count())
+            .map_err(Box::<dyn Error>::from)
+    };
+    let legacy = include_bytes!("sample/office-return-legacy.xls");
+    let locked = include_bytes!("sample/office-return-open-protected.xlsx");
+    let send_book = async |name: &str, mime: &str, bytes: &[u8]| {
+        let request = Request::post(format!("{project}/revisions?fileName={name}"))
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(bytes.to_vec()))?;
+        send(&app, request).await
+    };
+    let mut actual = Vec::new();
+    for (name, mime, bytes, status, code, advice) in [
+        (
+            "empty.xlsx",
+            XLSX,
+            b"".as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnEmpty",
+            "重新选择",
+        ),
+        (
+            "old.xls",
+            OLD_EXCEL,
+            legacy.as_slice(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "excelReturnXlsxRequired",
+            "另存",
+        ),
+        (
+            "renamed.xlsx",
+            XLSX,
+            legacy.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnLegacyXls",
+            "不要仅改扩展名",
+        ),
+        (
+            "protected.xlsx",
+            XLSX,
+            locked.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnPasswordProtected",
+            "按组织规则",
+        ),
+    ] {
+        let failed = send_book(name, mime, bytes).await?;
+        let body = failed.json()?;
+        assert_eq!(failed.status, status, "{name}: {body}");
+        assert_eq!(send(&app, get(&review_url)?).await?.json()?, baseline);
+        assert_eq!(files()?, 1);
+        assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+        actual.push((name, body, code, advice));
+    }
+    for (name, error, code, advice) in actual {
+        assert_eq!(error["code"], code, "{name}: {error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(advice)),
+            "{error}"
+        );
+        for detail in [
+            "/tmp/",
+            "EncryptedPackage",
+            "InvalidArchive",
+            "Could not find",
+            "Zip archive",
+        ] {
+            assert!(!error.to_string().contains(detail), "{error}");
+        }
+    }
+
+    // 可打开的工作簿允许有工作表保护。该保护不同于文件打开密码。
+    let mut corrected = sop_writer::Package::read(std::io::Cursor::new(&original))?;
+    let sheet = "xl/worksheets/sheet1.xml";
+    let ordinary = corrected.text(sheet)?;
+    let sheet_with_protection = ordinary.replacen(
+        "</sheetData>",
+        "</sheetData><sheetProtection sheet=\"1\"/>",
+        1,
+    );
+    assert_ne!(sheet_with_protection, ordinary);
+    corrected.set(sheet, sheet_with_protection.into_bytes());
+    let corrected = corrected.to_bytes()?;
+    let accepted = send_book("corrected.xlsx", XLSX, &corrected).await?;
+    assert_eq!(accepted.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&accepted.body)?;
+    assert_eq!((second.number, second.parent), (2, Some(first.number)));
+    assert_eq!(
+        send(&app, get(&format!("{project}/revisions/2/file"))?)
+            .await?
+            .body,
+        corrected
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+    assert_eq!(
+        send(&app, get(&review_url)?).await?.json()?["history"]["signatures"],
+        baseline["history"]["signatures"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn excel_return_scope_error_keeps_signed_history_and_allows_explicit_correction() -> TestResult
+{
+    let (dir, app) = app()?;
+    let project = format!("/api/projects/{ID}");
+    let uploaded = format!("{project}/revisions?fileName=returned.xlsx");
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&generated.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256, "name":"编制人", "role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    let baseline = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        baseline["history"]["signatures"]
+            .as_array()
+            .ok_or("signatures")?
+            .len(),
+        1
+    );
+    let book_url = format!("{project}/revisions/{}/file", first.number);
+    let prior = send(&app, get(&book_url)?).await?.body;
+    let picture_url = format!("{project}/files/media/a.png");
+    let picture = send(&app, get(&picture_url)?).await?.body;
+    let store = Store::open(dir.path().join("data"))?;
+    let project_dir = store.project_dir(ID)?;
+    let original_page = store.page(ID, "OP2")?;
+    let file_count = || fs::read_dir(project_dir.join("revisions")).map(|items| items.count());
+    assert_eq!(file_count()?, 1);
+
+    let mut renamed = recipe()?;
+    renamed.sheet_name = "工作表1".into();
+    let ordinary_workbook = edited_file(&project_dir, &renamed)?;
+    assert_eq!(
+        sop_writer::BookView::open(&ordinary_workbook)?.sheet_names(),
+        ["工作表1"]
+    );
+    let failed = send(&app, post_xlsx(&uploaded, ordinary_workbook)?).await?;
+    assert_eq!(
+        failed.status,
+        StatusCode::BAD_REQUEST,
+        "不匹配任何工序页不能产生新修订"
+    );
+    let problem = failed.json()?;
+    assert_eq!(problem["code"], "excelReturnNoMatchingSheets");
+    assert!(
+        problem["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("从当前项目下载") && s.contains("工作表名称"))
+    );
+    assert_eq!(
+        send(&app, get(&format!("{project}/review"))?)
+            .await?
+            .json()?,
+        baseline
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, prior);
+    assert_eq!(send(&app, get(&picture_url)?).await?.body, picture);
+    assert_eq!(store.page(ID, "OP2")?, original_page);
+    assert_eq!(file_count()?, 1);
+    assert_eq!(
+        store.latest_revision(ID)?.ok_or("latest")?.number,
+        first.number
+    );
+
+    let mut corrected = sop_writer::Package::read(std::io::Cursor::new(&prior))?;
+    let workbook_xml = corrected.text("xl/workbook.xml")?;
+    corrected.set("xl/workbook.xml", format!("{workbook_xml}\n").into_bytes());
+    let corrected = corrected.to_bytes()?;
+    assert!(corrected != prior, "普通另存应产生不同的实际 XLSX 原始字节");
+    let fixed = send(&app, post_xlsx(&uploaded, corrected.clone())?).await?;
+    assert_eq!(fixed.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&fixed.body)?;
+    assert_eq!((second.number, second.parent), (2, Some(first.number)));
+    assert_eq!(
+        send(&app, get(&format!("{project}/revisions/2/file"))?)
+            .await?
+            .body,
+        corrected
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, prior);
+    assert_eq!(send(&app, get(&picture_url)?).await?.body, picture);
+    let after = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        after["history"]["signatures"],
+        baseline["history"]["signatures"]
+    );
+    assert!(
+        !after["history"]["signatures"]
+            .as_array()
+            .ok_or("signatures")?
+            .iter()
+            .any(|item| item["revision"] == 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn excel_return_requires_an_established_project_page_scope() -> TestResult {
+    let (dir, app) = app()?;
+    let blank = dir.path().join("empty-project");
+    fs::create_dir(&blank)?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path":blank}))?,
+    )
+    .await?;
+    assert_eq!(opened.status, StatusCode::OK);
+    let opened = opened.json()?;
+    let id = opened["id"].as_str().ok_or("project ID")?;
+    let store = Store::open(dir.path().join("data"))?;
+    assert!(store.pages(id)?.is_empty());
+    let valid_office_book = edited_file(&store.project_dir(ID)?, &recipe()?)?;
+    let failed = send(
+        &app,
+        post_xlsx(
+            &format!("/api/projects/{id}/revisions?fileName=returned.xlsx"),
+            valid_office_book,
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        failed.status,
+        StatusCode::BAD_REQUEST,
+        "没有工序范围不能用上传资料建立签审修订"
+    );
+    let problem = failed.json()?;
+    assert_eq!(problem["code"], "excelReturnNoProjectPages");
+    assert!(
+        problem["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("先") && s.contains("导入"))
+    );
+    assert!(store.revisions(id)?.is_empty());
+    assert!(store.pages(id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn archived_workbook_download_verifies_both_urls_without_rewriting_history() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (dir, app) = app()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(sop_server::serve(listener, app.clone()));
+    let wire_get = async |uri: &str| -> Result<(String, Vec<u8>), Box<dyn Error>> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
+        let split = raw
+            .windows(4)
+            .position(|end| end == b"\r\n\r\n")
+            .ok_or("HTTP response headers")?;
+        Ok((
+            String::from_utf8(raw[..split].to_vec())?,
+            raw[split + 4..].to_vec(),
+        ))
+    };
+    let project = format!("/api/projects/{ID}");
+    let first = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&first.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256,"name":"编制人","role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json()?);
+    let signature = signed.json()?;
+    let prior_url = format!("{project}/revisions/{}/file", first.number);
+    let prior = send(&app, get(&prior_url)?).await?;
+    assert_eq!(prior.status, StatusCode::OK);
+
+    let root = dir.path().join("data");
+    let side = Store::open(&root)?;
+    let mut edited = recipe()?;
+    edited.materials[1].qty_page = Quantity::Count { value: 5 };
+    let book = edited_file(&side.project_dir(ID)?, &edited)?;
+    let second = send(
+        &app,
+        post_xlsx(
+            &format!("{project}/revisions?fileName=returned.xlsx"),
+            book.clone(),
+        )?,
+    )
+    .await?;
+    assert_eq!(second.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&second.body)?;
+    assert_ne!(first.file.sha256, second.file.sha256);
+    let exact = format!("{project}/revisions/{}/file", second.number);
+    let alias = format!("{project}/files/{}", second.file.path);
+    for uri in [&exact, &alias] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert_eq!(reply.headers[header::CONTENT_TYPE], XLSX);
+        assert_eq!(reply.body, book);
+    }
+
+    let path = side.project_file(ID, &second.file.path)?;
+    let partial = &book[..book.len() / 2];
+    fs::write(&path, partial)?;
+    let (headers, body) = wire_get(&alias).await?;
+    assert!(headers.starts_with("HTTP/1.1 500"), "{headers}");
+    assert!(
+        serde_json::from_slice::<Value>(&body)?["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("校验"))
+    );
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri} served bad bytes"
+        );
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("校验") && error.contains("原件"), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+        assert!(!reply.headers.contains_key(header::CONTENT_DISPOSITION));
+    }
+    assert_eq!(fs::read(&path)?, partial);
+
+    fs::remove_file(&path)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("原件"), "{error}");
+        assert!(!error.contains(root.to_string_lossy().as_ref()), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+    }
+    assert!(!path.exists());
+    assert_eq!(side.revision(ID, second.number)?, second);
+    let historical = send(&app, get(&prior_url)?).await?;
+    assert_eq!(historical.status, StatusCode::OK);
+    assert_eq!(historical.body, prior.body);
+    let (headers, body) = wire_get(&prior_url).await?;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert_eq!(body, prior.body);
+    let history = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert!(
+        history["history"]["signatures"]
+            .as_array()
+            .is_some_and(|items| items.contains(&signature))
+    );
+
+    // 只有工程师从备份放回完全相同的文件，才再次接受下载。
+    fs::write(path, &book)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, book);
+    }
+    let loose = "revisions/unregistered.xlsx";
+    fs::write(side.project_file(ID, loose)?, partial)?;
+    let unregistered = send(&app, get(&format!("{project}/files/{loose}"))?).await?;
+    assert_eq!(unregistered.status, StatusCode::NOT_FOUND);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn proposal_round_trip() -> TestResult {
     let (_dir, app) = app()?;
     let draft = json!({
@@ -1277,6 +1695,84 @@ async fn folder_import_runs_as_a_job() -> TestResult {
 /// 在真实导入入口暂停小型合成 STEP 的解析，让另一工作台有机会更新目录或角色。
 #[cfg(unix)]
 #[tokio::test]
+async fn folder_auto_import_retries_restored_step_with_preserved_mtime() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, store) = seeded()?;
+    let engine = dir.path().join("solidcraft-retry-fixture");
+    let attempts = dir.path().join("attempts");
+    fs::write(
+        dir.path().join("assembly.json"),
+        serde_json::to_vec(&assembly())?,
+    )?;
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+while [ "$1" != "--in" ]; do shift; done
+step=$2
+while [ "$1" != "--json-out" ]; do shift; done
+/bin/cat >/dev/null
+printf 'attempt\n' >> "$root/attempts"
+if /bin/grep -q 'BADDATA' "$step"; then
+  printf 'invalid fixture geometry\n' >&2
+  exit 2
+fi
+/bin/cat "$root/assembly.json" > "$2"
+"#,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    let app = router(store, None, Some(engine))?;
+    let folder = stocked(dir.path(), "重试资料")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    let step = folder.join("model.step");
+    fs::write(&step, "ISO-10303-21;\nBADDATA\n")?;
+    let initial = fs::metadata(&step)?;
+    let mtime = initial.modified()?;
+
+    let (id, failed) = open_and_import(&app, &folder).await?;
+    assert_eq!(failed["import"]["kind"], "failed", "{failed}");
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+    let endpoint = format!("/api/projects/{id}/folder");
+    for _ in 0..2 {
+        let unchanged = send(&app, get(&endpoint)?).await?.json()?;
+        assert_eq!(unchanged["import"], failed["import"], "{unchanged}");
+    }
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+
+    // 用同步工具常见的方式，更换文件内容并还原修改时间；名称、大小、识别用途都相同。
+    let restored = folder.join(".restored-model.step");
+    fs::write(&restored, "ISO-10303-21;\nFIXDATA\n")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&restored)?
+        .set_modified(mtime)?;
+    fs::rename(restored, &step)?;
+    let changed = fs::metadata(&step)?;
+    assert_eq!(changed.len(), initial.len());
+    assert_eq!(changed.modified()?, mtime);
+    let mut state = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        state["import"]["kind"], "running",
+        "恢复原件后仍卡在上次失败，未自动排队：{state}"
+    );
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = send(&app, get(&endpoint)?).await?.json()?;
+    }
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(state["import"]["changed"], json!([]));
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\nattempt\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn folder_import_does_not_publish_after_relocating() -> TestResult {
     assert_import_stops_after_source_selection_changes(true).await
 }
@@ -1288,14 +1784,10 @@ async fn folder_import_does_not_publish_after_reassigning() -> TestResult {
 }
 
 #[cfg(unix)]
-async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> TestResult {
+fn held_step_fixture(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
-    let (dir, store) = seeded()?;
-    let engine = dir.path().join("solidcraft-staged-fixture");
-    fs::write(
-        dir.path().join("assembly.json"),
-        serde_json::to_vec(&assembly())?,
-    )?;
+    let engine = dir.join("solidcraft-staged-fixture");
+    fs::write(dir.join("assembly.json"), serde_json::to_vec(&assembly())?)?;
     fs::write(
         &engine,
         r#"#!/bin/sh
@@ -1315,6 +1807,90 @@ done
 "#,
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    Ok(engine)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_import_keeps_the_finished_sop_used_for_layout() -> TestResult {
+    let (dir, mut store) = seeded()?;
+    let bytes = finished::book()?;
+    let draft = store.create_layout_draft("成品.xlsx", &bytes)?;
+    let mut layout = draft.layout.clone();
+    finished::assign(&mut layout);
+    layout.id = "from-sop".into();
+    store.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: draft.sheet.clone(),
+            layout,
+            checkboxes: finished::checkboxes(),
+        },
+    )?;
+    store.commit_layout_draft(&draft.id, "工程师")?;
+    let app = router(store, None, Some(held_step_fixture(dir.path())?))?;
+    let folder = stocked(dir.path(), "使用参考工作簿")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    fs::write(
+        folder.join("整机.step"),
+        "ISO-10303-21;\nHEADER;\nENDSEC;\n",
+    )?;
+    let existing = folder.join("成品.xlsx");
+    fs::write(&existing, &bytes)?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let started = send(&app, get(&format!("/api/projects/{id}/folder"))?)
+        .await?
+        .json()?;
+    let job = started["import"]["jobId"].as_str().ok_or("没有作业号")?;
+    for _ in 0..300 {
+        if dir.path().join("started").is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dir.path().join("started").is_file(),
+        "测试引擎还没进入合成 STEP 读取：{started}"
+    );
+
+    // 模拟 Excel 在此期间保存另一份文件：失去原有模板签名的内容不该影响在途导入。
+    let replacement = folder.join("正在保存.tmp");
+    fs::write(&replacement, bom_xlsx()?)?;
+    fs::rename(replacement, existing)?;
+    fs::write(dir.path().join("released"), [])?;
+
+    let mut result = Value::Null;
+    for _ in 0..300 {
+        result = send(&app, get(&format!("/api/imports/{job}"))?)
+            .await?
+            .json()?;
+        if result["state"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    let pages = send(&app, get(&format!("/api/projects/{id}/pages"))?)
+        .await?
+        .json()?;
+    assert_eq!(pages[0]["layoutId"], "from-sop");
+    let ingest = send(&app, get(&format!("/api/projects/{id}/ingest"))?)
+        .await?
+        .json()?;
+    assert_eq!(ingest["sources"].as_array().map(Vec::len), Some(3));
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> TestResult {
+    let (dir, store) = seeded()?;
+    let engine = held_step_fixture(dir.path())?;
     let app = router(store, None, Some(engine))?;
     let first = stocked(dir.path(), "待导入")?;
     fs::remove_file(first.join("实例.json"))?;
@@ -1409,6 +1985,313 @@ done
         let project = send(&app, get(&project_path)?).await?.json()?;
         assert_eq!(project["route"][0]["name"], "核对新工序", "{project}");
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum UploadEnd {
+    Complete,
+    Rebind,
+    Disconnect,
+}
+
+async fn streaming_upload(ending: UploadEnd) -> TestResult {
+    use axum::body::Bytes;
+    use futures_util::{StreamExt, stream};
+    use tokio::sync::oneshot;
+
+    let (dir, app) = app()?;
+    let old = dir.path().join("初始文件夹");
+    let new = dir.path().join("更换后文件夹");
+    fs::create_dir_all(&new)?;
+    let opened = send(&app, post_json("/api/folders/open", &json!({"path": old}))?)
+        .await?
+        .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{id}");
+    let (reached_send, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let prefix = stream::once(async {
+        Ok::<_, std::io::Error>(Bytes::from_static(b"--stage-test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"route.csv\"\r\n\r\n"))
+    });
+    let suffix = stream::once(async move {
+        let _ = reached_send.send(());
+        match wait.await {
+            Ok(true) => Ok(Bytes::from_static(b"import content\r\n--stage-test--\r\n")),
+            _ => Err(std::io::Error::other("simulated interrupted upload")),
+        }
+    });
+    let request = Request::post(format!("{project}/folder/files"))
+        .header(header::HOST, "localhost:5180")
+        .header(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=stage-test",
+        )
+        .body(Body::from_stream(prefix.chain(suffix)))?;
+    let upload_app = app.clone();
+    let pending =
+        tokio::spawn(async move { send(&upload_app, request).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(5), reached).await??;
+    if matches!(ending, UploadEnd::Rebind) {
+        let patch = Request::patch(project.as_str())
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": new}))?))?;
+        let rebound = tokio::time::timeout(Duration::from_secs(5), send(&app, patch)).await??;
+        assert_eq!(rebound.status, StatusCode::OK, "{:?}", rebound.json());
+    }
+    release
+        .send(!matches!(ending, UploadEnd::Disconnect))
+        .map_err(|_| "上传太早结束")?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+    match ending {
+        UploadEnd::Complete => {
+            assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+            assert_eq!(fs::read(old.join("route.csv"))?, b"import content");
+            assert!(
+                reply.json()?["files"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|file| file["path"] == "route.csv"))
+            );
+        }
+        UploadEnd::Rebind => {
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.json());
+            let error = reply.json()?["error"]
+                .as_str()
+                .ok_or("缺少冲突原因")?
+                .to_owned();
+            assert!(error.contains("项目文件夹已更换"), "{error}");
+            assert!(!error.contains(old.to_string_lossy().as_ref()), "{error}");
+            assert!(!old.join("route.csv").exists());
+        }
+        UploadEnd::Disconnect => {
+            assert!(!reply.status.is_success(), "断开的请求不能报告已上传");
+            assert!(!old.join("route.csv").exists());
+        }
+    }
+    assert!(!new.join("route.csv").exists());
+    assert!(
+        !fs::read_dir(old)?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".upload-"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_upload_rejects_rebind_during_request_body() -> TestResult {
+    streaming_upload(UploadEnd::Rebind).await
+}
+
+#[tokio::test]
+async fn folder_upload_without_rebind_moves_files_to_project_folder() -> TestResult {
+    streaming_upload(UploadEnd::Complete).await
+}
+
+#[tokio::test]
+async fn folder_upload_abandoned_during_request_body_discards_staging() -> TestResult {
+    streaming_upload(UploadEnd::Disconnect).await
+}
+
+#[tokio::test]
+async fn folder_roles_follow_same_bytes_but_not_a_same_named_replacement() -> TestResult {
+    let (dir, app) = app()?;
+    let original = dir.path().join("原目录");
+    let moved = dir.path().join("移动后的同一目录");
+    let replacement = dir.path().join("不同原件");
+    let path = "工程资料.xlsx";
+    fs::create_dir_all(&original)?;
+    fs::create_dir_all(&replacement)?;
+    fs::write(original.join(path), b"manually classified route")?;
+    fs::write(replacement.join(path), bom_xlsx()?)?;
+
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{id}");
+    let role_url = format!("{project}/folder/roles");
+    let folder_url = format!("{project}/folder");
+    let assigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "route"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(assigned["files"][0]["assigned"], "route", "{assigned}");
+    let reopened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reopened["id"], id);
+    assert_eq!(
+        send(&app, get(&folder_url)?).await?.json()?["files"][0]["assigned"],
+        "route"
+    );
+
+    let patch = |folder: &Path| -> Result<Request<Body>, Box<dyn Error>> {
+        Ok(Request::patch(project.as_str())
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": folder}))?))?)
+    };
+    fs::rename(&original, &moved)?;
+    assert_eq!(send(&app, patch(&moved)?).await?.status, StatusCode::OK);
+    let moved_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        moved_state["files"][0]["assigned"], "route",
+        "{moved_state}"
+    );
+
+    assert_eq!(
+        send(&app, patch(&replacement)?).await?.status,
+        StatusCode::OK
+    );
+    let new_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        new_state["files"][0]["recognized"],
+        json!(["bom"]),
+        "{new_state}"
+    );
+    assert!(
+        new_state["files"][0].get("assigned").is_none(),
+        "不同的同名原件不能继承旧用途：{new_state}"
+    );
+    assert_eq!(
+        new_state["import"]["missing"],
+        json!(["route", "step"]),
+        "{new_state}"
+    );
+    let reassigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "bom"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reassigned["files"][0]["assigned"], "bom", "{reassigned}");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_folder_refreshes_after_preserved_mtime(replace: bool) -> TestResult {
+    let (dir, app) = app()?;
+    let folder = dir.path().join("恢复的项目资料");
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let endpoint = format!("/api/projects/{id}/folder");
+    let path = folder.join("route.csv");
+    fs::write(&path, ROUTE)?;
+    let before = fs::metadata(&path)?;
+    let mtime = before.modified()?;
+    let initial = send(
+        &app,
+        put_json(
+            &format!("{endpoint}/roles"),
+            &json!({"path":"route.csv","role":"route"}),
+        )?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(initial["files"][0]["recognized"], json!(["route"]));
+    assert_eq!(initial["files"][0]["assigned"], "route");
+
+    // 同步/恢复工具可能保留修改时间。准备相同字节长度的内容，但已不是工艺路线。
+    let target = if replace {
+        folder.join(".restored-route.csv")
+    } else {
+        path.clone()
+    };
+    let junk = vec![b'x'; ROUTE.len()];
+    // 分开状态更新时间，使原地写测试在分辨率较粗的本地系统上也不会同一时刻发生。
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fs::write(&target, junk)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target)?
+        .set_modified(mtime)?;
+    if replace {
+        fs::rename(target, &path)?;
+    }
+    let restored = fs::metadata(&path)?;
+    assert_eq!(restored.len(), before.len());
+    assert_eq!(restored.modified()?, mtime);
+    let updated = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        updated["files"][0]["recognized"],
+        json!([]),
+        "仍在用旧识别结果：{updated}"
+    );
+    assert!(
+        updated["files"][0].get("assigned").is_none(),
+        "仍在用旧内容摘要：{updated}"
+    );
+    assert_eq!(
+        updated["import"]["missing"],
+        json!(["route", "bom", "step"]),
+        "{updated}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_atomic_replacement_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_in_place_restore_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_reports_archived_source_changed_after_preserved_mtime() -> TestResult {
+    let (dir, app) = app()?;
+    let folder = stocked(dir.path(), "已导入的资料")?;
+    let (id, imported) = open_and_import(&app, &folder).await?;
+    let path = folder.join("路线.csv");
+    let initial = fs::metadata(&path)?;
+    let mtime = initial.modified()?;
+    let file_status = |state: Value| -> Value {
+        state["files"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|file| file["path"] == "路线.csv"))
+            .map(|file| file["source"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(file_status(imported), "current");
+    let replacement = folder.join(".restored-route.csv");
+    fs::write(&replacement, ROUTE.replace("装配支架", "装配底座"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(mtime)?;
+    fs::rename(replacement, &path)?;
+    assert_eq!(fs::metadata(&path)?.len(), initial.len());
+    assert_eq!(fs::metadata(&path)?.modified()?, mtime);
+    let updated = send(&app, get(&format!("/api/projects/{id}/folder"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        updated["import"]["changed"],
+        json!(["路线.csv"]),
+        "{updated}"
+    );
+    assert_eq!(file_status(updated), "changed");
     Ok(())
 }
 

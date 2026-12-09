@@ -19,7 +19,9 @@ import { OperationPage } from "./pages/operation/OperationPage";
 import { BatchConfirmDrafts } from "./pages/operation/DraftActions";
 import { isDraftFinding } from "./pages/operation/drafts";
 import { ReviewPage } from "./pages/ReviewPage";
+import { ReviewReadFailure } from "./pages/review/ReviewReadFailure";
 import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision";
+import { WorkbookReturnFeedback, returnFailure, type WorkbookReturnState } from "./pages/review/WorkbookReturnFeedback";
 import { FolderDialog } from "./shell/FolderDialog";
 import { ProjectInfoDialog } from "./shell/ProjectInfoDialog";
 import { CanvasFrame, isCanvasRoute, useCanvasNav } from "./shell/CanvasFrame";
@@ -110,14 +112,15 @@ function Demo() {
 
 type ProjectSelector = {
   projects: Project[];
-  selectProject: (id: string) => void;
+  selectProject: (id: string, restoreSwitcherFocus?: boolean) => void;
 };
 
-function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog }: ProjectSelector & {
+function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog }: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
   onOpenFolder: () => void;
   openProject: (id: string) => void;
+  onProjectSwitcherMount: WorkbenchProject["onProjectSwitcherMount"];
   refreshCatalog: () => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
@@ -129,8 +132,9 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     refresh();
     refreshCatalog();
   }, [refresh, refreshCatalog]);
-  const folder = useFolder(projectId, Boolean(loaded?.folder), onImported);
+  const folder = useFolder(projectId, loaded?.folder, onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
+  const infoInvoker = useRef<HTMLButtonElement | null>(null);
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const navigationVersion = useRef(0);
@@ -148,8 +152,30 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     };
   }, []);
   const [workbookError, setWorkbookError] = useState("");
+  const [returnFeedback, setReturnFeedback] = useState<WorkbookReturnState>();
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
+  const [reviewReading, setReviewReading] = useState(false);
+  const reviewReadPending = useRef(false);
+  const reviewReadFocus = useRef<{ revision?: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    reviewReadPending.current = false;
+    setReviewReading(false);
+  }, [result]);
+
+  function retryReview(revision: number | undefined, focused: boolean) {
+    if (reviewReadPending.current) return;
+    reviewReadPending.current = true;
+    reviewReadFocus.current = focused ? { revision } : undefined;
+    setReviewReading(true);
+    refresh();
+  }
+
+  function restoreReviewFocus(revision?: number) {
+    const request = reviewReadFocus.current;
+    reviewReadFocus.current = undefined;
+    return Boolean(request && request.revision === revision);
+  }
   const active = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
@@ -167,6 +193,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     const startedVersion = navigationVersion.current;
     setMutation(kind);
     setWorkbookError("");
+    setReturnFeedback(undefined);
     try {
       const revision = await request();
       if (!ownsWorkspace()) return;
@@ -200,8 +227,21 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     }
   }
 
-  function returnWorkbook(file: File) {
-    return saveWorkbook("return", () => uploadRevision(projectId, file));
+  async function returnWorkbook(file: File) {
+    setMutation("return");
+    setWorkbookError("");
+    setReturnFeedback({ kind: "reading", fileName: file.name });
+    try {
+      const revision = await uploadRevision(projectId, file);
+      if (!ownsWorkspace()) return;
+      setReturnFeedback(undefined);
+      navigate({ page: "review", revision: revision.number });
+      refresh();
+    } catch (error) {
+      if (ownsWorkspace()) setReturnFeedback(returnFailure(file.name, error));
+    } finally {
+      setMutation(undefined);
+    }
   }
 
   return (
@@ -214,15 +254,23 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
           folder: loaded?.folder ? folder.state : undefined,
-          onSelectProject: selectProject,
+          folderStatusUnknown: Boolean(loaded?.folder && folder.error),
+          onSelectProject: (id) => selectProject(id, id !== projectId),
+          onProjectSwitcherMount,
           onOpenFolder,
-          onEditProject: loaded && (() => setDialog("info")),
+          onEditProject: loaded && ((invoker) => {
+            infoInvoker.current = invoker;
+            setDialog("info");
+          }),
           onOpenProject: openProject,
         }}
       >
         {(route) => {
           if (result.status === "loading") return <Loading />;
-          if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
+          if (result.status === "error") return route.page === "review"
+            ? <ReviewReadFailure projectName={projects.find((item) => item.id === projectId)?.name} revision={route.revision}
+                error={result.error} cause={result.cause} reading={reviewReading} onRetry={(focused) => retryReview(route.revision, focused)} />
+            : <LoadError error={result.error} retry={retry} />;
           const { project, pages, review, ingest, canRender, comments } = result.data;
           const latest = review.history.revisions.reduce<number | undefined>((max, item) => Math.max(max ?? 0, item.number), undefined);
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
@@ -240,6 +288,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                 />
               ) : route.page === "review" ? (
                 <ReviewPage review={review} pages={pages} revision={route.revision} projectId={projectId} projectName={project.name} comments={comments}
+                  restoreFocus={() => restoreReviewFocus(route.revision)}
                   onSign={workLocked ? undefined : (number, role) => {
                     const revision = review.history.revisions.find((item) => item.number === number);
                     if (revision) setDecision({ kind: "sign", revision, role });
@@ -259,6 +308,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                       {render.job?.state.kind === "running" ? render.job.state.stage : "正在生成工序图…"}
                     </p>}
                     {workbookError && <p role="alert" className="rounded-md bg-destructive-soft px-3 py-2 text-sm wrap-anywhere text-destructive">{workbookError}</p>}
+                    {returnFeedback && <WorkbookReturnFeedback state={returnFeedback} source={latest === undefined ? undefined : {
+                      number: latest, href: revisionUrl(projectId, latest),
+                      stale: review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale") ?? false,
+                    }} />}
                     {outputWarning && outputWarning.revision === viewedRevision && (
                       <p role="status" className="rounded-md bg-warning-soft px-3 py-2 text-sm wrap-anywhere text-warning">
                         修订已生成，未另存至项目文件夹：{outputWarning.reason}
@@ -279,9 +332,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                           event.currentTarget.value = "";
                           if (file && !workLocked) void returnWorkbook(file);
                         }} />
-                      <Button size="sm" variant="outline" disabled={workLocked} onClick={() => revisionInput.current?.click()}>
-                        {mutation === "return" ? <Spinner aria-hidden="true" /> : <Upload data-icon="inline-start" />}
-                        {mutation === "return" ? "正在复审回传…" : "回传 XLSX"}
+                      <Button type="button" size="sm" variant="outline" aria-disabled={workLocked || undefined}
+                        className="aria-disabled:opacity-50" onClick={() => { if (!workLocked) revisionInput.current?.click(); }}>
+                        {mutation === "return" ? <Spinner data-icon="inline-start" aria-hidden="true" /> : <Upload data-icon="inline-start" />}
+                        回传 XLSX
                       </Button>
                     </>}
                   </>} />
@@ -301,13 +355,14 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
             title={loaded.folder ? "重新定位项目文件夹" : "绑定项目文件夹"} action={loaded.folder ? "定位" : "绑定"} initialPath={loaded.folder}
             onSubmit={async (path) => {
-              await updateProject(projectId, { folder: path });
+              const updated = await updateProject(projectId, { folder: path });
               setDialog(undefined);
               refresh();
               refreshCatalog();
-              if (loaded.folder) folder.reload();
+              if (updated.folder === loaded.folder) folder.reload();
             }} />
-          {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
+          {dialog === "info" && <ProjectInfoDialog project={loaded} open returnFocusTo={infoInvoker.current}
+            onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {
               refresh();
               refreshCatalog();
@@ -331,14 +386,26 @@ function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(selectedProjectId);
+  const pendingSwitcherFocus = useRef<string | undefined>(undefined);
   useEffect(() => {
-    const restore = () => setSelected(selectedProjectId());
+    const restore = () => {
+      pendingSwitcherFocus.current = undefined;
+      setSelected(selectedProjectId());
+    };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
   }, []);
   const [opening, setOpening] = useState(false);
 
-  const selectProject = useCallback((id: string) => {
+  const onProjectSwitcherMount = useCallback((projectId: string, button: HTMLButtonElement) => {
+    if (pendingSwitcherFocus.current !== projectId) return;
+    pendingSwitcherFocus.current = undefined;
+    button.focus();
+  }, []);
+
+  const selectProject = useCallback((id: string, restoreSwitcherFocus = false) => {
+    // The old project (including its menu trigger) unmounts on a project switch.
+    pendingSwitcherFocus.current = restoreSwitcherFocus ? id : undefined;
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
@@ -383,7 +450,7 @@ function Live() {
     const projectId = selected === null ? firstProject?.id : projects.find((project) => project.id === selected)?.id;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
+        selectProject={selectProject} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
     ) : (
       <Shell chat={chat}>
         {() => (

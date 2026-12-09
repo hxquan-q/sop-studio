@@ -24,7 +24,8 @@ pub fn audit(
     revision: u32,
     bytes: &[u8],
 ) -> Result<AuditResult> {
-    audit_book(library, pages, &[], revision, bytes, false, Vec::new())
+    let book = Workbook::open(bytes)?;
+    audit_book(library, pages, &[], revision, &book, false, Vec::new())
 }
 
 /// 复审由真实资料导入的项目；草稿标识和配方缺项任何一项存在都不能签署。
@@ -39,7 +40,50 @@ pub fn audit_ingested(
     bytes: &[u8],
 ) -> Result<AuditResult> {
     let findings = draft::recipe_draft_findings(project, pages, imported);
-    audit_book(library, pages, bom, revision, bytes, true, findings)
+    let book = Workbook::open(bytes)?;
+    audit_book(library, pages, bom, revision, &book, true, findings)
+}
+
+/// 已核对至少命中一张当前项目工序页的返稿。不是审核或签署结论。
+pub struct ReturnWorkbook(Workbook);
+
+impl ReturnWorkbook {
+    pub fn open(pages: &[Page], bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() {
+            return Err(AuditError::ExcelReturnEmpty);
+        }
+        if pages.is_empty() {
+            return Err(AuditError::ExcelReturnNoProjectPages);
+        }
+        let book = Workbook::open(bytes)?;
+        if !pages.iter().any(|page| book.has_sheet(&page.sheet_name)) {
+            return Err(AuditError::ExcelReturnNoMatchingSheets);
+        }
+        Ok(Self(book))
+    }
+
+    pub fn audit(
+        &self,
+        library: &CompanyLibrary,
+        project: &Project,
+        pages: &[Page],
+        imported: Option<&[Finding]>,
+        bom: &[BomRow<'_>],
+        revision: u32,
+    ) -> Result<AuditResult> {
+        let findings = imported
+            .map(|items| draft::recipe_draft_findings(project, pages, items))
+            .unwrap_or_default();
+        audit_book(
+            library,
+            pages,
+            bom,
+            revision,
+            &self.0,
+            imported.is_some(),
+            findings,
+        )
+    }
 }
 
 fn audit_book(
@@ -47,11 +91,10 @@ fn audit_book(
     pages: &[Page],
     bom: &[BomRow<'_>],
     revision: u32,
-    bytes: &[u8],
+    book: &Workbook,
     ingested: bool,
     mut findings: Vec<Finding>,
 ) -> Result<AuditResult> {
-    let book = Workbook::open(bytes)?;
     let mut draft = !findings.is_empty();
     let mut allocation = Allocation::new(bom);
     for page in pages {

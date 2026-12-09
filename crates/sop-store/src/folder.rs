@@ -1,6 +1,7 @@
 //! 文件夹项目：一个项目就是磁盘上的一个文件夹。工程师的原件放在里面，Studio 生成的修订
 //! 也复制一份进去；Studio 自己的数据仍在存储里。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ pub struct FolderSnapshot {
     pub imported: bool,
     /// 指认过用处的文件：相对路径和用处。
     pub assigned: Vec<(String, FileRole)>,
+    /// 有内容凭证的指认按相对路径核验；老指认由存储限制在原绑定目录。
+    pub role_fingerprints: BTreeMap<String, String>,
     /// 当前导入里从文件夹来的原件：在文件夹里的相对路径和归档记录。
     pub sources: Vec<(String, StoredFile)>,
     /// 本项目各修订文件的摘要。
@@ -181,8 +184,7 @@ impl Store {
         Ok(project)
     }
 
-    /// `by` 指认文件夹里一份文件的用处，`None` 撤销指认。指认时文件要在；路径是不是扫描列出的
-    /// 写法，调用方先在存储锁外用 [`crate::require_listed`] 核对。
+    /// 直接指认或撤销。HTTP 和 MCP 把目录检查与文件摘要放在存储锁外。
     pub fn assign_file_role(
         &mut self,
         id: &str,
@@ -192,17 +194,50 @@ impl Store {
     ) -> Result<()> {
         let folder = self.project_folder(id)?;
         let rel = folder_rel(path)?;
-        match role {
+        let role = match role {
             Some(role) => {
+                let source = folder.join(rel);
+                if !source.is_file() {
+                    return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
+                }
+                Some((role, digest(&source)?))
+            }
+            None => None,
+        };
+        self.assign_checked_file_role(id, by, &folder, path, role)
+    }
+
+    /// 把锁外核对的用处和文件摘要写入；目录、路径和角色须属于同一次检查。
+    pub fn assign_checked_file_role(
+        &mut self,
+        id: &str,
+        by: &Actor,
+        checked_folder: &Path,
+        path: &str,
+        role: Option<(FileRole, String)>,
+    ) -> Result<()> {
+        let folder = self.project_folder(id)?;
+        if folder != checked_folder {
+            return Err(StoreError::Conflict(
+                "项目文件夹已更换，请重新核对文件用途后再确认".into(),
+            ));
+        }
+        let rel = folder_rel(path)?;
+        match role {
+            Some((role, sha256)) => {
                 if !folder.join(rel).is_file() {
                     return Err(StoreError::NotFound(format!("项目文件夹里的 {path}")));
                 }
                 self.db.execute(
-                    "INSERT INTO folder_roles (project_id, path, role, assigned_by)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(project_id, path) DO UPDATE SET
-                         role = excluded.role, assigned_by = excluded.assigned_by",
-                    params![id, path, to_json(&role)?, to_json(by)?],
+                    "INSERT INTO folder_roles (project_id, path, role, assigned_by, file_sha256, bound_folder)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(project_id, path) DO UPDATE SET role = excluded.role,
+                         assigned_by = excluded.assigned_by, file_sha256 = excluded.file_sha256,
+                         bound_folder = excluded.bound_folder",
+                    params![
+                        id, path, to_json(&role)?, to_json(by)?, sha256,
+                        folder_key(&folder.to_string_lossy()),
+                    ],
                 )?;
             }
             None => {
@@ -224,18 +259,27 @@ impl Store {
     pub fn folder_snapshot(&self, id: &str) -> Result<FolderSnapshot> {
         let project = self.project(id)?;
         let folder = folder_of(&project)?;
-        let mut stmt = self
-            .db
-            .prepare("SELECT path, role FROM folder_roles WHERE project_id = ?1 ORDER BY path")?;
-        let assigned = stmt
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .map(|row| {
-                let (path, role) = row?;
-                Ok((path, from_json(&role)?))
-            })
-            .collect::<Result<_>>()?;
+        let mut stmt = self.db.prepare(
+            "SELECT path, role, file_sha256 FROM folder_roles
+             WHERE project_id = ?1 AND (file_sha256 IS NOT NULL OR bound_folder = ?2)
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![id, folder_key(&folder.to_string_lossy())], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut assigned = Vec::new();
+        let mut role_fingerprints = BTreeMap::new();
+        for row in rows {
+            let (path, role, sha256) = row?;
+            if let Some(sha256) = sha256 {
+                role_fingerprints.insert(path.clone(), sha256);
+            }
+            assigned.push((path, from_json(&role)?));
+        }
         let revisions = self
             .revisions(id)?
             .into_iter()
@@ -247,6 +291,7 @@ impl Store {
             project,
             folder,
             assigned,
+            role_fingerprints,
             revisions,
         })
     }

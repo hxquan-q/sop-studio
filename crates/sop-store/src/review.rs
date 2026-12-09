@@ -16,9 +16,9 @@ use sop_writer::{BookSheetInput, Template, WriteError};
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
-use crate::export_media::ExportMedia;
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
+use crate::views::panel_archive_digest;
 
 /// 每个修订能否署名，顺序与修订一致。
 ///
@@ -268,13 +268,18 @@ struct WorkbookInput {
     media: WorkbookMedia,
 }
 
-struct WorkbookMedia(BTreeMap<String, Vec<u8>>);
+struct WorkbookMedia(BTreeMap<String, WorkbookImage>);
+
+struct WorkbookImage {
+    bytes: Vec<u8>,
+    digest: String,
+}
 
 impl MediaSource for WorkbookMedia {
     fn load(&self, path: &str) -> sop_writer::Result<Vec<u8>> {
         self.0
             .get(path)
-            .cloned()
+            .map(|image| image.bytes.clone())
             .ok_or_else(|| WriteError::InvalidPage("工序图不在输入快照中".into()))
     }
 }
@@ -285,7 +290,7 @@ impl WorkbookInput {
             .media
             .0
             .iter()
-            .map(|(name, bytes)| (name, sha256_hex(bytes)))
+            .map(|(name, image)| (name, &image.digest))
             .collect();
         let json = to_json(&(
             sha256_hex(&self.template),
@@ -434,6 +439,26 @@ impl Store {
         input_digest: Option<&str>,
     ) -> Result<Revision> {
         let mut project = self.project(id)?;
+        let returned = if matches!(origin, RevisionOrigin::ExcelReturn { .. }) {
+            let pages = self.pages(id)?;
+            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes).map_err(|error| {
+                use sop_audit::AuditError;
+                use sop_ingest::CompoundExcelFormat;
+                if error.excel_return_code().is_some() {
+                    return error;
+                }
+                match sop_ingest::classify_compound_excel(bytes) {
+                    Some(CompoundExcelFormat::LegacyXls) => AuditError::ExcelReturnLegacyXls,
+                    Some(CompoundExcelFormat::PasswordProtected) => {
+                        AuditError::ExcelReturnPasswordProtected
+                    }
+                    None => AuditError::ExcelReturnUnreadable,
+                }
+            })?;
+            Some((pages, workbook))
+        } else {
+            None
+        };
         let latest = self.latest_revision(id)?;
         let sha = sha256_hex(bytes);
         if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
@@ -447,26 +472,32 @@ impl Store {
             return Ok(l.clone());
         }
         let library = self.library()?;
-        let pages = self.pages(id)?;
+        let (pages, return_book) = match returned {
+            Some((pages, book)) => (pages, Some(book)),
+            None => (self.pages(id)?, None),
+        };
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
-        let audit = if let Some(ingest) = self.review_ingest(id)? {
-            sop_audit::audit_ingested(
-                &library,
-                &project,
-                &pages,
-                &ingest.findings,
-                &audit_bom(&ingest.bom),
-                number,
-                bytes,
-            )?
-        } else {
-            let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        let ingested = self.review_ingest(id)?;
+        let imported = ingested.as_ref().map(|record| record.findings.as_slice());
+        let bom = ingested
+            .as_ref()
+            .map(|record| audit_bom(&record.bom))
+            .unwrap_or_default();
+        let mut audit = match (return_book, imported) {
+            (Some(book), imported) => {
+                book.audit(&library, &project, &pages, imported, &bom, number)?
+            }
+            (None, Some(findings)) => sop_audit::audit_ingested(
+                &library, &project, &pages, findings, &bom, number, bytes,
+            )?,
+            (None, None) => sop_audit::audit(&library, &pages, number, bytes)?,
+        };
+        if imported.is_none() {
             audit.findings.extend(route_findings(&project, &pages));
             if audit.verdict != Verdict::Draft {
                 audit.verdict = sop_audit::verdict(&audit.findings);
             }
-            audit
-        };
+        }
         let diff = match &latest {
             Some(parent) => {
                 let (_, before) = self.revision_bytes(id, parent.number)?;
@@ -513,6 +544,48 @@ impl Store {
         Ok(rev)
     }
 
+    /// 只从通过归档摘要验证的修订和它自己的 XLSX 读取凭证。
+    pub fn revision_receipt(&self, id: &str, number: u32) -> Result<sop_model::RevisionReceipt> {
+        use sop_model::{ReceiptPicture, ReceiptSourceBinding, ReceiptWorkbook, RevisionReceipt};
+
+        self.project(id)?;
+        let (revision, bytes) = self.revision_bytes(id, number)?;
+        let workbook = sop_audit::Workbook::open_for_receipt(&bytes)
+            .and_then(|book| {
+                let sheet_names = book.sheet_names().into_iter().map(str::to_owned).collect();
+                let mut image_hashes = BTreeMap::new();
+                let embedded_pictures = book
+                    .receipt_pictures()?
+                    .into_iter()
+                    .map(|picture| ReceiptPicture {
+                        sheet_name: picture.sheet.into(),
+                        drawing_name: picture.name,
+                        sha256: image_hashes
+                            .entry(picture.media_part)
+                            .or_insert_with(|| sha256_hex(picture.bytes))
+                            .clone(),
+                        from_cell: picture.from_cell,
+                        to_cell: picture.to_cell,
+                    })
+                    .collect();
+                Ok(ReceiptWorkbook::Observed {
+                    sheet_names,
+                    embedded_pictures,
+                })
+            })
+            .unwrap_or(ReceiptWorkbook::NotInspected);
+        Ok(RevisionReceipt {
+            schema_version: 1,
+            project_id: id.into(),
+            revision: revision.number,
+            xlsx_sha256: revision.file.sha256,
+            size: u32::try_from(bytes.len()).map_err(|_| StoreError::RevisionMismatch(number))?,
+            created_at: revision.created_at,
+            workbook,
+            source_binding: ReceiptSourceBinding::NotRecorded,
+        })
+    }
+
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
     /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
@@ -530,11 +603,12 @@ impl Store {
         Ok(rev)
     }
 
-    /// 最新修订与按当前配方写出的工作簿字节相同时返回它。
+    /// 最新修订的归档确实可用，且与按当前配方写出的工作簿字节相同时返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
         let Some(latest) = self.latest_revision(id)? else {
             return Ok(None);
         };
+        self.checked_revision_data(id, &latest)?;
         let sha = sha256_hex(&self.book_input(id)?.bytes()?);
         Ok((latest.file.sha256 == sha).then_some(latest))
     }
@@ -672,25 +746,30 @@ impl Store {
             })
             .map(|page| page.sheet_name.clone())
             .collect();
-        let export = ExportMedia::new(self.project_dir(id)?, &project, &pages);
         let mut media = BTreeMap::new();
-        for image in pages
-            .iter()
-            .flat_map(|p| &p.panels)
-            .map(|p| &p.image)
-            .collect::<BTreeSet<_>>()
-        {
-            self.project_file(id, image).map_err(|_| {
-                StoreError::Integrity("归档工序图路径无效，请检查本机项目文件".into())
-            })?;
-            // 原生 CAD 图片按记录的摘要核对；读不到时不带本机路径。
-            let bytes = export.load(image).map_err(|e| match e {
-                WriteError::Media { .. } => {
-                    StoreError::Integrity("归档工序图读不到，请检查本机项目文件".into())
+        for page in &pages {
+            for panel in &page.panels {
+                if media.contains_key(&panel.image) {
+                    continue;
                 }
-                other => other.into(),
-            })?;
-            media.insert(image.clone(), bytes);
+                let image_error = |reason| {
+                    StoreError::Integrity(format!(
+                        "工序页 {} 的图位 {} 配图{reason}，请恢复原图或在工序页重新出图",
+                        page.id, panel.id
+                    ))
+                };
+                let path = self
+                    .project_file(id, &panel.image)
+                    .map_err(|_| image_error("引用无效"))?;
+                let bytes = fs::read(path).map_err(|_| image_error("读不到"))?;
+                let digest = sha256_hex(&bytes);
+                if panel_archive_digest(&panel.image)
+                    .is_some_and(|prefix| !digest.starts_with(prefix))
+                {
+                    return Err(image_error("与归档摘要不符"));
+                }
+                media.insert(panel.image.clone(), WorkbookImage { bytes, digest });
+            }
         }
         let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)

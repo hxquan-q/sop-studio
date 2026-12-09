@@ -10,6 +10,11 @@ use crate::cellref::CellRef;
 use crate::dom::Element;
 use crate::error::{AuditError, Result};
 
+const RECEIPT_UNPACKED_BYTES: u64 = 32 * 1024 * 1024;
+const RECEIPT_PARTS: usize = 2048;
+const RECEIPT_SHEETS: usize = 128;
+const RECEIPT_PICTURES: usize = 512;
+
 /// 一个已解压的工作簿。
 #[derive(Debug, Clone)]
 pub struct Workbook {
@@ -109,10 +114,31 @@ pub struct Bounds {
     pub cy: i64,
 }
 
+pub struct ReceiptPicture<'a> {
+    pub sheet: &'a str,
+    pub name: String,
+    pub media_part: String,
+    pub bytes: &'a [u8],
+    pub from_cell: Option<String>,
+    pub to_cell: Option<String>,
+}
+
 impl Workbook {
     /// 解压并读出工作表目录和共享字符串。
     pub fn open(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_limit(bytes, None)
+    }
+
+    /// 只供归档凭证使用，不能为读凭证无界解包历史文件。
+    pub fn open_for_receipt(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_limit(bytes, Some(RECEIPT_UNPACKED_BYTES))
+    }
+
+    fn open_with_limit(bytes: &[u8], mut remaining: Option<u64>) -> Result<Self> {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        if remaining.is_some() && archive.len() > RECEIPT_PARTS {
+            return Err(AuditError::ReceiptLimit);
+        }
         let mut parts = BTreeMap::new();
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
@@ -121,8 +147,16 @@ impl Workbook {
             }
             let name = file.name()?.trim_start_matches('/').to_owned();
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            parts.insert(name, buf);
+            if let Some(left) = &mut remaining {
+                let size = file.take(*left + 1).read_to_end(&mut buf)?;
+                let size = u64::try_from(size).map_err(|_| AuditError::ReceiptLimit)?;
+                *left = left.checked_sub(size).ok_or(AuditError::ReceiptLimit)?;
+            } else {
+                file.read_to_end(&mut buf)?;
+            }
+            if parts.insert(name, buf).is_some() && remaining.is_some() {
+                return Err(AuditError::ReceiptLimit);
+            }
         }
         let mut book = Self {
             parts,
@@ -170,6 +204,78 @@ impl Workbook {
     /// 按工作簿顺序列出工作表名。
     pub fn sheet_names(&self) -> Vec<&str> {
         self.sheets.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    /// 返回归档 DrawingML 直接内嵌的图片；不访问外部链接或用当前项目配方解释图片。
+    pub fn receipt_pictures(&self) -> Result<Vec<ReceiptPicture<'_>>> {
+        if self.sheets.len() > RECEIPT_SHEETS {
+            return Err(AuditError::ReceiptLimit);
+        }
+        let mut pictures = Vec::new();
+        let mut sheet_names = std::collections::BTreeSet::new();
+        let mut used_parts = std::collections::BTreeSet::new();
+        for sheet in &self.sheets {
+            if !sheet_names.insert(&sheet.name) || !used_parts.insert(sheet.path.clone()) {
+                return Err(AuditError::ReceiptLimit);
+            }
+            let xml = Element::parse(self.require(&sheet.path)?)?;
+            for drawing in xml.children_named("drawing") {
+                let rid = drawing.attr("id").ok_or(AuditError::ReceiptLimit)?;
+                let rels = self.rels(&sheet.path)?;
+                let mut found = rels.iter().filter(|r| r.id == rid);
+                let part = found.next().ok_or(AuditError::ReceiptLimit)?;
+                if found.next().is_some()
+                    || !part.kind.ends_with("/drawing")
+                    || !used_parts.insert(part.target.clone())
+                {
+                    return Err(AuditError::ReceiptLimit);
+                }
+                let root = Element::parse(self.require(&part.target)?)?;
+                let mut rels = self.rels(&part.target)?;
+                rels.retain(|rel| rel.kind.ends_with("/image"));
+                let mut ids = std::collections::BTreeSet::new();
+                if rels.iter().any(|rel| !ids.insert(&rel.id)) {
+                    return Err(AuditError::ReceiptLimit);
+                }
+                for node in root.children() {
+                    let Some(Shape {
+                        name,
+                        anchor,
+                        kind: ShapeKind::Pic { media: Some(media) },
+                        ..
+                    }) = read_anchor(node, &rels)?
+                    else {
+                        continue;
+                    };
+                    if pictures.len() == RECEIPT_PICTURES || name.len() > 512 {
+                        return Err(AuditError::ReceiptLimit);
+                    }
+                    let a1 = |m: Marker| {
+                        (m.row < 1_048_576 && m.col < 16_384).then(|| {
+                            CellRef {
+                                row: m.row + 1,
+                                col: m.col,
+                            }
+                            .to_string()
+                        })
+                    };
+                    let (from_cell, to_cell) = match anchor {
+                        Anchor::TwoCell { from, to } => (a1(from), a1(to)),
+                        Anchor::OneCell { from, .. } => (a1(from), None),
+                        Anchor::Absolute { .. } => (None, None),
+                    };
+                    pictures.push(ReceiptPicture {
+                        sheet: &sheet.name,
+                        name,
+                        bytes: self.require(&media)?,
+                        media_part: media,
+                        from_cell,
+                        to_cell,
+                    });
+                }
+            }
+        }
+        Ok(pictures)
     }
 
     pub fn has_sheet(&self, name: &str) -> bool {

@@ -1,5 +1,5 @@
 //! 扫描项目文件夹：列出文件，按内容认出每份文件的用处，判断资料齐没齐、导入后原件变没变。
-//! 识别结果和摘要按（路径、大小、修改时间）缓存，同一份文件不重读。扫描不占用存储，
+//! 识别结果和摘要按路径和文件元数据缓存，同一份文件不重读。扫描不占用存储，
 //! 调用方先在存储锁内取 [`FolderSnapshot`]。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -21,17 +21,47 @@ use crate::folder::{FolderSnapshot, digest, ingest_error};
 const MAX_DEPTH: usize = 4;
 /// 最多列多少个条目（文件和子文件夹）。
 const MAX_ENTRIES: usize = 2000;
+/// 两代各容纳约两次完整扫描，避免普通跨项目切换就挤掉仍在用的识别结果。
+const CACHE_GENERATION: usize = MAX_ENTRIES * 2;
 /// 认路线 CSV 时最多读文件开头多少字节。
 const ROUTE_HEAD: usize = 256 * 1024;
 
 /// 识别结果和摘要的缓存，跨请求共用。
 #[derive(Default)]
-pub struct FolderCache(Mutex<HashMap<PathBuf, Known>>);
+pub struct FolderCache(Mutex<CacheEntries>);
+
+#[derive(Default)]
+struct CacheEntries {
+    current: HashMap<PathBuf, Known>,
+    previous: HashMap<PathBuf, Known>,
+}
+
+impl CacheEntries {
+    fn get(&mut self, path: &Path, version: FileVersion) -> Option<Known> {
+        if let Some(entry) = self.current.get(path) {
+            return (entry.version == version).then(|| entry.clone());
+        }
+        let (path, entry) = self.previous.remove_entry(path)?;
+        if entry.version != version {
+            return None;
+        }
+        let known = entry.clone();
+        self.insert(path, entry);
+        Some(known)
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: Known) {
+        if self.current.len() == CACHE_GENERATION && !self.current.contains_key(&path) {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.previous.remove(&path);
+        self.current.insert(path, entry);
+    }
+}
 
 #[derive(Clone)]
 struct Known {
-    size: u64,
-    modified: SystemTime,
+    version: FileVersion,
     recognition: Option<Recognition>,
     digest: Option<String>,
 }
@@ -43,8 +73,23 @@ struct Recognition {
     zip: bool,
 }
 
-/// 一组导入原件的路径、大小和修改时间。导入失败后同一组文件不再自动重试。
-pub type Stamp = Vec<(String, u32, String)>;
+/// 路线、BOM、几何原件和可选成品 SOP 的相对路径与扫描时的文件版本。失败后不自动重试同一版本。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Stamp(Vec<(String, FileVersion)>);
+
+impl Stamp {
+    /// 核对即将复制的句柄，不再按文件名查元数据，避免重新打开时换成另一份原件。
+    pub fn matches_file(&self, rel: &str, source: &File) -> io::Result<bool> {
+        let Some((_, expected)) = self.0.iter().find(|(name, _)| name == rel) else {
+            return Ok(false);
+        };
+        let actual = source.metadata()?;
+        Ok(
+            actual.is_file()
+                && FileVersion::from_metadata(&actual, actual.modified()?) == *expected,
+        )
+    }
+}
 
 /// 扫描结果。
 pub struct FolderScan {
@@ -69,7 +114,7 @@ pub struct ImportPlan {
     /// 几何原件是 STEP；否则是实例清单。
     pub step: bool,
     /// 文件夹里恰好一份成品 SOP 时是它，用来认版式。
-    pub sop: Option<PathBuf>,
+    pub sop: Option<PlanFile>,
     pub stamp: Stamp,
 }
 
@@ -79,41 +124,73 @@ pub struct PlanFile {
     pub path: PathBuf,
 }
 
+/// 大小和修改时间可被备份、同步工具保留。复用已经读到的元数据区分文件版本。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity_and_change: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl FileVersion {
+    fn from_metadata(meta: &fs::Metadata, modified: SystemTime) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            size: meta.len(),
+            modified,
+            #[cfg(unix)]
+            identity_and_change: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            // Stable Rust 在 Windows 没有文件 ID 与 change time；创建时间提供额外线索，不是字节凭证。
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+}
+
 struct Entry {
     rel: String,
     path: PathBuf,
-    size: u64,
-    modified: SystemTime,
+    version: FileVersion,
+}
+
+struct ScannedFile {
+    file: FolderFile,
+    version: FileVersion,
 }
 
 impl FolderCache {
-    fn get(&self, path: &Path, size: u64, modified: SystemTime) -> Known {
-        let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(path)
-            .filter(|k| k.size == size && k.modified == modified)
-            .cloned()
+    fn get(&self, path: &Path, version: FileVersion) -> Known {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path, version)
             .unwrap_or(Known {
-                size,
-                modified,
+                version,
                 recognition: None,
                 digest: None,
             })
     }
 
     fn put(&self, path: &Path, known: Known) {
-        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.insert(path.to_owned(), known);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_owned(), known);
     }
 
     /// 文件的识别结果；`want_digest` 时 ZIP 包附上摘要。文件已不在时为 `None`。
     fn known(
         &self,
         path: &Path,
-        size: u64,
-        modified: SystemTime,
+        version: FileVersion,
         want_digest: bool,
     ) -> Result<Option<(Recognition, Option<String>)>> {
-        let mut known = self.get(path, size, modified);
+        let mut known = self.get(path, version);
         let mut fresh = false;
         let recognition = match known.recognition.take() {
             Some(r) => r,
@@ -142,8 +219,8 @@ impl FolderCache {
     }
 
     /// 文件内容的摘要。
-    fn digest(&self, path: &Path, size: u64, modified: SystemTime) -> Result<String> {
-        let mut known = self.get(path, size, modified);
+    fn digest(&self, path: &Path, version: FileVersion) -> Result<String> {
+        let mut known = self.get(path, version);
         if let Some(d) = &known.digest {
             return Ok(d.clone());
         }
@@ -166,19 +243,18 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
     let want_digest = !snapshot.revisions.is_empty();
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (recognition, digest) =
-            match cache.known(&entry.path, entry.size, entry.modified, want_digest) {
-                Ok(Some(known)) => known,
-                Ok(None) => continue,
-                // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
-                Err(_) => (
-                    Recognition {
-                        roles: Vec::new(),
-                        zip: false,
-                    },
-                    None,
-                ),
-            };
+        let (recognition, digest) = match cache.known(&entry.path, entry.version, want_digest) {
+            Ok(Some(known)) => known,
+            Ok(None) => continue,
+            // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
+            Err(_) => (
+                Recognition {
+                    roles: Vec::new(),
+                    zip: false,
+                },
+                None,
+            ),
+        };
         let mut recognized = recognition.roles;
         if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
             recognized.push(FileRole::Revision);
@@ -187,14 +263,24 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             .assigned
             .iter()
             .find(|(path, _)| *path == entry.rel)
+            .filter(|(path, _)| {
+                snapshot.role_fingerprints.get(path).is_none_or(|expected| {
+                    cache
+                        .digest(&entry.path, entry.version)
+                        .is_ok_and(|actual| actual == *expected)
+                })
+            })
             .map(|(_, role)| *role);
-        files.push(FolderFile {
-            path: entry.rel,
-            size: u32::try_from(entry.size).unwrap_or(u32::MAX),
-            modified: rfc3339(entry.modified)?,
-            recognized,
-            assigned,
-            source: None,
+        files.push(ScannedFile {
+            file: FolderFile {
+                path: entry.rel,
+                size: u32::try_from(entry.version.size).unwrap_or(u32::MAX),
+                modified: rfc3339(entry.version.modified)?,
+                recognized,
+                assigned,
+                source: None,
+            },
+            version: entry.version,
         });
     }
     let outcome = if snapshot.imported {
@@ -204,8 +290,8 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             if state != Some(SourceState::Current) {
                 changed.push(rel.clone());
             }
-            if let Some(file) = files.iter_mut().find(|f| f.path == *rel) {
-                file.source = Some(state.unwrap_or(SourceState::Changed));
+            if let Some(entry) = files.iter_mut().find(|entry| entry.file.path == *rel) {
+                entry.file.source = Some(state.unwrap_or(SourceState::Changed));
             }
         }
         ScanOutcome::Settled(FolderImport::Imported { changed })
@@ -221,7 +307,7 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
         }
     };
     Ok(FolderScan {
-        files,
+        files: files.into_iter().map(|entry| entry.file).collect(),
         truncated,
         missing,
         outcome,
@@ -253,6 +339,14 @@ pub fn require_listed(root: &Path, rel: &str) -> Result<()> {
     } else {
         Err(StoreError::NotFound(format!("项目文件夹里的 {rel}")))
     }
+}
+
+/// 只有扫描中实际存在的路径才可指认；将用途绑定到当前文件的字节内容。
+pub fn listed_file_sha256(root: &Path, rel: &str) -> Result<String> {
+    require_listed(root, rel)?;
+    digest(&root.join(rel)).map_err(|_| {
+        StoreError::Invalid(format!("读不到项目文件夹里的「{rel}」，请确认文件保存完成"))
+    })
 }
 
 /// 广度优先列出文件，浅层的先列，超出层数或条目数时停下并标出没列全。
@@ -317,8 +411,7 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
                 out.push(Entry {
                     rel: child,
                     path: entry.path(),
-                    size: meta.len(),
-                    modified,
+                    version: FileVersion::from_metadata(&meta, modified),
                 });
             }
         }
@@ -410,7 +503,7 @@ fn source_state(
         return Ok(Some(SourceState::Changed));
     }
     let modified = meta.modified().map_err(io_at(&path))?;
-    let same = cache.digest(&path, meta.len(), modified)? == stored.sha256;
+    let same = cache.digest(&path, FileVersion::from_metadata(&meta, modified))? == stored.sha256;
     Ok(Some(if same {
         SourceState::Current
     } else {
@@ -420,10 +513,11 @@ fn source_state(
 
 /// 按「指认优先、否则识别」数每种用处的文件。路线、BOM 各恰好一份，STEP 和实例清单合起来
 /// 恰好一份，且没有认不准的文件时就绪。
-fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
+fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
     let mut ambiguous = Vec::new();
-    let mut by_role: BTreeMap<FileRole, Vec<&FolderFile>> = BTreeMap::new();
-    for file in files {
+    let mut by_role: BTreeMap<FileRole, Vec<&ScannedFile>> = BTreeMap::new();
+    for entry in files {
+        let file = &entry.file;
         let role = match (file.assigned, file.recognized.as_slice()) {
             (Some(role), _) => role,
             (None, [role]) => *role,
@@ -433,7 +527,7 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
                 continue;
             }
         };
-        by_role.entry(role).or_default().push(file);
+        by_role.entry(role).or_default().push(entry);
     }
     let of = |role: FileRole| by_role.get(&role).map_or(&[][..], Vec::as_slice);
     let mut missing = Vec::new();
@@ -457,7 +551,10 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
             }
         }
     }
-    let sops = of(FileRole::FinishedSop);
+    let sop = match of(FileRole::FinishedSop) {
+        [file] => Some(*file),
+        _ => None,
+    };
     match (
         of(FileRole::Route).first(),
         of(FileRole::Bom).first(),
@@ -466,20 +563,23 @@ fn plan(root: &Path, files: &[FolderFile]) -> ScanOutcome {
         (Some(route), Some(bom), Some(geometry))
             if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty() =>
         {
-            let file = |f: &FolderFile| PlanFile {
-                rel: f.path.clone(),
-                path: root.join(&f.path),
+            let file = |entry: &ScannedFile| PlanFile {
+                rel: entry.file.path.clone(),
+                path: root.join(&entry.file.path),
             };
             ScanOutcome::Ready(ImportPlan {
                 route: file(route),
                 bom: file(bom),
                 geometry: file(geometry),
                 step: !steps.is_empty(),
-                sop: (sops.len() == 1).then(|| root.join(&sops[0].path)),
-                stamp: [route, bom, geometry]
-                    .iter()
-                    .map(|f| (f.path.clone(), f.size, f.modified.clone()))
-                    .collect(),
+                sop: sop.map(file),
+                stamp: Stamp(
+                    [*route, *bom, *geometry]
+                        .into_iter()
+                        .chain(sop)
+                        .map(|entry| (entry.file.path.clone(), entry.version))
+                        .collect(),
+                ),
             })
         }
         _ => ScanOutcome::Settled(FolderImport::Waiting {
@@ -494,4 +594,59 @@ fn rfc3339(at: SystemTime) -> Result<String> {
     OffsetDateTime::from(at)
         .format(&Rfc3339)
         .map_err(|e| StoreError::Invalid(format!("时间格式化失败：{e}")))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn normal_folder_renames_do_not_unboundedly_grow_recognition_cache()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut store = Store::open(dir.path().join("data"))?;
+        let folder = dir.path().join("project");
+        let project = store.open_folder(folder.to_str().ok_or("non-UTF-8 fixture")?)?;
+        let route = folder.join("route.csv");
+        fs::write(&route, "工序路线表\n工序号,工序名称\nA01,装配支架\n")?;
+        let mut working = folder.join("notes-0");
+        fs::create_dir(&working)?;
+        let per_folder = MAX_ENTRIES / 2;
+        for file in 0..per_folder {
+            fs::write(working.join(format!("note-{file}.txt")), "工程变更说明\n")?;
+        }
+
+        let snapshot = store.folder_snapshot(&project.id)?;
+        let cache = FolderCache::default();
+        let route_meta = fs::metadata(&route)?;
+        let route_version = FileVersion::from_metadata(&route_meta, route_meta.modified()?);
+        let expected_digest = cache.digest(&route, route_version)?;
+        for revision in 1..=10 {
+            let next = folder.join(format!("notes-{revision}"));
+            fs::rename(&working, &next)?;
+            working = next;
+            let scan = scan_folder(&snapshot, &cache)?;
+            assert!(!scan.truncated);
+            assert_eq!(scan.files.len(), per_folder + 1);
+            assert_eq!(
+                scan.files
+                    .iter()
+                    .find(|file| file.path == "route.csv")
+                    .map(|file| file.recognized.as_slice()),
+                Some([FileRole::Route].as_slice())
+            );
+        }
+        let hot = cache.get(&route, route_version);
+        assert_eq!(hot.digest.as_deref(), Some(expected_digest.as_str()));
+        assert!(hot.recognition.is_some());
+        let entries = cache.0.lock().map_err(|_| "cache lock poisoned")?;
+        let total = entries.current.len() + entries.previous.len();
+        assert!(
+            total <= MAX_ENTRIES * 4,
+            "{total} cached paths even though each scan saw only {}",
+            per_folder + 1
+        );
+        Ok(())
+    }
 }

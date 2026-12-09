@@ -26,8 +26,16 @@ import type { ViewOrder } from "../model/ViewOrder";
 import type { WorkbookRecognition } from "../model/WorkbookRecognition";
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
+  }
+}
+
+export class ReviewReadError extends Error {
+  readonly status?: number;
+  constructor(error: unknown) {
+    super(errorText(error));
+    this.status = error instanceof ApiError ? error.status : undefined;
   }
 }
 
@@ -41,7 +49,8 @@ async function fetchOk(path: string, init?: RequestInit): Promise<Response> {
   }
   if (!response.ok) {
     const problem: ErrorBody | null = await response.json().catch(() => null);
-    throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status);
+    throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status,
+      typeof problem?.code === "string" ? problem.code : undefined);
   }
   return response;
 }
@@ -78,7 +87,10 @@ export async function loadProject(projectId: string, signal?: AbortSignal) {
   const [project, pages, review, ingest, render, comments] = await Promise.all([
     request<Project>(path, { signal }),
     request<Page[]>(`${path}/pages`, { signal }),
-    request<ReviewState>(`${path}/review`, { signal }),
+    request<ReviewState>(`${path}/review`, { signal }).catch((error: unknown) => {
+      if (signal?.aborted) throw error;
+      throw new ReviewReadError(error);
+    }),
     request<IngestRecord>(`${path}/ingest`, { signal }).catch(absentOn404<IngestRecord>),
     request<RenderStatus>(`/render?${scope}`, { signal }),
     request<Comment[]>(`${path}/comments`, { signal }),

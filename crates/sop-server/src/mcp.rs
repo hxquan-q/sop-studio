@@ -32,7 +32,7 @@ use sop_model::{
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
-    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation, place_files,
+    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation,
 };
 
 use sop_writer::template::PANEL_PREFIX;
@@ -1232,13 +1232,28 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
         Ok(project)
     })
     .await?;
-    if !incoming.is_empty() {
+    finish_folder_open(state, ctx, project, incoming).await
+}
+
+async fn finish_folder_open(
+    state: &AppState,
+    ctx: &Ctx,
+    project: sop_model::Project,
+    incoming: Vec<Incoming>,
+) -> ApiResult<Output> {
+    let folder = if incoming.is_empty() {
+        folders::folder_state(state, &project.id, Trigger::Auto).await?
+    } else {
         let folder = PathBuf::from(project.folder.clone().unwrap_or_default());
-        tokio::task::spawn_blocking(move || place_files(&folder, &incoming, false))
-            .await
-            .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    }
-    let folder = folders::folder_state(state, &project.id, Trigger::Auto).await?;
+        let expected = folder.clone();
+        let staged =
+            tokio::task::spawn_blocking(move || StagedFolderAttachments::copy(expected, incoming))
+                .await
+                .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+        let (open, id) = (ctx.clone(), project.id.clone());
+        with_store(state, move |store| staged.publish(store, &open, &id)).await?;
+        folders::folder_state_after_files(state, &project.id, &folder).await?
+    };
     let mut out = folder_json(&folder, 0)?;
     out["project"] = json!({
         "id": project.id,
@@ -1313,6 +1328,48 @@ fn names_path(text: &str, path: &str) -> bool {
             quoted || (!before.is_some_and(path_char) && after.trim().is_empty())
         })
     })
+}
+
+struct StagedFolderAttachments {
+    folder: PathBuf,
+    _scratch: tempfile::TempDir,
+    files: Vec<Incoming>,
+}
+
+impl StagedFolderAttachments {
+    /// 锁外复制。暂存放在目的文件夹所在磁盘，提交时能直接移过去，不消耗对话里的原附件。
+    fn copy(folder: PathBuf, mut files: Vec<Incoming>) -> sop_store::Result<Self> {
+        let scratch = tempfile::Builder::new()
+            .prefix(".attachment-")
+            .tempdir_in(&folder)
+            .map_err(|source| StoreError::Io {
+                path: "项目附件暂存目录".into(),
+                source,
+            })?;
+        for (index, file) in files.iter_mut().enumerate() {
+            let dest = scratch.path().join(index.to_string());
+            std::fs::copy(&file.path, &dest).map_err(|source| StoreError::Io {
+                path: file.rel.clone(),
+                source,
+            })?;
+            file.path = dest;
+        }
+        Ok(Self {
+            folder,
+            _scratch: scratch,
+            files,
+        })
+    }
+
+    fn publish(self, store: &Store, open: &Ctx, id: &str) -> sop_store::Result<()> {
+        open.still_open(store)?;
+        if store.conversation(&open.cid)?.project_id.as_deref() != Some(id) {
+            return Err(StoreError::Conflict(
+                "对话不再归到这个项目，附件没有放入项目".into(),
+            ));
+        }
+        folders::place_staged_files(store, id, &self.folder, &self.files)
+    }
 }
 
 async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
@@ -2085,10 +2142,19 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     items.push(json!({"kind": "change", "change": change}));
                 }
             }
+            let current = store.current_revision(pid);
+            let archive_warning = match &current {
+                Err(
+                    error @ (StoreError::RevisionMismatch(_)
+                    | StoreError::RevisionUnavailable { .. }),
+                ) => Some(error.to_string()),
+                _ => None,
+            };
             Ok(Output::json(json!({
                 "revision": latest.number,
                 "origin": latest.origin,
-                "current": store.current_revision(pid).ok().flatten().is_some(),
+                "current": current.is_ok_and(|revision| revision.is_some()),
+                "archiveWarning": archive_warning,
                 "workbookFreshness": review.workbook_freshness.as_deref().unwrap_or_default().iter()
                     .find(|entry| entry.revision == latest.number).map(|entry| entry.state)
                     .unwrap_or(sop_model::WorkbookFreshness::Unknown),
@@ -2459,6 +2525,109 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn folder_open_attachments_follow_the_checked_project_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use sop_model::{ModelRef, UserMessage};
+        use std::fs;
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new()?;
+        let old = dir.path().join("original");
+        let current = dir.path().join("current");
+        let attachment = dir.path().join("uploaded.txt");
+        let name = "fixture.txt";
+        fs::write(&attachment, b"engineer's ordinary attachment")?;
+        fs::create_dir(&current)?;
+
+        let mut store = Store::open(dir.path().join("data"))?;
+        let pending_project = store.open_folder(old.to_str().ok_or("non-UTF-8 fixture")?)?;
+        let model = ModelRef {
+            provider_id: "local".into(),
+            model: "fixture".into(),
+        };
+        let conversation = store.create_conversation(
+            "合成附件",
+            Some(&pending_project.id),
+            ChatMode::Dispatch,
+            model.clone(),
+        )?;
+        let state = AppState::new(store, None, None)?;
+        let setup = state.clone();
+        let pending = with_store(&setup, move |store| {
+            store.start_turn(
+                &conversation.id,
+                UserMessage {
+                    text: "把资料放进项目目录".into(),
+                    mentions: Vec::new(),
+                    focus: None,
+                    attachments: Vec::new(),
+                },
+                ChatMode::Dispatch,
+                model,
+            )?;
+            Ctx::resolve(store, &conversation.id, SeatRole::Main)
+        })
+        .await
+        .map_err(|e| e.message)?;
+
+        let files = || {
+            vec![Incoming {
+                rel: name.into(),
+                path: attachment.clone(),
+            }]
+        };
+        let staged = StagedFolderAttachments::copy(old.clone(), files())?;
+        let scratch = staged._scratch.path().to_owned();
+        // Pause the MCP operation after copying its attachment into private staging. An ordinary engineer PATCH in
+        // another window rebinds the same project before the prepared copy can run.
+        let patch = Request::patch(format!("/api/projects/{}", pending_project.id))
+            .header(header::HOST, "127.0.0.1:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": current}))?))?;
+        let changed = state.router().oneshot(patch).await?;
+        assert_eq!(changed.status(), StatusCode::OK);
+
+        let publish_context = pending.clone();
+        let id = pending_project.id.clone();
+        let publish_id = id.clone();
+        let stale_publish = with_store(&state, move |store| {
+            staged.publish(store, &publish_context, &publish_id)
+        })
+        .await;
+        assert_eq!(
+            stale_publish.err().map(|error| error.status),
+            Some(StatusCode::CONFLICT)
+        );
+        assert!(!scratch.exists(), "staging files were not cleaned up");
+        let outcome = finish_folder_open(&state, &pending, pending_project, files()).await;
+        assert!(
+            !old.join(name).exists(),
+            "MCP deposited in the previous directory"
+        );
+        assert!(
+            !current.join(name).exists(),
+            "request must not silently change destination"
+        );
+        assert_eq!(
+            outcome.err().map(|error| error.status),
+            Some(StatusCode::CONFLICT)
+        );
+
+        let project = with_store(&state, move |store| store.project(&id))
+            .await
+            .map_err(|e| e.message)?;
+        let result = finish_folder_open(&state, &pending, project, files())
+            .await
+            .map_err(|e| e.message)?;
+        let reported: Value = serde_json::from_str(&result.text)?;
+        assert_eq!(reported["folder"], json!(current));
+        assert_eq!(fs::read(current.join(name))?, fs::read(attachment)?);
+        Ok(())
+    }
 
     #[test]
     fn folder_paths_come_only_from_what_the_engineer_wrote_or_chose() {

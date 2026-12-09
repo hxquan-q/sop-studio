@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::{Result, StoreError};
 
-const VERSION: &str = "6";
+const VERSION: &str = "7";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -167,6 +167,15 @@ ALTER TABLE projects ADD COLUMN folder TEXT;
 CREATE UNIQUE INDEX projects_folder ON projects (folder);
 ";
 
+/// v7 的新指认跟随内容。没有摘要的老指认只在它升级时的文件夹继续有效。
+const ROLE_EVIDENCE: &str = "
+ALTER TABLE folder_roles ADD COLUMN file_sha256 TEXT;
+ALTER TABLE folder_roles ADD COLUMN bound_folder TEXT;
+UPDATE folder_roles SET bound_folder = (
+    SELECT projects.folder FROM projects WHERE projects.id = folder_roles.project_id
+);
+";
+
 /// 建表并核对库版本。
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
@@ -179,10 +188,11 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     // v2 加导入归属停用标记；v3 曾加逐页问答表 agent_turns；v4 新增对话各表并给页面加版本；
     // v5 删去 agent_turns；v6 加项目文件夹和指认的文件用处。新增的表已由上面的建表语句补齐，
     // 这里只补旧表的列、删旧表。
-    let (needs_ingest_column, needs_page_version) = match found.as_deref() {
-        None | Some("1") => (true, true),
-        Some("2") | Some("3") => (false, true),
-        Some("4") | Some("5") => (false, false),
+    let (needs_ingest_column, needs_page_version, needs_project_folder) = match found.as_deref() {
+        None | Some("1") => (true, true, true),
+        Some("2") | Some("3") => (false, true, true),
+        Some("4") | Some("5") => (false, false, true),
+        Some("6") => (false, false, false),
         Some(VERSION) => return Ok(()),
         Some(other) => {
             return Err(StoreError::Invalid(format!(
@@ -199,7 +209,10 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     if needs_page_version {
         tx.execute_batch(PAGE_VERSION)?;
     }
-    tx.execute_batch(PROJECT_FOLDER)?;
+    if needs_project_folder {
+        tx.execute_batch(PROJECT_FOLDER)?;
+    }
+    tx.execute_batch(ROLE_EVIDENCE)?;
     tx.execute_batch("DROP TABLE IF EXISTS agent_turns;")?;
     set_version(&tx)?;
     tx.commit()?;

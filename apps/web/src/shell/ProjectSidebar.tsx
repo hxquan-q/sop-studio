@@ -1,3 +1,4 @@
+import { importWasCancelled } from "@/lib/folder";
 import { ChevronDown, FileSpreadsheet, FolderOpen, Settings } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -8,6 +9,7 @@ import {
 } from "@/components/ui/sidebar";
 import { cn } from "@/lib/utils";
 import { defaultModel, type SettingsState } from "../chat/useChatSettings";
+import { waitingSourceStatus } from "../lib/folder";
 import { originLabel, stateLabels, type StateKind } from "../lib/labels";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
@@ -43,29 +45,37 @@ function NavigationGroup({ title, count, children }: { title: string; count: num
   );
 }
 
-function SourceFlag({ folder }: { folder?: FolderState }) {
+function SourceFlag({ folder, statusUnknown }: { folder?: FolderState; statusUnknown?: boolean }) {
+  if (statusUnknown) return <Badge variant="outline" className="bg-warning-soft text-warning">状态未核验</Badge>;
   if (!folder) return null;
   if (folder.missing) return <Badge variant="outline" className="bg-warning-soft text-warning">待定位</Badge>;
+  if (folder.truncated) return <Badge variant="outline" className="bg-warning-soft text-warning">扫描未列全</Badge>;
   switch (folder.import.kind) {
-    case "waiting":
-      return <Badge variant="outline" className="bg-warning-soft text-warning">
-        {folder.import.missing.length ? `缺 ${folder.import.missing.length} 项` : "待导入"}
-      </Badge>;
+    case "waiting": {
+      const status = waitingSourceStatus(folder.import);
+      const warning = folder.truncated || status !== "pending";
+      const label = folder.truncated ? "扫描未列全" : status === "review" ? "待核对"
+        : status === "missing" ? `缺 ${folder.import.missing.length} 项` : "尚未导入";
+      return <Badge variant="outline" className={warning ? "bg-warning-soft text-warning" : "text-muted-foreground"}>{label}</Badge>;
+    }
     case "running":
       return <Badge variant="outline" className="bg-primary-soft text-primary">导入中</Badge>;
     case "failed":
-      return <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
+      return importWasCancelled(folder.import)
+        ? <Badge variant="outline" className="bg-muted text-muted-foreground">已取消</Badge>
+        : <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
     case "imported":
       return folder.import.changed.length ? <Badge variant="outline" className="bg-warning-soft text-warning">有改动</Badge> : null;
   }
 }
 
 export function ProjectSidebar({
-  project, folder, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
+  project, folder, folderStatusUnknown, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
   revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings,
 }: {
   project?: Project;
   folder?: FolderState;
+  folderStatusUnknown?: boolean;
   onOpenFolder: () => void;
   onSources: () => void;
   sourcesActive: boolean;
@@ -106,7 +116,7 @@ export function ProjectSidebar({
                     onClick={() => choose(onSources)}>
                     <FolderOpen className="text-muted-foreground" />
                     <span className="flex-1">项目资料</span>
-                    <SourceFlag folder={folder} />
+                    <SourceFlag folder={folder} statusUnknown={folderStatusUnknown} />
                   </SidebarMenuButton>
                 ) : (
                   <SidebarMenuButton onClick={() => choose(onOpenFolder)}>

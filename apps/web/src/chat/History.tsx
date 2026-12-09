@@ -58,24 +58,29 @@ export function History({ groups, error, current, onOpen, onDelete }: {
             <section key={group.id} className="py-1">
               <h3 className="truncate px-2 py-1 text-xs font-medium text-muted-foreground">{group.name}</h3>
               <ul>
-                {group.items.map((c) => (
-                  <li key={c.id} className="group/row relative">
-                    <button type="button" aria-current={c.id === current ? "true" : undefined}
-                      onClick={() => {
-                        onOpen(c.id);
-                        setOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-8 text-left text-sm outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=true]:bg-primary-soft aria-[current=true]:text-primary">
-                      <span className="min-w-0 flex-1 truncate">{c.title}</span>
-                      <span className="shrink-0 text-xs text-muted-foreground group-hover/row:invisible">{relativeTime(c.updatedAt)}</span>
-                    </button>
-                    <Button size="icon-xs" variant="ghost" aria-label={`删除对话 ${c.title}`}
-                      className="absolute top-1/2 right-1 -translate-y-1/2 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
-                      onClick={() => onDelete(c.id)}>
-                      <Trash2 />
-                    </Button>
-                  </li>
-                ))}
+                {group.items.map((c) => {
+                  const isCurrent = c.id === current;
+                  return (
+                    <li key={c.id} className="group/row relative">
+                      <button type="button" aria-current={isCurrent ? "true" : undefined}
+                        onClick={() => {
+                          if (!isCurrent) onOpen(c.id);
+                          setOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-8 text-left text-sm outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=true]:bg-primary-soft aria-[current=true]:text-primary">
+                        <span className="min-w-0 flex-1 truncate">{c.title}</span>
+                        {isCurrent
+                          ? <span className="shrink-0 whitespace-nowrap text-xs font-medium">当前对话</span>
+                          : <span className="shrink-0 text-xs text-muted-foreground group-hover/row:invisible">{relativeTime(c.updatedAt)}</span>}
+                      </button>
+                      <Button size="icon-xs" variant="ghost" aria-label={`删除对话 ${c.title}`}
+                        className="absolute top-1/2 right-1 -translate-y-1/2 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+                        onClick={() => onDelete(c.id)}>
+                        <Trash2 />
+                      </Button>
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           ))}

@@ -1,4 +1,4 @@
-import { ArrowRight, EyeOff, Search } from "lucide-react";
+import { ArrowRight, EyeOff, FolderOpen, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -136,8 +136,19 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   const activeRoute = project.route.length > 0;
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
-      <WorkbenchPageHeader title={project.name}
-        meta={<span className="wrap-anywhere">{[project.model, project.revision, project.folder].filter(Boolean).join(" · ")}</span>}
+      <WorkbenchPageHeader title={project.name} className="[&_h1]:text-lg/7"
+        meta={<dl className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+          {project.model && <div className="flex min-w-0 flex-wrap gap-x-1.5">
+            <dt>型号</dt><dd className="font-mono text-foreground wrap-anywhere">{project.model}</dd>
+          </div>}
+          {project.revision && <div className="flex min-w-0 flex-wrap gap-x-1.5">
+            <dt>版本</dt><dd className="font-mono text-foreground wrap-anywhere">{project.revision}</dd>
+          </div>}
+          {project.folder && <div className="flex min-w-0 items-baseline gap-1.5 max-sm:basis-full">
+            <dt className="flex shrink-0 items-center gap-1"><FolderOpen aria-hidden="true" className="size-3.5" />目录</dt>
+            <dd className="min-w-0 wrap-anywhere">{project.folder}</dd>
+          </div>}
+        </dl>}
         actions={activeRoute && <Button asChild size="sm">
           <a href={routeHref({ page: "operation" })}>进入工序 <ArrowRight data-icon="inline-end" /></a>
         </Button>} />
@@ -209,7 +220,8 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           {rows.length === 0 && <WorkbenchState kind="empty" title="没有匹配的工序" actions={<Button size="sm" variant="outline"
             onClick={() => { setQuery(""); setFilter(null); }}>清除筛选</Button>} />}
           </> : (
-            <WorkbenchState kind="empty" title="暂无工序" />
+            <WorkbenchState kind="empty" title="暂无工序"
+              description="导入工艺路线后，工序会在这里显示。" />
           )}
         </TabsContent>
         <TabsContent value="book" className="overflow-hidden rounded-lg border bg-card">
