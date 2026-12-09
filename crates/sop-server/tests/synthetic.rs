@@ -758,6 +758,111 @@ async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> T
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum UploadEnd {
+    Complete,
+    Rebind,
+    Disconnect,
+}
+
+async fn streaming_upload(ending: UploadEnd) -> TestResult {
+    use axum::body::Bytes;
+    use futures_util::{StreamExt, stream};
+    use tokio::sync::oneshot;
+
+    let (dir, app) = app()?;
+    let old = dir.path().join("初始文件夹");
+    let new = dir.path().join("更换后文件夹");
+    fs::create_dir_all(&new)?;
+    let opened = send(&app, post_json("/api/folders/open", &json!({"path": old}))?)
+        .await?
+        .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{id}");
+    let (reached_send, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let prefix = stream::once(async {
+        Ok::<_, std::io::Error>(Bytes::from_static(b"--stage-test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"route.csv\"\r\n\r\n"))
+    });
+    let suffix = stream::once(async move {
+        let _ = reached_send.send(());
+        match wait.await {
+            Ok(true) => Ok(Bytes::from_static(b"import content\r\n--stage-test--\r\n")),
+            _ => Err(std::io::Error::other("simulated interrupted upload")),
+        }
+    });
+    let request = Request::post(format!("{project}/folder/files"))
+        .header(header::HOST, "localhost:5180")
+        .header(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=stage-test",
+        )
+        .body(Body::from_stream(prefix.chain(suffix)))?;
+    let upload_app = app.clone();
+    let pending =
+        tokio::spawn(async move { send(&upload_app, request).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(5), reached).await??;
+    if matches!(ending, UploadEnd::Rebind) {
+        let patch = Request::patch(project.as_str())
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": new}))?))?;
+        let rebound = tokio::time::timeout(Duration::from_secs(5), send(&app, patch)).await??;
+        assert_eq!(rebound.status, StatusCode::OK, "{:?}", rebound.json());
+    }
+    release
+        .send(!matches!(ending, UploadEnd::Disconnect))
+        .map_err(|_| "上传太早结束")?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+    match ending {
+        UploadEnd::Complete => {
+            assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+            assert_eq!(fs::read(old.join("route.csv"))?, b"import content");
+            assert!(
+                reply.json()?["files"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|file| file["path"] == "route.csv"))
+            );
+        }
+        UploadEnd::Rebind => {
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.json());
+            let error = reply.json()?["error"]
+                .as_str()
+                .ok_or("缺少冲突原因")?
+                .to_owned();
+            assert!(error.contains("项目文件夹已更换"), "{error}");
+            assert!(!error.contains(old.to_string_lossy().as_ref()), "{error}");
+            assert!(!old.join("route.csv").exists());
+        }
+        UploadEnd::Disconnect => {
+            assert!(!reply.status.is_success(), "断开的请求不能报告已上传");
+            assert!(!old.join("route.csv").exists());
+        }
+    }
+    assert!(!new.join("route.csv").exists());
+    assert!(
+        !fs::read_dir(old)?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".upload-"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_upload_rejects_rebind_during_request_body() -> TestResult {
+    streaming_upload(UploadEnd::Rebind).await
+}
+
+#[tokio::test]
+async fn folder_upload_without_rebind_moves_files_to_project_folder() -> TestResult {
+    streaming_upload(UploadEnd::Complete).await
+}
+
+#[tokio::test]
+async fn folder_upload_abandoned_during_request_body_discards_staging() -> TestResult {
+    streaming_upload(UploadEnd::Disconnect).await
+}
+
 #[tokio::test]
 async fn folder_project_imports_once_its_files_are_in() -> TestResult {
     let (dir, app) = app()?;

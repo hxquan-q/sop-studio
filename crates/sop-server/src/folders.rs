@@ -2,6 +2,7 @@
 //! 改项目信息。读文件夹状态时，没导入的项目资料齐了、又没有进行中的导入，就排上导入；
 //! 同一组原件导入失败后不再自动重试。
 
+use std::path::Path as FsPath;
 use std::sync::{Arc, PoisonError};
 
 use axum::Json;
@@ -11,7 +12,9 @@ use sop_ingest::ProjectMeta;
 use sop_model::{
     Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
 };
-use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan_folder};
+use sop_store::{
+    FolderScan, ImportPlan, Incoming, ScanOutcome, Store, StoreError, place_files, scan_folder,
+};
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
@@ -156,14 +159,41 @@ pub(crate) async fn upload(
             path,
         })
         .collect();
-    tokio::task::spawn_blocking(move || {
-        let placed = place_files(&folder, &incoming, true);
-        drop(staging);
-        placed
+    let pid = id.clone();
+    let expected = folder.clone();
+    // 请求体已经收完。目标校验和放置用同一把存储锁，期间另一窗口不能重绑。
+    with_store(&state, move |store| {
+        let _staging = staging;
+        place_staged_files(store, &pid, &folder, &incoming)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
-    folder_state(&state, &id, Trigger::Auto).await.map(Json)
+    .await?;
+    folder_state_after_files(&state, &id, &expected)
+        .await
+        .map(Json)
+}
+
+/// 持存储锁核对目标并放置已暂存的文件。上传和会话附件共用，期间不能从另一个窗口重绑项目。
+pub(crate) fn place_staged_files(
+    store: &Store,
+    id: &str,
+    folder: &FsPath,
+    incoming: &[Incoming],
+) -> sop_store::Result<()> {
+    if store.project_folder(id)? != folder {
+        return Err(StoreError::Conflict(
+            "项目文件夹已更换，请核对当前目录后重试".into(),
+        ));
+    }
+    place_files(folder, incoming, true)
+}
+
+/// 只在放置附件的同一个目录报告结果并尝试导入。
+pub(crate) async fn folder_state_after_files(
+    state: &AppState,
+    id: &str,
+    folder: &FsPath,
+) -> ApiResult<FolderState> {
+    folder_state_in(state, id, Trigger::Auto, Some(folder)).await
 }
 
 /// 项目文件夹的现状，按 `trigger` 排上导入。
@@ -172,11 +202,26 @@ pub(crate) async fn folder_state(
     id: &str,
     trigger: Trigger,
 ) -> ApiResult<FolderState> {
+    folder_state_in(state, id, trigger, None).await
+}
+
+async fn folder_state_in(
+    state: &AppState,
+    id: &str,
+    trigger: Trigger,
+    placed_in: Option<&FsPath>,
+) -> ApiResult<FolderState> {
     let explicit = trigger == Trigger::Explicit;
     // 导入可能恰好在取快照和排作业之间完成，这时重读一次。
     for _ in 0..2 {
         let pid = id.to_owned();
         let snapshot = with_store(state, move |s| s.folder_snapshot(&pid)).await?;
+        if placed_in.is_some_and(|folder| folder != snapshot.folder.as_path()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "文件已保存在原目录，之后项目文件夹已更换；请先核对两处文件夹",
+            ));
+        }
         let project = snapshot.project.clone();
         let selection = SourceSelection::from_snapshot(&snapshot);
         let cache = Arc::clone(&state.folders);
