@@ -132,6 +132,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   }, [refresh, refreshCatalog]);
   const folder = useFolder(projectId, loaded?.folder, onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
+  const infoInvoker = useRef<HTMLButtonElement | null>(null);
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [workbookError, setWorkbookError] = useState("");
@@ -205,7 +206,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           onSelectProject: (id) => selectProject(id, id !== projectId),
           onProjectSwitcherMount,
           onOpenFolder,
-          onEditProject: loaded && (() => setDialog("info")),
+          onEditProject: loaded && ((invoker) => {
+            infoInvoker.current = invoker;
+            setDialog("info");
+          }),
           onOpenProject: openProject,
         }}
       >
@@ -294,7 +298,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
               refreshCatalog();
               if (updated.folder === loaded.folder) folder.reload();
             }} />
-          {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
+          {dialog === "info" && <ProjectInfoDialog project={loaded} open returnFocusTo={infoInvoker.current}
+            onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {
               refresh();
               refreshCatalog();

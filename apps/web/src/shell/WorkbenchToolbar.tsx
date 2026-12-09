@@ -27,15 +27,17 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
   onSelect: (id: string) => void;
   onMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
 }) {
   const trigger = useCallback((button: HTMLButtonElement | null) => {
     if (button) onMount?.(project.id, button);
   }, [onMount, project.id]);
   const version = [project.model, project.revision].filter(Boolean).join(" · ");
+  const infoTrigger = useRef<HTMLButtonElement>(null);
+  const handingOffFocus = useRef(false);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
+      <DropdownMenuTrigger asChild ref={infoTrigger}>
         <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5">
           <FolderKanban data-icon="inline-start" className="text-muted-foreground" />
           <span className="min-w-0 truncate">{project.name}</span>
@@ -43,7 +45,12 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
           <ChevronsUpDown data-icon="inline-end" className="text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60">
+      <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60" onCloseAutoFocus={(event) => {
+        if (!handingOffFocus.current) return;
+        handingOffFocus.current = false;
+        // The modal is taking focus; do not let the closing menu move it back outside the modal.
+        event.preventDefault();
+      }}>
         <DropdownMenuLabel>项目</DropdownMenuLabel>
         <DropdownMenuGroup>
           {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => onSelect(item.id)}>
@@ -54,7 +61,11 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          {onEditProject && <DropdownMenuItem onSelect={onEditProject}><PencilLine />项目信息</DropdownMenuItem>}
+          {onEditProject && <DropdownMenuItem onSelect={() => {
+            if (!infoTrigger.current) return;
+            handingOffFocus.current = true;
+            onEditProject(infoTrigger.current);
+          }}><PencilLine />项目信息</DropdownMenuItem>}
           <DropdownMenuItem onSelect={onOpenFolder}><FolderOpen />打开文件夹</DropdownMenuItem>
         </DropdownMenuGroup>
       </DropdownMenuContent>
@@ -77,7 +88,7 @@ export function WorkbenchToolbar({ project, projects, revisions, mode, compact, 
   onSelectProject: (id: string) => void;
   onProjectSwitcherMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
 }) {
   const { open, isMobile, openMobile } = useSidebar();
   const navButton = useRef<HTMLButtonElement>(null);

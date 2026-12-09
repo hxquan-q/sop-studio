@@ -31,7 +31,7 @@ export type WorkbenchProject = {
   onSelectProject?: (projectId: string) => void;
   onProjectSwitcherMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
-  onEditProject?: () => void;
+  onEditProject?: (invoker: HTMLButtonElement) => void;
   onOpenProject: (projectId: string) => void;
 };
 

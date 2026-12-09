@@ -173,13 +173,13 @@ export function SourceInventory({ state, folder, locked, feedback, queue }: {
   return (
     <>
       {feedback(reviewFiles)}
-      <ul aria-label="所需原件" className="grid min-w-0 divide-y border-t @min-[46rem]/canvas:grid-cols-3 @min-[46rem]/canvas:divide-x @min-[46rem]/canvas:divide-y-0">
+      <ul aria-label="所需原件" className="grid min-w-0 gap-px border-t bg-border @min-[46rem]/canvas:grid-cols-3">
         {requiredSources.map((group, index) => {
           const { label, roles } = group;
           const entry = sourceStatus(state, roles);
           const [text, tone] = SOURCE_STATUS[entry.status];
           const Icon = SOURCE_ICONS[index] ?? File;
-          return <li key={label} className="flex min-w-0 flex-col gap-1.5 px-4 py-3">
+          return <li key={label} className="flex min-w-0 flex-col gap-1.5 [background-color:color-mix(in_srgb,var(--muted)_25%,var(--card))] px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
               <span className="mr-auto text-sm font-semibold">{label}</span><WorkbenchStatus tone={folder.error ? "neutral" : tone}>{folder.error ? `上次：${text}` : text}</WorkbenchStatus>
