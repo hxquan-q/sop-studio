@@ -1,5 +1,5 @@
 import { Download, Image as ImageIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
@@ -35,7 +35,55 @@ export function panelPreviews(ws: Workspace | undefined, conversationProject: st
 function PanelPreviewContent({ url, label, panelId }: { url: string; label: string; panelId: string }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
-  const filename = /^[a-z0-9_-]{1,64}$/i.test(panelId) ? `${panelId}.png` : true;
+  const filename = /^[a-z0-9_-]{1,64}$/i.test(panelId) ? panelId + ".png" : undefined;
+  const [downloading, setDownloading] = useState(false);
+  const [downloadFailed, setDownloadFailed] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function download(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (active.current) return;
+    const request = new AbortController();
+    active.current = request;
+    setDownloading(true);
+    setDownloadFailed(false);
+    try {
+      const response = await fetch(url, { signal: request.signal, cache: "no-store" });
+      if (request.signal.aborted) return;
+      const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+      if (!response.ok || type !== "image/png") {
+        setDownloadFailed(true);
+        return;
+      }
+      const bytes = await response.blob();
+      if (request.signal.aborted) return;
+      if (!bytes.size) {
+        setDownloadFailed(true);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(bytes);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename ?? url.slice(url.lastIndexOf("/") + 1);
+      anchor.hidden = true;
+      document.body.appendChild(anchor);
+      try {
+        anchor.click();
+      } finally {
+        anchor.remove();
+        // Let the browser take ownership before revoking the temporary URL.
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+    } catch {
+      if (!request.signal.aborted) setDownloadFailed(true);
+    } finally {
+      active.current = null;
+      if (!request.signal.aborted) setDownloading(false);
+    }
+  }
+
   return (
     <>
       <div className="grid min-h-28 place-items-center overflow-hidden rounded-lg border bg-muted/30">
@@ -47,10 +95,16 @@ function PanelPreviewContent({ url, label, panelId }: { url: string; label: stri
           </>
         )}
       </div>
+      {downloadFailed && <p role="alert" className="text-xs text-destructive">图片下载失败</p>}
       <DialogFooter>
         <DialogClose asChild><Button variant="outline" size="sm">返回对话</Button></DialogClose>
         {loaded && !failed && (
-          <Button size="sm" asChild><a href={url} download={filename}><Download />下载 PNG</a></Button>
+          <Button size="sm" asChild className="aria-disabled:opacity-50">
+            <a href={url} download={filename ?? true} aria-disabled={downloading} onClick={download}>
+              {downloading ? <Spinner aria-hidden="true" /> : <Download />}
+              {downloading ? "正在下载 PNG" : downloadFailed ? "重试下载 PNG" : "下载 PNG"}
+            </a>
+          </Button>
         )}
       </DialogFooter>
     </>
