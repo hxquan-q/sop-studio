@@ -73,7 +73,8 @@ function useCanvasNav() {
   const lastOperation = useRef<Extract<Route, { page: "operation" }>>({ page: "operation" });
   const lastRevision = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (route.page === "operation" && route.operationId) lastOperation.current = route;
+    // 浏览器返回默认工序页也是一次导航，不应保留刚离开的续页。
+    if (route.page === "operation") lastOperation.current = route;
     if (route.page === "review" && route.revision !== undefined) lastRevision.current = route.revision;
   }, [route]);
   const go = (page: string) => navigate(page === "operation"

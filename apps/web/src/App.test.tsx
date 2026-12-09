@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
+import type { Page } from "./model/Page";
 
 const desktopWidth = window.innerWidth;
 
@@ -121,4 +122,38 @@ it("文件夹首次导入完成时连同库一起重读", async () => {
   fireEvent(window, new Event("focus"));
 
   await waitFor(() => expect(calls(fetch, "/api/library")).toBeGreaterThan(before));
+});
+
+it("从续页返回默认工序页后，切到项目再回来仍显示默认页", async () => {
+  const first: Page = {
+    id: "sheet-1", operationId: "op", sheetName: "样品首表", layoutId: "layout",
+    header: { product: "", operationCode: "010", operationName: "样品工序", hsf: false, esd: false, keyStation: false },
+    document: { number: "", templateNo: "", page: 1, pages: 2 }, signoff: {},
+    materials: [], steps: [], mutualCheck: [], selfCheck: [], notes: [], technicalRequirements: [],
+    parameters: [], tools: [], panels: [], callouts: [], overrides: [], history: [],
+  };
+  oneProject({
+    route: [{ id: "op", code: "010", name: "样品工序", kind: "assembly", keyStation: false, noNewMaterial: false, state: { kind: "draft" } }],
+    book: [], views: [], datums: [], substitutions: [],
+  }, {
+    "/api/projects/p1/pages": () => Response.json([
+      first,
+      { ...first, id: "sheet-2", sheetName: "样品续页", document: { ...first.document, page: 2 } },
+    ]),
+  });
+  window.history.replaceState(null, "", "/#/operation");
+  render(<App />);
+  expect(await screen.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+  const canvas = within(screen.getByRole("region", { name: "产物画布" }));
+
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "样品续页" }), { key: "Enter" });
+  expect(await canvas.findByRole("tab", { name: "样品续页", selected: true })).toBeInTheDocument();
+  window.history.back();
+  expect(await canvas.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+
+  fireEvent.keyDown(canvas.getByRole("tab", { name: /^项目$/ }), { key: "Enter" });
+  expect(await canvas.findByRole("tab", { name: /^项目$/, selected: true })).toBeInTheDocument();
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "工序页" }), { key: "Enter" });
+  expect(await canvas.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
+  expect(window.location.hash).toBe("#/operation");
 });
