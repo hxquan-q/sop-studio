@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
@@ -86,6 +86,7 @@ export function Composer({
   stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
 }) {
+  const statusId = useId();
   const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
   const [selection, setSelection] = useState<{ projectId?: string; ids: string[] }>(
     () => ({ projectId: mentionProject, ids: readDraft(draftKey).mentions }));
@@ -166,6 +167,7 @@ export function Composer({
   const filesLocked = disabled || attachmentsDisabled || preparing || sending;
   const unchecked = files.some(({ kind }) => kind === "unchecked");
   const undecided = files.some(({ kind }) => kind === "finished");
+  const fileBlocker = preparing || unchecked || undecided ? statusId : undefined;
   const stopping = running && controlPending(stopPhase);
   useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
   const attachmentsOnly = empty && files.length > 0;
@@ -381,7 +383,7 @@ export function Composer({
       <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg bg-background">
         <InputGroupAddon align="block-start" className="justify-between gap-2 rounded-t-lg border-b bg-muted/30 px-2.5 py-1.5">
           <span className="text-xs font-medium text-foreground">{hasDraft ? "未发送草稿" : "消息"}</span>
-          <span role="status" className="min-w-0 text-right empty:hidden">
+          <span id={statusId} role="status" className="min-w-0 text-right empty:hidden">
             {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
           </span>
         </InputGroupAddon>
@@ -397,7 +399,7 @@ export function Composer({
           }}>
           <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
-              aria-labelledby={undefined} onKeyDown={onKeyDown}
+              aria-labelledby={undefined} aria-describedby={fileBlocker} onKeyDown={onKeyDown}
               onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
           </MentionInput>
           <MentionContent className="max-h-72 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
@@ -483,7 +485,7 @@ export function Composer({
             </>}
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={primaryLabel}
+                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={primaryLabel} aria-describedby={fileBlocker}
                   aria-disabled={actionDisabled} aria-busy={sending || undefined} onClick={() => void submit(false)}>
                   {sending ? <Spinner aria-hidden="true" /> : <ArrowUp data-icon="inline-start" />}
                   {primaryLabel}

@@ -426,6 +426,12 @@ fn save_workbook_input(
     Ok(())
 }
 
+enum RevisionCurrency {
+    Current(Revision),
+    Stale,
+    UnwritableDraft(WriteError),
+}
+
 impl Store {
     pub(crate) fn workbook_freshness(
         &self,
@@ -696,12 +702,28 @@ impl Store {
 
     /// 最新修订的归档确实可用，且与按当前配方写出的工作簿字节相同时返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
+        match self.revision_currency(id)? {
+            RevisionCurrency::Current(rev) => Ok(Some(rev)),
+            RevisionCurrency::Stale | RevisionCurrency::UnwritableDraft(_) => Ok(None),
+        }
+    }
+
+    fn revision_currency(&self, id: &str) -> Result<RevisionCurrency> {
         let Some(latest) = self.latest_revision(id)? else {
-            return Ok(None);
+            return Ok(RevisionCurrency::Stale);
         };
         self.checked_revision_data(id, &latest)?;
-        let sha = sha256_hex(&self.book_input(id)?.bytes()?);
-        Ok((latest.file.sha256 == sha).then_some(latest))
+        match self.book_input(id).and_then(|input| input.bytes()) {
+            Ok(bytes) if sha256_hex(&bytes) == latest.file.sha256 => {
+                Ok(RevisionCurrency::Current(latest))
+            }
+            Ok(_) => Ok(RevisionCurrency::Stale),
+            // 可编辑但尚不能出表的草稿不影响已登记修订的读取。
+            Err(StoreError::Write(err @ WriteError::CellTextLimit { .. })) => {
+                Ok(RevisionCurrency::UnwritableDraft(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 按主流程的一步从项目数据核验，返回没做到的地方，空表示通过。起草和复审要对照
@@ -729,9 +751,12 @@ impl Store {
                 }
                 None => no_ingest(),
             },
-            FlowStep::Generate => match self.current_revision(id)? {
-                Some(_) => Vec::new(),
-                None => vec!["最新修订与当前页面不一致，或还没有修订".to_owned()],
+            FlowStep::Generate => match self.revision_currency(id)? {
+                RevisionCurrency::Current(_) => Vec::new(),
+                RevisionCurrency::Stale => {
+                    vec!["最新修订与当前页面不一致，或还没有修订".to_owned()]
+                }
+                RevisionCurrency::UnwritableDraft(err) => vec![err.to_string()],
             },
             FlowStep::Draft | FlowStep::Review => match self.current_revision(id)? {
                 Some(rev) => {

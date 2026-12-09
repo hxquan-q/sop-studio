@@ -110,6 +110,26 @@ it("XLSX 检查失败不会暗中转成普通附件，保留原件和文字等�
   expect(uploadAttachment).not.toHaveBeenCalled();
 });
 
+it("XLSX 未检查或未选用途时，发送和输入框都说明阻断原因，不作为附件上传", async () => {
+  vi.mocked(recognizeWorkbook).mockResolvedValue({ sheets: [{ name: "S1", sop: true, matches: [] }] });
+  const { drop } = renderComposer();
+  const send = screen.getByRole("button", { name: "发送" });
+  const message = screen.getByRole("combobox", { name: "消息" });
+  expect(send).not.toHaveAccessibleDescription();
+  drop(workbook);
+  expect(send).toHaveAccessibleDescription("先检查 XLSX");
+  expect(message).toHaveAccessibleDescription("先检查 XLSX");
+
+  fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
+  expect(await screen.findByRole("button", { name: "抽取版式" })).toBeInTheDocument();
+  expect(send).toHaveAccessibleDescription("请选工作簿用途");
+  expect(recognizeWorkbook).toHaveBeenCalledWith(workbook);
+  fireEvent.click(screen.getByRole("button", { name: "作为附件" }));
+  expect(send).not.toHaveAccessibleDescription();
+  expect(message).not.toHaveAccessibleDescription();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+});
+
 it("只重传未确认的附件，消息失败时已确认回执和完整草稿均保留", async () => {
   const { drop, onSend, onValue } = renderComposer();
   vi.mocked(uploadAttachment).mockResolvedValueOnce(receipt(step, "a1"))
