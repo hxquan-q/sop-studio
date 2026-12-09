@@ -39,7 +39,11 @@ impl From<StoreError> for ApiError {
         let status = match &e {
             StoreError::NotFound(_) => StatusCode::NOT_FOUND,
             StoreError::Conflict(_) | StoreError::PageConflict(_) => StatusCode::CONFLICT,
-            StoreError::Invalid(_) | StoreError::Audit(_) => StatusCode::BAD_REQUEST,
+            StoreError::Invalid(_)
+            | StoreError::Audit(_)
+            | StoreError::Write(sop_writer::WriteError::CellTextLimit { .. }) => {
+                StatusCode::BAD_REQUEST
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, e.to_string())

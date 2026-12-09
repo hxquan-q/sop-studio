@@ -45,6 +45,35 @@ enum Value {
     Number(f64),
 }
 
+const MAX_CELL_UTF16: usize = 32_767;
+const MAX_CELL_LINE_BREAKS: usize = 253;
+
+fn check_cell_text(page: &Page, cell: CellRef, text: &str) -> Result<()> {
+    let error = |limit, kind| WriteError::CellTextLimit {
+        page: page.id.clone(),
+        cell: cell.to_string(),
+        limit,
+        kind,
+    };
+    if text.encode_utf16().take(MAX_CELL_UTF16 + 1).count() > MAX_CELL_UTF16 {
+        return Err(error(MAX_CELL_UTF16, "字符"));
+    }
+    let mut cr = false;
+    let breaks = text
+        .bytes()
+        .filter(|&byte| {
+            let newline = byte == b'\r' || (byte == b'\n' && !cr);
+            cr = byte == b'\r';
+            newline
+        })
+        .take(MAX_CELL_LINE_BREAKS + 1)
+        .count();
+    if breaks > MAX_CELL_LINE_BREAKS {
+        return Err(error(MAX_CELL_LINE_BREAKS, "次换行"));
+    }
+    Ok(())
+}
+
 /// 用模板写出一本工作簿：每页一张表，表名取 `page.sheet_name`。
 pub fn write_book(
     template: &Template,
@@ -83,7 +112,10 @@ pub fn write_book_with_drafts(
         for &cell in &managed {
             let style = template.sheet.style(cell);
             match values.get(&cell) {
-                Some(Value::Text(t)) if !t.is_empty() => sheet.set_text(cell, style, t),
+                Some(Value::Text(t)) if !t.is_empty() => {
+                    check_cell_text(page, cell, t)?;
+                    sheet.set_text(cell, style, t);
+                }
                 Some(Value::Number(n)) => sheet.set_number(cell, style, *n),
                 _ => sheet.clear(cell, style),
             }
