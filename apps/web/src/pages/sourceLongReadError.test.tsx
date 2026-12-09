@@ -13,7 +13,7 @@ function Fixture({ error, reload }: { error: string; reload: () => void }) {
   const intake = useSourceIntake(async () => {});
   return <TooltipProvider><SourceWorkbench archived={false} onRelocate={() => {}} disabled={false}
     folder={{ state, error, actionError: "", busy: false, scanning: false, intake, reload,
-      assign: () => {}, importNow: () => {} }} /></TooltipProvider>;
+      assign: () => {}, importNow: () => {}, omitReference: async () => {} }} /></TooltipProvider>;
 }
 afterEach(cleanup);
 

@@ -20,7 +20,7 @@ function Fixture({ files = [file], assign, locked = false }: {
   const intake = useSourceIntake(async () => {});
   return <SourceInventory state={state} locked={locked} feedback={() => null} queue={() => null}
     folder={{ state, intake, error: "", actionError: "", busy: locked, scanning: false,
-      reload: () => {}, assign, importNow: () => {} }} />;
+      reload: () => {}, assign, importNow: () => {}, omitReference: async () => {} }} />;
 }
 
 afterEach(cleanup);

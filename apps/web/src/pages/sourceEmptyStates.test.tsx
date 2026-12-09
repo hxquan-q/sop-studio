@@ -18,7 +18,7 @@ const unreadableDrawing: FolderState = {
 function Fixture({ state, error = "", reload = () => {} }: { state: FolderState; error?: string; reload?: () => void }) {
   const intake = useSourceIntake(async () => {});
   return <TooltipProvider><SourceWorkbench archived={false} onRelocate={() => {}} disabled={false}
-    folder={{ state, error, actionError: "", busy: false, scanning: false, intake, reload, assign: () => {}, importNow: () => {} }} />
+    folder={{ state, error, actionError: "", busy: false, scanning: false, intake, reload, assign: () => {}, importNow: () => {}, omitReference: async () => {} }} />
   </TooltipProvider>;
 }
 

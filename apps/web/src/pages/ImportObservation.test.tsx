@@ -13,7 +13,7 @@ const sample: FolderState = {
 };
 
 function folder(error = "", state = sample): FolderView {
-  return { state, error, actionError: "", busy: false, scanning: false, reload: vi.fn(), importNow: vi.fn(), assign: vi.fn(),
+  return { state, error, actionError: "", busy: false, scanning: false, reload: vi.fn(), importNow: vi.fn(), assign: vi.fn(), omitReference: vi.fn(async () => {}),
     intake: { files: [], pending: false, error: "", placed: 0, add: vi.fn(), remove: vi.fn(), submit: vi.fn() } };
 }
 
@@ -48,7 +48,7 @@ it("labels a cached observation as stale, preserves long detail, and returns key
   const { rerender } = render(workbench(first));
   expect(screen.getByText("导入状态待核验")).toBeVisible();
   expect(screen.getByText("上次读取的阶段")).toBeVisible();
-  expect(screen.getByRole("alert")).toHaveTextContent("暂时读不到导入状态。");
+  expect(screen.getByRole("alert")).toHaveTextContent("暂时读不到导入状态");
   const detail = screen.getByRole("button", { name: "查看错误详情" });
   expect(detail).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(detail);

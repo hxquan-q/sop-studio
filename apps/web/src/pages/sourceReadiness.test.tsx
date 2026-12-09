@@ -23,7 +23,7 @@ const state: FolderState = {
 function folder(overrides: Partial<FolderView> = {}): FolderView {
   return {
     state, scanning: false, busy: false, error: "", actionError: "",
-    reload: vi.fn(), importNow: vi.fn(), assign: vi.fn(),
+    reload: vi.fn(), importNow: vi.fn(), assign: vi.fn(), omitReference: vi.fn(async () => {}),
     intake: { files: [], pending: false, placed: 0, error: "", add: vi.fn(), remove: vi.fn(), submit: vi.fn() },
     ...overrides,
   };

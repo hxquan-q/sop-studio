@@ -1,5 +1,4 @@
 import type { FileRole } from "../model/FileRole";
-import type { FolderImport } from "../model/FolderImport";
 import type { FolderFile } from "../model/FolderFile";
 import type { FolderImport } from "../model/FolderImport";
 import type { FolderState } from "../model/FolderState";
