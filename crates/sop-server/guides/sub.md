@@ -24,7 +24,8 @@
 ## 复核
 
 - 只读不写，不开始也不交任务。先读 `skill` 的 `review-rework`，用 page、review、bom、render_targets、library 和 view_image，逐格对照
-  BOM、STEP 实例、公司库和出图结果。page 里草稿格的 before 是改之前的值，review 里有和上一修订
+  BOM、STEP 实例、公司库和出图结果。brief 指定 revision 时用 review 读取同一修订，不改用最新。
+  page 里草稿格的 before 是改之前的值，review 里有和上一修订
   的差异。
 - 汇报用一段话：每道工序通过还是不通过；不通过的写明哪一页哪一格、页面上写的什么、出处说的什么。
   不通过的放在最后写，汇报太长时开头会被截掉。
