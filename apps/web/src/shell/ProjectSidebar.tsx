@@ -1,3 +1,4 @@
+import { importWasCancelled } from "@/lib/folder";
 import { ChevronDown, FileSpreadsheet, FolderOpen, Settings } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -56,7 +57,9 @@ function SourceFlag({ folder, statusUnknown }: { folder?: FolderState; statusUnk
     case "running":
       return <Badge variant="outline" className="bg-primary-soft text-primary">导入中</Badge>;
     case "failed":
-      return <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
+      return importWasCancelled(folder.import)
+        ? <Badge variant="outline" className="bg-muted text-muted-foreground">已取消</Badge>
+        : <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
     case "imported":
       return folder.import.changed.length ? <Badge variant="outline" className="bg-warning-soft text-warning">有改动</Badge> : null;
   }

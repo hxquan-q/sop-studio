@@ -94,7 +94,8 @@ export function SourceWorkbench({ folder, archived, onRelocate, disabled }: {
         {!folder && <WorkbenchState kind="empty" title="未绑定项目文件夹" />}
         {available && state && folder ? (
           <SourceInventory state={state} folder={folder} locked={locked}
-            feedback={(reviewFiles) => <FolderFeedback folder={folder} locked={locked} reviewFiles={reviewFiles} requestAction={requestAction} />}
+            feedback={(reviewFiles) => <FolderFeedback folder={folder} locked={locked} allowStop={!disabled && !folder.busy}
+              reviewFiles={reviewFiles} requestAction={requestAction} />}
             queue={(reviewFiles) => <SourceUploadQueue intake={folder.intake} locked={locked} focusPicker={focusPicker}
               reviewFiles={() => { folder.reload(); reviewFiles(false); }} />} />
         ) : folder ? <FolderFeedback folder={folder} locked={locked} requestAction={requestAction} /> : null}
