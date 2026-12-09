@@ -20,10 +20,11 @@ use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
 use sop_model::{
-    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, JobState, ModelRef, ToolOutcome, UserMessage,
+    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, FileRole, JobState, ModelRef, Quantity,
+    ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
-use sop_store::{SourceFile, Store};
+use sop_store::{FolderCache, SourceFile, Store, scan_folder, sha256_hex};
 use sop_writer::{
     BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
 };
@@ -39,6 +40,10 @@ const PANEL: &str = "Panel_A02_1";
 const INTENT: &str = "核对两处支架的安装位置";
 const PEER_LOG: &str = "SOP_TEST_SOLIDCRAFT_PEER_LOG";
 const PRIVATE_DIAGNOSTIC: &str = "/private/local-project/engine-stderr sentinel-private-token";
+const LEGACY_BOM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/fixtures/legacy-production-bom.xls"
+);
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
 
@@ -1005,6 +1010,173 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
         DraftEnd::ConfirmAfterRestart,
     )
     .await
+}
+
+#[test]
+fn legacy_bom_scanner_reads_only_the_production_sheet() -> Result {
+    let legacy = Path::new(LEGACY_BOM);
+    let legacy_bytes = fs::read(legacy)?;
+    assert!(legacy_bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"));
+    let rows = sop_ingest::read_bom(legacy)?;
+    let [line] = rows.as_slice() else {
+        return Err("只应导入生产物料清单的一条物料".into());
+    };
+    assert_eq!(line.part_no, "PART-1");
+    assert_eq!(line.drawing_no.as_deref(), Some("cylinder_twice"));
+    assert_eq!(line.position.as_deref(), Some("P01,P02"));
+    assert_eq!(line.quantity, Some(Quantity::Count { value: 2 }));
+    assert_eq!(line.row, 2);
+
+    let dir = TempDir::new()?;
+    let scan_dir = dir.path().join("scan");
+    fs::create_dir(&scan_dir)?;
+    fs::copy(legacy, scan_dir.join("legacy-bom.xls"))?;
+    let mut scan_db = Store::open(dir.path().join("scan-state"))?;
+    let folder = scan_db.open_folder(scan_dir.to_str().ok_or("scan folder")?)?;
+    let scanned = scan_folder(
+        &scan_db.folder_snapshot(&folder.id)?,
+        &FolderCache::default(),
+    )?;
+    let source = scanned
+        .files
+        .iter()
+        .find(|file| file.path == "legacy-bom.xls")
+        .ok_or("缺少旧版 BOM 原件")?;
+    assert_eq!(source.recognized, [FileRole::Bom]);
+    Ok(())
+}
+
+fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
+    let dir = TempDir::new()?;
+    let step = dir.path().join("controlled.step");
+    let route = dir.path().join("route.csv");
+    let bom = Path::new(LEGACY_BOM);
+    fs::copy(source, &step)?;
+    fs::write(
+        &route,
+        "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
+    )?;
+    let tree = SolidCraft::new(exe).assembly(&step, &dir.path().join("cad-cache"))?;
+    let draft = import_project(
+        ProjectMeta {
+            id: PROJECT.into(),
+            name: "合成装配".into(),
+            model: String::new(),
+            revision: "1".into(),
+        },
+        &route,
+        bom,
+        &tree,
+        &[],
+    )?;
+    let files = [
+        SourceFile {
+            name: "route.csv",
+            path: &route,
+        },
+        SourceFile {
+            name: "legacy-bom.xls",
+            path: bom,
+        },
+        SourceFile {
+            name: "controlled.step",
+            path: &step,
+        },
+    ];
+    let mut store = Store::open(dir.path().join("studio"))?;
+    store.create_project(draft, &files, Some(2), None)?;
+    let mut library = store.library()?;
+    library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
+    store.put_library(&library)?;
+    drop(store);
+    Studio::open(dir, exe.to_owned(), None)
+}
+
+/// 双圆柱公开样本、合成工序和真实 BIFF8 物料工作簿；不依赖私有生产资料。
+#[tokio::test]
+#[ignore = "由 scripts/check-cad-workbook.mjs 提供固定版本 SolidCraft 和公开 STEP"]
+async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    let legacy = Path::new(LEGACY_BOM);
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let studio = studio_with_legacy_bom(&exe, &step)?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archived = store.ingest_record(PROJECT)?;
+    assert_eq!(archived.bom, sop_ingest::read_bom(legacy)?);
+    let bom_hash = sop_ingest::file_sha256(legacy)?;
+    assert!(archived.sources.iter().any(|file| file.sha256 == bom_hash));
+    assert_eq!(
+        studio.targets(TARGET).await?["materials"]["total"],
+        0,
+        "不自动分料"
+    );
+    studio.recipe(TARGET, 2).await?;
+    let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let mut detail = order(TARGET, &["2/5"]);
+    detail["order"]["style"] = json!("whiteModel");
+    detail["order"]["direction"] = json!("top");
+    let queued = studio.tool("render", detail, true).await?;
+    let job = studio.finish(&queued["jobId"], 120).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let panels = page["panels"].as_array().ok_or("工序图位")?;
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0]["id"], PANEL);
+    let (status, project) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let project: Value = serde_json::from_slice(&project)?;
+    let views = project["views"].as_array().ok_or("工序视图")?;
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0]["source"]["recipe"]["selectors"],
+        json!([{"occurrencePath":"2/5","role":"focus"}])
+    );
+    assert_eq!(views[0]["anchors"][0]["occurrencePath"], "2/5");
+
+    let image = panels[0]["image"].as_str().ok_or("工序配图")?;
+    let (status, png) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/files/{image}"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 1024);
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+    let workbook = studio.download(&generated["revision"]).await?;
+    assert_workbook(&workbook, &png, &panels[0]["rect"], true)?;
+    let number = u32::try_from(generated["revision"].as_u64().ok_or("修订号")?)?;
+    assert_eq!(
+        store.revision(PROJECT, number)?.file.sha256,
+        sha256_hex(&workbook)
+    );
+    Ok(())
 }
 
 #[tokio::test]

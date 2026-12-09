@@ -170,6 +170,18 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 用上述环境变量重跑 `cargo test --locked -p sop-server --test agent_render native_white_model_presets_isolate_one_repeat_and_export_exact_slot -- --ignored --exact`。此验证不是任意截面剖切、生产大 STEP 或 Windows 桌面验收。
 
+## 旧版生产 BOM 到 XLSX：一键原生验收
+
+准备 Node、Rust、支持 headless 渲染的环境、上面固定版本的 CLI，以及同一个[公开双圆柱 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)：
+
+```sh
+node scripts/check-cad-workbook.mjs /path/to/solidcraft-cli /path/to/cylinder_twice.step
+```
+
+脚本核对 CLI 版本与两个样本的摘要，使用本地文件，不下载原件或引擎。合成 Excel 97 `.xls`（BIFF8）从同目录的 FODS 源表另存而来；源表只包含虚构资料，验收不需要安装 Office。打开文件夹时按内容认出生产 BOM；只导入生产物料页，不把封面、修订、PCBA 或调试物料混入。BOM 位号按原文保留；出图用工程师已分料工序中明确选定的装配实例，不按位号顺序推定对应关系。测试用真实 CLI 出图，沿 XLSX 工作表和绘图的关系查证图片位于正确工序页、正确图位，核对物料行、草稿标签、归档与下载摘要。
+
+这一链路不验证从压缩包直接导入、参考文件的目录/维修流程/续页复刻，也不判断工艺变体是否兼容。表面处理等变体不能因修订号相同而视为可以互换，需工程师核对；不从 CAD 图推断工艺参数。
+
 ## 未测
 
 | 项目 | 影响 | 已有线索 |
@@ -299,3 +311,5 @@ cargo run -p sop-render --example solidcraft_probe -- `
 失败的出图状态通过网页 REST 和项目内 MCP `render_status` 返回相同的失败代码和下一步提示。不回显内核 stderr、临时路径或归档错误原文。 工作簿仍在归档但未复制到项目目录时，Agent 只收到下载提示，不接收本地文件名和路径。原因区分用户取消、所属一轮停止、排队替代、图位冲突、工序页或 STEP 变化、引擎不可用/超时/拒绝以及本机存储故障。
 
 生成 XLSX 时，将受控模板、版式、页面、图像和草稿标识的输入摘要与具体修订一同登记。签审接口对照这份输入快照：一致为 `current`，输入变了为 `stale`，旧档、Excel 回传或当前输入不可读为 `unknown`。快照不比较两个 XLSX 的单元格差异，也不推进审计、确认、署名或放行。相同 XLSX 可复用原修订；确认字节无误后，可登记最近一次成功生成所用的输入。
+
+公开双圆柱＋旧 XLS 验收里，BOM 的一行给两件，工程师的工序分料也显式输入两件。测试操作者指定 `2/5`、上视白模和 A02 的第二图位，最后解析 XLSX 验证同一 PNG。
