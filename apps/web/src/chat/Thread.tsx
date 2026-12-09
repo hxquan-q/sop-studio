@@ -31,6 +31,7 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
+import { ToolBatch } from "./ToolBatch";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -247,20 +248,10 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
         const [first] = segment.calls;
         if (!first) return null;
         if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
-        const running = segment.calls.findLast((c) => toolState(c, live) === "running");
         return (
-          <TraceCollapsible key={first.callId}>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={running ? "running" : undefined}>
-                <TraceIcon>{running ? <LoaderCircle className="animate-spin" /> : <Wrench />}</TraceIcon>
-                <TraceTitle>{running?.title ?? `${first.title} 等`}</TraceTitle>
-                <TraceDescription>{`${segment.calls.length} 个工具`}</TraceDescription>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent>
-              <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
-            </TraceCollapsibleContent>
-          </TraceCollapsible>
+          <ToolBatch key={first.callId} title={first.title} states={segment.calls.map((call) => toolState(call, live))}>
+            <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
+          </ToolBatch>
         );
       })}
     </Trace>
