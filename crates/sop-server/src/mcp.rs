@@ -155,7 +155,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "update_project",
         access: Access::Main,
-        description: "改项目的名称、型号或版本，名称和型号会同步到各工序页页眉。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。",
+        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已有工序页时名称和型号会改到每页页眉，只能由工程师在项目信息里改，这里会被拒绝。",
     },
     ToolDef {
         name: "project",
@@ -1174,6 +1174,10 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
 async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: RenderArgs = parse(args)?;
     ctx.may_write()?;
+    // 挂图时它是草稿的理由，空着要等出完图才被拒。
+    if a.order.intent.trim().is_empty() {
+        return Err(ApiError::bad_request("intent 要写这张图让操作员看清什么"));
+    }
     let pid = ctx.project()?.to_owned();
     let (id, page_id, open) = (pid.clone(), a.page_id.clone(), ctx.clone());
     let operation = with_store(state, move |store| {
@@ -1219,7 +1223,7 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
     let (cid, path) = (ctx.cid.clone(), a.path.trim().to_owned());
     let given = with_store(state, move |s| {
         let events = s.events(&cid, 0)?;
-        Ok(!path.is_empty() && engineer_texts(&events).any(|text| text.contains(&path)))
+        Ok(!path.is_empty() && engineer_texts(&events).any(|text| names_path(text, &path)))
     })
     .await?;
     if !given {
@@ -1274,21 +1278,29 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
     Ok(Output::json(out))
 }
 
-/// 工程师在对话里写下或选定的文字：发的消息、问题的另填答复和选中的选项。
+/// 工程师在对话里写下或选定的文字：发的消息、问题的另填答复和选中的选项。回答问题时代发的
+/// 那句话带着 Agent 写的问题原文，不算，答复本身从回答记录里取。
 fn engineer_texts(events: &[ChatEvent]) -> impl Iterator<Item = &str> {
     let mut asked: HashMap<&str, &[AskOption]> = HashMap::new();
+    let mut relayed: Vec<String> = Vec::new();
     events.iter().filter_map(move |e| match &e.body {
         EventBody::Ask {
             question_id,
+            prompt,
             options,
             ..
         } => {
             asked.insert(question_id, options);
+            relayed.push(crate::chat_api::answer_prefix(question_id, prompt));
             None
         }
         _ if !matches!(e.actor, Actor::Engineer { .. }) => None,
         EventBody::TurnStarted { message, .. } | EventBody::Steer { message } => {
-            Some(message.text.as_str())
+            let text = message.text.as_str();
+            (!relayed
+                .iter()
+                .any(|prefix| text.starts_with(prefix.as_str())))
+            .then_some(text)
         }
         EventBody::Answer {
             question_id,
@@ -1302,6 +1314,26 @@ fn engineer_texts(events: &[ChatEvent]) -> impl Iterator<Item = &str> {
             AnswerChoice::Skipped => None,
         },
         _ => None,
+    })
+}
+
+/// `text` 里有完整的 `path`：前面不接着路径字符，后面到此为止（末尾最多多一个分隔符）。
+/// 上级目录和截短的名字都不算。
+fn names_path(text: &str, path: &str) -> bool {
+    let ends = |c: Option<char>| {
+        c.is_none_or(|c| {
+            c.is_whitespace() || "\"'“”‘’「」『』《》<>()（）[]【】,，。;；：:!！?？、".contains(c)
+        })
+    };
+    let joins =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || r"\/._-:".contains(c));
+    text.match_indices(path).any(|(at, _)| {
+        let mut after = text[at + path.len()..].chars();
+        let mut next = after.next();
+        if matches!(next, Some('\\' | '/')) {
+            next = after.next();
+        }
+        !joins(text[..at].chars().next_back()) && ends(next)
     })
 }
 
@@ -1811,10 +1843,12 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .enumerate()
                 .map(|(n, range)| {
                     let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
-                    let draft = drafts
-                        .iter()
-                        .any(|w| matches!(&w.target, FieldRef::Panel { id: p } if *p == id));
                     let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
+                    // 之后又出过图时，旧草稿挂的图已不在位上。
+                    let draft = drafts.iter().any(|w| {
+                        matches!(&w.target, FieldRef::Panel { id: p } if *p == id)
+                            && image == Some(&w.after)
+                    });
                     json!({"slot": n, "range": range, "image": image, "draft": draft})
                 })
                 .collect();
@@ -2302,6 +2336,70 @@ mod tests {
         ];
         let texts: Vec<&str> = engineer_texts(&events).collect();
         assert_eq!(texts, ["D:/b", "D:/typed"]);
+
+        let said = |text: String| sop_model::UserMessage {
+            text,
+            mentions: Vec::new(),
+            focus: None,
+            attachments: Vec::new(),
+        };
+        let prompt = "放在 D:/agent-guess 行吗";
+        let events = [
+            event(
+                Actor::Studio,
+                EventBody::Ask {
+                    question_id: "q3".into(),
+                    prompt: prompt.into(),
+                    options: Vec::new(),
+                    findings: Vec::new(),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Answer {
+                    question_id: "q3".into(),
+                    answer: AnswerChoice::Skipped,
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Steer {
+                    message: said(format!(
+                        "{}先跳过，先做不依赖它的事",
+                        crate::chat_api::answer_prefix("q3", prompt)
+                    )),
+                },
+            ),
+            event(
+                engineer(),
+                EventBody::Steer {
+                    message: said("项目放在 D:/real".into()),
+                },
+            ),
+        ];
+        let texts: Vec<&str> = engineer_texts(&events).collect();
+        assert_eq!(texts, ["项目放在 D:/real"]);
+    }
+
+    #[test]
+    fn a_folder_path_counts_only_when_written_out_in_full() {
+        for (text, path) in [
+            ("项目放在 D:/a/b", "D:/a/b"),
+            ("放 D:/a/b/ 下", "D:/a/b"),
+            (r"「D:\a\b」", r"D:\a\b"),
+            ("就 D:/a/b。", "D:/a/b"),
+        ] {
+            assert!(names_path(text, path), "{text} 写出了 {path}");
+        }
+        for (text, path) in [
+            ("项目放在 D:/a/b", "D:/a"),
+            ("项目放在 D:/a/bc", "D:/a/b"),
+            ("项目放在 D:/a/b", "a/b"),
+            ("项目放在 D:/a/b.txt", "D:/a/b"),
+            ("项目放在 D:/a/b/c", "D:/a/b"),
+        ] {
+            assert!(!names_path(text, path), "{text} 没有写出 {path}");
+        }
     }
 
     #[test]
