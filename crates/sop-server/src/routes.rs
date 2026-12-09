@@ -340,8 +340,8 @@ async fn upload(
     if content_type != XLSX {
         return Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "只收 .xlsx 工作簿",
-        ));
+            "只收普通 .xlsx 工作簿。请选择本项目的 .xlsx，或在 Excel 中另存为 .xlsx，保留工序工作表名称，再上传。",
+        ).with_code("excelReturnXlsxRequired"));
     }
     with_store(&state, move |s| s.upload(&id, &query.file_name, &body))
         .await

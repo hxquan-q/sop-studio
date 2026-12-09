@@ -435,7 +435,20 @@ impl Store {
         let mut project = self.project(id)?;
         let returned = if matches!(origin, RevisionOrigin::ExcelReturn { .. }) {
             let pages = self.pages(id)?;
-            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes)?;
+            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes).map_err(|error| {
+                use sop_audit::AuditError;
+                use sop_ingest::CompoundExcelFormat;
+                if error.excel_return_code().is_some() {
+                    return error;
+                }
+                match sop_ingest::classify_compound_excel(bytes) {
+                    Some(CompoundExcelFormat::LegacyXls) => AuditError::ExcelReturnLegacyXls,
+                    Some(CompoundExcelFormat::PasswordProtected) => {
+                        AuditError::ExcelReturnPasswordProtected
+                    }
+                    None => AuditError::ExcelReturnUnreadable,
+                }
+            })?;
             Some((pages, workbook))
         } else {
             None

@@ -361,6 +361,134 @@ async fn generate_return_and_sign() -> TestResult {
 }
 
 #[tokio::test]
+async fn excel_return_format_feedback_preserves_archive_and_signature() -> TestResult {
+    const OLD_EXCEL: &str = "application/vnd.ms-excel";
+    let (dir, app) = app()?;
+    let project = format!("/api/projects/{ID}");
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&generated.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256, "name":"编制人", "role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    let review_url = format!("{project}/review");
+    let baseline = send(&app, get(&review_url)?).await?.json()?;
+    let book_url = format!("{project}/revisions/{}/file", first.number);
+    let original = send(&app, get(&book_url)?).await?.body;
+    let store = Store::open(dir.path().join("data"))?;
+    let files = || {
+        fs::read_dir(store.project_dir(ID)?.join("revisions"))
+            .map(|items| items.count())
+            .map_err(Box::<dyn Error>::from)
+    };
+    let legacy = include_bytes!("sample/office-return-legacy.xls");
+    let locked = include_bytes!("sample/office-return-open-protected.xlsx");
+    let send_book = async |name: &str, mime: &str, bytes: &[u8]| {
+        let request = Request::post(format!("{project}/revisions?fileName={name}"))
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(bytes.to_vec()))?;
+        send(&app, request).await
+    };
+    let mut actual = Vec::new();
+    for (name, mime, bytes, status, code, advice) in [
+        (
+            "empty.xlsx",
+            XLSX,
+            b"".as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnEmpty",
+            "重新选择",
+        ),
+        (
+            "old.xls",
+            OLD_EXCEL,
+            legacy.as_slice(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "excelReturnXlsxRequired",
+            "另存",
+        ),
+        (
+            "renamed.xlsx",
+            XLSX,
+            legacy.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnLegacyXls",
+            "不要仅改扩展名",
+        ),
+        (
+            "protected.xlsx",
+            XLSX,
+            locked.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnPasswordProtected",
+            "按组织规则",
+        ),
+    ] {
+        let failed = send_book(name, mime, bytes).await?;
+        let body = failed.json()?;
+        assert_eq!(failed.status, status, "{name}: {body}");
+        assert_eq!(send(&app, get(&review_url)?).await?.json()?, baseline);
+        assert_eq!(files()?, 1);
+        assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+        actual.push((name, body, code, advice));
+    }
+    for (name, error, code, advice) in actual {
+        assert_eq!(error["code"], code, "{name}: {error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(advice)),
+            "{error}"
+        );
+        for detail in [
+            "/tmp/",
+            "EncryptedPackage",
+            "InvalidArchive",
+            "Could not find",
+            "Zip archive",
+        ] {
+            assert!(!error.to_string().contains(detail), "{error}");
+        }
+    }
+
+    // 可打开的工作簿允许有工作表保护。该保护不同于文件打开密码。
+    let mut corrected = sop_writer::Package::read(std::io::Cursor::new(&original))?;
+    let sheet = "xl/worksheets/sheet1.xml";
+    let ordinary = corrected.text(sheet)?;
+    let sheet_with_protection = ordinary.replacen(
+        "</sheetData>",
+        "</sheetData><sheetProtection sheet=\"1\"/>",
+        1,
+    );
+    assert_ne!(sheet_with_protection, ordinary);
+    corrected.set(sheet, sheet_with_protection.into_bytes());
+    let corrected = corrected.to_bytes()?;
+    let accepted = send_book("corrected.xlsx", XLSX, &corrected).await?;
+    assert_eq!(accepted.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&accepted.body)?;
+    assert_eq!((second.number, second.parent), (2, Some(first.number)));
+    assert_eq!(
+        send(&app, get(&format!("{project}/revisions/2/file"))?)
+            .await?
+            .body,
+        corrected
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+    assert_eq!(
+        send(&app, get(&review_url)?).await?.json()?["history"]["signatures"],
+        baseline["history"]["signatures"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn excel_return_scope_error_keeps_signed_history_and_allows_explicit_correction() -> TestResult
 {
     let (dir, app) = app()?;

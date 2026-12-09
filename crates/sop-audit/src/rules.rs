@@ -49,6 +49,9 @@ pub struct ReturnWorkbook(Workbook);
 
 impl ReturnWorkbook {
     pub fn open(pages: &[Page], bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() {
+            return Err(AuditError::ExcelReturnEmpty);
+        }
         if pages.is_empty() {
             return Err(AuditError::ExcelReturnNoProjectPages);
         }

@@ -35,3 +35,9 @@ LibreOffice 确实改了列宽并重新锚定了所有形状，这是真实改�
 回收入口在新修订归档前，按既有复审使用的工序工作表名称检查范围。如果工程还没有工序页，返回 `excelReturnNoProjectPages`，应先导入资料或建立工序页；如果 Excel 没有任何已知工序工作表，返回 `excelReturnNoMatchingSheets`，应从当前项目下载完整工作簿再编辑，并保留工作表名称。两个错误都不生成新修订，不修改现有图片或署名记录。
 
 这一步不等于审核通过。命中工序工作表后，仍用原来的复审检查缺页、参数、改动和签审；不根据相似名称或顺序自动匹配。合成案例验证了已签版本保持、显式纠正后逐字节原样归档；公开小 STEP 与真实 SolidCraft 验证了包含实际配图的 Excel 经同样纠正后可以收回，且仍保留草稿门禁。
+
+## 普通格式失败与打开保护
+
+回收只接受能正常读出的普通 XLSX。内容为空、确认是旧 XLS、reader 确认存在 Office 打开保护、无法识别为普通 XLSX，以及上传的媒体类型不受支持，分别提示重新选择、另存或依据组织规则提供经授权的普通 XLSX，并保留工序工作表名称。不会用扩展名猜格式或显示原始 ZIP 解析文本。仅有普通工作表保护不属于打开密码，仍进入原复审；当前范围检查、归档和签审没有变化。
+
+验收文件 `office-return-legacy.xls` 由本机 LibreOffice 将只含合成两行数据的 CSV 另存为 MS Excel 97（SHA-256 `7058f43c380605af09f635bbe4b4371354cac4e2e2bc763c357538139464c648`）。同一 CSV 正常另存 XLSX 后，仅在生成夹具时用 [msoffcrypto-tool 5.4.2 的公开 OOXML 加密接口](https://msoffcrypto-tool.readthedocs.io/en/stable/#encryption-ooxml-only-experimental) 创建 `office-return-open-protected.xlsx`（SHA-256 `7083119d67c95439a17adfea3e57ade07df3f4b642ae11f8e2986b2dd2af8d3f`）。没有保留密码、未解锁任何文件，该工具不进入产品依赖。应用内复用 [Calamine 0.39.0](https://docs.rs/calamine/0.39.0/calamine/) 的类型判定。
