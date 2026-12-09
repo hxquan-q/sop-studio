@@ -28,7 +28,7 @@ import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
-import { measuredProgress, renderEvidence, type ToolPhase } from "./executionStatus";
+import { measuredProgress, renderEvidence, renderJobEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, thoughtSeconds, type Block, type Replay, type TurnView } from "./replay";
@@ -372,6 +372,7 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   if (!job) return null;
   const progress = measuredProgress(job);
   const render = jobId.startsWith("render-");
+  const renderProgress = render && running ? renderJobEvidence(job, ctx.feedAvailable) : undefined;
   const canCancel = running && (render || jobId.startsWith("import-"));
   const flag = job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
     : job.state.kind === "cancelled" ? <WorkbenchStatus>已取消</WorkbenchStatus>
@@ -379,12 +380,13 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
     : !running ? <WorkbenchStatus>状态未同步</WorkbenchStatus>
     : phase === "accepted" ? <WorkbenchStatus tone="info">等待取消</WorkbenchStatus>
     : phase === "requesting" ? <WorkbenchStatus tone="info">正在请求取消</WorkbenchStatus>
-    : <WorkbenchStatus tone="info">正在执行</WorkbenchStatus>;
+    : <WorkbenchStatus tone="info">{renderProgress?.label ?? "正在执行"}</WorkbenchStatus>;
   return (
     <div ref={group} tabIndex={-1} role="group" aria-label={job.title}
       className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-card px-2.5 py-2 text-sm focus:ring-2 focus:ring-ring">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {running ? <LoaderCircle className="size-4 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
+        {renderProgress?.kind === "pending" ? <Hourglass className="size-4 shrink-0 text-primary" aria-hidden="true" />
+          : running ? <LoaderCircle className="size-4 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
           : <Image className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
         <span className="min-w-0 flex-1 text-xs font-medium wrap-anywhere">{job.title}</span>
         <span role="status">{flag}</span>

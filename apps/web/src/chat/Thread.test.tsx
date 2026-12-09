@@ -164,7 +164,7 @@ it("单次工具调用的文字状态从真实回执变化，调用成功不把�
     event(3, { kind: "toolResult", callId: "c", outcome: { kind: "ok" }, output: "", pages: [], renderJobId: "render-synthetic" }),
     event(4, { kind: "job", jobId: "render-synthetic", title: "合成配图作业", done: 0, total: 1, state: { kind: "running" } }),
   ])));
-  expect(screen.getByRole("button", { name: /安排合成配图.*出图中/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /安排合成配图.*已入队，等待结果/ })).toBeVisible();
   expect(screen.getByRole("progressbar", { name: "合成配图作业" })).toHaveAttribute("aria-valuenow", "0");
   expect(screen.getByRole("button", { name: "取消合成配图作业" })).toBeVisible();
 
