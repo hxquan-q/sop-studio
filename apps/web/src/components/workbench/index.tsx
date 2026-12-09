@@ -31,11 +31,11 @@ function HeadingRow({ title, meta, actions, level, titleId, focusKey }: HeadingS
 }
 
 export function WorkbenchPageHeader({
-  title, meta, actions, children, className, id, focusKey,
-}: HeadingSlots & { children?: ReactNode; className?: string; id?: string; focusKey?: string }) {
+  title, meta, actions, children, className, id, titleId, focusKey,
+}: HeadingSlots & { children?: ReactNode; className?: string; id?: string; titleId?: string; focusKey?: string }) {
   return (
     <header data-slot="workbench-page-header" id={id} className={cn("flex min-w-0 flex-col gap-3", className)}>
-      <HeadingRow title={title} meta={meta} actions={actions} level={1} focusKey={focusKey} />
+      <HeadingRow title={title} meta={meta} actions={actions} level={1} titleId={titleId} focusKey={focusKey} />
       {children}
     </header>
   );

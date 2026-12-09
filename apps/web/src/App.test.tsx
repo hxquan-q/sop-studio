@@ -158,3 +158,44 @@ it("从续页返回默认工序页后，切到项目再回来仍显示默认页"
   expect(await canvas.findByRole("tab", { name: "样品首表", selected: true })).toBeInTheDocument();
   expect(window.location.hash).toBe("#/operation");
 });
+
+it.each(["menu", "open folder"] as const)("从 %s 进入不同项目时打开项目画布并转移焦点", async (entry) => {
+  const next = { id: "p2", name: "合成目标项目", model: "", revision: "", route: [], book: [], views: [] };
+  localStorage.setItem("sop-studio.canvas-open", "0");
+  window.history.replaceState(null, "", "/?project=p1#/project");
+  let opened = entry === "menu";
+  const fetch = oneProject({}, {
+    "/api/projects": () => Response.json([
+      { id: "p1", name: "合成来源项目", model: "", revision: "", route: [] },
+      ...(opened ? [next] : []),
+    ]),
+    "/api/projects/p2": () => Response.json(next),
+    "/api/projects/p2/pages": () => Response.json([]),
+    "/api/projects/p2/review": () => Response.json({ history: {
+      subject: "p2", revisions: [], audits: [], diffs: [], signatures: [], confirmations: [],
+    }, gates: [] }),
+    "/api/projects/p2/comments": () => Response.json([]),
+    "/api/render?projectId=p2": () => Response.json({ available: false }),
+    "/api/folders/open": () => { opened = true; return Response.json(next); },
+  });
+  render(<App />);
+  const switcher = await screen.findByRole("button", { name: "切换项目" });
+  switcher.focus();
+  fireEvent.keyDown(switcher, { key: "Enter" });
+  if (entry === "menu") {
+    fireEvent.click(await screen.findByRole("menuitem", { name: next.name }));
+  } else {
+    fireEvent.click(await screen.findByRole("menuitem", { name: "打开文件夹" }));
+    fireEvent.change(await screen.findByLabelText("文件夹"), { target: { value: "/fixture/project-two" } });
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+  }
+
+  const heading = await screen.findByRole("heading", { name: next.name });
+  const content = screen.getByRole("main", { name: "画布内容" });
+  expect(content).toContainElement(heading);
+  expect(content).toHaveAccessibleDescription(next.name);
+  await waitFor(() => expect(content).toHaveFocus());
+  expect(window.location.search).toBe("?project=p2");
+  expect(window.location.hash).toBe("#/project");
+  expect(calls(fetch, "/api/folders/open")).toBe(entry === "menu" ? 0 : 1);
+});

@@ -23,8 +23,11 @@ import { paneLayout, preferredMode, savedSplit, saveMode, saveSplit, type PaneMo
 const RAIL_OPEN_KEY = "sop-studio.rail-open";
 const SIDEBAR_STYLE = { "--sidebar-width": "14rem" } as CSSProperties;
 
+export type ProjectLanding = { focusReady: boolean; finish: () => void };
+
 export type WorkbenchProject = {
   workspace?: Workspace;
+  projectLanding?: ProjectLanding;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
   currentProjectId?: string;
@@ -101,6 +104,28 @@ export function WorkbenchShell({ project, chat, children }: {
     group.current?.setLayout(paneLayout(mode, split.current));
   }, [group, mode]);
 
+  const landing = chat.projectLanding;
+  useLayoutEffect(() => {
+    if (!landing) return;
+    if (route.page !== "project") {
+      // hashchange 可晚于新项目的挂载；只有用户已经离开目标才取消。
+      if (window.location.hash !== routeHref({ page: "project" })) landing.finish();
+      return;
+    }
+    if (!showCanvas) {
+      revealWorkspace();
+      return;
+    }
+    if (!landing.focusReady) return;
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === document.body) {
+        canvas.current?.querySelector<HTMLElement>("#workbench-canvas")?.focus({ preventScroll: true });
+      }
+      landing.finish();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [landing, route.page, showCanvas, revealWorkspace]);
+
   useLayoutEffect(() => {
     if (pendingEntry.current && window.location.hash !== pendingEntry.current) {
       // 有别的导航先完成时，日后打开同一地址也不再接管焦点。
@@ -131,6 +156,7 @@ export function WorkbenchShell({ project, chat, children }: {
 
   function chooseMode(next: PaneMode) {
     if (next === "agent") {
+      landing?.finish();
       pendingEntry.current = null;
       pendingReturn.current = canvas.current?.contains(document.activeElement) ? chatOrigin.current : null;
       chatOrigin.current = null;
@@ -219,6 +245,7 @@ export function WorkbenchShell({ project, chat, children }: {
             <ResizablePanel id="canvas" minSize={460} collapsible collapsedSize={0}>
               <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
                 <CanvasFrame route={route} tabbed={Boolean(activeProject) && !pinned} onView={openView}
+                  describedBy={route.page === "project" && project ? "project-overview-title" : undefined}
                   title={route.page === "settings" ? "模型与设置" : route.page === "layout" ? "版式" : "工作区"}>
                   {route.page === "settings" ? <SettingsPage />
                     : route.page === "layout" ? <LayoutPage key={route.draftId} draftId={route.draftId} />

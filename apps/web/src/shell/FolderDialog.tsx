@@ -12,7 +12,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { errorText } from "../lib/api";
 
 /** 选一个本机文件夹：桌面版可以浏览，网页里填路径。 */
-export function FolderDialog({ open, onOpenChange, title, action, initialPath = "", onSubmit }: {
+export function FolderDialog({ open, onOpenChange, title, action, initialPath = "", onSubmit, onDismissed }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -20,6 +20,7 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
   initialPath?: string;
   /** 失败时抛错，错误显示在对话框里。 */
   onSubmit: (path: string) => Promise<void>;
+  onDismissed?: () => void;
 }) {
   const [path, setPath] = useState(initialPath);
   const [error, setError] = useState("");
@@ -70,6 +71,7 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
           input.current?.focus();
         }}
         onCloseAutoFocus={(event) => {
+          onDismissed?.();
           const target = opener.current;
           opener.current = null;
           // This dialog is controlled from outside the Radix trigger, including from the empty project view.

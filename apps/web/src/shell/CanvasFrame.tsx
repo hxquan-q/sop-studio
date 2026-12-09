@@ -30,12 +30,13 @@ export function useCanvasNav() {
   return { route, visit, backToWorkspace: () => navigate(lastWorkspace.current) };
 }
 
-export function CanvasFrame({ route, tabbed, onView, title, accessory, children }: {
+export function CanvasFrame({ route, tabbed, onView, title, accessory, describedBy, children }: {
   route: Route;
   tabbed: boolean;
   onView: (view: CanvasView) => void;
   title?: string;
   accessory?: ReactNode;
+  describedBy?: string;
   children: ReactNode;
 }) {
   const frame = (
@@ -59,6 +60,7 @@ export function CanvasFrame({ route, tabbed, onView, title, accessory, children 
         {accessory && <div className="ml-auto flex min-w-0 items-center gap-2">{accessory}</div>}
       </header>
       <main id="workbench-canvas" tabIndex={-1} aria-label={route.page === "settings" ? "模型设置" : "画布内容"}
+        aria-describedby={describedBy}
         className="@container/canvas min-h-0 flex-1 overflow-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
         {tabbed ? <TabsContent value={route.page} className="h-full min-h-0">{children}</TabsContent> : children}
       </main>

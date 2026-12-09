@@ -122,12 +122,15 @@ function PanelPreviewContent({ url, label, panelId }: { url: string; label: stri
   );
 }
 
-export function PanelPreview({ entry }: { entry: Preview }) {
-  const description = `${entry.sheet} · 图位 ${entry.slot} · ${entry.id}`;
+export function PanelPreview({ entry, project, operation }: { entry: Preview; project?: string; operation?: string }) {
+  const context = [project, operation, entry.sheet].filter(Boolean);
+  const action = "预览当前图位 " + entry.slot;
+  const title = [action, ...context, entry.id].join(" · ");
+  const description = [...context, "图位 " + entry.slot, entry.id].join(" · ");
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button variant="outline" size="xs" aria-label={`预览 ${description}`}><ImageIcon />预览当前图位 {entry.slot}</Button>
+        <Button variant="outline" size="xs" aria-label={title}><ImageIcon />{action}</Button>
       </DialogTrigger>
       <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>

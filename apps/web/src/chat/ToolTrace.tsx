@@ -1,4 +1,5 @@
 import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, OctagonX, Pause, PenLine, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
+import { useId } from "react";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
 } from "@/components/ui/trace";
@@ -56,9 +57,11 @@ function Tool({ call, phase, jobs, connected, id }: {
     : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined;
   const important = render?.tone === "danger" || state === "failed";
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
+  const nextStepId = useId();
   return (
     <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 px-2.5 py-1.5 hover:bg-muted/45 focus-visible:ring-inset">
+      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 px-2.5 py-1.5 hover:bg-muted/45 focus-visible:ring-inset"
+        aria-describedby={nextStep ? nextStepId : undefined}>
         <TraceLine className="grid w-full flex-1 grid-cols-[1rem_minmax(0,1fr)] items-start gap-2">
           <TraceIcon className="mt-0.5"><Icon className={cn(state === "running" && "text-primary motion-safe:animate-spin",
             important && "text-destructive", state === "blocked" && "text-warning")} /></TraceIcon>
@@ -78,7 +81,7 @@ function Tool({ call, phase, jobs, connected, id }: {
           </span>
         </TraceLine>
       </TraceCollapsibleTrigger>
-      {nextStep && <p className={cn("mx-2.5 mb-1.5 ml-[2.125rem] min-w-0 rounded-sm border-l-2 px-2 py-1 text-xs wrap-anywhere",
+      {nextStep && <p id={nextStepId} className={cn("mx-2.5 mb-1.5 ml-[2.125rem] min-w-0 rounded-sm border-l-2 px-2 py-1 text-xs wrap-anywhere",
         important ? "border-destructive/45 bg-destructive-soft/40 text-destructive"
           : "border-warning/45 bg-warning-soft/40 text-foreground")}>{nextStep}</p>}
       <TraceCollapsibleContent className="mx-2.5! ml-[2.125rem]! mt-0! pb-1">

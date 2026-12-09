@@ -137,7 +137,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   const activeRoute = project.route.length > 0;
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
-      <WorkbenchPageHeader title={project.name} className="[&_h1]:text-lg/7"
+      <WorkbenchPageHeader title={project.name} titleId="project-overview-title" className="[&_h1]:text-lg/7"
         meta={<dl className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
           {project.model && <div className="flex min-w-0 flex-wrap gap-x-1.5">
             <dt>型号</dt><dd className="font-mono text-foreground wrap-anywhere">{project.model}</dd>

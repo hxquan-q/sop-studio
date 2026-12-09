@@ -36,7 +36,7 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
       target = { page: "operation", operationId: op.id, pageId: page.id,
         panelFocus: { projectId: ws.projectId, id: panel.id, image: panel.image } };
       detail = `${op.code} ${op.name} · ${page.sheetName}`;
-      action = `查看配图：${detail} · ${position}`;
+      action = `查看配图：${detail} · ${position} · ${ws.project.name}`;
     } else detail = "当前项目中未匹配到此版本的配图";
   } else {
     const { projectId, revision, sha256 } = artifact.workbook;
@@ -46,7 +46,7 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
     detail = match ? `XLSX · ${formatBytes(match.file.size)}` : "当前项目中未匹配到此修订的文件摘要";
     if (match) {
       target = { page: "review", revision };
-      action = `查看工作簿修订 R${revision}`;
+      action = `查看工作簿修订 R${revision} · ${ws.project.name}`;
       download = revisionUrl(projectId, revision);
       revisionEvidence = match;
     }

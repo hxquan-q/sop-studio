@@ -31,6 +31,8 @@ import { useFolder } from "./shell/useFolder";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
+type ProjectEntry = { id: string; waitForDialog: boolean };
+
 type ShellProps = {
   project?: Project;
   actions?: ReactNode;
@@ -115,13 +117,17 @@ type ProjectSelector = {
   selectProject: (id: string, restoreSwitcherFocus?: boolean) => void;
 };
 
-function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog }: ProjectSelector & {
+function LiveProject({
+  projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog, entry, finishEntry,
+}: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
   onOpenFolder: () => void;
   openProject: (id: string) => void;
   onProjectSwitcherMount: WorkbenchProject["onProjectSwitcherMount"];
   refreshCatalog: () => void;
+  entry?: ProjectEntry;
+  finishEntry: () => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
   const { result, retry, refresh } = useResource(loader);
@@ -250,6 +256,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
         project={data?.project}
         chat={{
           workspace: data && { projectId, project: data.project, pages: data.pages, revisions: data.review.history.revisions },
+          projectLanding: entry && {
+            focusReady: result.status !== "loading" && !entry.waitForDialog,
+            finish: finishEntry,
+          },
           projects,
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
@@ -397,6 +407,8 @@ function Live() {
     };
   }, []);
   const [opening, setOpening] = useState(false);
+  const [entry, setEntry] = useState<ProjectEntry>();
+  const finishEntry = useCallback(() => setEntry(undefined), []);
 
   const onProjectSwitcherMount = useCallback((projectId: string, button: HTMLButtonElement) => {
     if (pendingSwitcherFocus.current !== projectId) return;
@@ -421,22 +433,31 @@ function Live() {
   }, []);
 
   const listed = result.status === "ready" ? result.data.projects : undefined;
+  const active = selected === null ? listed?.[0]?.id : listed?.find((project) => project.id === selected)?.id;
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
-  const opened = useCallback((id: string) => {
+  const opened = useCallback((id: string, origin?: "folder") => {
+    setEntry(origin === "folder" && id !== active ? { id, waitForDialog: true } : undefined);
     selectProject(id);
     setOpening(false);
     if (listed?.some((project) => project.id === id)) refresh();
     else retry();
-  }, [selectProject, listed, refresh, retry]);
+  }, [active, selectProject, listed, refresh, retry]);
 
   const dialog = (
     <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开"
-      onSubmit={async (path) => opened((await openFolder(path)).id)} />
+      onDismissed={() => setEntry((current) =>
+        current?.waitForDialog ? { id: current.id, waitForDialog: false } : current,
+      )}
+      onSubmit={async (path) => opened((await openFolder(path)).id, "folder")} />
   );
   const chat = {
     projects: listed,
+    projectLanding: entry && {
+      focusReady: result.status !== "loading" && !entry.waitForDialog,
+      finish: finishEntry,
+    },
     onOpenFolder: () => setOpening(true),
     onOpenProject: opened,
   };
@@ -448,10 +469,11 @@ function Live() {
   } else {
     const { projects, library } = result.data;
     const firstProject = projects[0];
-    const projectId = selected === null ? firstProject?.id : projects.find((project) => project.id === selected)?.id;
+    const projectId = active;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
+        selectProject={selectProject} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
+        refreshCatalog={refresh} entry={entry?.id === projectId ? entry : undefined} finishEntry={finishEntry} />
     ) : (
       <Shell chat={chat}>
         {() => (

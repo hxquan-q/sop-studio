@@ -93,7 +93,7 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   fireEvent.click(within(dock).getByRole("button", { name: "返回纸面" }));
   await waitFor(() => expect(window.location.hash).toBe("#/operation/op/second"));
   fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
-  const workbook = await screen.findByRole("link", { name: "查看工作簿修订 R1" });
+  const workbook = await screen.findByRole("link", { name: "查看工作簿修订 R1 · 装配项目" });
   expect(workbook).toHaveAttribute("href", "/?project=project#/review/1");
   fireEvent.click(workbook);
   expect(location.pathname + location.search + location.hash).toBe(workbook.getAttribute("href"));
