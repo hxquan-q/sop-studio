@@ -3,7 +3,7 @@
 use sop_model::{Callout, FieldRef, Finding, Point, Rect, Severity};
 
 const EMU_PER_MM: i32 = 36_000;
-const BOX_HEIGHT: i32 = 7 * EMU_PER_MM;
+pub(crate) const BOX_HEIGHT: i32 = 7 * EMU_PER_MM;
 const MIN_BOX_WIDTH: i32 = 18 * EMU_PER_MM;
 const WIDTH_PER_CHAR: i32 = 3 * EMU_PER_MM + EMU_PER_MM / 2;
 const MARGIN: i32 = EMU_PER_MM;

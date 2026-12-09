@@ -213,3 +213,63 @@ fn public_occurrence_stays_inside_portrait_and_landscape_after_reopen() -> TestR
     assert_eq!(next.callouts[0].panel_id, "Panel_A01_0");
     Ok(())
 }
+
+#[test]
+#[ignore = "需要真实 SolidCraft 和公开 cylinder_twice STEP"]
+fn too_short_annotated_slot_fails_without_replacing_the_render() -> TestResult {
+    let cli = path("SOP_SOLIDCRAFT")?;
+    let step = path("SOP_PUBLIC_STEP")?;
+    let scratch = tempfile::tempdir()?;
+    let mut native = Renderer::open(&cli, &step, scratch.path())?;
+    let valid = request(0, Side::Front, &["2/5"]);
+    let original = native.render(&valid)?;
+    let mut short_slot = valid.clone();
+    // A one-row 15 pt slot is 190,500 EMU (about 5.3 mm) high.
+    short_slot.rect.cy = 190_500;
+    let failure = native
+        .render(&short_slot)
+        .err()
+        .ok_or("标注放不下仍生成了图片")?;
+    assert!(failure.to_string().contains("图位太矮"), "{failure}");
+    assert!(!native.is_broken());
+    let recovered = native.render(&valid)?;
+    assert_eq!(recovered.view, original.view);
+    assert_eq!(recovered.callouts, original.callouts);
+    assert_eq!(recovered.png, original.png);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要真实 SolidCraft 和公开 cylinder_twice STEP"]
+fn valid_narrow_and_wide_slots_keep_the_selected_surface_and_leader_inside() -> TestResult {
+    let cli = path("SOP_SOLIDCRAFT")?;
+    let step = path("SOP_PUBLIC_STEP")?;
+    let scratch = tempfile::tempdir()?;
+    let mut native = Renderer::open(&cli, &step, scratch.path())?;
+    for (cx, cy, size) in [
+        (2_286_000, 571_500, [480, 120]),
+        (571_500, 2_286_000, [120, 480]),
+    ] {
+        let mut slot = request(0, Side::Front, &["2/5"]);
+        slot.rect.cx = cx;
+        slot.rect.cy = cy;
+        slot.focus[0].label = Some("焦点".into());
+        let output = native.render(&slot)?;
+        assert_eq!(recipe(&output)?.resolution, size);
+        let [left, top, right, bottom] = silhouette_bounds(&output.png)?;
+        assert!(
+            left > 3 && top > 3 && right + 3 < size[0] as usize && bottom + 3 < size[1] as usize
+        );
+        let anchor = output.view.anchors.first().ok_or("没有可见焦点锚点")?;
+        assert_eq!(anchor.occurrence_path.as_deref(), Some("2/5"));
+        let callout = &output.callouts[0];
+        assert_eq!(callout.panel_id, slot.view_id);
+        assert_eq!(callout.text, "焦点");
+        assert_eq!(callout.anchor_id.as_deref(), Some(anchor.id.as_str()));
+        let x = f64::from(callout.tip.x) * f64::from(size[0]) / f64::from(cx);
+        let y = f64::from(callout.tip.y) * f64::from(size[1]) / f64::from(cy);
+        assert!((left as f64 - 2.0..=right as f64 + 2.0).contains(&x));
+        assert!((top as f64 - 2.0..=bottom as f64 + 2.0).contains(&y));
+    }
+    Ok(())
+}

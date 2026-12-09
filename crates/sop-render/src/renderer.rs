@@ -734,6 +734,11 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
     if request.rect.cx <= 0 || request.rect.cy <= 0 {
         return Err(RenderError::Invalid("面板尺寸无效".to_owned()));
     }
+    if !request.focus.is_empty() && request.rect.cy < plan::BOX_HEIGHT {
+        return Err(RenderError::Invalid(
+            "图位太矮，无法放下标注框，请选择更高的图位".to_owned(),
+        ));
+    }
     if request.focus.len() * RAYS_PER_FOCUS > MAX_RAYS {
         return Err(RenderError::Invalid(format!(
             "一张图最多标注 {} 个焦点件",
@@ -948,6 +953,37 @@ mod tests {
         assert_eq!(display_name("密封圈:1"), "密封圈");
         assert_eq!(display_name("A:B"), "A:B");
         assert_eq!(display_name(":3"), ":3");
+    }
+
+    #[test]
+    fn only_annotated_views_need_space_for_one_callout_box() {
+        let mut request = ViewRequest {
+            view_id: "Panel_A01_0".into(),
+            callout_prefix: "Callout_A01_0_".into(),
+            purpose: ViewPurpose::Overview,
+            focus: vec![crate::FocusTarget {
+                occurrence: "2/4".into(),
+                label: None,
+            }],
+            context: Vec::new(),
+            hidden: Vec::new(),
+            side: Side::Front,
+            intent: String::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cx: 1_524_000,
+                cy: plan::BOX_HEIGHT - 1,
+            },
+        };
+        assert!(
+            matches!(request.check(), Err(RenderError::Invalid(reason)) if reason.contains("图位太矮"))
+        );
+        request.rect.cy = plan::BOX_HEIGHT;
+        assert!(request.check().is_ok());
+        request.rect.cy = 190_500;
+        request.focus.clear();
+        assert!(request.check().is_ok());
     }
 
     #[test]
