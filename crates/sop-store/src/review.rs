@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
+use sop_ingest::BomLine;
 use sop_model::{
     Confirmation, FieldRef, FileChange, Finding, FlowStep, Operation, Page, Project, ReviewHistory,
     Revision, RevisionGate, RevisionOrigin, Severity, SignGate, SignRole, Signature, Verdict,
@@ -226,6 +227,20 @@ fn trim_problems(mut problems: Vec<String>) -> Vec<String> {
     problems
 }
 
+/// 导入记录里的受控 BOM，交复审做跨工序用量对账。
+fn audit_bom(bom: &[BomLine]) -> Vec<sop_audit::BomRow<'_>> {
+    bom.iter()
+        .map(|l| sop_audit::BomRow {
+            row: l.row,
+            sequence: &l.sequence,
+            parent_sequence: l.parent_sequence.as_deref(),
+            part_no: &l.part_no,
+            qty_product: l.qty_product.as_ref(),
+            source: &l.source,
+        })
+        .collect()
+}
+
 fn no_ingest() -> Vec<String> {
     vec!["项目还没有导入记录".to_owned()]
 }
@@ -293,6 +308,7 @@ impl Store {
                 &project,
                 &pages,
                 &ingest.findings,
+                &audit_bom(&ingest.bom),
                 latest.number,
                 &bytes,
             )?;
@@ -321,7 +337,15 @@ impl Store {
         let pages = self.pages(id)?;
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
         let audit = if let Some(ingest) = self.review_ingest(id)? {
-            sop_audit::audit_ingested(&library, &project, &pages, &ingest.findings, number, bytes)?
+            sop_audit::audit_ingested(
+                &library,
+                &project,
+                &pages,
+                &ingest.findings,
+                &audit_bom(&ingest.bom),
+                number,
+                bytes,
+            )?
         } else {
             let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
             audit.findings.extend(route_findings(&project, &pages));

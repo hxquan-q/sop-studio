@@ -6,6 +6,7 @@ use sop_model::{
     TextSection, Verdict,
 };
 
+use crate::bom::{Allocation, BomRow};
 use crate::cellref::CellRef;
 use crate::draft;
 use crate::error::{AuditError, Result};
@@ -23,25 +24,28 @@ pub fn audit(
     revision: u32,
     bytes: &[u8],
 ) -> Result<AuditResult> {
-    audit_book(library, pages, revision, bytes, false, Vec::new())
+    audit_book(library, pages, &[], revision, bytes, false, Vec::new())
 }
 
 /// 复审由真实资料导入的项目；草稿标识和配方缺项任何一项存在都不能签署。
+/// `bom` 是导入时保存的受控 BOM，用于跨工序用量对账。
 pub fn audit_ingested(
     library: &CompanyLibrary,
     project: &Project,
     pages: &[Page],
     imported: &[Finding],
+    bom: &[BomRow<'_>],
     revision: u32,
     bytes: &[u8],
 ) -> Result<AuditResult> {
     let findings = draft::recipe_draft_findings(project, pages, imported);
-    audit_book(library, pages, revision, bytes, true, findings)
+    audit_book(library, pages, bom, revision, bytes, true, findings)
 }
 
 fn audit_book(
     library: &CompanyLibrary,
     pages: &[Page],
+    bom: &[BomRow<'_>],
     revision: u32,
     bytes: &[u8],
     ingested: bool,
@@ -49,6 +53,7 @@ fn audit_book(
 ) -> Result<AuditResult> {
     let book = Workbook::open(bytes)?;
     let mut draft = !findings.is_empty();
+    let mut allocation = Allocation::new(bom);
     for page in pages {
         let layout = layout(library, &page.layout_id)?;
         if !book.has_sheet(&page.sheet_name) {
@@ -67,11 +72,16 @@ fn audit_book(
             continue;
         }
         let sheet = book.sheet(&page.sheet_name)?;
+        allocation.add(
+            &page.sheet_name,
+            &read::rows(&sheet, &layout.map.materials)?,
+        );
         let sheet_drafts = draft::sheet_findings(layout, page, &sheet, ingested)?;
         draft |= !sheet_drafts.is_empty();
         findings.extend(sheet_drafts);
         findings.extend(check_page(layout, page, &sheet, ingested)?);
     }
+    findings.extend(allocation.findings());
     Ok(AuditResult {
         revision,
         verdict: if draft {
