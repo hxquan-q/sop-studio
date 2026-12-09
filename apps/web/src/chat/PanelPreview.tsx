@@ -9,27 +9,38 @@ import { projectFileUrl } from "../lib/api";
 import type { PageWrite } from "../model/PageWrite";
 import type { Workspace } from "./labels";
 
-type Preview = { id: string; pageId: string; projectId: string; sheet: string; slot: number; image: string };
+type PreviewLocation = { id: string; pageId: string; projectId: string; sheet: string; slot: number };
+type Preview = PreviewLocation & { image: string };
+export type PanelArtifact =
+  | { kind: "current"; entry: Preview }
+  | { kind: "historical"; entry: PreviewLocation };
 
-export function panelPreviews(ws: Workspace | undefined, conversationProject: string | undefined,
-  turnId: string, writes: readonly PageWrite[]): Preview[] {
+export function panelArtifacts(ws: Workspace | undefined, conversationProject: string | undefined,
+  turnId: string, writes: readonly PageWrite[]): PanelArtifact[] {
   if (!ws || ws.project.id !== ws.projectId || conversationProject !== ws.projectId) return [];
   const pages = new Map(ws.pages.map((page) => [page.id, page]));
-  const seen = new Set<string>();
-  const previews: Preview[] = [];
+  const bySlot = new Map<string, PanelArtifact>();
   for (const write of writes) {
     if (write.projectId !== ws.projectId || write.turnId !== turnId || write.target.kind !== "panel" ||
         (write.actor.kind !== "agent" && write.actor.kind !== "subAgent") || write.state.kind === "reverted" || !/^media\/[0-9a-f]{16}\.png$/.test(write.after)) continue;
     const page = pages.get(write.pageId);
     const target = write.target.id;
-    const index = page?.panels.findIndex(({ id, image }) => id === target && image === write.after) ?? -1;
-    if (!page || index < 0) continue;
+    const index = page?.panels.findIndex(({ id }) => id === target) ?? -1;
+    const current = page?.panels[index]?.image;
+    if (!page || !current) continue;
     const key = JSON.stringify([page.id, target]);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    previews.push({ id: target, pageId: page.id, projectId: ws.projectId, sheet: page.sheetName, slot: index + 1, image: write.after });
+    const entry = { id: target, pageId: page.id, projectId: ws.projectId, sheet: page.sheetName, slot: index + 1 };
+    if (current === write.after) bySlot.set(key, { kind: "current", entry: { ...entry, image: current } });
+    // 同一轮先后写过多张时，仍使用当前匹配的图片。历史标记不携带可下载的旧路径。
+    else if (!bySlot.has(key)) bySlot.set(key, { kind: "historical", entry });
   }
-  return previews;
+  return [...bySlot.values()];
+}
+
+export function panelPreviews(ws: Workspace | undefined, conversationProject: string | undefined,
+  turnId: string, writes: readonly PageWrite[]): Preview[] {
+  return panelArtifacts(ws, conversationProject, turnId, writes)
+    .flatMap((artifact) => artifact.kind === "current" ? [artifact.entry] : []);
 }
 
 function PanelPreviewContent({ url, label, panelId }: { url: string; label: string; panelId: string }) {
@@ -116,12 +127,12 @@ export function PanelPreview({ entry }: { entry: Preview }) {
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button variant="outline" size="xs" aria-label={`预览 ${description}`}><ImageIcon />预览图位 {entry.slot}</Button>
+        <Button variant="outline" size="xs" aria-label={`预览 ${description}`}><ImageIcon />预览当前图位 {entry.slot}</Button>
       </DialogTrigger>
       <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>预览工序配图</DialogTitle>
-          <DialogDescription className="wrap-anywhere">{description}</DialogDescription>
+          <DialogDescription className="wrap-anywhere">当前配图 · {description}</DialogDescription>
         </DialogHeader>
         <PanelPreviewContent url={projectFileUrl(entry.projectId, entry.image)} label={`${description} 的配图`} panelId={entry.id} />
       </DialogContent>
