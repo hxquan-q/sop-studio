@@ -1,5 +1,5 @@
 import {
-  Brain, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -170,18 +170,14 @@ function BlockView({ block, ctx, live, last, turn }: {
   switch (block.kind) {
     case "thought": {
       const secs = thoughtSeconds(block);
-      const thinking = live && secs === undefined;
+      const processing = live && secs === undefined;
       return (
         <Trace>
-          <TraceCollapsible>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={thinking ? "running" : undefined}>
-                <TraceIcon><Brain /></TraceIcon>
-                <TraceTitle>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</TraceTitle>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent className="text-xs whitespace-pre-wrap">{block.text}</TraceCollapsibleContent>
-          </TraceCollapsible>
+          <TraceLine role={processing ? "status" : undefined} status={processing ? "running" : undefined}>
+            <TraceIcon>{processing ? <LoaderCircle className="motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
+            <TraceTitle>{processing ? "模型处理中" : "模型处理"}</TraceTitle>
+            {secs !== undefined && <TraceDescription>{`${secs} 秒`}</TraceDescription>}
+          </TraceLine>
         </Trace>
       );
     }
