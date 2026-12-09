@@ -11,7 +11,6 @@ mod comments;
 mod create;
 mod edit;
 mod error;
-mod export_media;
 mod folder;
 mod import;
 mod layout_draft;

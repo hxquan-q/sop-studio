@@ -775,6 +775,17 @@ fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResul
             {"revision":rev1.number,"state":"unknown"}, {"revision":rev2.number,"state":"unknown"}
         ])
     );
+    fs::write(&image_path, &first_png)?;
+    assert!(matches!(
+        store.generate(ID),
+        Err(StoreError::Integrity(reason))
+            if reason.contains("OP2") && reason.contains("Panel_OP2_1") && reason.contains("与归档摘要不符")
+    ));
+    assert_eq!(
+        store.latest_revision(ID)?.map(|rev| rev.number),
+        Some(rev2.number)
+    );
+    assert_eq!(fs::read(&image_path)?, first_png);
     fs::write(image_path, &next_png)?;
     let mut amended = replacement();
     let ViewSource::Cad { recipe } = &mut amended.view.source else {
