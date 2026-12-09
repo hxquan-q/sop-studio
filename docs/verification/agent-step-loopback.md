@@ -27,4 +27,4 @@ cargo test --locked -p sop-server --test agent_public_http -- --ignored --test-t
 
 继续只出一次图并生成 R1。从旧游标重复连接两次，必须看到相同事件、仅一条答复及各一份出图和工作簿回执。再关闭并重开服务，从持久存储核对原轮次、步骤、配图草稿、R1 文件的原字节与凭证仍一致，R2 不存在。这里销毁并重建本机服务运行时，不是操作系统重启；也未测试出图进行中强制杀进程或真实 Rebon 的进程退出。
 
-真实 Rebon 模型推理、Windows 桌面和 Office 客户端不在这一验收范围。
+真实 Rebon 模型推理、Windows 桌面和 Office 客户端不在这一验收范围。另见[需单独授权的真实模型验收](live-model-sop.md)。

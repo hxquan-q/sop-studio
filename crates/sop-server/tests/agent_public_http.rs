@@ -3,6 +3,11 @@
 #[allow(dead_code, reason = "这里只复用合成 BOM 和真实上传表单")]
 mod sample;
 
+#[path = "sample/model_acceptance.rs"]
+mod model_acceptance;
+
+use model_acceptance::STEP_SHA;
+
 use std::{
     collections::BTreeMap,
     env,
@@ -26,17 +31,12 @@ use serde_json::{Value, json};
 use sop_agent::{AgentError, LaunchSpec, Launched, Launcher, fake::FakeLauncher};
 use sop_model::{
     Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, Conversation, EventBody, FieldRef,
-    JobState, ModelRef, Page, PageWrite, Project, ReceiptSourceBinding, ReceiptWorkbook,
-    ReviewState, RevisionReceipt, SelectorRole, ShapeKind, SignGate, TextSection, ToolOutcome,
-    Turn, TurnOutcome, UserMessage, ViewSource, WorkbookArtifact, WriteState,
+    JobState, ModelRef, Page, PageWrite, Project, ReceiptSourceBinding, ReviewState,
+    RevisionReceipt, SelectorRole, SignGate, TextSection, ToolOutcome, Turn, TurnOutcome,
+    UserMessage, ViewSource, WorkbookArtifact, WriteState,
 };
 use sop_server::{AppState, ChatConfig, ConversationView, RenderJob};
 use sop_store::{IngestRecord, Store, sha256_hex};
-use sop_writer::{
-    BookView, SourceBook,
-    drawing::Drawing,
-    package::{parse_rels, rels_path, resolve_target},
-};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -46,7 +46,6 @@ use tokio::{
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
-const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本页配图核对";
 
@@ -1016,44 +1015,19 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         "没有人工确认不得当放行版"
     );
     assert!(review.history.signatures.is_empty());
-    let book = BookView::open(&xlsx)?;
-    let sheet = book.sheet(&page.sheet_name)?;
-    assert_eq!(sheet.text("S1")?.as_deref(), Some("A01"));
-    assert_eq!(sheet.text("B28")?.as_deref(), Some("PART-1"));
-    assert_eq!(sheet.text("A5")?, Some(format!("1、{STEP_TEXT}")));
-    let pos = sheet
-        .shape(&panel.id)
-        .and_then(|record| record.from)
-        .ok_or("缺图位")?;
-    assert_eq!((pos.col, pos.row), (14, 3));
-    let other = book.sheet(&neighbor.sheet_name)?;
-    assert_eq!(other.text("S1")?.as_deref(), Some("A02"));
-    assert!(
-        !other
-            .shapes()
-            .iter()
-            .any(|shape| shape.kind == ShapeKind::Picture)
-    );
-    assert_eq!(
-        embedded_png(&xlsx, &page.sheet_name, &panel.id)?,
-        png.as_ref()
-    );
+    assert_eq!(output.steps, [STEP_TEXT]);
     let receipt: RevisionReceipt = studio
         .read(&format!("{project}/revisions/{revision}/receipt"))
         .await?;
-    assert_eq!(receipt.xlsx_sha256, *sha256);
     assert_eq!(receipt.source_binding, ReceiptSourceBinding::NotRecorded);
-    let ReceiptWorkbook::Observed {
-        embedded_pictures, ..
-    } = &receipt.workbook
-    else {
-        return Err("归档回执未观察到图片".into());
-    };
-    assert_eq!(embedded_pictures.len(), 1);
-    assert_eq!(embedded_pictures[0].sheet_name, page.sheet_name);
-    assert_eq!(embedded_pictures[0].drawing_name, panel.id);
-    assert_eq!(embedded_pictures[0].from_cell.as_deref(), Some("O4"));
-    assert_eq!(embedded_pictures[0].sha256, sha256_hex(&png));
+    model_acceptance::check(
+        &product,
+        [&output, &neighbor_after],
+        &review,
+        &receipt,
+        &xlsx,
+        &png,
+    )?;
     if restart {
         let end = generated.last().ok_or("没有生成轮结束事件")?.seq;
         let replay = studio
@@ -1236,36 +1210,6 @@ async fn assert_waiting(studio: &Studio, page: &str, review: &str) -> Result {
         "未回答时不能先生成工作簿"
     );
     Ok(())
-}
-
-/// 独立沿 OOXML 关系读字节，不能只信 API 回执或任意包内图片。
-fn embedded_png(workbook: &[u8], sheet: &str, panel: &str) -> Result<Vec<u8>> {
-    let book = SourceBook::open(workbook)?;
-    let package = book.package();
-    let sheet_part = &book
-        .sheets()
-        .iter()
-        .find(|s| s.name == sheet)
-        .ok_or("没有目标工作表")?
-        .part;
-    let drawing = parse_rels(&package.text(&rels_path(sheet_part))?)?
-        .into_iter()
-        .find(|rel| rel.kind() == "drawing" && !rel.external)
-        .ok_or("没有工作表绘图关系")?;
-    let drawing_part = resolve_target(sheet_part, &drawing.target);
-    let anchor = Drawing::parse(&package.text(&drawing_part)?)?
-        .anchors()?
-        .into_iter()
-        .find(|anchor| anchor.name == panel)
-        .ok_or("没有指定工序图位锚点")?;
-    let image = parse_rels(&package.text(&rels_path(&drawing_part))?)?
-        .into_iter()
-        .find(|rel| rel.kind() == "image" && !rel.external && anchor.embeds.contains(&rel.id))
-        .ok_or("图位没有内嵌图片关系")?;
-    Ok(package
-        .get(&resolve_target(&drawing_part, &image.target))
-        .ok_or("没有实际图片字节")?
-        .to_vec())
 }
 
 async fn wait_ingest(studio: &Studio, path: &str) -> Result<IngestRecord> {
