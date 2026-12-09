@@ -391,10 +391,21 @@ impl Store {
     /// 删除对话及其事件、轮次与任务账本（保留已落库的页面写入追溯记录）。
     pub fn delete_conversation(&mut self, id: &str) -> Result<()> {
         self.conversation(id)?;
-        if last_turn(&self.db, id)?.is_some_and(|t| t.outcome.is_none()) {
+        let tx = self.db.transaction()?;
+        if last_turn(&tx, id)?.is_some_and(|t| t.outcome.is_none()) {
             return Err(StoreError::Conflict("对话正在运行，请先停止再删除".into()));
         }
-        let tx = self.db.transaction()?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns t JOIN page_writes w ON w.turn_id = t.id
+             WHERE t.conversation_id = ?1 AND w.state = 'draft')",
+            [id],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Err(StoreError::Conflict(
+                "该对话还有待确认的草稿，请先确认或撤回草稿，再删除对话".into(),
+            ));
+        }
         tx.execute("DELETE FROM events WHERE conversation_id = ?1", [id])?;
         tx.execute("DELETE FROM turns WHERE conversation_id = ?1", [id])?;
         tx.execute("DELETE FROM ledger_tasks WHERE conversation_id = ?1", [id])?;
@@ -1373,25 +1384,32 @@ impl Store {
         for (turn_id, cid) in &turns {
             for w in out.iter().filter(|w| w.turn_id == *turn_id) {
                 update_write(&tx, w)?;
-                push_event(
-                    &tx,
-                    cid,
-                    None,
-                    &writer,
-                    EventBody::Write { write: w.clone() },
-                )?;
+                if let Some(cid) = cid {
+                    push_event(
+                        &tx,
+                        cid,
+                        None,
+                        &writer,
+                        EventBody::Write { write: w.clone() },
+                    )?;
+                }
             }
         }
         tx.commit()?;
         Ok(out)
     }
 
-    /// 草稿所在的轮次和对话，按首次出现的顺序。
-    fn write_turns(&self, writes: &[PageWrite]) -> Result<Vec<(String, String)>> {
-        let mut out: Vec<(String, String)> = Vec::new();
+    /// 旧版删除对话后也会保留页面草稿；处理它们时没有对话可追加事件。
+    fn write_turns(&self, writes: &[PageWrite]) -> Result<Vec<(String, Option<String>)>> {
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
         for w in writes {
             if !out.iter().any(|(t, _)| *t == w.turn_id) {
-                out.push((w.turn_id.clone(), self.turn(&w.turn_id)?.conversation_id));
+                let cid = match self.turn(&w.turn_id) {
+                    Ok(turn) => Some(turn.conversation_id),
+                    Err(StoreError::NotFound(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                out.push((w.turn_id.clone(), cid));
             }
         }
         Ok(out)
@@ -1477,26 +1495,30 @@ impl Store {
             let own: Vec<&PageWrite> = writes.iter().filter(|w| w.turn_id == *turn_id).collect();
             for w in &own {
                 update_write(&tx, w)?;
+                if let Some(cid) = cid {
+                    push_event(
+                        &tx,
+                        cid,
+                        None,
+                        &writer,
+                        EventBody::Write {
+                            write: (*w).clone(),
+                        },
+                    )?;
+                }
+            }
+            if let Some(cid) = cid {
                 push_event(
                     &tx,
                     cid,
                     None,
                     &writer,
-                    EventBody::Write {
-                        write: (*w).clone(),
+                    EventBody::Reverted {
+                        turn_id: turn_id.clone(),
+                        cells: distinct_cells(own.iter().copied())?,
                     },
                 )?;
             }
-            push_event(
-                &tx,
-                cid,
-                None,
-                &writer,
-                EventBody::Reverted {
-                    turn_id: turn_id.clone(),
-                    cells: distinct_cells(own.iter().copied())?,
-                },
-            )?;
         }
         tx.commit()?;
         Ok(writes)

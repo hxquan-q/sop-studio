@@ -25,10 +25,11 @@ use serde_json::{Value, json};
 use sop_model::{
     Actor, ChatMode, CommentTarget, CompanyLibrary, EventBody, FieldRef, LayoutDraft,
     LayoutDraftUpdate, MaterialAttr, ModelRef, NewComment, Page, Project, ProjectPatch, Quantity,
-    Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, ToolOutcome, UserMessage,
+    Revision, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, TextSection, ToolOutcome,
+    TurnOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
-use sop_store::{ConversationUpdate, Store, StoreError};
+use sop_store::{ConversationUpdate, DraftCell, Store, StoreError};
 use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -186,6 +187,116 @@ fn post_xlsx(uri: &str, bytes: Vec<u8>) -> Result<Request<Body>, Box<dyn Error>>
         .header(header::HOST, "[::1]:5180")
         .header(header::CONTENT_TYPE, XLSX)
         .body(Body::from(bytes))?)
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_requires_resolving_its_own_drafts() -> TestResult {
+    let (dir, app) = app()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let model = ModelRef {
+        provider_id: "local".into(),
+        model: "test-model".into(),
+    };
+    let mut draft = |title: &str, text: &str| -> Result<_, Box<dyn Error>> {
+        let c = store.create_conversation(title, Some(ID), ChatMode::Dispatch, model.clone())?;
+        let turn = store.start_turn(
+            &c.id,
+            UserMessage {
+                text: "改写工序步骤".into(),
+                mentions: vec![],
+                focus: None,
+                attachments: vec![],
+            },
+            ChatMode::Dispatch,
+            model.clone(),
+        )?;
+        let version = store.versioned_page(ID, "OP2")?.version;
+        store.write_drafts(
+            ID,
+            "OP2",
+            &turn.id,
+            &Actor::Agent {
+                model: model.clone(),
+            },
+            version,
+            vec![DraftCell {
+                target: FieldRef::Text {
+                    section: TextSection::Steps,
+                    index: Some(0),
+                },
+                after: text.into(),
+                rationale: "合成步骤检查".into(),
+                sources: vec![],
+            }],
+        )?;
+        Ok((c.id, turn.id))
+    };
+    let (older, first) = draft("准备工序", "核对第一版")?;
+    let (other, second) = draft("独立对话", "核对另一个对话的版本")?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+    let delete = |cid: &str| -> Result<_, Box<dyn Error>> {
+        Ok(Request::delete(format!("/api/conversations/{cid}"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())?)
+    };
+
+    let running = send(&app, delete(&older)?).await?;
+    assert_eq!(running.status, StatusCode::CONFLICT);
+    assert!(
+        running.json()?["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("先停止"))
+    );
+    store.finish_turn(&first, TurnOutcome::Stopped)?;
+    let blocked = send(&app, delete(&older)?).await?;
+    assert_eq!(
+        blocked.status,
+        StatusCode::CONFLICT,
+        "停止后仍有未决草稿，删除会话不能让它失去来源"
+    );
+    assert!(
+        blocked.json()?["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("待确认"))
+    );
+    assert_eq!(
+        send(&app, get(&format!("/api/conversations/{older}"))?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+
+    let resolved = send(
+        &app,
+        post_json(
+            &format!("/api/turns/{first}/revert"),
+            &json!({"by":"合成核对人"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(resolved.status, StatusCode::OK);
+    assert_eq!(resolved.json()?[0]["state"]["kind"], "reverted");
+    assert_eq!(
+        send(&app, delete(&older)?).await?.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, get(&format!("/api/conversations/{older}"))?)
+            .await?
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, get(&format!("/api/conversations/{other}"))?)
+            .await?
+            .status,
+        StatusCode::OK
+    );
+    let pending = store.page_drafts(ID, "OP2")?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].turn_id, second);
+    assert_eq!(store.page(ID, "OP2")?.steps[0], "核对另一个对话的版本");
+    Ok(())
 }
 
 #[tokio::test]
