@@ -1,18 +1,19 @@
 import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
-import { useRef, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, useRef, type MouseEvent, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
 import { FindingList } from "@/components/FindingList";
 import { SourceList } from "@/components/SourceList";
 import { formatDateTime, refLabel, signGateReasons, signRoleLabels } from "@/lib/labels";
-import { routeHref } from "@/lib/route";
+import { projectRouteHref, routeHref } from "@/lib/route";
 import { cn } from "@/lib/utils";
 import type { AuditResult } from "../../model/AuditResult";
 import type { Comment } from "../../model/Comment";
 import type { Confirmation } from "../../model/Confirmation";
 import type { FileChange } from "../../model/FileChange";
 import type { FileDiff } from "../../model/FileDiff";
+import type { Finding } from "../../model/Finding";
 import type { Page } from "../../model/Page";
 import type { Revision } from "../../model/Revision";
 import type { RevisionGate } from "../../model/RevisionGate";
@@ -138,13 +139,65 @@ function WorkbookChange({ change, pages, status }: { change: FileChange; pages: 
   );
 }
 
-function ReviewFindings({ audit, pages, isLatest, hasOrderChange }: {
-  audit?: AuditResult; pages: Page[]; isLatest: boolean; hasOrderChange: boolean;
+function savedFigure(finding: Finding, pages: readonly Page[]) {
+  const { pageId, target, expected, actual } = finding;
+  // 与审计器的结构化图像摘要发现一致，不从文案、工作表名或图位序号猜测。
+  if (!pageId || target.kind !== "panel" || finding.severity !== "review" ||
+    finding.id !== `${pageId}:panel:${target.id}:image` ||
+    !expected?.match(/^[0-9a-f]{16}$/) || !actual?.match(/^[0-9a-f]{16}$/) || expected === actual) return;
+  const matchingPages = pages.filter((page) => page.id === pageId);
+  if (matchingPages.length !== 1) return;
+  const page = matchingPages[0]!;
+  const panels = page.panels.filter((panel) => panel.id === target.id);
+  const image = `media/${expected}.png`;
+  if (panels.length !== 1 || panels[0]?.image !== image) return;
+  return { page, panel: panels[0], image };
+}
+
+type ImageReturn = { projectId: string; revision: string; finding: string; from: string; to: string };
+
+function ReviewFindings({ audit, pages, isLatest, revision, projectId, hasOrderChange }: {
+  audit?: AuditResult; pages: Page[]; isLatest: boolean; revision: Revision; projectId?: string; hasOrderChange: boolean;
 }) {
   const linkedPages = isLatest ? pages.filter((page) => audit?.findings.some((finding) => finding.pageId === page.id)) : [];
+  const links = useRef(new Map<string, HTMLAnchorElement>());
+  const binding = `${revision.number}:${revision.file.sha256}`;
+
+  useLayoutEffect(() => {
+    const state = window.history.state;
+    const pending = state?.sopReviewImageReturn as ImageReturn | undefined;
+    if (!pending || pending.from !== window.location.href || pending.projectId !== projectId || pending.revision !== binding) return;
+    const { sopReviewImageReturn: _, ...rest } = state;
+    window.history.replaceState(rest, "");
+    const link = isLatest ? links.current.get(pending.finding) : undefined;
+    if (link?.href === pending.to && document.activeElement === document.body) link.focus();
+  }, [audit, binding, isLatest, projectId]);
+
+  const renderFigure = (finding: Finding) => {
+    const exact = isLatest && projectId && savedFigure(finding, pages);
+    if (!exact || !projectId) return null;
+    const { page, panel, image } = exact;
+    const href = projectRouteHref(projectId, { page: "operation", operationId: page.operationId, pageId: page.id,
+      panelFocus: { projectId, id: panel.id, image } });
+    function remember(event: MouseEvent<HTMLAnchorElement>) {
+      if (!projectId || event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const state = window.history.state;
+      if (state != null && (typeof state !== "object" || Array.isArray(state))) return;
+      const pending: ImageReturn = { projectId, revision: binding, finding: finding.id, from: window.location.href, to: event.currentTarget.href };
+      window.history.replaceState({ ...state, sopReviewImageReturn: pending }, "");
+    }
+    return <Button asChild variant="outline" size="sm" className="h-auto min-w-0 max-w-full self-start py-1.5 text-left whitespace-normal">
+      <a href={href} onClick={remember} ref={(node) => {
+        if (node) links.current.set(finding.id, node);
+        else links.current.delete(finding.id);
+      }}>
+        <span className="min-w-0 wrap-anywhere">查看已保存配图 · {page.sheetName}</span><ArrowUpRight data-icon="inline-end" />
+      </a>
+    </Button>;
+  };
   return (
     <WorkbenchSection title="独立复审" meta={audit && `发现 ${audit.findings.length} 项`} bodyClassName="mt-0">
-      {audit ? <FindingList findings={audit.findings} variant="inset" /> : <p className={muted}>未审计</p>}
+      {audit ? <FindingList findings={audit.findings} variant="inset" renderAction={renderFigure} /> : <p className={muted}>未审计</p>}
       {audit?.findings.length === 0 && hasOrderChange && (
         <p className="mt-1 text-xs text-muted-foreground">独立复审无发现，不代表文件级次序变动已被人工确认。</p>
       )}
@@ -307,7 +360,7 @@ export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, 
 }) {
   const showEvidenceFirst = audit?.verdict !== "blocked" && gate?.gate === "needsConfirmation"
     && !!diff?.changes.some(isWorkbookChange);
-  const findings = <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />;
+  const findings = <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} revision={revision} projectId={projectId} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />;
   const evidence = <ReviewChanges revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} focusRef={changesRef} />;
   return (
     <div className="grid min-w-0 items-start gap-4 @min-[51rem]/canvas:grid-cols-[minmax(0,1.55fr)_minmax(16.5rem,1fr)]">

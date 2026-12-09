@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import type { Finding } from "../model/Finding";
@@ -10,9 +11,10 @@ type FindingListProps = {
   variant?: "cards" | "inset";
   /** 提供时，点击发现会选中它指向的字段。 */
   onPick?: (target: FieldRef, finding: Finding) => void;
+  renderAction?: (finding: Finding) => ReactNode;
 };
 
-export function FindingList({ findings, onPick, variant = "cards" }: FindingListProps) {
+export function FindingList({ findings, onPick, renderAction, variant = "cards" }: FindingListProps) {
   if (findings.length === 0) return <p className="text-xs text-muted-foreground">无发现</p>;
   return (
     <ul className={cn("flex min-w-0 flex-col", variant === "inset" ? "divide-y" : "gap-2")}>
@@ -54,6 +56,7 @@ export function FindingList({ findings, onPick, variant = "cards" }: FindingList
               <div className="flex flex-col gap-1">{body}</div>
             )}
             {finding.sources.length > 0 && <SourceList sources={finding.sources} />}
+            {renderAction?.(finding)}
           </li>
         );
       })}
