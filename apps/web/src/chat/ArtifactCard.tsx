@@ -36,7 +36,7 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
       target = { page: "operation", operationId: op.id, pageId: page.id,
         panelFocus: { projectId: ws.projectId, id: panel.id, image: panel.image } };
       detail = `${op.code} ${op.name} · ${page.sheetName}`;
-      action = `查看配图：${detail} · ${position} · ${ws.project.name}`;
+      action = `定位图位 · ${detail} · ${position} · ${ws.project.name}`;
     } else detail = "当前项目中未匹配到此版本的配图";
   } else {
     const { projectId, revision, sha256 } = artifact.workbook;
@@ -46,7 +46,7 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
     detail = match ? `XLSX · ${formatBytes(match.file.size)}` : "当前项目中未匹配到此修订的文件摘要";
     if (match) {
       target = { page: "review", revision };
-      action = `查看工作簿修订 R${revision} · ${ws.project.name}`;
+      action = `查看修订 R${revision} · ${ws.project.name}`;
       download = revisionUrl(projectId, revision);
       revisionEvidence = match;
     }
@@ -90,6 +90,7 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
   const item = describeArtifact(artifact, ws);
   if (!item) return null;
   const { title, detail, action, target, preview, download, revisionEvidence } = item;
+  const location = `${detail} · ${ws.project.name}`;
   const thumbnailFailed = Boolean(preview && preview === failedSource);
   const status = cardStatus(artifact, Boolean(target), thumbnailFailed);
 
@@ -115,18 +116,20 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
           </AttachmentDescription>}
         </AttachmentContent>
         {target && action && <AttachmentActions className="col-start-2 min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
-          {preview && <ArtifactPreview key={preview} title={title} location={detail} fileUrl={preview}
+          {preview && <ArtifactPreview key={preview} title={title} location={location} fileUrl={preview}
             draft={artifact.kind === "panel" && artifact.write.state.kind === "draft"}
             locate={(close) => (
-              <ArtifactLink projectId={ws.projectId} route={target} label="在工序定位图位" size="sm" variant="default"
+              <ArtifactLink projectId={ws.projectId} route={target} label={`在工序定位图位 · ${title} · ${location}`} size="sm" variant="default"
                 onNavigate={(route, id) => { close(); onNavigate(route, id); }}>在工序定位图位</ArtifactLink>
             )} />}
           <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview ? "ghost" : "outline"}
             workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
-            {artifact.kind === "workbook" ? "查看修订" : "定位图位"}
+            {revisionEvidence ? `查看修订 R${revisionEvidence.number}` : "定位图位"}
           </ArtifactLink>
-          {download && <Button asChild size="xs" variant="ghost">
-            <a href={download}><Download data-icon="inline-start" />下载 XLSX</a>
+          {download && revisionEvidence && <Button asChild size="xs" variant="ghost">
+            <a href={download} aria-label={`下载 XLSX · R${revisionEvidence.number} · ${ws.project.name}`}>
+              <Download data-icon="inline-start" />下载 XLSX
+            </a>
           </Button>}
         </AttachmentActions>}
       </div>

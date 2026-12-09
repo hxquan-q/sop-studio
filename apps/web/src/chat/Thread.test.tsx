@@ -136,19 +136,22 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
   const current = context(state, { ws, cid: "c1", conversationProject: "p" });
   const view = (ctx: ThreadContext) => <MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>;
   const { rerender } = render(view(current));
-  expect(screen.getByRole("link", { name: "查看工作簿修订 R2 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/2");
-  expect(screen.getByRole("link", { name: "查看工作簿修订 R3 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/3");
-  expect(screen.getAllByRole("link", { name: /^查看工作簿修订/ })).toHaveLength(2);
+  expect(screen.getByRole("link", { name: "查看修订 R2 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/2");
+  expect(screen.getByRole("link", { name: "查看修订 R3 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/3");
+  expect(screen.getAllByRole("link", { name: /^查看修订/ })).toHaveLength(2);
+  expect(screen.getByRole("link", { name: "下载 XLSX · R2 · 合成工程" })).toHaveAttribute("href", "/api/projects/p/revisions/2/file");
+  expect(screen.getByRole("link", { name: "下载 XLSX · R3 · 合成工程" })).toHaveAttribute("href", "/api/projects/p/revisions/3/file");
   expect(screen.getAllByText("已归档", { exact: true })).toHaveLength(2);
   const mismatched = revision(3, { kind: "excelReturn", fileName: "回收.xlsx" });
   mismatched.file.sha256 = "b".repeat(64);
   rerender(view({ ...current, ws: { ...ws, revisions: [revision(2), mismatched] } }));
-  expect(screen.queryByRole("link", { name: "查看工作簿修订 R3 · 合成工程" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "查看修订 R3 · 合成工程" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "下载 XLSX · R3 · 合成工程" })).not.toBeInTheDocument();
   expect(screen.getByText("当前项目中未匹配到此修订的文件摘要")).toBeVisible();
   rerender(view({ ...current, conversationProject: "other" }));
   expect(screen.queryByRole("region", { name: "本轮产物" })).not.toBeInTheDocument();
   rerender(view({ ...current, cid: "other-conversation" }));
-  expect(screen.queryByRole("link", { name: /^查看工作簿修订/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /^查看修订/ })).not.toBeInTheDocument();
 });
 
 it("单次工具调用的文字状态从真实回执变化，调用成功不把出图作业当成完成", () => {
