@@ -279,7 +279,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
       {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
         openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
       <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)]">
-        <div className="col-span-full flex min-w-0 items-center gap-2 border-b bg-card px-4 py-2">
+        <div className="col-span-full flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-card px-4 py-2">
           {hideList && project.route.length > 1 && (
             <div className="mr-1 inline-flex items-center gap-0.5 border-r pr-1.5">
               <Tooltip>
@@ -306,7 +306,7 @@ export function OperationPage({ project, library, review, pages, operationId, as
           <code className="shrink-0 font-mono text-base font-semibold whitespace-nowrap">{operation.code}</code>
           <h1 className="max-w-[50%] shrink-0 truncate text-base font-semibold">{operation.name}</h1>
           <StateBadge state={operation.state} />
-          {page && pageDrafts.cells.length > 0 ? <span className="min-w-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
+          {page && pageDrafts.cells.length > 0 ? <span className="max-w-full shrink-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
             : page && summary && <span className="min-w-0 truncate text-sm text-muted-foreground">{summary}</span>}
           {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
           <span className="flex-1" />
@@ -330,7 +330,8 @@ export function OperationPage({ project, library, review, pages, operationId, as
             )
           )}
           {drafts && page && pageDrafts.cells.length > 0 && (
-            <DraftActions projectId={drafts.projectId} pageId={page.id}
+            <DraftActions key={JSON.stringify([drafts.projectId, page.id])}
+              projectId={drafts.projectId} pageId={page.id} operationCode={operation.code} sheetName={page.sheetName}
               compare={compare} setCompare={setCompare} done={() => {
                 pageDrafts.reload();
                 drafts.refresh();
