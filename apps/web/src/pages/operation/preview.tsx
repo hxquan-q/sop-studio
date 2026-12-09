@@ -94,6 +94,7 @@ export function Pick({ target, className, style, label, look = "cell", children 
       tabIndex={0}
       aria-pressed={isSelected}
       aria-label={label}
+      data-sheet-panel={target.kind === "panel" ? target.id : undefined}
       className={classes}
       style={style}
       onClick={(event) => {

@@ -166,6 +166,8 @@ function PageWorkspace({
     setDock(next);
   }
   const closeDock = useCallback(() => {
+    const linkedPanel = dock?.kind === "artifact" && panelFocus?.id;
+    const paperHref = routeHref({ page: "operation", operationId: operation.id, pageId: page.id });
     leaveArtifact();
     // 窄画布里检查器占满宽度时纸面被隐藏，滚动位置会丢；关闭后放回原处。
     const sheet = paper.current;
@@ -177,10 +179,25 @@ function PageWorkspace({
         sheet.scrollTop = saved.top;
         sheet.scrollLeft = saved.left;
       }
+      if (linkedPanel && sheet?.isConnected && window.location.hash === paperHref) {
+        // 只在同一张已校验的纸面返回同一个图位，不滚动画布或相邻栏。
+        const matches = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sheet-panel]"))
+          .filter((panel) => panel.dataset.sheetPanel === linkedPanel);
+        const panel = matches.length === 1 ? matches[0] : undefined;
+        panel?.focus({ preventScroll: true });
+        if (panel && document.activeElement === panel) {
+          const bounds = panel.getBoundingClientRect();
+          const top = bounds.top - sheet.getBoundingClientRect().top - sheet.clientTop;
+          if (sheet.clientHeight > 0 && (top < 0 || top + bounds.height > sheet.clientHeight)) {
+            sheet.scrollBy({ top: top + (bounds.height - sheet.clientHeight) / 2, behavior: "instant" });
+          }
+          return;
+        }
+      }
       const trigger = opener.current;
       (trigger?.isConnected ? trigger : inspectButton.current)?.focus({ preventScroll: true });
     });
-  }, [leaveArtifact]);
+  }, [dock, leaveArtifact, operation.id, page.id, panelFocus]);
   function select(ref: FieldRef | null, origin?: HTMLElement) {
     if (editing) return;
     if (ref) openDock({ kind: "field", target: ref }, origin);
