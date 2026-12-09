@@ -1,5 +1,6 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,27 @@ struct Part {
     path: Vec<u64>,
     name: String,
     bounds: Bounds,
+    definitions: Vec<PlacedDefinition>,
+}
+
+#[derive(Clone)]
+struct PlacedDefinition {
+    id: u64,
+    path: Vec<u64>,
+}
+
+impl PlacedDefinition {
+    fn from_body(body: &Value) -> Option<Self> {
+        Some(Self {
+            id: body.get("component")?.as_u64()?,
+            path: body
+                .get("path")?
+                .as_array()?
+                .iter()
+                .map(Value::as_u64)
+                .collect::<Option<_>>()?,
+        })
+    }
 }
 
 /// 出图时对模型显示状态做过的改动，出图后据此恢复。
@@ -84,6 +106,7 @@ struct Shot {
     png: Vec<u8>,
     /// 每个焦点件第一条落在自身可见表面上的拾取结果。
     hits: Vec<Option<Hit>>,
+    shared_appearance: bool,
 }
 
 #[derive(Clone)]
@@ -183,6 +206,13 @@ impl Renderer {
             path: path.to_vec(),
             name,
             bounds: Bounds::from_properties(&value)?,
+            definitions: value
+                .get("bodies")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(PlacedDefinition::from_body)
+                .collect(),
         })
     }
 
@@ -206,10 +236,21 @@ impl Renderer {
             changes.hidden.clone_from(&paths.hidden);
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
-        // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
-        // 焦点件按组件基名分组赋高对比色（单组件纯细节图若无参照件则用白模+微暖高亮）。
-        let mut context_components: Vec<String> =
-            context.iter().map(|part| part.name.clone()).collect();
+        let reference_definitions = definitions_by_id(context, &paths.hidden);
+        // 颜色写到组件定义。只对有不同实例共用定义的焦点停用高亮。
+        let neutral_focus: BTreeSet<&str> = focus
+            .iter()
+            .filter(|part| {
+                part.visible_definitions(&paths.hidden)
+                    .any(|body| different_placement_of(body, &reference_definitions))
+            })
+            .map(|part| part.name.as_str())
+            .collect();
+        let mut context_components: Vec<String> = context
+            .iter()
+            .map(|part| part.name.clone())
+            .chain(neutral_focus.iter().map(|name| (*name).to_owned()))
+            .collect();
         context_components.sort();
         context_components.dedup();
         if !context_components.is_empty() {
@@ -239,7 +280,11 @@ impl Renderer {
         let is_detail = request.purpose == ViewPurpose::Foolproof
             || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
         let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
-        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
+        for (idx, (_, mut components)) in focus_groups.into_iter().enumerate() {
+            components.retain(|name| !neutral_focus.contains(name.as_str()));
+            if components.is_empty() {
+                continue;
+            }
             changes.colored.extend(components.iter().cloned());
             let color = if pure_white_detail {
                 WHITE_MODEL
@@ -326,7 +371,12 @@ impl Renderer {
             self.pick(orbit, focus, &paths.hidden, visible_scope)?
         };
         let png = self.screenshot(orbit, size)?;
-        Ok(Shot { orbit, png, hits })
+        Ok(Shot {
+            orbit,
+            png,
+            hits,
+            shared_appearance: !neutral_focus.is_empty(),
+        })
     }
 
     fn visibility(&mut self, params: Value) -> Result<(), RenderError> {
@@ -482,6 +532,20 @@ impl Renderer {
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
         let mut findings = Vec::new();
+        if shot.shared_appearance {
+            findings.push(Finding {
+                id: format!("render:{}:shared-appearance", request.view_id),
+                severity: Severity::Review,
+                page_id: None,
+                target: FieldRef::Panel {
+                    id: request.view_id.clone(),
+                },
+                message: "焦点与参照复用同一组件，图片以白模展示。请按实例标注核对，或仅指定焦点件重新出图。".to_owned(),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
         let mut marks = Vec::with_capacity(focus.len());
         for (index, (part, target)) in focus.iter().zip(&request.focus).enumerate() {
             let k = index + 1;
@@ -569,6 +633,40 @@ impl Renderer {
             findings,
         }
     }
+}
+
+impl Part {
+    fn visible_definitions<'a>(
+        &'a self,
+        hidden: &'a [Vec<u64>],
+    ) -> impl Iterator<Item = &'a PlacedDefinition> {
+        self.definitions
+            .iter()
+            .filter(move |body| !hidden.iter().any(|prefix| body.path.starts_with(prefix)))
+    }
+}
+
+fn definitions_by_id<'a>(
+    parts: &'a [Part],
+    hidden: &'a [Vec<u64>],
+) -> BTreeMap<u64, BTreeSet<&'a [u64]>> {
+    let mut definitions = BTreeMap::<u64, BTreeSet<&[u64]>>::new();
+    for body in parts
+        .iter()
+        .flat_map(|part| part.visible_definitions(hidden))
+    {
+        definitions.entry(body.id).or_default().insert(&body.path);
+    }
+    definitions
+}
+
+fn different_placement_of(
+    focus: &PlacedDefinition,
+    references: &BTreeMap<u64, BTreeSet<&[u64]>>,
+) -> bool {
+    references
+        .get(&focus.id)
+        .is_some_and(|paths| paths.len() > 1 || !paths.contains(focus.path.as_slice()))
 }
 
 impl ViewRequest {
@@ -842,11 +940,46 @@ mod tests {
     }
 
     #[test]
+    fn shared_appearance_needs_same_definition_at_another_visible_path() {
+        let a = PlacedDefinition {
+            id: 3,
+            path: vec![2, 4],
+        };
+        let b = PlacedDefinition {
+            id: 3,
+            path: vec![2, 5],
+        };
+        let c = PlacedDefinition {
+            id: 6,
+            path: vec![2, 6],
+        };
+        let reference = [Part {
+            path: vec![2],
+            name: "参照组件".into(),
+            bounds: Bounds {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+            definitions: vec![a.clone(), b, c],
+        }];
+        assert!(different_placement_of(
+            &a,
+            &definitions_by_id(&reference, &[])
+        ));
+        let hidden = [vec![2, 5]];
+        assert!(!different_placement_of(
+            &a,
+            &definitions_by_id(&reference, &hidden)
+        ));
+    }
+
+    #[test]
     fn probe_sample_caps_and_spans_endpoints() -> Result<(), RenderError> {
         let parts: Vec<Part> = (0..20)
             .map(|i| Part {
                 path: vec![i],
                 name: format!("p{i}"),
+                definitions: Vec::new(),
                 bounds: Bounds {
                     min: [0.0, 0.0, 0.0],
                     max: [1.0, 1.0, 1.0],
