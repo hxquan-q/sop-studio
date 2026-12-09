@@ -31,7 +31,7 @@ import type { UserMessage } from "../model/UserMessage";
 import { measuredProgress, renderEvidence, renderJobEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
-import { changedPages, thoughtSeconds, type Block, type Replay, type TurnView } from "./replay";
+import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { PanelPreview, panelArtifacts } from "./PanelPreview";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
@@ -417,23 +417,20 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   const ask = ctx.state.asks[questionId];
   const [picked, setPicked] = useState<number>();
   const [other, setOther] = useState("");
-  const [busy, setBusy] = useState(false);
+  const cid = ctx.cid;
+  const replyKey = cid && ask?.turnId && questionCanBeAnswered(ctx.state, questionId, ctx.turns)
+    ? JSON.stringify([cid, ask.turnId, questionId]) : undefined;
+  const { phase, request } = useControlRequest(replyKey);
   if (!ask) return null;
   const answer = ask.answer;
   const done = answer !== undefined;
-  const canAnswer = ctx.feedAvailable && !ctx.stopping && ctx.state.running !== undefined && ask.turnId === ctx.state.running.id;
-  const waiting = !done && canAnswer;
+  const waiting = Boolean(replyKey) && ctx.conversationLoaded !== false && ctx.feedAvailable && !ctx.stopping;
+  const pending = controlPending(phase);
   const chosen = answer?.kind === "choice" ? answer.index : done ? undefined : picked;
 
-  const reply = async (choice: AnswerChoice) => {
-    const cid = ctx.cid;
-    if (!cid || busy || !waiting) return;
-    setBusy(true);
-    try {
-      await ctx.run(() => answerQuestion(cid, questionId, choice));
-    } finally {
-      setBusy(false);
-    }
+  const reply = (choice: AnswerChoice) => {
+    if (!cid || !waiting || pending) return;
+    void request(() => answerQuestion(cid, questionId, choice));
   };
   const submit = () => {
     if (other.trim()) void reply({ kind: "other", text: other.trim() });
@@ -446,12 +443,18 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
         waiting ? "border-warning/30 bg-warning-soft" : "bg-card")}>
       <div className="flex flex-wrap items-center gap-1.5">
         <MessageCircleQuestion className={cn("size-4 shrink-0", waiting ? "text-warning" : "text-muted-foreground")} aria-hidden="true" />
-        <WorkbenchStatus tone={waiting ? "warning" : "neutral"}>{waiting ? "等你回答" : done ? "已记录答复" : ctx.feedAvailable ? "提问已结束" : "状态未同步"}</WorkbenchStatus>
+        <span role="status">
+          <WorkbenchStatus tone={waiting ? pending ? "info" : "warning" : "neutral"}>{
+            done ? "已记录答复" : !ctx.feedAvailable ? "状态未同步"
+              : waiting ? phase === "accepted" ? "答复已受理，等待记录" : phase === "requesting" ? "正在提交答复" : "等你回答"
+              : "提问已结束"
+          }</WorkbenchStatus>
+        </span>
       </div>
       <p className="font-medium wrap-anywhere">{ask.prompt}</p>
       <div className="flex flex-col gap-1.5">
         {ask.options.map((option, i) => (
-          <button type="button" key={i} aria-pressed={chosen === i} disabled={!waiting || busy}
+          <button type="button" key={i} aria-pressed={chosen === i} disabled={!waiting || pending}
             onClick={() => { setPicked(i); setOther(""); }}
             className="flex flex-col items-start gap-0.5 rounded-md border bg-background px-3 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
             <span className="font-medium wrap-anywhere">{option.label}</span>
@@ -467,7 +470,7 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
         {answer?.kind === "other"
           ? <p className="text-muted-foreground">{`你的答复：${answer.text}`}</p>
           : waiting && (
-            <Input placeholder="其他…" aria-label="其他答案" value={other} disabled={busy} className="bg-background"
+            <Input placeholder="其他…" aria-label="其他答案" value={other} readOnly={pending} className="bg-background"
               onChange={(e) => { setOther(e.target.value); setPicked(undefined); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submit(); }} />
           )}
@@ -476,8 +479,11 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
         answer.kind === "skipped" && <p className="text-muted-foreground">已跳过</p>
       ) : waiting && (
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" disabled={busy || (picked === undefined && !other.trim())} onClick={submit}>回答</Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void reply({ kind: "skipped" })}>先跳过</Button>
+          {phase === "rejected" && <p role="alert" className="w-full text-xs text-destructive">未收到答复确认，请核对记录后重试。</p>}
+          <Button size="sm" aria-disabled={pending || (picked === undefined && !other.trim())}
+            className="aria-disabled:opacity-50" onClick={submit}>回答</Button>
+          <Button size="sm" variant="ghost" aria-disabled={pending}
+            className="aria-disabled:opacity-50" onClick={() => reply({ kind: "skipped" })}>先跳过</Button>
         </div>
       )}
     </div>

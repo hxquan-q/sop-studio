@@ -262,7 +262,7 @@ export function ChatPanel({
   const runningKey = cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined;
   const stop = useControlRequest(runningKey);
   const stopping = controlPending(stop.phase);
-  const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
+  const questionId = feedAvailable && !stopping && view ? waitingQuestion(state, view.turns) : undefined;
   const activity = runningTurnActivity(state);
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
@@ -315,7 +315,7 @@ export function ChatPanel({
       )}
       {questionId && (
         <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
-          <span className="font-medium text-warning">本轮等待你的答复</span>
+          <span className="font-medium text-warning">当前提问</span>
           <Button size="xs" variant="outline" onClick={() => {
             const target = questionDestination(state, questionId);
             if (target && jump.current?.(target)) return;
@@ -432,7 +432,7 @@ export function ChatPanel({
               {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
                 : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
                 : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
-                : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
+                : questionId ? <WorkbenchStatus tone="warning">待处理提问</WorkbenchStatus>
                 : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
                 : activity === "working" ? <WorkbenchStatus tone="info">执行中</WorkbenchStatus>
                 : activity === "toolRequested" ? <WorkbenchStatus tone="info">工具已请求</WorkbenchStatus>
