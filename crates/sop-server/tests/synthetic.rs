@@ -403,6 +403,114 @@ async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_sl
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn export_rejects_a_wrong_restored_cad_picture_without_changing_old_revision() -> TestResult {
+    let (dir, store) = seeded()?;
+    let observer = Store::open(store.root())?;
+    let (folder, solidcraft) = stage_public_cylinders(dir.path())?;
+    let app = router(store, None, Some(solidcraft))?;
+    let (pid, imported) = open_and_import(&app, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    let page = observer
+        .pages(&pid)?
+        .into_iter()
+        .find(|p| p.header.operation_code == "A01")
+        .ok_or("没有装配工序")?;
+    let import = observer.ingest_record(&pid)?;
+    let candidates = &import.matches.lines[0].candidates;
+    assert_eq!(candidates.len(), 2);
+    let first_occurrence = &candidates[0].occurrence_id;
+    let second_occurrence = &candidates[1].occurrence_id;
+    assert_ne!(first_occurrence, second_occurrence);
+    let project = format!("/api/projects/{pid}");
+    let views = format!("{project}/pages/{}/views", page.id);
+    let generate = || post_json(&format!("{project}/generate"), &json!({}));
+    let download = |number| get(&format!("{project}/revisions/{number}/file"));
+    let image_path = || -> Result<PathBuf, Box<dyn Error>> {
+        let page = observer.page(&pid, &page.id)?;
+        assert_eq!(page.panels.len(), 1);
+        Ok(observer.project_file(&pid, &page.panels[0].image)?)
+    };
+
+    let first = json!({"purpose": "localAssembly", "slot": 0, "side": "front", "intent": "确认首件位置", "focus": [{"occurrence": first_occurrence}]});
+    let finished = wait_for_render(&app, &views, &first).await?;
+    assert_eq!(finished["state"]["kind"], "done", "{finished}");
+    let file1 = image_path()?;
+    let png1 = fs::read(&file1)?;
+    assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let generated = send(&app, generate()?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    assert_eq!(generated.json()?["number"], 1);
+    let before = send(&app, download(1)?).await?;
+    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(
+        generated.json()?["file"]["sha256"],
+        sha256_hex(&before.body)
+    );
+
+    let second = json!({"purpose": "localAssembly", "slot": 0, "side": "back", "intent": "改画另一件背面", "focus": [{"occurrence": second_occurrence}], "context": [first_occurrence]});
+    let finished = wait_for_render(&app, &views, &second).await?;
+    assert_eq!(finished["state"]["kind"], "done", "{finished}");
+    let file2 = image_path()?;
+    let png2 = fs::read(&file2)?;
+    assert!(png2.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(sha256_hex(&png1), sha256_hex(&png2));
+    assert_ne!(file1, file2);
+    // 模拟从工程备份错还原了另一张有效 PNG，而不是损坏 PNG 或修改 STEP。
+    fs::write(&file2, &png1)?;
+    let mismatched = send(&app, generate()?).await?;
+    assert_eq!(
+        mismatched.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "错图不应成为新修订：{}",
+        mismatched.json()?
+    );
+    let message = mismatched.json()?["error"]
+        .as_str()
+        .ok_or("没有核对失败说明")?
+        .to_owned();
+    assert!(
+        message.contains("A01") && message.contains("摘要") && message.contains("恢复"),
+        "{message}"
+    );
+    assert!(!message.contains(dir.path().to_str().ok_or("缺少测试路径")?));
+    assert_eq!(
+        observer
+            .latest_revision(&pid)?
+            .ok_or("没有已有修订")?
+            .number,
+        1
+    );
+    assert_eq!(send(&app, download(1)?).await?.body, before.body);
+    assert_eq!(fs::read(&file2)?, png1, "生成失败不能自动覆盖工程文件");
+
+    fs::write(&file2, &png2)?;
+    let repaired = send(&app, generate()?).await?;
+    assert_eq!(repaired.status, StatusCode::OK);
+    assert_eq!(repaired.json()?["number"], 2);
+    let after = send(&app, download(2)?).await?;
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(repaired.json()?["file"]["sha256"], sha256_hex(&after.body));
+    let sheet = sop_writer::BookView::open(&after.body)?.sheet(&page.sheet_name)?;
+    let anchor = sheet
+        .shape("Panel_A01_0")
+        .and_then(|s| s.from)
+        .ok_or("没有目标图位")?;
+    assert_eq!((anchor.col, anchor.row), (0, 5));
+    for (workbook, expected) in [(&before.body, &png1), (&after.body, &png2)] {
+        let package = sop_writer::Package::from_bytes(workbook)?;
+        let media: Vec<_> = package
+            .names()
+            .filter(|path| path.starts_with("xl/media/panel"))
+            .collect();
+        assert_eq!(media.len(), 1);
+        assert_eq!(package.get(media[0]), Some(expected.as_slice()));
+    }
+    assert_eq!(send(&app, download(1)?).await?.body, before.body);
+    Ok(())
+}
+
 async fn wait_for_render(app: &Router, url: &str, order: &Value) -> Result<Value, Box<dyn Error>> {
     let queued = send(app, post_json(url, order)?).await?;
     assert_eq!(queued.status, StatusCode::ACCEPTED);
