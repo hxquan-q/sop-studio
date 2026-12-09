@@ -9,7 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, routeHref, type Route, selectedProjectId } from "./lib/route";
+import { navigate, parseRoute, routeHref, type Route, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -117,6 +117,12 @@ type ProjectSelector = {
   selectProject: (id: string, enterCanvas: boolean) => void;
 };
 
+type WorkbookOrigin = { projectId: string; revision?: number };
+
+function matchesWorkbookOrigin(scope: WorkbookOrigin | undefined, projectId: string, revision: number | undefined) {
+  return scope?.projectId === projectId && scope.revision === revision;
+}
+
 function LiveProject({
   projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog, entry, finishEntry,
 }: ProjectSelector & {
@@ -157,8 +163,8 @@ function LiveProject({
       window.removeEventListener("popstate", leftView);
     };
   }, []);
-  const [workbookError, setWorkbookError] = useState("");
-  const [returnFeedback, setReturnFeedback] = useState<WorkbookReturnState>();
+  const [workbookError, setWorkbookError] = useState<{ scope: WorkbookOrigin; message: string }>();
+  const [returnFeedback, setReturnFeedback] = useState<{ scope: WorkbookOrigin; state: WorkbookReturnState }>();
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
   const [reviewReading, setReviewReading] = useState(false);
@@ -189,38 +195,41 @@ function LiveProject({
   }, []);
   const ownsWorkspace = () => active.current && (selectedProjectId() ?? projectId) === projectId;
   const data = result.status === "ready" ? result.data : undefined;
+  const latest = data?.review.history.revisions.reduce<number | undefined>((max, item) => Math.max(max ?? 0, item.number), undefined);
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
   const authoringLocked = Boolean(mutation) || Boolean(decision) || folder.busy || folder.state?.import.kind === "running";
   const workLocked = authoringLocked || render.busy;
 
-  async function saveWorkbook(kind: "generate" | "return", request: () => Promise<Revision>) {
+  function workbookOrigin(): WorkbookOrigin | undefined {
+    const route = parseRoute(window.location.hash);
+    if (route.page !== "review" || (route.revision ?? latest) !== latest || !ownsWorkspace()) return;
+    return { projectId, revision: latest };
+  }
+
+  async function generateDraft() {
+    const scope = workbookOrigin();
+    if (!scope) return;
     const startedAt = window.location.href;
     const startedVersion = navigationVersion.current;
-    setMutation(kind);
-    setWorkbookError("");
+    setMutation("generate");
+    setWorkbookError(undefined);
     setReturnFeedback(undefined);
     try {
-      const revision = await request();
+      const revision = await generate(projectId);
       if (!ownsWorkspace()) return;
-      if (kind === "generate") {
-        setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
-      }
+      setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
       // 回执会更新修订清单，但用户离开后不能替他再选页；走开再返回也算离开。
       if (window.location.href === startedAt && navigationVersion.current === startedVersion) {
         navigate({ page: "review", revision: revision.number });
       }
       refresh();
-      if (kind === "generate" && loaded?.folder) folder.reload();
+      if (loaded?.folder) folder.reload();
     } catch (error) {
-      setWorkbookError(`${kind === "generate" ? "生成 SOP" : "回传 XLSX"} 失败：${errorText(error)}`);
+      if (ownsWorkspace()) setWorkbookError({ scope, message: `生成 SOP 失败：${errorText(error)}` });
     } finally {
       setMutation(undefined);
     }
-  }
-
-  function generateDraft() {
-    return saveWorkbook("generate", () => generate(projectId));
   }
 
   async function updateRecipe(pageId: string, recipe: RecipeUpdate) {
@@ -234,11 +243,13 @@ function LiveProject({
   }
 
   async function returnWorkbook(file: File) {
+    const scope = workbookOrigin();
+    if (!scope) return;
     const startedAt = window.location.href;
     const startedVersion = navigationVersion.current;
     setMutation("return");
-    setWorkbookError("");
-    setReturnFeedback({ kind: "reading", fileName: file.name });
+    setWorkbookError(undefined);
+    setReturnFeedback({ scope, state: { kind: "reading", fileName: file.name } });
     try {
       const revision = await uploadRevision(projectId, file);
       if (!ownsWorkspace()) return;
@@ -248,7 +259,7 @@ function LiveProject({
       }
       refresh();
     } catch (error) {
-      if (ownsWorkspace()) setReturnFeedback(returnFailure(file.name, error));
+      if (ownsWorkspace()) setReturnFeedback({ scope, state: returnFailure(file.name, error) });
     } finally {
       setMutation(undefined);
     }
@@ -286,8 +297,9 @@ function LiveProject({
                 error={result.error} cause={result.cause} reading={reviewReading} onRetry={(focused) => retryReview(route.revision, focused)} />
             : <LoadError error={result.error} retry={retry} />;
           const { project, pages, review, ingest, canRender, comments } = result.data;
-          const latest = review.history.revisions.reduce<number | undefined>((max, item) => Math.max(max ?? 0, item.number), undefined);
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
+          const errorHere = matchesWorkbookOrigin(workbookError?.scope, projectId, viewedRevision) ? workbookError?.message : undefined;
+          const returnHere = matchesWorkbookOrigin(returnFeedback?.scope, projectId, viewedRevision) ? returnFeedback?.state : undefined;
           const regeneratePrimary = latest === undefined ||
             review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale");
           const activeDecision = decision && decision.revision.number === latest && decision.revision.number === viewedRevision
@@ -321,8 +333,8 @@ function LiveProject({
                       <Spinner aria-hidden="true" />
                       {render.job?.state.kind === "running" ? render.job.state.stage : "正在生成工序图…"}
                     </p>}
-                    {workbookError && <p role="alert" className="rounded-md bg-destructive-soft px-3 py-2 text-sm wrap-anywhere text-destructive">{workbookError}</p>}
-                    {returnFeedback && <WorkbookReturnFeedback state={returnFeedback} source={latest === undefined ? undefined : {
+                    {errorHere && <p role="alert" className="rounded-md bg-destructive-soft px-3 py-2 text-sm wrap-anywhere text-destructive">{errorHere}</p>}
+                    {returnHere && <WorkbookReturnFeedback state={returnHere} source={latest === undefined ? undefined : {
                       number: latest, href: revisionUrl(projectId, latest),
                       stale: review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale") ?? false,
                     }} />}
