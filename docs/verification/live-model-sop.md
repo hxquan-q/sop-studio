@@ -1,6 +1,6 @@
 # 真实模型验收：同名 STEP 实例到 SOP 草稿
 
-**状态：未运行真实模型。** [Rebon 阶段 0](rebon.md) 用正式 Rebon 和本机脚本提供方验证协议；[公开 STEP 回归](agent-step-loopback.md) 用确定性 ACP 对端和真实 SolidCraft 验证应用链路。两者都不能证明模型会自行提问、选择工具和交付 SOP。本验收需另跑，不加入 CI。
+**这是验收规程，不是实时模型通过记录。** [Rebon 阶段 0](rebon.md) 用正式 Rebon 和本机脚本提供方验证协议；[公开 STEP 回归](agent-step-loopback.md) 用确定性 ACP 对端和真实 SolidCraft 验证应用链路。两者都不能证明模型会自行提问、选择工具和交付 SOP。本验收需另跑，不加入 CI。
 
 ## 1. 离线准备
 
@@ -50,6 +50,38 @@ cargo test --locked --offline -p sop-server --test agent_model_acceptance check_
 
 校验器离线检查 A01 的 `S1`、`B28`、`A5`，从 OOXML 工作表与绘图关系读出 `O4` 内嵌图，并比对实际下载和 R1 凭证的 PNG 摘要；A02 不含图。当前归档凭证不冻结 CAD 绑定，需另核对项目实际图稿中的 `2/5` 和图稿草稿出处中的公开 STEP 摘要；不要把凭证误当来源签名。
 
-只汇报四类摘要：**通过／失败／未运行与失败阶段**；Studio 提交及两构件版本、批准用于报告的模型标识；`发送→首张指认卡`、`回答→图完成`、`回答→R1 可下载` 和实际问题/写入/作业/修订数量；STEP、PNG、XLSX 的 SHA-256。不要公布服务地址、模型调用原文、请求头、密钥、思考、整段对话或 JSON 文件。不比较跨平台图片固定 SHA，以本次下载与本次文件内嵌字节一致为准。
+## 5. 运行阶段报告：只收计数和白名单标签
+
+在同一次操作的专用证据目录写入 `run-summary.json`。输入只来自该次获准运行的传输计数和本机 Studio 的事件、写入、作业及修订计数；不从提示词、上游响应正文或错误字符串猜测。仓库不提供联网采集器，也不运行额外探针。若失败没有直接分层证据，用 `unknownTransport`；另一个进程获得的无密钥 DNS 结果、连接测试或 /models 响应，不能填进本次模型调用记录。样例仅演示**本机替身**的分类，不是运行结果：
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "localStub",
+  "transportAttempts": [{"kind": "unknownTransport"}],
+  "progress": {
+    "toolCalls": 0,
+    "typedCadQuestions": 0,
+    "acceptedCadChoices": 0,
+    "preChoiceMutations": 0,
+    "draftWrites": 0,
+    "renderJobs": 0,
+    "completedRenderJobs": 0,
+    "workbookRevisions": 0
+  }
+}
+```
+
+- `source`：只有操作者已另外核实本次确实用获准模型执行，才记录 `approvedRun`；脚本、假 ACP 或替身提供方一律 `localStub`。工具不会自行认证提供方或摘要来源。
+- `transportAttempts`：按时间顺序记录本次实际模型请求；未发起时为空。直接证实 DNS 解析失败才记 `dnsFailure`；直接证实 TCP 未建立、或 TLS 建立失败，分别记 `noTcpConnection`、`tlsFailure`；连接阶段已知而未收到 HTTP 响应记 `noHttpResponse`。已收到最终 HTTP 状态记 `{"kind":"http","status":401}` 这类对象。401/403 表示认证或访问被拒，不代替服务方对具体原因的核验；其他状态只报原状态，不据此推断余额、预算或密钥。只看见通用网络错误时不要写 DNS 失败。
+- `progress`：只计本次工作对话的 Studio 工具调用、实际结构化 CAD 卡和接受的选择，与已落库草稿写入、不同的作业及其终态、实际形成的归档修订。第 3 节选前核对到的写入、作业和修订违规总数填 `preChoiceMutations`，不能清理后再按最终状态补零。准备输入、探针或人工补图不计为模型行动。
+
+```sh
+cargo test --locked --offline -p sop-server --test agent_model_acceptance check_run_evidence -- --ignored --exact --nocapture
+```
+
+命令只输出分类、HTTP 状态及计数；未知字段或互相矛盾的计数不会产生报告。收到 2xx 但没有 Studio 工具是 `responseWithoutTools`；有工具但没有写入、作业和文件是 `toolsWithoutOutput`，都不是成功。即使计数满足一次指认、一次选择、一份完成图和唯一 R1，也只会在同一目录的实际文件通过第 4 节独立检查后给 `approvedRunArtifactsVerified`；合成全链最高只报 `localStubArtifactsVerified`。未通过真实验收时命令返回非零。该检查不认证运行/文件同源，没有签名或账单证明；操作者仍须保留同一轮边界、独立核对 A02 全页未变和选前状态，并通过原有授权与停止规则约束运行。不要拼接旧的合成产物与新摘要。
+
+只汇报四类摘要：**通过／失败／未运行与归类阶段**；Studio 提交及两构件版本、批准用于报告的模型标识；`发送→首张指认卡`、`回答→图完成`、`回答→R1 可下载` 和实际问题/写入/作业/修订数量；STEP、PNG、XLSX 的 SHA-256。不要公布服务地址、模型调用原文、请求头、密钥、思考、整段对话或 JSON 文件。不比较跨平台图片固定 SHA，以本次下载与本次文件内嵌字节一致为准。
 
 本验收有意从可提问的已分料工序开始；不是“一句话从陌生项目完成所有工序”、视觉模型识图质量、桌面安装或 Office 客户端验收。需要分别验证这些能力。
