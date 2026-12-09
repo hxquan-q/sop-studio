@@ -1,9 +1,6 @@
-import { Check, ChevronDown, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, Layers, PencilLine, Settings } from "lucide-react";
-import { useRef, type ReactNode } from "react";
+import { ChevronDown, FileSpreadsheet, Layers, Settings } from "lucide-react";
+import type { ReactNode } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu,
   SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarTrigger,
@@ -16,6 +13,7 @@ import { stateLabels, type StateKind } from "../lib/labels";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
 import { FolderOutputs, FolderSources } from "./FolderGroups";
+import { ProjectPicker } from "./ProjectPicker";
 import type { FolderView } from "./useFolder";
 
 const STATE_DOTS: Record<StateKind, string> = {
@@ -77,7 +75,6 @@ export function ProjectSidebar({
   settingsActive: boolean;
   onSettings: () => void;
 }) {
-  const projectMenu = useRef<HTMLButtonElement>(null);
   const activeId = currentProjectId ?? ws?.projectId;
   const active = project ?? projects?.find((p) => p.id === activeId);
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -86,7 +83,6 @@ export function ProjectSidebar({
     : settings.status === "error" ? "读不到对话设置"
     : settings.status === "loading" ? "读取中"
     : usable ? defaultModel(ready)?.model.split("/").pop() ?? "" : "未配置模型";
-  const subtitle = active?.folder ?? [active?.model, active?.revision].filter(Boolean).join(" · ");
 
   return (
     <Sidebar role="complementary" aria-label="导航">
@@ -98,43 +94,8 @@ export function ProjectSidebar({
         </div>
         <SidebarMenu>
           <SidebarMenuItem>
-            {projects && projects.length > 0 ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <SidebarMenuButton ref={projectMenu} size="lg" aria-label="切换项目" title={active?.folder}
-                    className="border bg-background shadow-xs data-[state=open]:bg-sidebar-accent">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-soft text-primary">
-                      <FolderKanban className="size-4" />
-                    </span>
-                    <span className="grid min-w-0 flex-1 leading-tight">
-                      <span className="truncate font-medium">{active?.name ?? "选择项目"}</span>
-                      {subtitle && <span className="truncate font-mono text-xs text-muted-foreground">{subtitle}</span>}
-                    </span>
-                    <ChevronsUpDown className="ml-auto text-muted-foreground" />
-                  </SidebarMenuButton>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="w-(--radix-dropdown-menu-trigger-width) min-w-60">
-                  <DropdownMenuLabel>项目</DropdownMenuLabel>
-                  {projects.map((p) => (
-                    <DropdownMenuItem key={p.id} onSelect={() => onSelectProject?.(p.id)}>
-                      <FolderKanban />
-                      <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      {p.id === activeId && <Check />}
-                    </DropdownMenuItem>
-                  ))}
-                  <DropdownMenuSeparator />
-                  {onEditProject && <DropdownMenuItem onSelect={() => onEditProject(projectMenu.current ?? undefined)}><PencilLine />项目信息</DropdownMenuItem>}
-                  {onOpenFolder && <DropdownMenuItem onSelect={() => onOpenFolder(projectMenu.current ?? undefined)}><FolderOpen />打开文件夹</DropdownMenuItem>}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : (
-              <SidebarMenuButton size="lg" className="border border-dashed" onClick={(event) => onOpenFolder?.(event.currentTarget)}>
-                <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
-                  <FolderOpen className="size-4" />
-                </span>
-                <span className="font-medium">打开文件夹</span>
-              </SidebarMenuButton>
-            )}
+            <ProjectPicker projects={projects} active={active} activeId={activeId}
+              onSelectProject={onSelectProject} onEditProject={onEditProject} onOpenFolder={onOpenFolder} />
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
