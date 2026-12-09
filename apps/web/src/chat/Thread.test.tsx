@@ -47,3 +47,38 @@ it("模型处理只显示公开状态和时间，不提供可展开的内部内�
   expect(screen.getByText("合成公开答复")).toBeVisible();
   expect(container).not.toHaveTextContent("synthetic-nonpublic-marker");
 });
+
+it("改动卡链接区分同一工序的不同工作表，只能定位当前对话自己的项目", () => {
+  const page: import("../model/Page").Page = {
+    id: "sheet-a", operationId: "op", layoutId: "layout", sheetName: "合成首表",
+    header: { product: "", operationCode: "010", operationName: "合成装配", hsf: false, esd: false, keyStation: false },
+    document: { number: "", templateNo: "", page: 1, pages: 2 }, materials: [], steps: [], notes: [], mutualCheck: [], selfCheck: [],
+    technicalRequirements: [], parameters: [], tools: [], overrides: [], panels: [], signoff: {}, callouts: [], history: [],
+  };
+  const project: import("../model/Project").Project = { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [],
+    substitutions: [], book: [], route: [{ id: "op", code: "010", name: "合成装配", kind: "assembly", keyStation: false,
+      noNewMaterial: false, state: { kind: "draft" } }] };
+  const write = (pageId: string): import("../model/PageWrite").PageWrite => ({
+    id: pageId, projectId: "p", pageId, turnId: "c1-t1", actor: agent, target: { kind: "panel", id: "slot" },
+    before: "", after: "", rationale: "合成变更", sources: [], baseVersion: 1, at, state: { kind: "draft" },
+  });
+  const state = replay([
+    event(1, { kind: "turnStarted", message: { text: "合成工序请求", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, { kind: "write", write: write("sheet-a") }),
+    event(3, { kind: "write", write: write("sheet-b") }),
+    event(4, { kind: "turnFinished", outcome: { kind: "completed" }, pages: ["sheet-a", "sheet-b"], cells: 2 }),
+  ]);
+  const ctx: ThreadContext = {
+    ws: { projectId: "p", project, pages: [page, { ...page, id: "sheet-b", sheetName: "合成续页" }] },
+    cid: "c1", conversationProject: "p", currentPage: "sheet-b", state,
+    turns: [{ id: "c1-t1", conversationId: "c1", seq: 1, startedAt: at, finishedAt: at, mode: "dispatch", model: agent.model }],
+    run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
+  };
+  const { rerender } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
+  expect(screen.getByRole("link", { name: /合成首表/ })).toHaveAttribute("href", "#/operation/op/sheet-a");
+  const exact = screen.getByRole("link", { name: /合成续页/ });
+  expect(exact).toHaveAttribute("href", "#/operation/op/sheet-b");
+  expect(exact).toHaveAttribute("aria-current", "page");
+  rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, conversationProject: "other" }} /></MessageScrollerProvider>);
+  expect(screen.queryByRole("link", { name: /010/ })).not.toBeInTheDocument();
+});

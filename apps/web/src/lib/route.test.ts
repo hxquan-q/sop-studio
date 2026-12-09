@@ -17,3 +17,10 @@ describe("版式路由", () => {
     expect(parseRoute(routeHref(route))).toEqual(route);
   });
 });
+
+it("同一道工序的明确续页可用链接来回传递，旧工序链接仍兼容", () => {
+  const exact = { page: "operation", operationId: "装配/A", pageId: "续页 2/下" } as const;
+  expect(parseRoute(routeHref(exact))).toEqual(exact);
+  expect(routeHref({ page: "operation", operationId: "op" })).toBe("#/operation/op");
+  expect(parseRoute("#/operation/op")).toEqual({ page: "operation", operationId: "op" });
+});
