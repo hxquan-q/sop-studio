@@ -99,3 +99,18 @@ it("历史差异明确链接到准确的当前工序页，已移除历史页只�
   expect(screen.getByText("已移除历史页记录")).toBeInTheDocument();
   expect(screen.queryByRole("link", { name: /old-sheet/ })).not.toBeInTheDocument();
 });
+
+it("把当前和历史修订的版本号做成可聚焦链接，准确标示所查看的修订", () => {
+  const { rerender } = render(<ReviewPage {...props} revision={2} />);
+  const historical = screen.getByRole("link", { name: "修订 R1" });
+  const current = screen.getByRole("link", { name: "修订 R2" });
+  expect(historical).toHaveAttribute("href", "#/review/1");
+  expect(historical).not.toHaveAttribute("aria-current");
+  expect(current).toHaveAttribute("href", "#/review/2");
+  expect(current).toHaveAttribute("aria-current", "page");
+  historical.focus();
+  expect(historical).toHaveFocus();
+  rerender(<ReviewPage {...props} revision={1} />);
+  expect(historical).toHaveAttribute("aria-current", "page");
+  expect(current).not.toHaveAttribute("aria-current");
+});
