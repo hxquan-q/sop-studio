@@ -518,7 +518,9 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           const activeDecision = decision && decision.revision.number === latest && decision.revision.number === openRevision
             ? decision : undefined;
           return (
-            <div className="flex min-h-full flex-col">
+            <div className={
+              route.page === "operation" ? "flex h-full min-h-0 flex-col overflow-clip" : "flex min-h-full flex-col"
+            }>
               {generateError && (
                 <p role="alert" className="mx-4 mt-4 rounded-md bg-destructive-soft px-3 py-2 text-sm break-all text-destructive">
                   {generateError}

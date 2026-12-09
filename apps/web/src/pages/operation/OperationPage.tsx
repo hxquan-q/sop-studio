@@ -29,6 +29,7 @@ import { alertClass } from "./form";
 import { ChangeSection, FindingSection, Inspector, inspectorClass, PageSection } from "./Inspector";
 import { InspectorRail, type RailItem } from "./InspectorRail";
 import { OperationStatus } from "./OperationStatus";
+import { OperationWorkspaceFrame } from "./OperationWorkspaceFrame";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
@@ -36,8 +37,8 @@ import { RenderForm } from "./RenderForm";
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
 
-const canvasClass = "min-w-0 overflow-auto bg-canvas px-6 pt-5 pb-10";
-const sideClass = "w-[340px] overflow-auto border-l bg-card";
+const canvasClass = "min-h-0 min-w-0 overflow-auto overscroll-contain bg-canvas px-6 pt-5 pb-10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring";
+const sideClass = "min-h-0 w-[340px] overflow-auto overscroll-contain border-l bg-card";
 
 type OperationPageProps = {
   project: Project;
@@ -93,7 +94,7 @@ function OperationList({ route, activeId, pageOps, openOn }: {
     mounted.current = true;
   }, [activeId]);
   return (
-    <nav className="overflow-auto border-r bg-sidebar p-2" aria-label="工序">
+    <nav className="min-h-0 overflow-auto overscroll-contain border-r bg-sidebar p-2" aria-label="工序">
       {route.map((operation) => {
         const active = operation.id === activeId;
         return (
@@ -208,10 +209,10 @@ function PageWorkspace({
 
   return (
     <PreviewProvider value={{ selected, select: setSelected, flagged, drafts: cells, compare }}>
-      <div className={canvasClass}>
+      <div role="region" aria-label="作业指导书纸面" tabIndex={0} className={canvasClass}>
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
-      <aside className={cn(sideClass, railShown && "@max-[1180px]/opmain:hidden")}>
+      <aside aria-label="检查器内容" className={cn(sideClass, railShown && "@max-[1180px]/opmain:hidden")}>
         {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
@@ -276,11 +277,11 @@ export function OperationPage({ project, library, review, pages, operationId, pa
   const nextOp = opIndex >= 0 && opIndex + 1 < project.route.length ? project.route[opIndex + 1] : undefined;
 
   return (
-    <div className={cn("@container/opmain grid h-full", hideList ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[248px_minmax(0,1fr)]")}>
-      {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
-        openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
-      <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)]">
-        <div className="col-span-full flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-card px-4 py-2">
+    <OperationWorkspaceFrame navigation={!hideList && (
+      <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
+        openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />
+    )}>
+        <div data-operation-toolbar className="col-span-full flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-card px-4 py-2">
           {hideList && project.route.length > 1 && (
             <div className="mr-1 inline-flex items-center gap-0.5 border-r pr-1.5">
               <Tooltip>
@@ -355,7 +356,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
             comments={comments.filter((comment) => comment.pageId === page.id)} />
         ) : (
           <>
-            <div className={canvasClass}>
+            <div role="region" aria-label="工序状态" tabIndex={0} className={canvasClass}>
               <OperationStatus operation={operation} />
             </div>
             <aside className={sideClass}>
@@ -377,7 +378,6 @@ export function OperationPage({ project, library, review, pages, operationId, pa
             </aside>
           </>
         )}
-      </div>
-    </div>
+    </OperationWorkspaceFrame>
   );
 }

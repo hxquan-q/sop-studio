@@ -1,0 +1,63 @@
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { Page } from "../../model/Page";
+import type { Project } from "../../model/Project";
+import { OperationPage } from "./OperationPage";
+
+const project: Project = {
+  id: "fixture", name: "合成项目", model: "", revision: "", views: [], datums: [], substitutions: [],
+  book: [],
+  route: [{ id: "operation", code: "010", name: "核对装配", kind: "assembly", keyStation: false,
+    noNewMaterial: false, state: { kind: "draft" } }],
+};
+const page: Page = {
+  id: "first", operationId: "operation", layoutId: "layout", sheetName: "首表",
+  header: { product: "", operationCode: "010", operationName: "核对装配", hsf: false, esd: false, keyStation: false },
+  document: { number: "", templateNo: "", page: 1, pages: 2 },
+  panels: [], materials: [], steps: ["检查装配方向"], mutualCheck: [], selfCheck: [], notes: [],
+  technicalRequirements: [], parameters: [], tools: [], signoff: {}, callouts: [], overrides: [], history: [],
+};
+
+const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+
+beforeEach(() => {
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+});
+
+afterEach(() => {
+  cleanup();
+  if (originalScrollIntoView) {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+  } else {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+});
+
+it("keeps the operation navigation and continuation tabs outside the focusable paper region", () => {
+  render(
+    <TooltipProvider>
+      <OperationPage project={project} library={null} review={null} operationId="operation" pageId="first"
+        pages={[page, { ...page, id: "second", sheetName: "续页", document: { ...page.document, page: 2 } }]} />
+    </TooltipProvider>,
+  );
+  const paper = screen.getByRole("region", { name: "作业指导书纸面" });
+  expect(within(paper).getByText("检查装配方向")).toBeInTheDocument();
+  expect(paper).not.toContainElement(screen.getByRole("navigation", { name: "工序" }));
+  expect(paper).not.toContainElement(screen.getByRole("tab", { name: "首表", selected: true }));
+  expect(screen.getByRole("tab", { name: "续页", selected: false })).toBeInTheDocument();
+  paper.focus();
+  expect(paper).toHaveFocus();
+});
+
+it("does not put a different sheet into the workspace for an explicitly missing page", () => {
+  render(
+    <TooltipProvider>
+      <OperationPage project={project} library={null} review={null} operationId="operation" pageId="missing"
+        pages={[page]} />
+    </TooltipProvider>,
+  );
+  expect(screen.queryByRole("region", { name: "作业指导书纸面" })).not.toBeInTheDocument();
+  expect(screen.getByText("未找到指定工序页")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "打开工序" })).toHaveAttribute("href", "#/operation/operation");
+});
