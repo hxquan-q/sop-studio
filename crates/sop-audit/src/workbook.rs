@@ -84,7 +84,7 @@ pub struct Shape {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeKind {
-    /// 图片；`media` 是包内路径。
+    /// 图片；`media` 是确实存在且非空的包内图片部件路径。
     Pic { media: Option<String> },
     /// 自选图形。
     Sp {
@@ -335,7 +335,13 @@ impl Workbook {
         flatten(&root, &mut anchors);
         let mut out = Vec::new();
         for a in anchors {
-            if let Some(shape) = read_anchor(a, &rels)? {
+            if let Some(mut shape) = read_anchor(a, &rels)? {
+                if let ShapeKind::Pic { media } = &mut shape.kind {
+                    // 仅有绘图关系不代表 Excel 文件实际包含了这张图。
+                    *media = media
+                        .take()
+                        .filter(|target| self.part(target).is_some_and(|bytes| !bytes.is_empty()));
+                }
                 out.push(shape);
             }
         }
@@ -582,8 +588,11 @@ fn read_anchor(el: &Element, rels: &[Rel]) -> Result<Option<Shape>> {
                 .path(&["blipFill", "blip"])
                 .and_then(|b| b.attr("embed"));
             ShapeKind::Pic {
-                media: embed
-                    .and_then(|rid| rels.iter().find(|r| r.id == rid).map(|r| r.target.clone())),
+                media: embed.and_then(|rid| {
+                    rels.iter()
+                        .find(|r| r.id == rid && r.kind.rsplit('/').next() == Some("image"))
+                        .map(|r| r.target.clone())
+                }),
             }
         }
         "sp" => {
