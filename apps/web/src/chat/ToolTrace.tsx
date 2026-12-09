@@ -33,11 +33,11 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
     counts.set(state, (counts.get(state) ?? 0) + 1);
   }
   return (
-    <Trace className="gap-1" role="group" aria-label="工具调用">
-      {calls.length > 1 && <div role="status" className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
-        <span className="font-medium">工具调用 {calls.length} 次</span>
+    <Trace className="gap-0 divide-y border-y bg-card" role="group" aria-label="工具调用">
+      {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+        <span className="font-medium text-foreground">工具调用 {calls.length} 次</span>
         {(Object.keys(STATES) as ToolState[]).map((state) => counts.has(state)
-          ? <span key={state}>{STATES[state].label} {counts.get(state)}</span> : null)}
+          ? <span className="whitespace-nowrap" key={state}>{STATES[state].label} {counts.get(state)}</span> : null)}
       </div>}
       {calls.map((call, index) => <Tool key={`${call.callId}:${index}`} call={call} phase={phase}
         jobs={jobs} connected={connected} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
@@ -52,25 +52,37 @@ function Tool({ call, phase, jobs, connected, id }: {
   const { label, tone, icon: StatusIcon } = STATES[state];
   const Icon = state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
   const render = renderEvidence(call, jobs, connected);
-  const reason = state === "blocked" ? "请求未通过工具检查。请核对前置条件或工程师审批。"
-    : state === "failed" ? "工具调用未完成。不会自动重试。"
-      : state === "unknown" ? "这一轮已结束，没有收到此调用的结果。" : undefined;
+  const nextStep = state === "blocked" ? "核对前置条件或工程师审批。"
+    : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined;
+  const important = render?.tone === "danger" || state === "failed";
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
   return (
-    <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
-      <TraceCollapsibleTrigger className="min-h-7 hover:bg-muted/45">
-        <TraceLine status={state === "failed" ? "error" : undefined} className="min-w-0 flex-wrap gap-x-1.5 gap-y-0.5">
-          <TraceIcon><Icon className={cn(state === "running" && "text-primary motion-safe:animate-spin")} /></TraceIcon>
-          <TraceTitle className="whitespace-normal wrap-anywhere">{call.title}</TraceTitle>
-          <TraceDescription><WorkbenchStatus tone={render ? "neutral" : tone}>{render ? "提交出图请求" : label}</WorkbenchStatus></TraceDescription>
-          {render && <TraceDescription className="inline-flex flex-wrap items-center gap-1">
-            <WorkbenchStatus tone={render.tone}>{render.label}</WorkbenchStatus>
-            {render.count && <span className="text-xs">{render.count}</span>}
-          </TraceDescription>}
+    <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 px-2.5 py-1.5 hover:bg-muted/45 focus-visible:ring-inset">
+        <TraceLine className="grid w-full flex-1 grid-cols-[1rem_minmax(0,1fr)] items-start gap-2">
+          <TraceIcon className="mt-0.5"><Icon className={cn(state === "running" && "text-primary motion-safe:animate-spin",
+            important && "text-destructive", state === "blocked" && "text-warning")} /></TraceIcon>
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
+              <TraceTitle className="flex-[1_1_9rem] text-xs/5 font-semibold whitespace-normal text-foreground wrap-anywhere">
+                {call.title}
+              </TraceTitle>
+              <TraceDescription className="flex min-w-0 max-w-full">
+                <WorkbenchStatus tone={render?.tone ?? tone}>{render?.label ?? label}</WorkbenchStatus>
+              </TraceDescription>
+            </span>
+            {render && <TraceDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs leading-4 text-muted-foreground">
+              <span>提交出图请求</span>
+              {render.count && <span className="font-mono">{render.count}</span>}
+            </TraceDescription>}
+          </span>
         </TraceLine>
       </TraceCollapsibleTrigger>
-      <TraceCollapsibleContent>
-        {reason && <p className={cn("mb-1 text-xs wrap-anywhere", state === "blocked" ? "text-warning" : state === "failed" ? "text-destructive" : "text-muted-foreground")}>{reason}</p>}
+      {nextStep && <p className={cn("mx-2.5 mb-1.5 ml-[2.125rem] min-w-0 rounded-sm border-l-2 px-2 py-1 text-xs wrap-anywhere",
+        important ? "border-destructive/45 bg-destructive-soft/40 text-destructive"
+          : "border-warning/45 bg-warning-soft/40 text-foreground")}>{nextStep}</p>}
+      <TraceCollapsibleContent className="mx-2.5! ml-[2.125rem]! mt-0! pb-1">
+        {state === "unknown" && <p className="mb-1 text-xs wrap-anywhere">这一轮已结束，没有收到此调用的结果。</p>}
         {render?.label === "出图失败" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}
         <dl className="flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-xs">
           <div className="min-w-0"><dt>调用</dt><dd className="font-mono text-foreground wrap-anywhere">{call.tool}</dd></div>

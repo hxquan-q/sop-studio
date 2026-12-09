@@ -205,6 +205,12 @@ it("出图入队不是完成，失败后只从同一轮把请求取回为草稿"
   f.emit({ ...runningJob, done: 2, total: 3, state: { kind: "failed", message: "private-job-path" } });
   f.emit(completedTurn);
   expect(await within(trace).findByText("出图失败")).toBeVisible();
+  const row = within(trace).getByRole("button", { name: /生成局部图/ });
+  expect(row).toHaveAttribute("aria-expanded", "false");
+  expect(within(trace).queryByText("调用耗时")).not.toBeInTheDocument();
+  fireEvent.click(row);
+  expect(row).toHaveAttribute("aria-expanded", "true");
+  expect(within(trace).getByText("调用耗时")).toBeVisible();
   const retry = await screen.findByRole("button", { name: "编辑此轮请求" });
   fireEvent.click(retry);
   expect(message()).toHaveValue(request.text);
@@ -247,4 +253,15 @@ it("仅附件的已发消息保留文件名，不显示空对话气泡或模拟�
   expect(message?.querySelector("[data-slot='bubble-content']")).toBeNull();
   expect(screen.queryByRole("button", { name: "编辑原请求" })).not.toBeInTheDocument();
   expect(f.writes()).toHaveLength(0);
+});
+
+it("工具被阻断时无需展开也能看到安全提示，原始字段不显示", async () => {
+  const f = fixture([start, { ...renderCall, tool: "bom", title: "核对物料分配" }]);
+  const tool = await screen.findByRole("group", { name: "工具调用" });
+  f.emit({ kind: "toolResult", callId: "request-image", outcome: { kind: "blocked", reason: "private-reason" }, pages: [], output: "private-output" });
+  const row = within(tool).getByRole("button", { name: /核对物料分配/ });
+  expect(row).toHaveAttribute("aria-expanded", "false");
+  expect(await within(tool).findByText("未获准")).toBeVisible();
+  expect(within(tool).getByText("核对前置条件或工程师审批。")).toBeVisible();
+  expect(within(tool).queryByText(/private-/)).not.toBeInTheDocument();
 });
