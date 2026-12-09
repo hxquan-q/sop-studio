@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { CircleAlert, FileWarning, RotateCcw, ScanSearch, Square } from "lucide-react";
+import { CircleAlert, FileWarning, Inbox, RotateCcw, ScanSearch, Square } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -7,7 +7,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { WorkbenchStatus } from "@/components/workbench";
 import { ApiError, errorText } from "@/lib/api";
 import { cancelImport } from "@/lib/chat";
-import { importWasCancelled, roleLabels } from "@/lib/folder";
+import { importWasCancelled, isOutput, roleLabels } from "@/lib/folder";
 import type { FolderView } from "../shell/useFolder";
 
 
@@ -98,11 +98,15 @@ export function FolderFeedback({ folder, locked, allowStop, reviewFiles, request
   const importing = busy && !intake.pending;
   const blocked = available && status?.kind === "waiting" &&
     (status.duplicated.length > 0 || status.ambiguous.length > 0);
+  const checkedWaiting = available && status?.kind === "waiting" && !state.truncated && !blocked;
+  const hasInputs = state?.files.some((file) => !isOutput(state, file));
+  const emptyInputs = checkedWaiting && !hasInputs;
+  const missingGeometry = checkedWaiting && hasInputs && status.missing.includes("step");
   const changed = available && status?.kind === "imported" ? status.changed : [];
   const showImportFailure = available && status?.kind === "failed" && !state.truncated && !importing;
   const showScan = available && state.truncated && !running;
   if (!error && !actionError && !scanning && !running && !showImportFailure &&
-      !showScan && !blocked && !changed.length && !importing) return null;
+      !showScan && !blocked && !changed.length && !importing && !emptyInputs && !missingGeometry) return null;
   return (
     <>
       <Separator />
@@ -164,6 +168,23 @@ export function FolderFeedback({ folder, locked, allowStop, reviewFiles, request
             </Alert>
             {reviewFiles && <div><Button size="sm" variant="outline" onClick={() => reviewFiles(true)}>
               <ScanSearch data-icon="inline-start" />核对待处理文件
+            </Button></div>}
+          </div>
+        ) : emptyInputs ? (
+          <Alert role="status">
+            <Inbox aria-hidden="true" />
+            <AlertTitle>还没有导入原件</AlertTitle>
+            <AlertDescription>添加 STEP 图纸或实例清单，再补齐生产 BOM 和工艺路线。</AlertDescription>
+          </Alert>
+        ) : missingGeometry ? (
+          <div className="flex flex-col gap-2">
+            <Alert role="status">
+              <FileWarning aria-hidden="true" className="text-warning" />
+              <AlertTitle>还没识别到装配图纸</AlertTitle>
+              <AlertDescription>需要 STEP 图纸或 SolidCraft 实例清单。可以核对目录现有文件，或添加正确格式的原件。</AlertDescription>
+            </Alert>
+            {reviewFiles && <div><Button size="sm" variant="outline" onClick={() => reviewFiles(false)}>
+              <ScanSearch data-icon="inline-start" />查看现有文件
             </Button></div>}
           </div>
         ) : changed.length > 0 ? (
