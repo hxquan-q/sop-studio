@@ -9,12 +9,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use sop_ingest::SolidCraftStep;
+use sop_ingest::{IngestError, SolidCraftStep};
 use sop_model::{
     Explode, Finding, RenderStyle, SectionPlane, Side, Source, SourceKind, ViewDirection,
     ViewPurpose,
 };
-use sop_render::{FocusTarget, Renderer, ViewRequest};
+use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
@@ -73,16 +73,107 @@ pub struct RenderJob {
 #[ts(export)]
 pub enum RenderJobState {
     /// `stage` 是正在做的一步，可直接显示。
-    Running {
-        stage: String,
-    },
+    Running { stage: String },
     Failed {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        code: Option<RenderFailureCode>,
     },
     /// 图已挂到工序页；`findings` 是需要工程师核对的问题，如焦点被遮挡。
-    Done {
-        findings: Vec<Finding>,
-    },
+    Done { findings: Vec<Finding> },
+}
+
+/// 可展示的失败类别；引擎 stderr、临时目录与存储错误详情不进入对话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum RenderFailureCode {
+    Cancelled,
+    TurnStopped,
+    Superseded,
+    SourceUnavailable,
+    SourceChanged,
+    PageChanged,
+    SlotConflict,
+    EngineUnavailable,
+    EngineTimeout,
+    EngineRejected,
+    StorageUnavailable,
+}
+
+impl RenderFailureCode {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Cancelled => "已手动取消，未发布工序图",
+            Self::TurnStopped => "这一轮已停止，未发布工序图",
+            Self::Superseded => "等待中的作业已被同一图位的新请求替代",
+            Self::SourceUnavailable => "读不到归档 STEP，请在资料页检查原件并重新导入",
+            Self::SourceChanged => "归档 STEP 已变更，请重新导入并核对工序选件",
+            Self::PageChanged => "出图期间工序页已不在项目中，请重新核对工序后再出图",
+            Self::SlotConflict => "图位与工序页现有的图或编号冲突，请在工序页核对图位",
+            Self::EngineUnavailable => "SolidCraft 会话不可用，请在本机检查引擎后重试",
+            Self::EngineTimeout => "SolidCraft 未能及时完成，请缩小出图范围后重试",
+            Self::EngineRejected => "SolidCraft 未能生成该工序图，请检查 STEP、选件与视角",
+            Self::StorageUnavailable => "未能读取或保存项目出图资料，请检查本机存储后重试",
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Cancelled => "已取消",
+            Self::TurnStopped => "已停止",
+            Self::Superseded => "已替代",
+            _ => "失败",
+        }
+    }
+
+    fn state(self) -> RenderJobState {
+        RenderJobState::Failed {
+            reason: self.reason().into(),
+            code: Some(self),
+        }
+    }
+}
+
+impl From<RenderError> for RenderFailureCode {
+    fn from(error: RenderError) -> Self {
+        match error {
+            RenderError::Timeout { .. } => Self::EngineTimeout,
+            RenderError::Spawn(_)
+            | RenderError::Exited { .. }
+            | RenderError::Restore(_)
+            | RenderError::Broken => Self::EngineUnavailable,
+            RenderError::Command { .. } | RenderError::Protocol(_) | RenderError::Invalid(_) => {
+                Self::EngineRejected
+            }
+            RenderError::Io(_) => Self::StorageUnavailable,
+        }
+    }
+}
+
+/// 打开模型失败：备好 STEP 副本，或启动 SolidCraft。三维预览原样显示，出图只报类别。
+pub(crate) enum OpenError {
+    Step(IngestError),
+    Engine(RenderError),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Step(e) => e.fmt(f),
+            Self::Engine(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<OpenError> for RenderFailureCode {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::Step(_) => Self::SourceUnavailable,
+            OpenError::Engine(e) => e.into(),
+        }
+    }
 }
 
 /// 能否出图。带项目查询时还要求该项目有可用的 STEP 原件。
@@ -133,15 +224,15 @@ pub(crate) fn acquire<'a>(
     sha256: &str,
     work_dir: &FsPath,
     stage: &dyn Fn(&str),
-) -> Result<&'a mut Session, String> {
+) -> Result<&'a mut Session, OpenError> {
     let open = match slot.take() {
         Some(open) if open.sha256 == sha256 && !open.renderer.is_broken() => open,
         previous => {
             drop(previous);
             stage("打开三维模型（首次可能需要 20–40 分钟）");
-            let step = SolidCraftStep::prepare(step).map_err(|e| e.to_string())?;
+            let step = SolidCraftStep::prepare(step).map_err(OpenError::Step)?;
             let renderer =
-                Renderer::open(exe, step.as_path(), work_dir).map_err(|e| e.to_string())?;
+                Renderer::open(exe, step.as_path(), work_dir).map_err(OpenError::Engine)?;
             Session {
                 renderer,
                 sha256: sha256.to_owned(),
@@ -209,9 +300,7 @@ pub(crate) async fn cancel(
             "该出图作业已结束，不能取消",
         ));
     }
-    job.state = RenderJobState::Failed {
-        reason: "已手动取消".into(),
-    };
+    job.state = RenderFailureCode::Cancelled.state();
     Ok(Json(job.clone()))
 }
 
@@ -249,7 +338,7 @@ pub(crate) async fn queue(
         let layout_id = store.page(&id, &page)?.layout_id;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
-            other => other,
+            _ => StoreError::Invalid(RenderFailureCode::SourceUnavailable.reason().into()),
         })?;
         let library = store.library()?;
         let layout = library
@@ -323,9 +412,7 @@ pub(crate) async fn queue(
                 && existing.slots.iter().any(|slot| slots.contains(slot))
                 && matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
             {
-                existing.job.state = RenderJobState::Failed {
-                    reason: "已被同一图位的新出图请求替代".into(),
-                };
+                existing.job.state = RenderFailureCode::Superseded.state();
             }
         }
         let job = RenderJob {
@@ -367,13 +454,19 @@ pub(crate) async fn queue(
         let cancelled_reason = || {
             let jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             match jobs.get(&job_id).map(|entry| &entry.job.state) {
-                Some(RenderJobState::Failed { reason }) => Some(reason.clone()),
+                Some(RenderJobState::Failed { code, .. }) => {
+                    Some(code.unwrap_or(RenderFailureCode::Cancelled))
+                }
                 _ => None,
             }
         };
-        if let Some(reason) = cancelled_reason() {
+        if let Some(code) = cancelled_reason() {
             if let Some(watch) = watch {
-                watch.finish(format!("- 出图 {job_id}（页 {page}）已结束：{reason}"));
+                watch.finish(format!(
+                    "- 出图 {job_id}（页 {page}）{}：{}",
+                    code.caption(),
+                    code.reason()
+                ));
             }
             return;
         }
@@ -403,7 +496,11 @@ pub(crate) async fn queue(
                 "- 出图 {job_id}（页 {page}）已完成，有 {} 条需核对的问题，用 render_status 查看。",
                 findings.len()
             ),
-            Err(reason) => format!("- 出图 {job_id}（页 {page}）失败：{reason}"),
+            Err(code) => format!(
+                "- 出图 {job_id}（页 {page}）{}：{}",
+                code.caption(),
+                code.reason()
+            ),
         };
         match outcome {
             // 图已挂上：取消请求来晚了，如实记为完成。
@@ -413,7 +510,7 @@ pub(crate) async fn queue(
                     entry.job.state = RenderJobState::Done { findings };
                 }
             }
-            Err(reason) => set(RenderJobState::Failed { reason }),
+            Err(code) => set(code.state()),
         }
         if let Some(watch) = watch {
             watch.finish(note);
@@ -427,12 +524,12 @@ fn run(
     work: Work,
     store: &Mutex<Store>,
     session: &Mutex<Option<Session>>,
-    cancelled_reason: &dyn Fn() -> Option<String>,
+    cancelled_reason: &dyn Fn() -> Option<RenderFailureCode>,
     stage: &dyn Fn(&str),
-) -> Result<Vec<Finding>, String> {
+) -> Result<Vec<Finding>, RenderFailureCode> {
     let mut slot = session.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(reason) = cancelled_reason() {
-        return Err(reason);
+    if let Some(code) = cancelled_reason() {
+        return Err(code);
     }
     let open = acquire(
         &mut slot,
@@ -450,20 +547,18 @@ fn run(
         } else {
             "生成视图"
         });
-        let rendered = open.renderer.render(request).map_err(|e| e.to_string())?;
+        let rendered = open.renderer.render(request)?;
         let mut store = store
             .lock()
-            .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
+            .map_err(|_| RenderFailureCode::StorageUnavailable)?;
         // 取消也在存储锁内进行（见 `cancel_for_turn`），这里看到没取消就能挂。
-        if let Some(reason) = cancelled_reason() {
-            return Err(reason);
+        if let Some(code) = cancelled_reason() {
+            return Err(code);
         }
         match store.step_source(&work.project_id) {
             Ok((_, file)) if file.sha256 == work.sha256 => {}
-            Ok(_) | Err(StoreError::NotFound(_)) => {
-                return Err("模型已被替换，请重新出图".into());
-            }
-            Err(e) => return Err(e.to_string()),
+            Ok(_) => return Err(RenderFailureCode::SourceChanged),
+            Err(_) => return Err(RenderFailureCode::SourceUnavailable),
         }
         let panel = RenderedPanel {
             view: rendered.view,
@@ -475,7 +570,11 @@ fn run(
             Some(draft) => store.attach_view_draft(&work.project_id, &work.page_id, panel, draft),
             None => store.attach_view(&work.project_id, &work.page_id, panel),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| match error {
+            StoreError::NotFound(_) => RenderFailureCode::PageChanged,
+            StoreError::Conflict(_) | StoreError::Invalid(_) => RenderFailureCode::SlotConflict,
+            _ => RenderFailureCode::StorageUnavailable,
+        })?;
         findings.extend(rendered.findings.into_iter().map(|mut finding| {
             finding.page_id.get_or_insert_with(|| work.page_id.clone());
             finding
@@ -491,9 +590,7 @@ pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
         if entry.turn_id.as_deref() == Some(turn_id)
             && matches!(entry.job.state, RenderJobState::Running { .. })
         {
-            entry.job.state = RenderJobState::Failed {
-                reason: "这一轮已停止".into(),
-            };
+            entry.job.state = RenderFailureCode::TurnStopped.state();
         }
     }
 }
@@ -614,14 +711,7 @@ mod tests {
     fn generation_waits_for_the_projects_unfinished_renders() {
         let jobs = jobs(&[
             ("render-1", "p1", None, waiting()),
-            (
-                "render-2",
-                "p2",
-                None,
-                RenderJobState::Failed {
-                    reason: "已手动取消".into(),
-                },
-            ),
+            ("render-2", "p2", None, RenderFailureCode::Cancelled.state()),
         ]);
         assert!(matches!(
             check_idle(&jobs, "p1"),

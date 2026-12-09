@@ -540,6 +540,144 @@ async fn folder_import_runs_as_a_job() -> TestResult {
     Ok(())
 }
 
+/// 在真实导入入口暂停小型合成 STEP 的解析，让另一工作台有机会更新目录或角色。
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_import_does_not_publish_after_relocating() -> TestResult {
+    assert_import_stops_after_source_selection_changes(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_import_does_not_publish_after_reassigning() -> TestResult {
+    assert_import_stops_after_source_selection_changes(false).await
+}
+
+#[cfg(unix)]
+async fn assert_import_stops_after_source_selection_changes(relocate: bool) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = seeded()?;
+    let engine = dir.path().join("solidcraft-staged-fixture");
+    fs::write(
+        dir.path().join("assembly.json"),
+        serde_json::to_vec(&assembly())?,
+    )?;
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+while [ "$1" != "--json-out" ]; do shift; done
+/bin/cat >/dev/null
+: > "$root/started"
+tries=0
+while [ ! -f "$root/released" ]; do
+  tries=$((tries + 1))
+  if [ "$tries" -gt 500 ]; then exit 2; fi
+  /bin/sleep 0.02
+done
+/bin/cat "$root/assembly.json" > "$2"
+"#,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    let app = router(store, None, Some(engine))?;
+    let first = stocked(dir.path(), "待导入")?;
+    fs::remove_file(first.join("实例.json"))?;
+    fs::write(first.join("整机.step"), "ISO-10303-21;\nHEADER;\nENDSEC;\n")?;
+    let second = stocked(dir.path(), "新资料")?;
+    fs::write(
+        second.join("路线.csv"),
+        ROUTE.replace("装配支架", "核对新工序"),
+    )?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": first}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project_path = format!("/api/projects/{id}");
+    let started = send(&app, get(&format!("{project_path}/folder"))?)
+        .await?
+        .json()?;
+    let job_id = started["import"]["jobId"].as_str().ok_or("没有作业号")?;
+    for _ in 0..300 {
+        if dir.path().join("started").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dir.path().join("started").is_file(),
+        "测试引擎还没进入合成 STEP 读取：{started}"
+    );
+    let changed = if relocate {
+        send(
+            &app,
+            Request::patch(project_path.as_str())
+                .header(header::HOST, "localhost:5180")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({"folder": second}))?))?,
+        )
+        .await?
+    } else {
+        send(
+            &app,
+            put_json(
+                &format!("{project_path}/folder/roles"),
+                &json!({"path":"路线.csv", "role":"bom"}),
+            )?,
+        )
+        .await?
+    };
+    fs::write(dir.path().join("released"), [])?;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json());
+    let uri = format!("/api/imports/{job_id}");
+    let mut finished = Value::Null;
+    for _ in 0..300 {
+        finished = send(&app, get(&uri)?).await?.json()?;
+        if finished["state"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(finished["state"]["kind"], "failed", "{finished}");
+    assert!(
+        finished["state"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("原件用途已变更")),
+        "{finished}"
+    );
+    assert_eq!(
+        send(&app, get(&format!("{project_path}/ingest"))?)
+            .await?
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    if relocate {
+        let next = send(&app, get(&format!("{project_path}/folder"))?)
+            .await?
+            .json()?;
+        assert_eq!(next["import"]["kind"], "running", "{next}");
+        let new_job = next["import"]["jobId"].as_str().ok_or("没有新作业号")?;
+        assert_ne!(new_job, job_id, "{next}");
+        for _ in 0..300 {
+            finished = send(&app, get(&format!("/api/imports/{new_job}"))?)
+                .await?
+                .json()?;
+            if finished["state"]["kind"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(finished["state"]["kind"], "done", "{finished}");
+        let project = send(&app, get(&project_path)?).await?.json()?;
+        assert_eq!(project["route"][0]["name"], "核对新工序", "{project}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn folder_project_imports_once_its_files_are_in() -> TestResult {
     let (dir, app) = app()?;
@@ -1381,8 +1519,13 @@ async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> Tes
     assert!(
         generated["outputSkipped"]
             .as_str()
-            .is_some_and(|r| r.contains("失败")),
+            .is_some_and(|r| r.contains("复审页下载")),
         "{generated}"
+    );
+    assert!(
+        !generated
+            .to_string()
+            .contains(folder.to_string_lossy().as_ref())
     );
     assert_eq!(generated["verified"][0]["task"], task.as_str());
     let state = chat

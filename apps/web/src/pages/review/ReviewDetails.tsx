@@ -1,0 +1,232 @@
+import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, PenLine } from "lucide-react";
+import type { ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
+import { FindingList } from "@/components/FindingList";
+import { SourceList } from "@/components/SourceList";
+import { formatDateTime, refLabel, signGateReasons, signRoleLabels } from "@/lib/labels";
+import { routeHref } from "@/lib/route";
+import { cn } from "@/lib/utils";
+import type { AuditResult } from "../../model/AuditResult";
+import type { Comment } from "../../model/Comment";
+import type { Confirmation } from "../../model/Confirmation";
+import type { FileChange } from "../../model/FileChange";
+import type { FileDiff } from "../../model/FileDiff";
+import type { Page } from "../../model/Page";
+import type { Revision } from "../../model/Revision";
+import type { RevisionGate } from "../../model/RevisionGate";
+import type { Signature } from "../../model/Signature";
+import type { SignGate } from "../../model/SignGate";
+import type { SignRole } from "../../model/SignRole";
+import { ProjectComments } from "../operation/CommentSection";
+import { isDraftFinding } from "../operation/drafts";
+
+const signOrder: readonly SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
+const muted = "text-xs text-muted-foreground";
+
+export type SignHandler = (revision: number, role: SignRole) => void;
+
+function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision }) {
+  const matches = sha256 === revision.file.sha256;
+  const Icon = matches ? BadgeCheck : FileX;
+  return (
+    <span className={cn("inline-flex shrink-0 items-center gap-1 text-xs", matches ? "text-success" : "text-destructive")} title={sha256}>
+      <Icon aria-hidden="true" className="size-3.5" />{matches ? "摘要一致" : "摘要不符"}
+    </span>
+  );
+}
+
+function pageLocation(pageId: string, pages: readonly Page[]) {
+  const page = pages.find((item) => item.id === pageId);
+  return page && { name: page.sheetName, href: routeHref({ page: "operation", operationId: page.operationId, pageId }) };
+}
+
+function GateReason({ gate, comments }: { gate?: SignGate; comments: readonly Comment[] }) {
+  if (gate === "ready") return null;
+  if (!gate) return <p className={muted}>未取得签署状态</p>;
+  const open = gate === "openComments" ? comments.filter((comment) => comment.state === "open") : [];
+  return (
+    <p className={cn(muted, "wrap-anywhere", gate === "blocked" && "text-destructive", gate === "needsConfirmation" && "text-warning")}>
+      {open.length > 0
+        ? `还有 ${open.length} 条未解决的评论，在 ${[...new Set(open.map((comment) => comment.pageId))].sort().join("、")}`
+        : signGateReasons[gate]}
+    </p>
+  );
+}
+
+function WorkbookChange({ change, pages }: { change: FileChange; pages: Page[] }) {
+  const location = change.pageId ? pageLocation(change.pageId, pages) : undefined;
+  return (
+    <li className="flex min-w-0 flex-col gap-2 px-4 py-3 first:border-t-0">
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
+        {location ? <Button variant="link" size="xs" asChild className="h-auto min-w-0 px-0 text-left whitespace-normal">
+          <a href={location.href} className="wrap-anywhere"><span className="min-w-0">{location.name}</span><ArrowUpRight data-icon="inline-end" /></a>
+        </Button> : change.pageId && <code className="text-muted-foreground wrap-anywhere">{change.pageId}（页已删除）</code>}
+        {change.kind === "field" && <span className="min-w-0 text-muted-foreground wrap-anywhere">{refLabel(change.field)}</span>}
+        {change.kind === "fileOnly" ? <WorkbenchStatus className="ml-auto">仅文件</WorkbenchStatus>
+          : <WorkbenchStatus className="ml-auto" tone={change.covered ? "neutral" : "warning"}>
+            {change.covered ? "规则覆盖" : "待人工核对"}
+          </WorkbenchStatus>}
+      </div>
+      {change.kind === "fileOnly" ? (
+        <p className="text-sm text-muted-foreground wrap-anywhere">{change.description}</p>
+      ) : (
+        <>
+          <dl className="@container/compare min-w-0 overflow-hidden rounded-md border">
+            <div className="grid min-w-0 @min-[21rem]/compare:grid-cols-2">
+              <div className="min-w-0 bg-muted/35 px-2.5 py-2">
+                <dt className={muted}>修改前</dt><dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.before || "（空）"}</dd>
+              </div>
+              <div className="min-w-0 border-t px-2.5 py-2 @min-[21rem]/compare:border-t-0 @min-[21rem]/compare:border-l">
+                <dt className={muted}>修改后</dt><dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.after || "（空）"}</dd>
+              </div>
+            </div>
+          </dl>
+          {change.source && <SourceList sources={[change.source]} />}
+        </>
+      )}
+    </li>
+  );
+}
+
+function ReviewFindings({ audit, pages, isLatest }: { audit?: AuditResult; pages: Page[]; isLatest: boolean }) {
+  const linkedPages = isLatest ? pages.filter((page) => audit?.findings.some((finding) => finding.pageId === page.id)) : [];
+  return (
+    <WorkbenchSection title="独立复审" meta={audit && `发现 ${audit.findings.length} 项`} bodyClassName="mt-0">
+      {audit ? <FindingList findings={audit.findings} variant="inset" /> : <p className={muted}>未审计</p>}
+      {linkedPages.length > 0 && <>
+        <Separator className="my-3" />
+        <nav aria-label="复审发现所在工序页" className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-1">
+          {linkedPages.map((page) => (
+            <Button key={page.id} asChild size="sm" variant="link" className="h-auto min-w-0 px-0 text-left whitespace-normal">
+              <a href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
+                <span className="min-w-0 wrap-anywhere">定位 · {page.sheetName}</span><ArrowRight data-icon="inline-end" />
+              </a>
+            </Button>
+          ))}
+        </nav>
+      </>}
+    </WorkbenchSection>
+  );
+}
+
+function ReviewChanges({ revision, diff, pages }: { revision: Revision; diff?: FileDiff; pages: Page[] }) {
+  const parent = revision.parent;
+  const hasChanges = Boolean(diff?.changes.length);
+  return (
+    <WorkbenchSection title="文件差异" meta={parent !== undefined && <code className="text-xs">R{parent} → R{revision.number}</code>}
+      bodyClassName={hasChanges ? "-mx-4 -mb-4 border-t" : undefined}>
+      {parent === undefined ? <p className={muted}>初始修订</p> : !diff ? <p className={muted}>无对比记录</p>
+        : !diff.changes.length ? <p className={muted}>与上一修订无差异</p>
+        : <ul className="divide-y">{diff.changes.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} />)}</ul>}
+    </WorkbenchSection>
+  );
+}
+
+type SignoffProps = {
+  revision: Revision;
+  gate?: RevisionGate;
+  audit?: AuditResult;
+  signatures: readonly Signature[];
+  confirmations: readonly Confirmation[];
+  pages: Page[];
+  comments: readonly Comment[];
+  isLatest: boolean;
+  onSign?: SignHandler;
+  onConfirm?: (revision: Revision) => void;
+  updateActions?: ReactNode;
+};
+
+function SigningLedger({
+  revision, gate, audit, signatures, confirmations, pages, comments, isLatest, onSign, onConfirm, updateActions,
+}: SignoffProps) {
+  const drafts = audit?.findings.filter(isDraftFinding) ?? [];
+  const draftPages = [...new Set(drafts.flatMap((finding) => finding.pageId ?? []))];
+  const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
+  const verified = signOrder.filter((role) => signatures.some((item) => item.role === role && item.sha256 === revision.file.sha256));
+  const needsConfirmation = isLatest && gate?.gate === "needsConfirmation";
+  return (
+    <WorkbenchSection title="人工签审" meta={`已核验 ${verified.length} / ${signOrder.length} 个角色`}>
+      {isLatest && nextRole && <div className="mb-3 flex min-w-0 flex-col items-start gap-2 rounded-md border bg-muted/30 px-3 py-2.5">
+        <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={gate?.gate !== "ready" || drafts.length > 0 || !onSign}
+            onClick={() => onSign?.(revision.number, nextRole)}>
+            <PenLine data-icon="inline-start" />签署 · {signRoleLabels[nextRole]}
+          </Button>
+          {drafts.length > 0 ? <p className="text-xs text-warning">有草稿，确认后才能署名</p>
+            : <GateReason gate={gate?.gate} comments={comments} />}
+        </div>
+        {draftPages.length > 0 && <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1">
+          {draftPages.map((pageId) => {
+            const location = pageLocation(pageId, pages);
+            return location && <Button key={pageId} asChild variant="link" size="sm" className="h-auto min-w-0 px-0 text-left whitespace-normal">
+              <a href={location.href} className="wrap-anywhere">看差异 · {location.name}</a>
+            </Button>;
+          })}
+        </div>}
+        {updateActions && <div className="flex flex-wrap gap-2">{updateActions}</div>}
+      </div>}
+      {isLatest && !nextRole && updateActions && <div className="mb-3 flex flex-wrap gap-2">{updateActions}</div>}
+      {(needsConfirmation || confirmations.length > 0) && <div className="mb-3 flex min-w-0 flex-col gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold">改动确认</h3>
+          {needsConfirmation && gate.unchecked.length > 0 && <WorkbenchStatus tone="warning">待核对 {gate.unchecked.length} 项</WorkbenchStatus>}
+        </div>
+        {confirmations.length > 0 ? (
+          <ul className="divide-y rounded-md border">
+            {confirmations.map((item) => (
+              <li key={`${item.name}-${item.confirmedAt}`} className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-3 py-2 text-xs">
+                <strong className="min-w-0 wrap-anywhere">{item.name}</strong>
+                <time dateTime={item.confirmedAt} className={muted}>{formatDateTime(item.confirmedAt)}</time>
+                <DigestMatch sha256={item.sha256} revision={revision} />
+                {item.note && <p className="min-w-0 basis-full text-muted-foreground wrap-anywhere">{item.note}</p>}
+              </li>
+            ))}
+          </ul>
+        ) : needsConfirmation && onConfirm ? (
+          <Button size="sm" className="self-start" onClick={() => onConfirm(revision)}>
+            <ClipboardCheck data-icon="inline-start" />确认改动
+          </Button>
+        ) : <p className={muted}>未确认</p>}
+      </div>}
+      <ul aria-label="签署角色" className="divide-y rounded-md border">
+        {signOrder.map((role) => {
+          const signature = signatures.find((item) => item.role === role);
+          return (
+            <li key={role} className="grid min-w-0 grid-cols-[2.5rem_minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-1 px-3 py-2 text-xs">
+              <span className="text-muted-foreground">{signRoleLabels[role]}</span>
+              {signature ? (
+                <>
+                  <strong className="min-w-0 wrap-anywhere">{signature.name}</strong>
+                  <DigestMatch sha256={signature.sha256} revision={revision} />
+                  <time dateTime={signature.signedAt} className="col-start-2 col-end-4 text-muted-foreground">{formatDateTime(signature.signedAt)}</time>
+                </>
+              ) : <span className="col-start-3 text-muted-foreground">未签署</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </WorkbenchSection>
+  );
+}
+
+export function ReviewDetails({ revision, diff, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments, updateActions }: {
+  revision: Revision; diff?: FileDiff; audit?: AuditResult; gate?: RevisionGate; pages: Page[];
+  signatures: Signature[]; confirmations: Confirmation[]; isLatest: boolean; onSign?: SignHandler;
+  onConfirm?: (revision: Revision) => void; projectId?: string; comments: Comment[]; updateActions?: ReactNode;
+}) {
+  return (
+    <div className="grid min-w-0 items-start gap-4 @min-[51rem]/canvas:grid-cols-[minmax(0,1.55fr)_minmax(16.5rem,1fr)]">
+      <div className="grid min-w-0 gap-4">
+        <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} />
+        <ReviewChanges revision={revision} diff={diff} pages={pages} />
+      </div>
+      <div className="grid min-w-0 gap-4 [&>[data-slot=section]]:rounded-lg [&>[data-slot=section]]:border [&>[data-slot=section]]:bg-card [&>[data-slot=section]]:p-4">
+        <SigningLedger revision={revision} gate={gate} audit={audit} signatures={signatures} confirmations={confirmations}
+          pages={pages} comments={comments} isLatest={isLatest} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />
+        {isLatest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
+      </div>
+    </div>
+  );
+}

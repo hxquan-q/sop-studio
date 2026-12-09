@@ -15,7 +15,9 @@ use sop_store::{FolderScan, ImportPlan, Incoming, ScanOutcome, place_files, scan
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
-use crate::imports::{self, ImportInputs, ImportState, Upload, bad_form, job_number};
+use crate::imports::{
+    self, ImportInputs, ImportState, SourceSelection, Upload, bad_form, job_number,
+};
 use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
@@ -176,6 +178,7 @@ pub(crate) async fn folder_state(
         let pid = id.to_owned();
         let snapshot = with_store(state, move |s| s.folder_snapshot(&pid)).await?;
         let project = snapshot.project.clone();
+        let selection = SourceSelection::from_snapshot(&snapshot);
         let cache = Arc::clone(&state.folders);
         let FolderScan {
             files,
@@ -207,10 +210,12 @@ pub(crate) async fn folder_state(
                 }
             }
             ScanOutcome::Settled(settled) => settled,
-            ScanOutcome::Ready(plan) => match auto_import(state, &project, plan, trigger).await? {
-                Some(import) => import,
-                None => continue,
-            },
+            ScanOutcome::Ready(plan) => {
+                match auto_import(state, &project, selection, plan, trigger).await? {
+                    Some(import) => import,
+                    None => continue,
+                }
+            }
         };
         return Ok(FolderState {
             project_id: project.id,
@@ -243,6 +248,7 @@ fn running(state: &AppState, id: &str) -> Option<FolderImport> {
 async fn auto_import(
     state: &AppState,
     project: &Project,
+    selection: SourceSelection,
     plan: ImportPlan,
     trigger: Trigger,
 ) -> ApiResult<Option<FolderImport>> {
@@ -254,7 +260,7 @@ async fn auto_import(
             .filter(|e| e.job.project_id == project.id)
             .max_by_key(|e| job_number(&e.job.id));
         if let Some(entry) = latest {
-            let same = !explicit && entry.stamp == plan.stamp;
+            let same = !explicit && entry.stamp == plan.stamp && entry.selection == selection;
             match &entry.job.state {
                 ImportState::Running { .. } | ImportState::Done => {
                     return Ok(job_import(&entry.job.id, &entry.job.state));
@@ -310,6 +316,7 @@ async fn auto_import(
         assembly,
         sop,
         stamp,
+        selection,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {
@@ -324,7 +331,7 @@ async fn auto_import(
     .await;
     match started {
         Ok(job) => Ok(job_import(&job.id, &job.state)),
-        // 检查时项目已导入：别的请求刚导入完。
+        // 检查时可能已导入，或工程师刚改了绑定、用途：重读。
         Err(e) if e.status == StatusCode::CONFLICT => Ok(None),
         Err(e) => Ok(Some(FolderImport::Failed { reason: e.message })),
     }

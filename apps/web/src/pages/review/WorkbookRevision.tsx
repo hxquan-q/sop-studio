@@ -1,0 +1,165 @@
+import { ArrowUpRight, ChevronDown, Download, FileSpreadsheet, History } from "lucide-react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Separator } from "@/components/ui/separator";
+import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
+import { GateBadge, VerdictBadge } from "@/components/VerdictBadge";
+import { formatBytes, formatDateTime, originLabel } from "@/lib/labels";
+import { routeHref } from "@/lib/route";
+import { cn } from "@/lib/utils";
+import type { FileDiff } from "../../model/FileDiff";
+import type { ReviewState } from "../../model/ReviewState";
+import type { Revision } from "../../model/Revision";
+import type { RevisionGate } from "../../model/RevisionGate";
+import type { Verdict } from "../../model/Verdict";
+
+type Freshness = NonNullable<ReviewState["workbookFreshness"]>[number]["state"];
+const freshnessLabels: Record<Freshness, { label: string; tone: WorkbenchTone }> = {
+  current: { label: "快照匹配当前工序", tone: "info" },
+  stale: { label: "工序输入已更新", tone: "warning" },
+  unknown: { label: "无法核验快照", tone: "neutral" },
+};
+
+function ReviewFact({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+  return (
+    <div className={cn("flex min-w-0 flex-col items-start gap-1", className)}>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 max-w-full text-sm wrap-anywhere">{children}</dd>
+    </div>
+  );
+}
+
+function RevisionHistory({ revisions, current, verdicts }: {
+  revisions: readonly Revision[]; current: number; verdicts: ReadonlyMap<number, Verdict>;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button size="sm" variant="outline">
+          <History data-icon="inline-start" />修订历史<ChevronDown data-icon="inline-end" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-72 w-[min(21rem,var(--radix-dropdown-menu-content-available-width))] overflow-auto">
+        <DropdownMenuLabel>工作簿修订 · {revisions.length}</DropdownMenuLabel>
+        <DropdownMenuGroup>
+          {revisions.map((item) => {
+            const verdict = verdicts.get(item.number);
+            return (
+              <DropdownMenuItem key={item.number} asChild>
+                <a className="grid min-w-0 grid-cols-[2.5rem_minmax(0,1fr)] items-start gap-x-2 py-2"
+                  href={routeHref({ page: "review", revision: item.number })}
+                  aria-current={current === item.number ? "page" : undefined} aria-label={`查看修订 R${item.number}`}>
+                  <code className="text-xs font-semibold">R{item.number}</code>
+                  <span className="flex min-w-0 flex-col items-start gap-1">
+                    <span className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5">{originLabel(item.origin)}
+                      {current === item.number && <span className="text-xs text-primary">当前查看</span>}
+                    </span>
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                      {formatDateTime(item.createdAt)}
+                      {verdict && <VerdictBadge verdict={verdict} />}
+                    </span>
+                  </span>
+                </a>
+              </DropdownMenuItem>
+            );
+          })}
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function WorkbookRevision({
+  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, href, useDownloadAttribute, actions,
+}: {
+  current: Revision; latest: Revision; revisions: readonly Revision[]; verdicts: ReadonlyMap<number, Verdict>;
+  gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
+}) {
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const focusAfterReturn = useRef(false);
+  const isLatest = current.number === latest.number;
+  const verdict = verdicts.get(current.number);
+  const snapshot = freshnessLabels[freshness] ?? freshnessLabels.unknown;
+  const displayedGate = gate?.gate === "blocked" ? "blocked" : hasDrafts ? "draft" : gate?.gate;
+  const filename = current.file.path.split(/[/\\]/).pop() || current.file.path;
+
+  useLayoutEffect(() => {
+    if (isLatest && focusAfterReturn.current) {
+      focusAfterReturn.current = false;
+      titleRef.current?.focus();
+    }
+  }, [isLatest]);
+
+  return (
+    <section aria-label={`当前修订 R${current.number}`} className="min-w-0 overflow-hidden rounded-lg border bg-card">
+      <div className="grid min-w-0 items-start gap-3 px-4 py-4 @min-[37rem]/canvas:grid-cols-[minmax(0,1fr)_auto] @min-[48rem]/canvas:px-5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-md border bg-primary-soft text-primary">
+            <FileSpreadsheet className="size-5" aria-hidden="true" />
+          </span>
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <code className="text-xs font-semibold">R{current.number}</code>
+              <WorkbenchStatus>{isLatest ? "最新修订" : "历史修订 · 只读"}</WorkbenchStatus>
+            </div>
+            <h2 ref={titleRef} tabIndex={-1}
+              className="rounded-sm text-base leading-6 font-semibold wrap-anywhere focus:ring-2 focus:ring-ring">
+              {filename}
+            </h2>
+            {subject && <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{subject}</span>}
+          </div>
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 @min-[37rem]/canvas:justify-end">
+          <Button asChild size="sm" variant={isLatest && freshness === "stale" ? "outline" : "default"}>
+            <a href={href} download={useDownloadAttribute ? filename : undefined}>
+              <Download data-icon="inline-start" />下载 XLSX
+            </a>
+          </Button>
+          {revisions.length > 1 && <RevisionHistory revisions={revisions} current={current.number} verdicts={verdicts} />}
+        </div>
+      </div>
+
+      <Separator />
+      <dl className="grid min-w-0 grid-cols-2 items-start gap-x-3 gap-y-3 bg-muted/35 px-4 py-3 @min-[34rem]/canvas:grid-cols-4 @min-[48rem]/canvas:px-5"
+        aria-label="工作簿状态">
+        <ReviewFact label="生成快照"><WorkbenchStatus tone={snapshot.tone}>{snapshot.label}</WorkbenchStatus></ReviewFact>
+        <ReviewFact label="独立复审">{verdict ? <VerdictBadge verdict={verdict} /> : <WorkbenchStatus>未审计</WorkbenchStatus>}</ReviewFact>
+        <ReviewFact label="签审门禁">{!isLatest ? <WorkbenchStatus>只读</WorkbenchStatus>
+          : displayedGate ? <GateBadge gate={displayedGate} /> : <WorkbenchStatus>状态未知</WorkbenchStatus>}</ReviewFact>
+        <ReviewFact label="文件差异">{current.parent === undefined ? "初始修订" : diff ? `${diff.changes.length} 项` : "无对比记录"}</ReviewFact>
+      </dl>
+
+      <Separator />
+      <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-3 px-4 py-3 @min-[22rem]/canvas:grid-cols-3 @min-[41rem]/canvas:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_auto_minmax(0,1.8fr)] @min-[48rem]/canvas:px-5"
+        aria-label="归档信息">
+        <ReviewFact label="修订来源">
+          <span className="text-xs">{originLabel(current.origin)}</span>
+          {current.origin.kind === "excelReturn" && <code className="block text-xs text-muted-foreground wrap-anywhere">{current.origin.fileName}</code>}
+        </ReviewFact>
+        <ReviewFact label="创建时间"><time dateTime={current.createdAt} className="text-xs">{formatDateTime(current.createdAt)}</time></ReviewFact>
+        <ReviewFact label="文件大小"><span className="text-xs">{formatBytes(current.file.size)}</span></ReviewFact>
+        <ReviewFact label="SHA-256" className="col-span-full @min-[41rem]/canvas:col-span-1"><code className="block text-[11px] break-all select-all">{current.file.sha256}</code></ReviewFact>
+      </dl>
+
+      {(!isLatest || actions) && <>
+        <Separator />
+        {!isLatest
+          ? <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5 @min-[48rem]/canvas:px-5">
+            <span className="text-xs text-muted-foreground">历史修订仅供查看和下载</span>
+            <Button asChild size="sm" variant="link" className="h-auto p-0">
+              <a href={routeHref({ page: "review", revision: latest.number })}
+                onClick={(event) => {
+                  if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) focusAfterReturn.current = true;
+                }}>
+                查看最新修订 R{latest.number}<ArrowUpRight data-icon="inline-end" />
+              </a>
+            </Button>
+          </div>
+          : <div role="group" aria-label="工作簿操作" className="flex min-w-0 flex-wrap items-center justify-end gap-2 px-4 py-2.5 @min-[48rem]/canvas:px-5">
+            {actions}
+          </div>}
+      </>}
+    </section>
+  );
+}

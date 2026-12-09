@@ -102,3 +102,53 @@ it("没有定位页的 Agent 草稿仍不能署名", () => {
   expect(screen.getByRole("button", { name: /签署 ·/ })).toBeDisabled();
   expect(screen.getByText("有草稿，确认后才能署名")).toBeVisible();
 });
+
+
+it("只按所选修订展示快照；历史修订不会显示其他版本的就绪状态或可写动作", () => {
+  const actions = <button type="button">回传 XLSX</button>;
+  const evidence: ReviewState["workbookFreshness"] = [{ revision: 2, state: "stale" }, { revision: 1, state: "current" }];
+  const ready: ReviewState = {
+    ...review,
+    history: { ...review.history, audits: [{ revision: 2, verdict: "pass", findings: [] }] },
+    workbookFreshness: evidence,
+    gates: [{ revision: 2, gate: "ready", unchecked: [] }],
+  };
+  const { rerender } = render(<ReviewPage review={ready} pages={[]} actions={actions} onSign={vi.fn()} />);
+  const newest = screen.getByRole("region", { name: "当前修订 R2" });
+  expect(within(newest).getByText("工序输入已更新")).toBeVisible();
+  expect(within(newest).getByText("可签署")).toBeVisible();
+  expect(within(newest).queryByText("快照匹配当前工序")).not.toBeInTheDocument();
+
+  rerender(<ReviewPage review={ready} pages={[]} revision={1} actions={actions} onSign={vi.fn()} />);
+  const historical = screen.getByRole("region", { name: "当前修订 R1" });
+  expect(within(historical).getByText("快照匹配当前工序")).toBeVisible();
+  expect(within(historical).getByText("历史修订 · 只读")).toBeVisible();
+  expect(within(historical).queryByText("可签署")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "回传 XLSX" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /签署 ·/ })).not.toBeInTheDocument();
+
+  rerender(<ReviewPage review={{ ...review, workbookFreshness: [{ revision: 1, state: "current" }], gates: [] }} pages={[]} />);
+  const missingEvidence = screen.getByRole("region", { name: "当前修订 R2" });
+  expect(within(missingEvidence).getByText("无法核验快照")).toBeVisible();
+  expect(within(missingEvidence).getByText("状态未知")).toBeVisible();
+  expect(within(missingEvidence).queryByText("可签署")).not.toBeInTheDocument();
+});
+
+it("缺少对应差异记录不同于已核验无差异，签名账本按归档摘要显示", () => {
+  const mismatched = {
+    ...review,
+    history: { ...review.history,
+      revisions: [review.history.revisions[0]!, { ...review.history.revisions[1]!, parent: 1 }],
+      diffs: [{ from: 99, to: 2, changes: [] }],
+      signatures: [{ revision: 2, role: "drafter" as const, name: "工艺员", signedAt: date, sha256: "different" }],
+    },
+  };
+  const { rerender } = render(<ReviewPage review={mismatched} pages={[]} />);
+  expect(within(screen.getByRole("region", { name: "文件差异" })).getByText("无对比记录")).toBeVisible();
+  const ledger = screen.getByRole("region", { name: "人工签审" });
+  expect(within(ledger).getByText("摘要不符")).toBeVisible();
+  expect(within(ledger).getByText("已核验 0 / 4 个角色")).toBeVisible();
+
+  rerender(<ReviewPage review={{ ...mismatched, history: { ...mismatched.history, diffs: [{ from: 1, to: 2, changes: [] }] } }} pages={[]} />);
+  expect(within(screen.getByRole("region", { name: "文件差异" })).getByText("与上一修订无差异")).toBeVisible();
+});

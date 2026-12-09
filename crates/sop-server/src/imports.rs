@@ -11,7 +11,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{CancelToken, ProjectMeta, SolidCraft, import_project};
-use sop_store::{IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
+use sop_model::FileRole;
+use sop_store::{FolderSnapshot, IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
@@ -47,11 +48,35 @@ pub enum ImportState {
     Done,
 }
 
+const STALE_SELECTION: &str = "项目目录或原件用途已变更，请重新扫描再导入";
+
+/// 扫描时工程师绑定的目录与文件用途。存储锁内核对，不重新扫描或读 STEP。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SourceSelection {
+    folder: PathBuf,
+    assigned: Vec<(String, FileRole)>,
+}
+
+impl SourceSelection {
+    pub(crate) fn from_snapshot(snapshot: &FolderSnapshot) -> Self {
+        Self {
+            folder: snapshot.folder.clone(),
+            assigned: snapshot.assigned.clone(),
+        }
+    }
+
+    fn is_current(&self, store: &Store, project_id: &str) -> sop_store::Result<bool> {
+        let current = store.folder_snapshot(project_id)?;
+        Ok(self.folder == current.folder && self.assigned == current.assigned)
+    }
+}
+
 pub(crate) struct ImportEntry {
     pub(crate) job: ImportJob,
     pub(crate) cancel: CancelToken,
     /// 这件导入用的那组原件。
     pub(crate) stamp: Stamp,
+    pub(crate) selection: SourceSelection,
 }
 
 /// 本次运行中提交过的作业，按作业号查。
@@ -78,6 +103,7 @@ pub(crate) struct ImportInputs {
     pub(crate) assembly: Option<Upload>,
     pub(crate) sop: Option<PathBuf>,
     pub(crate) stamp: Stamp,
+    pub(crate) selection: SourceSelection,
 }
 
 /// 检查输入后排队导入，立即返回作业。作业结束时在后台线程里调 `then`，给出存储和结果
@@ -106,10 +132,14 @@ pub(crate) async fn start(
     );
     let cancel = CancelToken::new();
     let (store, runtime) = (Arc::clone(&state.store), tokio::runtime::Handle::current());
+    let selection = new.selection.clone();
     // 检查、登记和启动作业都在同一把存储锁内：同一项目不会同时起两件导入；请求中途断开时
     // 这一段照样做完，不会留下登记了却没人做的作业。
     with_store(state, move |s| {
         s.check_import(&id, &names.each_ref().map(String::as_str))?;
+        if !selection.is_current(s, &id)? {
+            return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
+        }
         let mut entries = jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(running) = entries
             .values()
@@ -130,6 +160,7 @@ pub(crate) async fn start(
                 job: job.clone(),
                 cancel: cancel.clone(),
                 stamp,
+                selection,
             },
         );
         drop(entries);
@@ -277,6 +308,13 @@ fn run(
     });
     let step_index = matches!(geometry, Geometry::Step(..)).then_some(sources.len() - 1);
     let mut store = locked()?;
+    if !form
+        .selection
+        .is_current(&store, &id)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(STALE_SELECTION.into());
+    }
     // 落库与状态切为 Done 放在同一把作业锁内，杜绝取消与落库竞态产生半成品项目或误写 Done。
     let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
     if cancel.is_cancelled()
@@ -421,6 +459,10 @@ mod tests {
     #[test]
     fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), ApiError> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
+        let selection = SourceSelection {
+            folder: PathBuf::new(),
+            assigned: Vec::new(),
+        };
         {
             let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             map.insert(
@@ -435,6 +477,7 @@ mod tests {
                     },
                     cancel: CancelToken::new(),
                     stamp: Vec::new(),
+                    selection: selection.clone(),
                 },
             );
             map.insert(
@@ -447,6 +490,7 @@ mod tests {
                     },
                     cancel: CancelToken::new(),
                     stamp: Vec::new(),
+                    selection,
                 },
             );
         }
