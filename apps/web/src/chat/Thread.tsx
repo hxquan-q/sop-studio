@@ -231,6 +231,14 @@ const TOOL_ICONS: Record<string, LucideIcon> = {
 
 type ToolState = "done" | "running" | "blocked" | "failed" | "interrupted";
 
+const toolStatus: Record<ToolState, { label: string; className: string }> = {
+  running: { label: "调用中", className: "text-primary" },
+  done: { label: "调用成功", className: "text-muted-foreground" },
+  blocked: { label: "已阻止", className: "text-warning" },
+  failed: { label: "失败", className: "text-destructive" },
+  interrupted: { label: "未完成", className: "text-muted-foreground" },
+};
+
 function toolState(call: ToolCall, live: boolean): ToolState {
   // 所属的一轮已经停止或出错，工具却没回结果：没做完，不算完成。
   if (!call.outcome) return live ? "running" : "interrupted";
@@ -247,7 +255,7 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
     else segments.push({ kind: "run", calls: [call] });
   }
   return (
-    <Trace>
+    <Trace className="gap-1">
       {segments.map((segment) => {
         if (segment.kind === "blocked") return <Tool key={segment.call.callId} call={segment.call} live={live} />;
         const [first] = segment.calls;
@@ -255,7 +263,7 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
         if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
         return (
           <ToolBatch key={first.callId} title={first.title} states={segment.calls.map((call) => toolState(call, live))}>
-            <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
+            <Trace className="gap-1">{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
           </ToolBatch>
         );
       })}
@@ -267,20 +275,20 @@ function Tool({ call, live }: { call: ToolCall; live: boolean }) {
   const state = toolState(call, live);
   const C = state === "blocked" ? ShieldAlert : state === "running" ? LoaderCircle : state === "failed" ? OctagonX
     : state === "interrupted" ? CircleMinus : TOOL_ICONS[call.tool] ?? Wrench;
-  const meta = state === "failed" ? "失败" : state === "interrupted" ? "未完成" : undefined;
+  const meta = toolStatus[state];
   const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : "";
   return (
-    <TraceCollapsible data-state-kind={state}>
-      <TraceCollapsibleTrigger>
+    <TraceCollapsible data-state-kind={state} className="border-b border-border/70">
+      <TraceCollapsibleTrigger className="w-full gap-2 px-2 py-2">
         <TraceLine status={state === "running" ? "running" : state === "failed" ? "error" : undefined}
-          className={cn(state === "blocked" && "text-warning")}>
-          <TraceIcon><C className={cn(state === "running" && "animate-spin")} /></TraceIcon>
-          <TraceTitle>{call.title}</TraceTitle>
-          {meta && <TraceDescription>{meta}</TraceDescription>}
+          className={cn("w-full gap-2", state === "blocked" && "text-warning")}>
+          <TraceIcon><C className={cn(state === "running" && "motion-safe:animate-spin")} /></TraceIcon>
+          <TraceTitle className="flex-1">{call.title}</TraceTitle>
+          <TraceDescription className={cn("text-xs whitespace-nowrap", meta.className)}>{meta.label}</TraceDescription>
         </TraceLine>
       </TraceCollapsibleTrigger>
       {reason && (
-        <p className={cn("mt-1 ml-6 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
+        <p className={cn("min-w-0 wrap-anywhere pb-2 pl-8 pr-2 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
       )}
       <TraceCollapsibleContent>
         <dl className="flex flex-col gap-2 text-xs">
