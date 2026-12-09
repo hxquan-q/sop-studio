@@ -31,7 +31,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function fetchOk(path: string, init?: RequestInit): Promise<Response> {
   let response: Response;
   try {
     response = await fetch(`/api${path}`, { cache: "no-store", ...init });
@@ -43,7 +43,16 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const problem: ErrorBody | null = await response.json().catch(() => null);
     throw new ApiError(problem?.error || `请求失败（${response.status}）`, response.status);
   }
-  return response.json();
+  return response;
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await fetchOk(path, init)).json();
+}
+
+/** 用于成功时不返回响应体的接口；失败仍保留 API 错误。 */
+export async function requestNoContent(path: string, init?: RequestInit): Promise<void> {
+  await fetchOk(path, init);
 }
 
 function absentOn404<T>(error: unknown): T | null {
