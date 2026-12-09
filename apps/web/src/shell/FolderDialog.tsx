@@ -62,7 +62,7 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-lg" aria-describedby={undefined}
+      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-lg" aria-describedby={undefined}
         onOpenAutoFocus={(event) => {
           const active = document.activeElement;
           opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
@@ -78,25 +78,27 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
           event.preventDefault();
           target.focus();
         }}>
-        <form onSubmit={(e) => void submit(e)} className="grid gap-4">
-          <DialogHeader>
+        <form onSubmit={(e) => void submit(e)} className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col">
+          <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12">
             <DialogTitle>{title}</DialogTitle>
           </DialogHeader>
-          <Field>
-            <FieldLabel htmlFor="folder-path">文件夹</FieldLabel>
-            <div className="flex gap-2">
-              <Input ref={input} id="folder-path" value={path} readOnly={busy} spellCheck={false} className="font-mono text-xs"
-                aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : undefined}
-                onChange={(e) => changePath(e.target.value)} />
-              {desktop && (
-                <Button type="button" variant="outline" disabled={busy} onClick={() => void browse().catch((err) => setError(errorText(err)))}>
-                  <FolderOpen />浏览
-                </Button>
-              )}
-            </div>
-            {error && <p id={errorId} role="alert" className="text-sm break-all text-destructive">{error}</p>}
-          </Field>
-          <DialogFooter>
+          <div data-project-dialog-body className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
+            <Field>
+              <FieldLabel htmlFor="folder-path">文件夹</FieldLabel>
+              <div className="flex min-w-0 gap-2">
+                <Input ref={input} id="folder-path" value={path} readOnly={busy} spellCheck={false} className="min-w-0 font-mono text-xs"
+                  aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : undefined}
+                  onChange={(e) => changePath(e.target.value)} />
+                {desktop && (
+                  <Button type="button" variant="outline" disabled={busy} onClick={() => void browse().catch((err) => setError(errorText(err)))}>
+                    <FolderOpen />浏览
+                  </Button>
+                )}
+              </div>
+              {error && <p id={errorId} role="alert" className="text-sm break-all text-destructive">{error}</p>}
+            </Field>
+          </div>
+          <DialogFooter className="m-0 shrink-0 flex-row justify-end px-4 py-3">
             <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button>
             <Button type="submit" disabled={!path.trim()} aria-disabled={busy || undefined}>
               {busy && <Spinner aria-hidden="true" />}{busy ? `正在${action}…` : action}

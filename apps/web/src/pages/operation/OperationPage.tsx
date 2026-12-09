@@ -197,7 +197,7 @@ function PageWorkspace({
     content: <FindingSection findings={findings} onSelect={select} /> });
   if (drafts && (proposals.proposals.length || proposals.error)) tabs.push({ value: "proposals", label: "建议",
     count: proposals.proposals.length, content: <ProposalSection projectId={drafts.projectId} proposals={proposals.proposals}
-      error={proposals.error} decided={proposals.decided} /> });
+      error={proposals.error} loading={proposals.loading} retry={proposals.retry} decided={proposals.decided} /> });
   const commentSection = drafts && <CommentSection projectId={drafts.projectId} pageId={page.id}
     comments={comments} slots={slots} selected={selected} draft={commentDraft} />;
   if (commentSection) tabs.push({ value: "comments", label: "评论", count: openCount(comments) || undefined,

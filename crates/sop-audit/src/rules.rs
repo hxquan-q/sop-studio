@@ -301,6 +301,21 @@ impl Check<'_> {
                 });
                 continue;
             };
+            if !self.sheet.hidden
+                && let Some(cell) = row.cell(TableColumn::PartNo)
+                && self.sheet.row_hidden(cell.row)
+            {
+                self.push(Issue {
+                    key: format!("material:{}:hidden:{cell}", m.part_no),
+                    severity: Severity::Blocking,
+                    target: part(MaterialAttr::PartNo),
+                    message: "本工序的物料行已隐藏",
+                    expected: "可见".to_owned(),
+                    actual: "已隐藏".to_owned(),
+                    cell: Some(cell),
+                    sources: &m.sources,
+                });
+            }
             let want = expect::quantity(&m.qty_page, self.formats());
             let got = row.text(TableColumn::Qty).trim().to_owned();
             if want != got {

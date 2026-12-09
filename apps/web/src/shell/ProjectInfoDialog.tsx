@@ -66,7 +66,7 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved, return
               <DialogDescription>名称与型号会写入工序页页眉。修改项目信息不会移动原件。</DialogDescription>
             </div>
           </DialogHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-1 pb-4">
+          <div data-project-dialog-body className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-1 pb-4">
             {error && <p role="alert" tabIndex={0}
               className="mb-3 rounded-md bg-destructive-soft p-2.5 text-sm text-destructive wrap-anywhere focus-visible:outline-2 focus-visible:outline-ring">
               {error}

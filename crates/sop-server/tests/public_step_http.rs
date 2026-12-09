@@ -1,4 +1,4 @@
-//! 以真实本机 TCP 接口从公开 STEP 和合成工艺资料走到两道工序出图、下载与工作簿回收。
+//! 以真实本机 TCP 从公开 STEP 到两道工序出图、下载和工作簿回收失败后重试。
 //! 需要 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT；不启动 Rebon、外部模型、浏览器或 Excel。
 
 #[allow(dead_code, reason = "只复用合成路线和 BOM，不使用 Axum 的上传辅助")]
@@ -13,7 +13,7 @@ use sop_model::{
     FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState, Revision,
     RevisionOrigin, SelectorRole, Side, TextSection, ViewSource,
 };
-use sop_server::{RenderJob, RenderJobState, router, serve};
+use sop_server::{ErrorBody, RenderJob, RenderJobState, router, serve};
 use sop_store::{IngestRecord, Store, sha256_hex};
 use sop_writer::{
     BookView, CellRef, SourceBook,
@@ -31,6 +31,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const RETURNED_NOTE: &str = "合成回传：检查装配方向";
+const RETURNED_NAME: &str = "returned.xlsx";
 
 struct Http {
     client: Client,
@@ -288,24 +289,52 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
         revision.file.sha256
     );
 
+    let review_uri = format!("{project}/review");
+    let before_return: ReviewState = http.read(&review_uri).await?;
+    assert_eq!(before_return.history.revisions, vec![revision.clone()]);
+    let project_before_return: Project = http.read(&project).await?;
+
     let changed = edit_return_note(&original, &images[1].sheet)?;
-    let response = http
-        .client
-        .post(
-            http.origin
-                .join(&format!("{project}/revisions?fileName=returned.xlsx"))?,
-        )
-        .header(header::ORIGIN, http.origin.origin().ascii_serialization())
-        .header(header::CONTENT_TYPE, XLSX)
-        .body(changed.clone())
-        .send()
-        .await?;
-    let returned: Revision = response_json(response, StatusCode::OK).await?;
+    // 模拟一次中断的文件复制：保留真实文件名、类型与 ZIP 文件头，只丢失文件末尾。
+    let incomplete_copy = changed[..changed.len() / 2].to_vec();
+    let error: ErrorBody = response_json(
+        upload_return(http, &project, incomplete_copy).await?,
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    assert!(
+        error.error.contains("复审读不了这个文件"),
+        "回传失败须说明文件读不了：{}",
+        error.error
+    );
+    let after_rejection: ReviewState = http.read(&review_uri).await?;
+    assert_eq!(after_rejection, before_return, "失败不能修改签审历史或门禁");
+    let unchanged_project: Project = http.read(&project).await?;
+    assert_eq!(
+        unchanged_project, project_before_return,
+        "失败不能修改工序状态"
+    );
+    let unchanged_pages: Vec<Page> = http.read(&format!("{project}/pages")).await?;
+    assert_eq!(unchanged_pages, saved, "两道工序配方须同时留在原状态");
+    assert_eq!(workbook(http, &download(1)).await?, original);
+    assert_eq!(fs::read(export)?, original);
+    let missing: ErrorBody =
+        response_json(http.get(&download(2)).await?, StatusCode::NOT_FOUND).await?;
+    assert!(missing.error.contains("修订 2"));
+    eprintln!("Rejected incomplete workbook: HTTP 400, original R1 and two operations intact");
+
+    let returned: Revision = response_json(
+        upload_return(http, &project, changed.clone()).await?,
+        StatusCode::OK,
+    )
+    .await?;
     assert_eq!((returned.number, returned.parent), (2, Some(1)));
-    assert!(matches!(
+    assert_eq!(
         returned.origin,
-        RevisionOrigin::ExcelReturn { .. }
-    ));
+        RevisionOrigin::ExcelReturn {
+            file_name: RETURNED_NAME.to_owned(),
+        }
+    );
     assert_eq!(returned.file.sha256, sha256_hex(&changed));
     assert_ne!(returned.file.sha256, revision.file.sha256);
     let archived = workbook(http, &download(2)).await?;
@@ -329,9 +358,24 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
             .as_deref(),
         Some(RETURNED_NOTE)
     );
-    let review: ReviewState = http.read(&format!("{project}/review")).await?;
+    let before_replay: ReviewState = http.read(&review_uri).await?;
+    // 如果第一次成功的回执丢失，原样重试不能产生重复修订或复审记录。
+    let replay: Revision = response_json(
+        upload_return(http, &project, changed).await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(replay, returned);
+    assert_eq!(
+        http.get(&download(3)).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let review: ReviewState = http.read(&review_uri).await?;
+    assert_eq!(review, before_replay, "重试不能修改签审历史或门禁");
     let history = &review.history;
+    assert_eq!(history.revisions, vec![revision, returned]);
     assert_eq!(history.audits.len(), 2);
+    assert_eq!(history.diffs.len(), 1);
     for audit in &history.audits {
         assert!(!audit.findings.iter().any(|finding|
             matches!(&finding.target, FieldRef::Panel { id } if images.iter().any(|image| image.panel == *id))
@@ -357,6 +401,24 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
         started.elapsed()
     );
     Ok(())
+}
+
+async fn upload_return(
+    http: &Http,
+    project: &str,
+    bytes: Vec<u8>,
+) -> Result<Response, Box<dyn Error>> {
+    Ok(http
+        .client
+        .post(
+            http.origin
+                .join(&format!("{project}/revisions?fileName={RETURNED_NAME}"))?,
+        )
+        .header(header::ORIGIN, http.origin.origin().ascii_serialization())
+        .header(header::CONTENT_TYPE, XLSX)
+        .body(bytes)
+        .send()
+        .await?)
 }
 
 fn placement_name(name: &str) -> &str {
