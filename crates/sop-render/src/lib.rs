@@ -40,7 +40,7 @@ pub struct FocusTarget {
 pub struct ViewRequest {
     /// 视图编号，同时是面板编号。
     pub view_id: String,
-    /// 标注编号前缀，第 k 个焦点的标注编号为前缀加 k。
+    /// 标注编号前缀；调用方可带上 STEP 摘要以隔离不同模型。
     pub callout_prefix: String,
     pub purpose: ViewPurpose,
     pub style: Option<RenderStyle>,
