@@ -90,3 +90,63 @@ it("改动卡链接区分同一工序的不同工作表，只能定位当前对�
   rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, conversationProject: "other" }} /></MessageScrollerProvider>);
   expect(screen.queryByRole("link", { name: /010/ })).not.toBeInTheDocument();
 });
+
+it("只在同项目、同轮有真实生成回执及归档时显示可定位的工作簿", () => {
+  const id = "0123456789abcdef";
+  const second = "abcdef0123456789";
+  const unrelated = "1234567890abcdef";
+  const foreign = "9876543210abcdef";
+  const wrongSeat = "aaaaaaaaaaaaaaaa";
+  const csv = "fedcba9876543210";
+  const unbound = "bbbbbbbbbbbbbbbb";
+  const truncated = "cccccccccccccccc";
+  function call(callId: string, title = "生成修订", tool = "generate"): ChatEvent["body"] {
+    return { kind: "toolCall", callId, tool, title, input: "{}" };
+  }
+  function result(callId: string, revision: number, outcome: import("../model/ToolOutcome").ToolOutcome = { kind: "ok" }): ChatEvent["body"] {
+    return { kind: "toolResult", callId, outcome, output: JSON.stringify({ revision, blocking: 0, review: 0, verified: [] }), pages: [] };
+  }
+  const bodies: ChatEvent["body"][] = [
+    { kind: "turnStarted", message: { text: "生成两份回执", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model },
+    call(id), result(id, 2), call(second), result(second, 3),
+    call(unrelated, "generate"), result(unrelated, 4),
+    call(foreign), result(foreign, 5),
+    call(wrongSeat), result(wrongSeat, 6),
+    call(csv), result(csv, 7, { kind: "blocked", reason: "合成拒绝" }),
+    call(unbound), result(unbound, 8),
+    call(truncated), { kind: "toolResult", callId: truncated, outcome: { kind: "ok" }, output: "{\"revision\":9", pages: [] },
+    { kind: "reply", text: "仅在回复里说修订 R10" },
+    { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 },
+  ];
+  const state = replay(bodies.map((body, index) => {
+    const source = event(index + 1, body);
+    if (body.kind === "toolResult" && body.callId === foreign) return { ...source, turnId: "not-this-turn" };
+    if (body.kind === "toolResult" && body.callId === wrongSeat) return { ...source, actor: { kind: "subAgent", agentId: "other-seat" } };
+    return source;
+  }));
+  const revision = (number: number, origin: import("../model/RevisionOrigin").RevisionOrigin = { kind: "generated" }) => ({
+    number, origin, createdAt: at, file: { path: "revision.xlsx", sha256: "a".repeat(64), size: 100 },
+  });
+  const ws: import("./labels").Workspace = { projectId: "p", pages: [],
+    project: { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [], substitutions: [], book: [], route: [] } };
+  const current: ThreadContext = {
+    ws, cid: "c1", conversationProject: "p", state, turns: [{ id: "c1-t1", conversationId: "c1", seq: 1, startedAt: at,
+      finishedAt: at, mode: "dispatch", model: agent.model }],
+    revisions: [2, 3, 4, 5, 6, 7, 9, 10].map((number) => revision(number)),
+    run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
+  };
+  const view = (ctx: ThreadContext) => <MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>;
+  const { rerender } = render(view(current));
+  expect(screen.getByRole("link", { name: "查看修订 R2" })).toHaveAttribute("href", "/?project=p#/review/2");
+  expect(screen.getByRole("link", { name: "查看修订 R3" })).toHaveAttribute("href", "/?project=p#/review/3");
+  expect(screen.getAllByRole("link", { name: /^查看修订/ })).toHaveLength(2);
+  expect(screen.getAllByText("历史修订", { exact: true })).toHaveLength(2);
+  rerender(view({ ...current, revisions: [revision(2), revision(3)] }));
+  expect(screen.getByText("最新修订", { exact: true })).toBeVisible();
+  rerender(view({ ...current, revisions: [revision(2), revision(3, { kind: "excelReturn", fileName: "回收.xlsx" })] }));
+  expect(screen.queryByRole("link", { name: "查看修订 R3" })).not.toBeInTheDocument();
+  rerender(view({ ...current, conversationProject: "other" }));
+  expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
+  rerender(view({ ...current, turns: [] }));
+  expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
+});

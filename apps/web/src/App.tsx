@@ -133,6 +133,8 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   const shownPage = shown && route.page === "operation" && (!route.pageId || shown === route.operationId)
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id : undefined;
 
+  const revisionShown = route.page === "review" && chat.revisions?.some(({ number }) => number === route.revision);
+
   useEffect(() => {
     localStorage.setItem(CANVAS_OPEN_KEY, canvasOpen ? "1" : "0");
   }, [canvasOpen]);
@@ -175,7 +177,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
       pendingEntry.current = null;
       chatOrigin.current = null;
     }
-    if (showCanvas && route.page === "operation" && shownPage && routeHref(route) === pendingEntry.current) {
+    if (showCanvas && (shownPage || revisionShown) && routeHref(route) === pendingEntry.current) {
       pendingEntry.current = null;
       if (document.activeElement === chatOrigin.current || document.activeElement === document.body) {
         canvasContent.current?.focus({ preventScroll: true });
@@ -190,7 +192,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
         trigger.focus({ preventScroll: true });
       }
     }
-  }, [route, showCanvas, shownPage]);
+  }, [route, showCanvas, shownPage, revisionShown]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -225,6 +227,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
       focus={shown ? { kind: "operation", operationId: shown } : undefined}
       currentOperation={shown}
       currentPage={shownPage}
+      revisions={chat.revisions}
       onOpenChangePage={openChangePage}
       settings={settings}
       projectNames={names}

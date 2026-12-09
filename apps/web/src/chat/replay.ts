@@ -12,6 +12,7 @@ import type { SubAgentInfo } from "../model/SubAgentInfo";
 import type { ToolOutcome } from "../model/ToolOutcome";
 import type { TurnOutcome } from "../model/TurnOutcome";
 import type { UserMessage } from "../model/UserMessage";
+import { nativeGenerateCall, workbookOutput, type WorkbookOutput } from "./workbookOutputs";
 
 export type ToolCall = {
   callId: string;
@@ -49,6 +50,7 @@ export type TurnView = {
   parts: Part[];
   /** 本轮写入，按写入先后。 */
   writes: PageWrite[];
+  workbooks: WorkbookOutput[];
   conflicts: { pageId: string; by: Actor }[];
   /** 结束时记下的页数和格数。 */
   pages: string[];
@@ -88,6 +90,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
   const asks: Record<string, AskView> = {};
   const tasks = new Map<string, LedgerTask>();
   const calls = new Map<string, ToolCall>();
+  const workbookCalls = new Map<string, ChatEvent>();
   let lastPlan: Extract<Block, { kind: "plan" }> | undefined;
   let seq = 0;
 
@@ -117,6 +120,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
           startedAt: event.at,
           parts: [],
           writes: [],
+          workbooks: [],
           conflicts: [],
           pages: [],
           cells: 0,
@@ -135,6 +139,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       case "toolCall": {
         const call: ToolCall = { callId: body.callId, tool: body.tool, title: body.title, input: body.input };
+        if (!calls.has(body.callId) && nativeGenerateCall(event)) workbookCalls.set(body.callId, event);
+        else workbookCalls.delete(body.callId);
         calls.set(body.callId, call);
         if (last?.kind === "tools") last.calls.push(call);
         else push({ kind: "tools", key, calls: [call] });
@@ -145,6 +151,12 @@ export function replay(events: readonly ChatEvent[]): Replay {
         if (call) {
           call.outcome = body.outcome;
           call.output = body.output;
+        }
+        const workbookCall = workbookCalls.get(body.callId);
+        if (workbookCall && turn) {
+          const output = workbookOutput(workbookCall, event);
+          if (output) turn.workbooks.push(output);
+          workbookCalls.delete(body.callId);
         }
         break;
       }

@@ -16,6 +16,7 @@ import type { ChatMode } from "../model/ChatMode";
 import type { Conversation } from "../model/Conversation";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
+import type { Revision } from "../model/Revision";
 import type { UserMessage } from "../model/UserMessage";
 import { discardAttachmentDraft } from "./attachmentDraft";
 import { Composer } from "./Composer";
@@ -36,13 +37,14 @@ type StopAttempt = { turnId: string; state: "pending" } | { turnId: string; stat
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
-  ws, focus, currentOperation, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
+  ws, focus, currentOperation, currentPage, revisions, onOpenChangePage, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
 }: {
   ws?: Workspace;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
   currentOperation?: string;
   currentPage?: string;
+  revisions?: readonly Revision[];
   onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   settings: SettingsState;
   projectNames: ReadonlyMap<string, string>;
@@ -220,7 +222,7 @@ export function ChatPanel({
   const conversationProject = cid && view?.conversation.id === cid && (!currentProject || ws?.projectId === currentProject)
     ? view.conversation.projectId : undefined;
   const ctx: ThreadContext = {
-    ws, cid, state, turns: view?.turns ?? [], currentOperation, currentPage, onOpenChangePage, run, conversationProject,
+    ws, cid, state, turns: view?.turns ?? [], currentOperation, currentPage, onOpenChangePage, run, conversationProject, revisions,
     resend: (message) => void send(message, false, "history"),
     editPlan: () => input.current?.focus(),
     stop,

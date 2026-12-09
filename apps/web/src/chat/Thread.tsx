@@ -26,6 +26,7 @@ import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, 
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { navigate, routeHref, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
+import type { Revision } from "../model/Revision";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
@@ -33,12 +34,14 @@ import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolBatch } from "./ToolBatch";
 import { PanelPreview, panelPreviews } from "./PanelPreview";
+import { WorkbookArtifacts } from "./WorkbookArtifacts";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
   ws?: Workspace;
   cid?: string;
   conversationProject?: string;
+  revisions?: readonly Revision[];
   state: Replay;
   turns: Turn[];
   /** 编审页当前打开的工序，改动卡片里对应的那行高亮。 */
@@ -114,6 +117,7 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                     <TraceTitle>正在处理</TraceTitle>
                   </TraceLine>
                 )}
+                {isTail && turn.workbooks.length > 0 && <WorkbookArtifacts ctx={ctx} turn={turn} />}
                 {isTail && !live && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
                 {isTail && !live && <MessageFooter className="px-0 font-normal">{turnFooter(turn)}</MessageFooter>}
               </MessageContent>
