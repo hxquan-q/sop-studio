@@ -17,6 +17,7 @@ import type { Conversation } from "../model/Conversation";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
+import { discardAttachmentDraft } from "./attachmentDraft";
 import { Composer } from "./Composer";
 import { adoptDraft, readDraft, saveDraft } from "./drafts";
 import { groupByProject, History } from "./History";
@@ -323,6 +324,7 @@ export function ChatPanel({
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
                 void deleteConversation(id).then(() => {
+                  discardAttachmentDraft(id);
                   if (id === activeCid.current) newChat();
                   setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
                 }).catch((e: unknown) => setActionError(errorText(e)));

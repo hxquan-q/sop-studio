@@ -1,8 +1,8 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X,
+  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, TriangleAlert, X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
   AttachmentTitle,
@@ -16,11 +16,11 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } fro
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { createLayoutDraft, recognizeWorkbook, uploadRevision } from "../lib/api";
+import { createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
 import { navigate } from "../lib/route";
-import type { Attachment as AttachmentFile } from "../model/Attachment";
+import { attachmentDraft, bindAttachmentDraft, type UploadItem } from "./attachmentDraft";
 import { readDraft, saveDraft } from "./drafts";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
@@ -80,13 +80,16 @@ export function Composer({
 }) {
   const [mentions, setMentions] = useState<string[]>(() => readDraft(draftKey).mentions);
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [attachments, setAttachments] = useState<AttachmentFile[]>(() => readDraft(draftKey).attachments);
-  const [uploading, setUploading] = useState(0);
+  const [files] = useState(() => attachmentDraft(draftKey));
+  const { items: uploads } = useSyncExternalStore(files.subscribe, files.getSnapshot);
+  const attachments = files.receipts();
+  const sendInFlight = useRef(false);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const [workbooks, setWorkbooks] = useState<File[]>([]);
   const [recognizing, setRecognizing] = useState(0);
+  const recognizingRef = useRef(0);
   const [acting, setActing] = useState(false);
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -98,7 +101,7 @@ export function Composer({
     };
   }, []);
 
-  useEffect(() => saveDraft(draftKey, { mentions, attachments }), [draftKey, mentions, attachments]);
+  useEffect(() => saveDraft(draftKey, { mentions }), [draftKey, mentions]);
 
   useEffect(() => {
     if (!pickRef) return;
@@ -113,6 +116,7 @@ export function Composer({
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
+  const waitingForFiles = uploads.length > 0 || recognizing > 0 || workbooks.length > 0;
   const showStop = running && empty && !sending;
   const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
@@ -120,21 +124,24 @@ export function Composer({
   const byValue = new Map(items.map((item) => [item.value, item]));
 
   async function submit(interrupt: boolean) {
-    if (empty || sending || disabled || stopping) return;
+    if (empty || sendInFlight.current || disabled || stopping ||
+      files.discarded || files.getSnapshot().items.length > 0 || recognizingRef.current > 0 || workbooks.length > 0) return;
+    sendInFlight.current = true;
     setSending(true);
     const sent = await onSend({
       text: value.trim(),
       mentions: mentionReferences(mentions),
       focus: focusOn,
-      attachments,
+      attachments: files.receipts(),
     }, interrupt);
     // 换了对话这个输入框就卸下了，不能去清新对话的输入。
     if (!mounted.current) return;
+    sendInFlight.current = false;
     setSending(false);
     if (sent) {
       onValue("");
       setMentions([]);
-      setAttachments([]);
+      files.changeReceipts(() => []);
     }
   }
 
@@ -148,32 +155,59 @@ export function Composer({
     }
   }
 
-  async function upload(files: File[]) {
-    if (!files.length || disabled) return;
-    setUploading((n) => n + files.length);
-    await run(async () => {
-      const cid = await ensureConversation();
-      for (const file of files) {
-        const attachment = await uploadAttachment(cid, file);
-        setAttachments((list) => [...list, attachment]);
-        setUploading((n) => n - 1);
+  async function upload(entries: UploadItem[], trigger?: HTMLButtonElement) {
+    let cid: string;
+    try {
+      cid = files.conversationId ?? await ensureConversation();
+      bindAttachmentDraft(files, cid);
+    } catch (error) {
+      const ids = new Set(entries.map(({ id }) => id));
+      files.change((list) => list.map((item) => ids.has(item.id)
+        ? { ...item, state: "failed", error: errorText(error) } : item));
+      return;
+    }
+    for (const { id, file } of entries) {
+      if (files.discarded) return;
+      files.change((list) => list.map((item) => item.id === id ? { ...item, state: "uploading" } : item));
+      try {
+        const receipt = await uploadAttachment(cid, file);
+        if (mounted.current && document.activeElement === trigger) inputRef.current?.focus({ preventScroll: true });
+        files.complete(id, receipt);
+      } catch (error) {
+        files.change((list) => list.map((item) => item.id === id
+          ? { ...item, state: "failed", error: errorText(error) } : item));
       }
-    });
-    setUploading(0);
+    }
+  }
+
+  async function stage(selection: File[]) {
+    if (!selection.length || disabled || sendInFlight.current || !mounted.current || files.discarded) return;
+    await upload(files.enqueue(selection));
+  }
+
+  function retry(id: number, trigger: HTMLButtonElement) {
+    const item = files.getSnapshot().items.find((entry) => entry.id === id && entry.state === "failed");
+    if (!item || disabled || sendInFlight.current) return;
+    files.change((list) => list.map((entry) => entry.id === id
+      ? { ...entry, state: "queued", error: undefined, retry: true } : entry));
+    void upload([item], trigger);
   }
 
   /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出（含打不开）的工作簿和其他文件照旧上传。 */
   async function receive(files: File[]) {
+    if (sendInFlight.current) return;
     const books = files.filter((file) => WORKBOOK.test(file.name));
     const plain = files.filter((file) => !WORKBOOK.test(file.name));
-    setRecognizing((n) => n + books.length);
+    recognizingRef.current += books.length;
+    setRecognizing(recognizingRef.current);
     for (const file of books) {
       const sop = await recognizeWorkbook(file).then(({ sheets }) => sheets.some((sheet) => sheet.sop), () => false);
       if (sop) setWorkbooks((list) => [...list, file]);
       else plain.push(file);
     }
-    setRecognizing((n) => n - books.length);
-    await upload(plain);
+    recognizingRef.current -= books.length;
+    setRecognizing(recognizingRef.current);
+    await stage(plain);
   }
 
   const dismiss = (file: File) => setWorkbooks((list) => list.filter((item) => item !== file));
@@ -208,7 +242,7 @@ export function Composer({
     },
   };
 
-  const header = focusOn || attachments.length > 0 || uploading > 0 || recognizing > 0;
+  const header = focusOn || attachments.length > 0 || uploads.length > 0 || recognizing > 0;
 
   return (
     <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
@@ -232,7 +266,7 @@ export function Composer({
           )}
           <Button size="sm" variant="outline" disabled={acting || disabled} onClick={() => {
             dismiss(file);
-            void upload([file]);
+            void stage([file]);
           }}>作为附件</Button>
           <Button size="icon-xs" variant="ghost" aria-label={`关闭 ${file.name}`} onClick={() => dismiss(file)}>
             <X />
@@ -252,29 +286,23 @@ export function Composer({
                 </Button>
               </Badge>
             )}
-            {(attachments.length > 0 || uploading > 0 || recognizing > 0) && (
+            {(attachments.length > 0 || recognizing > 0) && (
               <AttachmentGroup className="w-full gap-2">
                 {attachments.map((file) => (
                   <Attachment key={file.id} size="xs">
                     <AttachmentMedia><FileSpreadsheet /></AttachmentMedia>
                     <AttachmentContent>
                       <AttachmentTitle>{file.name}</AttachmentTitle>
-                      <AttachmentDescription>{formatBytes(file.bytes)}</AttachmentDescription>
+                      <AttachmentDescription>{`已上传 · ${formatBytes(file.bytes)}`}</AttachmentDescription>
                     </AttachmentContent>
                     <AttachmentActions>
                       <AttachmentAction aria-label={`移除 ${file.name}`}
-                        onClick={() => setAttachments((list) => list.filter((f) => f.id !== file.id))}>
+                        onClick={() => files.changeReceipts((list) => list.filter((f) => f.id !== file.id))}>
                         <X />
                       </AttachmentAction>
                     </AttachmentActions>
                   </Attachment>
                 ))}
-                {uploading > 0 && (
-                  <Attachment size="xs" state="uploading">
-                    <AttachmentMedia><Spinner /></AttachmentMedia>
-                    <AttachmentContent><AttachmentTitle>{`正在上传 ${uploading} 个文件`}</AttachmentTitle></AttachmentContent>
-                  </Attachment>
-                )}
                 {recognizing > 0 && (
                   <Attachment size="xs" state="processing">
                     <AttachmentMedia><Spinner /></AttachmentMedia>
@@ -282,6 +310,39 @@ export function Composer({
                   </Attachment>
                 )}
               </AttachmentGroup>
+            )}
+            {uploads.length > 0 && (
+              <div role="list" aria-label="待完成的附件" className="flex max-h-44 w-full min-w-0 flex-col gap-1.5 overflow-y-auto p-0.5">
+                {uploads.map(({ id, file, state, error, retry: retrying }) => (
+                  <Attachment key={id} role="listitem" size="xs" state={state === "failed" ? "error" : state === "queued" ? "idle" : "uploading"}
+                    className="w-full flex-nowrap">
+                    <AttachmentMedia aria-hidden="true">
+                      {state === "failed" ? <TriangleAlert /> : state === "uploading" ? <Spinner /> : <FileText />}
+                    </AttachmentMedia>
+                    <AttachmentContent>
+                      <AttachmentTitle title={file.name} className="font-mono">{file.name}</AttachmentTitle>
+                      <AttachmentDescription className="whitespace-normal wrap-anywhere"
+                        role={state === "failed" ? "alert" : "status"}>
+                        {state === "failed" ? `上传失败：${error}` : state === "uploading" ? "正在上传" : "等待上传"}
+                      </AttachmentDescription>
+                    </AttachmentContent>
+                    {(retrying || state === "failed") && (
+                      <AttachmentActions>
+                        <AttachmentAction size="xs" aria-label={`重试 ${file.name}`}
+                          aria-disabled={state !== "failed" || disabled} onClick={(event) => retry(id, event.currentTarget)}>
+                          重试
+                        </AttachmentAction>
+                        {state === "failed" && (
+                          <AttachmentAction aria-label={`移除 ${file.name}`} onClick={() => {
+                            files.change((list) => list.filter((item) => item.id !== id));
+                            inputRef.current?.focus({ preventScroll: true });
+                          }}><X /></AttachmentAction>
+                        )}
+                      </AttachmentActions>
+                    )}
+                  </Attachment>
+                ))}
+              </div>
             )}
           </InputGroupAddon>
         )}
@@ -311,7 +372,7 @@ export function Composer({
         <InputGroupAddon align="block-end" className="gap-1">
           <Tooltip>
             <TooltipTrigger asChild>
-              <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={disabled}
+              <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={disabled || sending}
                 onClick={() => fileInput.current?.click()}>
                 <Paperclip />
               </InputGroupButton>
@@ -375,7 +436,7 @@ export function Composer({
           ) : (
             // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
             <Button size="icon-sm" className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
-              aria-label="发送" aria-disabled={empty || sending || disabled} onClick={() => void submit(false)}>
+              aria-label="发送" aria-disabled={empty || sending || disabled || waitingForFiles} onClick={() => void submit(false)}>
               {sending ? <Spinner /> : <ArrowUp />}
             </Button>
           )}
