@@ -9,6 +9,7 @@ use std::io::{Cursor, Read};
 use crate::cellref::{CellRef, parse_range};
 use crate::dom::Element;
 use crate::error::{AuditError, Result};
+use crate::print_area::PrintArea;
 
 const RECEIPT_UNPACKED_BYTES: u64 = 32 * 1024 * 1024;
 const RECEIPT_PARTS: usize = 2048;
@@ -28,6 +29,7 @@ struct SheetEntry {
     name: String,
     hidden: bool,
     path: String,
+    print_area: Option<PrintArea>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,7 @@ pub struct Sheet {
     /// 有 `ht` 的行，单位磅。
     pub row_heights: BTreeMap<u32, f64>,
     hidden_rows: BTreeSet<u32>,
+    print_area: Option<PrintArea>,
     /// 登记了宽度的列，相邻同宽的合成一段；写法不同而宽度相同的文件读出来一样。
     pub columns: Vec<ColumnWidth>,
     /// 合并区，按文字排序。
@@ -193,7 +196,29 @@ impl Workbook {
                 name: name.to_owned(),
                 hidden: matches!(s.attr("state"), Some("hidden" | "veryHidden")),
                 path,
+                print_area: None,
             });
+        }
+        if let Some(names) = root.child("definedNames") {
+            let mut seen = BTreeSet::new();
+            for name in names.children_named("definedName") {
+                if name.attr("name") != Some("_xlnm.Print_Area") {
+                    continue;
+                }
+                let Some(index) = name
+                    .attr("localSheetId")
+                    .and_then(|v| v.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                if let Some(sheet) = book.sheets.get_mut(index) {
+                    sheet.print_area = if seen.insert(index) {
+                        PrintArea::parse(&sheet.name, &name.text())
+                    } else {
+                        None
+                    };
+                }
+            }
         }
         if let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/sharedStrings")) {
             let sst = Element::parse(book.require(&rel.target)?)?;
@@ -383,6 +408,7 @@ impl Workbook {
             cells,
             row_heights,
             hidden_rows,
+            print_area: entry.print_area.clone(),
             columns,
             merges,
             shapes,
@@ -475,13 +501,21 @@ impl Sheet {
 
     /// 扩到文件实际的合并区，只有所有行都隐藏才算整个内容区不可见。
     pub(crate) fn cell_rows_hidden(&self, at: CellRef) -> bool {
-        let last = self
-            .merges
+        (at.row..=self.cell_area_end(at).row).all(|row| self.row_hidden(row))
+    }
+
+    pub(crate) fn print_area_excludes(&self, at: CellRef) -> bool {
+        self.print_area
+            .as_ref()
+            .is_some_and(|area| area.excludes(at, self.cell_area_end(at)))
+    }
+
+    fn cell_area_end(&self, at: CellRef) -> CellRef {
+        self.merges
             .iter()
             .filter_map(|area| parse_range(area).ok())
-            .find(|(start, end)| *start == at && end.row >= at.row)
-            .map_or(at.row, |(_, end)| end.row);
-        (at.row..=last).all(|row| self.row_hidden(row))
+            .find(|(start, end)| *start == at && end.row >= at.row && end.col >= at.col)
+            .map_or(at, |(_, end)| end)
     }
 }
 

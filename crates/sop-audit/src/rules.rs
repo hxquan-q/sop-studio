@@ -459,21 +459,39 @@ impl Check<'_> {
                 && !want.trim().is_empty()
                 && !got.trim().is_empty()
                 && !self.sheet.hidden
-                && self.sheet.cell_rows_hidden(at)
             {
-                self.push(Issue {
-                    key: "text:steps-hidden".into(),
-                    severity: Severity::Blocking,
-                    target: FieldRef::Text {
-                        section,
-                        index: None,
-                    },
-                    message: "作业步骤区的行已全部隐藏，请恢复可见后重新交稿",
-                    expected: "可见".into(),
-                    actual: "已隐藏".into(),
-                    cell: Some(at),
-                    sources: &[],
-                });
+                let visibility = if self.sheet.cell_rows_hidden(at) {
+                    Some((
+                        "text:steps-hidden",
+                        "作业步骤区的行已全部隐藏，请恢复可见后重新交稿",
+                        "可见",
+                        "已隐藏",
+                    ))
+                } else if self.sheet.print_area_excludes(at) {
+                    Some((
+                        "text:steps-print-area",
+                        "打印范围未包含任何作业步骤，请清除或调整打印范围后重新交稿",
+                        "打印范围含作业步骤",
+                        "打印范围不含作业步骤",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((id, message, expected, actual)) = visibility {
+                    self.push(Issue {
+                        key: id.into(),
+                        severity: Severity::Blocking,
+                        target: FieldRef::Text {
+                            section,
+                            index: None,
+                        },
+                        message,
+                        expected: expected.into(),
+                        actual: actual.into(),
+                        cell: Some(at),
+                        sources: &[],
+                    });
+                }
             }
             if want.trim() != got.trim() {
                 self.push(Issue {

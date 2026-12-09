@@ -438,6 +438,152 @@ fn return_with_entire_visible_sheet_step_block_hidden_cannot_be_signed() -> Test
     Ok(())
 }
 
+fn with_second_sheet_print_area(
+    bytes: &[u8],
+    formula: Option<&str>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    use sop_writer::xml;
+
+    const PART: &str = "xl/workbook.xml";
+    let mut package = Package::from_bytes(bytes)?;
+    let mut xml = package.text(PART)?;
+    let root = xml::root(&xml)?.inner.ok_or("missing workbook body")?;
+    let names = xml::child(&xml, root, "definedNames")?
+        .and_then(|list| list.inner)
+        .ok_or("missing defined names")?;
+    let name = xml::children(&xml, names)?
+        .into_iter()
+        .find(|n| {
+            n.attr("name").as_deref() == Some("_xlnm.Print_Area")
+                && n.attr("localSheetId").as_deref() == Some("1")
+        })
+        .ok_or("missing second sheet print area")?;
+    if let Some(formula) = formula {
+        xml.replace_range(
+            name.inner.ok_or("missing print area formula")?,
+            &xml::escape_text(formula),
+        );
+    } else {
+        xml.replace_range(name.span, "");
+    }
+    package.set(PART, xml.into_bytes());
+    Ok(package.to_bytes()?)
+}
+
+#[test]
+fn return_print_area_cannot_exclude_the_entire_work_instruction_block() -> TestResult {
+    const ID: &str = "print-worksteps";
+    let (_dir, mut store) = empty_store()?;
+    let mut product = draft(ID)?;
+    let mut op = product.project.route[0].clone();
+    op.id = "OP3".into();
+    op.code = "OP3".into();
+    op.name = "复核位置".into();
+    product.project.route.push(op);
+    store.create_project(product, &[], None, None)?;
+    store.save_recipe(ID, "OP2", approved_recipe("核对来料"))?;
+    let mut recipe = approved_recipe("核对安装位置");
+    recipe.steps.push("记录复核结果".into());
+    store.save_recipe(ID, "OP3", recipe)?;
+
+    let first = store.generate(ID)?;
+    let (_, original) = store.revision_bytes(ID, first.number)?;
+    assert_eq!(store.gate(ID, first.number)?.gate, SignGate::Ready);
+    let signature = store.sign(
+        ID,
+        first.number,
+        &first.file.sha256,
+        "现场复核人",
+        SignRole::Approver,
+    )?;
+
+    let cleared = with_second_sheet_print_area(&original, None)?;
+    let includes_steps =
+        with_second_sheet_print_area(&original, Some("'OP3'!$A$1:$AD$4,'OP3'!$A$5:$N$20"))?;
+    let excludes_steps =
+        with_second_sheet_print_area(&original, Some("'OP3'!$A$1:$AD$4,'OP3'!$O$5:$AD$47"))?;
+    if let Some(out) = std::env::var_os("SOP_PRINT_AREAS_TEST_EXPORT") {
+        let out = std::path::PathBuf::from(out);
+        fs::write(out.join("original.xlsx"), &original)?;
+        fs::write(out.join("cleared.xlsx"), &cleared)?;
+        fs::write(out.join("includes-steps.xlsx"), &includes_steps)?;
+        fs::write(out.join("excludes-steps.xlsx"), &excludes_steps)?;
+    }
+    let book = Workbook::open(&excludes_steps)?;
+    assert_eq!(book.sheet_names(), ["OP2", "OP3"]);
+    let sheet = book.sheet("OP3")?;
+    assert!(!sheet.hidden);
+    assert_eq!(
+        read::cell(&sheet, sop_audit::cellref::CellRef::parse("A5")?),
+        "1、核对安装位置\n2、记录复核结果"
+    );
+    assert!(sheet.merges.iter().any(|area| area == "A5:N14"));
+
+    for (name, bytes) in [
+        ("清除打印范围.xlsx", cleared),
+        ("分设两个打印范围.xlsx", includes_steps),
+    ] {
+        let permitted = store.upload(ID, name, &bytes)?;
+        assert_eq!(store.gate(ID, permitted.number)?.gate, SignGate::Ready);
+    }
+
+    let returned = store.upload(ID, "打印范围不含步骤.xlsx", &excludes_steps)?;
+    let review = store.review(ID)?;
+    let audit = review.audits.last().ok_or("missing returned audit")?;
+    assert_eq!(
+        (audit.verdict, store.gate(ID, returned.number)?.gate),
+        (Verdict::Blocked, SignGate::Blocked),
+        "{audit:#?}"
+    );
+    let [finding] = &audit.findings[..] else {
+        return Err(format!("expected exactly one print-area finding: {audit:#?}").into());
+    };
+    assert_eq!(finding.id, "OP3:text:steps-print-area");
+    assert_eq!(finding.page_id.as_deref(), Some("OP3"));
+    assert_eq!(finding.sources[0].reference, "OP3!A5");
+    assert!(matches!(
+        store.confirm(
+            ID,
+            returned.number,
+            &returned.file.sha256,
+            "现场复核人",
+            None
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.sign(
+            ID,
+            returned.number,
+            &returned.file.sha256,
+            "现场复核人",
+            SignRole::Approver
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+
+    let restored = store.upload(ID, "恢复步骤打印范围.xlsx", &original)?;
+    assert_eq!(store.gate(ID, restored.number)?.gate, SignGate::Ready);
+    assert_eq!(store.revision_bytes(ID, first.number)?.1, original);
+    assert_eq!(store.review(ID)?.signatures, vec![signature]);
+
+    let mut archived = store.project(ID)?;
+    archived.book[1].hidden = true;
+    store.put_project(&archived, &store.pages(ID)?)?;
+    let archive_bytes = with_sheet_state(&excludes_steps, "OP3", "hidden")?;
+    store.upload(ID, "归档页不参与打印.xlsx", &archive_bytes)?;
+    assert_eq!(
+        store
+            .review(ID)?
+            .audits
+            .last()
+            .ok_or("missing archived audit")?
+            .verdict,
+        Verdict::Pass
+    );
+    Ok(())
+}
+
 #[test]
 fn mixed_workbook_keeps_incomplete_operation_and_pending_figure_unapproved() -> TestResult {
     const ID: &str = "mixed-steps";
