@@ -1,0 +1,471 @@
+//! 以真实本机 TCP 接口从公开 STEP 和合成工艺资料走到两道工序出图、下载与工作簿回收。
+//! 需要 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT；不启动 Rebon、外部模型、浏览器或 Excel。
+
+#[allow(dead_code, reason = "只复用合成路线和 BOM，不使用 Axum 的上传辅助")]
+mod sample;
+
+use std::{env, error::Error, fs, path::PathBuf, process::Command, time::Duration};
+
+use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Policy};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use sop_model::{
+    FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState, Revision,
+    RevisionOrigin, SelectorRole, Side, TextSection, ViewSource,
+};
+use sop_server::{RenderJob, RenderJobState, router, serve};
+use sop_store::{IngestRecord, Store, sha256_hex};
+use sop_writer::{
+    BookView, CellRef, SourceBook,
+    drawing::Drawing,
+    package::{parse_rels, rels_path, resolve_target},
+};
+use tempfile::tempdir;
+use tokio::{
+    net::TcpListener,
+    time::{Instant, sleep},
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
+const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const RETURNED_NOTE: &str = "合成回传：检查装配方向";
+
+struct Http {
+    client: Client,
+    origin: Url,
+}
+
+impl Http {
+    async fn get(&self, path: &str) -> Result<Response, Box<dyn Error>> {
+        Ok(self.client.get(self.origin.join(path)?).send().await?)
+    }
+
+    async fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T, Box<dyn Error>> {
+        response_json(self.get(path).await?, StatusCode::OK).await
+    }
+
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+        status: StatusCode,
+    ) -> Result<T, Box<dyn Error>> {
+        let response = self
+            .client
+            .request(Method::POST, self.origin.join(path)?)
+            .header(header::ORIGIN, self.origin.origin().ascii_serialization())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .await?;
+        response_json(response, status).await
+    }
+}
+
+async fn response_json<T: DeserializeOwned>(
+    response: Response,
+    expected: StatusCode,
+) -> Result<T, Box<dyn Error>> {
+    let status = response.status();
+    let url = response.url().path().to_owned();
+    let bytes = response.bytes().await?;
+    assert_eq!(
+        status,
+        expected,
+        "{url}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和真实 SolidCraft CLI 0.53.0；设置 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn public_step_folder_to_two_workbook_pictures_and_excel_return_over_http() -> TestResult {
+    let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
+        .canonicalize()?;
+    let version = Command::new(&solidcraft).arg("--version").output()?;
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout)?.trim(),
+        "solidcraft-cli 0.53.0"
+    );
+    let step = fs::read(env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
+    assert_eq!(sha256_hex(&step), STEP_SHA, "不是上游钉定的公开 STEP");
+
+    let dir = tempdir()?;
+    let folder = dir.path().join("public-step");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("route.csv"), sample::ROUTE)?;
+    fs::write(folder.join("public.stp"), step)?;
+    fs::write(
+        folder.join("bom.xlsx"),
+        sample::bom_xlsx_rows(
+            &[
+                ["PART-1", "1", "支架", "1", "PC"],
+                ["PART-2", "2", "支架", "1", "PC"],
+            ],
+            Some("cylinder_twice"),
+        )?,
+    )?;
+
+    let app = router(
+        Store::open(dir.path().join("store"))?,
+        None,
+        Some(solidcraft),
+    )?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let http = Http {
+        origin: Url::parse(&format!("http://{}/", listener.local_addr()?))?,
+        client: Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?,
+    };
+    let server = tokio::spawn(serve(listener, app));
+    let result = exercise(&http, folder).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
+    let started = Instant::now();
+    let opened: Project = http
+        .post("/api/folders/open", json!({"path": folder}), StatusCode::OK)
+        .await?;
+    let project = format!("/api/projects/{}", opened.id);
+    let imported = wait_import(http, &project).await?;
+    let report: IngestRecord = http.read(&format!("{project}/ingest")).await?;
+    assert_eq!(report.matches.lines.len(), 2);
+    assert!(report.sources.iter().any(|file| file.sha256 == STEP_SHA));
+    assert!(report.allocations.is_empty(), "同名实例不能自动分配到工序");
+    assert!(
+        report
+            .matches
+            .lines
+            .iter()
+            .all(|line| line.candidates.len() == 2)
+    );
+    let a = &report.matches.lines[0].candidates[0];
+    let b = &report.matches.lines[1].candidates[1];
+    assert_ne!(a.occurrence_id, b.occurrence_id);
+    let a_name = a.path.last().ok_or("第一候选缺少实例名称")?;
+    let b_name = b.path.last().ok_or("第二候选缺少实例名称")?;
+    assert_eq!(placement_name(a_name), placement_name(b_name));
+    assert!(a.body_count > 0 && b.body_count > 0);
+    eprintln!("STEP/import: {:?}", started.elapsed());
+
+    let pages: Vec<Page> = http.read(&format!("{project}/pages")).await?;
+    let mut saved = Vec::new();
+    let mut images = Vec::new();
+    for (code, part, row, focus, side, context) in [
+        (
+            "A01",
+            "PART-1",
+            2,
+            &a.occurrence_id,
+            Side::Front,
+            Vec::new(),
+        ),
+        (
+            "A02",
+            "PART-2",
+            3,
+            &b.occurrence_id,
+            Side::Back,
+            vec![&a.occurrence_id],
+        ),
+    ] {
+        let page = pages
+            .iter()
+            .find(|p| p.header.operation_code == code)
+            .ok_or("缺少工序")?;
+        assert_eq!(page.layout_id, "a3-landscape");
+        let page_uri = format!("{project}/pages/{}", page.id);
+        let _recipe: Page = http
+            .post(
+                &format!("{page_uri}/recipe"),
+                json!({
+                    "by": "工程师", "basis": "合成验收时逐工序分料", "kind": "assembly", "hsf": false, "esd": false,
+                    "noNewMaterial": false, "steps": ["按工序图确认装配位置"], "parameters": [],
+                    "materials": [{"kind": "bom", "bomRow": row, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "工序明确选择"}}]
+                }),
+                StatusCode::OK,
+            )
+            .await?;
+        let before_render = Instant::now();
+        let job: RenderJob = http
+            .post(
+                &format!("{page_uri}/views"),
+                json!({"purpose":"localAssembly", "intent":"核对明确选择的安装位", "slot":0, "side":side,
+                       "focus":[{"occurrence":focus}], "context":context}),
+                StatusCode::ACCEPTED,
+            )
+            .await?;
+        assert_eq!(job.project_id, opened.id);
+        assert_eq!(job.page_id, page.id);
+        wait_render(http, &job.id).await?;
+
+        let finished: Page = http.read(&page_uri).await?;
+        assert_eq!(finished.panels.len(), 1);
+        let panel = &finished.panels[0];
+        let edited_project: Project = http.read(&project).await?;
+        let actual = edited_project
+            .views
+            .iter()
+            .find(|view| view.id == panel.view_id)
+            .ok_or("没有已保存的图")?;
+        let ViewSource::Cad { recipe } = &actual.source else {
+            return Err("图未绑定真实 CAD 配方".into());
+        };
+        assert_eq!(recipe.side, side);
+        let selected = recipe
+            .selectors
+            .iter()
+            .find(|selector| selector.role == SelectorRole::Focus)
+            .ok_or("没有绑定焦点")?;
+        assert_eq!(selected.occurrence_path, *focus);
+
+        let mut png_url = http.origin.join(&format!("{project}/files/"))?;
+        {
+            let mut segments = png_url.path_segments_mut().map_err(|()| "无效文件 URL")?;
+            segments.pop_if_empty();
+            for segment in panel.image.split('/') {
+                segments.push(segment);
+            }
+        }
+        let png = http.get(png_url.path()).await?.error_for_status()?;
+        assert_eq!(
+            png.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let png = png.bytes().await?;
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        images.push(ImageEvidence {
+            code,
+            part,
+            sheet: finished.sheet_name.clone(),
+            panel: panel.id.clone(),
+            sha256: sha256_hex(&png),
+        });
+        saved.push(finished);
+        eprintln!(
+            "{code} render: {:?}, PNG {}",
+            before_render.elapsed(),
+            images.last().ok_or("没有配图")?.sha256
+        );
+    }
+    assert_ne!(images[0].sha256, images[1].sha256, "两个工序共用了同一张图");
+
+    let t = Instant::now();
+    let revision: Revision = http
+        .post(&format!("{project}/generate"), json!({}), StatusCode::OK)
+        .await?;
+    assert_eq!(revision.number, 1);
+    assert!(matches!(revision.origin, RevisionOrigin::Generated));
+    assert_eq!(revision.output_skipped, None);
+    let download = |number| format!("{project}/revisions/{number}/file");
+    let original = workbook(http, &download(1)).await?;
+    assert_eq!(revision.file.sha256, sha256_hex(&original));
+    for image in &images {
+        assert_picture(&original, image)?;
+    }
+    let exported = fs::read_dir(folder.join(imported.output_dir))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let [export] = exported.as_slice() else {
+        return Err(format!("输出目录需正好一份生成工作簿，实为 {exported:?}").into());
+    };
+    assert_eq!(fs::read(export)?, original);
+    eprintln!(
+        "Generated XLSX: {:?}, {}",
+        t.elapsed(),
+        revision.file.sha256
+    );
+
+    let changed = edit_return_note(&original, &images[1].sheet)?;
+    let response = http
+        .client
+        .post(
+            http.origin
+                .join(&format!("{project}/revisions?fileName=returned.xlsx"))?,
+        )
+        .header(header::ORIGIN, http.origin.origin().ascii_serialization())
+        .header(header::CONTENT_TYPE, XLSX)
+        .body(changed.clone())
+        .send()
+        .await?;
+    let returned: Revision = response_json(response, StatusCode::OK).await?;
+    assert_eq!((returned.number, returned.parent), (2, Some(1)));
+    assert!(matches!(
+        returned.origin,
+        RevisionOrigin::ExcelReturn { .. }
+    ));
+    assert_eq!(returned.file.sha256, sha256_hex(&changed));
+    assert_ne!(returned.file.sha256, revision.file.sha256);
+    let archived = workbook(http, &download(2)).await?;
+    assert_eq!(archived, changed, "回传不能重写工作簿");
+    assert_eq!(workbook(http, &download(1)).await?, original);
+    for image in &images {
+        assert_picture(&archived, image)?;
+    }
+    let returned_book = BookView::open(&archived)?;
+    assert_eq!(
+        returned_book
+            .sheet(&images[1].sheet)?
+            .text("H25")?
+            .as_deref(),
+        Some(RETURNED_NOTE)
+    );
+    assert_ne!(
+        returned_book
+            .sheet(&images[0].sheet)?
+            .text("H25")?
+            .as_deref(),
+        Some(RETURNED_NOTE)
+    );
+    let review: ReviewState = http.read(&format!("{project}/review")).await?;
+    let history = &review.history;
+    assert_eq!(history.audits.len(), 2);
+    for audit in &history.audits {
+        assert!(!audit.findings.iter().any(|finding|
+            matches!(&finding.target, FieldRef::Panel { id } if images.iter().any(|image| image.panel == *id))
+        ), "正确的两张图不应进图位异常：{:?}", audit.findings);
+    }
+    let diff = history
+        .diffs
+        .iter()
+        .find(|diff| diff.from == 1 && diff.to == 2)
+        .ok_or("缺少回传差异")?;
+    let return_page = saved
+        .iter()
+        .find(|page| page.sheet_name == images[1].sheet)
+        .ok_or("缺少回传工序页")?;
+    assert!(diff.changes.iter().any(|change|
+        matches!(change, FileChange::Field { page_id, field: FieldRef::Text { section: TextSection::Notes, .. }, after, .. }
+                 if page_id == &return_page.id && after.contains(RETURNED_NOTE))
+    ), "{diff:?}");
+    let stored: Vec<Page> = http.read(&format!("{project}/pages")).await?;
+    assert_eq!(stored, saved, "回传的工作簿不能倒写工序配方");
+    eprintln!(
+        "Excel-return revision verified, total {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+fn placement_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(base, _)| base)
+}
+
+async fn wait_import(http: &Http, base: &str) -> Result<FolderState, Box<dyn Error>> {
+    let uri = format!("{base}/folder");
+    for _ in 0..300 {
+        let state: FolderState = http.read(&uri).await?;
+        match &state.import {
+            FolderImport::Imported { changed } if changed.is_empty() => return Ok(state),
+            FolderImport::Running { .. } => sleep(Duration::from_millis(200)).await,
+            other => return Err(format!("原件导入没有完成：{other:?}").into()),
+        }
+    }
+    Err("等待 STEP 导入超过冒烟验收时限".into())
+}
+
+async fn wait_render(http: &Http, id: &str) -> TestResult {
+    let url = format!("/api/renders/{id}");
+    for _ in 0..300 {
+        let job: RenderJob = http.read(&url).await?;
+        match job.state {
+            RenderJobState::Done { .. } => return Ok(()),
+            RenderJobState::Running { .. } => sleep(Duration::from_millis(200)).await,
+            RenderJobState::Failed { reason } => {
+                return Err(format!("真实出图失败：{reason}").into());
+            }
+        }
+    }
+    Err("等待真实出图超过冒烟验收时限".into())
+}
+
+async fn workbook(http: &Http, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let response = http.get(url).await?.error_for_status()?;
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(XLSX)
+    );
+    assert!(response.headers().contains_key(header::CONTENT_DISPOSITION));
+    Ok(response.bytes().await?.to_vec())
+}
+
+struct ImageEvidence {
+    code: &'static str,
+    part: &'static str,
+    sheet: String,
+    panel: String,
+    sha256: String,
+}
+
+fn assert_picture(bytes: &[u8], expected: &ImageEvidence) -> TestResult {
+    let view = BookView::open(bytes)?;
+    let sheet = view.sheet(&expected.sheet)?;
+    assert_eq!(sheet.text("S1")?.as_deref(), Some(expected.code));
+    assert_eq!(sheet.text("B28")?.as_deref(), Some(expected.part));
+    let anchor = sheet
+        .shape(&expected.panel)
+        .and_then(|s| s.from)
+        .ok_or("缺少本工序图位")?;
+    assert_eq!((anchor.col, anchor.row), (14, 3), "内置 A3 图位 O4");
+    let book = SourceBook::open(bytes)?;
+    let package = book.package();
+    let sheet = &book
+        .sheets()
+        .iter()
+        .find(|s| s.name == expected.sheet)
+        .ok_or("没有工作表")?
+        .part;
+    let drawing = parse_rels(&package.text(&rels_path(sheet))?)?
+        .into_iter()
+        .find(|rel| rel.kind() == "drawing" && !rel.external)
+        .ok_or("缺少工作表绘图关系")?;
+    let part = resolve_target(sheet, &drawing.target);
+    let picture = Drawing::parse(&package.text(&part)?)?
+        .anchors()?
+        .into_iter()
+        .find(|shape| shape.name == expected.panel)
+        .ok_or("缺少精确的 PNG 锚点关系")?;
+    let image = parse_rels(&package.text(&rels_path(&part))?)?
+        .into_iter()
+        .find(|rel| rel.kind() == "image" && !rel.external && picture.embeds.contains(&rel.id))
+        .ok_or("缺少精确的图片关系")?;
+    let png = package
+        .get(&resolve_target(&part, &image.target))
+        .ok_or("缺少内嵌图片")?;
+    assert_eq!(
+        sha256_hex(png),
+        expected.sha256,
+        "该工序图位内的图片字节必须等于 HTTP 下载的图"
+    );
+    Ok(())
+}
+
+fn edit_return_note(bytes: &[u8], sheet_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let book = SourceBook::open(bytes)?;
+    let sheet = book
+        .sheets()
+        .iter()
+        .find(|s| s.name == sheet_name)
+        .ok_or("没有工作表")?;
+    let mut package = book.package().clone();
+    let mut xml = book.sheet_xml(sheet_name)?;
+    let note = CellRef::parse("H25")?;
+    xml.set_text(note, xml.style(note), RETURNED_NOTE);
+    package.set(&sheet.part, xml.to_xml().into_bytes());
+    Ok(package.to_bytes()?)
+}
