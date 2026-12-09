@@ -70,6 +70,10 @@ impl PanelSnapshot {
             && project.views.iter().find(|v| v.id == id) == self.view.as_ref()
     }
 
+    fn same_view(&self, other: &Self) -> bool {
+        self.panel == other.panel && self.view == other.view
+    }
+
     fn apply(self, project: &mut Project, page: &mut Page, id: &str) {
         replace(&mut project.views, |v| v.id == id, self.view);
         replace(&mut page.panels, |p| p.id == id, self.panel);
@@ -78,10 +82,20 @@ impl PanelSnapshot {
     }
 }
 
+#[derive(Default, Deserialize, Serialize)]
+enum PanelOrigin {
+    #[default]
+    Legacy,
+    Baseline,
+    Draft(String),
+}
+
 #[derive(Deserialize, Serialize)]
 struct PanelChange {
     before: PanelSnapshot,
     after: PanelSnapshot,
+    #[serde(default)]
+    origin: PanelOrigin,
 }
 
 fn replace<T>(items: &mut Vec<T>, at: impl Fn(&T) -> bool, value: Option<T>) {
@@ -236,7 +250,21 @@ impl Store {
                 None,
             )?;
             if let (Some(draft), Some(cid)) = (draft, &conversation) {
-                let change = PanelChange { before, after };
+                let origin = panel_history(&tx, id, page_id, &view_id, true)?
+                    .into_iter()
+                    .rev()
+                    .find(|(prior, snapshot)| {
+                        matches!(prior.state, WriteState::Draft)
+                            && before.same_view(&snapshot.after)
+                    })
+                    .map_or(PanelOrigin::Baseline, |(prior, _)| {
+                        PanelOrigin::Draft(prior.id)
+                    });
+                let change = PanelChange {
+                    before,
+                    after,
+                    origin,
+                };
                 record_panel_draft(
                     &tx,
                     id,
@@ -323,12 +351,48 @@ impl Store {
         let FieldRef::Panel { id } = &write.target else {
             return Ok(false);
         };
-        let PanelChange { before, after } = self.panel_change(write)?;
-        if !after.is_current(project, page, id) {
+        if !self
+            .panel_change(write)?
+            .after
+            .is_current(project, page, id)
+        {
             return Ok(false);
         }
-        before.apply(project, page, id);
-        Ok(true)
+        let history = panel_history(&self.db, &write.project_id, &write.page_id, id, false)?;
+        let mut index = history
+            .iter()
+            .position(|(candidate, _)| candidate.id == write.id)
+            .ok_or_else(|| StoreError::Integrity(format!("图位草稿 {} 已不在记录中", write.id)))?;
+        loop {
+            let (current, change) = &history[index];
+            let previous = &history[..index];
+            let predecessor = match &change.origin {
+                PanelOrigin::Baseline => None,
+                PanelOrigin::Draft(id) => Some(
+                    previous
+                        .iter()
+                        .position(|(prior, snapshot)| {
+                            prior.id == *id && change.before.same_view(&snapshot.after)
+                        })
+                        .ok_or_else(|| {
+                            StoreError::Integrity(format!("图位草稿 {} 的前驱不符", current.id))
+                        })?,
+                ),
+                // 旧快照只有连续页版本与相同图位能证明前驱。
+                PanelOrigin::Legacy => previous.iter().rposition(|(prior, snapshot)| {
+                    prior.base_version.checked_add(1) == Some(current.base_version)
+                        && change.before.same_view(&snapshot.after)
+                }),
+            };
+            if let Some(prior) = predecessor
+                && matches!(previous[prior].0.state, WriteState::Reverted { .. })
+            {
+                index = prior;
+            } else {
+                change.before.clone().apply(project, page, id);
+                return Ok(true);
+            }
+        }
     }
 
     fn store_panel_png(&self, id: &str, image: &str, png: &[u8]) -> Result<()> {
@@ -350,6 +414,29 @@ impl Store {
             Err(e) => Err(io_at(&path)(e.error)),
         }
     }
+}
+
+fn panel_history(
+    db: &Connection,
+    project: &str,
+    page: &str,
+    panel: &str,
+    pending_only: bool,
+) -> Result<Vec<(PageWrite, PanelChange)>> {
+    let mut stmt = db.prepare(
+        "SELECT w.body, p.body FROM page_writes w
+         JOIN panel_writes p ON w.project_id = p.project_id AND w.id = p.id
+         WHERE w.project_id = ?1 AND w.page_id = ?2 AND (NOT ?3 OR w.state = 'draft') ORDER BY w.rowid",
+    )?;
+    let mut rows = stmt.query(params![project, page, pending_only])?;
+    let mut history = Vec::new();
+    while let Some(row) = rows.next()? {
+        let write: PageWrite = from_json(&row.get::<_, String>(0)?)?;
+        if matches!(&write.target, FieldRef::Panel { id } if id == panel) {
+            history.push((write, from_json(&row.get::<_, String>(1)?)?));
+        }
+    }
+    Ok(history)
 }
 
 /// 图位草稿：页上记一条待确认的改动（前后是图片路径），另存挂图前后的整组图位内容供撤回。
