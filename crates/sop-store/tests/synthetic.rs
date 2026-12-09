@@ -919,6 +919,51 @@ fn undoing_agent_drafts_oldest_first_does_not_bring_back_a_withdrawn_value() -> 
 }
 
 #[test]
+fn undoing_render_drafts_keeps_an_engineer_rerender_with_the_same_image() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let rect = store.page(ID, "OP2")?.panels[0].rect;
+    let render = |view: View, png: Vec<u8>| RenderedPanel {
+        view,
+        rect,
+        callouts: Vec::new(),
+        png,
+    };
+    let mut changed = serde_json::to_value(op2_view()?)?;
+    changed["source"]["recipe"]["intent"] = json!("看清锁紧方向");
+    let engineer_view: View = serde_json::from_value(changed)?;
+
+    let (cid, first) = running_turn(&mut store)?;
+    store.attach_view_draft(
+        ID,
+        "OP2",
+        render(op2_view()?, pixel(false)),
+        &render_draft(&first),
+    )?;
+    store.finish_turn(&first, TurnOutcome::Completed)?;
+    // 工程师用同一张图换了用途重出，没有草稿记录。
+    store.attach_view(ID, "OP2", render(engineer_view.clone(), pixel(false)))?;
+    let second = store
+        .start_turn(&cid, message("换个角度"), ChatMode::Dispatch, model())?
+        .id;
+    store.attach_view_draft(
+        ID,
+        "OP2",
+        render(op2_view()?, pixel(true)),
+        &render_draft(&second),
+    )?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+
+    store.revert_turn(&first, "工程师")?;
+    store.revert_turn(&second, "工程师")?;
+    assert_eq!(store.project(ID)?.views, vec![engineer_view]);
+    assert_eq!(
+        store.page(ID, "OP2")?.panels[1].image,
+        format!("media/{}.png", &sha256_hex(&pixel(false))[..16])
+    );
+    Ok(())
+}
+
+#[test]
 fn undoing_a_draft_keeps_a_value_the_engineer_set_after_an_earlier_withdrawal() -> TestResult {
     let (_dir, mut store) = store()?;
     let version = |store: &Store| store.versioned_page(ID, "OP2").map(|p| p.version);
