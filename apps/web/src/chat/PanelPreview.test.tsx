@@ -104,3 +104,13 @@ it("精确已知的历史图位只保留来源，不向预览传递已替换图�
   expect(panelArtifacts(now, "other", "turn", [write])).toEqual([]);
   expect(panelArtifacts({ ...ws, pages: [{ ...page, panels: page.panels.slice(0, 1) }] }, "p", "turn", [write])).toEqual([]);
 });
+
+it("图位按钮的名称保留可见文案，预览继续标明真实项目和工位", () => {
+  const entry = panelPreviews(ws, "p", "turn", [write])[0]!;
+  render(<PanelPreview entry={entry} project={ws.project.name} operation="010 装配" />);
+  const trigger = screen.getByRole("button", { name: "预览当前图位 2 · 合成工程 · 010 装配 · 合成装配续页 · panel-b" });
+  expect(trigger).toHaveTextContent("预览当前图位 2");
+  fireEvent.click(trigger);
+  expect(screen.getByRole("dialog", { name: "预览工序配图" }))
+    .toHaveAccessibleDescription("当前配图 · 合成工程 · 010 装配 · 合成装配续页 · 图位 2 · panel-b");
+});
