@@ -2,7 +2,7 @@
 
 pub(crate) mod viewer;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,27 @@ struct Part {
     path: Vec<u64>,
     name: String,
     bounds: Bounds,
+    definitions: Vec<PlacedDefinition>,
+}
+
+#[derive(Clone)]
+struct PlacedDefinition {
+    id: u64,
+    path: Vec<u64>,
+}
+
+impl PlacedDefinition {
+    fn from_body(body: &Value) -> Option<Self> {
+        Some(Self {
+            id: body.get("component")?.as_u64()?,
+            path: body
+                .get("path")?
+                .as_array()?
+                .iter()
+                .map(Value::as_u64)
+                .collect::<Option<_>>()?,
+        })
+    }
 }
 
 /// 出图时对模型和显示状态做过的改动，出图后据此恢复。
@@ -111,6 +132,9 @@ struct Shot {
     /// 实际用到的爆炸位移和剖切平面，记入配方。
     explode: Option<Explode>,
     section: Option<SectionPlane>,
+    shared_appearance: bool,
+    alternate_side: bool,
+    size: [u32; 2],
 }
 
 /// 一个焦点件的拾取结果。
@@ -225,11 +249,26 @@ impl Renderer {
 
     /// 按要求出一张图。模型和显示状态在返回前恢复并核对；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
+        self.render_with_direction(request, false)
+    }
+
+    /// 正反双图的每个图位仍可调整取景，但必须保留其请求的观察侧。
+    pub fn render_on_requested_side(
+        &mut self,
+        request: &ViewRequest,
+    ) -> Result<RenderedView, RenderError> {
+        self.render_with_direction(request, true)
+    }
+
+    fn render_with_direction(
+        &mut self,
+        request: &ViewRequest,
+        requested_side_only: bool,
+    ) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
         }
         let paths = validate(request)?;
-        let size = image_size(request.rect);
         let focus = paths
             .focus
             .iter()
@@ -242,7 +281,14 @@ impl Renderer {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut changes = Changes::default();
-        let staged = self.stage(request, &paths, &focus, &context, size, &mut changes);
+        let staged = self.stage(
+            request,
+            &paths,
+            &focus,
+            &context,
+            &mut changes,
+            requested_side_only,
+        );
         let shot = match (staged, self.restore(&changes)) {
             (Ok(shot), Ok(())) => shot,
             (Err(error), Ok(())) => return Err(error),
@@ -251,7 +297,7 @@ impl Renderer {
                 return Err(staged.err().unwrap_or(restore));
             }
         };
-        Ok(self.assemble(request, &paths, size, shot))
+        Ok(self.assemble(request, &paths, shot))
     }
 
     fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
@@ -270,6 +316,13 @@ impl Renderer {
             path: path.to_vec(),
             name,
             bounds: Bounds::from_properties(&value)?,
+            definitions: value
+                .get("bodies")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(PlacedDefinition::from_body)
+                .collect(),
         })
     }
 
@@ -280,9 +333,10 @@ impl Renderer {
         paths: &Paths,
         focus: &[Part],
         context: &[Part],
-        size: [u32; 2],
         changes: &mut Changes,
+        requested_side_only: bool,
     ) -> Result<Shot, RenderError> {
+        let size = image_size(request.rect);
         let isolate = request.purpose != ViewPurpose::Overview;
         let shown: Vec<Vec<u64>> = paths.focus.iter().chain(&paths.context).cloned().collect();
         if isolate {
@@ -296,8 +350,21 @@ impl Renderer {
         // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
         // 显式白模或无参照的单组件细节用浅灰白；其余焦点件按组件组着色。
         let white = request.style == Some(RenderStyle::WhiteModel);
-        let mut context_components: Vec<String> =
-            context.iter().map(|part| part.name.clone()).collect();
+        let reference_definitions = definitions_by_id(context, &paths.hidden);
+        // 颜色写到组件定义。只对有不同实例共用定义的焦点停用高亮。
+        let neutral_focus: BTreeSet<&str> = focus
+            .iter()
+            .filter(|part| {
+                part.visible_definitions(&paths.hidden)
+                    .any(|body| different_placement_of(body, &reference_definitions))
+            })
+            .map(|part| part.name.as_str())
+            .collect();
+        let mut context_components: Vec<String> = context
+            .iter()
+            .map(|part| part.name.clone())
+            .chain(neutral_focus.iter().map(|name| (*name).to_owned()))
+            .collect();
         context_components.sort();
         context_components.dedup();
         if !context_components.is_empty() {
@@ -327,7 +394,11 @@ impl Renderer {
         let is_detail = request.purpose == ViewPurpose::Foolproof
             || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
         let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
-        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
+        for (idx, (_, mut components)) in focus_groups.into_iter().enumerate() {
+            components.retain(|name| !neutral_focus.contains(name.as_str()));
+            if components.is_empty() {
+                continue;
+            }
             changes.colored.extend(components.iter().cloned());
             let color = if white || pure_white_detail {
                 WHITE_MODEL
@@ -414,6 +485,7 @@ impl Renderer {
             orbit = orbit.flipped();
         }
 
+        let requested_orbit = orbit;
         let visible_scope = isolate.then_some(&shown[..]);
         let probe = probe_sample(focus, 6);
         let probe_slice = if probe.len() < focus.len() {
@@ -429,6 +501,10 @@ impl Renderer {
                 .into_iter()
                 .filter(|candidate| cut.is_none_or(|cut| cut.faces(*candidate)));
             for candidate in candidates {
+                if requested_side_only && dot(requested_orbit.forward(), candidate.forward()) <= 0.0
+                {
+                    continue;
+                }
                 let candidate_hits =
                     self.pick(candidate, probe_slice, &paths.hidden, visible_scope, cut)?;
                 let count = candidate_hits.iter().filter(|s| s.hit.is_some()).count();
@@ -458,6 +534,9 @@ impl Renderer {
                 origin: cut.origin,
                 normal: cut.normal,
             }),
+            shared_appearance: !neutral_focus.is_empty(),
+            alternate_side: dot(requested_orbit.forward(), orbit.forward()) <= 0.0,
+            size,
         })
     }
 
@@ -604,6 +683,7 @@ impl Renderer {
             Err(e) => return Err(e.into()),
         };
         crate::png::complete(&png).ok_or_else(|| RenderError::Protocol("截图 PNG 不完整或损坏".into()))?;
+        validate_screenshot(&png, size)?;
         Ok(png)
     }
 
@@ -717,12 +797,40 @@ impl Renderer {
         &self,
         request: &ViewRequest,
         paths: &Paths,
-        size: [u32; 2],
         shot: Shot,
     ) -> RenderedView {
+        let size = shot.size;
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
         let mut findings = Vec::new();
+        if shot.shared_appearance {
+            findings.push(Finding {
+                id: format!("render:{}:shared-appearance", request.view_id),
+                severity: Severity::Review,
+                page_id: None,
+                target: FieldRef::Panel {
+                    id: request.view_id.clone(),
+                },
+                message: "焦点与参照复用同一组件，图片以白模展示。请按实例标注核对，或仅指定焦点件重新出图。".to_owned(),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
+        if shot.alternate_side {
+            findings.push(Finding {
+                id: format!("render:{}:alternate-side", request.view_id),
+                severity: Severity::Review,
+                page_id: None,
+                target: FieldRef::Panel {
+                    id: request.view_id.clone(),
+                },
+                message: "请求方向的焦点件被遮挡，已改从另一侧出图，请核对实际视角。".to_owned(),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
         let mut marks = Vec::with_capacity(shot.focus.len());
         let picked = if shot.explode.is_some() {
             "爆炸位移后视线拾取命中可见表面"
@@ -815,6 +923,40 @@ impl Renderer {
             findings,
         }
     }
+}
+
+impl Part {
+    fn visible_definitions<'a>(
+        &'a self,
+        hidden: &'a [Vec<u64>],
+    ) -> impl Iterator<Item = &'a PlacedDefinition> {
+        self.definitions
+            .iter()
+            .filter(move |body| !hidden.iter().any(|prefix| body.path.starts_with(prefix)))
+    }
+}
+
+fn definitions_by_id<'a>(
+    parts: &'a [Part],
+    hidden: &'a [Vec<u64>],
+) -> BTreeMap<u64, BTreeSet<&'a [u64]>> {
+    let mut definitions = BTreeMap::<u64, BTreeSet<&[u64]>>::new();
+    for body in parts
+        .iter()
+        .flat_map(|part| part.visible_definitions(hidden))
+    {
+        definitions.entry(body.id).or_default().insert(&body.path);
+    }
+    definitions
+}
+
+fn different_placement_of(
+    focus: &PlacedDefinition,
+    references: &BTreeMap<u64, BTreeSet<&[u64]>>,
+) -> bool {
+    references
+        .get(&focus.id)
+        .is_some_and(|paths| paths.len() > 1 || !paths.contains(focus.path.as_slice()))
 }
 
 impl ViewRequest {
@@ -923,6 +1065,19 @@ fn callout_id(prefix: &str, path: &[u64]) -> String {
     let digest = Sha256::digest(join(path).as_bytes());
     let suffix = u128::from_be_bytes(std::array::from_fn(|i| digest[i]));
     format!("{prefix}occ_{suffix:032x}")
+}
+
+fn validate_screenshot(bytes: &[u8], expected: [u32; 2]) -> Result<(), RenderError> {
+    let incomplete = |_| RenderError::Screenshot("PNG 图片不完整或无法读取，请重试出图");
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.ignore_checksums(false);
+    let header = decoder.read_header_info().map_err(incomplete)?;
+    if [header.width, header.height] != expected {
+        return Err(RenderError::Screenshot("图片尺寸与请求不一致，请重试出图"));
+    }
+    let mut reader = decoder.read_info().map_err(incomplete)?;
+    while reader.next_row().map_err(incomplete)?.is_some() {}
+    reader.finish().map_err(incomplete)
 }
 
 /// 面板按 96 dpi 的两倍出图，长边不超过 4096 像素。
@@ -1215,6 +1370,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screenshot_requires_complete_png_at_requested_dimensions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&[125; 18])?;
+        writer.finish()?;
+
+        validate_screenshot(&bytes, [3, 2])?;
+        assert!(validate_screenshot(&bytes, [2, 3]).is_err());
+        assert!(validate_screenshot(&bytes[..8], [3, 2]).is_err());
+        // Removing the final IEND CRC still leaves the decoded pixels intact.
+        assert!(validate_screenshot(&bytes[..bytes.len() - 4], [3, 2]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn fallback_orbits_try_flipped_side_first() {
         let base = Orbit {
             target: [0.0, 0.0, 0.0],
@@ -1288,11 +1461,46 @@ mod tests {
     }
 
     #[test]
+    fn shared_appearance_needs_same_definition_at_another_visible_path() {
+        let a = PlacedDefinition {
+            id: 3,
+            path: vec![2, 4],
+        };
+        let b = PlacedDefinition {
+            id: 3,
+            path: vec![2, 5],
+        };
+        let c = PlacedDefinition {
+            id: 6,
+            path: vec![2, 6],
+        };
+        let reference = [Part {
+            path: vec![2],
+            name: "参照组件".into(),
+            bounds: Bounds {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+            definitions: vec![a.clone(), b, c],
+        }];
+        assert!(different_placement_of(
+            &a,
+            &definitions_by_id(&reference, &[])
+        ));
+        let hidden = [vec![2, 5]];
+        assert!(!different_placement_of(
+            &a,
+            &definitions_by_id(&reference, &hidden)
+        ));
+    }
+
+    #[test]
     fn probe_sample_caps_and_spans_endpoints() -> Result<(), RenderError> {
         let parts: Vec<Part> = (0..20)
             .map(|i| Part {
                 path: vec![i],
                 name: format!("p{i}"),
+                definitions: Vec::new(),
                 bounds: Bounds {
                     min: [0.0, 0.0, 0.0],
                     max: [1.0, 1.0, 1.0],
@@ -1563,14 +1771,14 @@ mod tests {
             ])
         }
 
-        /// 竖直渐变的背景，`model` 时中间画一块橙色。
+        /// 竖直渐变的背景，`model` 时中间画一块橙色。尺寸与 `request` 的面板出图尺寸一致。
         pub fn png(model: bool) -> Result<Vec<u8>, png::EncodingError> {
-            let (width, height) = (64_u32, 48_u32);
+            let (width, height) = (128_u32, 96_u32);
             let mut data = Vec::new();
             for y in 0..height {
                 for x in 0..width {
-                    let inside = model && (17..47).contains(&x) && (14..34).contains(&y);
-                    let shade = u8::try_from(180 + y).unwrap_or(u8::MAX);
+                    let inside = model && (34..94).contains(&x) && (28..68).contains(&y);
+                    let shade = u8::try_from(180 + y / 2).unwrap_or(u8::MAX);
                     data.extend(if inside {
                         [232, 89, 12]
                     } else {
@@ -1735,6 +1943,7 @@ mod tests {
                 min: [0.0; 3],
                 max: [1.0; 3],
             },
+            definitions: Vec::new(),
         };
         let focus = [
             part(&[2, 16, 22]),
@@ -2025,6 +2234,7 @@ mod tests {
                 min: [0.0; 3],
                 max: [1.0; 3],
             },
+            definitions: Vec::new(),
         };
         let resolved = resolve_explode(&given, &[part(FOCUS)], &[part(CONTEXT)]).ok();
         assert_eq!(
@@ -2051,6 +2261,7 @@ mod tests {
                 min: [0.0; 3],
                 max: [1.0; 3],
             },
+            definitions: Vec::new(),
         };
         let shot = |png: Vec<u8>, distance: f64| Shot {
             orbit: Orbit {
@@ -2067,6 +2278,9 @@ mod tests {
             }],
             explode: None,
             section: None,
+            shared_appearance: false,
+            alternate_side: false,
+            size: [128, 96],
         };
         let request = request(None, None);
         let ids = |shot: &Shot| -> Vec<String> {

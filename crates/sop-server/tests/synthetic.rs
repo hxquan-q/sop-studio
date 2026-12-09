@@ -511,6 +511,138 @@ async fn export_rejects_a_wrong_restored_cad_picture_without_changing_old_revisi
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "需要 Node、公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn partial_native_screenshot_keeps_published_picture_until_explicit_retry() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (dir, store) = seeded()?;
+    let observer = Store::open(store.root())?;
+    let (folder, solidcraft) = stage_public_cylinders(dir.path())?;
+    let sidecar = dir.path().join("native-screenshot-recovery");
+    fs::create_dir(&sidecar)?;
+    symlink(solidcraft.canonicalize()?, sidecar.join("engine-real"))?;
+    fs::write(
+        sidecar.join("screenshot_recovery.mjs"),
+        include_str!("sample/screenshot_recovery.mjs"),
+    )?;
+    let launcher = sidecar.join("engine");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nhere=$(dirname \"$0\")\nif [ \"$1\" = mcp ]; then\n  exec node \"$here/screenshot_recovery.mjs\" \"$@\"\nfi\nexec \"$here/engine-real\" \"$@\"\n",
+    )?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+
+    let app = router(store, None, Some(launcher))?;
+    let (pid, imported) = open_and_import(&app, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    let page = observer.page(&pid, "A01")?;
+    let report = observer.ingest_record(&pid)?;
+    let candidates = &report.matches.lines[0].candidates;
+    assert_eq!(candidates.len(), 2);
+    let first = &candidates[0].occurrence_id;
+    let second = &candidates[1].occurrence_id;
+    assert_ne!(first, second);
+    let project = format!("/api/projects/{pid}");
+    let view_uri = format!("{project}/pages/{}/views", page.id);
+    let orders = [
+        json!({"purpose": "localAssembly", "slot": 0, "side": "front", "intent": "原正面图", "focus": [{"occurrence": first}]}),
+        json!({"purpose": "localAssembly", "slot": 0, "side": "back", "intent": "核对另一实例背面", "focus": [{"occurrence": second}], "context": [first]}),
+    ];
+    let generate = || post_json(&format!("{project}/generate"), &json!({}));
+    let download = |number| get(&format!("{project}/revisions/{number}/file"));
+    let completed = wait_for_render(&app, &view_uri, &orders[0]).await?;
+    assert_eq!(completed["state"]["kind"], "done", "{completed}");
+    let original = observer.page(&pid, &page.id)?;
+    let original_views = observer.project(&pid)?.views;
+    let png1 = fs::read(observer.project_file(&pid, &original.panels[0].image)?)?;
+    let r1 = send(&app, generate()?).await?;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(r1.json()?["number"], 1);
+    let archived = send(&app, download(1)?).await?;
+    assert_eq!(archived.status, StatusCode::OK);
+    assert_eq!(r1.json()?["file"]["sha256"], sha256_hex(&archived.body));
+
+    for (fault, diagnostic) in [("truncate-once", "不完整"), ("omit-once", "没有生成")] {
+        let marker = sidecar.join(fault);
+        fs::write(&marker, [])?;
+        let failed = wait_for_render(&app, &view_uri, &orders[1]).await?;
+        assert!(!marker.exists(), "未实际对 native 输出注入预期故障");
+        assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+        let reason = failed["state"]["reason"]
+            .as_str()
+            .ok_or("没有出图失败说明")?;
+        assert!(
+            reason.contains(diagnostic) && reason.contains("重试"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(dir.path().to_str().ok_or("没有测试目录")?),
+            "{reason}"
+        );
+        let current = observer.page(&pid, &page.id)?;
+        assert_eq!(current.panels, original.panels);
+        assert_eq!(current.callouts, original.callouts);
+        assert_eq!(observer.project(&pid)?.views, original_views);
+        assert_eq!(
+            observer
+                .latest_revision(&pid)?
+                .ok_or("没有历史修订")?
+                .number,
+            1
+        );
+        assert_eq!(send(&app, download(1)?).await?.body, archived.body);
+    }
+    let retry = wait_for_render(&app, &view_uri, &orders[1]).await?;
+    assert_ne!(retry["id"], completed["id"]);
+    assert_eq!(retry["state"]["kind"], "done", "{retry}");
+    let current = observer.page(&pid, &page.id)?;
+    assert_eq!(current.panels.len(), 1);
+    let panel = &current.panels[0];
+    assert_eq!(panel.id, original.panels[0].id);
+    let png2 = fs::read(observer.project_file(&pid, &panel.image)?)?;
+    assert_ne!(png1, png2);
+    let project_state = observer.project(&pid)?;
+    let view = project_state
+        .views
+        .iter()
+        .find(|v| v.id == panel.view_id)
+        .ok_or("缺少重试图配方")?;
+    let sop_model::ViewSource::Cad { recipe } = &view.source else {
+        return Err("重试图不是 CAD 视图".into());
+    };
+    assert_eq!(recipe.side, sop_model::Side::Back);
+    assert!(
+        recipe
+            .selectors
+            .iter()
+            .any(|s| s.occurrence_path == *second && s.role == sop_model::SelectorRole::Focus)
+    );
+
+    let r2 = send(&app, generate()?).await?;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(r2.json()?["number"], 2);
+    let workbook = send(&app, download(2)?).await?;
+    assert_eq!(workbook.status, StatusCode::OK);
+    assert_eq!(r2.json()?["file"]["sha256"], sha256_hex(&workbook.body));
+    let sheet = sop_writer::BookView::open(&workbook.body)?.sheet(&page.sheet_name)?;
+    let anchor = sheet
+        .shape(&panel.id)
+        .and_then(|s| s.from)
+        .ok_or("缺少重试图位")?;
+    assert_eq!((anchor.col, anchor.row), (0, 5));
+    let package = sop_writer::Package::from_bytes(&workbook.body)?;
+    let images: Vec<_> = package
+        .names()
+        .filter(|name| name.starts_with("xl/media/panel"))
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(package.get(images[0]), Some(png2.as_slice()));
+    assert_eq!(send(&app, download(1)?).await?.body, archived.body);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn two_operations_keep_distinct_saved_cad_choices_after_reopening() -> TestResult {

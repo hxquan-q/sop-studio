@@ -1465,9 +1465,11 @@ dependencies = [
 name = "sop-render"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "png",
  "serde",
  "serde_json",
+ "sha2",
  "sop-ingest",
  "sop-model",
  "tempfile",
@@ -1483,6 +1485,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "getrandom",
+ "reqwest",
  "serde",
  "serde_json",
  "sop-agent",

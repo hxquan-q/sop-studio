@@ -425,7 +425,14 @@ impl Workbook {
                 None => String::new(),
             },
             Some("inlineStr") => c.child("is").map(rich_text).unwrap_or_default(),
-            Some("str" | "b" | "e") => value().unwrap_or_default(),
+            // 逻辑值的 0/1 是包内写法，不是工作表上的数字。
+            Some("b") => match value().as_deref().map(str::trim) {
+                None | Some("") => String::new(),
+                Some("1" | "true") => "TRUE".to_owned(),
+                Some("0" | "false") => "FALSE".to_owned(),
+                Some(_) => return Err(AuditError::Xml("工作表包含无效的逻辑值".to_owned())),
+            },
+            Some("str" | "e") => value().unwrap_or_default(),
             _ => value().map(|v| number_text(&v)).unwrap_or_default(),
         };
         let text = decode_escapes(&raw)
@@ -491,6 +498,24 @@ impl Grid {
             col_starts: starts(&grid.columns_emu),
             row_starts: starts(&grid.rows_emu),
         }
+    }
+
+    /// 版式中已登记的单元格区域，含右下单元格。
+    pub(crate) fn area(&self, range: &str) -> Option<(CellRef, Bounds)> {
+        let (first, last) = crate::cellref::parse_range(range).ok()?;
+        let x = *self.col_starts.get(first.col as usize)?;
+        let y = *self.row_starts.get((first.row - 1) as usize)?;
+        let x2 = *self.col_starts.get((last.col + 1) as usize)?;
+        let y2 = *self.row_starts.get(last.row as usize)?;
+        (x2 > x && y2 > y).then_some((
+            first,
+            Bounds {
+                x,
+                y,
+                cx: x2 - x,
+                cy: y2 - y,
+            },
+        ))
     }
 
     /// 锚点的绝对位置。超出网格的列、行按最后一条边界算。

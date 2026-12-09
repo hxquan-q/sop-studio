@@ -1,9 +1,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Page } from "../model/Page";
 import type { PageWrite } from "../model/PageWrite";
 import type { Workspace } from "./labels";
-import { PanelPreview, panelPreviews } from "./PanelPreview";
+import { PanelPreview, panelArtifacts, panelPreviews } from "./PanelPreview";
 
 const image = "media/0123456789abcdef.png";
 const first = { id: "a", viewId: "a", image: "media/fedcba9876543210.png", rect: { x: 0, y: 0, cx: 2, cy: 1 } };
@@ -21,7 +21,10 @@ const write: PageWrite = {
   at: "2026-01-01T00:00:00Z", state: { kind: "draft" },
 };
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 it("同一可见对话项目、轮次、续页、图位和当前图片都核对，重复写入不创建多个入口", () => {
   expect(panelPreviews(ws, "p", "turn", [write, write])).toEqual([{
@@ -65,4 +68,39 @@ it("图片校验加载成功后只下载当前预览的字节，不用替代路�
   expect(download).toHaveAttribute("download", "panel-b.png");
   fireEvent.error(imageElement);
   expect(screen.queryByRole("link", { name: "下载 PNG" })).not.toBeInTheDocument();
+});
+
+it("下载请求失败保留已打开的图片、可重试的原入口和返回动作", async () => {
+  const entry = panelPreviews(ws, "p", "turn", [write])[0]!;
+  const fetch = vi.fn(async () => new Response("合成权限拒绝", { status: 403 }));
+  vi.stubGlobal("fetch", fetch);
+  render(<PanelPreview entry={entry} />);
+  fireEvent.click(screen.getByRole("button", { name: /预览.*panel-b/ }));
+  const graphic = document.querySelector("img")!;
+  fireEvent.load(graphic);
+  fireEvent.click(screen.getByRole("link", { name: "下载 PNG" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("图片下载失败");
+  expect(graphic).toBeVisible();
+  expect(screen.getByRole("button", { name: "返回对话" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "重试下载 PNG" })).toHaveAttribute("href", graphic.getAttribute("src"));
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(graphic.getAttribute("src"), expect.objectContaining({
+    signal: expect.any(AbortSignal), cache: "no-store",
+  }));
+});
+
+it("精确已知的历史图位只保留来源，不向预览传递已替换图片的 URL", () => {
+  const updated = { ...page, panels: page.panels.map((panel) =>
+    panel.id === "panel-b" ? { ...panel, image: "media/aaaaaaaaaaaaaaaa.png" } : panel) };
+  const now = { ...ws, pages: [updated] };
+  const next = { ...write, after: "media/aaaaaaaaaaaaaaaa.png" };
+  expect(panelArtifacts(now, "p", "turn", [write])).toEqual([{
+    kind: "historical", entry: { id: "panel-b", pageId: page.id, projectId: "p", sheet: page.sheetName, slot: 2 },
+  }]);
+  expect(panelPreviews(now, "p", "turn", [write])).toEqual([]);
+  expect(panelArtifacts(now, "p", "turn", [next, write])).toEqual([{
+    kind: "current", entry: { id: "panel-b", pageId: page.id, projectId: "p", sheet: page.sheetName, slot: 2, image: next.after },
+  }]);
+  expect(panelArtifacts(now, "other", "turn", [write])).toEqual([]);
+  expect(panelArtifacts({ ...ws, pages: [{ ...page, panels: page.panels.slice(0, 1) }] }, "p", "turn", [write])).toEqual([]);
 });

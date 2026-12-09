@@ -22,6 +22,7 @@ import { routeHref, type PanelFocus } from "../../lib/route";
 import type { useRenderJob } from "../../lib/useRenderJob";
 import { CommentCount, CommentSection, openCount, useCommentDraft } from "./CommentSection";
 import { DraftActions } from "./DraftActions";
+import { DraftLoadStatus } from "./DraftLoadStatus";
 import { draftSummary, isDraftFinding, type DraftCell } from "./drafts";
 import { ChangeSection, FindingSection, Inspector, PageSection } from "./Inspector";
 import { InspectorTabs, type InspectorTab } from "./InspectorTabs";
@@ -91,7 +92,7 @@ function OperationList({ route, activeId, pageOps, openOn }: {
     mounted.current = true;
   }, [activeId]);
   return (
-    <nav className="hidden min-h-0 overflow-auto border-r bg-sidebar p-2 @min-[64rem]/canvas:block" aria-label="工序">
+    <nav className="hidden min-h-0 overflow-auto overscroll-contain border-r bg-sidebar p-2 @min-[64rem]/canvas:block" aria-label="工序">
       {route.map((operation) => {
         const active = operation.id === activeId;
         return (
@@ -121,13 +122,14 @@ type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field" | "artif
 
 function PageWorkspace({
   operation, page, pages, project, library, review, assetUrl, authoring, render, drafts,
-  cells, compare, comments, sheetNavigation, draftActions, draftError, panelFocus,
+  cells, compare, comments, sheetNavigation, draftActions, draftError, draftLoading, retryDrafts, panelFocus,
 }: {
   operation: Operation; page: Page; pages: Page[]; project: Project; library: CompanyLibrary | null; review: ReviewHistory | null;
   assetUrl?: (path: string) => string;
   authoring?: OperationPageProps["authoring"]; render?: OperationPageProps["render"]; drafts?: DraftSource;
   panelFocus?: PanelFocus;
   cells: DraftCell[]; compare: boolean; comments: Comment[]; sheetNavigation: ReactNode; draftActions?: ReactNode; draftError: string;
+  draftLoading: boolean; retryDrafts: () => void;
 }) {
   const [dock, setDock] = useState<Dock | null>(null);
   const [tab, setTab] = useState("page");
@@ -136,6 +138,8 @@ function PageWorkspace({
   const aside = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
+  const paper = useRef<HTMLDivElement>(null);
+  const paperScroll = useRef<{ top: number; left: number } | null>(null);
   const selected = dock?.kind === "field" || dock?.kind === "artifact" ? dock.target : null;
   const editing = dock?.kind === "recipe" || dock?.kind === "render";
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
@@ -158,12 +162,21 @@ function PageWorkspace({
   function openDock(next: Dock, origin?: HTMLElement) {
     leaveArtifact();
     if (origin && !aside.current?.contains(origin)) opener.current = origin;
+    if (!dock && paper.current) paperScroll.current = { top: paper.current.scrollTop, left: paper.current.scrollLeft };
     setDock(next);
   }
   const closeDock = useCallback(() => {
     leaveArtifact();
+    // 窄画布里检查器占满宽度时纸面被隐藏，滚动位置会丢；关闭后放回原处。
+    const sheet = paper.current;
+    const saved = sheet && !sheet.getClientRects().length ? paperScroll.current : null;
+    paperScroll.current = null;
     setDock(null);
     window.requestAnimationFrame(() => {
+      if (sheet && saved) {
+        sheet.scrollTop = saved.top;
+        sheet.scrollLeft = saved.left;
+      }
       const trigger = opener.current;
       (trigger?.isConnected ? trigger : inspectButton.current)?.focus({ preventScroll: true });
     });
@@ -223,15 +236,16 @@ function PageWorkspace({
         }}><GitCompare data-icon="inline-start" />{draftSummary(cells)}</Button>
         {draftActions}
       </div>}
-      {(draftError || (!cells.length && summary)) && <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs text-muted-foreground @min-[42rem]/opmain:px-4">
-        {draftError && <span role="alert" className="wrap-anywhere text-destructive">{draftError}</span>}
+      {(draftError || (draftLoading && !cells.length) || (!cells.length && summary)) && <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs text-muted-foreground @min-[42rem]/opmain:px-4">
+        <DraftLoadStatus error={draftError} loading={draftLoading} hasDrafts={cells.length > 0} retry={retryDrafts} />
         {!cells.length && summary && <span>{summary}</span>}
       </div>}
       {render && <RenderStatus render={render} pages={pages} pageId={page.id} />}
     </div>
     <div className={cn("grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)]", dock && "@min-[54rem]/opmain:grid-cols-[minmax(0,1fr)_minmax(18rem,22rem)]")}>
-      <div className={cn("min-w-0 overflow-auto bg-canvas p-2 pb-6 @min-[32rem]/opmain:p-4 @min-[56rem]/opmain:p-6",
-        dock && "@max-[54rem]/opmain:hidden")}>
+      <div ref={paper} role="region" aria-label="作业指导书纸面" tabIndex={0}
+        className={cn("min-w-0 overflow-auto overscroll-contain bg-canvas p-2 pb-6 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring @min-[32rem]/opmain:p-4 @min-[56rem]/opmain:p-6",
+          dock && "@max-[54rem]/opmain:hidden")}>
         {dock?.kind === "render" && authoring && render && (
           <ModelViewer projectId={project.id}
             focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
@@ -323,6 +337,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />
       {page ? <PageWorkspace key={page.id} panelFocus={panelFocus} operation={operation} page={page} pages={pages} project={project} library={library} review={review}
         assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts} draftError={pageDrafts.error}
+        draftLoading={pageDrafts.loading} retryDrafts={pageDrafts.reload}
         cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
         sheetNavigation={<SheetNavigation pages={operationPages} page={page} comments={comments} />}
         draftActions={drafts && pageDrafts.cells.length > 0 && <DraftActions key={JSON.stringify([drafts.projectId, page.id])}

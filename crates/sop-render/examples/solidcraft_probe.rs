@@ -1412,6 +1412,7 @@ fn kind(e: &RenderError) -> &'static str {
         RenderError::Timeout { .. } => "超时",
         RenderError::Exited { .. } => "进程已退出",
         RenderError::Protocol(_) => "返回内容无法识别",
+        RenderError::Screenshot(_) => "截图无效",
         RenderError::Spawn(_) => "无法启动",
         RenderError::Invalid(_) => "参数无效",
         RenderError::Io(_) => "读写文件失败",

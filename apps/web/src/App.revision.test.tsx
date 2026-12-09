@@ -79,7 +79,7 @@ it.each(["generate", "return"] as const)("在旧修订检查时，迟到的 %s �
   }
   await showRevision(1, false);
   await act(async () => { complete(); });
-  expect(await screen.findByRole("cell", { name: "3" })).toBeInTheDocument();
+  expect(await screen.findByRole("link", { name: "修订 R3" })).toHaveAttribute("href", "#/review/3");
   expect(window.location.hash).toBe("#/review/1");
   expect(screen.getByRole("link", { name: "下载修订 R1 XLSX" })).toHaveAttribute("href", "/api/projects/demo/revisions/1/file");
   expect(screen.queryByRole("button", { name: /^签署/ })).not.toBeInTheDocument();

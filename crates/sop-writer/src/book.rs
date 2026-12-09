@@ -264,6 +264,7 @@ fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<Cel
         "物料",
         &page.id,
         materials,
+        Some((TableColumn::Qty, "数量")),
     )?;
 
     let tools = page
@@ -279,7 +280,14 @@ fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<Cel
             )
         })
         .collect();
-    fill_table(&mut values, &layout.map.tools, "工具", &page.id, tools)?;
+    fill_table(
+        &mut values,
+        &layout.map.tools,
+        "工具",
+        &page.id,
+        tools,
+        None,
+    )?;
 
     let history = page
         .history
@@ -302,6 +310,7 @@ fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<Cel
         "修订记录",
         &page.id,
         history,
+        None,
     )?;
     Ok(values)
 }
@@ -378,6 +387,7 @@ fn fill_table(
     table: &'static str,
     page_id: &str,
     rows: Vec<(u32, Vec<(TableColumn, Value)>)>,
+    required_column: Option<(TableColumn, &str)>,
 ) -> Result<()> {
     let capacity = map.rows * map.groups.len() as u32;
     let mut seen = BTreeSet::new();
@@ -395,14 +405,23 @@ fn fill_table(
                 capacity,
             });
         }
-        let group =
-            map.groups
-                .get((slot / map.rows) as usize)
-                .ok_or(WriteError::TableOverflow {
-                    table,
-                    seq,
-                    capacity,
-                })?;
+        let group_index = (slot / map.rows) as usize;
+        let group = map
+            .groups
+            .get(group_index)
+            .ok_or(WriteError::TableOverflow {
+                table,
+                seq,
+                capacity,
+            })?;
+        if let Some((required, label)) = required_column
+            && !group.iter().any(|column| column.attr == required)
+        {
+            return Err(WriteError::InvalidPage(format!(
+                "页 {page_id} 的{table}序号 {seq} 落在第 {} 组，但模板未指认「{label}」列",
+                group_index + 1
+            )));
+        }
         let offset = slot % map.rows;
         let row = if map.bottom_up {
             map.first_row + map.rows - 1 - offset

@@ -9,6 +9,7 @@ import {
   AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Attachment, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment";
+import { Badge } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -32,7 +33,7 @@ import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, ty
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, thoughtSeconds, type Block, type Replay, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
-import { PanelPreview, panelPreviews } from "./PanelPreview";
+import { PanelPreview, panelArtifacts } from "./PanelPreview";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
 import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
@@ -610,7 +611,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const rows = changedPages(turn.writes);
   const cells = rows.reduce((sum, row) => sum + row.cells, 0);
   const record = ctx.turns.find((t) => t.id === turn.id && t.conversationId === ctx.cid);
-  const previews = record && !turn.reverted ? panelPreviews(ctx.ws, ctx.conversationProject, turn.id, turn.writes) : [];
+  const artifacts = record && !turn.reverted ? panelArtifacts(ctx.ws, ctx.conversationProject, turn.id, turn.writes) : [];
   const seq = record?.seq;
   const workspace = record && ctx.ws?.projectId === ctx.conversationProject && ctx.ws?.project.id === ctx.ws?.projectId ? ctx.ws : undefined;
   function exactPage(pageId: string): Extract<Route, { page: "operation" }> | undefined {
@@ -651,7 +652,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
         {rows.map((row) => {
           const op = pageOperation(workspace, row.pageId);
           const sheet = workspace?.pages.find(({ id }) => id === row.pageId)?.sheetName;
-          const images = previews.filter(({ pageId }) => pageId === row.pageId);
+          const images = artifacts.filter(({ entry }) => entry.pageId === row.pageId);
           const target = turn.writes.some((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId &&
             write.turnId === turn.id) ? exactPage(row.pageId) : undefined;
           const href = target && routeHref(target);
@@ -676,9 +677,14 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
               ) : <div className="flex items-center gap-2 px-2 py-1.5">{details}</div>}
               {images.length > 0 && (
                 <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
-                  {images.map((entry) => (
-                    <PanelPreview key={JSON.stringify([entry.projectId, entry.pageId, entry.id, entry.image])} entry={entry} />
-                  ))}
+                  {images.map((image) => {
+                    const { id, projectId, pageId, slot } = image.entry;
+                    return image.kind === "current"
+                      ? <PanelPreview key={JSON.stringify([projectId, pageId, id, image.entry.image])} entry={image.entry} />
+                      : <Badge key={JSON.stringify([projectId, pageId, id])} variant="outline" className="text-muted-foreground">
+                          图位 {slot} · 历史配图
+                        </Badge>;
+                  })}
                 </div>
               )}
             </li>

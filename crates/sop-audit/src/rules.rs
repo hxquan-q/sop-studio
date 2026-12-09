@@ -16,6 +16,8 @@ use crate::workbook::{Bounds, Grid, ShapeKind, Sheet, Workbook};
 
 /// 标注尖端允许超出面板的距离，1 px。
 const TIP_TOLERANCE: f64 = 9525.0;
+/// 工作表应用重写绘图锚点时，允许 1 px 的舍入误差。
+const PANEL_SLOT_TOLERANCE: i64 = 9525;
 
 /// 复审一个修订文件。
 pub fn audit(
@@ -504,10 +506,18 @@ impl Check<'_> {
     }
 
     fn panels(&mut self) {
+        let grid = Grid::new(&self.layout.map.grid);
+        let slots = self
+            .layout
+            .map
+            .panel_slots
+            .iter()
+            .filter_map(|name| grid.area(name).map(|(cell, area)| (name, cell, area)))
+            .collect::<Vec<_>>();
         for panel in &self.page.panels {
-            let has_pic = read::shape(self.sheet, &panel.id)
-                .is_some_and(|s| matches!(s.kind, ShapeKind::Pic { media: Some(_) }));
-            if !has_pic {
+            let picture = read::shape(self.sheet, &panel.id)
+                .filter(|s| matches!(s.kind, ShapeKind::Pic { media: Some(_) }));
+            let Some(picture) = picture else {
                 self.push(Issue {
                     key: format!("panel:{}", panel.id),
                     severity: Severity::Blocking,
@@ -520,7 +530,45 @@ impl Check<'_> {
                     cell: None,
                     sources: &[],
                 });
+                continue;
+            };
+            let planned = Bounds {
+                x: i64::from(panel.rect.x),
+                y: i64::from(panel.rect.y),
+                cx: i64::from(panel.rect.cx),
+                cy: i64::from(panel.rect.cy),
+            };
+            // 只有配方落在已登记图位内时，才能确定该图片应占哪个图位。
+            let Some((expected, _, area)) = slots
+                .iter()
+                .filter(|(_, _, area)| contains_panel(area, &planned, 0))
+                .min_by_key(|(_, _, area)| area.cx.saturating_mul(area.cy))
+            else {
+                continue;
+            };
+            let actual = picture.bounds(&grid);
+            if contains_panel(area, &actual, PANEL_SLOT_TOLERANCE) {
+                continue;
             }
+            let found = slots
+                .iter()
+                .filter(|(_, _, area)| contains_panel(area, &actual, PANEL_SLOT_TOLERANCE))
+                .min_by_key(|(_, _, area)| area.cx.saturating_mul(area.cy));
+            self.push(Issue {
+                key: format!("panel:{}:slot", panel.id),
+                severity: Severity::Blocking,
+                target: FieldRef::Panel {
+                    id: panel.id.clone(),
+                },
+                message: "视图图片不在本工序图位内",
+                expected: expected.to_string(),
+                actual: found.map_or_else(
+                    || "不在任何已登记图位内".into(),
+                    |(name, _, _)| name.to_string(),
+                ),
+                cell: found.map(|(_, cell, _)| *cell),
+                sources: &[],
+            });
         }
     }
 
@@ -764,6 +812,15 @@ pub(crate) fn extra_label(row: &Row) -> String {
     } else {
         part.to_owned()
     }
+}
+
+fn contains_panel(slot: &Bounds, panel: &Bounds, margin: i64) -> bool {
+    panel.cx > 0
+        && panel.cy > 0
+        && panel.x >= slot.x - margin
+        && panel.y >= slot.y - margin
+        && panel.x.saturating_add(panel.cx) <= slot.x + slot.cx + margin
+        && panel.y.saturating_add(panel.cy) <= slot.y + slot.cy + margin
 }
 
 fn inside(b: &Bounds, (x, y): (f64, f64)) -> bool {

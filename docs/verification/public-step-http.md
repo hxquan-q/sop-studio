@@ -1,0 +1,31 @@
+# 用公开 STEP 验收本机工作流
+
+该冒烟测试由真实的 `127.0.0.1` TCP 进入 Studio HTTP 服务。从干净的本机库起步，使用内置 A3 横版；不直接写数据库或调用生成器来代替界面用的接口。
+
+## 运行
+
+- STEP 仅使用 [SolidCraft v0.53.0 的公开样件](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)。保存原字节，不重新导出；测试会核对 SHA-256 `ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870`。原件不放进本仓。
+- 本机准备 [SolidCraft CLI 0.53.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.53.0)。Windows 打包用 `scripts/sidecars.json` 中固定的发行件。测试不下载或安装任何程序，不用模型账号或 API 密钥。
+- 给 `SOP_PUBLIC_STEP`、`SOP_SOLIDCRAFT` 设置两个文件的路径，再从仓库根目录运行：
+
+```sh
+cargo test --locked -p sop-server --test public_step_http -- --ignored --nocapture
+```
+
+PowerShell 可用 `$env:SOP_PUBLIC_STEP = '…'` 和 `$env:SOP_SOLIDCRAFT = '…'` 设置路径。临时项目文件夹、合成路线和 BOM、附件、存储以及本机随机端口由测试创建。默认 CI 不下载 CAD，也不执行这条可选测试。
+
+## 看什么
+
+1. 打开文件夹项目，等待真实 STEP 导入。两行合成 BOM 都可匹配同名的两个实例，不能从名字推断实例分配。
+2. 用实际 HTTP 工序接口明确分料、按不同实例路径排两道工序的出图。检查每个已保存配方的工序、焦点实例和视面；下载每张实际 PNG 并计算 SHA-256。
+3. 下载生成的 XLSX，核对文件摘要、`输出/` 里的同一份文件。逐页核对工序和 BOM 料号、A3 版式的 O4 图位，沿工作表、绘图和图片关系验证对应的内嵌 PNG 摘要。不能仅凭压缩包里有两张图就通过。
+4. 只在第二张工序表改一处合成备注，再从工作簿回收接口上传。校验新修订按原字节保存、继承关系正确、旧修订和工序配方没被改写，两张图仍在各自的工作表，复审不误报正确图片，差异只对应被改的工序备注。
+
+## 已测的小样本
+
+Linux x86_64 使用真实 0.53.0 在 [#176](https://github.com/hxquan-q/sop-studio/pull/176) 合入后复验：导入约 0.51 秒，第一道工序约 1.45 秒、第二道约 0.65 秒，含两次修订和复审校验共约 3.32 秒。两张图的摘要不同，在各自表页的 O4 图位都与本次 HTTP 下载的图一致。不把耗时用于估算复杂整机，也不把某台机器生成的 PNG 固定为跨平台参考值。
+
+## 验证边界
+
+- 本地 Linux 的真实 SolidCraft、真实 HTTP、OOXML 导出和回传能走通，不能替代真实 Tauri 桌面界面操作、Windows 原生渲染、真实 Rebon ACP／模型服务或 Office 客户端保存。上面的备注编辑由测试使用 OOXML，不声称用 Microsoft Excel 做过。
+- [Windows Desktop shell CI 示例](https://github.com/hxquan-q/sop-studio/actions/runs/48261124857/job/148155000221) 通过前端构建、校验并准备固定版本 sidecars、Tauri Rust Clippy；该任务没有打包安装、启动界面或运行上述原生验收。在预备安装的 Windows 机器上执行同一条 Cargo 测试，可补真实 CLI 和 HTTP／OOXML；桌面启动和 Office 打开、保存、回收仍分别验收。已有回收证据和独立脚本见 [Excel 回收验收](excel-return.md)；以真实 Rebon/模型派活是否验过则见 [对话派活](agent-chat.md)。

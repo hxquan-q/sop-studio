@@ -166,9 +166,10 @@ impl From<RenderError> for RenderFailureCode {
             | RenderError::Exited { .. }
             | RenderError::Restore(_)
             | RenderError::Broken => Self::EngineUnavailable,
-            RenderError::Command { .. } | RenderError::Protocol(_) | RenderError::Invalid(_) => {
-                Self::EngineRejected
-            }
+            RenderError::Command { .. }
+            | RenderError::Protocol(_)
+            | RenderError::Screenshot(_)
+            | RenderError::Invalid(_) => Self::EngineRejected,
             RenderError::Io(_) => Self::StorageUnavailable,
         }
     }
@@ -595,6 +596,7 @@ fn run(
         cancelled_reason,
     )?;
 
+    let paired_sides = work.requests.len() == 2;
     let mut panels = Vec::with_capacity(work.requests.len());
     let mut findings = Vec::new();
     for request in &work.requests {
@@ -606,7 +608,11 @@ fn run(
         } else {
             "生成视图"
         });
-        let rendered = open.renderer.render(request)?;
+        let rendered = if paired_sides {
+            open.renderer.render_on_requested_side(request)
+        } else {
+            open.renderer.render(request)
+        }?;
         panels.push(RenderedPanel {
             view: rendered.view,
             rect: request.rect,
