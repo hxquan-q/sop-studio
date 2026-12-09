@@ -9,7 +9,7 @@ mod finished;
 use std::error::Error;
 use std::fs;
 
-use sop_model::{LayoutDraft, LayoutDraftUpdate};
+use sop_model::{LayoutDraft, LayoutDraftUpdate, SheetField};
 use sop_store::{Store, StoreError, sha256_hex};
 use tempfile::TempDir;
 
@@ -154,5 +154,54 @@ fn new_project_picks_a_layout_when_the_library_has_several() -> TestResult {
         store.check_new_project("p1", &names, Some("missing")),
         Err(StoreError::Invalid(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn editable_layout_must_map_the_work_instructions_cell_before_registration() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let draft = store.create_layout_draft("成品.xlsx", &finished::book()?)?;
+    let ready = assign(&mut store, &draft, "step-required")?;
+    let mut layout = ready.layout.clone();
+    layout
+        .map
+        .fields
+        .retain(|field| field.field != SheetField::Steps);
+    store.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: ready.sheet.clone(),
+            layout,
+            checkboxes: ready.checkboxes.clone(),
+        },
+    )?;
+    let check = store.check_layout_draft(&draft.id)?;
+    assert!(
+        check
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("作业步骤")),
+        "{check:?}"
+    );
+    assert!(matches!(
+        store.commit_layout_draft(&draft.id, "现场工程师"),
+        Err(StoreError::Invalid(_))
+    ));
+    store.update_layout_draft(
+        &draft.id,
+        LayoutDraftUpdate {
+            sheet: ready.sheet,
+            layout: ready.layout,
+            checkboxes: ready.checkboxes,
+        },
+    )?;
+    assert!(
+        store
+            .commit_layout_draft(&draft.id, "现场工程师")?
+            .layouts
+            .iter()
+            .any(|layout| layout.id == "step-required")
+    );
     Ok(())
 }

@@ -7,8 +7,8 @@ use rusqlite::{OptionalExtension, params};
 use sop_ingest::BomLine;
 use sop_model::{
     Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, Operation, Page, Project,
-    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetKind,
-    SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
+    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField,
+    SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -887,21 +887,32 @@ impl Store {
                 media.insert(panel.image.clone(), WorkbookImage { bytes, digest });
             }
         }
-        let draft_findings = self.review_ingest(id)?.map_or_else(Vec::new, |ingest| {
+        let ingest = self.review_ingest(id)?;
+        let draft_findings = ingest.as_ref().map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
         });
         let agent_drafts = crate::chat::draft_findings(&self.db, id)?;
-        let drafts: BTreeSet<&str> = draft_findings
+        let mut drafts: BTreeSet<String> = draft_findings
             .iter()
             .chain(&agent_drafts)
-            .filter_map(|f| f.page_id.as_deref())
+            .filter_map(|f| f.page_id.clone())
             .collect();
+        // 以前登记的版式可能没有步骤格。仍可导出，但整本不能当作可下发的工艺。
+        if ingest.is_some()
+            && !layout
+                .map
+                .fields
+                .iter()
+                .any(|field| field.field == SheetField::Steps)
+        {
+            drafts.extend(pages.iter().map(|page| page.id.clone()));
+        }
         Ok(WorkbookInput {
             template,
             layout: layout.clone(),
             pages,
             hidden,
-            drafts: drafts.into_iter().map(str::to_owned).collect(),
+            drafts,
             media: WorkbookMedia(media),
         })
     }

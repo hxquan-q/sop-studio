@@ -226,6 +226,9 @@ pub fn check_layout(
     if !seen_fields.contains(&SheetField::OperationName) {
         issues.general("指认「工序名称」格：草稿标识写在这一格");
     }
+    if !seen_fields.contains(&SheetField::Steps) {
+        issues.general("指认「作业步骤」格：工序步骤必须能写入工作簿");
+    }
 
     for (table, name, key) in [
         (&map.materials, "物料表", TableColumn::PartNo),
