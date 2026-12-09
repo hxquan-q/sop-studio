@@ -1083,3 +1083,222 @@ exec "$here/engine-real" "$@"
     assert_eq!(studio.download(&revision).await?, original);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "需要官方 SolidCraft 0.58.1 和公开双实例 STEP"]
+async fn preview_current_cad_question_from_existing_viewer_without_writes() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    let mut studio = Studio::new(&exe, &step, "先看看两个实例的真实位置")?;
+    studio.recipe(1).await?;
+    let ask = json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}});
+    let asked = studio.tool("ask", ask.clone()).await?;
+    let qid = asked["questionId"].as_str().ok_or("工序选择问题")?;
+    let other_id = {
+        let store = Store::open(studio.dir.path().join("studio"))?;
+        store
+            .create_conversation(
+                "另一个工程师会话",
+                Some(PROJECT),
+                ChatMode::Dispatch,
+                store.conversation(&studio.conversation)?.model,
+            )?
+            .id
+    };
+    let preview_app = studio.app.clone();
+    let request_preview = |conversation: &str, qid: &str| {
+        let uri = format!("/api/conversations/{conversation}/questions/{qid}/cad-preview");
+        let app = preview_app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(uri)
+                        .header(header::HOST, "127.0.0.1")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let (head, body) = response.into_parts();
+            assert_eq!(head.headers[header::CACHE_CONTROL], "no-store");
+            let body: Value = serde_json::from_slice(&to_bytes(body, 16 * 1024).await?)?;
+            Result::Ok((head.status, body))
+        }
+    };
+    assert_eq!(
+        request_preview(&other_id, qid).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request_preview(&studio.conversation, qid).await?.1["code"],
+        "cadPreviewNeedsViewer"
+    );
+    let closed = studio.api("viewer", None).await?;
+    assert_eq!(closed["session"], "closed");
+    assert!(closed["job"].is_null() && closed["model"].is_null());
+    let prepared = studio.api("viewer", Some(json!({}))).await?;
+    let ready = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let current = studio.api("viewer", None).await?;
+            assert_ne!(current["job"]["state"]["kind"], "failed", "{current}");
+            if current["session"] == "ready" && current["job"]["state"]["kind"] == "done" {
+                return Result::Ok(current);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await??;
+    assert_eq!(ready["job"]["id"], prepared["id"]);
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    let before_events = store.events(&studio.conversation, 0)?;
+    let page = format!("pages/{TARGET}");
+    let before_page = studio.api(&page, None).await?;
+    let jobs = format!("/api/renders?projectId={PROJECT}");
+    let before_jobs = studio.request(Method::GET, &jobs, None, false).await?;
+    let (status, body) = request_preview(&studio.conversation, qid).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview: sop_model::CadCandidatePreview = serde_json::from_value(body)?;
+    assert_eq!(
+        (preview.question_id.as_str(), preview.project_id.as_str()),
+        (qid, PROJECT)
+    );
+    assert_eq!(
+        (
+            preview.page_id.as_str(),
+            preview.operation_id.as_str(),
+            preview.material_seq
+        ),
+        (TARGET, TARGET, 1)
+    );
+    assert_eq!(preview.step, ready["step"]);
+    assert_eq!(preview.model, ready["model"]);
+    let glb = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/files/{}", preview.model),
+            None,
+            false,
+        )
+        .await?;
+    assert!(glb.starts_with(b"glTF"));
+    assert_eq!(preview.candidates.len(), 2);
+    for (candidate, path, pick_x, min, max) in [
+        (
+            &preview.candidates[0],
+            "2/4",
+            0.0,
+            [-10., -10., 0.],
+            [10., 10., 30.],
+        ),
+        (
+            &preview.candidates[1],
+            "2/5",
+            75.0,
+            [60., -10., 0.],
+            [90., 10., 20.],
+        ),
+    ] {
+        assert_eq!(candidate.occurrence, path);
+        for i in 0..3 {
+            assert!((candidate.bounds.min[i] - min[i]).abs() < 1e-6);
+            assert!((candidate.bounds.max[i] - max[i]).abs() < 1e-6);
+        }
+        let hit = studio
+            .api(
+                "viewer/pick",
+                Some(json!({
+                    "step":preview.step,"origin":[pick_x,0.,100.],"direction":[0.,0.,-1.]
+                })),
+            )
+            .await?;
+        assert_eq!(hit["occurrence"], path, "{hit}");
+    }
+    assert_eq!(store.events(&studio.conversation, 0)?, before_events);
+    assert_eq!(studio.api(&page, None).await?, before_page);
+    assert_eq!(
+        studio.request(Method::GET, &jobs, None, false).await?,
+        before_jobs
+    );
+    assert_eq!(studio.api("viewer", None).await?, ready);
+
+    studio.recipe(2).await?;
+    assert_eq!(
+        request_preview(&studio.conversation, qid).await?.1["code"],
+        "cadPreviewStale"
+    );
+    studio.recipe(1).await?;
+    let (archive, _) = store.step_source(PROJECT)?;
+    let original = fs::read(&archive)?;
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\n/* public fixture differs */\n");
+    fs::write(&archive, changed)?;
+    assert_eq!(
+        request_preview(&studio.conversation, qid).await?.0,
+        StatusCode::CONFLICT
+    );
+    fs::write(&archive, original)?;
+    let latest = studio.tool("ask", ask).await?;
+    let latest = latest["questionId"].as_str().ok_or("最新工序选件问题")?;
+    assert_eq!(
+        request_preview(&studio.conversation, qid).await?.1["code"],
+        "cadPreviewStale"
+    );
+    assert_eq!(
+        request_preview(&studio.conversation, latest).await?.0,
+        StatusCode::OK
+    );
+    let conversation = studio.conversation.clone();
+    studio
+        .answer(latest, AnswerChoice::Choice { index: 1 })
+        .await?;
+    assert_eq!(
+        request_preview(&conversation, latest).await?.1["code"],
+        "cadPreviewStale"
+    );
+    let make_question = || {
+        studio.tool(
+            "ask",
+            json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}}),
+        )
+    };
+    let completed = make_question().await?;
+    let completed = completed["questionId"].as_str().ok_or("正常结束的提问")?;
+    store.finish_turn(&studio.turn, TurnOutcome::Completed)?;
+    assert_eq!(
+        request_preview(&conversation, completed).await?.0,
+        StatusCode::OK
+    );
+    let model = store.conversation(&conversation)?.model;
+    let next = store.start_turn(
+        &conversation,
+        UserMessage {
+            text: "改做另一个任务".into(),
+            mentions: vec![],
+            focus: None,
+            attachments: vec![],
+        },
+        ChatMode::Dispatch,
+        model,
+    )?;
+    assert_eq!(
+        request_preview(&conversation, completed).await?.1["code"],
+        "cadPreviewStale"
+    );
+    let stopped = make_question().await?;
+    let stopped = stopped["questionId"].as_str().ok_or("已停止轮次的提问")?;
+    assert_eq!(
+        request_preview(&conversation, stopped).await?.0,
+        StatusCode::OK
+    );
+    store.request_turn_stop(&next.id)?;
+    assert_eq!(
+        request_preview(&conversation, stopped).await?.1["code"],
+        "cadPreviewStale"
+    );
+    store.finish_turn(&next.id, TurnOutcome::Stopped)?;
+    assert_eq!(
+        request_preview(&conversation, stopped).await?.1["code"],
+        "cadPreviewStale"
+    );
+    Ok(())
+}

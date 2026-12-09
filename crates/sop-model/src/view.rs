@@ -5,6 +5,40 @@ use ts_rs::TS;
 
 use crate::Source;
 
+/// 当前未答复的 Studio 选件问题在现有三维模型上的只读核对信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CadCandidatePreview {
+    pub question_id: String,
+    pub project_id: String,
+    pub page_id: String,
+    pub operation_id: String,
+    pub material_seq: u32,
+    /// 与查看器当前模型对应的 STEP SHA-256。
+    pub step: String,
+    /// 与查看器一致的项目相对 GLB 路径；不能用于确认选件。
+    pub model: String,
+    pub candidates: Vec<CadPreviewCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CadPreviewCandidate {
+    /// SolidCraft 的完整规范装配实例路径，不是名称、零件定义或序号。
+    pub occurrence: String,
+    pub bounds: CadCandidateBounds,
+}
+
+/// SolidCraft 世界坐标的轴对齐包围盒，单位毫米，Z 轴朝上；不表示精确轮廓或可见性。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CadCandidateBounds {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
 /// 一张图的来源与用途。页面上的图通过视图找到它是怎么来的、能否重出。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
