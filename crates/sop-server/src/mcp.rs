@@ -49,6 +49,7 @@ pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
 
 /// 能交给模型看的图片大小上限。
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const IMAGE_REQUIRES_VISION: &str = "当前模型未获准接收图片，请标为待人工核图";
 
 /// 一条 MCP 通道属于谁。
 #[derive(Debug, Clone)]
@@ -62,6 +63,13 @@ pub enum SeatRole {
 pub(crate) struct Seat {
     token: String,
     role: SeatRole,
+    vision: Option<VisionGrant>,
+}
+
+/// 只有实际启动（或复用同一配置的进程）才给这一轮图片能力。
+pub(crate) struct VisionGrant {
+    pub(crate) turn_id: String,
+    pub(crate) settings: u64,
 }
 
 /// 开着的通道，键是（对话，agent）。
@@ -76,6 +84,16 @@ impl AppState {
         agent: &str,
         role: SeatRole,
     ) -> std::io::Result<String> {
+        self.open_launched_seat(conversation_id, agent, role, None)
+    }
+
+    pub(crate) fn open_launched_seat(
+        &self,
+        conversation_id: &str,
+        agent: &str,
+        role: SeatRole,
+        vision: Option<VisionGrant>,
+    ) -> std::io::Result<String> {
         let token = random_hex(16)?;
         let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
         seats.insert(
@@ -83,9 +101,20 @@ impl AppState {
             Seat {
                 token: token.clone(),
                 role,
+                vision,
             },
         );
         Ok(token)
+    }
+
+    pub(crate) fn reuse_seat_vision(&self, cid: &str, agent: &str, new_turn: &str) {
+        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(grant) = seats
+            .get_mut(&(cid.to_owned(), agent.to_owned()))
+            .and_then(|seat| seat.vision.as_mut())
+        {
+            new_turn.clone_into(&mut grant.turn_id);
+        }
     }
 
     /// 关掉一条通道，之后带旧令牌的请求一律拒绝。
@@ -216,7 +245,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看项目里的一张 PNG 或 JPEG 图片，如 page 返回的配图路径。模型不能读图时只会收到文字说明。",
+        description: "看项目里的一张 PNG 或 JPEG 图片，如 page 返回的配图路径。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
@@ -1082,6 +1111,10 @@ async fn call(
         return refused(&format!("没有工具 {name}"));
     };
 
+    let image_caller = (tool.name == "view_image").then(|| ImageCaller {
+        agent: agent.clone(),
+        token: token.clone(),
+    });
     let (cid_owned, card) = (cid.to_owned(), title(tool.name));
     let seats = Arc::clone(&state.seats);
     let opened = with_store(state, move |store| {
@@ -1120,8 +1153,12 @@ async fn call(
         Err(e) => return refused(&e.message),
     };
 
-    let result = execute(state, &ctx, tool.name, args).await;
-    let (outcome, output) = match result {
+    let result = if let Some(caller) = &image_caller {
+        execute_image(state, &ctx, caller, args).await
+    } else {
+        execute(state, &ctx, tool.name, args).await
+    };
+    let (mut outcome, mut output) = match result {
         Ok(output) => (ToolOutcome::Ok, output),
         Err(e) => {
             let outcome = if e.status.is_client_error() {
@@ -1150,9 +1187,21 @@ async fn call(
             )
         }
     };
-    let is_error = outcome != ToolOutcome::Ok;
     let (pages, workbook, render_job_id) = (output.pages, output.workbook, output.render_job_id);
+    let preview_state = image_caller.as_ref().map(|_| state.clone());
     let recorded = with_store(state, move |store| {
+        if output.image.is_some()
+            && !image_caller
+                .zip(preview_state)
+                .is_some_and(|(caller, state)| caller.is_allowed(&state, store, &ctx))
+        {
+            output.image = None;
+            output.text = IMAGE_REQUIRES_VISION.into();
+            outcome = ToolOutcome::Blocked {
+                reason: output.text.clone(),
+                code: None,
+            };
+        }
         store.append_event(
             &ctx.cid,
             Some(&ctx.turn_id),
@@ -1165,23 +1214,112 @@ async fn call(
                 workbook,
                 render_job_id,
             },
-        )
+        )?;
+        Ok((outcome != ToolOutcome::Ok, output.image, output.text))
     })
     .await;
-    if let Err(e) = recorded {
-        return refused(&format!("工具已执行，但记录结果失败：{}", e.message));
-    }
+    let (is_error, image, text) = match recorded {
+        Ok(result) => result,
+        Err(e) => return refused(&format!("工具已执行，但记录结果失败：{}", e.message)),
+    };
 
     let mut content = Vec::new();
-    if let Some((mime, data)) = output.image {
+    if let Some((mime, data)) = image {
         content.push(json!({"type": "image", "data": data, "mimeType": mime}));
     }
-    content.push(json!({"type": "text", "text": output.text}));
+    content.push(json!({"type": "text", "text": text}));
     json!({"content": content, "isError": is_error})
 }
 
 fn refused(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
+}
+
+#[derive(Clone)]
+struct ImageCaller {
+    agent: String,
+    token: String,
+}
+
+impl ImageCaller {
+    fn is_allowed(&self, state: &AppState, store: &Store, ctx: &Ctx) -> bool {
+        let expected = {
+            let seats = state.seats.lock().unwrap_or_else(PoisonError::into_inner);
+            seats
+                .get(&(ctx.cid.clone(), self.agent.clone()))
+                .filter(|seat| seat.token == self.token)
+                .and_then(|seat| seat.vision.as_ref())
+                .filter(|grant| grant.turn_id == ctx.turn_id)
+                .map(|grant| grant.settings)
+        };
+        let (Some(expected), Ok(turn), Some(chat)) =
+            (expected, store.turn(&ctx.turn_id), state.chat.as_ref())
+        else {
+            return false;
+        };
+        if ctx.still_open(store).is_err()
+            || store
+                .conversation(&ctx.cid)
+                .ok()
+                .is_none_or(|current| current.project_id != ctx.project_id)
+        {
+            return false;
+        }
+        // 当前设置能撤回授权，但不能给已经启动的非视觉进程补授图片能力。
+        let settings = chat.settings();
+        settings.resolve(&turn.model).is_ok_and(|(provider, spec)| {
+            spec.vision
+                && crate::runtime::fingerprint(provider, spec, &tool_names(&ctx.role)) == expected
+        })
+    }
+}
+
+async fn execute_image(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &ImageCaller,
+    args: Value,
+) -> ApiResult<Output> {
+    let (snapshot, ctx, caller) = (state.clone(), ctx.clone(), caller.clone());
+    with_store(state, move |store| {
+        if !caller.is_allowed(&snapshot, store, &ctx) {
+            return Err(StoreError::Invalid(IMAGE_REQUIRES_VISION.into()));
+        }
+        read_project_image(store, &ctx, args)
+    })
+    .await
+}
+
+fn read_project_image(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Result<Output> {
+    let a: PathArgs = parse(args)?;
+    let ext = a
+        .path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => return Err(StoreError::Invalid("只能看 PNG 或 JPEG 图片".into())),
+    };
+    let path = store.project_file(ctx.project()?, &a.path)?;
+    let missing = || StoreError::NotFound(format!("图片 {}", a.path));
+    let size = std::fs::metadata(&path).map_err(|_| missing())?.len();
+    if size > MAX_IMAGE_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "图片 {} 超过 {} MB",
+            a.path,
+            MAX_IMAGE_BYTES / 1024 / 1024
+        )));
+    }
+    let bytes = std::fs::read(&path).map_err(|_| missing())?;
+    Ok(Output {
+        text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
+        image: Some((mime, STANDARD.encode(bytes))),
+        workbook: None,
+        render_job_id: None,
+        pages: Vec::new(),
+    })
 }
 
 async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
@@ -2359,37 +2497,6 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .map(serde_json::to_value)
                 .collect::<Result<_, _>>()?;
             Ok(Output::json(json!({"tasks": chunk(items, a.offset)})))
-        }
-        "view_image" => {
-            let a: PathArgs = parse(args)?;
-            let ext = a
-                .path
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            let mime = match ext.as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                _ => return Err(StoreError::Invalid("只能看 PNG 或 JPEG 图片".into())),
-            };
-            let path = store.project_file(ctx.project()?, &a.path)?;
-            let missing = || StoreError::NotFound(format!("图片 {}", a.path));
-            let size = std::fs::metadata(&path).map_err(|_| missing())?.len();
-            if size > MAX_IMAGE_BYTES {
-                return Err(StoreError::Invalid(format!(
-                    "图片 {} 超过 {} MB",
-                    a.path,
-                    MAX_IMAGE_BYTES / 1024 / 1024
-                )));
-            }
-            let bytes = std::fs::read(&path).map_err(|_| missing())?;
-            Ok(Output {
-                text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
-                image: Some((mime, STANDARD.encode(bytes))),
-                workbook: None,
-                render_job_id: None,
-                pages: Vec::new(),
-            })
         }
         "write_page" => {
             let a: WriteArgs = parse(args)?;

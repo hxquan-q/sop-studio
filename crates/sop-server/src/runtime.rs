@@ -828,10 +828,11 @@ impl Driver {
 
     /// 把一段消息交给主 Agent，必要时先启动它。
     async fn prompt(&mut self, blocks: Vec<Value>) {
-        let Some(model) = self.turn.as_ref().map(|t| t.model.clone()) else {
+        let Some((turn_id, model)) = self.turn.as_ref().map(|t| (t.id.clone(), t.model.clone()))
+        else {
             return;
         };
-        let (process, generation) = match self.ensure_main(&model).await {
+        let (process, generation) = match self.ensure_main(&turn_id, &model).await {
             Ok(main) => main,
             Err(e) => {
                 self.fail(e).await;
@@ -990,16 +991,24 @@ impl Driver {
     /// 给一轮对话建新的模型上下文：主 Agent 进程，没有或设置变了就（重新）启动并接回会话。
     async fn ensure_main(
         &mut self,
+        turn_id: &str,
         model: &ModelRef,
     ) -> Result<(Arc<AgentProcess>, u64), AgentError> {
         let (provider, spec) = self.chat.resolve(model)?;
         let tools = mcp::tool_names(&SeatRole::Main);
         let fingerprint = fingerprint(&provider, &spec, &tools);
         if let Some(main) = self.main.as_ref().filter(|m| m.fingerprint == fingerprint) {
+            self.state.reuse_seat_vision(&self.cid, MAIN, turn_id);
             return Ok((Arc::clone(&main.process), main.generation));
         }
         self.close_main().await;
-        let token = self.state.open_seat(&self.cid, MAIN, SeatRole::Main)?;
+        let vision = spec.vision.then(|| mcp::VisionGrant {
+            turn_id: turn_id.to_owned(),
+            settings: fingerprint,
+        });
+        let token = self
+            .state
+            .open_launched_seat(&self.cid, MAIN, SeatRole::Main, vision)?;
         let spec = AgentSpec {
             home: self.home(MAIN),
             provider,
@@ -1230,9 +1239,13 @@ impl Driver {
         .await?;
         let role = SeatRole::Sub(info.clone());
         let tools = mcp::tool_names(&role);
+        let vision = spec.vision.then(|| mcp::VisionGrant {
+            turn_id: turn_id.to_owned(),
+            settings: fingerprint(&provider, &spec, &tools),
+        });
         let token = self
             .state
-            .open_seat(&self.cid, &info.id, role)
+            .open_launched_seat(&self.cid, &info.id, role, vision)
             .map_err(|e| ApiError::internal(format!("子 Agent 的通道开不了：{e}")))?;
         let (cid, tid, running) = (self.cid.clone(), turn_id.to_owned(), info.clone());
         let recorded = with_store(&self.state, move |s| {
@@ -1613,7 +1626,7 @@ fn text(content: String) -> Value {
 }
 
 /// 模型服务、模型和工具清单的摘要。密钥只进摘要，不外露。
-fn fingerprint(provider: &StoredProvider, spec: &ModelSpec, tools: &[String]) -> u64 {
+pub(crate) fn fingerprint(provider: &StoredProvider, spec: &ModelSpec, tools: &[String]) -> u64 {
     let mut hasher = DefaultHasher::new();
     (
         &provider.id,
