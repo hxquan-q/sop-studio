@@ -21,12 +21,43 @@ use crate::folder::{FolderSnapshot, digest, ingest_error};
 const MAX_DEPTH: usize = 4;
 /// 最多列多少个条目（文件和子文件夹）。
 const MAX_ENTRIES: usize = 2000;
+/// 两代各容纳约两次完整扫描，避免普通跨项目切换就挤掉仍在用的识别结果。
+const CACHE_GENERATION: usize = MAX_ENTRIES * 2;
 /// 认路线 CSV 时最多读文件开头多少字节。
 const ROUTE_HEAD: usize = 256 * 1024;
 
 /// 识别结果和摘要的缓存，跨请求共用。
 #[derive(Default)]
-pub struct FolderCache(Mutex<HashMap<PathBuf, Known>>);
+pub struct FolderCache(Mutex<CacheEntries>);
+
+#[derive(Default)]
+struct CacheEntries {
+    current: HashMap<PathBuf, Known>,
+    previous: HashMap<PathBuf, Known>,
+}
+
+impl CacheEntries {
+    fn get(&mut self, path: &Path, version: FileVersion) -> Option<Known> {
+        if let Some(entry) = self.current.get(path) {
+            return (entry.version == version).then(|| entry.clone());
+        }
+        let (path, entry) = self.previous.remove_entry(path)?;
+        if entry.version != version {
+            return None;
+        }
+        let known = entry.clone();
+        self.insert(path, entry);
+        Some(known)
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: Known) {
+        if self.current.len() == CACHE_GENERATION && !self.current.contains_key(&path) {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.previous.remove(&path);
+        self.current.insert(path, entry);
+    }
+}
 
 #[derive(Clone)]
 struct Known {
@@ -134,10 +165,10 @@ struct ScannedFile {
 
 impl FolderCache {
     fn get(&self, path: &Path, version: FileVersion) -> Known {
-        let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(path)
-            .filter(|k| k.version == version)
-            .cloned()
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path, version)
             .unwrap_or(Known {
                 version,
                 recognition: None,
@@ -146,8 +177,10 @@ impl FolderCache {
     }
 
     fn put(&self, path: &Path, known: Known) {
-        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.insert(path.to_owned(), known);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_owned(), known);
     }
 
     /// 文件的识别结果；`want_digest` 时 ZIP 包附上摘要。文件已不在时为 `None`。
@@ -561,4 +594,59 @@ fn rfc3339(at: SystemTime) -> Result<String> {
     OffsetDateTime::from(at)
         .format(&Rfc3339)
         .map_err(|e| StoreError::Invalid(format!("时间格式化失败：{e}")))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn normal_folder_renames_do_not_unboundedly_grow_recognition_cache()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut store = Store::open(dir.path().join("data"))?;
+        let folder = dir.path().join("project");
+        let project = store.open_folder(folder.to_str().ok_or("non-UTF-8 fixture")?)?;
+        let route = folder.join("route.csv");
+        fs::write(&route, "工序路线表\n工序号,工序名称\nA01,装配支架\n")?;
+        let mut working = folder.join("notes-0");
+        fs::create_dir(&working)?;
+        let per_folder = MAX_ENTRIES / 2;
+        for file in 0..per_folder {
+            fs::write(working.join(format!("note-{file}.txt")), "工程变更说明\n")?;
+        }
+
+        let snapshot = store.folder_snapshot(&project.id)?;
+        let cache = FolderCache::default();
+        let route_meta = fs::metadata(&route)?;
+        let route_version = FileVersion::from_metadata(&route_meta, route_meta.modified()?);
+        let expected_digest = cache.digest(&route, route_version)?;
+        for revision in 1..=10 {
+            let next = folder.join(format!("notes-{revision}"));
+            fs::rename(&working, &next)?;
+            working = next;
+            let scan = scan_folder(&snapshot, &cache)?;
+            assert!(!scan.truncated);
+            assert_eq!(scan.files.len(), per_folder + 1);
+            assert_eq!(
+                scan.files
+                    .iter()
+                    .find(|file| file.path == "route.csv")
+                    .map(|file| file.recognized.as_slice()),
+                Some([FileRole::Route].as_slice())
+            );
+        }
+        let hot = cache.get(&route, route_version);
+        assert_eq!(hot.digest.as_deref(), Some(expected_digest.as_str()));
+        assert!(hot.recognition.is_some());
+        let entries = cache.0.lock().map_err(|_| "cache lock poisoned")?;
+        let total = entries.current.len() + entries.previous.len();
+        assert!(
+            total <= MAX_ENTRIES * 4,
+            "{total} cached paths even though each scan saw only {}",
+            per_folder + 1
+        );
+        Ok(())
+    }
 }
