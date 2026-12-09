@@ -1,7 +1,7 @@
 // Only for the optional native screenshot regression. Forward to the pinned CLI;
 // simulate a stopped disk write after an otherwise successful screenshot.
 import { spawn } from "node:child_process";
-import { existsSync, statSync, truncateSync, unlinkSync } from "node:fs";
+import { existsSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,15 @@ for await (const line of createInterface({ input: native.stdout })) {
   const path = screenshots.get(reply.id);
   screenshots.delete(reply.id);
   if (path && reply.result && !reply.result.isError) {
+    const hold = join(dir, "hold-screenshot-reply");
+    if (existsSync(hold)) {
+      writeFileSync(join(dir, "screenshot-reply-held"), "");
+      const deadline = Date.now() + 10_000;
+      while (existsSync(hold)) {
+        if (Date.now() >= deadline) throw new Error("Native screenshot fixture was not released");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
     const truncate = join(dir, "truncate-once");
     const omit = join(dir, "omit-once");
     if (existsSync(truncate)) {

@@ -11,10 +11,10 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{
-    Explode, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, SectionPlane, Side,
+    Actor, Explode, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, SectionPlane, Side,
     Source, SourceKind, ViewDirection, ViewPurpose,
 };
-use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest};
+use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest, canonical_occurrence_path};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
 use sop_writer::grid::Grid;
 use sop_writer::template::{CALLOUT_PREFIX, PANEL_PREFIX};
@@ -22,8 +22,8 @@ use ts_rs::TS;
 
 use crate::error::ApiError;
 use crate::imports::job_number;
+use crate::mcp::cad_choice::{self, RenderSelectionProof};
 use crate::routes::{ApiResult, AppState, with_store};
-use crate::runtime::JobWatch;
 use crate::viewer;
 
 /// 一次出图委托：工程师选定的焦点实例、图的用途，以及放在版式的哪个图位。
@@ -96,6 +96,7 @@ pub enum RenderFailureCode {
     SourceChanged,
     SourceMismatch,
     PageChanged,
+    SelectionChanged,
     SlotConflict,
     EngineUnavailable,
     EngineTimeout,
@@ -113,6 +114,7 @@ impl RenderFailureCode {
             Self::SourceChanged => "归档 STEP 已变更，请重新导入并核对工序选件",
             Self::SourceMismatch => "归档 STEP 原件的摘要与导入记录不一致，请恢复原件后重试",
             Self::PageChanged => "出图期间工序页已不在项目中，请重新核对工序后再出图",
+            Self::SelectionChanged => "工序选件依据已变更，未发布工序图；请核对当前实例后重新出图",
             Self::SlotConflict => "图位与工序页现有的图或编号冲突，请在工序页核对图位",
             Self::EngineUnavailable => "SolidCraft 会话不可用，请在本机检查引擎后重试",
             Self::EngineTimeout => "SolidCraft 未能及时完成，请缩小出图范围后重试",
@@ -145,6 +147,7 @@ pub(crate) fn safe_job_failure(message: &str) -> &str {
         Code::SourceChanged,
         Code::SourceMismatch,
         Code::PageChanged,
+        Code::SelectionChanged,
         Code::SlotConflict,
         Code::EngineUnavailable,
         Code::EngineTimeout,
@@ -286,6 +289,20 @@ struct Work {
     page_id: String,
     requests: Vec<ViewRequest>,
     draft: Option<RenderDraft>,
+    agent_selection: Option<AgentSelection>,
+}
+
+struct AgentSelection {
+    cid: String,
+    operation_id: String,
+    proof: RenderSelectionProof,
+}
+
+pub(crate) struct AgentView {
+    pub cid: String,
+    pub turn_id: String,
+    pub operation_id: String,
+    pub actor: Actor,
 }
 
 /// 排队等前一张图出完时的阶段。
@@ -346,19 +363,17 @@ pub(crate) async fn order(
     Path((project_id, page_id)): Path<(String, String)>,
     Json(order): Json<ViewOrder>,
 ) -> ApiResult<(StatusCode, Json<RenderJob>)> {
-    let job = queue(&state, project_id, page_id, order, None, None).await?;
+    let job = queue(&state, project_id, page_id, order, None).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
-/// 检查委托并排队出图，立即返回作业；出完后挂到该页。界面和 Agent 共用：`draft` 是 Agent
-/// 的出图，挂图时记成该页的草稿。`watch` 在作业结束时收到最终状态，排队失败时随之丢弃。
+/// 检查委托并排队出图。Agent 的出图须核对当前工序选件，挂图时记成草稿，完成后通知本轮。
 pub(crate) async fn queue(
     state: &AppState,
     project_id: String,
     page_id: String,
-    order: ViewOrder,
-    watch: Option<JobWatch>,
-    draft: Option<RenderDraft>,
+    mut order: ViewOrder,
+    agent: Option<AgentView>,
 ) -> ApiResult<RenderJob> {
     let exe = state
         .solidcraft
@@ -370,18 +385,57 @@ pub(crate) async fn queue(
     };
     let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
     let (id, page, wanted) = (project_id.clone(), page_id.clone(), slots.clone());
-    let (step, file, rects, work_dir) = with_store(state, move |store| {
-        let layout_id = store.page(&id, &page)?.layout_id;
+    let selection = if let Some(agent) = &agent {
+        let parse = |path: &str| {
+            canonical_occurrence_path(path).map_err(|e| ApiError::bad_request(e.to_string()))
+        };
+        for target in &mut order.focus {
+            target.occurrence = parse(&target.occurrence)?;
+        }
+        for path in order.hidden.iter_mut().flatten() {
+            *path = parse(path)?;
+        }
+        Some((
+            agent.cid.clone(),
+            agent.turn_id.clone(),
+            agent.operation_id.clone(),
+            order.focus.clone(),
+            order.hidden.clone().unwrap_or_default(),
+        ))
+    } else {
+        None
+    };
+    let (step, file, rects, work_dir, agent_selection) = with_store(state, move |store| {
+        let page = store.page(&id, &page)?;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
             _ => StoreError::Invalid(RenderFailureCode::SourceUnavailable.reason().into()),
         })?;
+        let agent_selection = if let Some((cid, turn_id, operation_id, focus, hidden)) = selection {
+            if page.operation_id != operation_id {
+                return Err(StoreError::Conflict(
+                    "目标工序已变更，请重新核对并出图".into(),
+                ));
+            }
+            if store.turn_stop_requested(&turn_id)? || store.turn(&turn_id)?.outcome.is_some() {
+                return Err(StoreError::Conflict("这一轮已经结束，不再执行".into()));
+            }
+            let proof =
+                cad_choice::check_render(store, &cid, &id, &page, &file.sha256, &focus, &hidden)?;
+            Some(AgentSelection {
+                cid,
+                operation_id,
+                proof,
+            })
+        } else {
+            None
+        };
         let library = store.library()?;
         let layout = library
             .layouts
             .iter()
-            .find(|layout| layout.id == layout_id)
-            .ok_or_else(|| StoreError::Integrity(format!("公司库里没有版式 {layout_id}")))?;
+            .find(|layout| layout.id == page.layout_id)
+            .ok_or_else(|| StoreError::Integrity(format!("公司库里没有版式 {}", page.layout_id)))?;
         let grid = Grid::new(&layout.map.grid)?;
         let rects = wanted
             .iter()
@@ -396,20 +450,29 @@ pub(crate) async fn queue(
                 Ok(grid.area(range)?)
             })
             .collect::<sop_store::Result<Vec<_>>>()?;
-        Ok((step, file, rects, work_dir(store)))
+        Ok((step, file, rects, work_dir(store), agent_selection))
     })
     .await?;
-    // 草稿的依据从这次出图用的 STEP 原件记起；挂图前原件换了，作业会失败，不会记错。
-    let draft = draft.map(|mut draft| {
-        draft.sources.insert(
-            0,
-            Source {
-                kind: SourceKind::Cad,
-                reference: file.path.clone(),
-                note: Some(format!("SHA-256 {}", file.sha256)),
-            },
-        );
-        draft
+    let draft = agent.as_ref().map(|agent| {
+        let mut sources = vec![Source {
+            kind: SourceKind::Cad,
+            reference: file.path.clone(),
+            note: Some(format!("SHA-256 {}", file.sha256)),
+        }];
+        if let Some(selection) = &agent_selection {
+            sources.extend(selection.proof.sources());
+        }
+        sources.extend(order.focus.iter().map(|target| Source {
+            kind: SourceKind::Cad,
+            reference: target.occurrence.clone(),
+            note: target.label.clone(),
+        }));
+        RenderDraft {
+            turn_id: agent.turn_id.clone(),
+            actor: agent.actor.clone(),
+            rationale: order.intent.clone(),
+            sources,
+        }
     });
     let sha256 = file.sha256;
 
@@ -441,6 +504,12 @@ pub(crate) async fn queue(
             .check()
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
+
+    // 选件或委托被拒时，没有后台作业，也不让对话开始等它。
+    let watch = match (&state.chat, &agent) {
+        (Some(chat), Some(agent)) => Some(chat.job_watch(state, &agent.cid, &agent.turn_id)?),
+        _ => None,
+    };
 
     // 历史对话可重放上次启动的作业号，不能把它复用给新作业并错误取消。
     let unique = crate::mcp::random_hex(12)
@@ -485,6 +554,7 @@ pub(crate) async fn queue(
         page_id,
         requests,
         draft,
+        agent_selection,
     };
     let (store, session, jobs, job_id, page) = (
         Arc::clone(&state.store),
@@ -632,10 +702,47 @@ fn run(
     if let Some(code) = cancelled_reason() {
         return Err(code);
     }
-    match store.step_source(&work.project_id) {
-        Ok((_, file)) if file.sha256 == work.sha256 => {}
+    let step_at_publish = match store.step_source(&work.project_id) {
+        Ok((path, file)) if file.sha256 == work.sha256 => path,
         Ok(_) => return Err(RenderFailureCode::SourceChanged),
         Err(_) => return Err(RenderFailureCode::SourceUnavailable),
+    };
+    if let Some(selection) = &work.agent_selection {
+        let page = store
+            .page(&work.project_id, &work.page_id)
+            .map_err(|error| match error {
+                StoreError::NotFound(_) => RenderFailureCode::PageChanged,
+                _ => RenderFailureCode::StorageUnavailable,
+            })?;
+        if page.operation_id != selection.operation_id {
+            return Err(RenderFailureCode::PageChanged);
+        }
+        let request = work
+            .requests
+            .first()
+            .ok_or(RenderFailureCode::SelectionChanged)?;
+        let actual = cad_choice::check_render(
+            &store,
+            &selection.cid,
+            &work.project_id,
+            &page,
+            &work.sha256,
+            &request.focus,
+            &request.hidden,
+        )
+        .map_err(|error| match error {
+            StoreError::Invalid(_) | StoreError::Conflict(_) | StoreError::NotFound(_) => {
+                RenderFailureCode::SelectionChanged
+            }
+            _ => RenderFailureCode::StorageUnavailable,
+        })?;
+        if selection.proof != actual {
+            return Err(RenderFailureCode::SelectionChanged);
+        }
+        // 有人工选件时 check_render 已复核原件；全量图或已登记分料在这里补核。
+        if actual.needs_publish_digest() {
+            verify_step(&step_at_publish, &work.sha256)?;
+        }
     }
     for panel in panels {
         let stored = match &work.draft {

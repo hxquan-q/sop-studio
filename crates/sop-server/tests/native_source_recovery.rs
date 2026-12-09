@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
 use sop_model::{
-    Actor, AnswerChoice, ChatEvent, ChatMode, EventBody, JobState, ModelRef, Turn, TurnOutcome,
-    UserMessage, ViewSource,
+    Actor, AnswerChoice, ChatEvent, ChatMode, EventBody, JobState, ModelRef, ToolOutcome, Turn,
+    TurnOutcome, UserMessage, ViewSource,
 };
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
@@ -183,7 +183,7 @@ impl Studio {
         )?)
     }
 
-    async fn tool(&self, name: &str, arguments: Value) -> Result<Value> {
+    async fn tool_result(&self, name: &str, arguments: Value) -> Result<Value> {
         let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
         let result: Value = serde_json::from_slice(
             &self
@@ -195,11 +195,49 @@ impl Studio {
                 )
                 .await?,
         )?;
-        let output = &result["result"];
+        Ok(result["result"].clone())
+    }
+
+    async fn tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        let output = self.tool_result(name, arguments).await?;
         assert_ne!(output["isError"], true, "{name}: {output}");
         Ok(serde_json::from_str(
             output["content"][0]["text"].as_str().ok_or("工具输出")?,
         )?)
+    }
+
+    async fn assert_render_blocked(&self, arguments: Value, safety_hint: &str) -> Result {
+        let page_id = arguments["pageId"].as_str().ok_or("目标工序页")?.to_owned();
+        let path = format!("pages/{page_id}");
+        let jobs = format!("/api/renders?projectId={PROJECT}");
+        let project_before = self.api(&path, None).await?;
+        let jobs_before = self.request(Method::GET, &jobs, None, false).await?;
+        let store = Store::open(self.dir.path().join("studio"))?;
+        let last = store
+            .events(&self.conversation, 0)?
+            .last()
+            .map_or(0, |event| event.seq);
+        let blocked = self.tool_result("render", arguments).await?;
+        assert_eq!(blocked["isError"], true, "{blocked}");
+        let error = blocked["content"][0]["text"]
+            .as_str()
+            .ok_or("出图拒绝原因")?;
+        assert!(error.contains(safety_hint), "{error}");
+        assert_eq!(self.api(&path, None).await?, project_before);
+        assert_eq!(
+            self.request(Method::GET, &jobs, None, false).await?,
+            jobs_before
+        );
+        let events = store.events(&self.conversation, last)?;
+        assert!(events.iter().any(|event| matches!(&event.body,
+            EventBody::ToolResult{outcome:ToolOutcome::Blocked{..},render_job_id:None,pages,..} if pages.is_empty()
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::Job { .. }))
+        );
+        Ok(())
     }
 
     async fn post_answer(&self, question: &str, answer: AnswerChoice) -> Result<Response> {
@@ -312,8 +350,16 @@ impl Studio {
 }
 
 fn order(occurrence: &str, direction: &str) -> Value {
+    order_for(&[occurrence], direction)
+}
+
+fn order_for(occurrences: &[&str], direction: &str) -> Value {
+    let focus: Vec<_> = occurrences
+        .iter()
+        .map(|path| json!({"occurrence":path}))
+        .collect();
     json!({"pageId":TARGET,"order":{
-        "purpose":"localAssembly","focus":[{"occurrence":occurrence}],"slot":SLOT,
+        "purpose":"localAssembly","focus":focus,"slot":SLOT,
         "intent":"核对支架位置","side":"front","direction":direction,
     }})
 }
@@ -370,10 +416,10 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
     );
-    let studio = Studio::new(&exe, &step, "确认实例 2/5 的前视图")?;
+    let studio = Studio::new(&exe, &step, "请画两处已分配零件的前视图")?;
     studio.recipe(2).await?;
     let other = studio.api(&format!("pages/{OTHER}"), None).await?;
-    let initial = order("2/5", "front");
+    let initial = order_for(&["2/4", "2/5"], "front");
     let queued = studio.tool("render", initial.clone()).await?;
     let first = studio.finish(&queued["jobId"]).await?;
     assert_eq!(first["state"]["kind"], "done", "{first}");
@@ -452,34 +498,9 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
     assert_eq!(rejected["state"]["reason"], failed.as_str());
     assert!(failed.contains("恢复原件"), "{failed}");
 
-    // 恢复摘要相符的原件，明确选定另一个实例与上视角；不从同名列表的顺序作决定。
+    // 恢复摘要相符的原件后，明确切换到工序已分配的两个实体的上视图。
     fs::write(&archive, original)?;
-    let candidates = studio
-        .tool("render_targets", json!({"pageId":TARGET,"materialSeq":1}))
-        .await?;
-    let chosen = "2/4";
-    assert!(
-        candidates["candidates"]["items"]
-            .as_array()
-            .ok_or("候选")?
-            .iter()
-            .any(|candidate| candidate["occurrence"] == chosen
-                && candidate["basis"] == "exactDrawing")
-    );
-    source.append_event(
-        &studio.conversation,
-        Some(&studio.turn),
-        &Actor::Engineer { name: None },
-        EventBody::Steer {
-            message: UserMessage {
-                text: format!("确认使用实例 {chosen} 的上视图"),
-                mentions: vec![],
-                focus: None,
-                attachments: vec![],
-            },
-        },
-    )?;
-    let retry = order(chosen, "top");
+    let retry = order_for(&["2/4", "2/5"], "top");
     let queued = studio.tool("render", retry).await?;
     assert_eq!(
         studio.finish(&queued["jobId"]).await?["state"]["kind"],
@@ -499,12 +520,13 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
         return Err("不是原生 CAD 视图".into());
     };
     assert_eq!(recipe.direction, Some(ViewDirection::Top));
-    assert_eq!(recipe.selectors.len(), 1);
-    assert_eq!(recipe.selectors[0].occurrence_path, chosen);
-    assert!(
-        view.anchors
+    assert_eq!(
+        recipe
+            .selectors
             .iter()
-            .any(|anchor| anchor.occurrence_path.as_deref() == Some(chosen))
+            .map(|selector| selector.occurrence_path.as_str())
+            .collect::<Vec<_>>(),
+        ["2/4", "2/5"]
     );
     let [x, y, z] = std::array::from_fn(|i| recipe.camera.eye[i] - recipe.camera.target[i]);
     assert!(z.is_normal() && z > 0.0 && x.abs() + y.abs() < z * 1e-7);
@@ -515,6 +537,13 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
     assert_ne!(fresh_rev, rev);
     check_workbook(&studio.download(&fresh_rev).await?, &fresh_png)?;
     assert_eq!(studio.api(&format!("pages/{OTHER}"), None).await?, other);
+    let unambiguous = Studio::new(&exe, &revised_file, "按唯一匹配实例出图")?;
+    unambiguous.recipe(1).await?;
+    let queued = unambiguous.tool("render", order("2/4", "top")).await?;
+    assert_eq!(
+        unambiguous.finish(&queued["jobId"]).await?["state"]["kind"],
+        "done"
+    );
     assert_eq!(studio.download(&rev).await?, xlsx);
     Ok(())
 }
@@ -536,6 +565,15 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     studio.recipe_at(OTHER, 1).await?;
     let targets = json!({"pageId":TARGET,"materialSeq":1});
     let ask = json!({"cadSelection":targets});
+    studio
+        .assert_render_blocked(order("02/004", "top"), "cadSelection")
+        .await?;
+    studio
+        .assert_render_blocked(order("2", "top"), "不在本工序")
+        .await?;
+    studio
+        .assert_render_blocked(order_for(&["2/4", "2/5"], "top"), "实例组合未确定")
+        .await?;
     let generic = studio
         .tool(
             "ask",
@@ -552,6 +590,9 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
         )
         .await?;
     assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+    studio
+        .assert_render_blocked(order("2/5", "top"), "cadSelection")
+        .await?;
     let asked = studio.tool("ask", ask.clone()).await?;
     let qid = asked["questionId"].as_str().ok_or("工序选择问题")?;
     let store = Store::open(studio.dir.path().join("studio"))?;
@@ -733,6 +774,9 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
         );
     }
 
+    studio
+        .assert_render_blocked(order("2/4", "top"), "cadSelection")
+        .await?;
     let queued = studio.tool("render", order("2/5", "top")).await?;
     assert_eq!(
         studio.finish(&queued["jobId"]).await?["state"]["kind"],
@@ -750,7 +794,28 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     assert_eq!(recipe.selectors[0].occurrence_path, "2/5");
     assert!(recipe.camera.target[0] > 55.0, "相同图号第二件应在装配右侧");
 
+    let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
+    assert!(
+        drafts[0]["sources"]
+            .as_array()
+            .ok_or("选件出处")?
+            .iter()
+            .any(|source| source["kind"] == "engineer"
+                && source["reference"] == format!("工序选件 {qid}：2/5"))
+    );
+    let step_path = store.step_source(PROJECT)?.0;
+    let archived_bytes = fs::read(&step_path)?;
+    let mut mismatched = archived_bytes.clone();
+    mismatched.push(b'\n');
+    fs::write(&step_path, mismatched)?;
+    studio
+        .assert_render_blocked(order("2/5", "top"), "归档 STEP")
+        .await?;
+    fs::write(&step_path, archived_bytes)?;
     let pending = studio.tool("ask", ask).await?;
+    studio
+        .assert_render_blocked(order("2/5", "top"), "cadSelection")
+        .await?;
     let qid = pending["questionId"].as_str().ok_or("待确认问题")?;
     let (source, _) = store.step_source(PROJECT)?;
     let original = fs::read(&source)?;
@@ -769,9 +834,59 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     );
     assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
     fs::write(&source, original)?;
+    // 人工工序工作台的明确选件不经过 Agent 问答门禁。
+    let manual = studio
+        .api(
+            &format!("pages/{OTHER}/views"),
+            Some(order("2/4", "top")["order"].clone()),
+        )
+        .await?;
+    let manual = studio.finish(&manual["id"]).await?;
+    assert_eq!(manual["state"]["kind"], "done");
+    let page = studio.api(&format!("pages/{OTHER}"), None).await?;
+    let id = page["panels"][0]["viewId"].as_str().ok_or("人工工位")?;
+    let project = store.project(PROJECT)?;
+    let manual = project
+        .views
+        .iter()
+        .find(|v| v.id == id)
+        .ok_or("人工视图")?;
+    let ViewSource::Cad { recipe } = &manual.source else {
+        return Err("不是人工 CAD 图".into());
+    };
+    assert_eq!(recipe.selectors[0].occurrence_path, "2/4");
+    assert!(recipe.camera.target[0].abs() < 15.0);
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}/drafts"), None).await?,
+        json!([])
+    );
+
     studio.recipe_at(OTHER, 0).await?;
     studio.recipe(2).await?;
     assert!(studio.tool("render_targets", targets).await?["cadSelection"].is_null());
+    studio
+        .assert_render_blocked(order("2/4", "top"), "cadSelection")
+        .await?;
+    let mut hide = order_for(&["2/4", "2/5"], "top");
+    hide["order"]["hidden"] = json!(["2/04"]);
+    studio.assert_render_blocked(hide, "不能用 hidden").await?;
+    let full = studio
+        .tool("render", order_for(&["2/4", "2/5"], "top"))
+        .await?;
+    assert_eq!(
+        studio.finish(&full["jobId"]).await?["state"]["kind"],
+        "done"
+    );
+    let full_ask = studio
+        .tool(
+            "ask",
+            json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}}),
+        )
+        .await?;
+    let full_id = full_ask["questionId"].as_str().ok_or("全量工序选件问题")?;
+    studio
+        .answer(full_id, AnswerChoice::Choice { index: 0 })
+        .await?;
     let queued = studio.tool("render", order("2/4", "top")).await?;
     assert_eq!(
         studio.finish(&queued["jobId"]).await?["state"]["kind"],
@@ -791,5 +906,113 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
         recipe.camera.target[0].abs() < 15.0,
         "同一图号第一件应在装配原点附近"
     );
+
+    // 模拟项目中已有可信的分料实例登记；它不是 Agent 提供的新参数。
+    studio.recipe(1).await?;
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    let mut pages = store.pages(PROJECT)?;
+    let page = pages
+        .iter_mut()
+        .find(|p| p.id == TARGET)
+        .ok_or("登记工序")?;
+    page.materials[0].occurrences = vec!["2/5".into()];
+    let project = store.project(PROJECT)?;
+    store.put_project(&project, &pages)?;
+    assert!(
+        studio
+            .tool("render_targets", json!({"pageId":TARGET,"materialSeq":1}))
+            .await?["cadSelection"]
+            .is_null()
+    );
+    studio
+        .assert_render_blocked(order("2/4", "top"), "实例组合未确定")
+        .await?;
+    let registered = studio.tool("render", order("2/5", "top")).await?;
+    assert_eq!(
+        studio.finish(&registered["jobId"]).await?["state"]["kind"],
+        "done"
+    );
+    let project = store.project(PROJECT)?;
+    let view = project
+        .views
+        .iter()
+        .find(|v| v.id == PANEL)
+        .ok_or("登记图位")?;
+    let ViewSource::Cad { recipe } = &view.source else {
+        return Err("不是登记实例出图".into());
+    };
+    assert_eq!(recipe.selectors[0].occurrence_path, "2/5");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "需要 SolidCraft CLI 0.58.1、Node 与公开 cylinder_twice STEP"]
+async fn native_gate_does_not_publish_after_the_engineer_choice_changes_mid_render() -> Result {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let sidecar = TempDir::new()?;
+    symlink(exe.canonicalize()?, sidecar.path().join("engine-real"))?;
+    fs::write(
+        sidecar.path().join("screenshot_recovery.mjs"),
+        include_str!("sample/screenshot_recovery.mjs"),
+    )?;
+    let launcher = sidecar.path().join("engine");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$1" = mcp ]; then
+  exec node "$here/screenshot_recovery.mjs" "$@"
+fi
+exec "$here/engine-real" "$@"
+"#,
+    )?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+    let mut studio = Studio::new(&launcher, &step, "工序需要工程师选择一个实例")?;
+    studio.recipe(1).await?;
+    let ask = json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}});
+    let first = studio.tool("ask", ask.clone()).await?;
+    studio
+        .answer(
+            first["questionId"].as_str().ok_or("工序选件")?,
+            AnswerChoice::Choice { index: 1 },
+        )
+        .await?;
+    let queued = studio.tool("render", order("2/5", "front")).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"]).await?["state"]["kind"],
+        "done"
+    );
+    let previous = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let revision = studio.tool("generate", json!({})).await?["revision"].clone();
+    let original = studio.download(&revision).await?;
+
+    let hold = sidecar.path().join("hold-screenshot-reply");
+    fs::write(&hold, b"")?;
+    let queued = studio.tool("render", order("2/5", "top")).await?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !sidecar.path().join("screenshot-reply-held").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    studio.tool("ask", ask).await?;
+    fs::remove_file(&hold)?;
+    let failed = studio.finish(&queued["jobId"]).await?;
+    assert_eq!(failed["state"]["code"], "selectionChanged", "{failed}");
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        previous
+    );
+    assert_eq!(studio.download(&revision).await?, original);
     Ok(())
 }

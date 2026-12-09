@@ -27,19 +27,19 @@ use sop_ingest::{BomLine, MatchBasis, MatchCandidate};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody,
     FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole,
-    OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source, SourceKind, SubAgentInfo,
-    SubAgentScope, TaskState, ToolOutcome, ViewSource, WorkState, WorkbookArtifact,
+    OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source, SubAgentInfo, SubAgentScope,
+    TaskState, ToolOutcome, ViewSource, WorkState, WorkbookArtifact,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
-    RenderDraft, Store, StoreError, TaskChange, editable_fields, finding_operation,
+    Store, StoreError, TaskChange, editable_fields, finding_operation,
 };
 
 use sop_writer::template::PANEL_PREFIX;
 
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
-use crate::renders::{self, ViewOrder};
+use crate::renders::{self, AgentView, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
 pub(crate) mod cad_choice;
@@ -1222,29 +1222,13 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     })
     .await?;
     ctx.may_touch(&operation)?;
-    // 出完时由对话运行时告诉主 Agent，这一轮等它出完再结束。子 Agent 出的图也一样：
-    // 没出完时生成会被拒，主 Agent 要等到这个通知才能接着生成。
-    let done = match &state.chat {
-        Some(chat) => Some(chat.job_watch(state, &ctx.cid, &ctx.turn_id)?),
-        None => None,
-    };
-    // 出图用的 STEP 原件由排队时记到依据最前面。
-    let draft = RenderDraft {
+    let agent = AgentView {
+        cid: ctx.cid.clone(),
         turn_id: ctx.turn_id.clone(),
+        operation_id: operation,
         actor: ctx.actor.clone(),
-        rationale: a.order.intent.clone(),
-        sources: a
-            .order
-            .focus
-            .iter()
-            .map(|f| Source {
-                kind: SourceKind::Cad,
-                reference: f.occurrence.clone(),
-                note: f.label.clone(),
-            })
-            .collect(),
     };
-    let job = renders::queue(state, pid, a.page_id, a.order, done, Some(draft)).await?;
+    let job = renders::queue(state, pid, a.page_id, a.order, Some(agent)).await?;
     Ok(Output {
         render_job_id: Some(job.id.clone()),
         ..Output::json(json!({
@@ -2609,7 +2593,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let scope = cad_choice::scope(store, pid, &page, &record, selection.material_seq)?
                     .ok_or_else(|| {
                         StoreError::Invalid(
-                            "没有需工程师从多个可靠 STEP 实例中指认一件的工序物料".into(),
+                            "没有需工程师从多个可靠 STEP 实例中指认焦点的工序物料".into(),
                         )
                     })?;
                 if !cad_choice::source_matches(store, &scope) {
@@ -2624,8 +2608,11 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 }
                 let options = cad_choice::options(&scope);
                 let question = format!(
-                    "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）只装一件，请指认实际 STEP 实例。",
-                    page.header.operation_code, scope.material_seq, scope.bom_row
+                    "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）分配 {} 件，请指认这张图要突出显示的 STEP 实例。",
+                    page.header.operation_code,
+                    scope.material_seq,
+                    scope.bom_row,
+                    scope.allocated_count.unwrap_or(1)
                 );
                 (question, options, Some(scope), Actor::Studio)
             } else {
@@ -2705,6 +2692,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sop_model::SourceKind;
 
     #[tokio::test]
     async fn folder_open_attachments_follow_the_checked_project_binding()

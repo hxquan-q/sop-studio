@@ -1052,6 +1052,11 @@ fn parse_path(text: &str) -> Result<Vec<u64>, RenderError> {
         .collect()
 }
 
+/// 让排队校验和 SolidCraft 调用使用同一套实例路径解析。
+pub fn canonical_occurrence_path(text: &str) -> Result<String, RenderError> {
+    parse_path(text).map(|path| join(&path))
+}
+
 fn join(path: &[u64]) -> String {
     path.iter()
         .map(u64::to_string)
