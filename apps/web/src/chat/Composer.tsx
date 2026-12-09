@@ -297,7 +297,10 @@ export function Composer({
                     </AttachmentContent>
                     <AttachmentActions>
                       <AttachmentAction aria-label={`移除 ${file.name}`}
-                        onClick={() => files.changeReceipts((list) => list.filter((f) => f.id !== file.id))}>
+                        onClick={() => {
+                          files.changeReceipts((list) => list.filter((f) => f.id !== file.id));
+                          inputRef.current?.focus({ preventScroll: true });
+                        }}>
                         <X />
                       </AttachmentAction>
                     </AttachmentActions>

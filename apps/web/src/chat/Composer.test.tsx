@@ -129,6 +129,28 @@ it("工程师可显式移除失败文件后继续发送，其余文件不被移�
   expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ attachments: [uploaded] }), false);
 });
 
+it("移除已上传附件后，焦点回到消息且继续保留草稿和其他附件", async () => {
+  const step = new File(["STEP"], "part.step");
+  const bom = new File(["BOM"], "bom.csv");
+  const receipt = (file: File): Attachment => ({ id: file.name, name: file.name, mediaType: file.type, bytes: file.size });
+  vi.mocked(uploadAttachment).mockResolvedValueOnce(receipt(step)).mockResolvedValueOnce(receipt(bom));
+  const onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true);
+  const { container } = renderComposer("核对材料", onSend);
+  drop(container.querySelector("[data-slot=composer]")!, step, bom);
+  const remove = await screen.findByRole("button", { name: "移除 part.step" });
+  await screen.findByRole("button", { name: "移除 bom.csv" });
+  remove.focus();
+  fireEvent.click(remove);
+
+  const message = screen.getByRole("combobox", { name: "消息" });
+  expect(message).toHaveFocus();
+  expect(message).toHaveValue("核对材料");
+  expect(screen.queryByRole("button", { name: "移除 part.step" })).toBeNull();
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(message, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "核对材料", attachments: [receipt(bom)] }), false);
+});
+
 it("切出再回来仍等待原附件回执，旧编辑器完成上传后直接更新新编辑器", async () => {
   const file = new File(["STEP"], "keep.step");
   const receipt: Attachment = { id: "keep", name: file.name, mediaType: file.type, bytes: file.size };
