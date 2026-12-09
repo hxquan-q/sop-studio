@@ -4,7 +4,7 @@
 mod sample;
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     env,
     error::Error,
     fs,
@@ -30,7 +30,7 @@ use sop_model::{
     ReviewState, RevisionReceipt, SelectorRole, ShapeKind, SignGate, TextSection, ToolOutcome,
     Turn, TurnOutcome, UserMessage, ViewSource, WorkbookArtifact, WriteState,
 };
-use sop_server::{AppState, ChatConfig, ConversationView};
+use sop_server::{AppState, ChatConfig, ConversationView, RenderJob};
 use sop_store::{IngestRecord, Store, sha256_hex};
 use sop_writer::{
     BookView, SourceBook,
@@ -50,12 +50,23 @@ const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本页配图核对";
 
-/// 只观察测试 ACP 对端从真实 MCP 获得的 cadSelection 字段；不改帧、不存原始工具回包。
-type CadReadings = Arc<Mutex<Vec<Value>>>;
+/// 只记录测试 ACP 对端从真实 MCP 获得的结构化选择和可操作的拒绝次数；不改帧或存原始回包。
+#[derive(Default)]
+struct CadEvidence {
+    selections: Vec<Value>,
+    guided_refusals: usize,
+}
+
+type CadReadings = Arc<Mutex<CadEvidence>>;
+
+enum ObservedCall {
+    Selection,
+    Render,
+}
 
 struct CadObserver {
     line: Vec<u8>,
-    calls: BTreeSet<String>,
+    calls: BTreeMap<String, ObservedCall>,
     readings: CadReadings,
 }
 
@@ -67,25 +78,49 @@ impl CadObserver {
                 continue;
             }
             if let Ok(frame) = serde_json::from_slice::<Value>(&self.line) {
-                let update = &frame["params"]["update"];
-                let kind = update["sessionUpdate"].as_str();
-                if let Some(id) = update["toolCallId"].as_str() {
-                    if kind == Some("tool_call") && update["title"] == "mcp__studio__render_targets"
-                    {
-                        self.calls.insert(id.to_owned());
-                    } else if kind == Some("tool_call_update")
-                        && self.calls.remove(id)
-                        && let Some(reply) = update["content"][0]["content"]["text"]
-                            .as_str()
-                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                        && let Some(selection) = reply.get("cadSelection")
-                        && let Ok(mut readings) = self.readings.lock()
-                    {
-                        readings.push(selection.clone());
-                    }
-                }
+                self.observe(&frame["params"]["update"]);
             }
             self.line.clear();
+        }
+    }
+
+    fn observe(&mut self, update: &Value) {
+        let Some(id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        match update["sessionUpdate"].as_str() {
+            Some("tool_call") => {
+                let call = match update["title"].as_str() {
+                    Some("mcp__studio__render_targets") => ObservedCall::Selection,
+                    Some("mcp__studio__render") => ObservedCall::Render,
+                    _ => return,
+                };
+                self.calls.insert(id.to_owned(), call);
+            }
+            Some("tool_call_update")
+                if let Some(call) = self.calls.remove(id)
+                    && let Some(text) = update["content"][0]["content"]["text"].as_str()
+                    && let Ok(mut readings) = self.readings.lock() =>
+            {
+                match call {
+                    ObservedCall::Selection => {
+                        if let Ok(reply) = serde_json::from_str::<Value>(text)
+                            && let Some(selection) = reply.get("cadSelection")
+                        {
+                            readings.selections.push(selection.clone());
+                        }
+                    }
+                    ObservedCall::Render
+                        if update["status"] == "failed"
+                            && text.contains("ask({cadSelection:")
+                            && text.contains("render_targets") =>
+                    {
+                        readings.guided_refusals += 1;
+                    }
+                    ObservedCall::Render => {}
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -165,7 +200,7 @@ impl Launcher for TrackedLauncher {
         let mut reader = Pipe::new(reader, &self.live);
         reader.observe = Some(CadObserver {
             line: Vec::new(),
-            calls: BTreeSet::new(),
+            calls: BTreeMap::new(),
             readings: Arc::clone(&self.readings),
         });
         Ok(Launched {
@@ -440,15 +475,28 @@ impl Studio {
     }
 
     async fn cad_status(&self, scope: &Value) -> Result<Value> {
-        let previous = self.readings.lock().map_err(|_| "CAD状态探针锁失败")?.len();
+        let previous = self
+            .readings
+            .lock()
+            .map_err(|_| "CAD状态探针锁失败")?
+            .selections
+            .len();
         self.tool("render_targets", scope.clone()).await?;
         let readings = self.readings.lock().map_err(|_| "CAD状态探针锁失败")?;
         assert_eq!(
-            readings.len(),
+            readings.selections.len(),
             previous + 1,
             "没有收到实际 MCP 的一份 CAD 状态"
         );
-        Ok(readings[previous].clone())
+        Ok(readings.selections[previous].clone())
+    }
+
+    fn guided_refusals(&self) -> Result<usize> {
+        Ok(self
+            .readings
+            .lock()
+            .map_err(|_| "CAD状态探针锁失败")?
+            .guided_refusals)
     }
 
     async fn tool(&self, tool: &str, args: Value) -> Result<(Turn, Vec<ChatEvent>)> {
@@ -524,7 +572,7 @@ async fn run(restart: bool) -> Result {
         }))?,
     )?;
     let fake = FakeLauncher::default();
-    let readings = Arc::new(Mutex::new(Vec::new()));
+    let readings = Arc::new(Mutex::new(CadEvidence::default()));
     let runtime = Running::open(temp.path(), &solidcraft, &fake, &readings).await?;
     let origin = runtime.origin.clone();
     let client = Client::builder()
@@ -683,6 +731,19 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
             .any(|event| matches!(event.body, EventBody::Ask { .. }))
     );
 
+    let review_uri = format!("{project}/review");
+    let jobs_uri = format!("/api/renders?projectId={pid}");
+    // 2/4 是归档的真实候选，不是不存在的 ID；普通问答也不能让模型先用它出图。
+    assert_agent_render_stays_blocked(
+        studio,
+        &page_uri,
+        &review_uri,
+        &jobs_uri,
+        &page.id,
+        &canonical[0],
+    )
+    .await?;
+
     let (ask_turn, asked) = studio.tool("ask", json!({"cadSelection":scope})).await?;
     let (ask_seq, question_id, choice_scope, labels) = asked
         .iter()
@@ -721,7 +782,6 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
             .collect::<Vec<_>>()
     );
     assert!(labels.iter().all(|option| option.sources.is_empty()));
-    let review_uri = format!("{project}/review");
     assert_waiting(studio, &page_uri, &review_uri).await?;
     let ask_end = asked.last().ok_or("没有提问轮结束事件")?.seq;
     let before_launches = studio.fake.launches();
@@ -816,6 +876,16 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         json!({"questionId":question_id,"occurrence":canonical[1]})
     );
     let selected = proof["occurrence"].as_str().ok_or("正式回执没有确认实例")?;
+    // 已确认 2/5 不等于准许同一 BOM 的任意实例；尝试旧候选也不能写挂图。
+    assert_agent_render_stays_blocked(
+        studio,
+        &page_uri,
+        &review_uri,
+        &jobs_uri,
+        &page.id,
+        &canonical[0],
+    )
+    .await?;
     let answer_citation = format!("工程师回答 {question_id}：{selected}");
     let (step_turn, _) = studio.tool("write_page", json!({
         "pageId":page.id,"baseVersion":version()?,
@@ -860,6 +930,16 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         return Err("未看到同一真实出图作业从运行到完成".into());
     };
     assert!(running < done);
+    assert_eq!(
+        studio
+            .read::<Vec<RenderJob>>(&jobs_uri)
+            .await?
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        [job],
+        "只有被工程师明确指认的实例能创建一份出图作业"
+    );
     let output: Page = studio.read(&page_uri).await?;
     let [panel] = output.panels.as_slice() else {
         return Err("目标工序必须恰好一张图".into());
@@ -1077,6 +1157,68 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         sha256
     );
     Ok(())
+}
+
+/// 从受支持的 Agent 入口发送可解析的实际候选，再独立观察公共 API 没发生写入。
+async fn assert_agent_render_stays_blocked(
+    studio: &Studio,
+    page_uri: &str,
+    review_uri: &str,
+    jobs_uri: &str,
+    page_id: &str,
+    occurrence: &str,
+) -> Result {
+    let before: Page = studio.read(page_uri).await?;
+    let previous_guidance = studio.guided_refusals()?;
+    let args = json!({"pageId":page_id,"order":{
+        "purpose":"localAssembly","style":"whiteModel","direction":"top","side":"front","slot":0,
+        "intent":"核对实际存在的圆柱装配位","focus":[{"occurrence":occurrence}]
+    }});
+    let turn = studio
+        .send(format!("!tool render {args}"), Vec::new())
+        .await?;
+    let events = studio.finish(&turn).await?;
+    let EventBody::ToolResult {
+        outcome,
+        render_job_id,
+        workbook,
+        pages,
+        ..
+    } = tool_result(&events, "render")?
+    else {
+        return Err("没有可识别的出图回执".into());
+    };
+    let jobs: Vec<RenderJob> = studio.read(jobs_uri).await?;
+    let writes: Vec<PageWrite> = studio
+        .read(&format!("/api/turns/{}/writes", turn.id))
+        .await?;
+    let after: Page = studio.read(page_uri).await?;
+    assert!(
+        matches!(outcome, ToolOutcome::Blocked { .. })
+            && render_job_id.is_none()
+            && workbook.is_none()
+            && pages.is_empty(),
+        "不能为未指认的真实实例 {occurrence} 排图：outcome={outcome:?}, queued={}, jobs={}, panels={}, writes={}",
+        render_job_id.is_some(),
+        jobs.len(),
+        after.panels.len(),
+        writes.len(),
+    );
+    // 公开事件故意不给原始工具错误；Agent 必须从实际 MCP 拒绝中得到下一步。
+    assert_eq!(
+        studio.guided_refusals()?,
+        previous_guidance + 1,
+        "Agent 的实际工具回执应说明先指认，再读取规范实例"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::Job { .. }))
+    );
+    assert!(jobs.is_empty());
+    assert!(writes.is_empty());
+    assert_eq!(after, before);
+    assert_waiting(studio, page_uri, review_uri).await
 }
 
 async fn assert_waiting(studio: &Studio, page: &str, review: &str) -> Result {
