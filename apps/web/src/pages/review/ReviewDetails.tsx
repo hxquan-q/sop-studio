@@ -1,5 +1,5 @@
 import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
-import type { ReactNode, Ref } from "react";
+import { useRef, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
@@ -20,13 +20,15 @@ import type { Signature } from "../../model/Signature";
 import type { SignGate } from "../../model/SignGate";
 import type { SignRole } from "../../model/SignRole";
 import { ProjectComments } from "../operation/CommentSection";
+import type { DecisionInvoker } from "../RevisionDecision";
 import { isDraftFinding } from "../operation/drafts";
 import { worksheetOrderEvidence } from "./worksheetOrderEvidence";
 
 const signOrder: readonly SignRole[] = ["drafter", "reviewer", "rechecker", "approver"];
 const muted = "text-xs text-muted-foreground";
 
-export type SignHandler = (revision: number, role: SignRole) => void;
+export type SignHandler = (revision: number, role: SignRole, invoker: DecisionInvoker) => void;
+export type ConfirmHandler = (revision: Revision, invoker: DecisionInvoker) => void;
 
 function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision }) {
   const matches = sha256 === revision.file.sha256;
@@ -212,24 +214,32 @@ type SignoffProps = {
   comments: readonly Comment[];
   isLatest: boolean;
   onSign?: SignHandler;
-  onConfirm?: (revision: Revision) => void;
+  onConfirm?: ConfirmHandler;
   updateActions?: ReactNode;
 };
 
 function SigningLedger({
   revision, gate, audit, signatures, confirmations, pages, comments, isLatest, onSign, onConfirm, updateActions,
 }: SignoffProps) {
+  const signButton = useRef<HTMLButtonElement>(null);
+  const confirmButton = useRef<HTMLButtonElement>(null);
+  const decisionKey = (action: SignRole | "confirm") => `${revision.number}/${action}`;
+  const confirmKey = decisionKey("confirm");
+  const currentButton = (button: HTMLButtonElement | null, key: string) =>
+    button?.dataset.reviewDecision === key ? button : null;
   const drafts = audit?.findings.filter(isDraftFinding) ?? [];
   const draftPages = [...new Set(drafts.flatMap((finding) => finding.pageId ?? []))];
   const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
+  const signKey = nextRole ? decisionKey(nextRole) : "";
   const verified = signOrder.filter((role) => signatures.some((item) => item.role === role && item.sha256 === revision.file.sha256));
   const needsConfirmation = isLatest && gate?.gate === "needsConfirmation";
   return (
     <WorkbenchSection title="人工签审" meta={`已核验 ${verified.length} / ${signOrder.length} 个角色`}>
       {isLatest && nextRole && <div className="mb-3 flex min-w-0 flex-col items-start gap-2 rounded-md border bg-muted/30 px-3 py-2.5">
         <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
-          <Button type="button" size="sm" variant="outline" disabled={gate?.gate !== "ready" || drafts.length > 0 || !onSign}
-            onClick={() => onSign?.(revision.number, nextRole)}>
+          <Button ref={signButton} data-review-decision={signKey} type="button" size="sm" variant="outline"
+            disabled={gate?.gate !== "ready" || drafts.length > 0 || !onSign}
+            onClick={() => onSign?.(revision.number, nextRole, () => currentButton(signButton.current, signKey))}>
             <PenLine data-icon="inline-start" />签署 · {signRoleLabels[nextRole]}
           </Button>
           {drafts.length > 0 ? <p className="text-xs text-warning">有草稿，确认后才能署名</p>
@@ -263,7 +273,8 @@ function SigningLedger({
             ))}
           </ul>
         ) : needsConfirmation && onConfirm ? (
-          <Button size="sm" className="self-start" onClick={() => onConfirm(revision)}>
+          <Button ref={confirmButton} data-review-decision={confirmKey} size="sm" className="self-start"
+            onClick={() => onConfirm(revision, () => currentButton(confirmButton.current, confirmKey))}>
             <ClipboardCheck data-icon="inline-start" />确认改动
           </Button>
         ) : <p className={muted}>未确认</p>}
@@ -292,7 +303,7 @@ function SigningLedger({
 export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments, updateActions }: {
   revision: Revision; diff?: FileDiff; changesRef?: Ref<HTMLDivElement>; audit?: AuditResult; gate?: RevisionGate; pages: Page[];
   signatures: Signature[]; confirmations: Confirmation[]; isLatest: boolean; onSign?: SignHandler;
-  onConfirm?: (revision: Revision) => void; projectId?: string; comments: Comment[]; updateActions?: ReactNode;
+  onConfirm?: ConfirmHandler; projectId?: string; comments: Comment[]; updateActions?: ReactNode;
 }) {
   const showEvidenceFirst = audit?.verdict !== "blocked" && gate?.gate === "needsConfirmation"
     && !!diff?.changes.some(isWorkbookChange);
