@@ -20,7 +20,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use sample::{ROUTE, assembly, bom_xlsx, form};
+use sample::{ROUTE, assembly, bom_xlsx, bom_xlsx_with_drawing, form};
 use serde_json::{Value, json};
 use sop_model::{
     Actor, ChatMode, CommentTarget, CompanyLibrary, EventBody, FieldRef, LayoutDraft,
@@ -29,7 +29,7 @@ use sop_model::{
     TurnOutcome, UserMessage,
 };
 use sop_server::{AppState, DirAssets, SeatRole, TOKEN_HEADER, router};
-use sop_store::{ConversationUpdate, DraftCell, Store, StoreError};
+use sop_store::{ConversationUpdate, DraftCell, Store, StoreError, sha256_hex};
 use sop_writer::{BookSheetInput, DirMedia, write_book};
 use support::{layout, page, template, tools};
 use tempfile::TempDir;
@@ -136,6 +136,116 @@ async fn open_and_import(app: &Router, folder: &Path) -> Result<(String, Value),
         state = send(app, get(&uri)?).await?.json()?;
     }
     Ok((id, state))
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render() -> TestResult {
+    let solidcraft =
+        PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
+    let step = fs::read(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
+    assert_eq!(
+        sha256_hex(&step),
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let (dir, store) = seeded()?;
+    let root = store.root().to_owned();
+    let folder = dir.path().join("公开样件");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    fs::write(
+        folder.join("bom.xlsx"),
+        bom_xlsx_with_drawing(Some("cylinder_twice"))?,
+    )?;
+    fs::write(folder.join("公开样件.step"), step)?;
+    let importer = router(store, None, Some(solidcraft.clone()))?;
+    let (pid, imported) = open_and_import(&importer, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    drop(importer);
+    let observer = Store::open(&root)?;
+    let page_id = observer
+        .pages(&pid)?
+        .into_iter()
+        .find(|p| p.header.operation_code == "A01")
+        .ok_or("缺少装配工序")?
+        .id;
+    let occurrence = "2/5";
+    assert!(
+        observer.ingest_record(&pid)?.matches.lines[0]
+            .candidates
+            .iter()
+            .any(|c| c.occurrence_id == occurrence)
+    );
+    let uri = format!("/api/projects/{pid}/pages/{page_id}/views");
+    let order = json!({"purpose": "localAssembly", "slot": 0, "side": "front", "intent": "看清指定装配位置", "focus": [{"occurrence": occurrence}]});
+
+    // 安装迁移后旧配置指向不存在的可执行文件；应用从真实 HTTP 出图入口调用操作系统。
+    let old_exe = dir
+        .path()
+        .join("previous-installation")
+        .join("solidcraft-cli.exe");
+    let unavailable = router(Store::open(&root)?, None, Some(old_exe.clone()))?;
+    let failed = wait_for_render(&unavailable, &uri, &order).await?;
+    assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+    let reason = failed["state"]["reason"]
+        .as_str()
+        .ok_or("缺少出图失败原因")?;
+    assert!(
+        !reason.contains("previous-installation"),
+        "不要回显旧安装目录：{reason}"
+    );
+    assert!(
+        reason.contains("找不到") && reason.contains("安装") && reason.contains("重试"),
+        "{reason}"
+    );
+    assert!(observer.page(&pid, &page_id)?.panels.is_empty());
+    drop(unavailable);
+
+    // 选择了安装目录而不是可执行文件时，要说明应改选文件，而不是叫用户改权限。
+    let installation = dir.path().join("directory-instead-of-engine");
+    fs::create_dir(&installation)?;
+    let misconfigured = router(Store::open(&root)?, None, Some(installation))?;
+    let failed = wait_for_render(&misconfigured, &uri, &order).await?;
+    assert_eq!(failed["state"]["kind"], "failed", "{failed}");
+    let reason = failed["state"]["reason"]
+        .as_str()
+        .ok_or("缺少路径类型的出图失败原因")?;
+    assert!(
+        reason.contains("请选择 CLI 可执行文件") && reason.contains("重试"),
+        "{reason}"
+    );
+    assert!(!reason.contains("directory-instead-of-engine"));
+    assert!(observer.page(&pid, &page_id)?.panels.is_empty());
+    drop(misconfigured);
+
+    // 修正为已安装版本，显式发起同一请求，无需重导公开工程。
+    let recovered = router(Store::open(&root)?, None, Some(solidcraft))?;
+    let job = wait_for_render(&recovered, &uri, &order).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let pan = observer.page(&pid, &page_id)?.panels;
+    assert_eq!(pan.len(), 1);
+    assert!(
+        fs::read(observer.project_file(&pid, &pan[0].image)?)?.starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+    Ok(())
+}
+
+async fn wait_for_render(app: &Router, url: &str, order: &Value) -> Result<Value, Box<dyn Error>> {
+    let queued = send(app, post_json(url, order)?).await?;
+    assert_eq!(queued.status, StatusCode::ACCEPTED);
+    let job = queued.json()?;
+    let id = job["id"].as_str().ok_or("缺少作业编号")?;
+    let url = format!("/api/renders/{id}");
+    for _ in 0..500 {
+        let reply = send(app, get(&url)?).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        let job = reply.json()?;
+        if job["state"]["kind"] != "running" {
+            return Ok(job);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("没有等到出图作业结束".into())
 }
 
 struct Reply {

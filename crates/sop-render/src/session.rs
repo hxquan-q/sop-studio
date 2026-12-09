@@ -1,6 +1,6 @@
 //! SolidCraft MCP 子进程：按行收发 JSON-RPC，超时或断流后整个会话作废。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -43,9 +43,7 @@ impl Session {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RenderError::Spawn(format!("{}：{e}", exe.display())))?;
+        let mut child = cmd.spawn().map_err(|e| spawn_failure(exe, e.kind()))?;
         let (Some(stdin), Some(stdout), Some(mut stderr_pipe)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -261,6 +259,22 @@ impl Session {
     }
 }
 
+fn spawn_failure(exe: &Path, kind: ErrorKind) -> RenderError {
+    // 裸命令名交给系统搜索，不能把工作目录里恰好同名的目录当成它。
+    let explicit_path = exe.has_root() || exe.parent().is_some_and(|p| !p.as_os_str().is_empty());
+    let message = if kind == ErrorKind::IsADirectory || (explicit_path && exe.is_dir()) {
+        "出图引擎配置指向目录，请选择 CLI 可执行文件后重试"
+    } else {
+        match kind {
+            ErrorKind::NotFound => "找不到可运行的出图引擎，请修复安装或更新 CLI 配置后重试",
+            ErrorKind::PermissionDenied => "没有权限运行出图引擎，请检查执行权限后重试",
+            _ => "出图引擎未能运行，请检查安装是否完整并与当前系统匹配后重试",
+        }
+    };
+    // 作业状态会返回给界面与 Agent，不返回系统错误中的本机安装位置。
+    RenderError::Spawn(message.into())
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -275,4 +289,57 @@ fn brief(value: &Value) -> String {
         other => other.to_string(),
     };
     text.chars().take(600).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_configuration_points_to_the_cli_executable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let configured = dir.path().join("directory-instead-of-engine");
+        std::fs::create_dir(&configured)?;
+        let error = Session::spawn(&configured, &[])
+            .err()
+            .ok_or("a directory is not a CAD executable")?;
+        let reason = error.to_string();
+        assert!(
+            reason.contains("请选择 CLI 可执行文件") && reason.contains("重试"),
+            "{reason}"
+        );
+        assert!(!reason.contains("directory-instead-of-engine"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_file_still_points_to_permissions() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let configured = dir.path().join("non-executable-engine");
+        std::fs::File::create(&configured)?;
+        let error = Session::spawn(&configured, &[])
+            .err()
+            .ok_or("the ordinary fixture file is not executable")?;
+        let reason = error.to_string();
+        assert!(reason.contains("检查执行权限"), "{reason}");
+        assert!(!reason.contains("non-executable-engine"));
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_diagnostics_choose_recovery_from_os_error_kind() {
+        for (kind, action) in [
+            (ErrorKind::NotFound, "修复安装或更新 CLI 配置"),
+            (ErrorKind::PermissionDenied, "检查执行权限"),
+            (ErrorKind::Other, "与当前系统匹配"),
+        ] {
+            let reason = spawn_failure(Path::new("solidcraft-cli"), kind).to_string();
+            assert!(
+                reason.contains(action) && reason.contains("重试"),
+                "{reason}"
+            );
+        }
+    }
 }
