@@ -169,7 +169,7 @@ it("用途冲突从状态直接进入待处理文件，扫描不全时不伪造�
     ] satisfies Pick<FolderState["files"][number], "path" | "recognized">[]).map((item) => ({ ...item, size: 4, modified: date })),
   };
   const folder: FolderView = { state, busy: false, scanning: false, error: "", actionError: "",
-    assign, reload, importNow,
+    assign, reload, importNow, omitReference: vi.fn(async () => {}),
     intake: { files: [], pending: false, error: "", placed: 0, add: vi.fn(), remove: vi.fn(), submit: vi.fn() },
   };
   const workbench = (view: FolderView) => (

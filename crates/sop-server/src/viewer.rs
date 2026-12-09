@@ -317,13 +317,14 @@ pub(crate) async fn pick(
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
 }
 
+#[cfg(all(test, windows))]
+#[path = "../../sop-writer/tests/support/mod.rs"]
+#[allow(dead_code, reason = "共用辅助里这里只用到版式")]
+mod test_support;
+
 /// 用假的 SolidCraft 走一遍：版本查询走 `--version`，会话是只认这几个调用的 PowerShell 脚本。
 #[cfg(all(test, windows))]
 mod tests {
-    #[path = "../../../../sop-writer/tests/support/mod.rs"]
-    #[allow(dead_code, reason = "共用辅助里这里只用到版式")]
-    mod support;
-
     use std::error::Error;
     use std::time::Duration;
 
@@ -335,7 +336,7 @@ mod tests {
     use sop_store::{SourceFile, Store};
     use tower::ServiceExt;
 
-    use super::*;
+    use super::{test_support as support, *};
 
     type TestResult = Result<(), Box<dyn Error>>;
 

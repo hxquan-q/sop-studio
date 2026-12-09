@@ -78,7 +78,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop-tauri/src-tauri
+          workspaces: |
+            .
+            apps/desktop-tauri/src-tauri
+
+      # Linux 不会编译这个 Windows-only 用例。先验本机服务，再构建外壳所需的前端。
+      - name: Windows viewer test
+        run: cargo test --locked -p sop-server --lib viewer::tests::export_then_pick_on_shared_session -- --exact
 
       - run: pnpm --filter @sop-studio/web build
 
@@ -93,3 +99,7 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml --locked -- -D warnings
+
+      # Clippy 不会链接桌面二进制；在原生 Windows runner 上验证实际链接。
+      - name: Build desktop executable
+        run: cargo build --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml --locked

@@ -25,6 +25,7 @@ tempfile.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
+png.workspace = true
 reqwest.workspace = true
 sop-agent = { workspace = true, features = ["fake"] }
 tokio = { workspace = true, features = ["macros", "time"] }

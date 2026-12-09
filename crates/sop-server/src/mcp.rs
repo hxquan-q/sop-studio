@@ -2906,6 +2906,10 @@ mod tests {
 
             findings: Vec::new(),
 
+            bom_source: None,
+
+            reference_assessment: None,
+
             matches: MatchReport {
                 lines: vec![first, competing],
 

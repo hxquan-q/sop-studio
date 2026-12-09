@@ -33,7 +33,7 @@ export type WorkbenchProject = {
   currentProjectId?: string;
   folder?: FolderState;
   folderStatusUnknown?: boolean;
-  onSelectProject?: (projectId: string) => void;
+  onSelectProject?: (projectId: string, enterCanvas: boolean) => void;
   onProjectSwitcherMount?: ProjectSwitcherMounted;
   onOpenFolder: () => void;
   onEditProject?: (invoker: HTMLButtonElement) => void;
@@ -214,7 +214,7 @@ export function WorkbenchShell({ project, chat, children }: {
         mode={mode} compact={compact} pinned={pinned} setMode={chooseMode} onBack={backToWorkspace}
         onOperation={onOperation} onRevision={onRevision} onSelectProject={(id) => {
           revealWorkspace();
-          chat.onSelectProject?.(id);
+          chat.onSelectProject?.(id, !showCanvas);
         }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
       <div className="flex min-h-0 min-w-0 flex-1">
         <ProjectSidebar navButton={navButton} project={activeProject} folder={chat.folder} folderStatusUnknown={chat.folderStatusUnknown}

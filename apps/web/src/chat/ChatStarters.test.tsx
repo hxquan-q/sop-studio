@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { FolderState } from "../model/FolderState";
@@ -139,7 +139,8 @@ it("没有所属项目导航能力时只标识归属，不画一个无效按钮"
 it("未列出该对话的归属项目时不提供打不开的入口", async () => {
   const owner = vi.fn();
   renderForeignEmpty(owner, false);
-  expect(await screen.findByText("归属项目暂不可用")).toBeVisible();
+  expect(await screen.findByText("归属项目暂不可用", { selector: '[data-slot="empty-description"]' })).toBeVisible();
+  expect(within(screen.getByRole("banner")).getByText("归属项目暂不可用")).toBeVisible();
   expect(screen.queryByRole("button", { name: "打开所属项目" })).not.toBeInTheDocument();
   expect(owner).not.toHaveBeenCalled();
 });
@@ -147,7 +148,7 @@ it("未列出该对话的归属项目时不提供打不开的入口", async () =
 it("未发送的新对话与已保存的空对话有不同标题，保留明确的项目和首个动作", async () => {
   const { fetch } = renderChat();
   expect(await screen.findByRole("heading", { name: "开始新对话" })).toBeVisible();
-  expect(screen.getByText(ws.project.name)).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "对话起点" })).getByText(ws.project.name)).toBeVisible();
   expect(screen.getByRole("button", { name: "查看受控原件" })).toHaveAttribute("data-variant", "default");
   expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
 

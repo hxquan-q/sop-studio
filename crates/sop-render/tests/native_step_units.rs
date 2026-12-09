@@ -23,6 +23,8 @@ fn order(slot: u8, occurrence: &str) -> ViewRequest {
         view_id: format!("Panel_A01_{slot}"),
         callout_prefix: format!("Callout_A01_{slot}_"),
         purpose: ViewPurpose::LocalAssembly,
+        style: None,
+        direction: None,
         focus: vec![FocusTarget {
             occurrence: occurrence.into(),
             label: None,
@@ -37,6 +39,8 @@ fn order(slot: u8, occurrence: &str) -> ViewRequest {
             cx: 2_286_000,
             cy: 1_524_000,
         },
+        explode: None,
+        section: None,
     }
 }
 

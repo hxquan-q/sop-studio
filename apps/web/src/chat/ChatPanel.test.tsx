@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ChatEvent } from "../model/ChatEvent";
+import { discardAttachmentDraft } from "./attachmentDraft";
 import { ChatPanel } from "./ChatPanel";
 
 const model = { providerId: "p", model: "m" };
@@ -40,6 +41,7 @@ function emit(body: ChatEvent["body"], turnId = "c1-t1") {
 
 afterEach(() => {
   cleanup();
+  discardAttachmentDraft("c1");
   vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
@@ -73,7 +75,7 @@ it("对话面板重建后，这段对话没发出的文字还在；换到别的�
   expect(await screen.findByRole("combobox", { name: "消息" })).toHaveValue("");
 });
 
-it("重试出错的那一轮不会清掉输入框里还没发的内容", async () => {
+it("尝试取回旧失败轮次时不会覆盖输入框里还没发的内容", async () => {
   localStorage.setItem("sop-studio.conversation", "c1");
   vi.stubGlobal("EventSource", FakeSource);
   const fetch = vi.fn(async (url: string) => {
@@ -97,8 +99,9 @@ it("重试出错的那一轮不会清掉输入框里还没发的内容", async (
   emit({ kind: "error", message: "连不上" });
   emit({ kind: "turnFinished", outcome: { kind: "failed", message: "连不上" }, pages: [], cells: 0 });
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
-  fireEvent.click(await screen.findByRole("button", { name: "重试" }));
-  await vi.waitFor(() => expect(fetch.mock.calls.some(([url]) => url === "/api/conversations/c1/messages")).toBe(true));
+  fireEvent.click(await screen.findByRole("button", { name: "编辑原请求" }));
+  expect(screen.getByText(/保留现有内容/)).toBeVisible();
+  expect(fetch.mock.calls.some(([url]) => url === "/api/conversations/c1/messages")).toBe(false);
   await act(() => new Promise((done) => setTimeout(done, 0)));
 
   first.unmount();
@@ -129,33 +132,34 @@ it("停止发出后到这一轮结束前显示正在停止，不能再停；停�
   );
   emit({ kind: "turnStarted", message: { text: "改 A05", mentions: [], attachments: [] }, mode: "dispatch", model });
 
-  fireEvent.click(await screen.findByRole("button", { name: "停止" }));
-  expect(screen.getByRole("button", { name: "正在停止" })).toHaveAttribute("aria-disabled", "true");
-  expect(await screen.findByText("停不下来")).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "停止本轮" }));
+  expect(screen.getByRole("button", { name: "停止本轮" })).toHaveAttribute("aria-disabled", "true");
+  expect(await screen.findByText(/未收到停止请求确认/)).toBeInTheDocument();
 
-  fireEvent.click(await screen.findByRole("button", { name: "停止" }));
-  const stopping = await screen.findByRole("button", { name: "正在停止" });
+  fireEvent.click(await screen.findByRole("button", { name: "停止本轮" }));
+  const stopping = await screen.findByRole("button", { name: "停止本轮" });
   fireEvent.click(stopping);
   fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "Escape" });
   expect(stopCalls()).toBe(2);
-  expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+  expect(stopping).toHaveAttribute("aria-disabled", "true");
 
   emit({ kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 });
-  expect(await screen.findByRole("button", { name: "发送" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "正在停止" })).toBeNull();
+  await vi.waitFor(() => expect(screen.queryByRole("button", { name: "停止本轮" })).toBeNull());
 });
 
-it("旧轮重试不会清未发送的文字或附件；实际发送该草稿后才清", async () => {
+it("编辑旧轮请求不会清未发送的文字或附件；实际发送该草稿后才清", async () => {
   localStorage.setItem("sop-studio.conversation", "c1");
   vi.stubGlobal("EventSource", FakeSource);
   const oldMessage = { text: "上一轮的请求", mentions: [], attachments: [] };
   const attachment = { id: "synthetic-receipt", name: "合成待发送.csv", mediaType: "text/csv", bytes: 5 };
+  const localFile = new File(["a,b,c"], attachment.name, { type: attachment.mediaType });
   const unsent = "没发送的本轮输入";
   const key = "sop-studio.draft:c1";
-  sessionStorage.setItem(key, JSON.stringify({ text: unsent, mentions: [], attachments: [attachment] }));
+  sessionStorage.setItem(key, JSON.stringify({ text: unsent }));
   const fetch = vi.fn(async (url: string, _options?: RequestInit) => {
     if (url === "/api/conversations") return Response.json([]);
     if (url === "/api/conversations/c1") return Response.json({ conversation, turns: [], tasks: [] });
+    if (url === "/api/conversations/c1/attachments") return Response.json(attachment);
     if (url === "/api/conversations/c1/messages") return Response.json({ id: "message" });
     return new Response("", { status: 404 });
   });
@@ -174,17 +178,21 @@ it("旧轮重试不会清未发送的文字或附件；实际发送该草稿后�
   emit({ kind: "turnStarted", message: oldMessage, mode: "dispatch", model });
   emit({ kind: "error", message: "合成轮次失败" });
   emit({ kind: "turnFinished", outcome: { kind: "failed", message: "合成轮次失败" }, pages: [], cells: 0 });
-  const retry = await screen.findByRole("button", { name: "重试" });
-  await act(async () => { fireEvent.click(retry); });
-  expect(posted()).toEqual([oldMessage]);
+  const restore = await screen.findByRole("button", { name: "编辑原请求" });
+  fireEvent.change(first.container.querySelector('input[type="file"]')!, { target: { files: [localFile] } });
+  expect(screen.getByRole("button", { name: `移除 ${attachment.name}` })).toBeVisible();
+  fireEvent.click(restore);
+  expect(screen.getByText(/保留现有内容/)).toBeVisible();
+  expect(posted()).toEqual([]);
 
   first.unmount();
   const second = render(panel());
   const input = await screen.findByRole("combobox", { name: "消息" });
   expect(input).toHaveValue(unsent);
   expect(screen.getByRole("button", { name: `移除 ${attachment.name}` })).toBeVisible();
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-disabled", "false"));
   await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
-  expect(posted()).toEqual([oldMessage, { text: unsent, mentions: [], attachments: [attachment] }]);
+  expect(posted()).toEqual([{ text: unsent, mentions: [], attachments: [attachment] }]);
   expect(input).toHaveValue("");
   expect(sessionStorage.getItem(key)).toBeNull();
 
@@ -223,7 +231,7 @@ function historyFixture(foreign = false) {
       <SidebarProvider>
         <ChatPanel settings={{ status: "ready", settings: chatSettings }}
           projectNames={new Map([["p1", "工艺甲"], ["p2", "工艺乙"]])}
-          canvasOpen={false} onToggleCanvas={() => {}} />
+          visible onNavigate={() => {}} />
       </SidebarProvider>
     </TooltipProvider>,
   );
@@ -232,31 +240,31 @@ function historyFixture(foreign = false) {
 
 it("删除当前会话接受实际 204 无响应体，移除记录并打开空白对话", async () => {
   const { first, fetch, finish } = historyFixture();
-  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: first.title, level: 2 })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
   fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
   expect(fetch).toHaveBeenCalledWith("/api/conversations/c1", expect.objectContaining({ method: "DELETE" }));
 
   await act(async () => { finish(204); });
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "新对话", level: 1 })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Agent", level: 2 })).toBeVisible();
   expect(screen.queryByRole("button", { name: `删除对话 ${first.title}` })).not.toBeInTheDocument();
   expect(localStorage.getItem("sop-studio.conversation")).toBeNull();
 });
 
 it.each([false, true])("迟到的 204 不会重置后来打开的对话（跨工程：%s）", async (foreign) => {
   const { draft, first, second, finish } = historyFixture(foreign);
-  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: first.title, level: 2 })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
   fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
   if (foreign) expect(screen.getByRole("heading", { name: "工艺乙", level: 3 })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${second.title}`) }));
-  expect(await screen.findByRole("heading", { name: second.title, level: 1 })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: second.title, level: 2 })).toBeVisible();
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue(draft);
 
   await act(async () => { finish(204); });
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: second.title, level: 1 })).toBeVisible();
+  expect(screen.getByRole("heading", { name: second.title, level: 2 })).toBeVisible();
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue(draft);
   expect(localStorage.getItem("sop-studio.conversation")).toBe(second.id);
   fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
@@ -266,13 +274,13 @@ it.each([false, true])("迟到的 204 不会重置后来打开的对话（跨工
 
 it("409 保留当前对话和记录，并显示具体的待确认原因", async () => {
   const { first, finish } = historyFixture();
-  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: first.title, level: 2 })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
   fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
 
   await act(async () => { finish(409); });
   expect(screen.getByRole("alert")).toHaveTextContent("有未处理的待确认草稿");
-  expect(screen.getByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  expect(screen.getByRole("heading", { name: first.title, level: 2 })).toBeVisible();
   expect(screen.getByRole("button", { name: `删除对话 ${first.title}` })).toBeInTheDocument();
   expect(localStorage.getItem("sop-studio.conversation")).toBe(first.id);
 });
@@ -289,12 +297,12 @@ it("已有历史等待事件补发时不假装空对话，断线重试保留草�
   }));
   render(
     <TooltipProvider><SidebarProvider>
-      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-        onToggleCanvas={() => {}} />
+      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+        onNavigate={() => {}} />
     </SidebarProvider></TooltipProvider>,
   );
   expect(await screen.findByRole("heading", { name: prior.title })).toBeVisible();
-  expect(screen.queryByRole("heading", { name: "SOP Studio" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "开始新对话" })).not.toBeInTheDocument();
   expect(screen.getByRole("status", { name: "读取对话记录" })).toBeVisible();
   const draft = screen.getByRole("combobox", { name: "消息" });
   fireEvent.change(draft, { target: { value: "继续写工序草稿" } });
@@ -312,7 +320,7 @@ it("已有历史等待事件补发时不假装空对话，断线重试保留草�
   expect(draft).toHaveValue("继续写工序草稿");
 
   fireEvent.keyDown(window, { key: "n", ctrlKey: true });
-  expect(await screen.findByRole("heading", { name: "SOP Studio" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "开始新对话" })).toBeVisible();
 });
 
 it("迟到的旧停止错误不会解锁新一轮，草稿中可重试真正没送达的停止", async () => {
@@ -327,12 +335,12 @@ it("迟到的旧停止错误不会解锁新一轮，草稿中可重试真正没�
   }));
   render(
     <TooltipProvider><SidebarProvider>
-      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-        onToggleCanvas={() => {}} />
+      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+        onNavigate={() => {}} />
     </SidebarProvider></TooltipProvider>,
   );
   emit({ kind: "turnStarted", message: { text: "旧轮次", mentions: [], attachments: [] }, mode: "dispatch", model });
-  fireEvent.click(await screen.findByRole("button", { name: /^停止$/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "停止本轮" }));
   expect(stops).toHaveLength(1);
   emit({ kind: "reply", text: "旧轮的合法末尾结果" });
   emit({ kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 });
@@ -340,25 +348,25 @@ it("迟到的旧停止错误不会解锁新一轮，草稿中可重试真正没�
   expect(screen.queryByText(/已停止/)).not.toBeInTheDocument();
 
   emit({ kind: "turnStarted", message: { text: "新轮次", mentions: [], attachments: [] }, mode: "dispatch", model }, "c1-t2");
-  fireEvent.click(await screen.findByRole("button", { name: /^停止$/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "停止本轮" }));
   expect(stops).toHaveLength(2);
   await act(async () => { stops[0]!(Response.json({ error: "旧轮已结束" }, { status: 409 })); });
   expect(screen.queryByText("旧轮已结束")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "正在停止" })).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("button", { name: "停止本轮" })).toHaveAttribute("aria-disabled", "true");
 
   const input = screen.getByRole("combobox", { name: "消息" });
   fireEvent.change(input, { target: { value: "保留正在写的内容" } });
   await act(async () => { stops[1]!(Response.json({ error: "新轮停止未送达" }, { status: 503 })); });
-  expect(await screen.findByText("新轮停止未送达")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: /^停止$/ }));
+  expect(await screen.findByText(/未收到停止请求确认/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "再尝试停止" }));
   expect(stops).toHaveLength(3);
   await act(async () => { stops[2]!(Response.json(null)); });
-  expect(screen.getByRole("button", { name: "正在停止" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "停止本轮" })).toHaveAttribute("aria-disabled", "true");
   expect(screen.queryByText(/已停止/)).not.toBeInTheDocument();
 
   emit({ kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 }, "c1-t2");
   expect(await screen.findByText(/已停止/)).toBeVisible();
-  expect(screen.queryByRole("button", { name: "正在停止" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "停止本轮" })).not.toBeInTheDocument();
   expect(input).toHaveValue("保留正在写的内容");
   expect(screen.getByText("旧轮的合法末尾结果")).toBeVisible();
 });

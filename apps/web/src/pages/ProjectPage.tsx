@@ -1,5 +1,5 @@
 import { ArrowRight, EyeOff, FolderOpen, Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState, type Ref } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -61,7 +61,7 @@ function StateOverview({
     <ToggleGroup type="single" aria-label="按工序状态筛选" size="sm" spacing={1}
       value={filter ?? "all"} onValueChange={(value) => onFilter(value && value !== "all" ? value as StateKind : null)}
       className="w-full flex-wrap justify-start">
-      <ToggleGroupItem value="all">全部 <span className="text-muted-foreground">{project.route.length}</span></ToggleGroupItem>
+      <ToggleGroupItem ref={allRef} value="all">全部 <span className="text-muted-foreground">{project.route.length}</span></ToggleGroupItem>
       {groups.map(({ kind, count }) => {
         const Icon = stateIcons[kind];
         return <ToggleGroupItem key={kind} value={kind}>
@@ -123,6 +123,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState("route");
+  const allFilter = useRef<HTMLButtonElement>(null);
   const selectedState = project.route.some(({ state }) => state.kind === filter) ? filter : null;
   const needle = query.trim().toLocaleLowerCase();
   const rows = project.route.filter((op) => (!selectedState || op.state.kind === selectedState) &&
@@ -165,7 +166,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
         <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
           {activeRoute ? <>
           <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
-            <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} /></div>
+            <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} allRef={allFilter} /></div>
             <InputGroup className="mx-1 my-0.5 w-full @min-[40rem]/canvas:w-52">
               <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
               <InputGroupInput aria-label="查找工序号或名称" placeholder="查找工序号或名称" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -221,7 +222,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
             </TableBody>
           </Table>
           {rows.length === 0 && <WorkbenchState kind="empty" title="没有匹配的工序" actions={<Button size="sm" variant="outline"
-            onClick={() => { setQuery(""); setFilter(null); }}>清除筛选</Button>} />}
+            onClick={() => { setQuery(""); setFilter(null); allFilter.current?.focus(); }}>清除筛选</Button>} />}
           </> : (
             <WorkbenchState kind="empty" title="暂无工序"
               description="导入工艺路线后，工序会在这里显示。" />
@@ -263,9 +264,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           )}
         </TabsContent>
         <TabsContent value="views">
-          {project.views.length === 0 ? (
-            <OverviewEmpty icon={Images} label="还没有视图" />
-          ) : <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />}
+          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
         </TabsContent>
       </Tabs>
     </div>

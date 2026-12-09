@@ -48,12 +48,15 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
       <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60" onCloseAutoFocus={(event) => {
         if (!handingOffFocus.current) return;
         handingOffFocus.current = false;
-        // The modal is taking focus; do not let the closing menu move it back outside the modal.
+        // 焦点交给目标工程或弹窗，关闭旧菜单时不拉回旧按钮。
         event.preventDefault();
       }}>
         <DropdownMenuLabel>项目</DropdownMenuLabel>
         <DropdownMenuGroup>
-          {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => onSelect(item.id)}>
+          {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => {
+            if (item.id !== project.id) handingOffFocus.current = true;
+            onSelect(item.id);
+          }}>
             <FolderKanban />
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
             {item.id === project.id && <Check aria-label="当前项目" />}

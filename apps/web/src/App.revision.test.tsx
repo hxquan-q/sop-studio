@@ -65,13 +65,14 @@ function fixture(start = 2) {
 
 async function showRevision(number: number, current: boolean) {
   await act(async () => { window.location.hash = `#/review/${number}`; });
-  await screen.findByText(current ? `当前修订 R${number}` : `历史修订 R${number} · 只读`);
+  const workbook = await screen.findByRole("region", { name: `当前修订 R${number}` });
+  expect(within(workbook).getByText(current ? "最新修订" : "历史修订 · 只读")).toBeInTheDocument();
 }
 
 it.each(["generate", "return"] as const)("在旧修订检查时，迟到的 %s 回包只更新清单，不劫持归档下载", async (action) => {
   const { complete, writes } = fixture();
-  await screen.findByText("当前修订 R2");
-  if (action === "generate") fireEvent.click(screen.getByRole("button", { name: "生成 SOP" }));
+  await screen.findByRole("region", { name: "当前修订 R2" });
+  if (action === "generate") fireEvent.click(screen.getByRole("button", { name: "重新生成 SOP" }));
   else {
     fireEvent.change(screen.getByLabelText("回传工作簿"), {
       target: { files: [new File(["synthetic fixture"], "synthetic.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })] },
@@ -79,19 +80,24 @@ it.each(["generate", "return"] as const)("在旧修订检查时，迟到的 %s �
   }
   await showRevision(1, false);
   await act(async () => { complete(); });
-  expect(await screen.findByRole("link", { name: "修订 R3" })).toHaveAttribute("href", "#/review/3");
   expect(window.location.hash).toBe("#/review/1");
-  expect(screen.getByRole("link", { name: "下载修订 R1 XLSX" })).toHaveAttribute("href", "/api/projects/demo/revisions/1/file");
+  const workbook = screen.getByRole("region", { name: "当前修订 R1" });
+  expect(within(workbook).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/demo/revisions/1/file");
   expect(screen.queryByRole("button", { name: /^签署/ })).not.toBeInTheDocument();
+  fireEvent.keyDown(within(workbook).getByRole("button", { name: "修订历史" }), { key: "Enter" });
+  expect(await screen.findByRole("menuitem", { name: "查看修订 R3" })).toHaveAttribute("href", "#/review/3");
   expect(writes()).toHaveLength(1);
 });
 
-it("生成期间没有切换时仍打开新修订、并保留其草稿签审门禁", async () => {
+it.each(["generate", "return"] as const)("%s 期间没有切换时仍打开新修订、并保留其草稿签审门禁", async (action) => {
   const { complete, writes } = fixture();
-  await screen.findByText("当前修订 R2");
-  fireEvent.click(screen.getByRole("button", { name: "生成 SOP" }));
+  await screen.findByRole("region", { name: "当前修订 R2" });
+  if (action === "generate") fireEvent.click(screen.getByRole("button", { name: "重新生成 SOP" }));
+  else fireEvent.change(screen.getByLabelText("回传工作簿"), {
+    target: { files: [new File(["synthetic fixture"], "synthetic.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })] },
+  });
   await act(async () => { complete(); });
-  expect(await screen.findByText("当前修订 R3")).toBeInTheDocument();
+  expect(await screen.findByRole("region", { name: "当前修订 R3" })).toBeInTheDocument();
   expect(window.location.hash).toBe("#/review/3");
   expect(screen.getByRole("button", { name: /^签署/ })).toBeDisabled();
   expect(writes()).toHaveLength(1);
@@ -99,7 +105,7 @@ it("生成期间没有切换时仍打开新修订、并保留其草稿签审门�
 
 it("当前修订的未提交签署弹框随导航离开，返回时不复活", async () => {
   const { writes } = fixture(1);
-  await screen.findByText("历史修订 R1 · 只读");
+  await screen.findByText("历史修订 · 只读");
   await showRevision(2, true);
   fireEvent.click(screen.getByRole("button", { name: /^签署/ }));
   expect(await screen.findByRole("dialog", { name: /修订 2/ })).toBeInTheDocument();

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { DraftActions } from "./DraftActions";
 
 const props = {
-  projectId: "demo", pageId: "page-next", operationCode: "A05", sheetName: "合成工序续页",
+  projectId: "demo", pageId: "page-next", operationCode: "A05", sheetName: "合成工序续页", count: 1,
   compare: false, setCompare: vi.fn(),
 };
 const endpoint = "/api/projects/demo/pages/page-next/drafts/revert";
@@ -69,7 +69,13 @@ it("确认草稿继续沿用原有项目、页和署名", async () => {
   const done = vi.fn();
   vi.stubGlobal("fetch", fetch);
   render(<DraftActions {...props} done={done} />);
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "确认草稿" })); });
+  fireEvent.click(screen.getByRole("button", { name: "确认草稿" }));
+  expect(fetch).not.toHaveBeenCalled();
+  const dialog = screen.getByRole("alertdialog", { name: "确认草稿" });
+  expect(within(dialog).getByRole("textbox", { name: "确认人姓名" })).toHaveValue("合成工程师");
+  expect(dialog).toHaveAccessibleDescription("合成工序续页 · 1 项草稿");
+  await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "确认草稿" })); });
+  expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch).toHaveBeenCalledWith("/api/projects/demo/pages/page-next/drafts/confirm", expect.objectContaining({
     method: "POST", body: JSON.stringify({ by: "合成工程师" }),
   }));

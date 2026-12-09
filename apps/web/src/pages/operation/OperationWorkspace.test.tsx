@@ -129,21 +129,23 @@ it("已记住姓名也不自动撤回草稿；显式提交只作用于当前页�
   const api = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ error: "页面已更新" }, { status: 409 }))
     .mockResolvedValueOnce(Response.json([]));
   rememberEngineer("试验工程师");
-  render(<DraftActions projectId={project.id} pageId={page.id} sheetName={page.sheetName} count={1}
+  render(<DraftActions projectId={project.id} pageId={page.id} operationCode={page.header.operationCode} sheetName={page.sheetName} count={1}
     compare={false} setCompare={() => {}} done={done} />);
   const revert = screen.getByRole("button", { name: "撤回本页" });
   fireEvent.click(revert);
-  const first = screen.getByRole("alertdialog", { name: "撤回本页" });
+  const first = screen.getByRole("alertdialog", { name: "撤回本页草稿？" });
   expect(within(first).getByLabelText("撤回人姓名")).toHaveValue("试验工程师");
-  expect(first).toHaveAccessibleDescription("装配续页 · 1 项草稿");
+  expect(first).toHaveTextContent(page.header.operationCode);
+  expect(within(first).getByText("装配续页", { selector: "dd" })).toBeVisible();
+  expect(within(first).getByText("本页待确认草稿", { selector: "dd" })).toBeVisible();
   fireEvent.click(within(first).getByRole("button", { name: "取消" }));
   expect(api).not.toHaveBeenCalled();
   fireEvent.click(revert);
   const dialog = within(screen.getByRole("alertdialog"));
-  fireEvent.click(dialog.getByRole("button", { name: "撤回本页" }));
+  fireEvent.click(dialog.getByRole("button", { name: "撤回本页草稿" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent("页面已更新");
   expect(done).not.toHaveBeenCalled();
-  fireEvent.click(dialog.getByRole("button", { name: "撤回本页" }));
+  fireEvent.click(dialog.getByRole("button", { name: "撤回本页草稿" }));
   await waitFor(() => expect(done).toHaveBeenCalledOnce());
   expect(api).toHaveBeenLastCalledWith("/api/projects/sample/pages/sheet-2/drafts/revert",
     expect.objectContaining({ method: "POST", body: JSON.stringify({ by: "试验工程师" }) }));

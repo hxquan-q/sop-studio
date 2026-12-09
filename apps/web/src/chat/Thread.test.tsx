@@ -12,19 +12,24 @@ function event(seq: number, body: ChatEvent["body"]): ChatEvent {
   return { conversationId: "c1", seq, turnId: "c1-t1", actor: agent, at, body };
 }
 
+function context(state: ThreadContext["state"], overrides: Partial<ThreadContext> = {}): ThreadContext {
+  return {
+    state, feedAvailable: true, turns: [], run: async () => true, canRecover: false,
+    editPlan: () => {}, onStop: () => {}, restoreRequest: () => {}, stopping: false, onNavigate: () => {}, ...overrides,
+  };
+}
+
 it("结束的一轮里没有结果的工具调用标为未完成，不算完成", () => {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "改 A05", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
     event(2, { kind: "toolCall", callId: "a", tool: "write_page", title: "写 A05 的草稿", input: "{}" }),
     event(3, { kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 }),
   ]);
-  const ctx: ThreadContext = {
-    state, turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false, onNavigate: () => {},
-  };
+  const ctx = context(state);
   const { container } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
 
-  expect(container.querySelector("[data-state-kind]")).toHaveAttribute("data-state-kind", "interrupted");
-  expect(screen.getByText("未完成")).toBeInTheDocument();
+  expect(container.querySelector("[data-state-kind]")).toHaveAttribute("data-state-kind", "unknown");
+  expect(screen.getByText("调用无回执")).toBeInTheDocument();
 });
 
 it("模型处理只显示公开状态和时间，不提供可展开的内部内容", () => {
@@ -32,16 +37,14 @@ it("模型处理只显示公开状态和时间，不提供可展开的内部内�
     event(1, { kind: "turnStarted", message: { text: "合成请求", mentions: [], attachments: [] }, mode: "ask", model: agent.model }),
     event(2, { kind: "thought", text: "synthetic-nonpublic-marker" }),
   ];
-  const context = (more: ChatEvent[] = []): ThreadContext => ({
-    state: replay([...input, ...more]), turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
-  });
-  const { rerender, container } = render(<MessageScrollerProvider><Thread ctx={context()} /></MessageScrollerProvider>);
+  const view = (more: ChatEvent[] = []) => context(replay([...input, ...more]));
+  const { rerender, container } = render(<MessageScrollerProvider><Thread ctx={view()} /></MessageScrollerProvider>);
   expect(screen.getByRole("status")).toHaveTextContent("模型处理中");
   expect(screen.queryByRole("button", { name: /模型处理|思考/ })).not.toBeInTheDocument();
   expect(container).not.toHaveTextContent("synthetic-nonpublic-marker");
 
   const reply = { ...event(3, { kind: "reply", text: "合成公开答复" }), at: "2026-01-01T00:00:02Z" };
-  rerender(<MessageScrollerProvider><Thread ctx={context([reply])} /></MessageScrollerProvider>);
+  rerender(<MessageScrollerProvider><Thread ctx={view([reply])} /></MessageScrollerProvider>);
   expect(screen.getByText("模型处理", { exact: true })).toBeVisible();
   expect(screen.getByText("2 秒", { exact: true })).toBeVisible();
   expect(screen.getByText("合成公开答复")).toBeVisible();
@@ -69,13 +72,12 @@ it("改动卡链接区分同一工序的不同工作表，只能定位当前对�
     event(4, { kind: "turnFinished", outcome: { kind: "completed" }, pages: ["sheet-a", "sheet-b"], cells: 2 }),
   ]);
   const onOpenChangePage = vi.fn();
-  const ctx: ThreadContext = {
+  const ctx = context(state, {
     onOpenChangePage,
     ws: { projectId: "p", project, pages: [page, { ...page, id: "sheet-b", sheetName: "合成续页" }] },
-    cid: "c1", conversationProject: "p", currentPage: "sheet-b", state,
+    cid: "c1", conversationProject: "p", currentPage: "sheet-b",
     turns: [{ id: "c1-t1", conversationId: "c1", seq: 1, startedAt: at, finishedAt: at, mode: "dispatch", model: agent.model }],
-    run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
-  };
+  });
   const { rerender } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
   expect(screen.getByRole("link", { name: /合成首表/ })).toHaveAttribute("href", "#/operation/op/sheet-a");
   const exact = screen.getByRole("link", { name: /合成续页/ });
@@ -104,12 +106,13 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
     return { kind: "toolCall", callId, tool, title, input: "{}" };
   }
   function result(callId: string, revision: number, outcome: import("../model/ToolOutcome").ToolOutcome = { kind: "ok" }): ChatEvent["body"] {
-    return { kind: "toolResult", callId, outcome, output: JSON.stringify({ revision, blocking: 0, review: 0, verified: [] }), pages: [] };
+    return { kind: "toolResult", callId, outcome, output: JSON.stringify({ revision }), pages: [],
+      workbook: callId === unbound ? undefined : { projectId: "p", revision, sha256: "a".repeat(64) } };
   }
   const bodies: ChatEvent["body"][] = [
     { kind: "turnStarted", message: { text: "生成两份回执", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model },
     call(id), result(id, 2), call(second), result(second, 3),
-    call(unrelated, "generate"), result(unrelated, 4),
+    call(unrelated, "读取复审", "review"), result(unrelated, 4),
     call(foreign), result(foreign, 5),
     call(wrongSeat), result(wrongSeat, 6),
     call(csv), result(csv, 7, { kind: "blocked", reason: "合成拒绝" }),
@@ -129,26 +132,23 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
   });
   const ws: import("./labels").Workspace = { projectId: "p", pages: [],
     project: { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [], substitutions: [], book: [], route: [] } };
-  const current: ThreadContext = {
-    ws, cid: "c1", conversationProject: "p", state, turns: [{ id: "c1-t1", conversationId: "c1", seq: 1, startedAt: at,
-      finishedAt: at, mode: "dispatch", model: agent.model }],
-    revisions: [2, 3, 4, 5, 6, 7, 9, 10].map((number) => revision(number)),
-    run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
-  };
+  ws.revisions = [2, 3, 4, 5, 6, 7, 9, 10].map((number) => revision(number));
+  const current = context(state, { ws, cid: "c1", conversationProject: "p" });
   const view = (ctx: ThreadContext) => <MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>;
   const { rerender } = render(view(current));
-  expect(screen.getByRole("link", { name: "查看修订 R2 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/2");
-  expect(screen.getByRole("link", { name: "查看修订 R3 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/3");
-  expect(screen.getAllByRole("link", { name: /^查看修订/ })).toHaveLength(2);
-  expect(screen.getAllByText("历史归档", { exact: true })).toHaveLength(2);
-  rerender(view({ ...current, revisions: [revision(2), revision(3)] }));
-  expect(screen.getByText("最新归档", { exact: true })).toBeVisible();
-  rerender(view({ ...current, revisions: [revision(2), revision(3, { kind: "excelReturn", fileName: "回收.xlsx" })] }));
-  expect(screen.queryByRole("link", { name: "查看修订 R3 · 合成工程" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "查看工作簿修订 R2 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/2");
+  expect(screen.getByRole("link", { name: "查看工作簿修订 R3 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/3");
+  expect(screen.getAllByRole("link", { name: /^查看工作簿修订/ })).toHaveLength(2);
+  expect(screen.getAllByText("已归档", { exact: true })).toHaveLength(2);
+  const mismatched = revision(3, { kind: "excelReturn", fileName: "回收.xlsx" });
+  mismatched.file.sha256 = "b".repeat(64);
+  rerender(view({ ...current, ws: { ...ws, revisions: [revision(2), mismatched] } }));
+  expect(screen.queryByRole("link", { name: "查看工作簿修订 R3 · 合成工程" })).not.toBeInTheDocument();
+  expect(screen.getByText("当前项目中未匹配到此修订的文件摘要")).toBeVisible();
   rerender(view({ ...current, conversationProject: "other" }));
-  expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
-  rerender(view({ ...current, turns: [] }));
-  expect(screen.queryByRole("region", { name: "本轮工作簿" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "本轮产物" })).not.toBeInTheDocument();
+  rerender(view({ ...current, cid: "other-conversation" }));
+  expect(screen.queryByRole("link", { name: /^查看工作簿修订/ })).not.toBeInTheDocument();
 });
 
 it("单次工具调用的文字状态从真实回执变化，调用成功不把出图作业当成完成", () => {
@@ -156,29 +156,28 @@ it("单次工具调用的文字状态从真实回执变化，调用成功不把�
     event(1, { kind: "turnStarted", message: { text: "安排配图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
     event(2, { kind: "toolCall", callId: "c", tool: "render", title: "安排合成配图", input: "{}" }),
   ];
-  const ctx = (tail: ChatEvent[] = []): ThreadContext => ({
-    state: replay([...initial, ...tail]), turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
-  });
+  const ctx = (tail: ChatEvent[] = []) => context(replay([...initial, ...tail]), { cid: "c1" });
   const view = (context: ThreadContext) => <MessageScrollerProvider><Thread ctx={context} /></MessageScrollerProvider>;
   const { rerender } = render(view(ctx()));
   expect(screen.getByRole("button", { name: /安排合成配图.*调用中/ })).toBeVisible();
   rerender(view(ctx([
-    event(3, { kind: "toolResult", callId: "c", outcome: { kind: "ok" }, output: "", pages: [] }),
+    event(3, { kind: "toolResult", callId: "c", outcome: { kind: "ok" }, output: "", pages: [], renderJobId: "render-synthetic" }),
     event(4, { kind: "job", jobId: "render-synthetic", title: "合成配图作业", done: 0, total: 1, state: { kind: "running" } }),
   ])));
-  expect(screen.getByRole("button", { name: /安排合成配图.*调用成功/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /安排合成配图.*出图中/ })).toBeVisible();
   expect(screen.getByRole("progressbar", { name: "合成配图作业" })).toHaveAttribute("aria-valuenow", "0");
   expect(screen.getByRole("button", { name: "取消合成配图作业" })).toBeVisible();
 
   rerender(view(ctx([
     event(3, { kind: "toolResult", callId: "c", outcome: { kind: "blocked", reason: "仍待人工确认" }, output: "", pages: [] }),
   ])));
-  const blocked = screen.getByRole("button", { name: /安排合成配图.*已阻止/ });
-  expect(within(blocked).getByText("已阻止")).toBeVisible();
-  expect(screen.getByText("仍待人工确认")).toBeVisible();
+  const blocked = screen.getByRole("button", { name: /安排合成配图.*未获准/ });
+  expect(within(blocked).getByText("未获准")).toBeVisible();
+  expect(blocked).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(screen.queryByText("仍待人工确认")).not.toBeInTheDocument();
 });
 
-it("同名工具的按钮各自描述真实原因，展开折叠不会改变归属", () => {
+it("同名工具按钮分别关联安全说明，不暴露输入、输出或原始原因", () => {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "核对工艺清单", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
     event(2, { kind: "toolCall", callId: "left", title: "读取工艺清单", tool: "bom", input: "{}" }),
@@ -186,16 +185,17 @@ it("同名工具的按钮各自描述真实原因，展开折叠不会改变归�
     event(4, { kind: "toolCall", callId: "right", title: "读取工艺清单", tool: "bom", input: "{}" }),
     event(5, { kind: "toolResult", callId: "right", outcome: { kind: "blocked", reason: "尚未确认资料" }, output: "", pages: [] }),
   ]);
-  const ctx: ThreadContext = { state, turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false };
+  const ctx = context(state);
   render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
-  const [first, second] = screen.getAllByRole("button", { name: /读取工艺清单.*已阻止/ });
-  expect(first).toHaveAccessibleDescription("缺少工位范围");
-  expect(second).toHaveAccessibleDescription("尚未确认资料");
+  const [first, second] = screen.getAllByRole("button", { name: /读取工艺清单.*未获准/ });
+  expect(first).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(second).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(screen.queryByText(/缺少工位范围|尚未确认资料/)).not.toBeInTheDocument();
   expect(first?.getAttribute("aria-describedby")).not.toBe(second?.getAttribute("aria-describedby"));
   fireEvent.click(first!);
   expect(first).toHaveAttribute("aria-expanded", "true");
   expect(second).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(first!);
-  expect(first).toHaveAccessibleDescription("缺少工位范围");
-  expect(second).toHaveAccessibleDescription("尚未确认资料");
+  expect(first).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(second).toHaveAccessibleDescription("核对前置条件或工程师审批。");
 });

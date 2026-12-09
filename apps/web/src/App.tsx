@@ -114,7 +114,7 @@ function Demo() {
 
 type ProjectSelector = {
   projects: Project[];
-  selectProject: (id: string, restoreSwitcherFocus?: boolean) => void;
+  selectProject: (id: string, enterCanvas: boolean) => void;
 };
 
 function LiveProject({
@@ -234,6 +234,8 @@ function LiveProject({
   }
 
   async function returnWorkbook(file: File) {
+    const startedAt = window.location.href;
+    const startedVersion = navigationVersion.current;
     setMutation("return");
     setWorkbookError("");
     setReturnFeedback({ kind: "reading", fileName: file.name });
@@ -241,7 +243,9 @@ function LiveProject({
       const revision = await uploadRevision(projectId, file);
       if (!ownsWorkspace()) return;
       setReturnFeedback(undefined);
-      navigate({ page: "review", revision: revision.number });
+      if (window.location.href === startedAt && navigationVersion.current === startedVersion) {
+        navigate({ page: "review", revision: revision.number });
+      }
       refresh();
     } catch (error) {
       if (ownsWorkspace()) setReturnFeedback(returnFailure(file.name, error));
@@ -265,7 +269,7 @@ function LiveProject({
           currentProjectId: projectId,
           folder: loaded?.folder ? folder.state : undefined,
           folderStatusUnknown: Boolean(loaded?.folder && folder.error),
-          onSelectProject: (id) => selectProject(id, id !== projectId),
+          onSelectProject: selectProject,
           onProjectSwitcherMount,
           onOpenFolder,
           onEditProject: loaded && ((invoker) => {
@@ -413,12 +417,10 @@ function Live() {
   const onProjectSwitcherMount = useCallback((projectId: string, button: HTMLButtonElement) => {
     if (pendingSwitcherFocus.current !== projectId) return;
     pendingSwitcherFocus.current = undefined;
-    button.focus();
+    button.focus({ preventScroll: true });
   }, []);
 
   const selectProject = useCallback((id: string, restoreSwitcherFocus = false) => {
-    // The old project (including its menu trigger) unmounts on a project switch.
-    pendingSwitcherFocus.current = restoreSwitcherFocus ? id : undefined;
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
@@ -429,11 +431,18 @@ function Live() {
       // pushState 不触发 hashchange；重新选择当前项目也要同步画布位置。
       window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: url.href }));
     }
+    // 这次地址变更已同步；只把焦点交接给随后挂载的目标工程。
+    pendingSwitcherFocus.current = restoreSwitcherFocus ? id : undefined;
     setSelected(id);
   }, []);
 
   const listed = result.status === "ready" ? result.data.projects : undefined;
   const active = selected === null ? listed?.[0]?.id : listed?.find((project) => project.id === selected)?.id;
+  function selectFromMenu(id: string, enterCanvas: boolean) {
+    const switching = id !== active;
+    setEntry(switching && enterCanvas ? { id, waitForDialog: false } : undefined);
+    selectProject(id, switching && !enterCanvas);
+  }
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
@@ -472,7 +481,7 @@ function Live() {
     const projectId = active;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
+        selectProject={selectFromMenu} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
         refreshCatalog={refresh} entry={entry?.id === projectId ? entry : undefined} finishEntry={finishEntry} />
     ) : (
       <Shell chat={chat}>

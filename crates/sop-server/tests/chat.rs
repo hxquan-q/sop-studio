@@ -30,7 +30,7 @@ use sop_model::{
     JobState, ModelRef, Page, Project, Revision, SubAgentState, TaskState, ToolOutcome, Turn,
     TurnOutcome, UserMessage,
 };
-use sop_server::{ApiError, AppState, ChatConfig};
+use sop_server::{ApiError, AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{NewTask, Store, StoreError, sha256_hex};
 use sop_writer::drawing::Drawing;
 use sop_writer::package::{parse_rels, rels_path, resolve_target};
@@ -213,6 +213,13 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
         .side
         .create_conversation("复审修订", Some(id), ChatMode::Dispatch, model("m"))?
         .id;
+    let turn = h.side.start_turn(
+        &h.cid,
+        message("按当前工序核验修订"),
+        ChatMode::Dispatch,
+        model("m"),
+    )?;
+    let token = h.state.open_seat(&h.cid, "main", SeatRole::Main)?;
     let (status, saved) = h
         .http(Method::POST, &recipe_uri, Some(recipe("核对工装".into())))
         .await?;
@@ -233,7 +240,7 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
     assert_eq!(status, StatusCode::OK, "{initial_review}");
     assert_eq!(initial_review["history"]["signatures"], json!([signed]));
     let initial_history = h.side.review(id)?;
-    let (_, current) = scripted_tool(&h, "!tool review {}").await?;
+    let current = h.mcp(&token, "review", json!({})).await?;
     assert_eq!(current["revision"], 1, "{current}");
     assert_eq!(current["current"], true, "{current}");
 
@@ -271,7 +278,7 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
         sha256_hex(&to_bytes(response.into_body(), 1024 * 1024).await?),
         r1.file.sha256
     );
-    let (_, archived) = scripted_tool(&h, "!tool review {}").await?;
+    let archived = h.mcp(&token, "review", json!({})).await?;
     assert_eq!(archived["revision"], 1, "{archived}");
     assert_eq!(archived["current"], false, "{archived}");
     assert_eq!(
@@ -306,16 +313,11 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
                 operation_ids: vec![page.operation_id.clone()],
             },
         )?;
-        scripted_tool(
-            &h,
-            &format!("!tool start_task {}", json!({"taskId": task.id})),
-        )
-        .await?;
-        let (_, submitted) = scripted_tool(
-            &h,
-            &format!("!tool submit_task {}", json!({"taskId": task.id})),
-        )
-        .await?;
+        h.mcp(&token, "start_task", json!({"taskId": task.id}))
+            .await?;
+        let submitted = h
+            .mcp(&token, "submit_task", json!({"taskId": task.id}))
+            .await?;
         if step == FlowStep::Generate {
             assert_eq!(
                 submitted["task"]["state"]["kind"], "inProgress",
@@ -348,14 +350,12 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
     let r2: Revision = serde_json::from_value(generated)?;
     assert_eq!(r2.parent, Some(1));
     assert_eq!(h.side.current_revision(id)?, Some(r2));
-    let (_, review) = scripted_tool(&h, "!tool review {}").await?;
+    let review = h.mcp(&token, "review", json!({})).await?;
     assert_eq!(review["revision"], 2, "{review}");
     assert_eq!(review["current"], true, "{review}");
-    let (_, submitted) = scripted_tool(
-        &h,
-        &format!("!tool submit_task {}", json!({"taskId": tasks[0]})),
-    )
-    .await?;
+    let submitted = h
+        .mcp(&token, "submit_task", json!({"taskId": tasks[0]}))
+        .await?;
     assert_eq!(submitted["task"]["state"]["kind"], "done", "{submitted}");
     let review_task = h
         .side
@@ -386,6 +386,7 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
     );
     let (status, _) = h.http(Method::POST, &generate_uri, None).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    h.side.finish_turn(&turn.id, TurnOutcome::Completed)?;
     Ok(())
 }
 
@@ -765,6 +766,29 @@ async fn check_return_with_missing_picture(
 }
 
 impl Harness {
+    // Tool content belongs to the live MCP response, not the saved conversation log.
+    async fn mcp(
+        &self,
+        token: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}});
+        let request = Request::post(format!("/mcp/{}/main", self.cid))
+            .header(header::HOST, "127.0.0.1:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(TOKEN_HEADER, token)
+            .body(Body::from(serde_json::to_vec(&body)?))?;
+        let (status, response) = respond(&self.state.router(), request).await?;
+        assert_eq!(status, StatusCode::OK, "{name}: {response}");
+        let result = &response["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| format!("{name}: {response}"))?;
+        assert_ne!(result["isError"], true, "{name}: {text}");
+        Ok(serde_json::from_str(text)?)
+    }
     async fn send(&self, text: &str) -> Result<Turn, Box<dyn Error>> {
         self.send_with(text, "m", false).await
     }
