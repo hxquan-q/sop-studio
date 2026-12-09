@@ -51,10 +51,10 @@ export function ProjectPicker({
         </SidebarMenuButton>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" collisionPadding={8}
-        className="grid min-w-60 grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden">
+        className="grid min-w-60 grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden [@media(max-height:18rem)]:block [@media(max-height:18rem)]:overscroll-contain [@media(max-height:18rem)]:overflow-y-auto">
         <DropdownMenuLabel id={projectHeading}>项目</DropdownMenuLabel>
         <DropdownMenuGroup aria-labelledby={projectHeading}
-          className="min-h-0 overscroll-contain overflow-y-auto [scrollbar-gutter:stable]">
+          className="min-h-0 overscroll-contain overflow-y-auto [scrollbar-gutter:stable] [@media(max-height:18rem)]:overflow-visible">
           {projects.map((project) => (
             <DropdownMenuItem key={project.id} onSelect={() => onSelectProject?.(project.id)}
               aria-current={project.id === activeId || undefined} className={rowClass}>
