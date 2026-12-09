@@ -422,24 +422,47 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
+  const navigationVersion = useRef(0);
+  useEffect(() => {
+    const leftView = () => {
+      navigationVersion.current += 1;
+      setDecision(undefined);
+    };
+    window.addEventListener("hashchange", leftView);
+    window.addEventListener("popstate", leftView);
+    return () => {
+      navigationVersion.current += 1;
+      window.removeEventListener("hashchange", leftView);
+      window.removeEventListener("popstate", leftView);
+    };
+  }, []);
   const [generateError, setGenerateError] = useState("");
   const revisionInput = useRef<HTMLInputElement>(null);
   const data = result.status === "ready" ? result.data : undefined;
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
-  async function generateDraft() {
-    setMutation("generate");
+  async function saveWorkbook(kind: "generate" | "return", request: () => Promise<Revision>) {
+    const startedAt = window.location.href;
+    const startedVersion = navigationVersion.current;
+    setMutation(kind);
     setGenerateError("");
     try {
-      const revision = await generate(projectId);
-      navigate({ page: "review", revision: revision.number });
+      const revision = await request();
+      // 回执会更新修订清单，但用户离开后不能替他再选页；走开再返回也算离开。
+      if (window.location.href === startedAt && navigationVersion.current === startedVersion) {
+        navigate({ page: "review", revision: revision.number });
+      }
       refresh();
     } catch (error) {
       setGenerateError(errorText(error));
     } finally {
       setMutation(undefined);
     }
+  }
+
+  function generateDraft() {
+    return saveWorkbook("generate", () => generate(projectId));
   }
 
   async function updateRecipe(pageId: string, recipe: RecipeUpdate) {
@@ -453,18 +476,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     }
   }
 
-  async function returnWorkbook(file: File) {
-    setMutation("return");
-    setGenerateError("");
-    try {
-      const revision = await uploadRevision(projectId, file);
-      navigate({ page: "review", revision: revision.number });
-      refresh();
-    } catch (error) {
-      setGenerateError(errorText(error));
-    } finally {
-      setMutation(undefined);
-    }
+  function returnWorkbook(file: File) {
+    return saveWorkbook("return", () => uploadRevision(projectId, file));
   }
 
   return (
@@ -494,7 +507,13 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           if (result.status === "loading") return <Loading />;
           if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
           const { project, pages, review, ingest, canRender, comments } = result.data;
-          const latest = review.history.revisions.at(-1)?.number;
+          const latest = review.history.revisions.reduce<number | undefined>(
+            (number, revision) => number === undefined ? revision.number : Math.max(number, revision.number),
+            undefined,
+          );
+          const openRevision = route.page === "review" ? route.revision ?? latest : undefined;
+          const activeDecision = decision && decision.revision.number === latest && decision.revision.number === openRevision
+            ? decision : undefined;
           return (
             <div className="flex min-h-full flex-col">
               {generateError && (
@@ -535,7 +554,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                   <ProjectPage project={project} pages={pages} assetUrl={assetUrl} comments={comments} />
                 )}
               </div>
-              {decision && <RevisionDecision projectId={projectId} action={decision}
+              {activeDecision && <RevisionDecision projectId={projectId} action={activeDecision}
                 close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); refresh(); }} />}
             </div>
           );
