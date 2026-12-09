@@ -13,7 +13,7 @@ use ts_rs::TS;
 use super::{Renderer, STEP_TIMEOUT, join};
 use crate::RenderError;
 use crate::camera::{Vec3, dot, scale};
-use crate::session::Session;
+use crate::session::Link;
 
 const GLB_MAGIC: [u8; 4] = *b"glTF";
 /// 整机导出超时会杀掉会话，几十分钟的打开就白费了，所以比单步命令放宽。
@@ -43,7 +43,7 @@ impl Renderer {
         let temp = self
             .work_dir
             .join(format!("viewer-{}-{}.glb", std::process::id(), self.shots));
-        export(&mut self.session, &temp, out)
+        export(self.session.as_mut(), &temp, out)
     }
 
     /// 沿一条视线拾取最近的装配实例，未命中返回 `None`。`origin`、`direction` 用 SolidCraft 模型坐标。
@@ -52,43 +52,11 @@ impl Renderer {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<Option<PickHit>, RenderError> {
-        pick(&mut self.session, origin, direction)
+        pick(self.session.as_mut(), origin, direction)
     }
 }
 
-/// 会话里用到的两种调用；测试用假会话替代 SolidCraft 子进程。
-trait Mcp {
-    fn tool(
-        &mut self,
-        name: &str,
-        arguments: Value,
-        timeout: Duration,
-    ) -> Result<Value, RenderError>;
-    fn command(&mut self, id: &str, params: Value, timeout: Duration)
-    -> Result<Value, RenderError>;
-}
-
-impl Mcp for Session {
-    fn tool(
-        &mut self,
-        name: &str,
-        arguments: Value,
-        timeout: Duration,
-    ) -> Result<Value, RenderError> {
-        Session::tool(self, name, arguments, timeout)
-    }
-
-    fn command(
-        &mut self,
-        id: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, RenderError> {
-        Session::command(self, id, params, timeout)
-    }
-}
-
-fn export(mcp: &mut impl Mcp, temp: &Path, out: &Path) -> Result<(), RenderError> {
+fn export(mcp: &mut dyn Link, temp: &Path, out: &Path) -> Result<(), RenderError> {
     let temp_text = temp
         .to_str()
         .ok_or_else(|| RenderError::Invalid("工作目录含有无法识别的字符".to_owned()))?;
@@ -113,7 +81,7 @@ fn export(mcp: &mut impl Mcp, temp: &Path, out: &Path) -> Result<(), RenderError
     result
 }
 
-fn pick(mcp: &mut impl Mcp, origin: Vec3, direction: Vec3) -> Result<Option<PickHit>, RenderError> {
+fn pick(mcp: &mut dyn Link, origin: Vec3, direction: Vec3) -> Result<Option<PickHit>, RenderError> {
     let length = dot(direction, direction).sqrt();
     if !(length.is_finite() && length > 0.0) || origin.iter().any(|v| !v.is_finite()) {
         return Err(RenderError::Invalid("视线无效".to_owned()));
@@ -199,7 +167,7 @@ mod tests {
         }
     }
 
-    impl Mcp for FakeSession {
+    impl Link for FakeSession {
         fn tool(
             &mut self,
             name: &str,
@@ -212,6 +180,12 @@ mod tests {
             self.calls.push((name.to_owned(), arguments));
             Ok(self.reply.clone())
         }
+
+        fn is_broken(&self) -> bool {
+            false
+        }
+
+        fn mark_broken(&mut self) {}
 
         fn command(&mut self, id: &str, params: Value, _: Duration) -> Result<Value, RenderError> {
             self.calls.push((id.to_owned(), params));

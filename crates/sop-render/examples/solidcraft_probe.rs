@@ -1220,6 +1220,8 @@ fn view_request(
         side,
         intent: "实测".to_owned(),
         rect: PANEL,
+        explode: None,
+        section: None,
     }
 }
 

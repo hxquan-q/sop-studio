@@ -43,10 +43,6 @@ pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
 
 /// 能交给模型看的图片大小上限。
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-/// 文件夹状态里认不准的文件列到多少 token 为止，其余只给总数。
-const AMBIGUOUS_TOKENS: usize = 400;
-/// 导入失败原因最多留多少 token。
-const REASON_TOKENS: usize = 300;
 
 /// 一条 MCP 通道属于谁。
 #[derive(Debug, Clone)]
@@ -1244,7 +1240,7 @@ async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Ou
     Ok(Output::json(folder_json(&folder, 0)?))
 }
 
-/// 文件夹状态交给模型，文件按预算分片。
+/// 文件夹状态交给模型，文件从 `offset` 起列出。
 fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> {
     let files = folder
         .files
@@ -1256,35 +1252,9 @@ fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> 
         "folder": folder.folder,
         "missing": folder.missing,
         "truncated": folder.truncated,
-        "import": import_json(&folder.import)?,
+        "import": serde_json::to_value(&folder.import)?,
         "files": chunk(files, offset),
     }))
-}
-
-/// 导入状态里认不准的文件只列前面一部分并给总数，失败原因截短，整份结果才不会被从中间截断。
-fn import_json(import: &FolderImport) -> sop_store::Result<Value> {
-    let mut value = serde_json::to_value(import)?;
-    match import {
-        FolderImport::Waiting { ambiguous, .. } => {
-            let mut used = 0;
-            let shown: Vec<&String> = ambiguous
-                .iter()
-                .take_while(|path| {
-                    used += tokens(path) + 2;
-                    used <= AMBIGUOUS_TOKENS
-                })
-                .collect();
-            if shown.len() < ambiguous.len() {
-                value["ambiguous"] = json!(shown);
-                value["ambiguousTotal"] = json!(ambiguous.len());
-            }
-        }
-        FolderImport::Failed { reason } => {
-            value["reason"] = json!(clip(reason, REASON_TOKENS, "…（原因过长已截断）"));
-        }
-        FolderImport::Imported { .. } | FolderImport::Running { .. } => {}
-    }
-    Ok(value)
 }
 
 /// 本对话的一份附件：文件名和位置。
@@ -2126,52 +2096,6 @@ mod tests {
         assert_eq!(rest["items"].as_array().map(Vec::len), Some(1));
         let past = chunk(items, 500);
         assert_eq!(past["items"].as_array().map(Vec::len), Some(0));
-    }
-
-    #[test]
-    fn folder_state_fits_one_result() -> Result<(), Box<dyn std::error::Error>> {
-        let path = |n: usize| format!("资料/第{n}批/认不准的工作簿-{n:04}.xlsx");
-        let state = |import| FolderState {
-            project_id: "p1".into(),
-            folder: "D:/项目/新产品".into(),
-            missing: false,
-            files: Vec::new(),
-            truncated: false,
-            output_dir: "输出".into(),
-            import,
-        };
-        let waiting = folder_json(
-            &state(FolderImport::Waiting {
-                missing: Vec::new(),
-                duplicated: Vec::new(),
-                ambiguous: (0..500).map(path).collect(),
-            }),
-            0,
-        )?;
-        assert!(tokens(&waiting.to_string()) <= RESULT_TOKENS);
-        assert_eq!(waiting["import"]["ambiguousTotal"], 500);
-        assert_eq!(waiting["import"]["ambiguous"][0], path(0));
-
-        let failed = folder_json(
-            &state(FolderImport::Failed {
-                reason: "读取 STEP 失败：".repeat(2000),
-            }),
-            0,
-        )?;
-        assert!(tokens(&failed.to_string()) <= RESULT_TOKENS);
-        let reason = failed["import"]["reason"].as_str().unwrap_or_default();
-        assert!(reason.ends_with("已截断）"), "{reason}");
-
-        let few = folder_json(
-            &state(FolderImport::Waiting {
-                missing: Vec::new(),
-                duplicated: Vec::new(),
-                ambiguous: vec![path(1)],
-            }),
-            0,
-        )?;
-        assert!(few["import"].get("ambiguousTotal").is_none());
-        Ok(())
     }
 
     #[test]
