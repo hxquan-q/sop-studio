@@ -180,6 +180,36 @@ it("单次工具调用的文字状态从真实回执变化，调用成功不把�
   expect(screen.queryByText("仍待人工确认")).not.toBeInTheDocument();
 });
 
+it("只有 Studio 的结构化出图拒绝显示选件原因，未关联问题不能定位或提交", () => {
+  const reason = "出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。";
+  const call = (callId: string, tool = "render"): ChatEvent["body"] =>
+    ({ kind: "toolCall", callId, tool, title: tool === "render" ? "提交工序出图" : "读取物料", input: "synthetic-private-marker" });
+  const receipt = (callId: string, typed: boolean): ChatEvent["body"] => ({ kind: "toolResult", callId,
+    outcome: { kind: "blocked", reason, ...(typed ? { code: "cadSelectionRequired" as const } : {}) },
+    output: "synthetic-private-marker", pages: [],
+  });
+  const state = replay([
+    event(1, { kind: "turnStarted", mode: "dispatch", model: agent.model, message: { text: "合成出图请求", mentions: [], attachments: [] } }),
+    event(2, call("typed")), event(3, receipt("typed", true)),
+    event(4, call("legacy")), event(5, receipt("legacy", false)),
+    event(6, call("unrelated", "bom")), event(7, receipt("unrelated", true)),
+    event(8, { kind: "turnFinished", outcome: { kind: "completed" }, cells: 0, pages: [] }),
+  ]);
+  const { container } = render(<MessageScrollerProvider><Thread ctx={context(state, { cid: "c1" })} /></MessageScrollerProvider>);
+  const trace = within(within(container).getByRole("group", { name: "工具调用" }));
+  const row = trace.getByRole("button", { name: /提交工序出图.*需先选件/ });
+  expect(row).toHaveAttribute("aria-expanded", "false");
+  expect(row).toHaveAccessibleDescription("出图焦点尚无有效确认；先核对工程师指认的 STEP 实例。");
+  expect(trace.getByText("需先选件 1")).toBeVisible();
+  expect(trace.getByText("未获准 2")).toBeVisible();
+  expect(trace.getByRole("button", { name: /提交工序出图.*未获准/ })).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(trace.getByRole("button", { name: /读取物料.*未获准/ })).toBeVisible();
+  expect(trace.queryByRole("link")).toBeNull();
+  expect(trace.queryByRole("button", { name: /定位|重试/ })).toBeNull();
+  expect(trace.queryByText(reason)).toBeNull();
+  expect(trace.queryByText("synthetic-private-marker")).toBeNull();
+});
+
 it("同名工具按钮分别关联安全说明，不暴露输入、输出或原始原因", () => {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "核对工艺清单", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
