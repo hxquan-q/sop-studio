@@ -30,6 +30,7 @@ import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator"
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import type { SentReferenceVisit } from "./SentReferences";
+import type { WorkbookLanding } from "./ArtifactCard";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
@@ -46,7 +47,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
   visible: boolean;
-  onNavigate: (route: Route) => void;
+  onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding, stillCurrent?: () => boolean) => void;
   onNavigateReference?: (request: SentReferenceVisit, stillCurrent: () => boolean) => void;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -163,13 +164,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     return creating.current;
   }
 
-  function send(message: UserMessage, interrupt: boolean) {
+  function send(message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) {
     let sent = false;
     return run(async () => {
-      if (!stillActive()) return;
+      if (!stillActive() || stillAllowed?.() === false) return;
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
-      if (!stillActive()) return;
+      if (!stillActive() || stillAllowed?.() === false) return;
       await sendMessage(id, message, mode, model, interrupt);
       // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
       saveDraft(id, { text: "", mentions: [], attachments: [] });
@@ -193,18 +194,23 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const feedAvailable = !error && transport === "connected";
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
-  const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
+  const runningKey = cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined;
+  const stop = useControlRequest(runningKey);
   const stopping = controlPending(stop.phase);
   const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
+    onNavigate: (route, projectId, workbook) => {
+      const at = sessionRef.current;
+      onNavigate(route, projectId, workbook, () => sessionRef.current === at);
+    },
     onNavigateReference: onNavigateReference && ((request) => {
       const at = sessionRef.current;
       onNavigateReference(request, () => sessionRef.current === at);
     }),
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, activeProjectId: ws?.projectId ?? selectedProjectId() ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid), state, feedAvailable, turns: view?.turns ?? [], currentPage, run,
     canRecover,
     stopping,
     onStop,
@@ -361,7 +367,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />

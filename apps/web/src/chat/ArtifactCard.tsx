@@ -1,18 +1,23 @@
-import { ArrowUpRight, Download, FileImage, FileSpreadsheet } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Download, FileImage, FileSpreadsheet } from "lucide-react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import {
   Attachment, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
 } from "@/components/ui/attachment";
 import { Button } from "@/components/ui/button";
-import { WorkbenchStatus } from "@/components/workbench";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { projectFileUrl, revisionUrl } from "../lib/api";
-import type { Route } from "../lib/route";
-import { formatBytes } from "../lib/labels";
+import { projectRouteHref, selectedProjectId, type Route } from "../lib/route";
+import { formatBytes, formatDateTime } from "../lib/labels";
+import type { Revision } from "../model/Revision";
+import { ArtifactPreview } from "./ArtifactPreview";
 import type { Workspace } from "./labels";
 import type { ChatArtifact } from "./replay";
 
 /** 事件是留档，不是当前状态。只有仍能在此项目对上的产物才提供打开入口。 */
 export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
   if (ws.project.id !== ws.projectId) return null;
+  let revisionEvidence: Revision | undefined;
   let title: string, detail: string, action: string | undefined, target: Route | undefined, preview: string | undefined, download: string | undefined;
   if (artifact.kind === "panel") {
     const { write } = artifact;
@@ -43,34 +48,106 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
       target = { page: "review", revision };
       action = `查看工作簿修订 R${revision}`;
       download = revisionUrl(projectId, revision);
+      revisionEvidence = match;
     }
   }
-  return { title, detail, action, target, preview, download };
+  return { title, detail, action, target, preview, download, revisionEvidence };
+}
+
+export type WorkbookLanding = { origin: HTMLAnchorElement; sha256: string };
+export type ArtifactNavigation = (route: Route, projectId: string, workbook?: WorkbookLanding) => void;
+
+export function ArtifactLink({ projectId, route, label, onNavigate, children, workbookSha256, size = "xs", variant = "ghost" }: {
+  projectId: string; route: Route; label: string; onNavigate: ArtifactNavigation; children: ReactNode; workbookSha256?: string;
+} & Pick<ComponentProps<typeof Button>, "size" | "variant">) {
+  return <Button asChild size={size} variant={variant}>
+    <a href={projectRouteHref(projectId, route)} aria-label={label} onClick={(event) => {
+      if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      onNavigate(route, projectId, workbookSha256 ? { origin: event.currentTarget, sha256: workbookSha256 } : undefined);
+    }}>
+      {children}<ArrowUpRight data-icon="inline-end" />
+    </a>
+  </Button>;
+}
+
+function cardStatus(artifact: ChatArtifact, matched: boolean, thumbnailFailed: boolean): {
+  label: string; tone: WorkbenchTone;
+} {
+  if (artifact.kind === "panel" && artifact.write.state.kind === "reverted") return { label: "已撤回", tone: "neutral" };
+  if (!matched) return { label: "未核验", tone: "neutral" };
+  if (thumbnailFailed) return { label: "缩略图读取失败", tone: "danger" };
+  if (artifact.kind === "workbook") return { label: "已归档", tone: "success" };
+  return artifact.write.state.kind === "draft" ? { label: "图位草稿", tone: "warning" }
+    : { label: "图位已确认", tone: "success" };
 }
 
 export function ArtifactCard({ artifact, ws, onNavigate }: {
-  artifact: ChatArtifact; ws: Workspace; onNavigate: (route: Route) => void;
+  artifact: ChatArtifact; ws: Workspace; onNavigate: ArtifactNavigation;
 }) {
+  const [failedSource, setFailedSource] = useState<string>();
   const item = describeArtifact(artifact, ws);
   if (!item) return null;
-  const { title, detail, action, target, preview, download } = item;
-  const route = target;
-  return <Attachment className="w-full gap-2 px-2 py-2" role="group" aria-label={title}>
-    <AttachmentMedia variant={preview ? "image" : "icon"}>
-      {preview ? <img src={preview} alt="" loading="lazy" /> : artifact.kind === "panel" ? <FileImage /> : <FileSpreadsheet />}
-    </AttachmentMedia>
-    <AttachmentContent className="min-w-[8rem] px-0! py-0!">
-      <AttachmentTitle className="whitespace-normal wrap-anywhere">{title}</AttachmentTitle>
-      <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
-      {route && artifact.kind === "panel" && artifact.write.state.kind === "draft" && <WorkbenchStatus tone="warning" className="mt-1">图位草稿</WorkbenchStatus>}
-    </AttachmentContent>
-    {route && action && <AttachmentActions className="ml-auto min-w-0 flex-wrap gap-1">
-      <Button type="button" size="xs" variant="ghost" aria-label={action} onClick={() => onNavigate(route)}>
-        {artifact.kind === "workbook" ? "查看修订" : "查看配图"}<ArrowUpRight data-icon="inline-end" />
-      </Button>
-      {download && <Button asChild size="xs" variant="outline">
-        <a href={download}><Download data-icon="inline-start" />下载 XLSX</a>
-      </Button>}
-    </AttachmentActions>}
-  </Attachment>;
+  const { title, detail, action, target, preview, download, revisionEvidence } = item;
+  const thumbnailFailed = Boolean(preview && preview === failedSource);
+  const status = cardStatus(artifact, Boolean(target), thumbnailFailed);
+
+  return (
+    <Attachment size="sm" state={thumbnailFailed ? "error" : "done"} role="group" aria-label={title}
+      className="@container/artifact block w-full min-w-0 rounded-lg">
+      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-2 p-2.5 @min-[29rem]/artifact:grid-cols-[auto_minmax(0,1fr)_auto] @min-[29rem]/artifact:items-center">
+        <AttachmentMedia variant={preview && !thumbnailFailed ? "image" : "icon"}
+          className="size-11! self-start rounded-md border border-border/80 bg-muted/45">
+          {preview && !thumbnailFailed
+            ? <img key={preview} src={preview} alt="" loading="lazy" className="size-full object-contain!" onError={() => setFailedSource(preview)} />
+            : artifact.kind === "panel" ? <FileImage aria-hidden="true" /> : <FileSpreadsheet aria-hidden="true" />}
+        </AttachmentMedia>
+        <AttachmentContent className="min-w-0 px-0! py-0!">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <AttachmentTitle className="text-xs/5 font-semibold whitespace-normal wrap-anywhere">{title}</AttachmentTitle>
+            <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>
+          </div>
+          <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
+        </AttachmentContent>
+        {target && action && <AttachmentActions className="col-start-2 min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
+          {preview && <ArtifactPreview key={preview} title={title} location={detail} fileUrl={preview}
+            draft={artifact.kind === "panel" && artifact.write.state.kind === "draft"}
+            locate={(close) => (
+              <ArtifactLink projectId={ws.projectId} route={target} label="在工序定位图位" size="sm" variant="default"
+                onNavigate={(route, id) => { close(); onNavigate(route, id); }}>在工序定位图位</ArtifactLink>
+            )} />}
+          <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview ? "ghost" : "outline"}
+            workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
+            {artifact.kind === "workbook" ? "查看修订" : "定位图位"}
+          </ArtifactLink>
+          {download && <Button asChild size="xs" variant="ghost">
+            <a href={download}><Download data-icon="inline-start" />下载 XLSX</a>
+          </Button>}
+        </AttachmentActions>}
+      </div>
+      {revisionEvidence && <WorkbookEvidence revision={revisionEvidence} />}
+    </Attachment>
+  );
+}
+
+function WorkbookEvidence({ revision }: { revision: Revision }) {
+  const origin = revision.origin.kind === "excelReturn" ? `Excel 回传 · ${revision.origin.fileName}`
+    : revision.origin.kind === "regenerated" ? "Studio 重新生成" : "Studio 生成";
+  return (
+    <Collapsible className="group/evidence min-w-0 border-t bg-muted/20 px-2.5 py-1">
+      <CollapsibleTrigger asChild>
+        <Button type="button" size="xs" variant="ghost">
+          归档凭证<ChevronDown data-icon="inline-end" className="group-data-[state=open]/evidence:rotate-180" />
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 px-2 py-1.5 text-xs">
+          <dt className="text-muted-foreground">来源</dt><dd className="min-w-0 wrap-anywhere">{origin}</dd>
+          <dt className="text-muted-foreground">归档时间</dt><dd>{formatDateTime(revision.createdAt)}</dd>
+          <dt className="text-muted-foreground">SHA-256</dt><dd><code className="min-w-0 wrap-anywhere">{revision.file.sha256}</code></dd>
+        </dl>
+      </CollapsibleContent>
+    </Collapsible>
+  );
 }

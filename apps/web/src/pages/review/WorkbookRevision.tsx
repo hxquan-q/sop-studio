@@ -92,7 +92,9 @@ export function WorkbookRevision({
   }, [isLatest]);
 
   return (
-    <section aria-label={`当前修订 R${current.number}`} className="min-w-0 overflow-hidden rounded-lg border bg-card">
+    <section aria-label={`当前修订 R${current.number}`} tabIndex={-1}
+      data-canvas-focus={`workbook:${current.number}:${current.file.sha256}`}
+      className="min-w-0 overflow-hidden rounded-lg border bg-card focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
       <div className="grid min-w-0 items-start gap-3 px-4 py-4 @min-[37rem]/canvas:grid-cols-[minmax(0,1fr)_auto] @min-[48rem]/canvas:px-5">
         <div className="flex min-w-0 items-start gap-3">
           <span className="grid size-10 shrink-0 place-items-center rounded-md border bg-primary-soft text-primary">

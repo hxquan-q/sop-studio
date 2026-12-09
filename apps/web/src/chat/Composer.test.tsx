@@ -28,18 +28,22 @@ function renderComposer(props: Partial<ComponentProps<typeof Composer>> = {}) {
   const ensure = vi.fn(async () => "c1");
   const onValue = vi.fn();
   const onStop = vi.fn();
-  const view = render(
+  const inputRef = { current: null };
+  const element = (extra: Partial<ComponentProps<typeof Composer>> = {}) => (
     <TooltipProvider><Composer mode="dispatch" onMode={() => {}} onModel={() => {}} running={false} disabled={false}
-      value="复核工序" onValue={onValue} inputRef={{ current: null }} ensureConversation={ensure}
-      onSend={onSend} onStop={onStop} {...props} /></TooltipProvider>,
+      interruptTarget={props.running ? "t1" : undefined}
+      value="复核工序" onValue={onValue} inputRef={inputRef} ensureConversation={ensure}
+      onSend={onSend} onStop={onStop} {...props} {...extra} /></TooltipProvider>
   );
+  const view = render(element());
   const drop = (...files: File[]) => {
     const dataTransfer = { types: ["Files"], files };
     const target = view.container.querySelector("[data-slot=composer]")!;
     fireEvent.dragEnter(target, { dataTransfer });
     fireEvent.drop(target, { dataTransfer });
   };
-  return { ...view, drop, ensure, onSend, onValue, onStop };
+  return { ...view, drop, ensure, onSend, onValue, onStop,
+    update: (extra: Partial<ComponentProps<typeof Composer>>) => view.rerender(element(extra)) };
 }
 
 afterEach(cleanup);
@@ -81,7 +85,7 @@ it("XLSX 检查失败不会暗中转成普通附件，保留原件和文字等�
   expect(ensure).not.toHaveBeenCalled();
   expect(onValue).not.toHaveBeenCalled();
   expect(uploadAttachment).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: `检查 XLSX：${workbook.name}` }));
+  fireEvent.click(screen.getByRole("button", { name: `重新检查 XLSX：${workbook.name}` }));
   await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("aria-disabled", "false"));
   expect(uploadAttachment).not.toHaveBeenCalled();
 });
@@ -95,7 +99,8 @@ it("只重传未确认的附件，消息失败时已确认回执和完整草稿�
   drop(step, bom);
   const submit = screen.getByRole("button", { name: "发送" });
   fireEvent.click(submit);
-  expect(await screen.findByRole("alert")).toHaveTextContent("上传未确认：网络中断");
+  expect(await screen.findByRole("alert")).toHaveTextContent("网络中断");
+  expect(screen.getByRole("status")).toHaveTextContent("上传未确认");
   expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
   expect(onSend).not.toHaveBeenCalled();
   expect(onValue).not.toHaveBeenCalled();
@@ -129,7 +134,7 @@ it("IME、自动重复和 Shift+Enter 不提交；排队、插话和停止仍各
   const interrupt = screen.getByRole("button", { name: "立即插话" });
   await waitFor(() => expect(interrupt).toHaveAttribute("aria-disabled", "false"));
   fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
-  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), true));
+  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), true, expect.any(Function)));
   fireEvent.click(screen.getByRole("button", { name: "停止本轮" }));
   expect(onStop).toHaveBeenCalledOnce();
 });
@@ -173,9 +178,158 @@ it("停止本轮会截断尚未提交的附件消息，已上传回执仍可手�
   expect(uploadAttachment).toHaveBeenCalledOnce();
   expect(onSend).not.toHaveBeenCalled();
   expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(screen.getByText("发送已中止。草稿和附件已保留。")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "排队发送" }));
   await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     attachments: [receipt(step, "step"), receipt(bom, "bom")],
   }), false));
   expect(uploadAttachment).toHaveBeenCalledTimes(2);
+});
+
+it.each(["下一轮", "连接短暂中断"] as const)("等待上传时%s使原插话意图失效，保留草稿并允许重新选择", async (change) => {
+  const { drop, onSend, onValue, onStop, update } = renderComposer({ running: true });
+  let finish!: (result: Attachment) => void;
+  vi.mocked(uploadAttachment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  drop(step);
+  fireEvent.click(screen.getByRole("button", { name: "立即插话" }));
+  await waitFor(() => expect(uploadAttachment).toHaveBeenCalledOnce());
+  update({ interruptTarget: change === "下一轮" ? "t2" : undefined });
+  if (change === "连接短暂中断") update({ interruptTarget: "t1" });
+  await act(async () => { finish(receipt(step, "retained")); });
+  expect(await screen.findByText(/未立即插话。草稿和附件已保留/)).toBeVisible();
+  expect(screen.getByLabelText("消息")).toHaveValue("复核工序");
+  expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(onValue).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "排队发送" }));
+  await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "复核工序", attachments: [receipt(step, "retained")],
+  }), false));
+  expect(uploadAttachment).toHaveBeenCalledOnce();
+});
+
+it("未发送草稿、实际文件阻断和当前轮发送方式都通过文字呈现", () => {
+  const { drop, onSend, onStop } = renderComposer({ running: true });
+  const form = screen.getByRole("group", { name: "Agent 输入区" });
+  expect(within(form).getByText("未发送草稿")).toBeVisible();
+  expect(within(form).getByRole("status")).toHaveTextContent("本轮进行中");
+  const actions = within(form).getByRole("group", { name: "消息发送动作" });
+  expect(within(actions).getByRole("button", { name: "停止本轮" })).toHaveTextContent("停止");
+  expect(within(actions).getByRole("button", { name: "立即插话" })).toHaveTextContent("立即插话");
+  expect(within(actions).getByRole("button", { name: "排队发送" })).toHaveTextContent("排队发送");
+  drop(workbook);
+  expect(within(form).getByRole("status")).toHaveTextContent("先检查 XLSX");
+  expect(within(actions).getByRole("button", { name: "排队发送" })).toHaveAttribute("aria-disabled", "true");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+});
+
+it.each(["立即插话", "停止本轮"])("仅在有焦点的「%s」随本轮结束消失时回到草稿", (name) => {
+  const { update, onSend, onStop } = renderComposer({ running: true });
+  const action = screen.getByRole("button", { name });
+  act(() => action.focus());
+  expect(action).toHaveFocus();
+
+  update({ running: false, interruptTarget: undefined });
+
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("复核工序");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+});
+
+it.each(["排队按钮", "主动离焦", "对话已切换"])("本轮结束不会越过%s接管焦点", (destination) => {
+  let active = true;
+  const { update } = renderComposer({ running: true, stillActive: () => active });
+  const interrupt = screen.getByRole("button", { name: "立即插话" });
+  act(() => interrupt.focus());
+  if (destination === "排队按钮") act(() => screen.getByRole("button", { name: "排队发送" }).focus());
+  if (destination === "主动离焦") act(() => interrupt.blur());
+  if (destination === "对话已切换") active = false;
+
+  update({ running: false, interruptTarget: undefined });
+
+  expect(destination === "排队按钮" ? screen.getByRole("button", { name: "发送" }) : document.body).toHaveFocus();
+});
+
+it.each([false, true])("仅附件需用清楚的主按钮，不能从空编辑框发送或插话（运行中：%s）", async (running) => {
+  const { drop, ensure, onSend, onStop } = renderComposer({ running, value: "  " });
+  const draft = screen.getByRole("combobox", { name: "消息" });
+  drop(bom);
+  vi.mocked(uploadAttachment).mockResolvedValue(receipt(bom, "a1"));
+  const submit = screen.getByRole("button", { name: running ? "排队附件" : "发送附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "false");
+  fireEvent.keyDown(draft, { key: "Enter" });
+  fireEvent.keyDown(draft, { key: "Enter", ctrlKey: true });
+  if (running) {
+    const interrupt = screen.getByRole("button", { name: "立即插话" });
+    expect(interrupt).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(interrupt);
+  }
+  expect(ensure).not.toHaveBeenCalled();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(onStop).not.toHaveBeenCalled();
+
+  fireEvent.click(submit);
+  await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith({
+    text: "", attachments: [receipt(bom, "a1")], mentions: [], focus: undefined,
+  }, false));
+});
+
+it("只发 XLSX 仍先检查并选择成品用途，选作为附件也不发送", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  drop(workbook);
+  const submit = screen.getByRole("button", { name: "发送附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(submit);
+  vi.mocked(recognizeWorkbook).mockResolvedValue({ sheets: [{ name: "S1", sop: true, matches: [] }] });
+  fireEvent.click(screen.getByRole("button", { name: "检查 XLSX：sample.xlsx" }));
+  const choice = await screen.findByRole("button", { name: "作为附件" });
+  expect(submit).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(choice);
+  expect(submit).toHaveAttribute("aria-disabled", "false");
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("附件上传已确认不代表消息已确认，显式重试复用附件回执", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  drop(bom);
+  vi.mocked(uploadAttachment).mockResolvedValue(receipt(bom, "a1"));
+  onSend.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const send = screen.getByRole("button", { name: "发送附件" });
+  fireEvent.click(send);
+  expect(await screen.findByText("消息未确认")).toBeVisible();
+  expect(screen.getByText(/已上传 · 待发送/)).toBeVisible();
+  expect(onSend).toHaveBeenCalledTimes(1);
+  fireEvent.click(send);
+  await waitFor(() => expect(screen.queryByRole("list", { name: "待发文件" })).not.toBeInTheDocument());
+  expect(screen.queryByText("消息未确认")).not.toBeInTheDocument();
+  expect(uploadAttachment).toHaveBeenCalledExactlyOnceWith("c1", bom);
+  expect(onSend.mock.calls[0]).toEqual(onSend.mock.calls[1]);
+});
+
+it("异步检查失败时焦点留在同一份文件的重新检查按钮，忙碌时不会再次调用", async () => {
+  const { drop, onSend } = renderComposer({ value: "" });
+  let reject!: (reason: Error) => void;
+  vi.mocked(recognizeWorkbook).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  drop(workbook);
+  const check = screen.getByRole("button", { name: "检查 XLSX：sample.xlsx" });
+  act(() => check.focus());
+  fireEvent.click(check);
+  expect(check).toHaveFocus();
+  expect(check).toHaveAttribute("aria-disabled", "true");
+  expect(check).toHaveAttribute("aria-busy", "true");
+  fireEvent.click(check);
+  expect(recognizeWorkbook).toHaveBeenCalledTimes(1);
+
+  await act(async () => reject(new Error("检查失败")));
+  expect(check).toHaveFocus();
+  expect(check).toHaveTextContent("重新检查");
+  expect(check).toHaveAccessibleName("重新检查 XLSX：sample.xlsx");
+  expect(check).toHaveAttribute("aria-disabled", "false");
+  expect(check).not.toHaveAttribute("aria-busy");
+  expect(onSend).not.toHaveBeenCalled();
 });

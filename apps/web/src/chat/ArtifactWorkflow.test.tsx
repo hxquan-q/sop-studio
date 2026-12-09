@@ -81,7 +81,11 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   render(<App />);
   const output = await screen.findByRole("group", { name: "SOP 工作簿 · R1" }, hydrated);
   expect(within(output).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
-  fireEvent.click(await screen.findByRole("button", { name: /查看配图：20 定位盖板 · 装配续页 · 图位 2/ }, hydrated));
+  const panel = await screen.findByRole("link", { name: /查看配图：20 定位盖板 · 装配续页 · 图位 2/ }, hydrated);
+  const panelHref = panel.getAttribute("href")!;
+  expect(panelHref).toMatch(/^\/\?project=project#\/operation\/op\/second\?/);
+  fireEvent.click(panel);
+  expect(location.pathname + location.search + location.hash).toBe(panelHref);
   const dock = await screen.findByRole("complementary", { name: "工序检查器" });
   await waitFor(() => expect(dock).toHaveFocus());
   expect(within(dock).getByRole("img", { name: "当前工序配图" })).toHaveAttribute("src", `/api/projects/project/files/${image}`);
@@ -89,8 +93,13 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   fireEvent.click(within(dock).getByRole("button", { name: "返回纸面" }));
   await waitFor(() => expect(window.location.hash).toBe("#/operation/op/second"));
   fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
-  fireEvent.click(await screen.findByRole("button", { name: "查看工作簿修订 R1" }));
+  const workbook = await screen.findByRole("link", { name: "查看工作簿修订 R1" });
+  expect(workbook).toHaveAttribute("href", "/?project=project#/review/1");
+  fireEvent.click(workbook);
+  expect(location.pathname + location.search + location.hash).toBe(workbook.getAttribute("href"));
   const detail = await screen.findByRole("region", { name: /修订 R1/ });
+  const landing = await screen.findByRole("region", { name: "当前修订 R1" });
+  await waitFor(() => expect(landing).toHaveFocus());
   expect(within(detail).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(window.location.hash).toBe("#/review/1");
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
@@ -101,7 +110,7 @@ it("历史图片或文件摘要不一致时不提供入口，旧图位链接也�
   render(<App />);
   expect(await screen.findByText("当前项目中未匹配到此版本的配图", {}, hydrated)).toBeInTheDocument();
   expect(screen.getByText("当前项目中未匹配到此修订的文件摘要")).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
   window.location.hash = routeHref({ page: "operation", operationId: "op", pageId, panelFocus: { id: panelId, projectId: pid, image } });
   expect(await screen.findByText("找不到此版本的工序配图")).toBeVisible();
   expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
@@ -113,7 +122,7 @@ it("已打开其他项目的对话时不显示产物操作，也不读取那段�
   await screen.findByText(/这段对话属于项目/, {}, hydrated);
   await screen.findByText("生成配图和工作簿", {}, hydrated);
   expect(screen.queryByRole("group", { name: /工序配图|SOP 工作簿/ })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
 });
 
 it("不从显示文本、失败结果、跨轮编号或其他工具推断修订", () => {
@@ -132,4 +141,36 @@ it("人工撤回事件更新原卡片，不为失效图重复新增入口", () =
   } }, 3), turnId: undefined, actor: { kind: "engineer" } }]);
   const turn = state.items[0];
   expect(turn?.kind === "turn" && turn.turn.parts).toMatchObject([{ kind: "artifact", artifact: { kind: "panel", write: { state: { kind: "reverted" } } } }]);
+});
+
+it("同一产物区只预览确切 PNG；工作簿保留修订入口、原始下载及摘要", async () => {
+  const fetcher = serve();
+  render(<App />);
+  const cad = await screen.findByRole("group", { name: "工序配图 · 图位 2" }, hydrated);
+  expect(within(cad).getByText("图位草稿")).toBeVisible();
+  const preview = within(cad).getByRole("button", { name: /预览 工序配图/ });
+  fireEvent.click(preview);
+  const dialog = await screen.findByRole("dialog", { name: "工序配图 · 图位 2" });
+  const before = within(dialog).getByAltText(/工序配图 · 图位 2/);
+  expect(before).toHaveAttribute("src", `/api/projects/project/files/${image}`);
+  fireEvent.error(before);
+  expect(within(dialog).getByText("无法读取配图")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "重新读取预览" }));
+  const retried = within(dialog).getByAltText(/工序配图 · 图位 2/);
+  expect(retried).toHaveAttribute("src", `/api/projects/project/files/${image}?preview-attempt=1`);
+  fireEvent.load(retried);
+  expect(retried).toBeVisible();
+  expect(within(dialog).getByRole("link", { name: "在工序定位图位" }).getAttribute("href")).toMatch(/project=project#\/operation\/op\/second/);
+  fireEvent.click(within(dialog).getByRole("button", { name: "关闭配图预览" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+
+  const workbook = screen.getByRole("group", { name: "SOP 工作簿 · R1" });
+  expect(within(workbook).getByText("已归档")).toBeVisible();
+  expect(within(workbook).queryByRole("button", { name: /预览/ })).not.toBeInTheDocument();
+  expect(within(workbook).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  const evidence = within(workbook).getByRole("button", { name: "归档凭证" });
+  expect(evidence).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(evidence);
+  expect(within(workbook).getByText(digest)).toBeVisible();
+  expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
 });

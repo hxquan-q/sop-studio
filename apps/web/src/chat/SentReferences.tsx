@@ -3,18 +3,11 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { routeHref, selectedProjectId, type Route } from "../lib/route";
+import { projectRouteHref, selectedProjectId } from "../lib/route";
 import type { SentReferenceEvidence } from "./sentReferenceEvidence";
 
 const COLLAPSE_AFTER = 4;
 const SUMMARY_ROWS = 2;
-
-function hrefFor(projectId: string, route: Route) {
-  const url = new URL(window.location.href);
-  url.searchParams.set("project", projectId);
-  url.hash = routeHref(route);
-  return `${url.pathname}${url.search}${url.hash}`;
-}
 
 export type SentReferenceVisit = {
   projectId: string;
@@ -32,7 +25,7 @@ function ReferenceRows({ items, navigate }: { items: readonly SentReferenceEvide
         {unavailable && <span className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{unavailable}</span>}
       </div>
       {projectId && destination && <Button asChild size="xs" variant="outline">
-        <a href={hrefFor(projectId, destination)}
+        <a href={projectRouteHref(projectId, destination)}
           aria-label={`${opensPartPage ? "查看零件所在页" : `定位${kind}`} ${label}${detail ? ` · ${detail}` : ""}`}
           onClick={(event) => {
             if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }

@@ -60,12 +60,32 @@ export function navigate(route: Route): void {
   window.location.hash = routeHref(route);
 }
 
+export function projectRouteHref(projectId: string, route: Route): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set("project", projectId);
+  url.hash = routeHref(route);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function navigateProjectRoute(projectId: string, route: Route): void {
+  const before = window.location.href;
+  const next = new URL(projectRouteHref(projectId, route), before);
+  if (next.href === before) return;
+  // 查询和哈希属于同一次导航；不要为固定项目再插入一条历史。
+  window.history.pushState(null, "", next);
+  window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: before, newURL: next.href }));
+}
+
 export function useRoute(): Route {
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   useEffect(() => {
     const onChange = () => setRoute(parseRoute(window.location.hash));
     window.addEventListener("hashchange", onChange);
-    return () => window.removeEventListener("hashchange", onChange);
+    window.addEventListener("popstate", onChange);
+    return () => {
+      window.removeEventListener("hashchange", onChange);
+      window.removeEventListener("popstate", onChange);
+    };
   }, []);
   return route;
 }

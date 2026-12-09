@@ -162,14 +162,15 @@ it("取消状态只根据该作业事件进入终态，不显示服务器原始�
 it("恢复只引用当前轮次已核验的工作簿；不借用同项目上一轮产物", async () => {
   fixture([start, call, result, stopped, otherTurn("next", start), otherTurn("next", failed)]);
   const [first, second] = await screen.findAllByRole("region", { name: "本轮结果与恢复" });
-  expect(within(first!).getByRole("button", { name: /查看本轮产物：SOP 工作簿 · R2/ })).toBeVisible();
-  expect(within(second!).queryByRole("button", { name: /查看本轮产物/ })).not.toBeInTheDocument();
+  expect(within(first!).getByRole("link", { name: /查看本轮产物：SOP 工作簿 · R2/ })).toHaveAttribute("href", "/?project=p#/review/2");
+  expect(within(second!).queryByRole("link", { name: /查看本轮产物/ })).not.toBeInTheDocument();
 });
 
 it("跨项目回放不提供取回请求或查看产物", async () => {
   fixture([start, call, result, failed], "other-project");
   const card = await screen.findByRole("region", { name: "本轮结果与恢复" });
-  expect(within(card).queryByRole("button", { name: /编辑原请求|查看本轮产物/ })).not.toBeInTheDocument();
+  expect(within(card).queryByRole("button", { name: /编辑原请求/ })).not.toBeInTheDocument();
+  expect(within(card).queryByRole("link", { name: /查看本轮产物/ })).not.toBeInTheDocument();
 });
 
 it("停止请求失败只出现通用提示，必须由工程师再次选择停止", async () => {
@@ -236,4 +237,14 @@ it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无�
   expect(within(newTrace!).getByText("上次 1/2")).toBeVisible();
   expect(within(newTrace!).getByText("调用未同步")).toBeVisible();
   expect(screen.queryByRole("button", { name: "编辑此轮请求" })).toBeNull();
+});
+
+it("仅附件的已发消息保留文件名，不显示空对话气泡或模拟可恢复文字", async () => {
+  const f = fixture([{ ...start, message: { text: "", mentions: [], attachments: request.attachments } }, failed]);
+  const attached = await screen.findByText("旧附件.xlsx");
+  const message = attached.closest("[data-slot='message']");
+  expect(message).not.toBeNull();
+  expect(message?.querySelector("[data-slot='bubble-content']")).toBeNull();
+  expect(screen.queryByRole("button", { name: "编辑原请求" })).not.toBeInTheDocument();
+  expect(f.writes()).toHaveLength(0);
 });

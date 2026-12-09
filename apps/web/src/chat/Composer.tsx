@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, Eye, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
@@ -11,6 +11,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } fro
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { navigate, type Route } from "../lib/route";
@@ -41,9 +42,10 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 
 const WORKBOOK = /\.xlsx$/i;
 const NO_MENTIONS: string[] = [];
+const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity-50";
 
 export function Composer({
-  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
+  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
   attachmentsDisabled = false, stillActive = () => true,
 }: {
@@ -60,6 +62,8 @@ export function Composer({
   onMode: (mode: ChatMode) => void;
   onModel: (model: ModelRef) => void;
   running: boolean;
+  /** 公开事件确认仍在进行的这一轮；不跨连接或轮次沿用插话意图。 */
+  interruptTarget?: string;
   /** 没有可用的模型服务。 */
   disabled: boolean;
   value: string;
@@ -71,7 +75,7 @@ export function Composer({
   alert?: ReactNode;
   ensureConversation: () => Promise<string>;
   /** 交一条消息，成功后清空输入框。 */
-  onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
+  onSend: (message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) => Promise<boolean>;
   onStop: () => void;
   stopPhase?: ControlPhase;
   restoreRef?: RefObject<((text: string) => boolean) | null>;
@@ -91,6 +95,8 @@ export function Composer({
   const [files, setFiles] = useState<DraftFile[]>([]);
   const [fileAction, setFileAction] = useState<{ id: number; action: FileAction }>();
   const [sending, setSending] = useState(false);
+  const [deliveryNotice, setDeliveryNotice] = useState("");
+  const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const sequence = useRef(0);
@@ -106,14 +112,32 @@ export function Composer({
   latestValue.current = value;
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
-  const stopFocused = useRef(false);
+  const removedRunningAction = useRef<HTMLButtonElement | null>(null);
+  const onRunningActionRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      // React detaches the ref before removing the node. Read actual focus, not the last focus event.
+      if (document.activeElement === button) removedRunningAction.current = button;
+    };
+  }, []);
   // 停止已在执行的轮次时，不让刚完成上传的跟进消息自动排队。
   const stopEpoch = useRef(0);
+  const interruptScope = useRef({ target: interruptTarget, epoch: 0 });
   useLayoutEffect(() => {
-    if (running || !stopFocused.current) return;
-    stopFocused.current = false;
-    if (document.activeElement === document.body) inputRef.current?.focus();
-  }, [running, inputRef]);
+    const previous = interruptScope.current;
+    if (previous.target !== interruptTarget) {
+      interruptScope.current = { target: interruptTarget, epoch: previous.epoch + 1 };
+    }
+  }, [interruptTarget]);
+  useLayoutEffect(() => {
+    const previous = removedRunningAction.current;
+    removedRunningAction.current = null;
+    if (running || !previous || previous.isConnected || document.activeElement !== document.body || !stillActive()) return;
+    const input = inputRef.current;
+    if (input?.isConnected && !input.closest("[hidden], [inert]") && input.checkVisibility?.({ visibilityProperty: true }) !== false) {
+      input.focus({ preventScroll: true });
+    }
+  });
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
@@ -141,7 +165,10 @@ export function Composer({
   const undecided = files.some(({ kind }) => kind === "finished");
   const stopping = running && controlPending(stopPhase);
   useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
-  const actionDisabled = empty || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const attachmentsOnly = empty && files.length > 0;
+  const actionDisabled = (empty && !attachmentsOnly) || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const interruptDisabled = actionDisabled || empty || !interruptTarget;
+  const primaryLabel = attachmentsOnly ? (running ? "排队附件" : "发送附件") : (running ? "排队发送" : "发送");
   useImperativeHandle(restoreRef, () => (text: string) => {
     if (value.trim() || mentions.length || files.length || preparing || sendingNow.current || running || disabled) return false;
     onValue(text);
@@ -168,9 +195,27 @@ export function Composer({
   }
 
   async function submit(interrupt: boolean) {
-    if (actionDisabled || sendingNow.current || fileBusy.current || !inScope()) return;
+    if ((interrupt ? interruptDisabled : actionDisabled) || sendingNow.current || fileBusy.current || !inScope()) return;
+    const interruptAt = interruptScope.current;
+    if (interrupt && !interruptAt.target) return;
     const epoch = stopEpoch.current;
-    const allowDelivery = () => inScope() && stopEpoch.current === epoch;
+    let abandoned = false;
+    const allowDelivery = () => {
+      if (!inScope()) return false;
+      if (stopEpoch.current !== epoch) {
+        abandoned = true;
+        if (files.length) setDeliveryNotice("发送已中止。草稿和附件已保留。");
+        return false;
+      }
+      if (interrupt && interruptScope.current.epoch !== interruptAt.epoch) {
+        abandoned = true;
+        setDeliveryNotice("当前轮次或连接已变化，未立即插话。草稿和附件已保留。");
+        return false;
+      }
+      return true;
+    };
+    setDeliveryNotice("");
+    setSubmissionUnconfirmed(false);
     sendingNow.current = true;
     setSending(true);
     let active: DraftFile | undefined;
@@ -197,13 +242,18 @@ export function Composer({
         active = undefined;
       }
       if (!allowDelivery() || (files.length > 0 && !ownsFiles())) return;
-      const sent = await onSend({
+      const message: UserMessage = {
         text: value.trim(),
         mentions: mentionReferences(references.map(({ value }) => value)),
         focus: focusOn,
         attachments,
-      }, interrupt);
-      if (!sent || !inScope()) return;
+      };
+      const sent = interrupt ? await onSend(message, true, allowDelivery) : await onSend(message, false);
+      if (!inScope()) return;
+      if (!sent) {
+        if (!abandoned && attachments.length) setSubmissionUnconfirmed(true);
+        return;
+      }
       if (latestValue.current === value) {
         onValue("");
         setMentions([]);
@@ -211,7 +261,7 @@ export function Composer({
       const sentIds = new Set(files.map(({ id }) => id));
       setFiles((previous) => previous.filter(({ id }) => !sentIds.has(id)));
     } catch (error) {
-      if (active && inScope()) patchFile(active.id, { error: `上传未确认：${errorText(error)}` });
+      if (active && inScope()) patchFile(active.id, { error: { action: "upload", message: errorText(error) } });
     } finally {
       sendingNow.current = false;
       if (inScope()) {
@@ -225,7 +275,8 @@ export function Composer({
     if (mentionOpen || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!e.repeat) void submit(running && (e.ctrlKey || e.metaKey));
+      // A file-only draft is sent from the named button, not from an empty textarea.
+      if (!e.repeat && !empty) void submit(running && (e.ctrlKey || e.metaKey));
     }
   }
 
@@ -270,7 +321,7 @@ export function Composer({
         onNavigate({ page: "review", revision: revision.number });
       }
     } catch (error) {
-      if (inScope()) patchFile(entry.id, { error: errorText(error) });
+      if (inScope()) patchFile(entry.id, { error: { action: action === "check" ? "check" : "workbook", message: errorText(error) } });
     } finally {
       fileBusy.current = false;
       if (inScope()) setFileAction(undefined);
@@ -301,13 +352,35 @@ export function Composer({
   };
 
   const header = focusOn || references.length > 0 || files.length > 0;
+  const hasDraft = !empty || files.length > 0;
+  const processing = fileAction?.action === "check" ? "正在检查 XLSX" : fileAction?.action === "upload" ? "正在上传附件"
+    : fileAction?.action === "workbook" ? "正在处理工作簿" : sending ? "正在发送" : undefined;
+  const status: { label: string; tone: WorkbenchTone } | undefined =
+    processing ? { label: processing, tone: "info" }
+      : stopping ? { label: "等待停止", tone: "info" }
+      : disabled ? { label: "暂不可发送", tone: "neutral" }
+      : files.some(({ error }) => error?.action === "upload") ? { label: "上传未确认", tone: "danger" }
+      : submissionUnconfirmed && files.some(({ receipt }) => receipt) ? { label: "消息未确认", tone: "danger" }
+      : unchecked ? { label: "先检查 XLSX", tone: "warning" }
+      : undecided ? { label: "请选工作簿用途", tone: "warning" }
+      : attachmentsOnly ? { label: "仅附件", tone: "neutral" }
+      : running ? { label: "本轮进行中", tone: "info" } : undefined;
 
   return (
     <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
       {ledger}
       {alert}
-      <p role="status" className="sr-only">{fileAction ? fileAction.action === "check" ? "正在检查 XLSX" : fileAction.action === "upload" ? "正在上传附件" : "正在处理工作簿" : ""}</p>
-      <InputGroup className="rounded-lg bg-background">
+      {deliveryNotice && <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/35 px-2.5 py-1.5">
+        <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
+        <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
+      </div>}
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg bg-background">
+        <InputGroupAddon align="block-start" className="justify-between gap-2 rounded-t-lg border-b bg-muted/30 px-2.5 py-1.5">
+          <span className="text-xs font-medium text-foreground">{hasDraft ? "未发送草稿" : "消息"}</span>
+          <span role="status" className="min-w-0 text-right empty:hidden">
+            {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
+          </span>
+        </InputGroupAddon>
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
@@ -348,91 +421,95 @@ export function Composer({
               }} remove={remove} />
           </InputGroupAddon>
         )}
-        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap justify-start gap-1">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={filesLocked}
-                onClick={() => fileInput.current?.click()}>
-                <Paperclip />
-              </InputGroupButton>
-            </TooltipTrigger>
-            <TooltipContent>加入附件草稿</TooltipContent>
-          </Tooltip>
-          <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
-            const files = [...(e.currentTarget.files ?? [])];
-            e.currentTarget.value = "";
-            receive(files);
-          }} />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
-                <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
-              </InputGroupButton>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-36">
-              <DropdownMenuGroup>
-              {MODES.map(({ mode: m, icon: C }) => (
-                <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
-                  <C />{modeLabels[m]}
-                  {m === mode && <Check className="ml-auto" />}
-                </DropdownMenuItem>
-              ))}
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0 max-w-28 @min-[34rem]/agent:max-w-44">
-                {spec?.vision && <Eye aria-label="能读图" />}
-                <span className="truncate">{model?.model ?? "未配置模型"}</span>
-                <ChevronDown className="text-muted-foreground" />
-              </InputGroupButton>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-80 min-w-56">
-              {providers.map((provider) => (
-                <DropdownMenuGroup key={provider.id}>
-                  <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
-                  {provider.models.map((m) => (
-                    <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
-                      <span className="truncate">{m.id}</span>
-                      <span className="ml-auto flex items-center gap-1.5">
-                        {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
-                        {provider.id === model?.providerId && m.id === model.model && <Check />}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
+        <InputGroupAddon align="block-end" className="grid min-w-0 gap-2 border-t bg-muted/20 px-2.5 py-2 @min-[34rem]/composer:grid-cols-[minmax(0,1fr)_auto]">
+          <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={filesLocked}
+                  onClick={() => fileInput.current?.click()}>
+                  <Paperclip />
+                </InputGroupButton>
+              </TooltipTrigger>
+              <TooltipContent>加入附件草稿</TooltipContent>
+            </Tooltip>
+            <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
+              const files = [...(e.currentTarget.files ?? [])];
+              e.currentTarget.value = "";
+              receive(files);
+            }} />
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
+                  <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
+                </InputGroupButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-36">
+                <DropdownMenuGroup>
+                {MODES.map(({ mode: m, icon: C }) => (
+                  <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
+                    <C />{modeLabels[m]}
+                    {m === mode && <Check className="ml-auto" />}
+                  </DropdownMenuItem>
+                ))}
                 </DropdownMenuGroup>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <div className="ml-auto flex shrink-0 items-center gap-1">
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0 max-w-28 @min-[34rem]/agent:max-w-44">
+                  {spec?.vision && <Eye aria-label="能读图" />}
+                  <span className="truncate">{model?.model ?? "未配置模型"}</span>
+                  <ChevronDown className="text-muted-foreground" />
+                </InputGroupButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="max-h-80 min-w-56">
+                {providers.map((provider) => (
+                  <DropdownMenuGroup key={provider.id}>
+                    <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
+                    {provider.models.map((m) => (
+                      <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
+                        <span className="truncate">{m.id}</span>
+                        <span className="ml-auto flex items-center gap-1.5">
+                          {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
+                          {provider.id === model?.providerId && m.id === model.model && <Check />}
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+          <div role="group" aria-label="消息发送动作" className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             {running && <>
               <Tooltip>
-                <TooltipTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}
-                  className="aria-disabled:opacity-50"
-                  onFocus={() => { stopFocused.current = true; }}
-                  onBlur={(event) => { if (event.relatedTarget) stopFocused.current = false; }}
+                <TooltipTrigger asChild><Button size="sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}
+                  className={SEND_ACTION_CLASS} ref={onRunningActionRef}
                   onClick={() => { if (!stopping) { stopEpoch.current += 1; onStop(); } }}>
-                  {stopping ? <Spinner aria-hidden="true" className="motion-reduce:animate-none" /> : <Square />}
+                  {stopping ? <Spinner aria-hidden="true" className="motion-reduce:animate-none" /> : <Square data-icon="inline-start" />}
+                  停止
                 </Button></TooltipTrigger>
                 <TooltipContent>{stopping ? "等待 Studio 确认停止" : "停止本轮"}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon-sm" variant="outline" aria-label="立即插话" aria-disabled={actionDisabled}
-                    className="aria-disabled:opacity-50" onClick={() => void submit(true)}><Zap /></Button>
+                  <Button size="sm" variant="outline" aria-label="立即插话" aria-disabled={interruptDisabled}
+                    className={SEND_ACTION_CLASS} ref={onRunningActionRef} onClick={() => void submit(true)}>
+                    <Zap data-icon="inline-start" />立即插话
+                  </Button>
                 </TooltipTrigger>
-                <TooltipContent>立即插话 · Ctrl+Enter</TooltipContent>
+                <TooltipContent>{empty ? "插话需要文字" : "立即插话 · Ctrl+Enter"}</TooltipContent>
               </Tooltip>
             </>}
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="icon-sm" className="rounded-full aria-disabled:opacity-50" aria-label={running ? "排队发送" : "发送"}
-                  aria-disabled={actionDisabled} onClick={() => void submit(false)}>
-                  {sending ? <Spinner /> : <ArrowUp />}
+                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={primaryLabel}
+                  aria-disabled={actionDisabled} aria-busy={sending || undefined} onClick={() => void submit(false)}>
+                  {sending ? <Spinner aria-hidden="true" /> : <ArrowUp data-icon="inline-start" />}
+                  {primaryLabel}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
+              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : attachmentsOnly ? primaryLabel : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
             </Tooltip>
           </div>
         </InputGroupAddon>

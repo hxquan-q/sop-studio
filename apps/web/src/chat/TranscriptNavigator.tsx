@@ -1,7 +1,7 @@
-import { ArrowUpRight, FileSpreadsheet, ListTree, MessageSquare, ShieldQuestionMark, Wrench, X } from "lucide-react";
+import { ArrowUpRight, FileSpreadsheet, ListTree, MessageSquare, Paperclip, ShieldQuestionMark, Wrench, X } from "lucide-react";
 import { useImperativeHandle, useMemo, useRef, useState, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from "@/components/ui/command";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useMessageScroller } from "@/components/ui/message-scroller";
@@ -71,30 +71,51 @@ export function TranscriptNavigator({ ctx, jumpRef }: {
 
 function DirectoryList({ ctx, searchRef, onChoose }: { ctx: ThreadContext; searchRef: RefObject<HTMLInputElement | null>; onChoose: (item: TranscriptDestination) => void }) {
   const [query, setQuery] = useState("");
-  const entries = useMemo(() => readDirectory(ctx), [ctx.state, ctx.feedAvailable, ctx.stopping, ctx.cid, ctx.conversationProject, ctx.ws]);
-  const normalized = query.trim().normalize("NFKC").toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const matches = entries.filter(({ title, detail, search }) =>
-    normalized.every((term) => `${title} ${detail} ${search ?? ""}`.normalize("NFKC").toLocaleLowerCase().includes(term)));
+  const entries = useMemo(() => readDirectory(ctx), [ctx.state, ctx.feedAvailable, ctx.stopping, ctx.cid, ctx.conversationProject, ctx.conversationLoaded, ctx.activeProjectId, ctx.ws]);
+  const normalize = (value: string) => value.normalize("NFKC").toLocaleLowerCase();
+  const normalized = normalize(query.trim()).split(/\s+/).filter(Boolean);
+  const matches = entries.filter(({ title, detail, search }) => {
+    const text = normalize(`${title} ${detail} ${search ?? ""}`);
+    return normalized.every((term) => text.includes(term));
+  });
   const limit = normalized.length ? 24 : 8;
   return (
     <Command label="搜索当前对话" loop shouldFilter={false}>
-      <CommandInput ref={searchRef} aria-label="搜索当前对话" placeholder="输入关键词或修订号" value={query} onValueChange={setQuery} />
+      <CommandInput ref={searchRef} aria-label="搜索当前对话" placeholder="搜索请求、附件或修订号" value={query} onValueChange={setQuery} />
       <CommandList className="max-h-[46dvh]">
         <CommandEmpty>没有找到匹配位置</CommandEmpty>
         {GROUPS.map(({ id, title, Icon }) => {
           const group = matches.filter((item) => item.group === id);
           return group.length ? <CommandGroup key={id} heading={`${title} · ${group.length}`}>
-            {group.slice(0, limit).map((item) => (
-              <CommandItem key={item.id} value={item.id} onSelect={() => onChoose(item)}
-                className="min-h-9 min-w-0 items-start">
-                <Icon aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="line-clamp-2 min-w-0 text-sm wrap-anywhere">{item.title}</span>
-                  <span className="min-w-0 truncate text-xs text-muted-foreground">{item.detail}</span>
-                </span>
-                <ArrowUpRight aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
-              </CommandItem>
-            ))}
+            {group.slice(0, limit).map((item) => {
+              const files = item.attachments;
+              const RowIcon = files ? Paperclip : Icon;
+              const origin = files?.source === "follow-up" ? "补充消息" : "首条消息";
+              const firstFile = files?.names[0];
+              const matchingFile = normalized.length ? files?.names.find((name) => {
+                const filename = normalize(name);
+                return normalized.every((term) => filename.includes(term));
+              }) : undefined;
+              const shownFile = matchingFile ?? (files?.only ? undefined : firstFile);
+              return (
+                <CommandItem key={item.id} value={item.id} onSelect={() => onChoose(item)}
+                  className="min-h-9 min-w-0 items-start">
+                  <RowIcon aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="line-clamp-2 min-w-0 text-sm wrap-anywhere" title={files?.only ? firstFile : undefined}>{item.title}</span>
+                    {shownFile && shownFile !== item.title && <span className="min-w-0 truncate text-xs text-muted-foreground" title={shownFile}>{shownFile}</span>}
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                      <span>{item.detail}</span>
+                      {files && <>
+                        <span aria-hidden="true">·</span><span className="whitespace-nowrap">{origin}</span>
+                        <span aria-hidden="true">·</span><span className="whitespace-nowrap tabular-nums">{files.names.length} 个附件</span>
+                      </>}
+                    </span>
+                  </span>
+                  <CommandShortcut aria-hidden="true" className="mt-0.5 shrink-0"><ArrowUpRight /></CommandShortcut>
+                </CommandItem>
+              );
+            })}
           </CommandGroup> : null;
         })}
       </CommandList>
