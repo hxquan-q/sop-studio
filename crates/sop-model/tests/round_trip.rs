@@ -503,6 +503,7 @@ fn chat_events_round_trip() -> TestResult {
                     sources: vec![source("BOM!C7")],
                 }],
                 findings: vec!["bom:7:count".into()],
+                cad_selection: None,
             },
         ),
         event(

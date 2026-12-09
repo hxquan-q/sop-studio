@@ -23,7 +23,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sop_ingest::{BomLine, MatchBasis};
+use sop_ingest::{BomLine, MatchBasis, MatchCandidate};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody,
     FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole,
@@ -41,6 +41,8 @@ use crate::error::ApiError;
 use crate::folders::{self, Trigger};
 use crate::renders::{self, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
+
+pub(crate) mod cad_choice;
 
 /// Agent 每次请求都要带的令牌头。
 pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
@@ -482,7 +484,11 @@ fn input_schema(name: &str) -> Value {
         ),
         "ask" => object(
             json!({
-                "question": text("问题"),
+                "question": text("普通问题；使用 cadSelection 时由 Studio 生成，不填 question 或 options"),
+                "cadSelection": object(json!({
+                    "pageId": text("工序页编号"),
+                    "materialSeq": {"type":"integer","minimum":1},
+                }), &["pageId", "materialSeq"]),
                 "options": {"type": "array", "items": object(json!({
                     "label": text("选项"),
                     "sources": sources,
@@ -494,7 +500,7 @@ fn input_schema(name: &str) -> Value {
                     "description": "这个问题要工程师裁定的导入待核项编号，照抄 bom 返回的 findings[].id",
                 },
             }),
-            &["question"],
+            &[],
         ),
         _ => object(json!({}), &[]),
     }
@@ -1020,12 +1026,21 @@ struct PlanArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AskArgs {
+    #[serde(default)]
     question: String,
+    cad_selection: Option<CadSelectionArgs>,
     #[serde(default)]
     options: Vec<OptionArgs>,
     task_id: Option<String>,
     #[serde(default)]
     findings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CadSelectionArgs {
+    page_id: String,
+    material_seq: u32,
 }
 
 #[derive(Deserialize)]
@@ -1568,7 +1583,7 @@ fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> O
     matches.next().is_none().then_some(line)
 }
 
-fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
+fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, bool)> {
     let mut best_other = HashMap::new();
     for c in record
         .matches
@@ -1589,9 +1604,29 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
         .filter(|line| line.row == row)
         .flat_map(|line| &line.candidates)
         .map(|c| {
+            (
+                c,
+                best_other
+                    .get(c.occurrence_id.as_str())
+                    .is_some_and(|&rank| rank <= c.rank),
+            )
+        })
+        .collect()
+}
+
+fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
+    ranked_candidates(record, row)
+        .into_iter()
+        .map(|(c, contested)| {
             let basis = match c.basis {
-                MatchBasis::Drawing { needs_confirmation: false, .. } => "exactDrawing",
-                MatchBasis::Drawing { needs_confirmation: true, .. } => "partialDrawing",
+                MatchBasis::Drawing {
+                    needs_confirmation: false,
+                    ..
+                } => "exactDrawing",
+                MatchBasis::Drawing {
+                    needs_confirmation: true,
+                    ..
+                } => "partialDrawing",
                 MatchBasis::ControlledAlias { .. } => "controlledAlias",
                 MatchBasis::Name { .. } => "nameOnly",
             };
@@ -1600,7 +1635,7 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
                 "label": c.path.last(),
                 "bodyCount": c.body_count,
                 "basis": basis,
-                "contested": best_other.get(c.occurrence_id.as_str()).is_some_and(|&rank| rank <= c.rank),
+                "contested": contested,
             })
         })
         .collect()
@@ -2119,6 +2154,24 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 out["materialSeq"] = json!(seq);
                 out["bomRow"] = json!(line.map(|line| line.row));
                 out["candidates"] = chunk(candidates, a.offset);
+                let can_read_choice = match &ctx.role {
+                    SeatRole::Main => true,
+                    SeatRole::Sub(info) => match &info.scope {
+                        SubAgentScope::Draft { operation_ids }
+                        | SubAgentScope::Review { operation_ids } => {
+                            operation_ids.contains(&page.operation_id)
+                        }
+                    },
+                };
+                let mut confirmed = None;
+                if step_available
+                    && can_read_choice
+                    && let Some(record) = &record
+                    && let Some(scope) = cad_choice::scope(store, pid, page, record, seq)?
+                {
+                    confirmed = cad_choice::confirmed(store, &ctx.cid, &scope)?;
+                }
+                out["cadSelection"] = json!(confirmed);
             } else {
                 let materials = page
                     .materials
@@ -2540,10 +2593,55 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         }
         "ask" => {
             let a: AskArgs = parse(args)?;
-            let question = a.question.trim();
-            if question.is_empty() {
-                return Err(StoreError::Invalid("请写下问题".into()));
-            }
+            let prompt = a.question.trim();
+            let (question, options, cad_selection, actor) = if let Some(selection) = a.cad_selection
+            {
+                ctx.may_write()?;
+                if !prompt.is_empty() || !a.options.is_empty() || !a.findings.is_empty() {
+                    return Err(StoreError::Invalid(
+                        "工序选件问题由 Studio 生成，不同时填写文本、选项或待核项".into(),
+                    ));
+                }
+                let pid = ctx.project()?;
+                let page = store.page(pid, &selection.page_id)?;
+                ctx.may_touch(&page.operation_id)?;
+                let record = require_ingest(store, pid)?;
+                let scope = cad_choice::scope(store, pid, &page, &record, selection.material_seq)?
+                    .ok_or_else(|| {
+                        StoreError::Invalid(
+                            "没有需工程师从多个可靠 STEP 实例中指认一件的工序物料".into(),
+                        )
+                    })?;
+                if !cad_choice::source_matches(store, &scope) {
+                    return Err(StoreError::Conflict(
+                        "归档 STEP 与导入记录不一致，请恢复原件后再指认".into(),
+                    ));
+                }
+                if scope.occurrences.len() > 24 {
+                    return Err(StoreError::Invalid(
+                        "STEP 实例候选较多，请工程师在工序页直接指认".into(),
+                    ));
+                }
+                let options = cad_choice::options(&scope);
+                let question = format!(
+                    "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）只装一件，请指认实际 STEP 实例。",
+                    page.header.operation_code, scope.material_seq, scope.bom_row
+                );
+                (question, options, Some(scope), Actor::Studio)
+            } else {
+                if prompt.is_empty() {
+                    return Err(StoreError::Invalid("请写下问题".into()));
+                }
+                let options = a
+                    .options
+                    .into_iter()
+                    .map(|o| AskOption {
+                        label: o.label,
+                        sources: o.sources,
+                    })
+                    .collect();
+                (prompt.to_owned(), options, None, ctx.actor.clone())
+            };
             if let Some(task_id) = &a.task_id {
                 ctx.may_plan()?;
                 if !store
@@ -2575,19 +2673,13 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             store.append_event(
                 &ctx.cid,
                 Some(&ctx.turn_id),
-                &ctx.actor,
+                &actor,
                 EventBody::Ask {
                     question_id: question_id.clone(),
-                    prompt: question.to_owned(),
-                    options: a
-                        .options
-                        .into_iter()
-                        .map(|o| AskOption {
-                            label: o.label,
-                            sources: o.sources,
-                        })
-                        .collect(),
+                    prompt: question,
+                    options,
                     findings: a.findings,
+                    cad_selection,
                 },
             )?;
             if let Some(task_id) = &a.task_id {
@@ -2764,6 +2856,7 @@ mod tests {
                     options: vec![option("D:/a"), option("D:/b")],
 
                     findings: Vec::new(),
+                    cad_selection: None,
                 },
             ),
             event(
@@ -2813,6 +2906,7 @@ mod tests {
                     options: Vec::new(),
 
                     findings: Vec::new(),
+                    cad_selection: None,
                 },
             ),
             event(

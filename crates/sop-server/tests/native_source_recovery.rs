@@ -12,10 +12,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use axum::response::Response;
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
-use sop_model::{ChatEvent, ChatMode, EventBody, JobState, ModelRef, UserMessage};
+use sop_model::{
+    Actor, AnswerChoice, ChatEvent, ChatMode, EventBody, JobState, ModelRef, Turn, TurnOutcome,
+    UserMessage, ViewSource,
+};
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
 use sop_writer::{BookView, SourceBook, drawing::Drawing, package};
@@ -31,6 +35,7 @@ const PANEL: &str = "Panel_A02_1";
 
 struct Studio {
     app: Router,
+    state: AppState,
     seat: String,
     conversation: String,
     turn: String,
@@ -38,7 +43,7 @@ struct Studio {
 }
 
 impl Studio {
-    fn new(exe: &Path, step: &Path) -> Result<Self> {
+    fn new(exe: &Path, step: &Path, message: &str) -> Result<Self> {
         let dir = TempDir::new()?;
         let tree = SolidCraft::new(exe).assembly(step, &dir.path().join("cad"))?;
         let route = dir.path().join("route.csv");
@@ -79,6 +84,16 @@ impl Studio {
         let mut library = store.library()?;
         library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
         store.put_library(&library)?;
+        let local_chat = dir.path().join("chat");
+        fs::create_dir_all(&local_chat)?;
+        fs::write(
+            local_chat.join("chat-settings.json"),
+            serde_json::to_vec(&json!({
+                "providers":[{"id":"fixture","name":"本机测试","baseUrl":"http://127.0.0.1:1","apiKey":"fixture-only",
+                    "models":[{"id":"fixture","contextWindow":8192,"maxOutputTokens":256,"vision":false}]}],
+                "subAgents":0
+            }))?,
+        )?;
         let state = AppState::new(store, None, Some(exe.into()))?.with_chat(ChatConfig::new(
             Arc::new(FakeLauncher::default()),
             dir.path().join("chat"),
@@ -96,7 +111,7 @@ impl Studio {
             .start_turn(
                 &conversation,
                 UserMessage {
-                    text: "确认实例 2/5 的前视图".into(),
+                    text: message.into(),
                     mentions: vec![],
                     focus: None,
                     attachments: vec![],
@@ -108,6 +123,7 @@ impl Studio {
         let seat = state.open_seat(&conversation, "main", SeatRole::Main)?;
         Ok(Self {
             app: state.router(),
+            state,
             seat,
             conversation,
             turn,
@@ -186,6 +202,68 @@ impl Studio {
         )?)
     }
 
+    async fn post_answer(&self, question: &str, answer: AnswerChoice) -> Result<Response> {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post(format!(
+                    "/api/conversations/{}/questions/{question}/answer",
+                    self.conversation
+                ))
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({"answer":answer}))?))?,
+            )
+            .await?;
+        Ok(response)
+    }
+
+    async fn answer(&mut self, question: &str, answer: AnswerChoice) -> Result {
+        let mut store = Store::open(self.dir.path().join("studio"))?;
+        store.finish_turn(&self.turn, TurnOutcome::Completed)?;
+        let accepted: Turn = serde_json::from_slice(
+            &self
+                .request(
+                    Method::POST,
+                    &format!(
+                        "/api/conversations/{}/questions/{question}/answer",
+                        self.conversation
+                    ),
+                    Some(json!({"answer":answer})),
+                    false,
+                )
+                .await?,
+        )?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if store.turn(&accepted.id)?.outcome.is_some() {
+                    return Result::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await??;
+        let model = store.conversation(&self.conversation)?.model;
+        self.turn = store
+            .start_turn(
+                &self.conversation,
+                UserMessage {
+                    text: "读取工程师刚提交的结果".into(),
+                    mentions: vec![],
+                    focus: None,
+                    attachments: vec![],
+                },
+                ChatMode::Dispatch,
+                model,
+            )?
+            .id;
+        self.seat = self
+            .state
+            .open_seat(&self.conversation, "main", SeatRole::Main)?;
+        Ok(())
+    }
+
     async fn finish(&self, job_id: &Value) -> Result<Value> {
         tokio::time::timeout(Duration::from_secs(40), async {
             loop {
@@ -199,14 +277,23 @@ impl Studio {
         .await?
     }
 
-    async fn recipe(&self) -> Result {
+    async fn recipe(&self, count: u32) -> Result {
+        self.recipe_at(TARGET, count).await
+    }
+
+    async fn recipe_at(&self, page: &str, count: u32) -> Result {
+        let materials = if count == 0 {
+            json!([])
+        } else {
+            json!([{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":count},
+                "basis":{"kind":"routing","reference":"合成路线用量栏"}}])
+        };
         self.api(
-            &format!("pages/{TARGET}/recipe"),
+            &format!("pages/{page}/recipe"),
             Some(json!({
                 "by":"测试工程师","basis":"合成工艺路线","kind":"assembly","hsf":false,"esd":false,
-                "noNewMaterial":false,"steps":["按工艺路线核对"],"parameters":[],
-                "materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},
-                    "basis":{"kind":"routing","reference":"合成路线用量栏"}}]
+                "noNewMaterial":count==0,"steps":["按工艺路线核对"],"parameters":[],
+                "materials":materials
             })),
         )
         .await?;
@@ -272,7 +359,7 @@ fn check_workbook(xlsx: &[u8], png: &[u8]) -> Result {
 #[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
 async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurrence() -> Result {
     use futures_util::StreamExt;
-    use sop_model::{Actor, ViewDirection, ViewSource};
+    use sop_model::ViewDirection;
 
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -283,8 +370,8 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
     );
-    let studio = Studio::new(&exe, &step)?;
-    studio.recipe().await?;
+    let studio = Studio::new(&exe, &step, "确认实例 2/5 的前视图")?;
+    studio.recipe(2).await?;
     let other = studio.api(&format!("pages/{OTHER}"), None).await?;
     let initial = order("2/5", "front");
     let queued = studio.tool("render", initial.clone()).await?;
@@ -429,5 +516,280 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
     check_workbook(&studio.download(&fresh_rev).await?, &fresh_png)?;
     assert_eq!(studio.api(&format!("pages/{OTHER}"), None).await?, other);
     assert_eq!(studio.download(&rev).await?, xlsx);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let mut studio = Studio::new(&exe, &step, "这道工序只装一件，未确认装配位置，请先问我")?;
+    studio.recipe(1).await?;
+    studio.recipe_at(OTHER, 1).await?;
+    let targets = json!({"pageId":TARGET,"materialSeq":1});
+    let ask = json!({"cadSelection":targets});
+    let generic = studio
+        .tool(
+            "ask",
+            json!({
+                "question":"按现有信息核对一件？",
+                "options":[{"label":"STEP 实例 2/5","sources":[{"kind":"cad","reference":"2/5"}]}],
+            }),
+        )
+        .await?;
+    studio
+        .answer(
+            generic["questionId"].as_str().ok_or("普通问答")?,
+            AnswerChoice::Choice { index: 0 },
+        )
+        .await?;
+    assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+    let asked = studio.tool("ask", ask.clone()).await?;
+    let qid = asked["questionId"].as_str().ok_or("工序选择问题")?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, archived) = store.step_source(PROJECT)?;
+    let events = store.events(&studio.conversation, 0)?;
+    let scope = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Ask {
+                question_id,
+                options,
+                cad_selection: Some(scope),
+                ..
+            } if question_id == qid && event.actor == Actor::Studio => Some((scope, options)),
+            _ => None,
+        })
+        .ok_or("未产生 Studio 选件问题")?;
+    assert_eq!(scope.0.project_id, PROJECT);
+    assert_eq!(scope.0.page_id, TARGET);
+    assert_eq!(scope.0.operation_id, TARGET);
+    assert_eq!((scope.0.material_seq, scope.0.bom_row), (1, 2));
+    let record = store.ingest_record(PROJECT)?;
+    assert_eq!(
+        scope.0.bom_evidence_sha256,
+        sop_store::sha256_hex(&serde_json::to_vec(&(
+            &record.bom[0],
+            Option::<&String>::None
+        ))?)
+    );
+    assert_eq!(scope.0.step_sha256, archived.sha256);
+    assert_eq!(scope.0.occurrences, ["2/4", "2/5"]); // 根组件 2 没有自身实体，不是选项。
+    assert_eq!(
+        scope
+            .1
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect::<Vec<_>>(),
+        ["STEP 实例 2/4", "STEP 实例 2/5"]
+    );
+    assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+    studio
+        .answer(
+            qid,
+            AnswerChoice::Other {
+                text: "先核对 STEP 实例 2/5".into(),
+            },
+        )
+        .await?;
+    assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+
+    let older = studio.tool("ask", ask.clone()).await?;
+    let older = older["questionId"].as_str().ok_or("较早的工序选择问题")?;
+    let asked = studio.tool("ask", ask.clone()).await?;
+    let qid = asked["questionId"].as_str().ok_or("工序选择问题")?;
+    assert_eq!(
+        studio
+            .post_answer(older, AnswerChoice::Choice { index: 0 })
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        studio
+            .post_answer(older, AnswerChoice::Skipped)
+            .await?
+            .status(),
+        StatusCode::CONFLICT,
+    );
+    assert!(
+        !store.events(&studio.conversation, 0)?.iter().any(|e| {
+            matches!(&e.body, EventBody::Answer {question_id,..} if question_id==older)
+        })
+    );
+    assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+    studio
+        .answer(qid, AnswerChoice::Choice { index: 1 })
+        .await?;
+    let proof = studio.tool("render_targets", targets.clone()).await?["cadSelection"].clone();
+    assert_eq!(proof, json!({"questionId":qid,"occurrence":"2/5"}));
+    assert!(
+        studio
+            .tool("render_targets", json!({"pageId":OTHER,"materialSeq":1}))
+            .await?["cadSelection"]
+            .is_null()
+    );
+
+    let mut state = Store::open(studio.dir.path().join("studio"))?;
+    let second_project = "native-scope-peer";
+    let route = studio.dir.path().join("route.csv");
+    let bom = studio.dir.path().join("bom.xlsx");
+    let tree = SolidCraft::new(&exe).assembly(&step, &studio.dir.path().join("cad"))?;
+    state.create_project(
+        import_project(
+            ProjectMeta {
+                id: second_project.into(),
+                name: "另一个合成项目".into(),
+                model: String::new(),
+                revision: "1".into(),
+            },
+            &route,
+            &bom,
+            &tree,
+            &[],
+        )?,
+        &[
+            SourceFile {
+                name: "route.csv",
+                path: &route,
+            },
+            SourceFile {
+                name: "bom.xlsx",
+                path: &bom,
+            },
+            SourceFile {
+                name: "controlled.step",
+                path: &step,
+            },
+        ],
+        Some(2),
+        None,
+    )?;
+    studio.request(Method::POST, &format!("/api/projects/{second_project}/pages/{TARGET}/recipe"), Some(json!({
+        "by":"测试工程师","basis":"合成跨项目核验","kind":"assembly","hsf":false,"esd":false,"noNewMaterial":false,
+        "steps":["按工艺路线核对"],"parameters":[],
+        "materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":1},
+            "basis":{"kind":"routing","reference":"合成路线用量栏"}}]
+    })), false).await?;
+    for project in [PROJECT, second_project] {
+        let model = state.conversation(&studio.conversation)?.model;
+        let cid = state
+            .create_conversation("独立核对", Some(project), ChatMode::Dispatch, model.clone())?
+            .id;
+        state.start_turn(
+            &cid,
+            UserMessage {
+                text: "读取本对话资料".into(),
+                mentions: vec![],
+                focus: None,
+                attachments: vec![],
+            },
+            ChatMode::Dispatch,
+            model,
+        )?;
+        let seat = studio.state.open_seat(&cid, "main", SeatRole::Main)?;
+        let arguments = targets.clone();
+        let public = studio.app.clone().oneshot(Request::post(format!("/mcp/{cid}/main"))
+            .header(header::HOST,"127.0.0.1").header(header::CONTENT_TYPE,"application/json")
+            .header(TOKEN_HEADER,seat)
+            .body(Body::from(serde_json::to_vec(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"render_targets","arguments":arguments}
+            }))?))?).await?;
+        let data: Value = serde_json::from_slice(&to_bytes(public.into_body(), 32 * 1024).await?)?;
+        assert_ne!(data["result"]["isError"], true);
+        let output: Value = serde_json::from_str(
+            data["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("工序候选")?,
+        )?;
+        assert_eq!(output["bomRow"], 2);
+        assert_eq!(output["candidates"]["total"], 3); // 同一行、两个实体和一个空父级。
+        assert!(output["cadSelection"].is_null(), "不继承另一对话的选择证据");
+        let wrong = studio
+            .app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/conversations/{cid}/questions/{qid}/answer"))
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"answer":{"kind":"choice","index":1}}"#))?,
+            )
+            .await?;
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.turns(&cid)?.len(), 1);
+        assert!(
+            !state
+                .events(&cid, 0)?
+                .iter()
+                .any(|e| matches!(e.body, EventBody::Answer { .. }))
+        );
+    }
+
+    let queued = studio.tool("render", order("2/5", "top")).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"]).await?["state"]["kind"],
+        "done"
+    );
+    let project = store.project(PROJECT)?;
+    let view = project
+        .views
+        .iter()
+        .find(|view| view.id == PANEL)
+        .ok_or("图位")?;
+    let ViewSource::Cad { recipe } = &view.source else {
+        return Err("未保存 CAD 配方".into());
+    };
+    assert_eq!(recipe.selectors[0].occurrence_path, "2/5");
+    assert!(recipe.camera.target[0] > 55.0, "相同图号第二件应在装配右侧");
+
+    let pending = studio.tool("ask", ask).await?;
+    let qid = pending["questionId"].as_str().ok_or("待确认问题")?;
+    let (source, _) = store.step_source(PROJECT)?;
+    let original = fs::read(&source)?;
+    let mut restored_wrong = original.clone();
+    restored_wrong.push(b'\n'); // 同一有效模型，但不是已确认摘要的原件。
+    fs::write(&source, restored_wrong)?;
+    let response = studio
+        .post_answer(qid, AnswerChoice::Choice { index: 0 })
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let events = store.events(&studio.conversation, 0)?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.body,EventBody::Answer{question_id,..} if question_id==qid))
+    );
+    assert!(studio.tool("render_targets", targets.clone()).await?["cadSelection"].is_null());
+    fs::write(&source, original)?;
+    studio.recipe_at(OTHER, 0).await?;
+    studio.recipe(2).await?;
+    assert!(studio.tool("render_targets", targets).await?["cadSelection"].is_null());
+    let queued = studio.tool("render", order("2/4", "top")).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"]).await?["state"]["kind"],
+        "done"
+    );
+    let project = store.project(PROJECT)?;
+    let view = project
+        .views
+        .iter()
+        .find(|v| v.id == PANEL)
+        .ok_or("原工序图位")?;
+    let ViewSource::Cad { recipe } = &view.source else {
+        return Err("未保存 CAD 配方".into());
+    };
+    assert_eq!(recipe.selectors[0].occurrence_path, "2/4");
+    assert!(
+        recipe.camera.target[0].abs() < 15.0,
+        "同一图号第一件应在装配原点附近"
+    );
     Ok(())
 }

@@ -265,6 +265,10 @@ pub enum EventBody {
         /// 这几项算已处理，“先跳过”不算。
         #[serde(default)]
         findings: Vec<String>,
+        /// 由 Studio 从当前归档生成；没有它的普通问答不构成 CAD 选件证据。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cad_selection: Option<CadSelectionQuestion>,
     },
     Answer {
         question_id: String,
@@ -371,6 +375,22 @@ pub struct RepeatedCall {
 pub enum ActivityStage {
     ModelWorking,
     ToolPermissionDenied,
+}
+
+/// 单件工序从同一来料行的多个可靠 STEP 实例中选一个。选项顺序与 Answer 索引一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CadSelectionQuestion {
+    pub project_id: String,
+    pub operation_id: String,
+    pub page_id: String,
+    pub material_seq: u32,
+    pub bom_row: u32,
+    /// 归档的解析行及原件摘要（已登记时）；历史项目不猜测 BOM 的归档角色。
+    pub bom_evidence_sha256: String,
+    pub step_sha256: String,
+    pub occurrences: Vec<String>,
 }
 
 /// 提问卡的一个选项。
