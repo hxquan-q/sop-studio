@@ -317,7 +317,18 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
                       aria-selected={selected}
                       onClick={() => navigate({ page: "review", revision: item.number })}
                     >
-                      <TableCell className="font-semibold">{item.number}</TableCell>
+                      <TableCell className="font-semibold">
+                        <Button asChild variant="link" size="sm" className="h-auto min-h-8 px-1 font-semibold">
+                          <a
+                            href={routeHref({ page: "review", revision: item.number })}
+                            aria-label={`修订 R${item.number}`}
+                            aria-current={selected ? "page" : undefined}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            {item.number}
+                          </a>
+                        </Button>
+                      </TableCell>
                       <TableCell className="max-w-56">
                         <span className="block truncate" title={item.origin.kind === "excelReturn" ? item.origin.fileName : undefined}>
                           {originLabel(item.origin)}
