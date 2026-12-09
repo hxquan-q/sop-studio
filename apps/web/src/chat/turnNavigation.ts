@@ -4,7 +4,7 @@ import type { UserMessage } from "../model/UserMessage";
 import { describeArtifact } from "./ArtifactCard";
 import type { Workspace } from "./labels";
 import type { Block, Part, Replay, TurnView } from "./replay";
-import { waitingQuestion } from "./replay";
+import { questionCanBeAnswered, waitingQuestionIds } from "./replay";
 
 type Group = { kind: "agent"; key: string; blocks: Block[] } | Extract<Part, { kind: "steer" | "compacted" }>;
 
@@ -32,7 +32,7 @@ export function turnGroups(turn: TurnView): Group[] {
 export type TranscriptDestination = { messageId: string; focusId: string };
 export type DirectoryKind = "decision" | "active" | "artifact" | "turn";
 export type DirectoryEntry = TranscriptDestination & {
-  id: string; group: DirectoryKind; title: string; detail: string; search?: string;
+  id: string; group: DirectoryKind; title: string; detail: string; search?: string; questionId?: string;
   attachments?: { names: readonly string[]; only: boolean; source: "opening" | "follow-up" };
 };
 
@@ -68,9 +68,12 @@ function requestEntry(message: UserMessage, messageId: string, detail: string, f
   };
 }
 
-export function questionDestination(state: Replay, questionId: string): TranscriptDestination | undefined {
-  if (!state.running) return undefined;
-  for (const group of turnGroups(state.running)) {
+export function questionDestination(state: Replay, questionId: string, recordedTurns: readonly Turn[] = [],
+  unavailable?: (questionId: string) => boolean): TranscriptDestination | undefined {
+  if (unavailable?.(questionId) || !questionCanBeAnswered(state, questionId, recordedTurns)) return undefined;
+  const item = state.items.findLast((entry) => entry.kind === "turn" && entry.turn.id === state.asks[questionId]?.turnId);
+  if (item?.kind !== "turn") return undefined;
+  for (const group of turnGroups(item.turn)) {
     if (group.kind !== "agent") continue;
     if (group.blocks.some((part) => part.kind === "ask" && part.questionId === questionId)) {
       return { messageId: group.key, focusId: `ask-${questionId}` };
@@ -81,7 +84,8 @@ export function questionDestination(state: Replay, questionId: string): Transcri
 
 export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, conversationLoaded, activeProjectId, ws, turns: recordedTurns, unavailableQuestion }: DirectoryContext) {
   const results: DirectoryEntry[] = [];
-  const openQuestion = feedAvailable && !stopping ? waitingQuestion(state, recordedTurns, unavailableQuestion) : undefined;
+  const openQuestions = new Set(feedAvailable && !stopping && conversationLoaded !== false
+    ? waitingQuestionIds(state, recordedTurns, unavailableQuestion) : []);
   const turns = state.items.filter((item) => item.kind === "turn").map((item) => item.turn);
   const workspace = cid && ws && conversationProject === ws.projectId ? ws : undefined;
   const available = feedAvailable && !stopping;
@@ -105,10 +109,13 @@ export function readDirectory({ state, feedAvailable, stopping, cid, conversatio
         const block = group.blocks[i]!;
         const id = blockAnchorId(turn.id, block.key);
         const location = { id, messageId: group.key, focusId: id };
-        if (block.kind === "ask" && openQuestion && block.questionId === openQuestion) {
-          const prompt = state.asks[openQuestion]?.prompt;
-          if (prompt) results.push({ ...location, focusId: `ask-${openQuestion}`,
-            group: "decision", title: prompt, detail: "待回答" });
+        if (block.kind === "ask" && openQuestions.delete(block.questionId)) {
+          const question = state.asks[block.questionId];
+          const cad = question?.cadSelection;
+          const sheet = cad && workspace?.projectId === cad.projectId
+            ? workspace.pages.find(({ id, operationId }) => id === cad.pageId && operationId === cad.operationId)?.sheetName : undefined;
+          if (question?.prompt) results.push({ ...location, focusId: `ask-${block.questionId}`, questionId: block.questionId,
+            group: "decision", title: question.prompt, detail: sheet ? `待回答 · ${sheet}` : "待回答" });
         } else if (block.kind === "plan" && available && !state.running && !block.approved && !block.superseded && !planFound) {
           planFound = true;
           results.push({ ...location, group: "decision", title: "审批执行计划", detail });

@@ -27,8 +27,8 @@ import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
-import { runningTurnActivity, waitingQuestion } from "./replay";
-import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator";
+import { runningTurnActivity, waitingQuestionIds } from "./replay";
+import { TranscriptNavigator, type QuestionsOpener, type TranscriptJump } from "./TranscriptNavigator";
 import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import type { SentReferenceVisit } from "./SentReferences";
@@ -83,6 +83,7 @@ export function ChatPanel({
   } | undefined>(undefined);
   const pick = useRef<(() => void) | null>(null);
   const jump = useRef<TranscriptJump | null>(null);
+  const openQuestions = useRef<QuestionsOpener | null>(null);
   const restore = useRef<((text: string) => boolean) | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState("");
   const creating = useRef<Promise<string> | undefined>(undefined);
@@ -271,7 +272,7 @@ export function ChatPanel({
     return Boolean(cad && (cad.projectId !== owner || cad.projectId !== questionProject
       || (currentProject !== null && cad.projectId !== currentProject) || hasCadConflict(id)));
   }, [state.asks, owner, questionProject, currentProject, hasCadConflict]);
-  const questionId = feedAvailable && !stopping && view ? waitingQuestion(state, view.turns, unavailableQuestion) : undefined;
+  const questionIds = feedAvailable && !stopping && view ? waitingQuestionIds(state, view.turns, unavailableQuestion) : [];
   const activity = runningTurnActivity(state);
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
@@ -322,16 +323,22 @@ export function ChatPanel({
           <Button size="xs" variant="outline" onClick={reload}>重新连接</Button>
         </div>
       )}
-      {questionId && (
-        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
-          <span className="font-medium text-warning">当前提问</span>
-          <Button size="xs" variant="outline" onClick={() => {
-            const target = questionDestination(state, questionId);
-            if (target && jump.current?.(target)) return;
-            const card = document.getElementById(`ask-${questionId}`);
-            card?.scrollIntoView?.({ block: "nearest" });
-            card?.focus({ preventScroll: true });
-          }}>定位提问</Button>
+      {questionIds.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
+          <span className="font-medium text-warning">{questionIds.length > 1 ? `待回答 ${questionIds.length} 项` : "当前提问"}</span>
+          <Button type="button" size="xs" variant="outline" onClick={(event) => {
+            if (questionIds.length > 1) {
+              openQuestions.current?.(event.currentTarget);
+              return;
+            }
+            const id = questionIds[0];
+            const target = id && questionDestination(state, id, view?.turns, unavailableQuestion);
+            if (!target || jump.current?.(target)) return;
+            const card = document.getElementById(target.focusId);
+            if (!card || !chatRegion.current?.contains(card)) return;
+            card.scrollIntoView?.({ block: "nearest" });
+            card.focus({ preventScroll: true });
+          }}>{questionIds.length > 1 ? "查看待答提问" : "定位提问"}</Button>
         </div>
       )}
       {state.running && stop.phase !== "idle" && (
@@ -441,7 +448,7 @@ export function ChatPanel({
               {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
                 : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
                 : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
-                : questionId ? <WorkbenchStatus tone="warning">待处理提问</WorkbenchStatus>
+                : questionIds.length > 0 ? <WorkbenchStatus tone="warning">待处理提问</WorkbenchStatus>
                 : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
                 : activity === "working" ? <WorkbenchStatus tone="info">执行中</WorkbenchStatus>
                 : activity === "toolRequested" ? <WorkbenchStatus tone="info">工具已请求</WorkbenchStatus>
@@ -451,7 +458,7 @@ export function ChatPanel({
           <ChatProjectContext cid={cid} conversation={view?.conversation} workspace={headerWorkspace} projectNames={projectNames} />
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} />}
+          {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} openQuestionsRef={openQuestions} />}
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
