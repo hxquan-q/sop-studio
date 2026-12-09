@@ -102,7 +102,7 @@ function ImportStatus({ state, folder }: { state: FolderState; folder: FolderVie
 }
 
 /** 项目栏里的「原件」：文件夹里的资料、用处和导入现状；可以拖进或选文件放进文件夹。 */
-export function FolderSources({ folder, onRelocate }: { folder: FolderView; onRelocate: () => void }) {
+export function FolderSources({ folder, onRelocate }: { folder: FolderView; onRelocate: (opener?: HTMLElement) => void }) {
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const { state } = folder;
@@ -119,7 +119,7 @@ export function FolderSources({ folder, onRelocate }: { folder: FolderView; onRe
         <div role="alert" className="flex flex-col gap-2 rounded-md bg-warning-soft p-2 text-xs text-warning">
           <span className="flex items-center gap-2 font-medium"><FolderX className="size-3.5" />文件夹不在原位置</span>
           <code className="font-mono break-all text-foreground/70">{state.folder}</code>
-          <Button size="xs" variant="outline" className="self-start bg-background" onClick={onRelocate}>重新定位</Button>
+          <Button size="xs" variant="outline" className="self-start bg-background" onClick={(event) => onRelocate(event.currentTarget)}>重新定位</Button>
         </div>
       </SidebarGroup>
     );
