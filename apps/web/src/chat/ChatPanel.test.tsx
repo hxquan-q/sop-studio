@@ -144,3 +144,52 @@ it("停止发出后到这一轮结束前显示正在停止，不能再停；停�
   expect(await screen.findByRole("button", { name: "发送" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "正在停止" })).toBeNull();
 });
+
+it("旧轮重试不会清未发送的文字或附件；实际发送该草稿后才清", async () => {
+  localStorage.setItem("sop-studio.conversation", "c1");
+  vi.stubGlobal("EventSource", FakeSource);
+  const oldMessage = { text: "上一轮的请求", mentions: [], attachments: [] };
+  const attachment = { id: "synthetic-receipt", name: "合成待发送.csv", mediaType: "text/csv", bytes: 5 };
+  const unsent = "没发送的本轮输入";
+  const key = "sop-studio.draft:c1";
+  sessionStorage.setItem(key, JSON.stringify({ text: unsent, mentions: [], attachments: [attachment] }));
+  const fetch = vi.fn(async (url: string, _options?: RequestInit) => {
+    if (url === "/api/conversations") return Response.json([]);
+    if (url === "/api/conversations/c1") return Response.json({ conversation, turns: [], tasks: [] });
+    if (url === "/api/conversations/c1/messages") return Response.json({ id: "message" });
+    return new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const panel = () => (
+    <TooltipProvider>
+      <SidebarProvider>
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
+          onToggleCanvas={() => {}} />
+      </SidebarProvider>
+    </TooltipProvider>
+  );
+  const posted = () => fetch.mock.calls.filter(([url]) => url === "/api/conversations/c1/messages")
+    .map(([, options]) => JSON.parse(options?.body as string).message);
+  const first = render(panel());
+  emit({ kind: "turnStarted", message: oldMessage, mode: "dispatch", model });
+  emit({ kind: "error", message: "合成轮次失败" });
+  emit({ kind: "turnFinished", outcome: { kind: "failed", message: "合成轮次失败" }, pages: [], cells: 0 });
+  const retry = await screen.findByRole("button", { name: "重试" });
+  await act(async () => { fireEvent.click(retry); });
+  expect(posted()).toEqual([oldMessage]);
+
+  first.unmount();
+  const second = render(panel());
+  const input = await screen.findByRole("combobox", { name: "消息" });
+  expect(input).toHaveValue(unsent);
+  expect(screen.getByRole("button", { name: `移除 ${attachment.name}` })).toBeVisible();
+  await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+  expect(posted()).toEqual([oldMessage, { text: unsent, mentions: [], attachments: [attachment] }]);
+  expect(input).toHaveValue("");
+  expect(sessionStorage.getItem(key)).toBeNull();
+
+  second.unmount();
+  render(panel());
+  expect(await screen.findByRole("combobox", { name: "消息" })).toHaveValue("");
+  expect(screen.queryByRole("button", { name: `移除 ${attachment.name}` })).not.toBeInTheDocument();
+});
