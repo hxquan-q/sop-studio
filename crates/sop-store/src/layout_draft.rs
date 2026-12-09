@@ -129,7 +129,8 @@ fn check(
 }
 
 impl Store {
-    fn library_or_empty(&self) -> Result<CompanyLibrary> {
+    /// 公司库；还没有时给空库。
+    pub fn library_or_empty(&self) -> Result<CompanyLibrary> {
         match self.library() {
             Ok(library) => Ok(library),
             Err(StoreError::NotFound(_)) => Ok(empty_library()),

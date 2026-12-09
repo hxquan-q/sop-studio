@@ -10,7 +10,6 @@ import { navigate, useRoute, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
-import { LibraryImport } from "./pages/LibraryImport";
 import { LayoutPage } from "./pages/layout/LayoutPage";
 import { NewProjectForm } from "./pages/NewProjectForm";
 import { ProjectPage } from "./pages/ProjectPage";
@@ -401,16 +400,18 @@ function Live() {
   }, [selectProject, retry]);
 
   // 对话里建好项目后从面板打开它，和表单新建走同一条路。
-  const chat = { projects: result.status === "ready" ? result.data.projects : undefined, onOpenProject: created };
+  const chat = {
+    projects: result.status === "ready" ? result.data.projects : undefined,
+    onNewProject: () => setCreating(true),
+    onOpenProject: created,
+  };
   if (result.status === "loading") return <Shell chat={chat}>{() => <Loading />}</Shell>;
   if (result.status === "error") return <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
   const { projects, library } = result.data;
 
-  if (!library?.layouts.length) return <Shell chat={{ ...chat, forceCanvas: true }}>{() => <LibraryImport onImported={retry} />}</Shell>;
-
   if (creating) return (
     <Shell chat={{ ...chat, forceCanvas: true }}>
-      {() => <NewProjectForm layouts={library.layouts} onCancel={() => setCreating(false)} onCreated={created} />}
+      {() => <NewProjectForm layouts={library?.layouts ?? []} onCancel={() => setCreating(false)} onCreated={created} />}
     </Shell>
   );
 
