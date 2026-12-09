@@ -117,7 +117,7 @@ export function Composer({
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
   const waitingForFiles = uploads.length > 0 || recognizing > 0 || workbooks.length > 0;
-  const showStop = running && empty && !sending;
+  const showSend = !stopping && (!running || !empty || sending);
   const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
   const items = mentionItems(ws);
@@ -424,22 +424,25 @@ export function Composer({
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          {stopping ? (
-            <Button size="icon-sm" variant="secondary" aria-label="正在停止" aria-disabled
-              className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50">
-              <Spinner />
-            </Button>
-          ) : showStop ? (
-            <Button size="icon-sm" variant="secondary" className="ml-auto rounded-full" aria-label="停止" onClick={onStop}>
-              <Square className="fill-current" />
-            </Button>
-          ) : (
-            // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
-            <Button size="icon-sm" className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
-              aria-label="发送" aria-disabled={empty || sending || disabled || waitingForFiles} onClick={() => void submit(false)}>
-              {sending ? <Spinner /> : <ArrowUp />}
-            </Button>
-          )}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {running && (stopping ? (
+              <Button size="icon-sm" variant="secondary" aria-label="正在停止" aria-disabled
+                className="rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50">
+                <Spinner />
+              </Button>
+            ) : (
+              <Button size="icon-sm" variant="secondary" className="rounded-full" aria-label="停止" onClick={onStop}>
+                <Square className="fill-current" />
+              </Button>
+            ))}
+            {showSend && (
+              // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
+              <Button size="icon-sm" className="rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
+                aria-label="发送" aria-disabled={empty || sending || disabled || waitingForFiles} onClick={() => void submit(false)}>
+                {sending ? <Spinner /> : <ArrowUp />}
+              </Button>
+            )}
+          </div>
         </InputGroupAddon>
       </InputGroup>
       {dragging && (

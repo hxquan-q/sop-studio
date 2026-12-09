@@ -32,6 +32,8 @@ const EXTRACT_STARTER = "从成品 SOP 抽取版式";
 const BLANK_STARTERS = ["用 STEP、BOM 和工艺路线建项目", EXTRACT_STARTER];
 const PROJECT_STARTERS = ["起草工序分料、正文与白模细节配图", "生成新修订并执行独立复审", EXTRACT_STARTER];
 
+type StopAttempt = { turnId: string; state: "pending" } | { turnId: string; state: "failed"; error: string };
+
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
   ws, focus, currentOperation, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
@@ -62,8 +64,8 @@ export function ChatPanel({
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
-  // 发出停止的那一轮；它真正结束（事件流里不再进行中）前一直算正在停止。
-  const [stopped, setStopped] = useState<string>();
+  const stopRequests = useRef(new Map<string, StopAttempt>());
+  const [stopAttempts, setStopAttempts] = useState<ReadonlyMap<string, StopAttempt>>(new Map());
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
@@ -177,13 +179,28 @@ export function ChatPanel({
   }
 
   const running = state.running?.id;
-  const stopping = running !== undefined && stopped === running;
+  const latestStop = cid ? stopAttempts.get(cid) : undefined;
+  const currentStop = latestStop?.turnId === running ? latestStop : undefined;
+  const stopping = currentStop?.state === "pending";
+  const stopError = currentStop?.state === "failed" ? currentStop.error : undefined;
+
+  function updateStop(id: string, request?: StopAttempt) {
+    if (request) stopRequests.current.set(id, request);
+    else stopRequests.current.delete(id);
+    setStopAttempts(new Map(stopRequests.current));
+  }
 
   function stop() {
-    if (!cid || running === undefined || stopping) return;
-    setStopped(running);
-    void run(() => stopTurn(cid)).then((ok) => {
-      if (!ok) setStopped(undefined);
+    if (!cid || running === undefined) return;
+    const previous = stopRequests.current.get(cid);
+    if (previous?.turnId === running && previous.state === "pending") return;
+    const request: StopAttempt = { turnId: running, state: "pending" };
+    updateStop(cid, request);
+    // HTTP 成功不等于已停止；终态只由轮次事件确认。迟到的失败也只能更新发出时的请求。
+    void stopTurn(cid).catch((e: unknown) => {
+      if (stopRequests.current.get(cid) === request) {
+        updateStop(cid, { turnId: running, state: "failed", error: errorText(e) });
+      }
     });
   }
 
@@ -220,11 +237,14 @@ export function ChatPanel({
           {onOpenProject && <Button size="sm" variant="outline" onClick={() => onOpenProject(owner)}>打开</Button>}
         </div>
       )}
-      {actionError && (
+      {(stopError ?? actionError) && (
         <p role="alert" className="flex items-start gap-2 rounded-lg bg-destructive-soft px-3 py-2 text-sm text-destructive">
-          <span className="min-w-0 flex-1 break-all">{actionError}</span>
+          <span className="min-w-0 flex-1 break-all">{stopError ?? actionError}</span>
           <Button size="icon-xs" variant="ghost" aria-label="关闭提示" className="text-destructive hover:text-destructive"
-            onClick={() => setActionError("")}>
+            onClick={() => {
+              if (stopError !== undefined && cid) updateStop(cid);
+              else setActionError("");
+            }}>
             <X />
           </Button>
         </p>
@@ -318,7 +338,8 @@ export function ChatPanel({
       <header className="flex h-12 shrink-0 items-center gap-1 border-b px-3">
         {(!sidebarOpen || isMobile) && <SidebarTrigger aria-label="展开侧栏" className="text-muted-foreground" />}
         <h1 className="min-w-0 truncate px-1 text-sm font-medium">{cid ? view?.conversation.title ?? "对话" : "新对话"}</h1>
-        {state.running && <span aria-label="运行中" role="img" className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />}
+        {state.running && <span aria-label={stopping ? "正在停止" : "运行中"} role="img"
+          className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />}
         <div className="ml-auto flex items-center gap-0.5">
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
