@@ -314,7 +314,9 @@ async fn generate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Revision>> {
+    let jobs = Arc::clone(&state.renders);
     with_store(&state, move |s| {
+        renders::check_idle(&jobs, &id)?;
         let rev = s.generate(&id)?;
         s.verify_waiting(&id, &rev)?;
         Ok(rev)

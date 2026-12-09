@@ -17,11 +17,12 @@ import { Input } from "@/components/ui/input";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
 import { MessageScrollerItem } from "@/components/ui/message-scroller";
 import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
 } from "@/components/ui/trace";
 import { cn } from "@/lib/utils";
-import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent, stopTurn } from "../lib/chat";
+import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
 import type { Actor } from "../model/Actor";
@@ -43,6 +44,9 @@ export type ThreadContext = {
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   resend: (message: UserMessage) => void;
   editPlan: () => void;
+  /** 停止进行中的一轮；已发出停止、这一轮还没结束时为 `stopping`。 */
+  stop: () => void;
+  stopping: boolean;
 };
 
 export function Thread({ ctx }: { ctx: ThreadContext }) {
@@ -219,10 +223,11 @@ const TOOL_ICONS: Record<string, LucideIcon> = {
   generate: FileText,
 };
 
-type ToolState = "done" | "running" | "blocked" | "failed";
+type ToolState = "done" | "running" | "blocked" | "failed" | "interrupted";
 
 function toolState(call: ToolCall, live: boolean): ToolState {
-  if (!call.outcome) return live ? "running" : "done";
+  // 所属的一轮已经停止或出错，工具却没回结果：没做完，不算完成。
+  if (!call.outcome) return live ? "running" : "interrupted";
   return call.outcome.kind === "ok" ? "done" : call.outcome.kind;
 }
 
@@ -265,8 +270,8 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
 function Tool({ call, live }: { call: ToolCall; live: boolean }) {
   const state = toolState(call, live);
   const C = state === "blocked" ? ShieldAlert : state === "running" ? LoaderCircle : state === "failed" ? OctagonX
-    : TOOL_ICONS[call.tool] ?? Wrench;
-  const meta = state === "failed" ? "失败" : !call.outcome && !live ? "没有结果" : undefined;
+    : state === "interrupted" ? CircleMinus : TOOL_ICONS[call.tool] ?? Wrench;
+  const meta = state === "failed" ? "失败" : state === "interrupted" ? "未完成" : undefined;
   const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : "";
   return (
     <TraceCollapsible data-state-kind={state}>
@@ -531,7 +536,9 @@ function Stall({ block, ctx }: { block: Extract<Block, { kind: "stall" }>; ctx: 
       {block.open && cid && (
         <div className="flex gap-2">
           <Button size="sm" variant="outline" onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
-          <Button size="sm" variant="ghost" onClick={() => void ctx.run(() => stopTurn(cid))}>停止</Button>
+          <Button size="sm" variant="ghost" disabled={ctx.stopping} onClick={ctx.stop}>
+            {ctx.stopping && <Spinner />}{ctx.stopping ? "正在停止" : "停止"}
+          </Button>
         </div>
       )}
     </div>

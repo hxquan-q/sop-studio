@@ -421,7 +421,12 @@ fn answer_text(
         }
         AnswerChoice::Skipped => "先跳过，先做不依赖它的事".to_owned(),
     };
-    Ok(format!("回答 {qid}「{prompt}」：{said}"))
+    Ok(format!("{}{said}", answer_prefix(qid, prompt)))
+}
+
+/// 回答问题时代工程师交给 Agent 的那句话的开头，含 Agent 自己写的问题原文。
+pub(crate) fn answer_prefix(qid: &str, prompt: &str) -> String {
+    format!("回答 {qid}「{prompt}」：")
 }
 
 /// 记下回答，让等它的账本项接着做。写之前再核对一遍，同时答两次时后到的报冲突。

@@ -193,7 +193,7 @@ function PageWorkspace({
   ) : null;
   const rail: RailItem[] = [];
   if (cells.length > 0) rail.push({ label: "本页改动", icon: GitCompare, count: cells.length, tone: "accent",
-    content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={setSelected} /></div> });
+    content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={setSelected} assetUrl={assetUrl} /></div> });
   if (proposalSection) rail.push({ label: "修改建议", icon: Lightbulb, count: proposals.proposals.length, tone: "accent",
     content: <div className={inspectorClass}>{proposalSection}</div> });
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
@@ -230,7 +230,7 @@ function PageWorkspace({
           <>
             {pageActions}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
-              onSelect={setSelected} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} />
+              onSelect={setSelected} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} assetUrl={assetUrl} />
             {commentSection}
           </>
         )}

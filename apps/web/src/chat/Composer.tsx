@@ -21,6 +21,7 @@ import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
 import { navigate } from "../lib/route";
 import type { Attachment as AttachmentFile } from "../model/Attachment";
+import { readDraft, saveDraft } from "./drafts";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { ModelRef } from "../model/ModelRef";
@@ -44,9 +45,11 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 const WORKBOOK = /\.xlsx$/i;
 
 export function Composer({
-  ws, projectId, focus, settings, mode, model, onMode, onModel, running, disabled, value, onValue, inputRef, pickRef, ledger,
-  alert, ensureConversation, onSend, onStop, run,
+  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, stopping = false, disabled, value, onValue, inputRef,
+  pickRef, ledger, alert, ensureConversation, onSend, onStop, run,
 }: {
+  /** 这段输入所属的对话；还没建出来时为空。没发出的引用和附件按它记着。 */
+  draftKey?: string;
   ws?: Workspace;
   /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
   projectId?: string;
@@ -58,6 +61,8 @@ export function Composer({
   onMode: (mode: ChatMode) => void;
   onModel: (model: ModelRef) => void;
   running: boolean;
+  /** 已发出停止，这一轮还没结束：不能再停，也不能发送。 */
+  stopping?: boolean;
   /** 没有可用的模型服务。 */
   disabled: boolean;
   value: string;
@@ -73,9 +78,9 @@ export function Composer({
   onStop: () => void;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
 }) {
-  const [mentions, setMentions] = useState<string[]>([]);
+  const [mentions, setMentions] = useState<string[]>(() => readDraft(draftKey).mentions);
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
+  const [attachments, setAttachments] = useState<AttachmentFile[]>(() => readDraft(draftKey).attachments);
   const [uploading, setUploading] = useState(0);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -93,6 +98,8 @@ export function Composer({
     };
   }, []);
 
+  useEffect(() => saveDraft(draftKey, { mentions, attachments }), [draftKey, mentions, attachments]);
+
   useEffect(() => {
     if (!pickRef) return;
     pickRef.current = () => fileInput.current?.click();
@@ -106,14 +113,14 @@ export function Composer({
   const providers = usableModels(settings);
   const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
-  const stopping = running && empty && !sending;
+  const showStop = running && empty && !sending;
   const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
   const items = mentionItems(ws);
   const byValue = new Map(items.map((item) => [item.value, item]));
 
   async function submit(interrupt: boolean) {
-    if (empty || sending || disabled) return;
+    if (empty || sending || disabled || stopping) return;
     setSending(true);
     const sent = await onSend({
       text: value.trim(),
@@ -357,6 +364,11 @@ export function Composer({
             </DropdownMenuContent>
           </DropdownMenu>
           {stopping ? (
+            <Button size="icon-sm" variant="secondary" aria-label="正在停止" aria-disabled
+              className="ml-auto rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50">
+              <Spinner />
+            </Button>
+          ) : showStop ? (
             <Button size="icon-sm" variant="secondary" className="ml-auto rounded-full" aria-label="停止" onClick={onStop}>
               <Square className="fill-current" />
             </Button>

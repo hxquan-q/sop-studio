@@ -738,6 +738,16 @@ impl Driver {
         if prompting {
             turn.stopping = Some(Instant::now() + STOP_GRACE);
         }
+        // 等主 Agent 停下的这段时间里，本轮还没出完的图也不再挂到页上。
+        let (jobs, stop_id) = (Arc::clone(&self.state.renders), id.clone());
+        let cancelled = with_store(&self.state, move |_| {
+            crate::renders::cancel_for_turn(&jobs, &stop_id);
+            Ok(())
+        })
+        .await;
+        if let Err(e) = cancelled {
+            eprintln!("对话 {} 第 {id} 轮的出图未能取消：{}", self.cid, e.message);
+        }
         for sub in subs.into_values() {
             self.end_sub(&id, sub, engineer(), SubAgentState::Stopped)
                 .await;
@@ -909,7 +919,14 @@ impl Driver {
                 .await;
         }
         let id = turn.id.clone();
-        let finished = with_store(&self.state, move |s| s.finish_turn(&id, outcome)).await;
+        let jobs = Arc::clone(&self.state.renders);
+        let finished = with_store(&self.state, move |s| {
+            if outcome != TurnOutcome::Completed {
+                crate::renders::cancel_for_turn(&jobs, &id);
+            }
+            s.finish_turn(&id, outcome)
+        })
+        .await;
         if let Err(e) = finished
             && e.status != StatusCode::CONFLICT
         {

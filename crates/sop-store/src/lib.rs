@@ -33,4 +33,4 @@ pub use scan::{
     require_listed, scan_folder,
 };
 pub use store::{Store, sha256_hex};
-pub use views::RenderedPanel;
+pub use views::{RenderDraft, RenderedPanel};
