@@ -248,9 +248,9 @@ function SigningLedger({
         {draftPages.length > 0 && <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1">
           {draftPages.map((pageId) => {
             const location = pageLocation(pageId, pages);
-            return location && <Button key={pageId} asChild variant="link" size="sm" className="h-auto min-w-0 px-0 text-left whitespace-normal">
+            return location ? <Button key={pageId} asChild variant="link" size="sm" className="h-auto min-w-0 px-0 text-left whitespace-normal">
               <a href={location.href} className="wrap-anywhere">看差异 · {location.name}</a>
-            </Button>;
+            </Button> : <span key={pageId} className={cn(muted, "wrap-anywhere")}>工序页不可用 · {pageId}</span>;
           })}
         </div>}
         {updateActions && <div className="flex flex-wrap gap-2">{updateActions}</div>}

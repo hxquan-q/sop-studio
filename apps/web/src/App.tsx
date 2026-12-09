@@ -234,6 +234,8 @@ function LiveProject({
   }
 
   async function returnWorkbook(file: File) {
+    const startedAt = window.location.href;
+    const startedVersion = navigationVersion.current;
     setMutation("return");
     setWorkbookError("");
     setReturnFeedback({ kind: "reading", fileName: file.name });
@@ -241,7 +243,9 @@ function LiveProject({
       const revision = await uploadRevision(projectId, file);
       if (!ownsWorkspace()) return;
       setReturnFeedback(undefined);
-      navigate({ page: "review", revision: revision.number });
+      if (window.location.href === startedAt && navigationVersion.current === startedVersion) {
+        navigate({ page: "review", revision: revision.number });
+      }
       refresh();
     } catch (error) {
       if (ownsWorkspace()) setReturnFeedback(returnFailure(file.name, error));
