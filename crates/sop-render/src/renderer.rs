@@ -987,6 +987,11 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
     if request.rect.cx <= 0 || request.rect.cy <= 0 {
         return Err(RenderError::Invalid("面板尺寸无效".to_owned()));
     }
+    if !request.focus.is_empty() && request.rect.cy < plan::BOX_HEIGHT {
+        return Err(RenderError::Invalid(
+            "图位太矮，无法放下标注框，请选择更高的图位".to_owned(),
+        ));
+    }
     if request.focus.len() * RAYS_PER_FOCUS > MAX_RAYS {
         return Err(RenderError::Invalid(format!(
             "一张图最多标注 {} 个焦点件",
@@ -1412,6 +1417,23 @@ mod tests {
         assert_eq!(display_name("密封圈:1"), "密封圈");
         assert_eq!(display_name("A:B"), "A:B");
         assert_eq!(display_name(":3"), ":3");
+    }
+
+    #[test]
+    fn only_annotated_requests_need_enough_height_for_one_callout() {
+        let mut order = request(None, None);
+        order.rect.cy = plan::BOX_HEIGHT - 1;
+        assert!(matches!(
+            order.check(),
+            Err(RenderError::Invalid(reason)) if reason.contains("图位太矮")
+        ));
+        order.rect.cy = plan::BOX_HEIGHT;
+        assert!(order.check().is_ok());
+        order.rect.cy = 190_500;
+        order.purpose = ViewPurpose::Overview;
+        order.focus.clear();
+        order.context.clear();
+        assert!(order.check().is_ok());
     }
 
     #[test]

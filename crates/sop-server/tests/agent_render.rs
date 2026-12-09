@@ -195,6 +195,117 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     Ok(())
 }
 
+/// The same engine fixture must render through ordinary Agent MCP seats. A
+/// single 15-pt row cannot hold the fixed 7-mm callout.
+#[tokio::test]
+#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+async fn native_agent_rejects_short_annotated_slot_without_changing_previous_figure() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
+    );
+    let studio = Studio::new(Some((&exe, &step)))?;
+    studio.recipe(TARGET, 2).await?;
+    studio.recipe(OTHER, 0).await?;
+    let targets = studio.targets(TARGET).await?;
+    let material = &targets["materials"]["items"][0];
+    assert_eq!(material["bomRow"], 2);
+    assert_eq!(material["candidateCount"], 2);
+    let candidates = studio
+        .tool(
+            "render_targets",
+            json!({"pageId": TARGET, "materialSeq": material["seq"]}),
+            true,
+        )
+        .await?;
+    let selected = "2/5"; // explicitly selected by the fixture's engineer
+    assert!(
+        candidates["candidates"]["items"]
+            .as_array()
+            .ok_or("没有已归档候选")?
+            .iter()
+            .any(|candidate| candidate["occurrence"] == selected
+                && candidate["basis"] == "exactDrawing"
+                && candidate["contested"] == false),
+        "{candidates}",
+    );
+    let other = studio.api(&format!("pages/{OTHER}"), None).await?;
+    let order = order(TARGET, &[selected]);
+    let queued = studio.tool("render", order.clone(), true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 40).await?["state"]["kind"],
+        "done"
+    );
+    let before = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(before["panels"][0]["id"], PANEL);
+    let image = before["panels"][0]["image"].as_str().ok_or("工序图")?;
+    let image_url = format!("/api/projects/{PROJECT}/files/{image}");
+    let original = studio.request(Method::GET, &image_url, None, false).await?;
+    assert_eq!(original.0, StatusCode::OK);
+    assert!(original.1.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let proof = studio
+        .tool(
+            "render_targets",
+            json!({"pageId": TARGET, "slot": SLOT}),
+            true,
+        )
+        .await?;
+    assert_eq!(proof["slot"]["image"], image);
+    assert_eq!(proof["slot"]["draft"], true);
+    assert_eq!(
+        proof["cad"]["selectors"]["items"][0]["occurrence"],
+        selected
+    );
+
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let mut library = store.library()?;
+    let layout = &mut library.layouts[0];
+    layout.map.grid.rows_emu[14] = 190_500;
+    layout.map.panel_slots[SLOT] = "O15:AD15".into();
+    store.put_library(&library)?;
+    drop(store);
+    let refusal = studio.tool("render", order, false).await?;
+    let text = refusal.as_str().ok_or("没有出图错误反馈")?;
+    assert!(text.contains("图位太矮") && text.contains("更高"), "{text}");
+    assert!(studio.events()?.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked { .. },
+            render_job_id: None,
+            pages,
+            ..
+        } if pages.is_empty(),
+    )));
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
+        before["panels"]
+    );
+    assert_eq!(
+        studio.request(Method::GET, &image_url, None, false).await?,
+        original
+    );
+    assert_eq!(studio.api(&format!("pages/{OTHER}"), None).await?, other);
+
+    // The same 15-pt slot is legal when no callout has to fit in it.
+    let overview = json!({"pageId":TARGET,"order":{
+        "purpose":"overview","focus":[],"slot":SLOT,"intent":"只显示外形","side":"front"
+    }});
+    let queued = studio.tool("render", overview, true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 40).await?["state"]["kind"],
+        "done"
+    );
+    let after = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(after["callouts"], json!([]));
+    assert_eq!(after["panels"][0]["rect"]["cy"], 190_500);
+    Ok(())
+}
+
 /// 复用 Rust 测试二进制收发 JSON，不要求安装 SolidCraft、GPU、Node 或 Python。
 fn peer_launcher(dir: &Path) -> Result<PathBuf> {
     let test = std::env::current_exe()?;
