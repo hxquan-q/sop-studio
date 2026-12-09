@@ -1,7 +1,9 @@
-import { EyeOff, Star } from "lucide-react";
-import { useMemo, useState } from "react";
+import { EyeOff, FileSpreadsheet, Images, ListChecks, Star, type LucideIcon } from "lucide-react";
+import { useMemo, useRef, useState, type Ref } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Toggle } from "@/components/ui/toggle";
@@ -45,10 +47,12 @@ function StateOverview({
   project,
   filter,
   onFilter,
+  allRef,
 }: {
   project: Project;
   filter: StateKind | null;
   onFilter: (kind: StateKind | null) => void;
+  allRef: Ref<HTMLButtonElement>;
 }) {
   const groups = stateOrder.map((kind) => ({
     kind,
@@ -70,7 +74,7 @@ function StateOverview({
           ))}
       </div>
       <div className="mt-3.5 grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-1.5">
-        <Toggle className={cn(statClass, "data-[state=on]:bg-muted")} pressed={filter === null} onPressedChange={() => onFilter(null)}>
+        <Toggle ref={allRef} className={cn(statClass, "data-[state=on]:bg-muted")} pressed={filter === null} onPressedChange={() => onFilter(null)}>
           <span className={statLabelClass}>全部</span>
           <span className={statCountClass}>{total}</span>
         </Toggle>
@@ -109,7 +113,6 @@ function StateOverview({
 }
 
 function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
-  if (views.length === 0) return <p className="text-sm text-muted-foreground">无视图</p>;
   return (
     <ul className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-3">
       {views.map((view) => {
@@ -149,6 +152,18 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
   );
 }
 
+function OverviewEmpty({ icon: Icon, label, reset }: { icon: LucideIcon; label: string; reset?: () => void }) {
+  return (
+    <Empty className="flex-row justify-start gap-3 rounded-lg border border-solid bg-card p-3 text-left">
+      <EmptyHeader className="min-w-0 flex-row gap-2">
+        <EmptyMedia variant="icon" className="mb-0 rounded-md"><Icon aria-hidden="true" /></EmptyMedia>
+        <EmptyTitle role="status" className="tracking-normal">{label}</EmptyTitle>
+      </EmptyHeader>
+      {reset && <Button size="sm" variant="outline" className="ml-auto shrink-0" onClick={reset}>清除筛选</Button>}
+    </Empty>
+  );
+}
+
 export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = [] }: {
   project: Project;
   pages: Page[];
@@ -157,6 +172,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [tab, setTab] = useState("route");
+  const allFilter = useRef<HTMLButtonElement>(null);
   const rows = useMemo(
     () => (filter ? project.route.filter((operation) => operation.state.kind === filter) : project.route),
     [project.route, filter],
@@ -165,18 +181,25 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
     setFilter(kind);
     setTab("route");
   };
+  function clearFilter() {
+    pickFilter(null);
+    allFilter.current?.focus();
+  }
   return (
     <div className="flex min-h-full flex-col gap-4 bg-canvas px-6 pt-5 pb-8 @max-[560px]/canvas:px-3">
       <h1 id="project-overview-title" className="text-base font-semibold [overflow-wrap:anywhere]">{project.name}</h1>
-      <StateOverview project={project} filter={filter} onFilter={pickFilter} />
+      {project.route.length > 0 && <StateOverview project={project} filter={filter} onFilter={pickFilter} allRef={allFilter} />}
       <Tabs value={tab} onValueChange={setTab} className="gap-3">
         <TabsList>
           <TabsTrigger value="route">工序 <span className="tabular-nums">{rows.length}</span></TabsTrigger>
           <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
           <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
         </TabsList>
-        <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
-          <Table>
+        <TabsContent value="route" className={rows.length > 0 ? "overflow-hidden rounded-lg border bg-card" : undefined}>
+          {rows.length === 0 ? (
+            <OverviewEmpty icon={ListChecks} label={project.route.length > 0 ? "没有符合筛选的工序" : "还没有工序"}
+              reset={filter && project.route.length > 0 ? clearFilter : undefined} />
+          ) : <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>工序号</TableHead>
@@ -227,10 +250,12 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                 </TableRow>
               ))}
             </TableBody>
-          </Table>
+          </Table>}
         </TabsContent>
-        <TabsContent value="book" className="overflow-hidden rounded-lg border bg-card">
-          <Table>
+        <TabsContent value="book" className={project.book.length > 0 ? "overflow-hidden rounded-lg border bg-card" : undefined}>
+          {project.book.length === 0 ? (
+            <OverviewEmpty icon={FileSpreadsheet} label="还没有工作表" />
+          ) : <Table>
             <TableHeader>
               <TableRow>
                 <TableHead className="w-12 text-center">#</TableHead>
@@ -259,10 +284,12 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                 </TableRow>
               ))}
             </TableBody>
-          </Table>
+          </Table>}
         </TabsContent>
         <TabsContent value="views">
-          <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />
+          {project.views.length === 0 ? (
+            <OverviewEmpty icon={Images} label="还没有视图" />
+          ) : <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />}
         </TabsContent>
       </Tabs>
     </div>
