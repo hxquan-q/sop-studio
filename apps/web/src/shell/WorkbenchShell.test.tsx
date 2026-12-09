@@ -19,9 +19,9 @@ const settings: ChatSettings = {
   subAgents: 2, limits: { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
 };
 
-function serve(model: boolean) {
+function serve(model: boolean, projects: readonly Project[] = [project]) {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url === "/api/projects") return Response.json([project]);
+    if (url === "/api/projects") return Response.json(projects);
     if (url === "/api/projects/work") return Response.json(project);
     if (url === "/api/projects/work/review") return Response.json({
       history: { subject: "", revisions: [], diffs: [], audits: [], confirmations: [], signatures: [] }, gates: [],
@@ -129,4 +129,26 @@ it("移动导航退出时恢复实际打开者，不丢草稿，也不重设画�
   fireEvent.keyDown(document.activeElement ?? viaShortcut, { key: "Escape" });
   await waitFor(() => expect(input).toHaveFocus());
   expect(window.location.hash).toBe("");
+});
+
+it("项目切换器将完整项目列表和两个原有操作放在独立分组中", async () => {
+  width(390);
+  const projects = [project, ...Array.from({ length: 41 }, (_, index) => ({
+    ...project, id: `project-${index + 2}`, name: `合成项目 ${index + 2}`,
+  }))];
+  serve(false, projects);
+  render(<App />);
+  const trigger = await screen.findByRole("button", { name: "切换项目" });
+  trigger.focus();
+  fireEvent.keyDown(trigger, { key: "Enter" });
+  const menu = await screen.findByRole("menu");
+  const items = within(menu).getByRole("group", { name: "项目列表" });
+  const actions = within(menu).getByRole("group", { name: "项目操作" });
+  expect(within(items).getAllByRole("menuitem")).toHaveLength(42);
+  expect(within(items).getByRole("menuitem", { name: "合成项目 42" })).toBeInTheDocument();
+  expect(within(actions).getByRole("menuitem", { name: "项目信息" })).toBeInTheDocument();
+  expect(within(actions).getByRole("menuitem", { name: "打开文件夹" })).toBeInTheDocument();
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 });
