@@ -15,7 +15,6 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
@@ -26,7 +25,7 @@ use sop_model::{
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{FolderCache, SourceFile, Store, scan_folder, sha256_hex};
 use sop_writer::{
-    BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
+    BookView, CellRef, Package, SourceBook, drawing::Drawing, grid::Grid, package, sheet::SheetXml,
 };
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -44,8 +43,35 @@ const LEGACY_BOM: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/fixtures/legacy-production-bom.xls"
 );
-const PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+
+fn peer_screenshot(args: &Value) -> Result<Vec<u8>> {
+    let dimension = |key: &str| -> Result<u32> {
+        args[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=4096).contains(n))
+            .ok_or_else(|| format!("invalid screenshot {key}").into())
+    };
+    let (width, height) = (dimension("width")?, dimension("height")?);
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Grayscale);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&vec![0xad; usize::try_from(width * height)?])?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
+fn last_screenshot_request(dir: &Path) -> Result<Value> {
+    let trace = fs::read_to_string(dir.join("rpc.jsonl"))?;
+    for line in trace.lines().rev() {
+        let call: Value = serde_json::from_str(line)?;
+        if call["params"]["name"] == "screenshot" {
+            return Ok(call["params"]["arguments"].clone());
+        }
+    }
+    Err("missing screenshot call".into())
+}
 
 fn repeated_assembly() -> Value {
     json!([{"components":[
@@ -90,6 +116,7 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     studio.recipe(TARGET, 2).await?;
     studio.recipe(OTHER, 0).await?;
     let targets = studio.targets(TARGET).await?;
+    let rect = expected_slot_rect(&studio, &targets)?;
     let queued = studio.tool("render", order(TARGET, &["2/4"]), true).await?;
     let done = studio.finish(&queued["jobId"], 120).await?;
     assert_eq!(done["state"]["kind"], "done", "{done}");
@@ -100,7 +127,7 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     assert_eq!(status, StatusCode::OK);
     let first = studio.api("generate", Some(&json!({}))).await?;
     let workbook = studio.download(&first["number"]).await?;
-    assert_workbook(&workbook, &png, &targets["slots"]["items"][SLOT], true)?;
+    assert_workbook(&workbook, &png, &rect, true)?;
     let review = studio.api("review", None).await?;
     let mut package = Package::read(io::Cursor::new(&workbook))?;
     let book_xml = package.text("xl/workbook.xml")?;
@@ -135,7 +162,7 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     assert_eq!(second["parent"], 1);
     let returned = studio.download(&second["number"]).await?;
     assert_eq!(returned, fixed_book);
-    assert_workbook(&returned, &png, &targets["slots"]["items"][SLOT], true)?;
+    assert_workbook(&returned, &png, &rect, true)?;
     assert_eq!(studio.download(&first["number"]).await?, workbook);
     assert_eq!(
         studio.api("review", None).await?["gates"][1]["gate"],
@@ -258,7 +285,7 @@ fn solidcraft_stdio_peer() -> Result {
             (Some("tools/call"), Some("screenshot")) => {
                 let path = args["path"].as_str().ok_or("screenshot path")?;
                 if trace_path.with_extension("partial").exists() {
-                    fs::write(path, STANDARD.decode(PNG)?)?;
+                    fs::write(path, peer_screenshot(args)?)?;
                     return Ok(());
                 }
                 if trace_path.with_extension("reject").exists() {
@@ -283,7 +310,7 @@ fn solidcraft_stdio_peer() -> Result {
                     }
                 }
                 if !trace_path.with_extension("empty").exists() {
-                    let mut png = STANDARD.decode(PNG)?;
+                    let mut png = peer_screenshot(args)?;
                     let damage = trace_path.with_extension("damage");
                     if damage.is_file() {
                         match fs::read_to_string(damage)?.as_str() {
@@ -902,15 +929,8 @@ async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
     let args = order(TARGET, &["2/6"]);
     let first_page = studio.api(&format!("pages/{TARGET}"), None).await?;
     let shot_path = || -> Result<PathBuf> {
-        let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
-        for line in trace.lines().rev() {
-            let call: Value = serde_json::from_str(line)?;
-            if call["params"]["name"] == "screenshot" {
-                let path = call["params"]["arguments"]["path"].as_str().ok_or("path")?;
-                return Ok(PathBuf::from(path));
-            }
-        }
-        Err("missing screenshot call".into())
+        let args = last_screenshot_request(studio.dir.path())?;
+        Ok(PathBuf::from(args["path"].as_str().ok_or("path")?))
     };
     let interrupted = studio.dir.path().join("rpc.partial");
     fs::write(&interrupted, b"")?;
@@ -966,7 +986,7 @@ async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
     let workbook = studio.download(&generated["revision"]).await?;
     assert_workbook(
         &workbook,
-        &STANDARD.decode(PNG)?,
+        &peer_screenshot(&last_screenshot_request(studio.dir.path())?)?,
         &page["panels"][0]["rect"],
         true,
     )?;
@@ -986,7 +1006,7 @@ async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
         let queued = studio.tool("render", args.clone(), true).await?;
         let outcome = studio.finish(&queued["jobId"], 10).await?;
         if kind == "truncated" && outcome["state"]["kind"] == "done" {
-            let bad = STANDARD.decode(PNG)?;
+            let bad = peer_screenshot(&last_screenshot_request(studio.dir.path())?)?;
             let generated = studio.tool("generate", json!({}), true).await?;
             let xlsx = studio.download(&generated["revision"]).await?;
             let rect = &studio.api(&page, None).await?["panels"][0]["rect"];
@@ -1012,7 +1032,8 @@ async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
     let generated = studio.tool("generate", json!({}), true).await?;
     let workbook = studio.download(&generated["revision"]).await?;
     let rect = &studio.api(&page, None).await?["panels"][0]["rect"];
-    assert_workbook(&workbook, &STANDARD.decode(PNG)?, rect, true)?;
+    let png = peer_screenshot(&last_screenshot_request(studio.dir.path())?)?;
+    assert_workbook(&workbook, &png, rect, true)?;
     assert_eq!(generated["gate"], "draft");
     Ok(())
 }
@@ -1895,7 +1916,10 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
         };
         assert_eq!(recipe["resolution"], json!([dim(16)?, dim(20)?]));
     } else {
-        assert_eq!(image, STANDARD.decode(PNG)?);
+        assert_eq!(
+            image,
+            peer_screenshot(&last_screenshot_request(studio.dir.path())?)?
+        );
         assert_kernel_trace(&studio.dir.path().join("rpc.jsonl"))?;
     }
 
@@ -2139,6 +2163,19 @@ fn assert_kernel_trace(file: &Path) -> Result {
     Ok(())
 }
 
+fn expected_slot_rect(studio: &Studio, targets: &Value) -> Result<Value> {
+    let slot = &targets["slots"][SLOT];
+    assert_eq!(slot["slot"], SLOT);
+    let range = slot["range"].as_str().ok_or("slot range")?;
+    assert_eq!(range, "O15:AD26");
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let library = store.library()?;
+    let layout = library.layouts.first().ok_or("layout")?;
+    Ok(serde_json::to_value(
+        Grid::new(&layout.map.grid)?.area(range)?,
+    )?)
+}
+
 fn assert_workbook(xlsx: &[u8], png: &[u8], rect: &Value, draft: bool) -> Result {
     let view = BookView::open(xlsx)?;
     assert_eq!(view.sheet_names(), [OTHER, TARGET]);
@@ -2222,6 +2259,7 @@ async fn native_workbook_review_recovers_after_restoring_the_archived_excel() ->
 async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
     studio.recipe(TARGET, 2).await?;
     let t = studio.targets(TARGET).await?;
+    let rect = expected_slot_rect(&studio, &t)?;
     let manual = engineer_order(SLOT, focus);
     let (status, job) = studio
         .request(
@@ -2248,7 +2286,7 @@ async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
         .sheet(TARGET)?
         .text("I2")?
         .is_some_and(|name| name.starts_with(DRAFT_LABEL));
-    assert_workbook(&xlsx, &image, &t["slots"]["items"][SLOT], draft)?;
+    assert_workbook(&xlsx, &image, &rect, draft)?;
     let healthy = studio.tool("review", json!({}), true).await?;
     assert_eq!(healthy["current"], true, "{healthy}");
     assert!(healthy["archiveWarning"].is_null());
@@ -2284,6 +2322,6 @@ async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
     assert!(check["archiveWarning"].is_null());
     let retry_bytes = studio.download(number).await?;
     assert_eq!(retry_bytes, xlsx);
-    assert_workbook(&retry_bytes, &image, &t["slots"]["items"][SLOT], draft)?;
+    assert_workbook(&retry_bytes, &image, &rect, draft)?;
     Ok(())
 }

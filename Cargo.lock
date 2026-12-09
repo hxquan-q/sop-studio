@@ -1485,6 +1485,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "getrandom",
+ "png",
  "reqwest",
  "serde",
  "serde_json",
