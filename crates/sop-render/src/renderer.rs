@@ -682,7 +682,8 @@ impl Renderer {
             }
             Err(e) => return Err(e.into()),
         };
-        crate::png::complete(&png).ok_or_else(|| RenderError::Protocol("截图 PNG 不完整或损坏".into()))?;
+        crate::png::complete(&png)
+            .ok_or_else(|| RenderError::Protocol("截图 PNG 不完整或损坏".into()))?;
         validate_screenshot(&png, size)?;
         Ok(png)
     }
@@ -793,12 +794,7 @@ impl Renderer {
         }
     }
 
-    fn assemble(
-        &self,
-        request: &ViewRequest,
-        paths: &Paths,
-        shot: Shot,
-    ) -> RenderedView {
+    fn assemble(&self, request: &ViewRequest, paths: &Paths, shot: Shot) -> RenderedView {
         let size = shot.size;
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
