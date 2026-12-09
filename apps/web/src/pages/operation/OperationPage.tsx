@@ -254,7 +254,7 @@ function PageWorkspace({
   );
   const proposalSection = drafts && (proposals.proposals.length > 0 || proposals.error) ? (
     <ProposalSection projectId={drafts.projectId} proposals={proposals.proposals} error={proposals.error}
-      decided={proposals.decided} />
+      loading={proposals.loading} retry={proposals.retry} decided={proposals.decided} />
   ) : null;
   const rail: RailItem[] = [];
   if (cells.length > 0) rail.push({ label: "本页改动", icon: GitCompare, count: cells.length, tone: "accent",
