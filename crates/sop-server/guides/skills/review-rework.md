@@ -1,6 +1,6 @@
 # 技能：独立复审与返工（review-rework）
 
-主 Agent 待本轮所有需要的出图作业结束、起草任务交核验后再 `generate`。`review` 读最新修订的 `revision`、`current`、`verdict`、`gate`，按需分工序、翻页读发现和差异。`current: false` 是页面已变，不能拿旧结论交差。复核子 Agent 只读，不写、不生成、不签署。
+主 Agent 待本轮所有需要的出图作业结束、起草任务交核验后再 `generate`。`review` 读最新修订的 `revision`、`current`、`verdict`、`gate`，按需分工序、翻页读发现和差异。`current: false` 表示未能确认最新修订可用且与当前页面一致，不能拿旧结论交差。若有 `archiveWarning`，让工程师从备份恢复该修订原件，再复审；不要反复生成或替换历史修订。`workbookFreshness` 只比较生成输入，不说明归档文件是否可读。复核子 Agent 只读，不写、不生成、不签署。
 
 逐页核对，不用生成器自己的说明证明它做对了：
 

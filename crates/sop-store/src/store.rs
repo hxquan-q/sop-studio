@@ -211,6 +211,30 @@ impl Store {
         Ok(self.project_dir(id)?.join(safe_rel(rel)?))
     }
 
+    /// 应用的普通文件链接也不能绕过工作簿归档校验。
+    pub fn project_download_bytes(&self, id: &str, rel: &str) -> Result<Vec<u8>> {
+        let rel = safe_rel(rel)?;
+        let is_archive = rel.iter().next().is_some_and(|segment| {
+            segment.to_str().is_some_and(|dir| {
+                dir.trim_end_matches(['.', ' '])
+                    .eq_ignore_ascii_case("revisions")
+            })
+        });
+        if is_archive {
+            let revision = self
+                .revisions(id)?
+                .into_iter()
+                .find(|revision| Path::new(&revision.file.path) == rel)
+                .ok_or_else(|| StoreError::NotFound("此工作簿的归档修订".into()))?;
+            return self.checked_revision_data(id, &revision);
+        }
+        let path = self.project_dir(id)?.join(rel);
+        fs::read(&path).map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => StoreError::NotFound(format!("文件 {}", rel.display())),
+            _ => io_at(&path)(source),
+        })
+    }
+
     pub fn revisions(&self, id: &str) -> Result<Vec<Revision>> {
         self.bodies(
             "SELECT body FROM revisions WHERE project_id = ?1 ORDER BY number",
@@ -248,15 +272,22 @@ impl Store {
     /// 修订文件的字节；读出后重算摘要，与记录不符即报错。
     pub fn revision_bytes(&self, id: &str, number: u32) -> Result<(Revision, Vec<u8>)> {
         let rev = self.revision(id, number)?;
-        let path = self.project_file(id, &rev.file.path)?;
-        let bytes = fs::read(&path).map_err(io_at(&path))?;
-        if sha256_hex(&bytes) != rev.file.sha256 {
-            return Err(StoreError::Integrity(format!(
-                "修订 {number} 的文件 {} 已被改动",
-                rev.file.path
-            )));
-        }
+        let bytes = self.checked_revision_data(id, &rev)?;
         Ok((rev, bytes))
+    }
+
+    pub(crate) fn checked_revision_data(&self, id: &str, rev: &Revision) -> Result<Vec<u8>> {
+        let path = self
+            .project_file(id, &rev.file.path)
+            .map_err(|_| StoreError::RevisionMismatch(rev.number))?;
+        let bytes = fs::read(path).map_err(|source| StoreError::RevisionUnavailable {
+            number: rev.number,
+            source,
+        })?;
+        if sha256_hex(&bytes) != rev.file.sha256 {
+            return Err(StoreError::RevisionMismatch(rev.number));
+        }
+        Ok(bytes)
     }
 
     /// 按摘要存一个修订文件，同一内容只存一份，已存的文件不再改写。

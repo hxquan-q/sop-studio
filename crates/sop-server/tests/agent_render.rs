@@ -1227,3 +1227,92 @@ fn assert_workbook(xlsx: &[u8], png: &[u8], rect: &Value, draft: bool) -> Result
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn review_does_not_call_an_unavailable_workbook_current() -> Result {
+    check_current_workbook_archive(Studio::new(None, true)?, "2/6").await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_workbook_review_recovers_after_restoring_the_archived_excel() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_current_workbook_archive(Studio::new(Some((&exe, &step)), true)?, "2/4").await
+}
+
+async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let t = studio.targets(TARGET).await?;
+    let mut manual = engineer_order(SLOT);
+    manual["focus"][0]["occurrence"] = json!(focus);
+    let (status, job) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/pages/{TARGET}/views"),
+            Some(&manual),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: Value = serde_json::from_slice(&job)?;
+    assert_eq!(
+        studio.finish(&job["id"], 60).await?["state"]["kind"],
+        "done"
+    );
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let picture = page["panels"][0]["image"].as_str().ok_or("picture")?;
+    let image = fs::read(store.project_file(PROJECT, picture)?)?;
+    let generated = studio.api("generate", Some(&json!({}))).await?;
+    let number = &generated["number"];
+    let xlsx = studio.download(number).await?;
+    let draft = BookView::open(&xlsx)?
+        .sheet(TARGET)?
+        .text("I2")?
+        .is_some_and(|name| name.starts_with(DRAFT_LABEL));
+    assert_workbook(&xlsx, &image, &t["slots"]["items"][SLOT], draft)?;
+    let healthy = studio.tool("review", json!({}), true).await?;
+    assert_eq!(healthy["current"], true, "{healthy}");
+    assert!(healthy["archiveWarning"].is_null());
+    let rel = generated["file"]["path"].as_str().ok_or("file path")?;
+    let path = store.project_file(PROJECT, rel)?;
+    fs::remove_file(&path)?;
+    for damaged in [false, true] {
+        if damaged {
+            fs::write(&path, &xlsx[..xlsx.len() / 2])?;
+        }
+        let check = studio.tool("review", json!({}), true).await?;
+        assert_eq!(check["current"], false, "{check}");
+        assert_eq!(check["revision"], *number);
+        assert_eq!(
+            check["workbookFreshness"], "current",
+            "编制输入快照不是归档可用性"
+        );
+        let warning = check["archiveWarning"].as_str().ok_or("archive warning")?;
+        assert!(
+            warning.contains("备份") && warning.contains("原件") && !warning.contains(rel),
+            "{warning}"
+        );
+        let fail = studio.tool("generate", json!({}), false).await?;
+        assert!(fail.to_string().contains("恢复"), "{fail}");
+        assert_eq!(store.revisions(PROJECT)?.len(), 1);
+    }
+    assert_eq!(fs::read(&path)?, xlsx[..xlsx.len() / 2]);
+    fs::write(path, &xlsx)?;
+    let retry = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(retry["revision"], *number);
+    let check = studio.tool("review", json!({}), true).await?;
+    assert_eq!(check["current"], true, "{check}");
+    assert!(check["archiveWarning"].is_null());
+    let retry_bytes = studio.download(number).await?;
+    assert_eq!(retry_bytes, xlsx);
+    assert_workbook(&retry_bytes, &image, &t["slots"]["items"][SLOT], draft)?;
+    Ok(())
+}

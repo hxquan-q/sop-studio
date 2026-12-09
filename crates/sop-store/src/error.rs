@@ -28,6 +28,14 @@ pub enum StoreError {
     Invalid(String),
     #[error("文件与记录不符：{0}")]
     Integrity(String),
+    #[error("修订 {0} 的归档工作簿校验失败，请从备份恢复该修订的原件")]
+    RevisionMismatch(u32),
+    #[error("修订 {number} 的归档工作簿读不到，请从备份恢复该修订的原件")]
+    RevisionUnavailable {
+        number: u32,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
