@@ -3,6 +3,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useEffect, useRef, useState } from "react";
 import {
   Box3,
+  Box3Helper,
   Color,
   DirectionalLight,
   Group,
@@ -37,6 +38,12 @@ const CLICK_SLOP = 4;
 const HOVER = new MeshStandardMaterial({ color: 0x4c8dff, emissive: 0x1d3f8f });
 
 type Ray = { origin: Vec3; direction: Vec3 };
+export type SceneBounds = { min: Vec3; max: Vec3 };
+type SceneOptions = {
+  mode: "pick"; onPick: (ray: Ray) => void; point?: Vec3;
+} | {
+  mode: "inspect"; bounds?: SceneBounds;
+};
 
 function useViewerStatus(projectId: string) {
   const [status, setStatus] = useState<ViewerStatus>();
@@ -104,15 +111,18 @@ function useViewerStatus(projectId: string) {
   return { status, error, running: Boolean(running), busy, prepare, reload };
 }
 
-/** 载入 GLB 并接管画布：转动缩放、悬停高亮网格、点击时交出 SolidCraft 坐标下的视线。 */
-function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, marker: Vec3 | undefined) {
+/** 载入 GLB；选件位置预览复用场景，但不启用任何拾取或选择处理。 */
+function useModelScene(url: string | undefined, options: SceneOptions) {
   const host = useRef<HTMLDivElement>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const click = useRef(onClick);
-  click.current = onClick;
-  const scene = useRef<{ marker: Mesh; render: () => void }>(undefined);
+  const currentOptions = useRef(options);
+  currentOptions.current = options;
+  const { mode } = options;
+  const point = mode === "pick" ? options.point : undefined;
+  const bounds = mode === "inspect" ? options.bounds : undefined;
+  const scene = useRef<{ marker: Mesh; locate: (bounds?: SceneBounds) => void; render: () => void }>(undefined);
 
   useEffect(() => {
     const element = host.current;
@@ -148,6 +158,11 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
     pin.renderOrder = 1;
     pin.visible = false;
     world.add(pin);
+    const outline = new Box3Helper(new Box3(), new Color(0x2458ac));
+    for (const material of [outline.material].flat()) material.depthTest = false;
+    outline.renderOrder = 2;
+    outline.visible = false;
+    world.add(outline);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     let frame = 0;
@@ -159,7 +174,31 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
       });
     };
     controls.addEventListener("change", render);
-    scene.current = { marker: pin, render };
+    let assembly: Box3 | undefined;
+    const frameBox = (box: Box3) => {
+      const center = box.getCenter(new Vector3());
+      const size = box.getSize(new Vector3()).length() || 1;
+      const vertical = Math.PI * camera.fov / 360;
+      const halfFov = Math.atan(Math.tan(vertical) * Math.min(1, camera.aspect));
+      // 框住包围盒外接球，取画面较窄轴的视角并留出边距。
+      const fit = mode === "inspect" ? 0.55 / Math.sin(halfFov) : 1.4;
+      const offset = new Vector3(
+        -Math.sin(YAW) * Math.cos(PITCH),
+        -Math.cos(YAW) * Math.cos(PITCH),
+        Math.sin(PITCH),
+      ).multiplyScalar(size * fit);
+      camera.position.copy(center).add(offset);
+      controls.target.copy(center);
+      controls.update();
+    };
+    const locate = (next?: SceneBounds) => {
+      if (!assembly) return;
+      outline.visible = Boolean(next);
+      if (next) outline.box.set(new Vector3(...next.min), new Vector3(...next.max));
+      frameBox(next ? outline.box : assembly);
+      render();
+    };
+    scene.current = { marker: pin, locate, render };
 
     const resize = () => {
       const { clientWidth: width, clientHeight: height } = element;
@@ -167,7 +206,9 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
       renderer.setSize(width, height, false);
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
-      render();
+      const current = currentOptions.current;
+      if (current.mode === "inspect") locate(current.bounds);
+      else render();
     };
     const observer = new ResizeObserver(resize);
     observer.observe(element);
@@ -179,24 +220,16 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
       (gltf) => {
         if (disposed) return;
         root.add(gltf.scene);
-        const box = new Box3().setFromObject(root);
-        const center = box.getCenter(new Vector3());
-        const size = box.getSize(new Vector3()).length() || 1;
-        camera.near = size / 1000;
+        assembly = new Box3().setFromObject(root);
+        const size = assembly.getSize(new Vector3()).length() || 1;
+        camera.near = size / (mode === "inspect" ? 1e6 : 1000);
         camera.far = size * 100;
-        const offset = new Vector3(
-          -Math.sin(YAW) * Math.cos(PITCH),
-          -Math.cos(YAW) * Math.cos(PITCH),
-          Math.sin(PITCH),
-        ).multiplyScalar(size * 1.4);
-        camera.position.copy(center).add(offset);
         camera.updateProjectionMatrix();
-        controls.target.copy(center);
-        controls.update();
         pin.scale.setScalar(size * 0.006);
-        setTree(assemblyTree(gltf.scene));
-        setLoading(false);
+        if (mode === "pick") setTree(assemblyTree(gltf.scene));
         resize();
+        if (mode === "pick") locate();
+        setLoading(false);
       },
       undefined,
       (failure) => {
@@ -235,12 +268,17 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
       const start = down;
       down = undefined;
       if (!start || Math.hypot(event.clientX - start.x, event.clientY - start.y) > CLICK_SLOP) return;
-      click.current(solidCraftRay(camera, toNdc(event.clientX, event.clientY, renderer.domElement.getBoundingClientRect())));
+      const current = currentOptions.current;
+      if (current.mode === "pick") {
+        current.onPick(solidCraftRay(camera, toNdc(event.clientX, event.clientY, renderer.domElement.getBoundingClientRect())));
+      }
     };
     const canvas = renderer.domElement;
-    canvas.addEventListener("pointermove", onMove);
-    canvas.addEventListener("pointerdown", onDown);
-    canvas.addEventListener("pointerup", onUp);
+    if (mode === "pick") {
+      canvas.addEventListener("pointermove", onMove);
+      canvas.addEventListener("pointerdown", onDown);
+      canvas.addEventListener("pointerup", onUp);
+    }
 
     return () => {
       disposed = true;
@@ -257,21 +295,26 @@ function useModelScene(url: string | undefined, onClick: (ray: Ray) => void, mar
         object.geometry.dispose();
         for (const material of [object.material].flat()) material.dispose();
       });
+      outline.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
       canvas.remove();
       scene.current = undefined;
       setTree([]);
     };
-  }, [url]);
+  }, [url, mode]);
 
   useEffect(() => {
     const current = scene.current;
     if (!current) return;
-    current.marker.visible = Boolean(marker);
-    if (marker) current.marker.position.set(...marker);
-    current.render();
-  }, [marker, loading]);
+    if (mode === "inspect") {
+      current.locate(bounds);
+    } else {
+      current.marker.visible = Boolean(point);
+      if (point) current.marker.position.set(...point);
+      current.render();
+    }
+  }, [mode, point, bounds, url]);
 
   return { host, tree, loading, error };
 }
@@ -321,7 +364,7 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
     }
   }
 
-  const view = useModelScene(url, (ray) => void pick(ray), hit?.point);
+  const view = useModelScene(url, { mode: "pick", onPick: (ray) => void pick(ray), point: hit?.point });
   const job = status?.job;
   const option = hit ? focusFor(hit.occurrence) : undefined;
   const ready = Boolean(status?.model && pickable);
@@ -349,4 +392,20 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
       <Button type="button" size="sm" disabled={!option} onClick={() => option && onFill(option)}>填入焦点件</Button>
     </div>}
   </section>;
+}
+
+export function CadBoundsScene({ url, bounds, occurrence }: {
+  url: string; bounds?: SceneBounds; occurrence?: string;
+}) {
+  const { host, loading, error } = useModelScene(url, { mode: "inspect", bounds });
+  return <div className="relative min-h-0 min-w-0 overflow-hidden border bg-canvas">
+    <div ref={host} role="img" aria-label={occurrence ? `实例 ${occurrence} 的装配范围` : "装配模型"}
+      className="absolute inset-0 [&_canvas]:block [&_canvas]:size-full" hidden={Boolean(error)} />
+    {loading && <div className="absolute inset-0 grid place-content-center bg-canvas">
+      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner aria-hidden="true" />载入三维模型</p>
+    </div>}
+    {error && <div className="absolute inset-0 grid place-content-center p-2 text-center">
+      <p role="alert" className="text-sm text-destructive">无法载入三维模型</p>
+    </div>}
+  </div>;
 }
