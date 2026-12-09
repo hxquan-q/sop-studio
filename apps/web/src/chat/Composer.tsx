@@ -1,12 +1,12 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
+  ArrowUp, Check, ChevronDown, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
@@ -24,7 +24,7 @@ import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, mentionItems, mentionReferences, modeLabels, type Workspace } from "./labels";
 import { DraftAttachments, type DraftFile, type FileAction } from "./DraftAttachments";
-import { usableModels } from "./useChatSettings";
+import { ModelPicker } from "./ModelPicker";
 import { controlPending, type ControlPhase } from "./useControlRequest";
 
 const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
@@ -127,8 +127,6 @@ export function Composer({
 
   const focusKey = focus ? JSON.stringify(focus) : "";
   const focusOn = ws && focus && dismissed !== focusKey ? focus : undefined;
-  const providers = usableModels(settings);
-  const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
   const preparing = Boolean(fileAction);
   const filesLocked = disabled || attachmentsDisabled || preparing || sending;
@@ -372,31 +370,7 @@ export function Composer({
               </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0 max-w-28 @min-[34rem]/agent:max-w-44">
-                {spec?.vision && <Eye aria-label="能读图" />}
-                <span className="truncate">{model?.model ?? "未配置模型"}</span>
-                <ChevronDown className="text-muted-foreground" />
-              </InputGroupButton>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-80 min-w-56">
-              {providers.map((provider) => (
-                <DropdownMenuGroup key={provider.id}>
-                  <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
-                  {provider.models.map((m) => (
-                    <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
-                      <span className="truncate">{m.id}</span>
-                      <span className="ml-auto flex items-center gap-1.5">
-                        {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
-                        {provider.id === model?.providerId && m.id === model.model && <Check />}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuGroup>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <ModelPicker settings={settings} model={model} disabled={disabled} onModel={onModel} />
           <div className="ml-auto flex shrink-0 items-center gap-1">
             {running && <>
               <Tooltip>
