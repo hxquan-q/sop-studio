@@ -241,6 +241,7 @@ fn run(
         &model.sha256,
         &model.work_dir,
         stage,
+        &|| None,
     )?;
     if model.glb.is_file() {
         return Ok(());

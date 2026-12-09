@@ -239,6 +239,7 @@ type ReviewPageProps = {
   onSign?: SignHandler;
   onConfirm?: (revision: Revision) => void;
   fileUrl?: (revision: Revision) => string;
+  /** 当前修订的项目操作；历史修订只读。 */
   actions?: ReactNode;
   emptyAction?: ReactNode;
   notice?: ReactNode;
@@ -263,10 +264,11 @@ export function ReviewPage({
   const download = (item: Revision) => fileUrl ? fileUrl(item) : fixtureUrl(item.file.path);
   const revisions = [...history.revisions].sort((a, b) => b.number - a.number);
   const isLatest = Boolean(current && current.number === latest?.number);
+  const missing = revision !== undefined && !current;
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
       <WorkbenchPageHeader title="工作簿与复审" meta={history.subject} actions={
-        actions && <div className="flex flex-wrap items-center gap-2" aria-label="工作簿操作">{actions}</div>
+        actions && (revision === undefined || isLatest) && <div className="flex flex-wrap items-center gap-2" aria-label="工作簿操作">{actions}</div>
       } />
       {notice}
       {current && <section aria-label={`当前修订 R${current.number}`} className="overflow-hidden rounded-lg border bg-card">
@@ -330,7 +332,7 @@ export function ReviewPage({
       {current && <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
         isLatest={isLatest} onSign={onSign} onConfirm={onConfirm}
         projectId={projectId} comments={comments} updateActions={updateActions} />}
-      {!current && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
+      {!current && !missing && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
     </div>
   );
 }

@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use sop_ingest::SolidCraftStep;
+use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{Explode, Finding, SectionPlane, Side, Source, SourceKind, ViewPurpose};
 use sop_render::{FocusTarget, Renderer, ViewRequest};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -119,6 +119,7 @@ pub(crate) fn work_dir(store: &Store) -> PathBuf {
 }
 
 /// 模型相同且会话未中断就沿用，否则先关掉旧模型再打开，整机模型占用内存很大。
+/// 沿用和重开前都核对归档 STEP 原件的摘要。
 pub(crate) fn acquire<'a>(
     slot: &'a mut Option<Session>,
     exe: &FsPath,
@@ -126,23 +127,30 @@ pub(crate) fn acquire<'a>(
     sha256: &str,
     work_dir: &FsPath,
     stage: &dyn Fn(&str),
+    cancelled_reason: &dyn Fn() -> Option<String>,
 ) -> Result<&'a mut Session, String> {
-    let open = match slot.take() {
-        Some(open) if open.sha256 == sha256 && !open.renderer.is_broken() => open,
-        previous => {
-            drop(previous);
-            stage("打开三维模型（首次可能需要 20–40 分钟）");
-            let step = SolidCraftStep::prepare(step).map_err(|e| e.to_string())?;
-            let renderer =
-                Renderer::open(exe, step.as_path(), work_dir).map_err(|e| e.to_string())?;
-            Session {
-                renderer,
-                sha256: sha256.to_owned(),
-                _step: step,
-            }
-        }
-    };
-    Ok(slot.insert(open))
+    stage("核对归档 STEP 原件");
+    let reusable = slot
+        .as_ref()
+        .is_some_and(|open| open.sha256 == sha256 && !open.renderer.is_broken());
+    if reusable {
+        verify_step(step, sha256)?;
+        return slot.as_mut().ok_or_else(|| "出图会话不可用，请重试".to_owned());
+    }
+    let step = SolidCraftStep::snapshot(step)
+        .map_err(|_| "无法复制归档 STEP 原件，请核对原件和本地磁盘空间后重试")?;
+    verify_step(step.as_path(), sha256)?;
+    if let Some(reason) = cancelled_reason() {
+        return Err(reason);
+    }
+    drop(slot.take());
+    stage("打开三维模型（首次可能需要 20–40 分钟）");
+    let renderer = Renderer::open(exe, step.as_path(), work_dir).map_err(|e| e.to_string())?;
+    Ok(slot.insert(Session {
+        renderer,
+        sha256: sha256.to_owned(),
+        _step: step,
+    }))
 }
 
 /// 排队后交给后台的出图任务。
@@ -186,26 +194,29 @@ pub(crate) async fn status(
     Ok(Json(RenderStatus { available }))
 }
 
-/// `DELETE /api/renders/{id}`：取消排队中的出图作业。
+/// `DELETE /api/renders/{id}`：取消尚未挂图的作业。
 pub(crate) async fn cancel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<RenderJob>> {
-    let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
-    let job = jobs
-        .get_mut(&id)
-        .map(|entry| &mut entry.job)
-        .ok_or_else(|| ApiError::not_found(format!("出图作业 {id}")))?;
-    if !matches!(job.state, RenderJobState::Running { .. }) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "该出图作业已结束，不能取消",
-        ));
-    }
-    job.state = RenderJobState::Failed {
-        reason: "已手动取消".into(),
-    };
-    Ok(Json(job.clone()))
+    let jobs = Arc::clone(&state.renders);
+    // 与挂图、停止对话用同一把存储锁，不能在图片已经保存后仍答复取消成功。
+    with_store(&state, move |_| {
+        let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let job = jobs
+            .get_mut(&id)
+            .map(|entry| &mut entry.job)
+            .ok_or_else(|| StoreError::NotFound(format!("出图作业 {id}")))?;
+        if !matches!(job.state, RenderJobState::Running { .. }) {
+            return Err(StoreError::Conflict("该出图作业已结束，不能取消".into()));
+        }
+        job.state = RenderJobState::Failed {
+            reason: "已手动取消".into(),
+        };
+        Ok(job.clone())
+    })
+    .await
+    .map(Json)
 }
 
 /// `POST /api/projects/{id}/pages/{page}/views`：排队出图，完成后挂到该页。
@@ -377,34 +388,16 @@ pub(crate) async fn queue(
                 entry.job.state = next;
             }
         };
-        let outcome = run(
-            work,
-            &store,
-            &session.session,
-            &cancelled_reason,
-            &|stage| {
-                set(RenderJobState::Running {
-                    stage: stage.into(),
-                });
-            },
-        );
+        let outcome = run(work, &store, &session.session, &cancelled_reason, &set);
         let note = match &outcome {
-            Ok(findings) if findings.is_empty() => format!("- 出图 {job_id}（页 {page}）已完成。"),
-            Ok(findings) => format!(
-                "- 出图 {job_id}（页 {page}）已完成，有 {} 条需核对的问题，用 render_status 查看。",
-                findings.len()
+            Ok(0) => format!("- 出图 {job_id}（页 {page}）已完成。"),
+            Ok(count) => format!(
+                "- 出图 {job_id}（页 {page}）已完成，有 {count} 条需核对的问题，用 render_status 查看。"
             ),
             Err(reason) => format!("- 出图 {job_id}（页 {page}）失败：{reason}"),
         };
-        match outcome {
-            // 图已挂上：取消请求来晚了，如实记为完成。
-            Ok(findings) => {
-                let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = jobs.get_mut(&job_id) {
-                    entry.job.state = RenderJobState::Done { findings };
-                }
-            }
-            Err(reason) => set(RenderJobState::Failed { reason }),
+        if let Err(reason) = outcome {
+            set(RenderJobState::Failed { reason });
         }
         if let Some(watch) = watch {
             watch.finish(note);
@@ -413,14 +406,19 @@ pub(crate) async fn queue(
     Ok(job)
 }
 
-/// 等前一张图出完，必要时打开模型，逐面出图并挂到页上。出图期间不占用存储。
+/// 必要时打开模型，把各面全部出完再挂图。出图期间不占用存储。
 fn run(
     work: Work,
     store: &Mutex<Store>,
     session: &Mutex<Option<Session>>,
     cancelled_reason: &dyn Fn() -> Option<String>,
-    stage: &dyn Fn(&str),
-) -> Result<Vec<Finding>, String> {
+    set: &dyn Fn(RenderJobState),
+) -> Result<usize, String> {
+    let stage = |stage: &str| {
+        set(RenderJobState::Running {
+            stage: stage.into(),
+        });
+    };
     let mut slot = session.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(reason) = cancelled_reason() {
         return Err(reason);
@@ -431,48 +429,72 @@ fn run(
         &work.step,
         &work.sha256,
         &work.work_dir,
-        stage,
+        &stage,
+        cancelled_reason,
     )?;
 
+    let mut panels = Vec::with_capacity(work.requests.len());
     let mut findings = Vec::new();
     for request in &work.requests {
+        if let Some(reason) = cancelled_reason() {
+            return Err(reason);
+        }
         stage(if request.side == Side::Back {
             "生成背面图"
         } else {
             "生成视图"
         });
         let rendered = open.renderer.render(request).map_err(|e| e.to_string())?;
-        let mut store = store
-            .lock()
-            .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
-        // 取消也在存储锁内进行（见 `cancel_for_turn`），这里看到没取消就能挂。
-        if let Some(reason) = cancelled_reason() {
-            return Err(reason);
-        }
-        match store.step_source(&work.project_id) {
-            Ok((_, file)) if file.sha256 == work.sha256 => {}
-            Ok(_) | Err(StoreError::NotFound(_)) => {
-                return Err("模型已被替换，请重新出图".into());
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-        let panel = RenderedPanel {
+        panels.push(RenderedPanel {
             view: rendered.view,
             rect: request.rect,
             callouts: rendered.callouts,
             png: rendered.png,
-        };
-        match &work.draft {
-            Some(draft) => store.attach_view_draft(&work.project_id, &work.page_id, panel, draft),
-            None => store.attach_view(&work.project_id, &work.page_id, panel),
-        }
-        .map_err(|e| e.to_string())?;
+        });
         findings.extend(rendered.findings.into_iter().map(|mut finding| {
             finding.page_id.get_or_insert_with(|| work.page_id.clone());
             finding
         }));
     }
-    Ok(findings)
+    let mut store = store
+        .lock()
+        .map_err(|_| "存储在上一次请求中出错，请重启应用".to_owned())?;
+    // 取消与发布互斥；双面中的任何一面未完成都不覆盖旧图。
+    if let Some(reason) = cancelled_reason() {
+        return Err(reason);
+    }
+    match store.step_source(&work.project_id) {
+        Ok((_, file)) if file.sha256 == work.sha256 => {}
+        Ok(_) | Err(StoreError::NotFound(_)) => {
+            return Err("模型已被替换，请重新出图".into());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    for panel in panels {
+        let stored = match &work.draft {
+            Some(draft) => store.attach_view_draft(&work.project_id, &work.page_id, panel, draft),
+            None => store.attach_view(&work.project_id, &work.page_id, panel),
+        };
+        if let Err(error) = stored {
+            let reason = error.to_string();
+            set(RenderJobState::Failed {
+                reason: reason.clone(),
+            });
+            return Err(reason);
+        }
+    }
+    let count = findings.len();
+    set(RenderJobState::Done { findings });
+    Ok(count)
+}
+
+fn verify_step(path: &FsPath, expected: &str) -> Result<(), &'static str> {
+    let actual =
+        file_sha256(path).map_err(|_| "无法读取归档 STEP 原件，请核对文件是否可读后重试")?;
+    if actual != expected {
+        return Err("归档 STEP 原件的摘要与导入记录不一致，请恢复原件后重试");
+    }
+    Ok(())
 }
 
 /// 取消一轮里还没挂到页上的出图。调用方先拿存储锁，和挂图互斥。

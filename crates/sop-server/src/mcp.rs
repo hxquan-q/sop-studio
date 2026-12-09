@@ -27,8 +27,8 @@ use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody,
     FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole,
-    OperationKind, ProjectPatch, Severity, Source, SourceKind, SubAgentInfo, SubAgentScope,
-    TaskState, ToolOutcome, WorkState,
+    OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source, SourceKind, SubAgentInfo,
+    SubAgentScope, TaskState, ToolOutcome, ViewSource, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -204,7 +204,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_targets",
         access: Access::All,
-        description: "读取工序页的版本、版式图位（slot 从 0 起，draft 是尚未确认的草稿图）和本页已分料的物料。occurrences 是已登记的实例；用 materialSeq 指定本页物料序号，按 offset 翻查归档 BOM 行的候选。候选不是工序归属；有重名、争用、图号不全、多个实例不能定位或没有几何时先问工程师，不要猜。stepAvailable 为 false 时没有 STEP 原件。",
+        description: "读取工序页版本、图位和分料。用 slot（从 0 起）读取指定图位已保存的 CAD 实例选择；用 materialSeq 查看本页某物料的归档 BOM 候选。两参数不同时使用，均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
     },
     ToolDef {
         name: "render_status",
@@ -355,7 +355,8 @@ fn input_schema(name: &str) -> Value {
         "render_targets" => object(
             json!({
                 "pageId": text("页编号"),
-                "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq；填写时按候选实例翻页，否则按物料翻页"},
+                "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq，按候选实例翻页；不能与 slot 同填"},
+                "slot": {"type": "integer", "minimum": 0, "description": "本页图位序号，按已保存的 CAD 实例选择翻页；不能与 materialSeq 同填"},
                 "offset": offset,
             }),
             &["pageId"],
@@ -867,6 +868,7 @@ struct PageArgs {
 struct RenderTargetsArgs {
     page_id: String,
     material_seq: Option<u32>,
+    slot: Option<usize>,
     #[serde(default)]
     offset: usize,
 }
@@ -1486,6 +1488,77 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
         .collect()
 }
 
+fn selection_material_evidence(
+    record: Option<&IngestRecord>,
+    page: &Page,
+    occurrence: &str,
+) -> Value {
+    let matches: Vec<Value> = record.into_iter().flat_map(|record| {
+        page.materials.iter().filter_map(move |material| {
+            let line = archived_material(record, material)?;
+            if material.occurrences.iter().any(|path| path == occurrence) {
+                return Some(json!({"seq": material.seq, "bomRow": line.row, "basis": "recordedOccurrence"}));
+            }
+            let (basis, rank) = record.matches.lines.iter()
+                .filter(|entry| entry.row == line.row)
+                .flat_map(|entry| &entry.candidates)
+                .filter(|entry| entry.occurrence_id == occurrence && entry.body_count != 0)
+                .find_map(|entry| match entry.basis {
+                    MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
+                    MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),
+                    _ => None,
+                })?;
+            let contested = record.matches.lines.iter()
+                .filter(|entry| entry.row != line.row)
+                .flat_map(|entry| &entry.candidates)
+                .any(|other| other.occurrence_id == occurrence && other.rank <= rank);
+            Some(json!({"seq": material.seq, "bomRow": line.row, "basis": basis, "contested": contested}))
+        })
+    }).collect();
+    // 有多个本页物料可以解释同一选择时，不替工程师挑其中一行。
+    json!({"count": matches.len(), "match": if let [only] = matches.as_slice() { Some(only) } else { None }})
+}
+
+fn saved_slot_cad(
+    store: &Store,
+    pid: &str,
+    page: &Page,
+    slot: usize,
+    record: Option<&IngestRecord>,
+    offset: usize,
+) -> sop_store::Result<Value> {
+    let panel_id = format!("{PANEL_PREFIX}{}_{slot}", page.id);
+    let Some(panel) = page.panels.iter().find(|p| p.id == panel_id) else {
+        return Ok(Value::Null);
+    };
+    let project = store.project(pid)?;
+    let Some(view) = project.views.iter().find(|view| view.id == panel.view_id) else {
+        return Ok(Value::Null);
+    };
+    let ViewSource::Cad { recipe } = &view.source else {
+        return Ok(Value::Null);
+    };
+    let selectors = recipe
+        .selectors
+        .iter()
+        .map(|selector| {
+            json!({
+                "occurrence": selector.occurrence_path,
+                "role": selector.role,
+                "materialEvidence": (selector.role == SelectorRole::Focus)
+                    .then(|| selection_material_evidence(record, page, &selector.occurrence_path)),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "viewId": view.id,
+        "side": recipe.side,
+        "purpose": view.purpose,
+        "intent": recipe.intent,
+        "selectors": chunk(selectors, offset),
+    }))
+}
+
 fn state_json(state: &WorkState) -> sop_store::Result<Value> {
     Ok(match state {
         WorkState::Conflict { findings } => json!({"kind": "conflict", "findings": findings.len()}),
@@ -1844,9 +1917,25 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         }
         "render_targets" => {
             let a: RenderTargetsArgs = parse(args)?;
+            if a.slot.is_some() && a.material_seq.is_some() {
+                return Err(StoreError::Invalid("slot 和 materialSeq 不能同填".into()));
+            }
             let pid = ctx.project()?;
             let current = store.versioned_page(pid, &a.page_id)?;
             let page = &current.page;
+            if a.slot.is_some()
+                && let SeatRole::Sub(info) = &ctx.role
+            {
+                let operations = match &info.scope {
+                    SubAgentScope::Draft { operation_ids }
+                    | SubAgentScope::Review { operation_ids } => operation_ids,
+                };
+                if !operations.contains(&page.operation_id) {
+                    return Err(StoreError::Invalid(
+                        "此子 Agent 没有领到该工序，不能读取其已保存的 CAD 选择".into(),
+                    ));
+                }
+            }
             let drafts = store.page_drafts(pid, &a.page_id)?;
             let step_available = match store.step_source(pid) {
                 Ok(_) => true,
@@ -1859,21 +1948,31 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .iter()
                 .find(|l| l.id == page.layout_id)
                 .map_or(&[][..], |l| l.map.panel_slots.as_slice());
-            let slots: Vec<Value> = ranges
-                .iter()
-                .enumerate()
-                .map(|(n, range)| {
-                    let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
-                    let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
-                    // 之后又出过图时，旧草稿挂的图已不在位上。
-                    let draft = drafts.iter().any(|w| {
-                        matches!(&w.target, FieldRef::Panel { id: p } if *p == id)
-                            && image == Some(&w.after)
-                    });
-                    json!({"slot": n, "range": range, "image": image, "draft": draft})
-                })
-                .collect();
+            let describe = |(n, range): (usize, &String)| {
+                let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
+                let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
+                // 之后又出过图时，旧草稿挂的图已不在位上。
+                let draft = drafts.iter().any(|w| {
+                    matches!(&w.target, FieldRef::Panel { id: p } if *p == id)
+                        && image == Some(&w.after)
+                });
+                json!({"slot": n, "range": range, "image": image, "draft": draft})
+            };
             let record = ingest(store, pid)?;
+            if let Some(slot) = a.slot {
+                let range = ranges.get(slot).ok_or_else(|| {
+                    StoreError::NotFound(format!("工序页 {} 的图位 {slot}", page.id))
+                })?;
+                return Ok(Output::json(json!({
+                    "pageId": page.id,
+                    "operationId": page.operation_id,
+                    "version": current.version,
+                    "stepAvailable": step_available,
+                    "slot": describe((slot, range)),
+                    "cad": saved_slot_cad(store, pid, page, slot, record.as_ref().filter(|_| step_available), a.offset)?,
+                })));
+            }
+            let slots: Vec<Value> = ranges.iter().enumerate().map(describe).collect();
             let material_row = |material| {
                 record
                     .as_ref()
@@ -1881,6 +1980,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             };
             let mut out = json!({
                 "pageId": page.id,
+                "operationId": page.operation_id,
                 "version": current.version,
                 "stepAvailable": step_available,
                 "slots": slots,

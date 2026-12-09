@@ -11,11 +11,12 @@ use sop_model::{
     WorkState,
 };
 use sop_writer::book::write_book_with_drafts;
-use sop_writer::{BookSheetInput, DirMedia, Template};
+use sop_writer::{BookSheetInput, Template};
 
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
+use crate::export_media::ExportMedia;
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
@@ -567,7 +568,7 @@ impl Store {
             &template,
             layout,
             &sheets,
-            &DirMedia(self.project_dir(id)?),
+            &ExportMedia::new(self.project_dir(id)?, &project, &pages),
             &drafts,
         )?
         .to_bytes()?)

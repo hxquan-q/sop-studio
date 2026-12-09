@@ -16,7 +16,8 @@ export function useCanvasNav() {
   const lastRevision = useRef<Extract<Route, { page: "review" }> | undefined>(undefined);
   const lastWorkspace = useRef<CanvasRoute>({ page: "project" });
   useEffect(() => {
-    if (route.page === "operation" && route.operationId) lastOperation.current = route;
+    // 浏览器返回默认工序页也是一次导航，不应保留刚离开的续页。
+    if (route.page === "operation") lastOperation.current = route;
     if (route.page === "review") lastRevision.current = route;
     if (isCanvasRoute(route)) lastWorkspace.current = route;
   }, [route]);
@@ -57,7 +58,8 @@ export function CanvasFrame({ route, tabbed, onView, title, accessory, children 
         )}
         {accessory && <div className="ml-auto flex min-w-0 items-center gap-2">{accessory}</div>}
       </header>
-      <main id="workbench-canvas" className="@container/canvas min-h-0 flex-1 overflow-auto">
+      <main id="workbench-canvas" tabIndex={-1} aria-label="画布内容"
+        className="@container/canvas min-h-0 flex-1 overflow-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
         {tabbed ? <TabsContent value={route.page} className="h-full min-h-0">{children}</TabsContent> : children}
       </main>
     </>

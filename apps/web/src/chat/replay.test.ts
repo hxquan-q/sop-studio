@@ -47,18 +47,18 @@ function task(id: string, state: LedgerTask["state"]): LedgerTask {
   return { id, conversationId: "c1", title: id, doneWhen: "", step: "draft", dependsOn: [], state, rework: 0, operationIds: [] };
 }
 
-it("连续的回复片段拼成一段，思考记下用时", () => {
+it("连续回复正常拼接，旧模型处理事件仅留阶段和用时", () => {
   const r = replay(events(
     started,
-    [agent, { kind: "thought", text: "先看" }],
-    [agent, { kind: "thought", text: "一下" }],
+    [agent, { kind: "thought", text: "nonpublic-marker-one" }],
+    [agent, { kind: "thought", text: "nonpublic-marker-two" }],
     [agent, { kind: "reply", text: "改成" }],
     [agent, { kind: "reply", text: " 2 件" }],
   ));
   const turn = r.items[0]?.kind === "turn" ? r.items[0].turn : undefined;
   expect(turn?.parts.map((p) => p.kind)).toEqual(["thought", "reply"]);
   const [thought, reply] = turn?.parts ?? [];
-  expect(thought?.kind === "thought" && thought.text).toBe("先看一下");
+  expect(JSON.stringify(r)).not.toMatch(/nonpublic-marker/);
   expect(thought?.kind === "thought" && thoughtSeconds(thought)).toBe(4);
   expect(reply?.kind === "reply" && reply.text).toBe("改成 2 件");
   expect(r.running?.id).toBe("t1");

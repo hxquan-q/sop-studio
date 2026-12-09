@@ -11,7 +11,7 @@ use sop_model::{
     CompanyLibrary, FieldRef, FileChange, Finding, MaterialAttr, Page, Point, Quantity, Rect,
     Severity, Verdict,
 };
-use sop_writer::{BookSheetInput, write_book};
+use sop_writer::{BookSheetInput, MediaSource, Package, write_book};
 use support::{FixedMedia, layout, page, template, tools};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -62,6 +62,60 @@ fn file_written_from_recipe_passes() -> TestResult {
     )?;
     assert!(result.findings.is_empty(), "{:#?}", result.findings);
     assert_eq!(result.verdict, Verdict::Pass);
+    Ok(())
+}
+
+#[test]
+fn empty_or_missing_picture_part_does_not_pass_its_operation_panel() -> TestResult {
+    let recipe = recipe()?;
+    let library = library()?;
+    let pages = std::slice::from_ref(&recipe);
+    let panel = &recipe.panels[0];
+    let original = written(&recipe)?;
+    assert_eq!(
+        sop_audit::audit(&library, pages, 1, &original)?.verdict,
+        Verdict::Pass
+    );
+    let package = Package::from_bytes(&original)?;
+    let actual_picture = FixedMedia.load(&panel.image)?;
+    let media = package
+        .names()
+        .find(|key| package.get(key) == Some(actual_picture.as_slice()))
+        .ok_or("没有该图位的图片部件")?;
+
+    // 出表的工作表、图形和关系都还在，只模拟 Office 归还包少了图片数据。
+    for empty in [false, true] {
+        let mut returned = package.clone();
+        if empty {
+            returned.set(media, Vec::new());
+        } else {
+            returned.remove(media);
+        }
+        let bytes = returned.to_bytes()?;
+        let report = sop_audit::audit(&library, pages, 2, &bytes)?;
+        assert_eq!(
+            report.verdict,
+            Verdict::Blocked,
+            "空部件 {empty}：{report:#?}"
+        );
+        let f = blocking(
+            &report.findings,
+            &format!("{}:panel:{}", recipe.id, panel.id),
+        )
+        .ok_or("没有定位到缺图位")?;
+        assert_eq!(f.page_id.as_deref(), Some(recipe.id.as_str()));
+        assert_eq!(
+            f.target,
+            FieldRef::Panel {
+                id: panel.id.clone()
+            }
+        );
+        assert!(f.message.contains("缺少视图图片"), "{f:?}");
+    }
+    assert_eq!(
+        Package::from_bytes(&original)?.get(media),
+        Some(actual_picture.as_slice())
+    );
     Ok(())
 }
 

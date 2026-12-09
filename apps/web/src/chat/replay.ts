@@ -24,7 +24,7 @@ export type ToolCall = {
 
 /** 回答里的一段：主 Agent 或子 Agent 说的话、想的过程、用的工具，以及 Studio 插进来的卡片。 */
 export type Block =
-  | { kind: "thought"; key: string; text: string; startedAt: string; endedAt?: string }
+  | { kind: "thought"; key: string; startedAt: string; endedAt?: string }
   | { kind: "reply"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCall[] }
   | { kind: "agents"; key: string; ids: string[] }
@@ -130,8 +130,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
         else push({ kind: "reply", key, text: body.text });
         break;
       case "thought":
-        if (last?.kind === "thought" && last.endedAt === undefined) last.text += body.text;
-        else push({ kind: "thought", key, text: body.text, startedAt: event.at });
+        // 旧事件仅用于显示活动阶段，正文不进入可渲染数据。
+        if (last?.kind !== "thought" || last.endedAt !== undefined) push({ kind: "thought", key, startedAt: event.at });
         break;
       case "toolCall": {
         const call: ToolCall = { callId: body.callId, tool: body.tool, title: body.title, input: body.input };

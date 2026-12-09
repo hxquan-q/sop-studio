@@ -195,6 +195,11 @@ impl SolidCraftStep {
                 _temporary: None,
             });
         }
+        Self::snapshot(source)
+    }
+
+    /// 私有 STEP 副本。调用者可核对这个副本后交给常驻会话，而不重读可能被替换的原件。
+    pub fn snapshot(source: &Path) -> Result<Self, IngestError> {
         let name = source.with_extension("step");
         let name = name.file_name().ok_or_else(|| {
             IngestError::Invalid(format!("STEP 原件没有文件名：{}", source.display()))
@@ -454,8 +459,25 @@ pub fn file_sha256(path: &Path) -> Result<String, IngestError> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
     use super::*;
+
+    #[test]
+    fn step_snapshot_is_independent_even_for_a_standard_extension()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("public.step");
+        fs::write(&source, b"original")?;
+        let snapshot = SolidCraftStep::snapshot(&source)?;
+        let copy = snapshot.as_path().to_owned();
+        assert_ne!(source, copy);
+        let expected = file_sha256(&source)?;
+        fs::write(&source, b"restore")?;
+        assert_ne!(file_sha256(&source)?, expected);
+        assert_eq!(file_sha256(&copy)?, expected);
+        drop(snapshot);
+        assert!(!copy.exists());
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

@@ -1,0 +1,68 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import type { Page } from "../model/Page";
+import type { PageWrite } from "../model/PageWrite";
+import type { Workspace } from "./labels";
+import { PanelPreview, panelPreviews } from "./PanelPreview";
+
+const image = "media/0123456789abcdef.png";
+const first = { id: "a", viewId: "a", image: "media/fedcba9876543210.png", rect: { x: 0, y: 0, cx: 2, cy: 1 } };
+const page: Page = {
+  id: "page-b", operationId: "op", layoutId: "layout", sheetName: "合成装配续页",
+  header: { product: "", operationCode: "010", operationName: "装配", hsf: false, esd: false, keyStation: false },
+  document: { number: "", templateNo: "", page: 2, pages: 2 },
+  materials: [], steps: [], notes: [], mutualCheck: [], selfCheck: [], technicalRequirements: [], parameters: [], tools: [], overrides: [],
+  panels: [first, { ...first, id: "panel-b", viewId: "panel-b", image }], signoff: {}, callouts: [], history: [],
+};
+const ws: Workspace = { projectId: "p", project: { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [], substitutions: [], book: [], route: [] }, pages: [page] };
+const write: PageWrite = {
+  id: "w", projectId: "p", pageId: page.id, turnId: "turn", actor: { kind: "agent", model: { providerId: "local", model: "model" } },
+  target: { kind: "panel", id: "panel-b" }, before: "", after: image, rationale: "合成配图", sources: [], baseVersion: 1,
+  at: "2026-01-01T00:00:00Z", state: { kind: "draft" },
+};
+
+afterEach(cleanup);
+
+it("同一可见对话项目、轮次、续页、图位和当前图片都核对，重复写入不创建多个入口", () => {
+  expect(panelPreviews(ws, "p", "turn", [write, write])).toEqual([{
+    id: "panel-b", pageId: page.id, projectId: "p", sheet: "合成装配续页", slot: 2, image,
+  }]);
+  expect(panelPreviews(ws, "other", "turn", [write])).toEqual([]);
+  expect(panelPreviews(ws, undefined, "turn", [write])).toEqual([]);
+  expect(panelPreviews(ws, "p", "new-turn", [write])).toEqual([]);
+  expect(panelPreviews(ws, "p", "turn", [{ ...write, pageId: "old" }, { ...write, projectId: "other" },
+    { ...write, target: { kind: "panel", id: "a" } },
+    { ...write, after: first.image }, { ...write, state: { kind: "reverted", by: "合成", at: write.at } },
+  ])).toEqual([]);
+  const unsafe = `../${image}`;
+  const mesh = { ...page, panels: page.panels.map((panel) => ({ ...panel, image: unsafe })) };
+  expect(panelPreviews({ ...ws, pages: [mesh] }, "p", "turn", [{ ...write, after: unsafe }])).toEqual([]);
+});
+
+it("只在工程师显式打开时加载同项目图片，失败不显示原始路径", () => {
+  const entry = panelPreviews(ws, "p", "turn", [write])[0]!;
+  const { container } = render(<PanelPreview entry={entry} />);
+  expect(container.querySelector("img")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /预览.*图位 2.*panel-b/ }));
+  expect(screen.getByRole("dialog", { name: "预览工序配图" })).toBeVisible();
+  const graphic = document.querySelector("img");
+  expect(graphic).toHaveAttribute("src", `/api/projects/p/files/${image}`);
+  fireEvent.error(graphic!);
+  expect(screen.getByText("图片暂不可用")).toBeVisible();
+  expect(document.querySelector("img")).toBeNull();
+  expect(screen.queryByText(image)).not.toBeInTheDocument();
+});
+
+it("图片校验加载成功后只下载当前预览的字节，不用替代路径", () => {
+  const entry = panelPreviews(ws, "p", "turn", [write])[0]!;
+  render(<PanelPreview entry={entry} />);
+  fireEvent.click(screen.getByRole("button", { name: /预览.*panel-b/ }));
+  expect(screen.queryByRole("link", { name: "下载 PNG" })).not.toBeInTheDocument();
+  const imageElement = document.querySelector("img")!;
+  fireEvent.load(imageElement);
+  const download = screen.getByRole("link", { name: "下载 PNG" });
+  expect(download).toHaveAttribute("href", imageElement.getAttribute("src"));
+  expect(download).toHaveAttribute("download", "panel-b.png");
+  fireEvent.error(imageElement);
+  expect(screen.queryByRole("link", { name: "下载 PNG" })).not.toBeInTheDocument();
+});
