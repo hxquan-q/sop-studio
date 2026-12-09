@@ -1,8 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
+import type { Attachment } from "../model/Attachment";
+import type { UserMessage } from "../model/UserMessage";
 import { Composer } from "./Composer";
 
 vi.mock("../lib/api", async (importOriginal) => ({
@@ -28,21 +30,24 @@ async function run(action: () => Promise<unknown>) {
   }
 }
 
-function renderComposer() {
+function renderComposer(value = "", onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true)) {
   return render(
     <TooltipProvider><Composer mode="dispatch" onMode={() => {}} onModel={() => {}} running={false} disabled={false}
-      value="" onValue={() => {}} inputRef={{ current: null }} ensureConversation={async () => "c1"}
-      onSend={async () => true} onStop={() => {}} run={run} /></TooltipProvider>,
+      value={value} onValue={() => {}} inputRef={{ current: null }} ensureConversation={async () => "c1"}
+      onSend={onSend} onStop={() => {}} run={run} /></TooltipProvider>,
   );
 }
 
-function drop(target: Element, file: File) {
-  const dataTransfer = { types: ["Files"], files: [file] };
+function drop(target: Element, ...files: File[]) {
+  const dataTransfer = { types: ["Files"], files };
   fireEvent.dragEnter(target, { dataTransfer });
   fireEvent.drop(target, { dataTransfer });
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -66,4 +71,58 @@ it("识别不出的工作簿照旧作为附件上传", async () => {
 
   await waitFor(() => expect(uploadAttachment).toHaveBeenCalledWith("c1", workbook));
   expect(screen.queryByRole("button", { name: "抽取版式" })).toBeNull();
+});
+
+it("附件上传未结束或有失败时不发送；独立重试失败文件，不重复已成功的文件", async () => {
+  const step = new File(["STEP"], "input.step");
+  const bom = new File(["BOM"], "bom.csv");
+  const route = new File(["route"], "route.csv");
+  const receipt = (file: File): Attachment => ({ id: file.name, name: file.name, mediaType: file.type, bytes: file.size });
+  let first!: (attachment: Attachment) => void;
+  vi.mocked(uploadAttachment)
+    .mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }))
+    .mockRejectedValueOnce(new Error("暂不可接收"))
+    .mockResolvedValueOnce(receipt(route))
+    .mockResolvedValueOnce(receipt(bom));
+  const onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true);
+  const { container } = renderComposer("按三份资料核对", onSend);
+  const send = screen.getByRole("button", { name: "发送" });
+  const message = screen.getByRole("combobox", { name: "消息" });
+  drop(container.querySelector("[data-slot=composer]")!, step, bom, route);
+
+  expect(await screen.findByText("正在上传", { exact: true })).toBeInTheDocument();
+  expect(send).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(message, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+
+  await act(async () => { first(receipt(step)); });
+  const retry = await screen.findByRole("button", { name: "重试 bom.csv" });
+  await waitFor(() => expect(uploadAttachment).toHaveBeenNthCalledWith(3, "c1", route));
+  expect(screen.getByRole("alert")).toHaveTextContent("上传失败：暂不可接收");
+  fireEvent.keyDown(message, { key: "Enter", ctrlKey: true });
+  expect(onSend).not.toHaveBeenCalled();
+
+  fireEvent.click(retry);
+  await waitFor(() => expect(send).toHaveAttribute("aria-disabled", "false"));
+  expect(uploadAttachment).toHaveBeenCalledTimes(4);
+  expect(uploadAttachment).toHaveBeenNthCalledWith(4, "c1", bom);
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(message, { key: "Enter" });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "按三份资料核对", attachments: [receipt(step), receipt(route), receipt(bom)],
+  }), false);
+});
+
+it("工程师可显式移除失败文件后继续发送，其余文件不被移除", async () => {
+  const good = new File(["STEP"], "part.step");
+  const bad = new File(["BOM"], "bad.csv");
+  const uploaded: Attachment = { id: "step", name: good.name, mediaType: good.type, bytes: good.size };
+  vi.mocked(uploadAttachment).mockResolvedValueOnce(uploaded).mockRejectedValueOnce(new Error("读取失败"));
+  const onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true);
+  const { container } = renderComposer("只核对零件", onSend);
+  drop(container.querySelector("[data-slot=composer]")!, good, bad);
+  fireEvent.click(await screen.findByRole("button", { name: "移除 bad.csv" }));
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ attachments: [uploaded] }), false);
 });
