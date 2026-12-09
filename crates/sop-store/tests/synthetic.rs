@@ -630,6 +630,141 @@ fn pixel(warm: bool) -> Vec<u8> {
     [header.as_slice(), idat, end].concat()
 }
 
+fn use_valid_template_logo(store: &Store) -> TestResult {
+    let path = store.root().join("library/templates/test.xlsx");
+    let mut template = Package::from_bytes(&fs::read(&path)?)?;
+    let logo = template
+        .names()
+        .find(|name| template.get(name) == Some(b"logo"))
+        .ok_or("missing template logo")?
+        .to_owned();
+    template.set(logo, pixel(true));
+    fs::write(path, template.to_bytes()?)?;
+    Ok(())
+}
+
+#[test]
+fn opaque_legacy_image_changes_need_review_even_when_sheet_parts_are_identical() -> TestResult {
+    use std::io::{Cursor, Write};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    let (_dir, mut store) = store()?;
+    use_valid_template_logo(&store)?;
+    let page = store.page(ID, "OP2")?;
+    let panel = &page.panels[0];
+    assert!(
+        panel.archived_image_digest().is_none(),
+        "普通历史图片没有出图摘要"
+    );
+    let source = store.project_file(ID, &panel.image)?;
+    let original_image = pixel(false);
+    fs::write(&source, &original_image)?;
+
+    let r1 = store.generate(ID)?;
+    let signature = store.sign(
+        ID,
+        r1.number,
+        &r1.file.sha256,
+        "现场工程师",
+        SignRole::Reviewer,
+    )?;
+    let (_, original) = store.revision_bytes(ID, r1.number)?;
+    let original_package = Package::from_bytes(&original)?;
+    let parsed = Workbook::open_for_receipt(&original)?;
+    let pictures = parsed.receipt_pictures()?;
+    let saved = pictures
+        .iter()
+        .find(|pic| pic.name == panel.id)
+        .ok_or("missing legacy picture")?;
+    assert_eq!(saved.sheet, page.sheet_name);
+    assert_eq!(saved.bytes, original_image);
+
+    // 同一份工作簿重新压缩 ZIP，实际内嵌图仍是原始字节。
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(1));
+    for name in original_package.names() {
+        zip.start_file(name, options)?;
+        zip.write_all(original_package.get(name).ok_or("missing original part")?)?;
+    }
+    let repacked = zip.finish()?.into_inner();
+    assert_ne!(repacked, original);
+    let r2 = store.upload(ID, "重新压缩.xlsx", &repacked)?;
+    assert_eq!(r2.parent, Some(r1.number));
+    let unchanged = store
+        .review(ID)?
+        .diffs
+        .into_iter()
+        .find(|diff| diff.to == r2.number)
+        .ok_or("missing repack comparison")?;
+    assert!(unchanged.changes.is_empty(), "{unchanged:?}");
+    assert_eq!(store.gate(ID, r2.number)?.gate, SignGate::Ready);
+
+    // 替换图片数据，不改工作表、形状名、锚点、绘图 XML 或关系。
+    let changed_image = pixel(true);
+    let mut edited = original_package.clone();
+    edited.set(saved.media_part.clone(), changed_image.clone());
+    let changed = edited.to_bytes()?;
+    for name in original_package.names() {
+        if name != saved.media_part {
+            assert_eq!(edited.get(name), original_package.get(name), "{name}");
+        }
+    }
+    let parsed_after = Workbook::open_for_receipt(&changed)?;
+    let pictures_after = parsed_after.receipt_pictures()?;
+    let replacement = pictures_after
+        .iter()
+        .find(|pic| pic.name == panel.id)
+        .ok_or("missing replacement")?;
+    assert_eq!(replacement.sheet, saved.sheet);
+    assert_eq!(replacement.from_cell, saved.from_cell);
+    assert_eq!(replacement.to_cell, saved.to_cell);
+    assert_eq!(replacement.bytes, changed_image);
+    if let Some(out) = std::env::var_os("SOP_LEGACY_DIFF_TEST_EXPORT") {
+        let out = std::path::PathBuf::from(out);
+        fs::write(out.join("signed-r1.xlsx"), &original)?;
+        fs::write(out.join("repacked-r2.xlsx"), &repacked)?;
+        fs::write(out.join("changed-r3.xlsx"), &changed)?;
+    }
+    let r3 = store.upload(ID, "换了历史图片.xlsx", &changed)?;
+    assert_eq!(r3.parent, Some(r2.number));
+    let gate = store.gate(ID, r3.number)?;
+    assert_eq!(
+        gate.gate,
+        SignGate::NeedsConfirmation,
+        "只有图字节发生实际变化也须复审"
+    );
+    assert_eq!(gate.unchecked.len(), 1, "{gate:?}");
+    assert!(
+        matches!(&gate.unchecked[0], FileChange::FileOnly { page_id: Some(id), description }
+        if id == &page.id && description.contains(&panel.id))
+    );
+    assert!(matches!(
+        store.sign(
+            ID,
+            r3.number,
+            &r3.file.sha256,
+            "现场工程师",
+            SignRole::Reviewer
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    store.confirm(
+        ID,
+        r3.number,
+        &r3.file.sha256,
+        "现场工程师",
+        Some("已核对历史图片"),
+    )?;
+    assert_eq!(store.gate(ID, r3.number)?.gate, SignGate::Ready);
+    assert_eq!(store.revision_bytes(ID, r1.number)?.1, original);
+    assert_eq!(store.revision_bytes(ID, r3.number)?.1, changed);
+    assert_eq!(store.review(ID)?.signatures, [signature]);
+    assert_eq!(fs::read(source)?, original_image, "不能覆盖原有图片来源");
+    Ok(())
+}
+
 #[test]
 fn rendered_view_replaces_only_its_panel_and_keeps_revision_media() -> TestResult {
     use sop_model::ViewSource;
@@ -908,15 +1043,7 @@ fn repeated_excel_saves_do_not_clear_unreviewed_replacement_of_a_recorded_operat
     use sop_writer::grid::Grid;
 
     let (_dir, mut store) = store()?;
-    let template_path = store.root().join("library/templates/test.xlsx");
-    let mut template_file = Package::from_bytes(&fs::read(&template_path)?)?;
-    let logo = template_file
-        .names()
-        .find(|name| template_file.get(name) == Some(b"logo"))
-        .ok_or("missing template logo")?
-        .to_owned();
-    template_file.set(logo, pixel(true));
-    fs::write(template_path, template_file.to_bytes()?)?;
+    use_valid_template_logo(&store)?;
     let mut project = project()?;
     let mut op3 = project.route[0].clone();
     op3.id = "OP3".into();

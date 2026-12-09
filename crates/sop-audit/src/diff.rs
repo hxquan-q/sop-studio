@@ -298,15 +298,21 @@ fn file_changes(
     for name in to_names.iter().filter(|n| from_names.contains(n)) {
         let a = from.sheet(name)?;
         let b = to.sheet(name)?;
-        if a == b {
-            continue;
-        }
         let page = page_of(name);
         // 工序页的说明挂在页面上，其他工作表在说明里写出表名。
         let at = |text: String| match page {
             Some(_) => text,
             None => format!("{name}：{text}"),
         };
+        let shape_note = |text| FileChange::FileOnly {
+            page_id: page.map(|p| p.id.clone()),
+            description: at(text),
+        };
+        // Sheet 的图形只记录媒体部件名；Excel 可以保留部件名却重新写入图片。
+        if a == b {
+            shape_changes(&mut out, &a, &b, (from, to), &shape_note);
+            continue;
+        }
         if a.hidden != b.hidden {
             let text = if b.hidden {
                 "已隐藏"
@@ -385,10 +391,7 @@ fn file_changes(
         for m in b.merges.iter().filter(|m| !a.merges.contains(m)) {
             note(&mut out, name, at(format!("新增合并区 {m}")));
         }
-        shape_changes(&mut out, &a, &b, (from, to), &|text| FileChange::FileOnly {
-            page_id: page.map(|p| p.id.clone()),
-            description: at(text),
-        });
+        shape_changes(&mut out, &a, &b, (from, to), &shape_note);
     }
     Ok(out)
 }
@@ -415,11 +418,10 @@ fn shape_changes(
         }
         match (&old.kind, &new.kind) {
             (ShapeKind::Pic { media: m1 }, ShapeKind::Pic { media: m2 }) => {
-                let bytes = |book: &Workbook, m: &Option<String>| {
-                    m.as_deref().and_then(|p| book.part(p)).map(<[u8]>::to_vec)
-                };
-                if bytes(from, m1) != bytes(to, m2) {
-                    out.push(note(format!("图片 {name} 已更换")));
+                let before = m1.as_deref().and_then(|path| from.part(path));
+                let after = m2.as_deref().and_then(|path| to.part(path));
+                if before != after {
+                    out.push(note(format!("图片 {name} 的内嵌数据有变化")));
                 }
             }
             (ShapeKind::Sp { text: t1, .. }, ShapeKind::Sp { text: t2, .. }) => {
