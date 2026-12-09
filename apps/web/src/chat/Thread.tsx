@@ -1,5 +1,5 @@
 import {
-  Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  Activity, ArrowUpRight, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
@@ -21,9 +21,10 @@ import { Progress } from "@/components/ui/progress";
 import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
+import { ApiError } from "../lib/api";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
-import { routeHref, type Route } from "../lib/route";
+import { projectRouteHref, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
@@ -60,6 +61,9 @@ export type ThreadContext = {
   editPlan: () => void;
   onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding) => void;
   onNavigateReference?: (request: SentReferenceVisit) => void;
+  unavailableQuestion?: (questionId: string) => boolean;
+  hasCadConflict?: (questionId: string) => boolean;
+  onCadConflict?: (questionId: string) => void;
 };
 
 export function Thread({ ctx }: { ctx: ThreadContext }) {
@@ -419,20 +423,49 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   const ask = ctx.state.asks[questionId];
   const [picked, setPicked] = useState<number>();
   const [other, setOther] = useState("");
+  const [cadRejected, setCadRejected] = useState(false);
+  const card = useRef<HTMLDivElement>(null);
+  const keepFocus = useRef(false);
   const cid = ctx.cid;
   const replyKey = cid && ask?.turnId && questionCanBeAnswered(ctx.state, questionId, ctx.turns)
     ? JSON.stringify([cid, ask.turnId, questionId]) : undefined;
   const { phase, request } = useControlRequest(replyKey);
+  useLayoutEffect(() => {
+    if (cadRejected && keepFocus.current) {
+      keepFocus.current = false;
+      card.current?.focus({ preventScroll: true });
+    }
+  }, [cadRejected]);
   if (!ask) return null;
+  const cad = ask.cadSelection;
+  const localCad = cad && ctx.conversationLoaded && cad.projectId === ctx.conversationProject
+    && cad.projectId === ctx.activeProjectId && (selectedProjectId() ?? cad.projectId) === cad.projectId;
+  const ws = localCad && ctx.ws?.projectId === cad.projectId && ctx.ws.project.id === cad.projectId ? ctx.ws : undefined;
+  const sheet = cad && ws?.pages.find((page) => page.id === cad.pageId && page.operationId === cad.operationId);
+  const operation = cad && ws?.project.route.find((entry) => entry.id === cad.operationId);
   const answer = ask.answer;
   const done = answer !== undefined;
-  const waiting = Boolean(replyKey) && ctx.conversationLoaded !== false && ctx.feedAvailable && !ctx.stopping;
+  const rejected = (cadRejected || ctx.hasCadConflict?.(questionId)) && localCad && !done;
+  const waiting = Boolean(replyKey) && ctx.conversationLoaded !== false && ctx.feedAvailable && !ctx.stopping
+    && (!cad || (localCad && !rejected));
   const pending = controlPending(phase);
-  const chosen = answer?.kind === "choice" ? answer.index : done ? undefined : picked;
+  const chosen = answer?.kind === "choice" ? answer.index : !done && (!cad || waiting) ? picked : undefined;
 
   const reply = (choice: AnswerChoice) => {
     if (!cid || !waiting || pending) return;
-    void request(() => answerQuestion(cid, questionId, choice));
+    if (cad && (selectedProjectId() ?? cad.projectId) !== cad.projectId) return;
+    void request(async () => {
+      try {
+        await answerQuestion(cid, questionId, choice);
+      } catch (error) {
+        if (cad && error instanceof ApiError && error.status === 409) {
+          keepFocus.current = card.current?.contains(document.activeElement) === true;
+          setCadRejected(true);
+          ctx.onCadConflict?.(questionId);
+        }
+        throw error;
+      }
+    });
   };
   const submit = () => {
     if (other.trim()) void reply({ kind: "other", text: other.trim() });
@@ -440,26 +473,41 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   };
 
   return (
-    <div role="group" aria-label={ask.prompt} id={`ask-${questionId}`} tabIndex={-1}
+    <div ref={card} role="group" aria-label={ask.prompt} id={`ask-${questionId}`} tabIndex={-1}
       className={cn("flex min-w-0 flex-col gap-3 rounded-lg border p-3 text-sm focus:ring-2 focus:ring-ring",
         waiting ? "border-warning/30 bg-warning-soft" : "bg-card")}>
       <div className="flex flex-wrap items-center gap-1.5">
         <MessageCircleQuestion className={cn("size-4 shrink-0", waiting ? "text-warning" : "text-muted-foreground")} aria-hidden="true" />
         <span role="status">
           <WorkbenchStatus tone={waiting ? pending ? "info" : "warning" : "neutral"}>{
-            done ? "已记录答复" : !ctx.feedAvailable ? "状态未同步"
+            done ? "已记录答复" : ask.superseded ? "选件问题已替代" : rejected ? "选件未确认" : !ctx.feedAvailable ? "状态未同步"
               : waiting ? phase === "accepted" ? "答复已受理，等待记录" : phase === "requesting" ? "正在提交答复" : "等你回答"
               : "提问已结束"
           }</WorkbenchStatus>
         </span>
       </div>
       <p className="font-medium wrap-anywhere">{ask.prompt}</p>
-      <div className="flex flex-col gap-1.5">
+      {cad && sheet && operation && <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 border-y py-1.5">
+        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+          <code className="font-mono wrap-anywhere">{operation.code}</code>
+          <span className="wrap-anywhere">{operation.name}</span>
+          <span className="text-muted-foreground wrap-anywhere">{sheet.sheetName}</span>
+        </div>
+        <CadPageLink projectId={cad.projectId} operationId={operation.id} pageId={sheet.id}
+          label={[operation.code, operation.name, sheet.sheetName].filter(Boolean).join(" · ")} ctx={ctx} />
+      </div>}
+      {rejected && !ask.superseded && <p role="alert" className="text-xs text-destructive wrap-anywhere">
+        此选件无法继续提交。请核对当前工序和后续提问。
+      </p>}
+      <div className="flex min-w-0 flex-col gap-1.5">
         {ask.options.map((option, i) => (
           <button type="button" key={i} aria-pressed={chosen === i} disabled={!waiting || pending}
             onClick={() => { setPicked(i); setOther(""); }}
             className="flex flex-col items-start gap-0.5 rounded-md border bg-background px-3 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
-            <span className="font-medium wrap-anywhere">{option.label}</span>
+            {cad?.occurrences[i] ? <span className="min-w-0 wrap-anywhere">
+              <span className="font-medium">STEP 实例</span>{" "}
+              <code className="font-mono text-xs">{cad.occurrences[i]}</code>
+            </span> : <span className="font-medium wrap-anywhere">{option.label}</span>}
             {option.sources.length > 0 && (
               <span className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
                 {option.sources.map((s, j) => (
@@ -490,6 +538,24 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
       )}
     </div>
   );
+}
+
+function CadPageLink({ ctx, projectId, operationId, pageId, label }: {
+  ctx: ThreadContext; projectId: string; operationId: string; pageId: string; label: string;
+}) {
+  const destination = { page: "operation", operationId, pageId } as const;
+  return <Button asChild size="xs" variant="outline" className="bg-background">
+    <a href={projectRouteHref(projectId, destination)} aria-label={`查看工序页 ${label}`}
+      onClick={(event) => {
+        if ((selectedProjectId() ?? projectId) !== projectId) { event.preventDefault(); return; }
+        if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (ctx.onNavigateReference) ctx.onNavigateReference({ projectId, destination, origin: event.currentTarget });
+        else ctx.onNavigate(destination, projectId);
+      }}>
+      查看工序页<ArrowUpRight data-icon="inline-end" />
+    </a>
+  </Button>;
 }
 
 // 计划

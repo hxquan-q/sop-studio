@@ -71,6 +71,7 @@ export function ChatPanel({
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
+  const [cadConflicts, setCadConflicts] = useState<ReadonlySet<string>>(() => new Set());
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const chatRegion = useRef<HTMLElement>(null);
@@ -262,12 +263,19 @@ export function ChatPanel({
   const runningKey = cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined;
   const stop = useControlRequest(runningKey);
   const stopping = controlPending(stop.phase);
-  const questionId = feedAvailable && !stopping && view ? waitingQuestion(state, view.turns) : undefined;
+  const currentProject = selectedProjectId();
+  const questionProject = ws?.projectId ?? currentProject ?? undefined;
+  const hasCadConflict = useCallback((id: string) => cadConflicts.has(JSON.stringify([cid, id])), [cid, cadConflicts]);
+  const unavailableQuestion = useCallback((id: string) => {
+    const cad = state.asks[id]?.cadSelection;
+    return Boolean(cad && (cad.projectId !== owner || cad.projectId !== questionProject
+      || (currentProject !== null && cad.projectId !== currentProject) || hasCadConflict(id)));
+  }, [state.asks, owner, questionProject, currentProject, hasCadConflict]);
+  const questionId = feedAvailable && !stopping && view ? waitingQuestion(state, view.turns, unavailableQuestion) : undefined;
   const activity = runningTurnActivity(state);
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
-  const currentProject = selectedProjectId();
   const ctx: ThreadContext = {
     onNavigate: (route, projectId, workbook) => {
       const at = sessionRef.current;
@@ -279,8 +287,9 @@ export function ChatPanel({
     }),
     ws: owner && owner !== ws?.projectId ? undefined : ws, cid,
     conversationProject: !currentProject || ws?.projectId === currentProject ? owner : undefined,
-    activeProjectId: ws?.projectId ?? currentProject ?? undefined, conversationLoaded: Boolean(view && view.conversation.id === cid),
-    state, feedAvailable, turns: view?.turns ?? [], currentPage, onOpenChangePage, run,
+    activeProjectId: questionProject, conversationLoaded: Boolean(view && view.conversation.id === cid),
+    state, feedAvailable, turns: view?.turns ?? [], currentPage, onOpenChangePage, run, unavailableQuestion, hasCadConflict,
+    onCadConflict: (id) => setCadConflicts((previous) => new Set(previous).add(JSON.stringify([cid, id]))),
     canRecover,
     stopping,
     onStop,

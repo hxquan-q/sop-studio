@@ -202,3 +202,38 @@ it("同名工具按钮分别关联安全说明，不暴露输入、输出或原�
   expect(first).toHaveAccessibleDescription("核对前置条件或工程师审批。");
   expect(second).toHaveAccessibleDescription("核对前置条件或工程师审批。");
 });
+
+it("选件只链接同工程中的精确续页，从公开实例路径取选项名称", () => {
+  const state = replay([
+    event(1, { kind: "turnStarted", mode: "dispatch", model: agent.model,
+      message: { text: "核对合成配图", mentions: [], attachments: [] } }),
+    { ...event(2, { kind: "ask", questionId: "q1", prompt: "合成工程师选件", findings: [],
+      options: [{ label: "泛化选项一", sources: [] }, { label: "泛化选项二", sources: [] }],
+      cadSelection: { projectId: "p", operationId: "op", pageId: "extra", materialSeq: 3, bomRow: 15,
+        bomEvidenceSha256: "a".repeat(64), stepSha256: "b".repeat(64), occurrences: ["12/3/4", "12/3/5"] },
+    }), actor: { kind: "studio" } },
+    event(3, { kind: "turnFinished", outcome: { kind: "completed" }, cells: 0, pages: [] }),
+  ]);
+  const project: import("../model/Project").Project = { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [],
+    substitutions: [], book: [], route: [{ id: "op", code: "010", name: "合成装配", kind: "assembly", keyStation: false,
+      noNewMaterial: false, state: { kind: "draft" } }] };
+  const page: import("../model/Page").Page = { id: "extra", operationId: "op", layoutId: "layout", sheetName: "配料续页",
+    header: { product: "", operationCode: "010", operationName: "合成装配", hsf: false, esd: false, keyStation: false },
+    document: { number: "", templateNo: "", page: 2, pages: 2 }, materials: [], steps: [], notes: [], mutualCheck: [], selfCheck: [],
+    technicalRequirements: [], parameters: [], tools: [], overrides: [], panels: [], signoff: {}, callouts: [], history: [] };
+  const onNavigateReference = vi.fn();
+  const ctx = context(state, { cid: "c1", conversationProject: "p", activeProjectId: "p", conversationLoaded: true, onNavigateReference,
+    ws: { projectId: "p", project, pages: [{ ...page, id: "main", sheetName: "主表" }, page] } });
+  const { rerender } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
+  const link = screen.getByRole("link", { name: "查看工序页 010 · 合成装配 · 配料续页" });
+  expect(link).toHaveAttribute("href", "/?project=p#/operation/op/extra");
+  expect(screen.getByRole("button", { name: "STEP 实例 12/3/5" })).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByText("泛化选项二")).toBeNull();
+  fireEvent.click(link);
+  expect(onNavigateReference).toHaveBeenCalledExactlyOnceWith({
+    origin: link, projectId: "p", destination: { page: "operation", operationId: "op", pageId: "extra" },
+  });
+  const moved = { projectId: "p", project, pages: [{ ...page, operationId: "different" }] };
+  rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, ws: moved }} /></MessageScrollerProvider>);
+  expect(screen.queryByRole("link", { name: /查看工序页/ })).toBeNull();
+});

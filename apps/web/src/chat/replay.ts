@@ -1,6 +1,7 @@
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { AskOption } from "../model/AskOption";
+import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { ChatMode } from "../model/ChatMode";
 import type { JobState } from "../model/JobState";
@@ -69,7 +70,10 @@ export type TurnView = {
 
 export type AgentView = { info: SubAgentInfo; blocks: Block[] };
 export type JobView = { id: string; conversationId: string; turnId?: string; title: string; done: number; total: number; state: JobState };
-export type AskView = { prompt: string; options: AskOption[]; turnId?: string; answer?: AnswerChoice };
+export type AskView = {
+  prompt: string; options: AskOption[]; turnId?: string; answer?: AnswerChoice;
+  cadSelection?: CadSelectionQuestion; superseded?: boolean;
+};
 
 /** 不属于哪一轮的事件，如应用重启后补记的错误。 */
 export type Item = { kind: "turn"; turn: TurnView } | { kind: "loose"; block: Block };
@@ -100,6 +104,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
   const agents: Record<string, AgentView> = {};
   const jobs: Record<string, JobView> = Object.create(null);
   const asks: Record<string, AskView> = {};
+  const latestCad = new Map<string, AskView>();
   const tasks = new Map<string, LedgerTask>();
   const calls = new Map<string, ToolCall>();
   const panels = new Map<string, Extract<ChatArtifact, { kind: "panel" }>>();
@@ -208,10 +213,20 @@ export function replay(events: readonly ChatEvent[]): Replay {
       case "planApproved":
         if (lastPlan) lastPlan.approved = true;
         break;
-      case "ask":
-        asks[body.questionId] = { prompt: body.prompt, options: body.options, turnId: event.turnId };
+      case "ask": {
+        const cad = event.actor.kind === "studio" ? body.cadSelection : undefined;
+        const ask: AskView = { prompt: body.prompt, options: body.options, turnId: event.turnId, cadSelection: cad };
+        if (cad) {
+          // 更换了 STEP 或 BOM 依据，仍是这页同一项物料的后续提问。
+          const scope = JSON.stringify([cad.projectId, cad.operationId, cad.pageId, cad.materialSeq]);
+          const prior = latestCad.get(scope);
+          if (prior) prior.superseded = true;
+          latestCad.set(scope, ask);
+        }
+        asks[body.questionId] = ask;
         push({ kind: "ask", key, questionId: body.questionId });
         break;
+      }
       case "answer": {
         const ask = asks[body.questionId];
         if (ask) ask.answer = body.answer;
@@ -337,13 +352,15 @@ function replyTurn(state: Replay, recordedTurns: readonly Turn[]): TurnView | un
 export function questionCanBeAnswered(state: Replay, questionId: string, recordedTurns: readonly Turn[]): boolean {
   const ask = state.asks[questionId];
   const turn = replyTurn(state, recordedTurns);
-  return Boolean(turn && ask && !ask.answer && ask.turnId === turn.id);
+  return Boolean(turn && ask && !ask.answer && !ask.superseded && ask.turnId === turn.id);
 }
 
-export function waitingQuestion(state: Replay, recordedTurns: readonly Turn[] = []): string | undefined {
+export function waitingQuestion(state: Replay, recordedTurns: readonly Turn[] = [],
+  unavailable?: (questionId: string) => boolean): string | undefined {
   const turn = replyTurn(state, recordedTurns);
   if (!turn) return undefined;
-  return Object.entries(state.asks).findLast(([, ask]) => ask.turnId === turn.id && ask.answer === undefined)?.[0];
+  return Object.entries(state.asks).findLast(([id, ask]) =>
+    ask.turnId === turn.id && !ask.answer && !ask.superseded && !unavailable?.(id))?.[0];
 }
 
 /** 本轮每页改了几格：同一格改多次只算一格，页按第一次写入的先后。 */
