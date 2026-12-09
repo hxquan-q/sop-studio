@@ -243,3 +243,41 @@ it("409 保留当前对话和记录，并显示具体的待确认原因", async 
   expect(screen.getByRole("button", { name: `删除对话 ${first.title}` })).toBeInTheDocument();
   expect(localStorage.getItem("sop-studio.conversation")).toBe(first.id);
 });
+
+it("已有历史等待事件补发时不假装空对话，断线重试保留草稿", async () => {
+  const prior = { ...conversation, title: "已有工序会话" };
+  localStorage.setItem("sop-studio.conversation", prior.id);
+  vi.stubGlobal("EventSource", FakeSource);
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === "/api/conversations") return Response.json([prior]);
+    if (url === "/api/conversations/c1") return Response.json({ conversation: prior,
+      turns: [{ id: "c1-t1", conversationId: prior.id, seq: 1, mode: prior.mode, model, startedAt: prior.createdAt }], tasks: [] });
+    return new Response("", { status: 404 });
+  }));
+  render(
+    <TooltipProvider><SidebarProvider>
+      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
+        onToggleCanvas={() => {}} />
+    </SidebarProvider></TooltipProvider>,
+  );
+  expect(await screen.findByRole("heading", { name: prior.title })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "SOP Studio" })).not.toBeInTheDocument();
+  expect(screen.getByRole("status", { name: "读取对话记录" })).toBeVisible();
+  const draft = screen.getByRole("combobox", { name: "消息" });
+  fireEvent.change(draft, { target: { value: "继续写工序草稿" } });
+
+  act(() => {
+    FakeSource.current!.readyState = FakeSource.CLOSED;
+    FakeSource.current!.onerror?.();
+  });
+  expect(await screen.findByText("和 Studio 的连接断了")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /^重试$/ }));
+  expect(await screen.findByRole("status", { name: "读取对话记录" })).toBeVisible();
+  emit({ kind: "turnStarted", message: { text: "此前的工序请求", mentions: [], attachments: [] }, mode: "dispatch", model });
+  expect(await screen.findByText("此前的工序请求")).toBeVisible();
+  expect(screen.queryByRole("status", { name: "读取对话记录" })).not.toBeInTheDocument();
+  expect(draft).toHaveValue("继续写工序草稿");
+
+  fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+  expect(await screen.findByRole("heading", { name: "SOP Studio" })).toBeVisible();
+});
