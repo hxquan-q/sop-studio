@@ -275,12 +275,51 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         choices.iter().any(|c| c["occurrence"] == occurrence),
         "{choices:?}"
     );
-    let (turn, queued) = scripted_tool(&h, &format!("工程师确认画实例 {occurrence}，放第二个图位。\n!tool render {}", json!({"pageId": page.id, "order": {"purpose": "localAssembly", "slot": 1, "side": "front", "intent": "看清指定装配位置", "focus": [{"occurrence": occurrence}]}}))).await?;
-    let job = queued["jobId"].as_str().ok_or("没有出图作业编号")?;
-    let (status, result) = h
-        .http(Method::GET, &format!("/api/renders/{job}"), None)
-        .await?;
-    assert_eq!(status, StatusCode::OK, "{result}");
+    let order = |slot| {
+        format!(
+            "工程师确认画实例 {occurrence}，放在图位 {slot}。\n!tool render {}",
+            json!({"pageId": page.id, "order": {"purpose": "localAssembly", "slot": slot, "side": "front", "intent": "看清指定装配位置", "focus": [{"occurrence": occurrence}]}})
+        )
+    };
+    let (archived_path, original_metadata) = h.side.step_source(pid)?;
+    let original = fs::read(&archived_path)?;
+    assert_eq!(sha256_hex(&original), original_metadata.sha256);
+    // 模拟把一份形状一样、仅说明不同的 STEP 从备份误盖到归档。原公开夹具不改动。
+    let other_copy = std::str::from_utf8(&original)?.replace(
+        "step-conformance generated part",
+        "step-conformance restored copy ",
+    );
+    assert_eq!(other_copy.len(), original.len());
+    assert_ne!(sha256_hex(other_copy.as_bytes()), original_metadata.sha256);
+    fs::write(&archived_path, &other_copy)?;
+    let (failed, result) = scripted_render(&h, &order(1)).await?;
+    assert_eq!(result["state"]["kind"], "failed", "不应出图：{result}");
+    let reason = result["state"]["reason"]
+        .as_str()
+        .ok_or("缺失出图失败原因")?;
+    assert!(
+        reason.contains("摘要") && reason.contains("原件") && reason.contains("重试"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains(archived_path.to_str().ok_or("没有归档位置")?),
+        "不应交出本机绝对路径：{reason}"
+    );
+    assert!(h.side.page(pid, &page.id)?.panels.is_empty());
+    assert_eq!(
+        h.http(
+            Method::GET,
+            &format!("/api/turns/{}/writes", failed.id),
+            None
+        )
+        .await?
+        .1,
+        json!([])
+    );
+
+    // 恢复归档里的完全相同字节后，工程师显式重试；不重传或改写案件资料。
+    fs::write(&archived_path, &original)?;
+    let (turn, result) = scripted_render(&h, &order(1)).await?;
     assert_eq!(result["state"]["kind"], "done", "{result}");
     assert!(h.side.page(pid, &other.id)?.panels.is_empty());
     let actual = h.side.page(pid, &page.id)?;
@@ -307,15 +346,12 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{revision}");
-    let file = h
-        .state
-        .router()
-        .oneshot(
-            Request::get(format!("{project}/revisions/1/file"))
-                .header(header::HOST, "127.0.0.1:5180")
-                .body(Body::empty())?,
-        )
-        .await?;
+    let download = || {
+        Request::get(format!("{project}/revisions/1/file"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())
+    };
+    let file = h.state.router().oneshot(download()?).await?;
     assert_eq!(file.status(), StatusCode::OK);
     let workbook = to_bytes(file.into_body(), usize::MAX).await?;
     assert_eq!(revision["file"]["sha256"], sha256_hex(&workbook));
@@ -345,7 +381,26 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         )
         .await?;
     assert_eq!(status, StatusCode::CONFLICT, "保留 Agent 草稿时不能署名");
+    // 即使会话中已有这个 STEP，错误还原后也不能多挂一张图，现有归档保持不变。
+    fs::write(&archived_path, &other_copy)?;
+    let (_, warm_result) = scripted_render(&h, &order(0)).await?;
+    assert_eq!(warm_result["state"]["kind"], "failed", "{warm_result}");
+    assert_eq!(h.side.page(pid, &page.id)?.panels, actual.panels);
+    let after = h.state.router().oneshot(download()?).await?;
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(to_bytes(after.into_body(), usize::MAX).await?, workbook);
+    fs::write(&archived_path, &original)?;
     Ok(())
+}
+
+async fn scripted_render(h: &Harness, call: &str) -> Result<(Turn, Value), Box<dyn Error>> {
+    let (turn, queued) = scripted_tool(h, call).await?;
+    let job = queued["jobId"].as_str().ok_or("没有出图作业编号")?;
+    let (status, result) = h
+        .http(Method::GET, &format!("/api/renders/{job}"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    Ok((turn, result))
 }
 
 /// 沿指定工作表、图形锚点和 OOXML 关系定位最终图片，不能把任意包内媒体当成该图位的图。
