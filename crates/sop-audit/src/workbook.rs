@@ -387,6 +387,24 @@ impl Grid {
         }
     }
 
+    /// 版式中已登记的单元格区域，含右下单元格。
+    pub(crate) fn area(&self, range: &str) -> Option<(CellRef, Bounds)> {
+        let (first, last) = crate::cellref::parse_range(range).ok()?;
+        let x = *self.col_starts.get(first.col as usize)?;
+        let y = *self.row_starts.get((first.row - 1) as usize)?;
+        let x2 = *self.col_starts.get((last.col + 1) as usize)?;
+        let y2 = *self.row_starts.get(last.row as usize)?;
+        (x2 > x && y2 > y).then_some((
+            first,
+            Bounds {
+                x,
+                y,
+                cx: x2 - x,
+                cy: y2 - y,
+            },
+        ))
+    }
+
     /// 锚点的绝对位置。超出网格的列、行按最后一条边界算。
     pub fn point(&self, m: &Marker) -> (i64, i64) {
         let at = |starts: &[i64], i: u32| {
