@@ -1,0 +1,24 @@
+# Agent 对话从公开 STEP 到可下载 SOP
+
+这是本机真实 HTTP 的选择性端到端测试，不是模型质量评测。测试替身通过 ACP 帧接入正式运行时，走真实工具许可与 TCP 上的 MCP；导入、CAD 解析和出图、归档与工作簿生成使用正式代码，不替换 SolidCraft。
+
+## 如何运行
+
+1. 取 [公开双圆柱 STEP 原件](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step) 的原始字节，SHA-256 为 `ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870`。将 `SOP_PUBLIC_STEP` 指向该文件。
+2. 让 `SOP_SOLIDCRAFT` 指向受支持的本机可执行文件。版本与 `scripts/sidecars.json` 固定的 CLI 一致；当前为 [SolidCraft 0.58.1](https://github.com/tangency-labs/solidcraft/releases/tag/v0.58.1)。用发行页的校验文件检查下载件。
+3. 从仓库根目录运行：
+
+```sh
+cargo test --locked -p sop-server --test agent_public_http -- --ignored --nocapture
+```
+
+测试只监听随机的本机回环端口，临时目录里生成合成 BOM 和路线。不自动下载，不使用真实模型账户或生产资料。
+
+## 验什么
+
+- 经对话附件上传三份原件，Agent 用实际 MCP 工具建项目并导入；读取归档 STEP 摘要，确认两处同名候选没有被自动分配。
+- 确定性 ACP 对端发出含两个实际路径的提问。回答前，A01 没有配图，也没有工作簿修订；测试从真实回答与新一轮的公开事件收到第二个候选后，才让后续脚本记步骤并按该实例出图。这覆盖该场景的等候边界，不证明任意模型都会遵守。
+- 原生作业经同一编号从运行到完成。A01 的草稿配图引用实际实例和原件摘要，A02 不变。Agent 自己调用生成，公开事件给出下载修订及摘要；未人工确认的文件仍是草稿。
+- 读取 XLSX 的正确工序、BOM 料号、步骤、O4 图位。独立沿工作表与绘图的 OOXML 关系读出 PNG，比对原生下载的字节及归档凭证；A02 不含该图。凭证只说明归档中观察到的内容，不冒充冻结了来源绑定。
+
+真实 Rebon 模型推理、Windows 桌面和 Office 客户端不在这一验收范围。
