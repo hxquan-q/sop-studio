@@ -1,6 +1,7 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
 use std::fs;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,14 +56,11 @@ const DIRECTIONS: [[f64; 2]; 8] = [
     [-1.0, -1.0],
 ];
 
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
 /// 持有一个已打开模型的 SolidCraft 子进程。
 pub struct Renderer {
     session: Session,
     version: String,
     work_dir: PathBuf,
-    shots: u64,
 }
 
 /// 装配实例的名称和包围盒。
@@ -126,7 +124,6 @@ impl Renderer {
             session,
             version,
             work_dir,
-            shots: 0,
         })
     }
 
@@ -339,10 +336,12 @@ impl Renderer {
     }
 
     fn screenshot(&mut self, orbit: Orbit, size: [u32; 2]) -> Result<Vec<u8>, RenderError> {
-        self.shots += 1;
-        let path = self
-            .work_dir
-            .join(format!("render-{}-{}.png", std::process::id(), self.shots));
+        // 旧会话遗留的文件不能被误认为本次截图。
+        let scratch = tempfile::Builder::new()
+            .prefix("render-")
+            .tempdir_in(&self.work_dir)
+            .map_err(|_| RenderError::Screenshot("无法创建临时工作目录，请检查本地磁盘后重试"))?;
+        let path = scratch.path().join("view.png");
         let path_text = path
             .to_str()
             .ok_or_else(|| RenderError::Invalid("工作目录含有无法识别的字符".to_owned()))?;
@@ -358,11 +357,13 @@ impl Renderer {
             }),
             STEP_TIMEOUT,
         )?;
-        let png = fs::read(&path)?;
-        fs::remove_file(&path)?;
-        if !png.starts_with(&PNG_SIGNATURE) {
-            return Err(RenderError::Protocol("截图不是 PNG 图片".to_owned()));
-        }
+        let png = fs::read(&path).map_err(|error| {
+            RenderError::Screenshot(match error.kind() {
+                ErrorKind::NotFound => "没有生成图片，请检查 SolidCraft 与本地磁盘后重试",
+                _ => "无法读取图片，请检查本地磁盘后重试",
+            })
+        })?;
+        validate_screenshot(&png, size)?;
         Ok(png)
     }
 
@@ -627,6 +628,19 @@ fn join(path: &[u64]) -> String {
         .join("/")
 }
 
+fn validate_screenshot(bytes: &[u8], expected: [u32; 2]) -> Result<(), RenderError> {
+    let incomplete = |_| RenderError::Screenshot("PNG 图片不完整或无法读取，请重试出图");
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.ignore_checksums(false);
+    let header = decoder.read_header_info().map_err(incomplete)?;
+    if [header.width, header.height] != expected {
+        return Err(RenderError::Screenshot("图片尺寸与请求不一致，请重试出图"));
+    }
+    let mut reader = decoder.read_info().map_err(incomplete)?;
+    while reader.next_row().map_err(incomplete)?.is_some() {}
+    reader.finish().map_err(incomplete)
+}
+
 /// 面板按 96 dpi 的两倍出图，长边不超过 4096 像素。
 fn image_size(rect: Rect) -> [u32; 2] {
     let width = f64::from(rect.cx) / EMU_PER_PIXEL * PIXEL_DENSITY;
@@ -742,6 +756,24 @@ fn fallback_orbits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_requires_complete_png_at_requested_dimensions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&[125; 18])?;
+        writer.finish()?;
+
+        validate_screenshot(&bytes, [3, 2])?;
+        assert!(validate_screenshot(&bytes, [2, 3]).is_err());
+        assert!(validate_screenshot(&bytes[..8], [3, 2]).is_err());
+        // Removing the final IEND CRC still leaves the decoded pixels intact.
+        assert!(validate_screenshot(&bytes[..bytes.len() - 4], [3, 2]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn fallback_orbits_try_flipped_side_first() {

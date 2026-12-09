@@ -70,6 +70,8 @@ pub enum RenderError {
     Exited { stderr: String },
     #[error("SolidCraft 返回了无法识别的内容：{0}")]
     Protocol(String),
+    #[error("SolidCraft 截图失败：{0}")]
+    Screenshot(&'static str),
     #[error("出图要求无效：{0}")]
     Invalid(String),
     #[error(transparent)]
