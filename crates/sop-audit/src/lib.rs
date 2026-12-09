@@ -7,6 +7,7 @@ pub mod dom;
 mod draft;
 mod error;
 pub mod expect;
+mod print_area;
 pub mod read;
 mod rules;
 pub mod workbook;
