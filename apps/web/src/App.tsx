@@ -475,7 +475,7 @@ function LiveProject({
       window.removeEventListener("popstate", leftView);
     };
   }, []);
-  const [generateError, setGenerateError] = useState("");
+  const [workbookError, setWorkbookError] = useState<{ href: string; message: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
   const data = result.status === "ready" ? result.data : undefined;
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
@@ -485,7 +485,7 @@ function LiveProject({
     const startedAt = window.location.href;
     const startedVersion = navigationVersion.current;
     setMutation(kind);
-    setGenerateError("");
+    setWorkbookError(undefined);
     try {
       const revision = await request();
       // 回执会更新修订清单，但用户离开后不能替他再选页；走开再返回也算离开。
@@ -494,7 +494,7 @@ function LiveProject({
       }
       refresh();
     } catch (error) {
-      setGenerateError(errorText(error));
+      setWorkbookError({ href: startedAt, message: errorText(error) });
     } finally {
       setMutation(undefined);
     }
@@ -506,7 +506,7 @@ function LiveProject({
 
   async function updateRecipe(pageId: string, recipe: RecipeUpdate) {
     setMutation("recipe");
-    setGenerateError("");
+    setWorkbookError(undefined);
     try {
       await saveRecipe(projectId, pageId, recipe);
       refresh();
@@ -557,13 +557,15 @@ function LiveProject({
           const openRevision = route.page === "review" ? route.revision ?? latest : undefined;
           const activeDecision = decision && decision.revision.number === latest && decision.revision.number === openRevision
             ? decision : undefined;
+          // 错误属于发起操作的页面；浏览归档不会继承它，回到发起页仍可处理。
+          const workbookErrorHere = workbookError?.href === window.location.href ? workbookError.message : undefined;
           return (
             <div className={
               route.page === "operation" ? "flex h-full min-h-0 flex-col overflow-clip" : "flex min-h-full flex-col"
             }>
-              {generateError && (
+              {workbookErrorHere && (
                 <p role="alert" className="mx-4 mt-4 rounded-md bg-destructive-soft px-3 py-2 text-sm break-all text-destructive">
-                  {generateError}
+                  {workbookErrorHere}
                 </p>
               )}
               <div className="min-h-0 flex-1">

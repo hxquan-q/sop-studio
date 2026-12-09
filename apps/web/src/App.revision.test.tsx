@@ -29,9 +29,11 @@ function fixture(start = 2) {
   window.history.replaceState(null, "", `/?project=demo#/review/${start}`);
   localStorage.setItem("sop-studio.canvas-open", "1");
   let complete!: () => void;
+  let fail!: (message: string) => void;
   let archived = false;
   const result = new Promise<Response>((resolve) => {
     complete = () => { archived = true; resolve(Response.json(revision(3, 2))); };
+    fail = (message) => resolve(Response.json({ error: message }, { status: 503 }));
   });
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const { pathname } = new URL(url, window.location.origin);
@@ -60,7 +62,7 @@ function fixture(start = 2) {
   });
   vi.stubGlobal("fetch", fetch);
   render(<App />);
-  return { complete, writes: () => fetch.mock.calls.filter(([, options]) => options?.method === "POST") };
+  return { complete, fail, writes: () => fetch.mock.calls.filter(([, options]) => options?.method === "POST") };
 }
 
 async function showRevision(number: number, current: boolean) {
@@ -111,4 +113,29 @@ it("当前修订的未提交签署弹框随导航离开，返回时不复活", a
   await showRevision(2, true);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(writes()).toHaveLength(0);
+});
+
+
+it.each(["generate", "return"] as const)("迟到的 %s 失败不污染只读归档，回原页后仍可读并重试", async (action) => {
+  const { fail, writes } = fixture();
+  const problem = "合成工作簿暂不可用";
+  await screen.findByText("当前修订 R2");
+  if (action === "generate") fireEvent.click(screen.getByRole("button", { name: "生成 SOP" }));
+  else {
+    fireEvent.change(screen.getByLabelText("回传工作簿"), {
+      target: { files: [new File(["synthetic fixture"], "synthetic.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })] },
+    });
+  }
+  await showRevision(1, false);
+  await act(async () => { fail(problem); });
+  expect(screen.queryByText(problem)).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "下载修订 R1 XLSX" })).toHaveAttribute("href", "/api/projects/demo/revisions/1/file");
+  expect(screen.queryByRole("button", { name: /^签署/ })).not.toBeInTheDocument();
+
+  await showRevision(2, true);
+  expect(await screen.findByRole("alert")).toHaveTextContent(problem);
+  expect(screen.getByRole("button", { name: "生成 SOP" })).toBeEnabled();
+  await showRevision(1, false);
+  expect(screen.queryByText(problem)).not.toBeInTheDocument();
+  expect(writes()).toHaveLength(1);
 });
