@@ -33,14 +33,14 @@ const PROJECT_STARTERS = ["起草工序分料、正文与白模细节配图", "�
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
-  ws, focus, currentOperation, currentPage, onRevealCanvas, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
+  ws, focus, currentOperation, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, onOpenCanvasView, canvasOpen, onToggleCanvas,
 }: {
   ws?: Workspace;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
   currentOperation?: string;
   currentPage?: string;
-  onRevealCanvas?: () => void;
+  onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   settings: SettingsState;
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
@@ -202,7 +202,7 @@ export function ChatPanel({
   const conversationProject = cid && view?.conversation.id === cid && (!currentProject || ws?.projectId === currentProject)
     ? view.conversation.projectId : undefined;
   const ctx: ThreadContext = {
-    ws, cid, state, turns: view?.turns ?? [], currentOperation, currentPage, onRevealCanvas, run, conversationProject,
+    ws, cid, state, turns: view?.turns ?? [], currentOperation, currentPage, onOpenChangePage, run, conversationProject,
     resend: (message) => void send(message, false, "history"),
     editPlan: () => input.current?.focus(),
     stop,

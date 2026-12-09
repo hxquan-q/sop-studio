@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
 import { MessageScrollerProvider } from "@/components/ui/message-scroller";
 import type { ChatEvent } from "../model/ChatEvent";
 import { replay } from "./replay";
@@ -68,7 +68,9 @@ it("改动卡链接区分同一工序的不同工作表，只能定位当前对�
     event(3, { kind: "write", write: write("sheet-b") }),
     event(4, { kind: "turnFinished", outcome: { kind: "completed" }, pages: ["sheet-a", "sheet-b"], cells: 2 }),
   ]);
+  const onOpenChangePage = vi.fn();
   const ctx: ThreadContext = {
+    onOpenChangePage,
     ws: { projectId: "p", project, pages: [page, { ...page, id: "sheet-b", sheetName: "合成续页" }] },
     cid: "c1", conversationProject: "p", currentPage: "sheet-b", state,
     turns: [{ id: "c1-t1", conversationId: "c1", seq: 1, startedAt: at, finishedAt: at, mode: "dispatch", model: agent.model }],
@@ -79,6 +81,12 @@ it("改动卡链接区分同一工序的不同工作表，只能定位当前对�
   const exact = screen.getByRole("link", { name: /合成续页/ });
   expect(exact).toHaveAttribute("href", "#/operation/op/sheet-b");
   expect(exact).toHaveAttribute("aria-current", "page");
+  exact.addEventListener("click", (event) => event.preventDefault());
+  fireEvent.click(exact, { ctrlKey: true });
+  fireEvent.click(exact, { shiftKey: true });
+  expect(onOpenChangePage).not.toHaveBeenCalled();
+  fireEvent.click(exact);
+  expect(onOpenChangePage).toHaveBeenCalledExactlyOnceWith(exact);
   rerender(<MessageScrollerProvider><Thread ctx={{ ...ctx, conversationProject: "other" }} /></MessageScrollerProvider>);
   expect(screen.queryByRole("link", { name: /010/ })).not.toBeInTheDocument();
 });
