@@ -167,6 +167,61 @@ impl Bounds {
             .ok_or_else(|| RenderError::Protocol("零件属性中没有包围盒".into()))
     }
 
+    /// 预览只接受引擎证明属于指定完整实例路径的世界坐标，不把定义的盒子当作实例的盒子。
+    pub(crate) fn from_placed_occurrence(value: &Value, path: &[u64]) -> Result<Self, RenderError> {
+        let unavailable = || RenderError::Protocol("没有核实该装配实例的世界坐标包围盒".into());
+        let matches = |value: &Value, exact: bool| {
+            value
+                .get("path")
+                .and_then(Value::as_array)
+                .is_some_and(|v| {
+                    v.len() >= path.len()
+                        && (!exact || v.len() == path.len())
+                        && v.iter().zip(path).all(|(a, b)| a.as_u64() == Some(*b))
+                        && v.iter().all(Value::is_u64)
+                })
+        };
+        if value.get("coordinate_frame").and_then(Value::as_str) != Some("world")
+            || value.get("occurrence").and_then(Value::as_u64) != path.last().copied()
+            || !matches(value, true)
+        {
+            return Err(unavailable());
+        }
+        let bodies = value
+            .get("bodies")
+            .and_then(Value::as_array)
+            .ok_or_else(unavailable)?;
+        if value
+            .get("body_count")
+            .and_then(Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            != Some(bodies.len())
+        {
+            return Err(unavailable());
+        }
+        let bounds = bodies
+            .iter()
+            .map(|body| {
+                let bounds = Self::from_json(body.get("bbox").ok_or_else(unavailable)?)
+                    .ok_or_else(unavailable)?;
+                if !matches(body, false)
+                    || !(0..3).all(|i| {
+                        let (min, max) = (bounds.min[i], bounds.max[i]);
+                        min.is_finite() && max.is_finite() && max >= min
+                    })
+                {
+                    return Err(unavailable());
+                }
+                Ok(bounds)
+            })
+            .try_fold(None::<Self>, |all, bounds| {
+                bounds.map(|b| Some(all.map_or(b, |a| a.union(b))))
+            })?
+            .filter(|b| (0..3).any(|i| b.max[i] > b.min[i]))
+            .ok_or_else(unavailable)?;
+        Ok(bounds)
+    }
+
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
             min: vec3(value.get("min"))?,
@@ -314,5 +369,45 @@ mod tests {
             json!({ "bodies": [], "total": { "bbox": { "min": [0, 0, 0], "max": [3, 4, 0] } } });
         let bounds = Bounds::from_properties(&value).ok();
         assert_eq!(bounds.map(|b| b.diag()), Some(5.0));
+    }
+
+    #[test]
+    fn preview_bounds_require_the_exact_instance_and_only_its_world_bodies()
+    -> Result<(), RenderError> {
+        let path = &[2, 5];
+        let native = json!({
+            "coordinate_frame":"world", "occurrence":5, "path":[2,5], "body_count":2, "bodies":[
+                {"path":[2,5],"bbox":{"min":[60,-10,0],"max":[90,10,20]}},
+                {"path":[2,5,8],"bbox":{"min":[58,0,0],"max":[62,2,3]}}
+            ]
+        });
+        assert_eq!(
+            Bounds::from_placed_occurrence(&native, path)?,
+            Bounds {
+                min: [58., -10., 0.],
+                max: [90., 10., 20.]
+            }
+        );
+        for (field, replacement) in [
+            ("/path", json!([1, 5])),
+            ("/occurrence", json!(4)),
+            ("/coordinate_frame", json!("local")),
+            ("/body_count", json!(3)),
+            ("/bodies/1/path", json!([2, 4, 8])),
+            ("/bodies/1/bbox/min/0", json!(111)),
+            ("/bodies/1/bbox", Value::Null),
+            ("/bodies", json!([])),
+        ] {
+            let mut bad = native.clone();
+            let value = bad
+                .pointer_mut(field)
+                .ok_or_else(|| RenderError::Protocol(format!("无此夹具字段：{field}")))?;
+            *value = replacement;
+            assert!(
+                Bounds::from_placed_occurrence(&bad, path).is_err(),
+                "{field}"
+            );
+        }
+        Ok(())
     }
 }

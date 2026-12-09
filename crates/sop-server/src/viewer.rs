@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sop_ingest::SolidCraft;
+use sop_model::{CadCandidatePreview, CadPreviewCandidate};
 use sop_render::{PickHit, RenderError};
 use sop_store::StoreError;
 use ts_rs::TS;
@@ -91,6 +93,10 @@ pub struct PickRequest {
 /// 本次运行中提交过的三维预览作业，按作业号查。
 pub(crate) type Jobs = Mutex<HashMap<String, ViewerJob>>;
 
+fn model_relative(version: &str, sha256: &str) -> String {
+    format!("viewer/{version}/{sha256}.glb")
+}
+
 /// 项目当前 STEP 对应的会话参数和 GLB 位置。
 struct Model {
     exe: PathBuf,
@@ -123,7 +129,7 @@ async fn locate(state: &AppState, project_id: &str) -> ApiResult<Model> {
             other => other,
         })?;
         let dir_rel = format!("viewer/{version}");
-        let rel = format!("{dir_rel}/{}.glb", file.sha256);
+        let rel = model_relative(&version, &file.sha256);
         let dir = store.project_file(&id, &dir_rel)?;
         let glb = store.project_file(&id, &rel)?;
         Ok(Model {
@@ -315,6 +321,128 @@ pub(crate) async fn pick(
     })
     .await
     .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
+}
+
+fn preview_error(status: StatusCode, code: &'static str, message: &str) -> ApiError {
+    ApiError::new(status, message).with_code(code)
+}
+
+fn preview_stale() -> ApiError {
+    preview_error(
+        StatusCode::CONFLICT,
+        "cadPreviewStale",
+        "选件问题已回答、已替代或依据有变，请核对当前提问",
+    )
+}
+
+fn preview_needs_viewer() -> ApiError {
+    preview_error(
+        StatusCode::CONFLICT,
+        "cadPreviewNeedsViewer",
+        "请在查看器中打开当前 STEP 模型再核对候选",
+    )
+}
+
+fn preview_unavailable() -> ApiError {
+    preview_error(
+        StatusCode::BAD_GATEWAY,
+        "cadPreviewUnavailable",
+        "暂时无法核实候选实例的三维位置",
+    )
+}
+
+fn preview_scope_error(error: ApiError) -> ApiError {
+    match error.status {
+        StatusCode::NOT_FOUND => preview_error(
+            StatusCode::NOT_FOUND,
+            "cadPreviewNotFound",
+            "此对话没有这条 Studio 选件问题",
+        ),
+        StatusCode::CONFLICT => preview_stale(),
+        _ => ApiError::internal("无法核对当前的选件依据"),
+    }
+}
+
+/// 只读取当前问题与已打开模型的几何信息。不会打开 STEP、导出模型或登记选件。
+pub(crate) async fn cad_preview(
+    State(state): State<AppState>,
+    Path((cid, qid)): Path<(String, String)>,
+) -> Response {
+    let mut response = read_cad_preview(&state, cid, qid).await.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn read_cad_preview(
+    state: &AppState,
+    cid: String,
+    qid: String,
+) -> ApiResult<Json<CadCandidatePreview>> {
+    let (c, q) = (cid.clone(), qid.clone());
+    let scope = with_store(state, move |s| {
+        crate::mcp::cad_choice::pending_question(s, &c, &q)
+    })
+    .await
+    .map_err(preview_scope_error)?;
+    let read = scope.clone();
+    let shared = Arc::clone(&state.render_session);
+    let (model, candidates) = tokio::task::spawn_blocking(move || {
+        let mut slot = match shared.session.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(_)) => return Err(preview_unavailable()),
+            Err(TryLockError::WouldBlock) => {
+                return Err(preview_error(
+                    StatusCode::CONFLICT,
+                    "cadPreviewBusy",
+                    "SolidCraft 正忙，请稍后核对候选",
+                ));
+            }
+        };
+        let open = slot
+            .as_mut()
+            .filter(|open| open.sha256 == read.step_sha256 && !open.renderer.is_broken())
+            .ok_or_else(preview_needs_viewer)?;
+        let model = model_relative(open.renderer.version(), &read.step_sha256);
+        let candidates = read
+            .occurrences
+            .into_iter()
+            .map(|occurrence| {
+                let bounds = open
+                    .renderer
+                    .occurrence_bounds(&occurrence)
+                    .map_err(|_| preview_unavailable())?;
+                Ok(CadPreviewCandidate { occurrence, bounds })
+            })
+            .collect::<ApiResult<Vec<_>>>()?;
+        Ok((model, candidates))
+    })
+    .await
+    .map_err(|_| preview_unavailable())??;
+
+    // 不一边占用存储一边等待引擎；返回前重核问题/来源，不能把旧几何贴到新问题。
+    let (current, cached) = with_store(state, move |s| {
+        let current = crate::mcp::cad_choice::pending_question(s, &cid, &qid)?;
+        let cached = s.project_file(&current.project_id, &model)?.is_file();
+        Ok((current, cached.then_some((qid, model))))
+    })
+    .await
+    .map_err(preview_scope_error)?;
+    if current != scope {
+        return Err(preview_stale());
+    }
+    let (question_id, model) = cached.ok_or_else(preview_needs_viewer)?;
+    Ok(Json(CadCandidatePreview {
+        question_id,
+        project_id: current.project_id,
+        page_id: current.page_id,
+        operation_id: current.operation_id,
+        material_seq: current.material_seq,
+        step: current.step_sha256,
+        model,
+        candidates,
+    }))
 }
 
 #[cfg(all(test, windows))]

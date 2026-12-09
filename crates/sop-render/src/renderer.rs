@@ -11,8 +11,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sop_model::{
-    Anchor3d, CadRecipe, Explode, FieldRef, Finding, LengthUnit, Rect, RenderStyle, SectionPlane,
-    Selector, SelectorRole, Severity, Side, Source, SourceKind, View, ViewPurpose, ViewSource,
+    Anchor3d, CadCandidateBounds, CadRecipe, Explode, FieldRef, Finding, LengthUnit, Rect,
+    RenderStyle, SectionPlane, Selector, SelectorRole, Severity, Side, Source, SourceKind, View,
+    ViewPurpose, ViewSource,
 };
 
 use crate::camera::{Bounds, Orbit, Vec3, add, dot, norm, scale, sub};
@@ -300,13 +301,28 @@ impl Renderer {
         Ok(self.assemble(request, &paths, shot))
     }
 
-    fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
+    fn occurrence_properties(&mut self, path: &[u64]) -> Result<Value, RenderError> {
         let last = path.last().copied().unwrap_or_default();
-        let value = self.session.command(
+        self.session.command(
             "occurrence.properties",
             json!({ "occurrence": last, "path": path }),
             STEP_TIMEOUT,
-        )?;
+        )
+    }
+
+    /// 用已打开模型的 B-Rep 读取确切装配实例的世界坐标，不改变模型或显示。
+    pub fn occurrence_bounds(
+        &mut self,
+        occurrence: &str,
+    ) -> Result<CadCandidateBounds, RenderError> {
+        let path = parse_path(occurrence)?;
+        let value = self.occurrence_properties(&path)?;
+        let Bounds { min, max } = Bounds::from_placed_occurrence(&value, &path)?;
+        Ok(CadCandidateBounds { min, max })
+    }
+
+    fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
+        let value = self.occurrence_properties(path)?;
         let name = value
             .get("name")
             .and_then(Value::as_str)

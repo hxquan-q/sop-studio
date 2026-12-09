@@ -6,7 +6,7 @@ use sop_ingest::BomLine;
 use super::{archived_material, ingest, ranked_candidates};
 use sop_model::{
     Actor, AnswerChoice, AskOption, CadSelectionQuestion, ChatEvent, EventBody, MaterialLine, Page,
-    Quantity,
+    Quantity, TurnOutcome,
 };
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
@@ -183,6 +183,49 @@ pub(crate) fn is_latest(
 ) -> bool {
     latest_question(events, expected)
         .is_some_and(|(id, scope, _)| id == question_id && scope == expected)
+}
+
+pub(crate) fn pending_question(
+    store: &Store,
+    cid: &str,
+    qid: &str,
+) -> Result<CadSelectionQuestion> {
+    let events = store.events(cid, 0)?;
+    let (scope, asked_in) = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Ask {
+                question_id,
+                cad_selection: Some(scope),
+                ..
+            } if event.actor == Actor::Studio && question_id == qid => {
+                Some((scope, event.turn_id.as_deref()))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| StoreError::NotFound("没有这条 Studio 选件问题".into()))?;
+    let turns = store.turns(cid)?;
+    let current_turn = match turns
+        .last()
+        .filter(|turn| Some(turn.id.as_str()) == asked_in)
+    {
+        Some(turn) => match &turn.outcome {
+            None => !store.turn_stop_requested(&turn.id)?,
+            Some(TurnOutcome::Completed) => true,
+            _ => false,
+        },
+        None => false,
+    };
+    if !current_turn
+        || !is_latest(&events, qid, scope)
+        || events.iter().any(|event| {
+            matches!(&event.body, EventBody::Answer { question_id, .. } if question_id == qid)
+        })
+    {
+        return Err(StoreError::Conflict("选件问题已不再等待答复".into()));
+    }
+    validate_scope(store, cid, scope)?;
+    Ok(scope.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

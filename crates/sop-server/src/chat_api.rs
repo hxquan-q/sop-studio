@@ -57,6 +57,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}/resume", post(resume))
         .route("/conversations/{cid}/sub-agents/{aid}/stop", post(stop_sub))
         .route("/conversations/{cid}/questions/{qid}/answer", post(answer))
+        .route(
+            "/conversations/{cid}/questions/{qid}/cad-preview",
+            get(crate::viewer::cad_preview),
+        )
         .route("/conversations/{cid}/plan/approve", post(approve_plan))
         .route("/conversations/{cid}/tasks/{tid}/cancel", post(cancel_task))
         .route("/turns/{tid}/writes", get(turn_writes))
