@@ -10,7 +10,7 @@ use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use sop_ingest::ProjectMeta;
 use sop_model::{
-    Actor, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
+    Actor, FileRole, FolderImport, FolderState, OpenFolder, Project, ProjectPatch, RoleAssignment,
 };
 use sop_store::{
     FolderScan, ImportPlan, Incoming, ScanOutcome, Store, StoreError, place_files, scan_folder,
@@ -18,9 +18,7 @@ use sop_store::{
 
 use crate::chat_api::attachment_name;
 use crate::error::ApiError;
-use crate::imports::{
-    self, ImportInputs, ImportState, SourceSelection, Upload, bad_form, job_number,
-};
+use crate::imports::{self, ImportInputs, ImportState, SourceSelection, Upload, bad_form};
 use crate::mcp;
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::runtime::JobWatch;
@@ -68,26 +66,57 @@ pub(crate) async fn roles(
     Path(id): Path<String>,
     Json(body): Json<RoleAssignment>,
 ) -> ApiResult<Json<FolderState>> {
-    if body.role.is_some() {
-        require_listed(&state, &id, &body.path).await?;
-    }
-    let pid = id.clone();
-    with_store(&state, move |s| {
-        s.assign_file_role(&pid, &Actor::Engineer { name: None }, &body.path, body.role)
+    let change = prepare_role(&state, id.clone(), body.path, body.role).await?;
+    with_store(&state, move |store| {
+        change.apply(store, &Actor::Engineer { name: None })
     })
     .await?;
     folder_state(&state, &id, Trigger::Auto).await.map(Json)
 }
 
-/// 指认前核对路径是扫描列出的写法；列目录不占用存储。
-pub(crate) async fn require_listed(state: &AppState, id: &str, path: &str) -> ApiResult<()> {
-    let pid = id.to_owned();
-    let folder = with_store(state, move |s| s.project_folder(&pid)).await?;
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || sop_store::require_listed(&folder, &path))
-        .await
-        .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
-        .map_err(ApiError::from)
+pub(crate) struct PreparedFileRole {
+    project_id: String,
+    folder: std::path::PathBuf,
+    path: String,
+    role: Option<(FileRole, String)>,
+}
+
+impl PreparedFileRole {
+    pub(crate) fn apply(
+        self,
+        store: &mut sop_store::Store,
+        actor: &Actor,
+    ) -> sop_store::Result<()> {
+        store.assign_checked_file_role(&self.project_id, actor, &self.folder, &self.path, self.role)
+    }
+}
+
+/// 指认前在存储锁外核对路径及文件摘要。撤销不要求文件还在。
+pub(crate) async fn prepare_role(
+    state: &AppState,
+    project_id: String,
+    path: String,
+    role: Option<FileRole>,
+) -> ApiResult<PreparedFileRole> {
+    let pid = project_id.clone();
+    let folder = with_store(state, move |store| store.project_folder(&pid)).await?;
+    let role = match role {
+        Some(role) => {
+            let (root, rel) = (folder.clone(), path.clone());
+            let digest =
+                tokio::task::spawn_blocking(move || sop_store::listed_file_sha256(&root, &rel))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))??;
+            Some((role, digest))
+        }
+        None => None,
+    };
+    Ok(PreparedFileRole {
+        project_id,
+        folder,
+        path,
+        role,
+    })
 }
 
 /// `PATCH /api/projects/{id}`。
@@ -298,24 +327,8 @@ async fn auto_import(
     trigger: Trigger,
 ) -> ApiResult<Option<FolderImport>> {
     let explicit = trigger == Trigger::Explicit;
-    {
-        let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-        let latest = jobs
-            .values()
-            .filter(|e| e.job.project_id == project.id)
-            .max_by_key(|e| job_number(&e.job.id));
-        if let Some(entry) = latest {
-            let same = !explicit && entry.stamp == plan.stamp && entry.selection == selection;
-            match &entry.job.state {
-                ImportState::Running { .. } | ImportState::Done => {
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
-                }
-                ImportState::Failed { .. } | ImportState::Cancelled if same => {
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
-                }
-                ImportState::Failed { .. } | ImportState::Cancelled => {}
-            }
-        }
+    if let Some(job) = imports::current_job(state, &project.id, &plan.stamp, &selection, explicit) {
+        return Ok(job_import(&job.id, &job.state));
     }
     if trigger == Trigger::Never {
         return Ok(Some(FolderImport::Waiting {
@@ -367,7 +380,7 @@ async fn auto_import(
         selection,
     };
     let pid = project.id.clone();
-    let started = imports::start(state, new, move |_, outcome| {
+    let started = imports::start(state, new, explicit, move |_, outcome| {
         let note = match outcome {
             Ok(()) => format!("- 项目 {pid} 文件夹里的资料已导入，可用 project 查看。"),
             Err(reason) => format!("- 项目 {pid} 文件夹里的资料导入失败：{reason}"),
@@ -428,4 +441,104 @@ async fn watch_bound(state: &AppState, pid: &str) -> ApiResult<Vec<JobWatch>> {
         .iter()
         .map(|(cid, turn_id)| chat.job_watch(state, cid, turn_id))
         .collect()
+}
+
+#[cfg(test)]
+mod role_binding_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use std::{error::Error, fs};
+    use tower::ServiceExt;
+
+    fn api<T>(result: ApiResult<T>) -> Result<T, String> {
+        result.map_err(|error| format!("{}: {}", error.status, error.message))
+    }
+
+    #[tokio::test]
+    async fn role_write_cannot_reuse_a_listing_after_rebinding() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let old = dir.path().join("第一版资料");
+        let new = dir.path().join("第二版资料");
+        let name = "资料.txt";
+        fs::create_dir_all(&new)?;
+        let mut store = sop_store::Store::open(dir.path().join("data"))?;
+        let project = store.open_folder(old.to_str().ok_or("测试路径不是 UTF-8")?)?;
+        fs::write(old.join(name), b"old source")?;
+        fs::write(new.join(name), b"a different source with the same name")?;
+        let state = AppState::new(store, None, None)?;
+        let router = state.clone().router();
+
+        // 真实扫描后的工作，在另一个窗口完成实际重绑请求后才拿到提交锁。
+        let old_change = api(prepare_role(
+            &state,
+            project.id.clone(),
+            name.into(),
+            Some(FileRole::Route),
+        )
+        .await)?;
+        let old_revoke = api(prepare_role(&state, project.id.clone(), name.into(), None).await)?;
+        let patch = Request::patch(format!("/api/projects/{}", project.id))
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(
+                &serde_json::json!({"folder": new}),
+            )?))?;
+        let rebound = router.clone().oneshot(patch).await?;
+        assert_eq!(rebound.status(), StatusCode::OK);
+        let result = with_store(&state, move |store| {
+            old_change.apply(store, &Actor::Engineer { name: None })
+        })
+        .await;
+        let id = project.id.clone();
+        let roles = api(with_store(&state, move |store| {
+            Ok(store.folder_snapshot(&id)?.assigned)
+        })
+        .await)?;
+        assert!(roles.is_empty(), "不能把旧目录的用途写进新目录：{roles:?}");
+        assert_eq!(
+            result.err().map(|error| error.status),
+            Some(StatusCode::CONFLICT)
+        );
+
+        let assign = Request::put(format!("/api/projects/{}/folder/roles", project.id))
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(
+                &serde_json::json!({"path":name,"role":"bom"}),
+            )?))?;
+        let allowed = router.clone().oneshot(assign).await?;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let result = with_store(&state, move |store| {
+            old_revoke.apply(store, &Actor::Engineer { name: None })
+        })
+        .await;
+        assert_eq!(
+            result.err().map(|error| error.status),
+            Some(StatusCode::CONFLICT)
+        );
+        let id = project.id.clone();
+        let roles = api(with_store(&state, move |store| {
+            Ok(store.folder_snapshot(&id)?.assigned)
+        })
+        .await)?;
+        assert_eq!(roles, vec![(name.into(), FileRole::Bom)]);
+
+        // 撤销角色仍然允许处理已从磁盘移走的旧文件。
+        fs::remove_file(new.join(name))?;
+        let revoke = Request::put(format!("/api/projects/{}/folder/roles", project.id))
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(
+                &serde_json::json!({"path":name,"role":null}),
+            )?))?;
+        assert_eq!(router.oneshot(revoke).await?.status(), StatusCode::OK);
+        let id = project.id;
+        let roles = api(with_store(&state, move |store| {
+            Ok(store.folder_snapshot(&id)?.assigned)
+        })
+        .await)?;
+        assert!(roles.is_empty());
+        Ok(())
+    }
 }

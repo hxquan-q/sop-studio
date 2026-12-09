@@ -543,6 +543,84 @@ async fn folder_import_runs_as_a_job() -> TestResult {
 /// 在真实导入入口暂停小型合成 STEP 的解析，让另一工作台有机会更新目录或角色。
 #[cfg(unix)]
 #[tokio::test]
+async fn folder_auto_import_retries_restored_step_with_preserved_mtime() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, store) = seeded()?;
+    let engine = dir.path().join("solidcraft-retry-fixture");
+    let attempts = dir.path().join("attempts");
+    fs::write(
+        dir.path().join("assembly.json"),
+        serde_json::to_vec(&assembly())?,
+    )?;
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
+while [ "$1" != "--in" ]; do shift; done
+step=$2
+while [ "$1" != "--json-out" ]; do shift; done
+/bin/cat >/dev/null
+printf 'attempt\n' >> "$root/attempts"
+if /bin/grep -q 'BADDATA' "$step"; then
+  printf 'invalid fixture geometry\n' >&2
+  exit 2
+fi
+/bin/cat "$root/assembly.json" > "$2"
+"#,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    let app = router(store, None, Some(engine))?;
+    let folder = stocked(dir.path(), "重试资料")?;
+    fs::remove_file(folder.join("实例.json"))?;
+    let step = folder.join("model.step");
+    fs::write(&step, "ISO-10303-21;\nBADDATA\n")?;
+    let initial = fs::metadata(&step)?;
+    let mtime = initial.modified()?;
+
+    let (id, failed) = open_and_import(&app, &folder).await?;
+    assert_eq!(failed["import"]["kind"], "failed", "{failed}");
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+    let endpoint = format!("/api/projects/{id}/folder");
+    for _ in 0..2 {
+        let unchanged = send(&app, get(&endpoint)?).await?.json()?;
+        assert_eq!(unchanged["import"], failed["import"], "{unchanged}");
+    }
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\n");
+
+    // 用同步工具常见的方式，更换文件内容并还原修改时间；名称、大小、识别用途都相同。
+    let restored = folder.join(".restored-model.step");
+    fs::write(&restored, "ISO-10303-21;\nFIXDATA\n")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&restored)?
+        .set_modified(mtime)?;
+    fs::rename(restored, &step)?;
+    let changed = fs::metadata(&step)?;
+    assert_eq!(changed.len(), initial.len());
+    assert_eq!(changed.modified()?, mtime);
+    let mut state = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        state["import"]["kind"], "running",
+        "恢复原件后仍卡在上次失败，未自动排队：{state}"
+    );
+    for _ in 0..500 {
+        if state["import"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = send(&app, get(&endpoint)?).await?.json()?;
+    }
+    assert_eq!(state["import"]["kind"], "imported", "{state}");
+    assert_eq!(state["import"]["changed"], json!([]));
+    assert_eq!(fs::read_to_string(&attempts)?, "attempt\nattempt\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn folder_import_does_not_publish_after_relocating() -> TestResult {
     assert_import_stops_after_source_selection_changes(true).await
 }
@@ -861,6 +939,208 @@ async fn folder_upload_without_rebind_moves_files_to_project_folder() -> TestRes
 #[tokio::test]
 async fn folder_upload_abandoned_during_request_body_discards_staging() -> TestResult {
     streaming_upload(UploadEnd::Disconnect).await
+}
+
+#[tokio::test]
+async fn folder_roles_follow_same_bytes_but_not_a_same_named_replacement() -> TestResult {
+    let (dir, app) = app()?;
+    let original = dir.path().join("原目录");
+    let moved = dir.path().join("移动后的同一目录");
+    let replacement = dir.path().join("不同原件");
+    let path = "工程资料.xlsx";
+    fs::create_dir_all(&original)?;
+    fs::create_dir_all(&replacement)?;
+    fs::write(original.join(path), b"manually classified route")?;
+    fs::write(replacement.join(path), bom_xlsx()?)?;
+
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let project = format!("/api/projects/{id}");
+    let role_url = format!("{project}/folder/roles");
+    let folder_url = format!("{project}/folder");
+    let assigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "route"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(assigned["files"][0]["assigned"], "route", "{assigned}");
+    let reopened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": original}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reopened["id"], id);
+    assert_eq!(
+        send(&app, get(&folder_url)?).await?.json()?["files"][0]["assigned"],
+        "route"
+    );
+
+    let patch = |folder: &Path| -> Result<Request<Body>, Box<dyn Error>> {
+        Ok(Request::patch(project.as_str())
+            .header(header::HOST, "localhost:5180")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"folder": folder}))?))?)
+    };
+    fs::rename(&original, &moved)?;
+    assert_eq!(send(&app, patch(&moved)?).await?.status, StatusCode::OK);
+    let moved_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        moved_state["files"][0]["assigned"], "route",
+        "{moved_state}"
+    );
+
+    assert_eq!(
+        send(&app, patch(&replacement)?).await?.status,
+        StatusCode::OK
+    );
+    let new_state = send(&app, get(&folder_url)?).await?.json()?;
+    assert_eq!(
+        new_state["files"][0]["recognized"],
+        json!(["bom"]),
+        "{new_state}"
+    );
+    assert!(
+        new_state["files"][0].get("assigned").is_none(),
+        "不同的同名原件不能继承旧用途：{new_state}"
+    );
+    assert_eq!(
+        new_state["import"]["missing"],
+        json!(["route", "step"]),
+        "{new_state}"
+    );
+    let reassigned = send(
+        &app,
+        put_json(&role_url, &json!({"path": path,"role": "bom"}))?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(reassigned["files"][0]["assigned"], "bom", "{reassigned}");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_folder_refreshes_after_preserved_mtime(replace: bool) -> TestResult {
+    let (dir, app) = app()?;
+    let folder = dir.path().join("恢复的项目资料");
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path": folder}))?,
+    )
+    .await?
+    .json()?;
+    let id = opened["id"].as_str().ok_or("没有项目编号")?;
+    let endpoint = format!("/api/projects/{id}/folder");
+    let path = folder.join("route.csv");
+    fs::write(&path, ROUTE)?;
+    let before = fs::metadata(&path)?;
+    let mtime = before.modified()?;
+    let initial = send(
+        &app,
+        put_json(
+            &format!("{endpoint}/roles"),
+            &json!({"path":"route.csv","role":"route"}),
+        )?,
+    )
+    .await?
+    .json()?;
+    assert_eq!(initial["files"][0]["recognized"], json!(["route"]));
+    assert_eq!(initial["files"][0]["assigned"], "route");
+
+    // 同步/恢复工具可能保留修改时间。准备相同字节长度的内容，但已不是工艺路线。
+    let target = if replace {
+        folder.join(".restored-route.csv")
+    } else {
+        path.clone()
+    };
+    let junk = vec![b'x'; ROUTE.len()];
+    // 分开状态更新时间，使原地写测试在分辨率较粗的本地系统上也不会同一时刻发生。
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fs::write(&target, junk)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target)?
+        .set_modified(mtime)?;
+    if replace {
+        fs::rename(target, &path)?;
+    }
+    let restored = fs::metadata(&path)?;
+    assert_eq!(restored.len(), before.len());
+    assert_eq!(restored.modified()?, mtime);
+    let updated = send(&app, get(&endpoint)?).await?.json()?;
+    assert_eq!(
+        updated["files"][0]["recognized"],
+        json!([]),
+        "仍在用旧识别结果：{updated}"
+    );
+    assert!(
+        updated["files"][0].get("assigned").is_none(),
+        "仍在用旧内容摘要：{updated}"
+    );
+    assert_eq!(
+        updated["import"]["missing"],
+        json!(["route", "bom", "step"]),
+        "{updated}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_atomic_replacement_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_recognition_invalidates_after_in_place_restore_with_preserved_mtime() -> TestResult
+{
+    assert_folder_refreshes_after_preserved_mtime(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_reports_archived_source_changed_after_preserved_mtime() -> TestResult {
+    let (dir, app) = app()?;
+    let folder = stocked(dir.path(), "已导入的资料")?;
+    let (id, imported) = open_and_import(&app, &folder).await?;
+    let path = folder.join("路线.csv");
+    let initial = fs::metadata(&path)?;
+    let mtime = initial.modified()?;
+    let file_status = |state: Value| -> Value {
+        state["files"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|file| file["path"] == "路线.csv"))
+            .map(|file| file["source"].clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(file_status(imported), "current");
+    let replacement = folder.join(".restored-route.csv");
+    fs::write(&replacement, ROUTE.replace("装配支架", "装配底座"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(mtime)?;
+    fs::rename(replacement, &path)?;
+    assert_eq!(fs::metadata(&path)?.len(), initial.len());
+    assert_eq!(fs::metadata(&path)?.modified()?, mtime);
+    let updated = send(&app, get(&format!("/api/projects/{id}/folder"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        updated["import"]["changed"],
+        json!(["路线.csv"]),
+        "{updated}"
+    );
+    assert_eq!(file_status(updated), "changed");
+    Ok(())
 }
 
 #[tokio::test]

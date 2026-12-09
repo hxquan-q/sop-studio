@@ -315,16 +315,16 @@ fn only_the_selected_finished_sop_changes_the_import_stamp() -> TestResult {
         selected.sop.as_ref().map(|f| f.rel.as_str()),
         Some(reference)
     );
-    assert_ne!(selected.stamp, none.stamp);
+    assert!(selected.stamp != none.stamp);
     fs::write(folder.join(reference), "重新保存参考工作簿")?;
     let changed = ready(scan(&store, &cache, &id)?)?;
-    assert_ne!(changed.stamp, selected.stamp);
+    assert!(changed.stamp != selected.stamp);
     let another = "另一份参考.xlsx";
     fs::write(folder.join(another), "另一个参考")?;
     store.assign_file_role(&id, &ENGINEER, another, Some(FileRole::FinishedSop))?;
     let ambiguous = ready(scan(&store, &cache, &id)?)?;
     assert!(ambiguous.sop.is_none());
-    assert_eq!(ambiguous.stamp, none.stamp);
+    assert!(ambiguous.stamp == none.stamp);
     Ok(())
 }
 
@@ -814,7 +814,7 @@ fn a_failed_output_copy_does_not_fail_generation() -> TestResult {
 }
 
 #[test]
-fn a_version_5_store_migrates_to_version_6() -> TestResult {
+fn a_version_5_store_migrates_to_version_7() -> TestResult {
     let dir = TempDir::new()?;
     let root = dir.path().join("data");
     let project: sop_model::Project = serde_json::from_value(json!({
@@ -844,6 +844,50 @@ fn a_version_5_store_migrates_to_version_6() -> TestResult {
     let version: String = db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
         r.get(0)
     })?;
-    assert_eq!(version, "6");
+    assert_eq!(version, "7");
+    Ok(())
+}
+
+#[test]
+fn legacy_roles_remain_in_their_original_binding_until_reconfirmed() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("data");
+    let original = dir.path().join("原资料目录");
+    let replacement = dir.path().join("另一个资料目录");
+    let mut store = Store::open(&root)?;
+    let id = store.open_folder(path_str(&original)?)?.id;
+    let file = "资料.txt";
+    fs::write(original.join(file), "旧原件")?;
+    fs::create_dir_all(&replacement)?;
+    fs::write(replacement.join(file), "同名的新原件")?;
+    store.assign_file_role(&id, &ENGINEER, file, Some(FileRole::Route))?;
+    drop(store);
+    let db = rusqlite::Connection::open(root.join("studio.sqlite"))?;
+    db.execute_batch(
+        "ALTER TABLE folder_roles DROP COLUMN file_sha256;
+         ALTER TABLE folder_roles DROP COLUMN bound_folder;
+         UPDATE meta SET value = '6' WHERE key = 'schema';",
+    )?;
+    drop(db);
+
+    let mut store = Store::open(&root)?;
+    let cache = FolderCache::default();
+    let before = scan(&store, &cache, &id)?;
+    assert_eq!(before.files[0].assigned, Some(FileRole::Route));
+    store.update_project_meta(
+        &id,
+        None,
+        &ENGINEER,
+        ProjectPatch {
+            folder: Some(path_str(&replacement)?.into()),
+            ..ProjectPatch::default()
+        },
+    )?;
+    assert!(scan(&store, &cache, &id)?.files[0].assigned.is_none());
+    store.assign_file_role(&id, &ENGINEER, file, Some(FileRole::Bom))?;
+    assert_eq!(
+        scan(&store, &cache, &id)?.files[0].assigned,
+        Some(FileRole::Bom)
+    );
     Ok(())
 }
