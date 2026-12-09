@@ -5,11 +5,12 @@
 
 ## 起草
 
-- 任务在待做时用 start_task 开始。动手前可按需调 `skill` 读取 `bom-allocation`、`sop-writing`、`cad-illustration`。
+- 任务在待做时用 start_task 开始。动手前按环节调 `skill` 读取 `bom-allocation`、`sop-writing`、`cad-illustration`。
   用 page 读，先用 draft_operation 起草工序类别与 BOM 分料（让物料表有对应 BOM 行），再用 write_page 写草稿
   （文字段按 index=0,1,2... 逐条写，不要自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。
-  需要配图时用 render 安排出图：物料/组件/预制件细节图用 `localAssembly` 且不传 `context`（放大白模特写）；
-  腔体装配定位图传 `context` 为腔体/基座（白模腔体+多色高亮安装件，被挡时自动翻到开口侧）。你写的每一格都存为草稿，工程师确认后才算数。
+  需要配图先用 `render_targets` 核实本工序分料、STEP 实例和图位，再按 `cad-illustration` 用 `render` 排队。
+  在汇报里带上工序/页、图位、用料依据和核图结果；作业没结束时给主 Agent 作业号，不能读图时说明待人工核图。
+  工序归属、数量或实例不明时不要猜，列给主 Agent。所有写入仅是工程师待确认的草稿。
 - 每一格写入都要有出处：BOM、STEP 实例、路线、公司库，或主 Agent 在 brief 里转述的工程师说法。
   出处不明的不要猜。
 - 页面已被别人改过时重新用 page 读，在最新内容上再写。
@@ -22,7 +23,7 @@
 
 ## 复核
 
-- 只读不写，不开始也不交任务。用 page、review、bom、occurrences、library 和 view_image，逐格对照
+- 只读不写，不开始也不交任务。先读 `skill` 的 `review-rework`，用 page、review、bom、render_targets、library 和 view_image，逐格对照
   BOM、STEP 实例、公司库和出图结果。page 里草稿格的 before 是改之前的值，review 里有和上一修订
   的差异。
 - 汇报用一段话：每道工序通过还是不通过；不通过的写明哪一页哪一格、页面上写的什么、出处说的什么。

@@ -36,7 +36,7 @@ function stubApi(routes: Record<string, Route>) {
 
 /** 只有一个项目 `p1` 的存储。 */
 function oneProject(project: Record<string, unknown>, extra: Record<string, Route> = {}) {
-  const full = { id: "p1", name: "样品", model: "", revision: "", route: [], ...project };
+  const full = { id: "p1", name: "样品", model: "", revision: "", route: [], book: [], views: [], datums: [], substitutions: [], ...project };
   return stubApi({
     "/api/projects": () => Response.json([full]),
     "/api/projects/p1": () => Response.json(full),
@@ -78,6 +78,7 @@ it("空存储直接打开文件夹建项目", async () => {
 
 it("窄屏下切到画布再切回，输入框里的字还在", async () => {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
+  localStorage.setItem("sop-studio.canvas-open", "0");
   stubApi({ "/api/projects": () => Response.json([]), "/api/conversations": () => Response.json([]) });
   render(<App />);
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
@@ -91,6 +92,7 @@ it("窄屏下切到画布再切回，输入框里的字还在", async () => {
 
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
   const fetch = oneProject({}, { "/api/folders/open": () => Response.json({ id: "p1" }) });
+  localStorage.setItem("sop-studio.canvas-open", "0");
   render(<App />);
   const switcher = await screen.findByRole("button", { name: "切换项目" });
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });

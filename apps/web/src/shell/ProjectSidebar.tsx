@@ -2,11 +2,11 @@ import { Check, ChevronDown, ChevronsUpDown, FileSpreadsheet, FolderKanban, Fold
 import type { ReactNode } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu,
-  SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarTrigger,
+  SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarTrigger, useSidebar,
 } from "@/components/ui/sidebar";
 import { cn } from "@/lib/utils";
 import type { Workspace } from "../chat/labels";
@@ -15,8 +15,8 @@ import { defaultModel, usableModels, type SettingsState } from "../chat/useChatS
 import { stateLabels, type StateKind } from "../lib/labels";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
-import { FolderOutputs, FolderSources } from "./FolderGroups";
-import type { FolderView } from "./useFolder";
+import type { FolderState } from "../model/FolderState";
+import { FolderOutputs } from "./FolderOutputs";
 
 const STATE_DOTS: Record<StateKind, string> = {
   draft: "border border-muted-foreground/50 bg-transparent",
@@ -54,9 +54,9 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-/** 左侧项目栏：项目切换、原件、工序页、修订和输出，底部是模型状态和设置。 */
+/** 左侧项目栏：资料、工序、修订和输出。 */
 export function ProjectSidebar({
-  ws, project, projects, currentProjectId, onSelectProject, onOpenFolder, onEditProject, folder, onRelocate, currentOperation,
+  ws, project, projects, currentProjectId, onSelectProject, onOpenFolder, onEditProject, folder, onSources, sourcesActive, currentOperation,
   onSelectOperation, revisions, currentRevision, onSelectRevision, settings, settingsActive, onSettings,
 }: {
   ws?: Workspace;
@@ -66,8 +66,9 @@ export function ProjectSidebar({
   onSelectProject?: (projectId: string) => void;
   onOpenFolder?: () => void;
   onEditProject?: () => void;
-  folder?: FolderView;
-  onRelocate: () => void;
+  folder?: FolderState;
+  onSources: () => void;
+  sourcesActive: boolean;
   currentOperation?: string;
   onSelectOperation: (operationId: string) => void;
   revisions?: readonly Revision[];
@@ -77,6 +78,11 @@ export function ProjectSidebar({
   settingsActive: boolean;
   onSettings: () => void;
 }) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const go = (action: () => void) => {
+    if (isMobile) setOpenMobile(false);
+    action();
+  };
   const activeId = currentProjectId ?? ws?.projectId;
   const active = project ?? projects?.find((p) => p.id === activeId);
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -114,20 +120,24 @@ export function ProjectSidebar({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-(--radix-dropdown-menu-trigger-width) min-w-60">
                   <DropdownMenuLabel>项目</DropdownMenuLabel>
-                  {projects.map((p) => (
-                    <DropdownMenuItem key={p.id} onSelect={() => onSelectProject?.(p.id)}>
-                      <FolderKanban />
-                      <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      {p.id === activeId && <Check />}
-                    </DropdownMenuItem>
-                  ))}
+                  <DropdownMenuGroup>
+                    {projects.map((p) => (
+                      <DropdownMenuItem key={p.id} onSelect={() => go(() => onSelectProject?.(p.id))}>
+                        <FolderKanban />
+                        <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                        {p.id === activeId && <Check />}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
                   <DropdownMenuSeparator />
-                  {onEditProject && <DropdownMenuItem onSelect={onEditProject}><PencilLine />项目信息</DropdownMenuItem>}
-                  {onOpenFolder && <DropdownMenuItem onSelect={onOpenFolder}><FolderOpen />打开文件夹</DropdownMenuItem>}
+                  <DropdownMenuGroup>
+                    {onEditProject && <DropdownMenuItem onSelect={() => go(onEditProject)}><PencilLine />项目信息</DropdownMenuItem>}
+                    {onOpenFolder && <DropdownMenuItem onSelect={() => go(onOpenFolder)}><FolderOpen />打开文件夹</DropdownMenuItem>}
+                  </DropdownMenuGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <SidebarMenuButton size="lg" className="border border-dashed" onClick={onOpenFolder}>
+              <SidebarMenuButton size="lg" className="border border-dashed" onClick={() => go(() => onOpenFolder?.())}>
                 <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
                   <FolderOpen className="size-4" />
                 </span>
@@ -138,14 +148,23 @@ export function ProjectSidebar({
         </SidebarMenu>
       </SidebarHeader>
       <SidebarContent>
-        {folder && <FolderSources folder={folder} onRelocate={onRelocate} />}
+        {active && <SidebarGroup className="pb-0">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton isActive={sourcesActive} aria-current={sourcesActive ? "page" : undefined} onClick={() => go(onSources)}>
+                <FolderOpen className="text-muted-foreground" />
+                <span>项目资料</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarGroup>}
         {ws && ws.project.route.length > 0 && (
           <Section title="工序页" count={ws.project.route.length}>
             <SidebarMenu>
               {ws.project.route.map((op) => (
                 <SidebarMenuItem key={op.id}>
                   <SidebarMenuButton isActive={currentOperation === op.id} aria-current={currentOperation === op.id ? "true" : undefined}
-                    onClick={() => onSelectOperation(op.id)}>
+                    onClick={() => go(() => onSelectOperation(op.id))}>
                     <span role="img" aria-label={stateLabels[op.state.kind]}
                       className={cn("size-2 shrink-0 rounded-full", STATE_DOTS[op.state.kind])} />
                     <code className="font-mono text-xs text-muted-foreground">{op.code}</code>
@@ -161,8 +180,8 @@ export function ProjectSidebar({
             <SidebarMenu>
               {[...revisions].reverse().map((revision) => (
                 <SidebarMenuItem key={revision.number}>
-                  <SidebarMenuButton isActive={currentRevision === revision.number}
-                    onClick={() => onSelectRevision(revision.number)}>
+                  <SidebarMenuButton isActive={currentRevision === revision.number} aria-current={currentRevision === revision.number ? "page" : undefined}
+                    onClick={() => go(() => onSelectRevision(revision.number))}>
                     <FileSpreadsheet className="text-muted-foreground" />
                     <span className="font-mono text-xs">{`R${revision.number}`}</span>
                     <span className="truncate text-muted-foreground">{ORIGINS[revision.origin.kind]}</span>
@@ -173,12 +192,12 @@ export function ProjectSidebar({
             </SidebarMenu>
           </Section>
         )}
-        {folder && <FolderOutputs state={folder.state} />}
+        {folder && <FolderOutputs state={folder} />}
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton isActive={settingsActive} onClick={onSettings} aria-label="模型与设置">
+            <SidebarMenuButton isActive={settingsActive} onClick={() => go(onSettings)} aria-label="模型与设置">
               <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", usable ? "bg-success" : "bg-muted-foreground/40")} />
               <span className="truncate">{modelLabel}</span>
               <Settings className="ml-auto text-muted-foreground" />

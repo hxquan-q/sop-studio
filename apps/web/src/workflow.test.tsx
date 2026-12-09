@@ -1,0 +1,186 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { App } from "./App";
+import type { Comment } from "./model/Comment";
+import type { FolderFile } from "./model/FolderFile";
+import type { FolderState } from "./model/FolderState";
+import type { IngestRecord } from "./model/IngestRecord";
+import type { Page } from "./model/Page";
+import type { PageWrite } from "./model/PageWrite";
+import type { Project } from "./model/Project";
+import type { ReviewState } from "./model/ReviewState";
+import type { Revision } from "./model/Revision";
+
+const date = "2026-01-01T00:00:00Z";
+const project: Project = {
+  id: "project", name: "装配项目", model: "", revision: "", folder: "D:/项目/样品", book: [], views: [], datums: [], substitutions: [],
+  route: [{ id: "op", code: "01", name: "装配", kind: "assembly", keyStation: false, noNewMaterial: false, state: { kind: "draft" } }],
+};
+const ingest: IngestRecord = { sources: [], bom: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] };
+
+function sheet(id: string, name: string, step: string, n: number): Page {
+  return {
+    id, operationId: "op", sheetName: name, layoutId: "layout",
+    header: { product: "", operationCode: "01", operationName: "装配", hsf: false, esd: false, keyStation: false },
+    materials: [], steps: [step], mutualCheck: [], selfCheck: [], notes: [], technicalRequirements: [],
+    parameters: [], tools: [], panels: [], callouts: [], overrides: [], signoff: {}, history: [],
+    document: { number: "", templateNo: "", page: n, pages: 2 },
+  };
+}
+
+const first = sheet("first", "首页", "准备部件", 1);
+const second = sheet("second", "续页", "复核外观", 2);
+const comment: Comment = {
+  id: "comment", pageId: "second", projectId: project.id, pageVersion: 1, state: "open",
+  target: { kind: "page" }, createdAt: date,
+  thread: [{ actor: { kind: "engineer" }, at: date, body: { kind: "note", text: "请复核此页", pages: [] } }],
+};
+
+const newRevision = (number: number): Revision => ({
+  number, origin: { kind: "generated" }, file: { path: `r/${number}.xlsx`, sha256: "aa", size: 1 }, createdAt: date,
+});
+
+function file(path: string, recognized: FolderFile["recognized"], source?: FolderFile["source"]): FolderFile {
+  return { path, recognized, source, size: 1, modified: date };
+}
+
+const folderSnapshot = (imported: boolean): FolderState => ({
+  projectId: project.id, folder: project.folder!, missing: false, outputDir: "输出", truncated: false,
+  files: imported ? [
+    file("部件.step", ["step"], "current"), file("bom.xlsx", ["bom"], "current"), file("路线.xlsx", ["route"], "current"),
+  ] : [file("部件.step", ["step"])],
+  import: imported ? { kind: "imported", changed: [] } : { kind: "waiting", missing: ["bom", "route"], duplicated: [], ambiguous: [] },
+});
+
+function serve({ initiallyImported = true, revisions = [], comments = [], draft, failGeneration = false }: {
+  initiallyImported?: boolean; revisions?: Revision[]; comments?: Comment[]; draft?: PageWrite; failGeneration?: boolean;
+} = {}) {
+  let imported = initiallyImported;
+  const renderedPage: Page = draft && draft.target.kind === "panel" ? {
+    ...second, panels: [{ id: draft.target.id, viewId: "detail", image: draft.after, rect: { x: 0, y: 0, cx: 100, cy: 100 } }],
+  } : second;
+  const history: ReviewState["history"] = {
+    subject: project.id, revisions: [...revisions], diffs: [], audits: [], confirmations: [], signatures: [],
+  };
+  const mock = vi.fn(async (url: string, init?: RequestInit) => {
+    const selected = imported ? project : { ...project, route: [] };
+    if (url === "/api/projects") return Response.json([selected]);
+    if (url === "/api/projects/project") return Response.json(selected);
+    if (url === "/api/projects/project/pages") return Response.json(imported ? [first, renderedPage] : []);
+    if (url === "/api/projects/project/ingest" && imported) return Response.json(ingest);
+    if (url === "/api/projects/project/folder") return Response.json(folderSnapshot(imported));
+    if (url === "/api/projects/project/folder/files" && init?.method === "POST") {
+      imported = true;
+      return Response.json(folderSnapshot(imported));
+    }
+    if (url === "/api/projects/project/review") return Response.json({
+      history, gates: history.revisions.map((r) => ({ revision: r.number, gate: comments.length ? "openComments" : "ready", unchecked: [] })),
+    } satisfies ReviewState);
+    if (url === "/api/projects/project/generate" && init?.method === "POST") {
+      if (failGeneration) {
+        failGeneration = false;
+        return Response.json({ error: "找不到受控版式" }, { status: 409 });
+      }
+      const revision = { ...newRevision(1), outputSkipped: "输出文件已存在" };
+      history.revisions.push(revision);
+      return Response.json(revision);
+    }
+    if (url.startsWith("/api/projects/project/revisions?") && init?.method === "POST") {
+      const revision: Revision = { ...newRevision(2), origin: { kind: "excelReturn", fileName: "修改.xlsx" }, parent: 1 };
+      history.revisions.push(revision);
+      return Response.json(revision);
+    }
+    if (url === "/api/projects/project/comments") return Response.json(comments);
+    if (url === "/api/projects/project/proposals" || url.endsWith("/drafts")) return Response.json(url.includes("/second/") && draft ? [draft] : []);
+    if (url === "/api/render?projectId=project") return Response.json({ available: false });
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", mock);
+  return mock;
+}
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  window.history.replaceState(null, "", "/");
+  vi.unstubAllGlobals();
+});
+
+it("从默认资料画布补齐原件，导入成功后直接进入工序编制", async () => {
+  const fetch = serve({ initiallyImported: false });
+  render(<App />);
+  const sources = await screen.findByRole("region", { name: "受控原件" });
+  await within(sources).findByText("等待导入");
+  expect(within(sources).getAllByText("缺少")).toHaveLength(2);
+  expect(within(sources).getByText("部件.step")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "进入工序" })).not.toBeInTheDocument();
+  fireEvent.change(within(sources).getByLabelText("添加受控原件"), {
+    target: { files: [new File(["bom"], "bom.xlsx"), new File(["route"], "路线.xlsx")] },
+  });
+  expect(await within(sources).findByText("已导入")).toBeVisible();
+  expect(fetch).toHaveBeenCalledWith("/api/projects/project/folder/files", expect.objectContaining({ method: "POST" }));
+  fireEvent.click(await screen.findByRole("link", { name: "进入工序" }));
+  expect(await screen.findByRole("button", { name: "编制工序" })).toBeEnabled();
+  expect(screen.getByText("工序图不可用")).toBeVisible();
+  expect(await screen.findByText("准备部件")).toBeVisible();
+});
+
+it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", async () => {
+  const fetch = serve({ failGeneration: true });
+  render(<App />);
+  fireEvent.keyDown(await screen.findByRole("tab", { name: "生成与复审" }), { key: "Enter" });
+  const generate = await screen.findByRole("button", { name: "生成 SOP" });
+  fireEvent.click(generate);
+  expect(await screen.findByRole("alert")).toHaveTextContent("生成 SOP 失败：找不到受控版式");
+  fireEvent.click(generate);
+  const revision = await screen.findByRole("region", { name: "当前修订 R1" });
+  expect(within(revision).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(screen.getByText(/未另存至项目文件夹：输出文件已存在/)).toBeVisible();
+  const fileInput = screen.getByLabelText("回传工作簿");
+  const edited = new File(["xlsx"], "修改.xlsx");
+  fireEvent.change(fileInput, { target: { files: [edited] } });
+  expect(await screen.findByRole("region", { name: "当前修订 R2" })).toBeVisible();
+  expect(window.location.hash).toBe("#/review/2");
+  expect(fetch).toHaveBeenCalledWith("/api/projects/project/revisions?fileName=%E4%BF%AE%E6%94%B9.xlsx",
+    expect.objectContaining({ method: "POST", body: edited }));
+});
+
+it("从复审评论打开精确的工序续页，切页后后退回到续页", async () => {
+  serve({ revisions: [newRevision(1)], comments: [comment] });
+  window.history.replaceState(null, "", "/?project=project#/review");
+  render(<App />);
+  fireEvent.click(await screen.findByRole("link", { name: "续页" }));
+  expect(await screen.findByText("复核外观")).toBeVisible();
+  expect(screen.getByRole("link", { name: /续页/ })).toHaveAttribute("aria-current", "page");
+  fireEvent.click(screen.getByRole("link", { name: "首页" }));
+  expect(await screen.findByText("准备部件")).toBeVisible();
+  window.history.back();
+  await waitFor(() => expect(screen.getByText("复核外观")).toBeVisible());
+});
+
+it("把 Agent 新图标成草稿，能直接查看改前改后的图以及确认和撤回入口", async () => {
+  const draft: PageWrite = {
+    id: "draft", projectId: project.id, pageId: second.id, turnId: "chat-t1", actor: { kind: "studio" },
+    target: { kind: "panel", id: "Panel_second_0" }, before: "images/old.png", after: "images/new.png",
+    rationale: "按工序出图", sources: [], baseVersion: 1, at: date, state: { kind: "draft" },
+  };
+  serve({ draft });
+  localStorage.setItem("sop-studio.canvas-open", "0");
+  window.history.replaceState(null, "", "/?project=project#/operation/op/second");
+  render(<App />);
+  expect(await screen.findByRole("button", { name: "确认草稿" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "撤回本页" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "草稿图 · Panel_second_0" }));
+  expect(screen.getByRole("img", { name: "原图" })).toHaveAttribute("src", "/api/projects/project/files/images/old.png");
+  expect(screen.getByRole("img", { name: "草稿图" })).toHaveAttribute("src", "/api/projects/project/files/images/new.png");
+});
+
+it("失效工作表链接不降级到其他页", async () => {
+  serve();
+  window.history.replaceState(null, "", "/?project=project#/operation/op/deleted");
+  render(<App />);
+  expect(await screen.findByText("找不到这张工序页")).toBeVisible();
+  expect(screen.queryByText("准备部件")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "查看工序" }));
+  expect(await screen.findByText("准备部件")).toBeVisible();
+});

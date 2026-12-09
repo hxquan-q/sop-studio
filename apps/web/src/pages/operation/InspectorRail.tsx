@@ -21,7 +21,7 @@ const countTones = {
 /** 主区变窄时检查器收成的图标栏，点图标在左侧弹出对应内容；宽屏下由样式隐藏。 */
 export function InspectorRail({ items }: { items: RailItem[] }) {
   return (
-    <div className="hidden w-12 flex-col items-center gap-1 border-l bg-card py-3 @max-[1180px]/opmain:flex"
+    <div className="row-start-3 hidden w-10 flex-col items-center gap-1 border-l bg-card py-2 @max-[1180px]/opmain:flex"
       role="toolbar" aria-orientation="vertical" aria-label="检查器">
       {items.map(({ label, icon: Icon, count, tone, content }) => (
         <Popover key={label}>
@@ -29,7 +29,7 @@ export function InspectorRail({ items }: { items: RailItem[] }) {
             <Tooltip>
               <TooltipTrigger asChild>
                 <PopoverTrigger asChild>
-                  <Button type="button" variant="ghost" size="icon" aria-label={label}>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label={label}>
                     <Icon />
                   </Button>
                 </PopoverTrigger>
@@ -43,7 +43,7 @@ export function InspectorRail({ items }: { items: RailItem[] }) {
               </span>
             )}
           </span>
-          <PopoverContent side="left" align="start" className="max-h-[min(560px,calc(100vh-96px))] w-[340px] gap-0 overflow-auto p-0">
+          <PopoverContent side="left" align="start" className="max-h-[min(560px,calc(100dvh-96px))] w-[min(340px,calc(100vw-3rem))] gap-0 overflow-auto p-0">
             {content}
           </PopoverContent>
         </Popover>

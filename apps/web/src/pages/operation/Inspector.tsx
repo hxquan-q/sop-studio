@@ -227,7 +227,7 @@ function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
                 <DraftImage label="改为" alt="草稿图" path={cell.after} assetUrl={assetUrl} />
               </span>
             ) : (
-              <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs">
+              <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs wrap-anywhere">
                 <span>原 <b className="font-mono text-muted-foreground line-through">{cell.before || "（空）"}</b></span>
                 <span>改为 <b className="font-mono text-review">{cell.after || "（空）"}</b></span>
               </span>

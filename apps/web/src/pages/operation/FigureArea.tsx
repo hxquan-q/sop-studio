@@ -38,14 +38,16 @@ export function FigureArea({ panels, callouts, assetUrl = fixtureUrl }: { panels
         } as CSSProperties
       }
     >
-      {panels.map((panel) => (
-        <Pick key={panel.id} target={{ kind: "panel", id: panel.id }} look="panel" style={boxStyle(panel.rect, bounds)} label={panel.id}>
+      {panels.map((panel) => {
+        const target = { kind: "panel", id: panel.id } as const;
+        // 之后又出过图时，旧草稿挂的图已不在位上。
+        const draft = cellFor(drafts, target)?.after === panel.image;
+        return <Pick key={panel.id} target={target} look="panel" style={boxStyle(panel.rect, bounds)}
+          label={draft ? `草稿图 · ${panel.id}` : panel.id}>
           <img src={assetUrl(panel.image)} alt="" draggable={false} className="pointer-events-none block size-full object-fill select-none" />
-          {cellFor(drafts, { kind: "panel", id: panel.id })?.after === panel.image && (
-            <Badge variant="outline" className="absolute top-1 left-1 z-2 bg-review-soft text-review">草稿</Badge>
-          )}
-        </Pick>
-      ))}
+          {draft && <Badge variant="outline" className="pointer-events-none absolute top-1 left-1 z-2 bg-review-soft text-review">草稿</Badge>}
+        </Pick>;
+      })}
       {callouts.map((callout) => (
         <Pick key={callout.id} target={{ kind: "callout", id: callout.id }} look="callout" style={boxStyle(callout.rect, bounds)}>
           <Changed target={{ kind: "callout", id: callout.id }}>{callout.text}</Changed>

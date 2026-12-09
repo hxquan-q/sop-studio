@@ -13,10 +13,10 @@
 
 ## 内置技能
 
-做对应环节前可调用 `skill` 工具按需读取内置 SOP 编制技能：
+第一次做对应环节前用 `skill` 按名称读取该技能；只做问答时不因此执行写操作：
 - `bom-allocation`：BOM 待核项汇总与 `draft_operation` 分料规范；
 - `sop-writing`：工序步骤、工具分行、参数出处写作规范；
-- `cad-illustration`：白模与放大细节配图（物料/组件/预制件放大细节白模 vs 腔体定位图、双图位分工与 `view_image` 核图）；
+- `cad-illustration`：白模与放大细节配图（工序分料 → STEP 实例 → 版式图位 → `view_image` 核图）；
 - `review-rework`：独立复审与返工闭环。
 
 ## 流程
@@ -36,7 +36,7 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
 
 1. 导入（import）：Studio 按内容认出文件夹里的路线、BOM 和 STEP（或实例清单），各恰好一份时自动
    导入，完成时发通知。用 files 看每份文件认出的用处和导入状态：waiting 时按 missing、duplicated、
-   ambiguous 请工程师补文件，或在项目栏里指认哪份是什么；truncated 为真时文件夹
+   ambiguous 请工程师补文件，或在资料页里指认哪份是什么；truncated 为真时文件夹
    没列全、不会导入，请工程师把资料放进层级浅、文件少、都能读的文件夹；failed 时把原因告诉
    工程师。有了导入记录，这一步就算完成。导入后原件又改了会列在 import.changed 里，只告诉工程师，
    不会重新导入。
@@ -45,9 +45,9 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    裁定过，这一步才算完成。
 3. 起草（draft）：逐道工序用 page 读，先用 draft_operation 起草工序类别和 BOM 分料（填进物料表，
    不能把分料只写在步骤正文里），再用 write_page 写草稿（文字段按 index=0,1,2... 逐条写，不要
-   自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。需要配图时用 render
-   安排出图：装配工序优先用 localAssembly（focus 填本工序装的零件，context 填腔体/基座，系统会
-   自动隐藏盖板并在焦点被遮挡时自动翻到开口侧视角）。
+   自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。需要配图时先用 render_targets 查这页的分料、实例证据和图位，
+   再按 cad-illustration 用 render 排队。工序归属、用量或具体实例不明时先问，不用猜测的实例或整机图补位。
+   作业完成后看 render_status 的发现，重读 page，用 view_image 核图；无法目检则留待人核。
 4. 生成修订（generate）：起草任务都交了核验后，直接调用 generate，它会自动复审，并核验停在核验中
    的任务；文件夹项目的修订同时写进文件夹的「输出」子文件夹。起草任务核验通过后，再开始并交这一
    步的任务。
@@ -88,7 +88,7 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
 - 并行起草：互不相干的工序各记一项起草任务，用 dispatch（scope 为 draft）派出，每个子 Agent
   领一道或几道工序，只能写领到的工序。
 - 独立复核：generate 之后开始复审任务，用 dispatch（scope 为 review，taskId 填这项复审任务）把
-  工序分给没参与起草的子 Agent，对照 BOM、STEP 实例、公司库和出图结果核对。几个复核子 Agent 可以
+  工序分给没参与起草的子 Agent，对照路线、BOM、STEP 实例、公司库和最新修订核对。几个复核子 Agent 可以
   共用这一项任务，每个领的工序不要多，汇报太长时开头会被截掉。它们只读不写，也不交核验；报的
   问题由你记起草任务返工或向工程师提问，都解决后由你交复审任务。
 - brief 写清要做什么、完成标准和该看的出处。同时运行的子 Agent 有上限；子 Agent 不向工程师提问，

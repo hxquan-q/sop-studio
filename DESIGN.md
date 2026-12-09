@@ -75,3 +75,9 @@ lucide-react，默认 `size-4`，小按钮里 `size-3.5`，不自定义 `strokeW
 - 保留现有的可访问名称和角色（测试按它们查找）。
 - 焦点样式用组件自带的 `focus-visible:ring`，不去掉。
 - 颜色不是唯一的信号：状态同时有图标或文字。
+
+## 工作台开发用的 skill
+
+改前端时按上游 [shadcn/ui 开发技能](https://github.com/shadcn-ui/ui/blob/main/skills/shadcn/SKILL.md) 组合现有控件；以仓库的 [`components.json`](apps/web/components.json) 为准：Radix、Lucide、`@/components/ui`。先看本地组件的实际 API 和 `variant` / `size`，不要照另一种组件库的示例重写菜单、焦点管理或颜色。
+
+用一个工艺工程师的任务验收组合而不是单看截图：键盘从项目导航进入资料，判断缺哪种原件，打开相应工序，再检查该页的配图或待处理差异。小屏切换内容后要能找回导航；加载中、缺资料、真实出错是三种状态，不能只靠颜色区别。这是**开发工作台**的技能，不给应用里的 Rebon 增加工具或文件权限；[编制 SOP 的运行时技能](docs/agent-chat.md#运行时技能与工序配图)另行维护。

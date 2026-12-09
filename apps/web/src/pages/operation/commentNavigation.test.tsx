@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import type { Comment } from "../../model/Comment";
@@ -61,7 +61,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("从签审评论打开同一工序的续页，切换页签后可用后退返回", async () => {
+it("从签审评论打开同一工序的续页，切换工作表后可用后退返回", async () => {
   serveProject();
   localStorage.setItem("sop-studio.canvas-open", "1");
   window.history.replaceState(null, "", "/?project=project#/review");
@@ -69,9 +69,9 @@ it("从签审评论打开同一工序的续页，切换页签后可用后退返�
 
   fireEvent.click(await screen.findByRole("link", { name: "续页" }));
   expect(await screen.findByText("复核外观")).toBeInTheDocument();
-  expect(screen.getByRole("tab", { name: /续页/ })).toHaveAttribute("aria-selected", "true");
-  // Radix 的页签在按下鼠标时切换。
-  fireEvent.mouseDown(screen.getByRole("tab", { name: "首页" }));
+  const sheets = screen.getByRole("navigation", { name: "工作表" });
+  expect(within(sheets).getByRole("link", { name: /续页/ })).toHaveAttribute("aria-current", "page");
+  fireEvent.click(within(sheets).getByRole("link", { name: "首页" }));
   expect(await screen.findByText("准备部件")).toBeInTheDocument();
   window.history.back();
   await waitFor(() => expect(screen.getByText("复核外观")).toBeInTheDocument());
@@ -88,7 +88,7 @@ it("失效的页地址不静默显示另一张页；仍可主动打开工序首�
   serveProject();
   window.history.replaceState(null, "", "/?project=project#/operation/op/deleted");
   render(<App />);
-  fireEvent.click(await screen.findByRole("button", { name: "查看工序" }));
+  fireEvent.click(await screen.findByRole("link", { name: "查看工序" }));
   expect(await screen.findByText("准备部件")).toBeInTheDocument();
   expect(window.location.hash).toBe("#/operation/op");
 });

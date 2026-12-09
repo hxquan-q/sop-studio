@@ -1,9 +1,9 @@
-import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, FileText, GitCompare, ImagePlus, Info, Lightbulb, MessageSquare, OctagonAlert, PencilLine, Star } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { Comment } from "../../model/Comment";
@@ -37,8 +37,8 @@ import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderFo
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
 
-const canvasClass = "min-w-0 overflow-auto bg-canvas px-6 pt-5 pb-10";
-const sideClass = "w-[340px] overflow-auto border-l bg-card";
+const canvasClass = "row-start-3 min-w-0 overflow-auto bg-canvas px-3 pt-3 pb-6 @min-[40rem]/opmain:px-5";
+const sideClass = "row-start-3 w-[340px] overflow-auto border-l bg-card";
 
 type OperationPageProps = {
   project: Project;
@@ -90,11 +90,11 @@ function OperationList({ route, activeId, pageOps, openOn }: {
   const activeRef = useRef<HTMLAnchorElement>(null);
   const mounted = useRef(false);
   useEffect(() => {
-    activeRef.current?.scrollIntoView({ block: mounted.current ? "nearest" : "center" });
+    activeRef.current?.scrollIntoView?.({ block: mounted.current ? "nearest" : "center" });
     mounted.current = true;
   }, [activeId]);
   return (
-    <nav className="overflow-auto border-r bg-sidebar p-2" aria-label="工序">
+    <nav className="hidden overflow-auto border-r bg-sidebar p-2 @min-[42rem]/canvas:block" aria-label="工序">
       {route.map((operation) => {
         const active = operation.id === activeId;
         return (
@@ -133,6 +133,8 @@ function PageWorkspace({
   cells,
   compare,
   comments,
+  sheetNavigation,
+  draftActions,
 }: {
   operation: Operation;
   page: Page;
@@ -146,10 +148,15 @@ function PageWorkspace({
   cells: DraftCell[];
   compare: boolean;
   comments: Comment[];
+  sheetNavigation?: ReactNode;
+  draftActions?: ReactNode;
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
   const [fill, setFill] = useState<FocusFill>();
+  const aside = useRef<HTMLElement>(null);
+  const recipeTrigger = useRef<HTMLButtonElement>(null);
+  const renderTrigger = useRef<HTMLButtonElement>(null);
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -164,28 +171,50 @@ function PageWorkspace({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const pageActions = (
-    <>
-      {authoring && <div className="flex flex-wrap items-center gap-2 px-4 pt-4">
-        <Button type="button" onClick={() => setEditing("recipe")} disabled={authoring.locked}>编制工序</Button>
-        {render && slots.length > 0 && <Button type="button" variant="outline" onClick={() => setEditing("render")}
-          disabled={authoring.locked}>生成工序图</Button>}
+  useEffect(() => {
+    if (editing) aside.current?.focus();
+  }, [editing]);
+
+  const closeEditor = () => {
+    const trigger = editing === "recipe" ? recipeTrigger : renderTrigger;
+    setEditing(undefined);
+    window.requestAnimationFrame(() => trigger.current?.focus());
+  };
+
+  const pollError = render?.pollError && (!render.job || job?.state.kind === "running") ? render.pollError : undefined;
+  const jobStage = job?.state.kind === "running" ? job.state.stage : undefined;
+  const jobError = job?.state.kind === "failed" ? job.state.reason : undefined;
+  const jobFindings = job?.state.kind === "done" ? job.state.findings : [];
+  const workBar = (sheetNavigation || authoring || draftActions || pollError || jobStage || jobError || jobFindings.length > 0) && (
+    <div className="col-span-full row-start-2 flex min-w-0 flex-col gap-2 border-b bg-card px-3 py-2 @min-[40rem]/opmain:px-4">
+      {sheetNavigation}
+      {(authoring || draftActions || jobStage) && <div aria-label="工序操作" className="flex min-w-0 flex-wrap items-center gap-1.5">
+        {authoring && <>
+          <Button ref={recipeTrigger} type="button" size="sm" onClick={() => setEditing("recipe")}
+            disabled={authoring.locked || editing !== undefined}>
+            <PencilLine data-icon="inline-start" />编制工序
+          </Button>
+          {render && slots.length > 0 ? <Button ref={renderTrigger} type="button" size="sm" variant="outline"
+            onClick={() => setEditing("render")} disabled={authoring.locked || editing !== undefined}>
+            <ImagePlus data-icon="inline-start" />生成工序图
+          </Button> : <Badge variant="outline" className="text-muted-foreground">{render ? "未配置图位" : "工序图不可用"}</Badge>}
+        </>}
+        {draftActions}
+        {!pollError && jobStage && <span role="status" className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+          <Spinner aria-hidden="true" />{jobStage}
+        </span>}
       </div>}
-      {render?.pollError && (!render.job || job?.state.kind === "running") ? <div className="flex flex-col items-start gap-2 px-4 pt-4">
-        <p className={alertClass} role="alert">无法查询出图进度：{render.pollError}</p>
-        <Button type="button" variant="outline" onClick={render.resume}>继续查询</Button>
-      </div> : job?.state.kind === "running" && <div className="flex flex-wrap items-center gap-2 px-4 pt-4 text-sm text-muted-foreground" role="status">
-        <Spinner />{job.state.stage}
+      {pollError && <div className="flex flex-wrap items-center gap-2">
+        <p className={alertClass} role="alert">无法查询出图进度：{pollError}</p>
+        <Button type="button" size="sm" variant="outline" onClick={render?.resume}>继续查询</Button>
       </div>}
-      {job?.state.kind === "failed" && <div className="px-4 pt-4">
-        <p className={alertClass} role="alert">{job.state.reason}</p>
-      </div>}
-      {job?.state.kind === "done" && job.state.findings.length > 0 && <div className="px-4 pt-4" role="status">
+      {jobError && <p className={alertClass} role="alert">{jobError}</p>}
+      {jobFindings.length > 0 && <div role="status">
         <Section title="配图待核对">
-          <ul className="flex flex-col gap-1">{job.state.findings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
+          <ul className="flex flex-col gap-1 text-sm">{jobFindings.map((item) => <li key={item.id}>{item.message}</li>)}</ul>
         </Section>
       </div>}
-    </>
+    </div>
   );
   const proposalSection = drafts && (proposals.proposals.length > 0 || proposals.error) ? (
     <ProposalSection projectId={drafts.projectId} proposals={proposals.proposals} error={proposals.error}
@@ -205,12 +234,13 @@ function PageWorkspace({
   if (commentSection) rail.push({ label: "评论", icon: MessageSquare, count: openCount(comments) || undefined, tone: "warning",
     content: commentSection });
   rail.push({ label: "页面", icon: Info,
-    content: <>{pageActions}<div className={inspectorClass}><PageSection page={page} cells={cells} /></div></> });
+    content: <div className={inspectorClass}><PageSection page={page} cells={cells} /></div> });
   const railShown = !selected && !editing;
 
   return (
     <PreviewProvider value={{ selected, select: setSelected, flagged, drafts: cells, compare }}>
-      <div className={canvasClass}>
+      {workBar}
+      <div className={cn(canvasClass, !railShown && "@max-[40rem]/opmain:hidden")}>
         {editing === "render" && authoring && render && (
           <ModelViewer projectId={project.id}
             focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
@@ -218,17 +248,18 @@ function PageWorkspace({
         )}
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
-      <aside className={cn(sideClass, railShown && "@max-[1180px]/opmain:hidden")}>
+      <aside ref={aside} tabIndex={-1} aria-label={editing ? "工序编辑" : "工序检查器"}
+        className={cn(sideClass, "outline-none", railShown ? "@max-[1180px]/opmain:hidden"
+          : "@max-[40rem]/opmain:col-span-full @max-[40rem]/opmain:w-full @max-[40rem]/opmain:border-l-0")}>
         {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
-            close={() => setEditing(undefined)} />
+            close={closeEditor} />
         ) : editing === "render" && authoring && render ? (
           <RenderForm page={page} ingest={authoring.ingest} slots={slots}
-            start={(order) => render.start(page.id, order)} close={() => setEditing(undefined)} fill={fill} />
+            start={(order) => render.start(page.id, order)} close={closeEditor} fill={fill} />
         ) : (
           <>
-            {pageActions}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
               onSelect={setSelected} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} assetUrl={assetUrl} />
             {commentSection}
@@ -241,10 +272,10 @@ function PageWorkspace({
   );
 }
 
-/** 编审页实际打开的工序：路由没指定或找不到时，取第一道有页面的工序。 */
+/** 未指定工序时取第一道有页面的工序。 */
 export function shownOperation(project: Project, pages: readonly Page[], operationId?: string): Operation | undefined {
-  return project.route.find((item) => item.id === operationId)
-    ?? project.route.find((operation) => pages.some((page) => page.operationId === operation.id))
+  if (operationId) return project.route.find((item) => item.id === operationId);
+  return project.route.find((operation) => pages.some((page) => page.operationId === operation.id))
     ?? project.route[0];
 }
 
@@ -252,38 +283,33 @@ export function OperationPage({ project, library, review, pages, operationId, pa
   hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
-    pages.forEach((page) => map.set(page.operationId, [...(map.get(page.operationId) ?? []), page]));
+    for (const page of pages) {
+      const items = map.get(page.operationId) ?? [];
+      items.push(page);
+      map.set(page.operationId, items);
+    }
     return map;
   }, [pages]);
   const operation = shownOperation(project, pages, operationId);
   const operationPages = (operation && pagesByOperation.get(operation.id)) ?? [];
-  const page = pageId ? operationPages.find((item) => item.id === pageId && item.operationId === operationId) : operationPages[0];
+  const page = pageId ? operationPages.find((item) => item.id === pageId) : operationPages[0];
   const pageDrafts = usePageDrafts(drafts, page?.id);
   const [compare, setCompare] = useState(false);
 
-  if (!operation) {
+  if (!operation || (pageId && !page)) {
     return (
       <Empty className="h-full">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <FileText />
           </EmptyMedia>
-          <EmptyTitle>没有工序</EmptyTitle>
-        </EmptyHeader>
-      </Empty>
-    );
-  }
-  if (pageId && !page) {
-    return (
-      <Empty className="h-full">
-        <EmptyHeader>
-          <EmptyMedia variant="icon">
-            <FileText />
-          </EmptyMedia>
-          <EmptyTitle>找不到这张工序页</EmptyTitle>
+          <EmptyTitle>{!operation ? operationId ? "找不到这道工序" : "没有工序" : "找不到这张工序页"}</EmptyTitle>
         </EmptyHeader>
         <EmptyContent>
-          <Button onClick={() => navigate({ page: "operation", operationId: operation.id })}>查看工序</Button>
+          <Button asChild size="sm" variant="outline">
+            {operation ? <a href={routeHref({ page: "operation", operationId: operation.id })}>查看工序</a>
+              : <a href={routeHref({ page: "project" })}>查看资料</a>}
+          </Button>
         </EmptyContent>
       </Empty>
     );
@@ -296,13 +322,13 @@ export function OperationPage({ project, library, review, pages, operationId, pa
   const nextOp = opIndex >= 0 && opIndex + 1 < project.route.length ? project.route[opIndex + 1] : undefined;
 
   return (
-    <div className={cn("@container/opmain grid h-full", hideList ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[248px_minmax(0,1fr)]")}>
+    <div className={cn("@container/opmain grid h-full", hideList ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[minmax(0,1fr)] @min-[42rem]/canvas:grid-cols-[200px_minmax(0,1fr)]")}>
       {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
         openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
-      <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)]">
-        <div className="col-span-full flex min-w-0 items-center gap-2 border-b bg-card px-4 py-2">
-          {hideList && project.route.length > 1 && (
-            <div className="mr-1 inline-flex items-center gap-0.5 border-r pr-1.5">
+      <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_minmax(0,1fr)]">
+        <div className="col-span-full flex min-w-0 items-center gap-2 border-b bg-card px-3 py-2 @min-[40rem]/opmain:px-4">
+          {project.route.length > 1 && (
+            <div className="inline-flex shrink-0 items-center gap-0.5 border-r pr-1.5">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button type="button" variant="ghost" size="icon-sm" aria-label="上一道工序" disabled={!prevOp}
@@ -312,7 +338,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
                 </TooltipTrigger>
                 <TooltipContent>上一道工序</TooltipContent>
               </Tooltip>
-              <span className="min-w-9 text-center text-xs text-muted-foreground">{opIndex + 1}/{project.route.length}</span>
+              <span className="hidden min-w-8 text-center text-xs text-muted-foreground @min-[28rem]/opmain:inline">{opIndex + 1}/{project.route.length}</span>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button type="button" variant="ghost" size="icon-sm" aria-label="下一道工序" disabled={!nextOp}
@@ -324,51 +350,45 @@ export function OperationPage({ project, library, review, pages, operationId, pa
               </Tooltip>
             </div>
           )}
-          <code className="shrink-0 font-mono text-base font-semibold whitespace-nowrap">{operation.code}</code>
-          <h1 className="max-w-[50%] shrink-0 truncate text-base font-semibold">{operation.name}</h1>
+          <code className="shrink-0 font-mono text-xs font-semibold whitespace-nowrap">{operation.code}</code>
+          <h1 className="min-w-0 flex-1 truncate text-base font-semibold" title={operation.name}>{operation.name}</h1>
           <StateBadge state={operation.state} />
-          {page && pageDrafts.cells.length > 0 ? <span className="min-w-0 truncate text-sm text-muted-foreground">{draftSummary(pageDrafts.cells)}</span>
-            : page && summary && <span className="min-w-0 truncate text-sm text-muted-foreground">{summary}</span>}
-          {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
-          <span className="flex-1" />
-          {operationPages.length > 1 ? (
-            <Tabs value={page?.id} onValueChange={(value) => navigate({ page: "operation", operationId: operation.id, pageId: value })}>
-              <TabsList className="group-data-horizontal/tabs:h-7">
-                {operationPages.map((item) => (
-                  <TabsTrigger key={item.id} value={item.id}>
-                    {item.sheetName}
-                    <CommentCount count={openCount(comments, [item.id])} />
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
-          ) : (
-            page && (
-              <span className="text-sm whitespace-nowrap text-muted-foreground">
-                {page.sheetName} · {page.document.page}/{page.document.pages}
-                <CommentCount count={openCount(comments, [page.id])} />
-              </span>
-            )
-          )}
-          {drafts && page && pageDrafts.cells.length > 0 && (
-            <DraftActions projectId={drafts.projectId} pageId={page.id}
-              compare={compare} setCompare={setCompare} done={() => {
-                pageDrafts.reload();
-                drafts.refresh();
-              }} />
-          )}
         </div>
         {page ? (
           <PageWorkspace key={page.id} operation={operation} page={page} project={project} library={library} review={review}
             assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts}
             cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
+            sheetNavigation={<div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+              {operationPages.length > 1 ? (
+                <nav aria-label="工作表" className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto p-0.5">
+                  {operationPages.map((item) => (
+                    <Button asChild size="sm" variant={page.id === item.id ? "secondary" : "ghost"} key={item.id}>
+                      <a href={routeHref({ page: "operation", operationId: operation.id, pageId: item.id })}
+                        aria-current={page.id === item.id ? "page" : undefined}>
+                        {item.sheetName}<CommentCount count={openCount(comments, [item.id])} />
+                      </a>
+                    </Button>
+                  ))}
+                </nav>
+              ) : <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={page.sheetName}>
+                {page.sheetName} · {page.document.page}/{page.document.pages}<CommentCount count={openCount(comments, [page.id])} />
+              </span>}
+              {!!pageDrafts.cells.length && <span className="text-xs text-warning">{draftSummary(pageDrafts.cells)}</span>}
+              {pageDrafts.cells.length === 0 && summary && <span className="text-xs text-muted-foreground">{summary}</span>}
+              {pageDrafts.error && <span className="min-w-0 text-xs wrap-anywhere text-destructive" role="alert">{pageDrafts.error}</span>}
+            </div>}
+            draftActions={drafts && pageDrafts.cells.length > 0 && <DraftActions projectId={drafts.projectId} pageId={page.id}
+              compare={compare} setCompare={setCompare} done={() => {
+                pageDrafts.reload();
+                drafts.refresh();
+              }} />}
             comments={comments.filter((comment) => comment.pageId === page.id)} />
         ) : (
           <>
-            <div className={canvasClass}>
+            <div className={cn(canvasClass, "@max-[40rem]/opmain:col-span-full")}>
               <OperationStatus operation={operation} />
             </div>
-            <aside className={sideClass}>
+            <aside className={cn(sideClass, "@max-[40rem]/opmain:hidden")}>
               <div className={inspectorClass}>
                 <Section title="工序">
                   <FieldList

@@ -1,10 +1,13 @@
-import { EyeOff, Star } from "lucide-react";
+import { ArrowRight, EyeOff, FileSpreadsheet, Image, ListOrdered, Star } from "lucide-react";
 import { useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Toggle } from "@/components/ui/toggle";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { Comment } from "../model/Comment";
 import type { Page } from "../model/Page";
 import type { Project } from "../model/Project";
@@ -21,25 +24,19 @@ import {
   type StateKind,
 } from "../lib/labels";
 import { navigate, routeHref } from "../lib/route";
+import type { FolderView } from "../shell/useFolder";
 import { CommentCount, openCount } from "./operation/CommentSection";
+import { SourceWorkbench } from "./SourceWorkbench";
 
-/** 只列出少量工序时直接给出工序号，多了只计数。 */
-const LIST_CODES_UP_TO = 4;
-
-/** 每种状态的色对：进度条、图标与工序号、按下的统计、表格里的摘要。 */
-const stateTones: Record<StateKind, { bar: string; text: string; pressed: string; detail: string }> = {
-  generating: { bar: "bg-primary", text: "text-primary", pressed: "data-[state=on]:bg-primary-soft", detail: "text-primary" },
-  failed: { bar: "bg-destructive", text: "text-destructive", pressed: "data-[state=on]:bg-destructive-soft", detail: "text-destructive" },
-  conflict: { bar: "bg-conflict", text: "text-conflict", pressed: "data-[state=on]:bg-conflict-soft", detail: "text-conflict" },
-  needsConfirmation: { bar: "bg-warning", text: "text-warning", pressed: "data-[state=on]:bg-warning-soft", detail: "text-warning" },
-  readyForReview: { bar: "bg-review", text: "text-review", pressed: "data-[state=on]:bg-review-soft", detail: "text-muted-foreground" },
-  signed: { bar: "bg-success", text: "text-success", pressed: "data-[state=on]:bg-success-soft", detail: "text-muted-foreground" },
-  draft: { bar: "bg-muted-foreground/50", text: "text-muted-foreground", pressed: "data-[state=on]:bg-muted", detail: "text-muted-foreground" },
+const stateTones: Record<StateKind, string> = {
+  generating: "text-primary",
+  failed: "text-destructive",
+  conflict: "text-conflict",
+  needsConfirmation: "text-warning",
+  readyForReview: "text-review",
+  signed: "text-success",
+  draft: "text-muted-foreground",
 };
-
-const statClass = "h-auto w-full flex-col items-stretch gap-0.5 border border-transparent px-2.5 py-2 text-left font-normal disabled:opacity-100 data-[state=on]:border-input";
-const statLabelClass = "flex items-center gap-1.5 text-muted-foreground";
-const statCountClass = "text-base font-semibold text-foreground";
 
 function StateOverview({
   project,
@@ -50,68 +47,33 @@ function StateOverview({
   filter: StateKind | null;
   onFilter: (kind: StateKind | null) => void;
 }) {
+  const counts = new Map<StateKind, number>();
+  for (const { state } of project.route) counts.set(state.kind, (counts.get(state.kind) ?? 0) + 1);
   const groups = stateOrder.map((kind) => ({
     kind,
-    operations: project.route.filter((operation) => operation.state.kind === kind),
-  }));
-  const total = project.route.length;
+    count: counts.get(kind) ?? 0,
+  })).filter((group) => group.count > 0);
   return (
-    <section className="rounded-lg border bg-card p-4" aria-label="工序状态">
-      <div className="flex h-2.5 gap-0.5 overflow-hidden rounded-full">
-        {groups
-          .filter((group) => group.operations.length > 0)
-          .map((group) => (
-            <span
-              key={group.kind}
-              className={cn("min-w-1.5", stateTones[group.kind].bar)}
-              style={{ flexGrow: group.operations.length }}
-              title={`${stateLabels[group.kind]} ${group.operations.length}`}
-            />
-          ))}
-      </div>
-      <div className="mt-3.5 grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-1.5">
-        <Toggle className={cn(statClass, "data-[state=on]:bg-muted")} pressed={filter === null} onPressedChange={() => onFilter(null)}>
-          <span className={statLabelClass}>全部</span>
-          <span className={statCountClass}>{total}</span>
-        </Toggle>
-        {groups.map(({ kind, operations }) => {
-          const Icon = stateIcons[kind];
-          const tone = stateTones[kind];
-          return (
-            <div key={kind} className="grid content-start gap-1.5 data-empty:opacity-45 @max-[560px]/canvas:data-empty:hidden" data-empty={operations.length === 0 || undefined}>
-              <Toggle
-                className={cn(statClass, tone.pressed)}
-                pressed={filter === kind}
-                disabled={operations.length === 0}
-                onPressedChange={() => onFilter(filter === kind ? null : kind)}
-              >
-                <span className={statLabelClass}>
-                  <Icon className={cn("size-3.5", tone.text)} />
-                  {stateLabels[kind]}
-                </span>
-                <span className={statCountClass}>{operations.length}</span>
-              </Toggle>
-              {operations.length > 0 && operations.length <= LIST_CODES_UP_TO && (
-                <span className="flex flex-wrap gap-x-2 gap-y-1 px-2.5 font-mono text-xs">
-                  {operations.map((operation) => (
-                    <a key={operation.id} className={cn("hover:underline", tone.text)} href={routeHref({ page: "operation", operationId: operation.id })}>
-                      {operation.code}
-                    </a>
-                  ))}
-                </span>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </section>
+    <ToggleGroup type="single" aria-label="按工序状态筛选" size="sm" spacing={1}
+      value={filter ?? "all"} onValueChange={(value) => onFilter(value && value !== "all" ? value as StateKind : null)}
+      className="w-full flex-wrap justify-start px-2 py-1.5">
+      <ToggleGroupItem value="all">全部 <span className="text-muted-foreground">{project.route.length}</span></ToggleGroupItem>
+      {groups.map(({ kind, count }) => {
+        const Icon = stateIcons[kind];
+        return <ToggleGroupItem key={kind} value={kind}>
+          <Icon className={stateTones[kind]} />{stateLabels[kind]} <span className="text-muted-foreground">{count}</span>
+        </ToggleGroupItem>;
+      })}
+    </ToggleGroup>
   );
 }
 
 function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; assetUrl: (path: string) => string }) {
-  if (views.length === 0) return <p className="text-sm text-muted-foreground">无视图</p>;
+  if (views.length === 0) return <Empty className="border bg-card">
+    <EmptyHeader><EmptyMedia variant="icon"><Image /></EmptyMedia><EmptyTitle>无视图</EmptyTitle></EmptyHeader>
+  </Empty>;
   return (
-    <ul className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-3">
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-3">
       {views.map((view) => {
         const uses = pages.flatMap((page) =>
           page.panels.filter((panel) => panel.viewId === view.id).map((panel) => ({ page, panel })),
@@ -135,7 +97,7 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
               {uses.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {uses.map(({ page, panel }) => (
-                    <a key={panel.id} className="text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId })}>
+                    <a key={panel.id} className="text-primary hover:underline" href={routeHref({ page: "operation", operationId: page.operationId, pageId: page.id })}>
                       {page.sheetName}
                     </a>
                   ))}
@@ -149,40 +111,61 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
   );
 }
 
-export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = [] }: {
+export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = [], sources }: {
   project: Project;
   pages: Page[];
   assetUrl?: (path: string) => string;
   comments?: Comment[];
+  sources?: { folder?: FolderView; archived: boolean; onRelocate: () => void; disabled: boolean };
 }) {
   const [filter, setFilter] = useState<StateKind | null>(null);
   const [tab, setTab] = useState("route");
-  const rows = useMemo(
-    () => (filter ? project.route.filter((operation) => operation.state.kind === filter) : project.route),
-    [project.route, filter],
-  );
-  const pickFilter = (kind: StateKind | null) => {
-    setFilter(kind);
-    setTab("route");
-  };
+  const selectedState = project.route.some(({ state }) => state.kind === filter) ? filter : null;
+  const rows = selectedState ? project.route.filter(({ state }) => state.kind === selectedState) : project.route;
+  const pageIds = useMemo(() => {
+    const result = new Map<string, string[]>();
+    for (const page of pages) {
+      const ids = result.get(page.operationId) ?? [];
+      ids.push(page.id);
+      result.set(page.operationId, ids);
+    }
+    return result;
+  }, [pages]);
+  const activeRoute = project.route.length > 0;
   return (
-    <div className="flex min-h-full flex-col gap-4 bg-canvas px-6 pt-5 pb-8 @max-[560px]/canvas:px-3">
-      <StateOverview project={project} filter={filter} onFilter={pickFilter} />
-      <Tabs value={tab} onValueChange={setTab} className="gap-3">
-        <TabsList>
-          <TabsTrigger value="route">工序 <span className="tabular-nums">{rows.length}</span></TabsTrigger>
+    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-base font-semibold" title={project.name}>{project.name}</h1>
+          {(project.folder || project.model || project.revision) && (
+            <p className="truncate font-mono text-xs text-muted-foreground" title={project.folder}>
+              {[project.model, project.revision, project.folder].filter(Boolean).join(" · ")}
+            </p>
+          )}
+        </div>
+        {activeRoute && <Button asChild size="sm">
+          <a href={routeHref({ page: "operation" })}>进入工序 <ArrowRight data-icon="inline-end" /></a>
+        </Button>}
+      </header>
+      {sources && <SourceWorkbench {...sources} />}
+      <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2">
+        <TabsList variant="line" aria-label="项目内容" className="max-w-full">
+          <TabsTrigger value="route">工艺路线 <span>{project.route.length}</span></TabsTrigger>
           <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
           <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
         </TabsList>
         <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
-          <Table>
+          {activeRoute ? <>
+          <StateOverview project={project} filter={selectedState} onFilter={setFilter} />
+          <Separator />
+          <Table aria-label="工艺路线">
             <TableHeader>
               <TableRow>
                 <TableHead>工序号</TableHead>
                 <TableHead>名称</TableHead>
                 <TableHead className="@max-[720px]/canvas:hidden">类别</TableHead>
-                <TableHead className="w-12 text-center">关键</TableHead>
-                <TableHead className="w-12 text-center">不投料</TableHead>
+                <TableHead className="w-12 text-center @max-[480px]/canvas:hidden">关键</TableHead>
+                <TableHead className="w-12 text-center @max-[480px]/canvas:hidden">不投料</TableHead>
                 <TableHead>状态</TableHead>
               </TableRow>
             </TableHeader>
@@ -195,7 +178,8 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                 >
                   <TableCell>
                     <a
-                      className="font-mono font-semibold text-foreground hover:text-primary"
+                      className="inline-flex rounded-sm font-mono text-xs font-semibold text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                      aria-label={`打开工序 ${operation.code} ${operation.name}`}
                       href={routeHref({ page: "operation", operationId: operation.id })}
                       onClick={(event) => event.stopPropagation()}
                     >
@@ -203,33 +187,38 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                     </a>
                   </TableCell>
                   <TableCell className="max-w-0 w-full whitespace-normal">
-                    <span className="block truncate">{operation.name}</span>
+                    <span className="block truncate" title={operation.name}>{operation.name}</span>
                     {stateSummary(operation.state) && (
-                      <span className={cn("block truncate text-xs", stateTones[operation.state.kind].detail)}>
+                      <span className={cn("block truncate text-xs", stateTones[operation.state.kind])}>
                         {stateSummary(operation.state)}
                       </span>
                     )}
                   </TableCell>
                   <TableCell className="text-muted-foreground @max-[720px]/canvas:hidden">{operationKindLabels[operation.kind]}</TableCell>
-                  <TableCell className="w-12 text-center">
+                  <TableCell className="w-12 text-center @max-[480px]/canvas:hidden">
                     {operation.keyStation && <Star className="inline size-3.5 fill-current text-foreground" aria-label="关键工位" />}
                   </TableCell>
-                  <TableCell className="w-12 text-center">
+                  <TableCell className="w-12 text-center @max-[480px]/canvas:hidden">
                     {operation.noNewMaterial && <span className="inline-block size-1.75 rounded-full bg-foreground/80" aria-label="不投料" />}
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-1.5">
                       <StateBadge state={operation.state} />
-                      <CommentCount count={openCount(comments, pages.filter((page) => page.operationId === operation.id).map((page) => page.id))} />
+                      <CommentCount count={openCount(comments, pageIds.get(operation.id) ?? [])} />
                     </div>
                   </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
+          </> : (
+            <Empty>
+              <EmptyHeader><EmptyMedia variant="icon"><ListOrdered /></EmptyMedia><EmptyTitle>暂无工序</EmptyTitle></EmptyHeader>
+            </Empty>
+          )}
         </TabsContent>
         <TabsContent value="book" className="overflow-hidden rounded-lg border bg-card">
-          <Table>
+          {project.book.length > 0 ? <Table aria-label="工作簿">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-12 text-center">#</TableHead>
@@ -244,7 +233,8 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                   <TableCell className="w-12 text-center text-muted-foreground tabular-nums">{index + 1}</TableCell>
                   <TableCell>
                     {sheet.operationId ? (
-                      <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: sheet.operationId })}>
+                      <a className="hover:text-primary hover:underline" href={routeHref({ page: "operation", operationId: sheet.operationId,
+                        pageId: pages.find((page) => page.sheetName === sheet.sheetName && page.operationId === sheet.operationId)?.id })}>
                         {sheet.sheetName}
                       </a>
                     ) : (
@@ -258,7 +248,11 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
                 </TableRow>
               ))}
             </TableBody>
-          </Table>
+          </Table> : (
+            <Empty>
+              <EmptyHeader><EmptyMedia variant="icon"><FileSpreadsheet /></EmptyMedia><EmptyTitle>暂无工作表</EmptyTitle></EmptyHeader>
+            </Empty>
+          )}
         </TabsContent>
         <TabsContent value="views">
           <ViewList views={project.views} pages={pages} assetUrl={assetUrl} />

@@ -1,9 +1,12 @@
-import { ArrowRight, BadgeCheck, CircleCheck, CircleDashed, ClipboardCheck, Download, FileSpreadsheet, FileX, PenLine } from "lucide-react";
+import { ArrowRight, BadgeCheck, ChevronDown, CircleCheck, CircleDashed, ClipboardCheck, Download, FileSpreadsheet, FileX, PenLine } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Comment } from "../model/Comment";
 import type { FileChange } from "../model/FileChange";
@@ -19,7 +22,7 @@ import { SourceList } from "../components/SourceList";
 import { GateBadge, VerdictBadge } from "../components/VerdictBadge";
 import { fixtureUrl } from "../data/fixtures";
 import { formatBytes, formatDateTime, originLabel, refLabel, signGateReasons, signRoleLabels } from "../lib/labels";
-import { navigate, routeHref } from "../lib/route";
+import { routeHref } from "../lib/route";
 import { ProjectComments } from "./operation/CommentSection";
 import { isDraftFinding } from "./operation/drafts";
 
@@ -33,7 +36,7 @@ const reasonTones: Partial<Record<SignGate, string>> = {
 };
 
 const none = "text-sm text-muted-foreground";
-const signatureRow = "grid grid-cols-[64px_minmax(0,1fr)_auto_auto] items-center gap-3 border-t py-2";
+const signatureRow = "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 border-t py-2 @min-[44rem]/canvas:grid-cols-[64px_minmax(0,1fr)_auto_auto]";
 
 export type SignHandler = (revision: number, role: SignRole) => void;
 
@@ -51,8 +54,9 @@ function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision 
   );
 }
 
-function operationOf(pageId: string, pages: Page[]): string {
-  return pages.find((page) => page.id === pageId)?.operationId ?? pageId;
+function pageHref(pageId: string, pages: Page[]) {
+  const page = pages.find((item) => item.id === pageId);
+  return page && routeHref({ page: "operation", operationId: page.operationId, pageId });
 }
 
 /** 签署按钮旁的原因；未解决的评论写明条数和所在页。 */
@@ -64,12 +68,10 @@ function gateReason(gate: Exclude<SignGate, "ready">, comments: Comment[]): stri
 }
 
 function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
-  const operationId = change.pageId ? operationOf(change.pageId, pages) : null;
-  const pageLink = change.pageId && operationId && (
-    <a className="font-mono text-xs font-semibold text-primary hover:underline" href={routeHref({ page: "operation", operationId })}>
-      {change.pageId}
-    </a>
-  );
+  const href = change.pageId ? pageHref(change.pageId, pages) : undefined;
+  const pageLink = href
+    ? <a className="font-mono text-xs font-semibold text-primary hover:underline" href={href}>{change.pageId}</a>
+    : change.pageId && <code className="text-xs text-muted-foreground">{change.pageId}（页已删除）</code>;
   if (change.kind === "fileOnly") {
     return (
       <li className="grid gap-1.5 border-t py-2.5">
@@ -120,34 +122,35 @@ type DetailProps = {
   onConfirm?: (revision: Revision) => void;
   projectId?: string;
   comments: Comment[];
+  updateActions?: ReactNode;
 };
 
-function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, onSign, onConfirm, projectId, comments }: DetailProps) {
+function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, onSign, onConfirm, projectId, comments, updateActions }: DetailProps) {
   const diff = history.diffs.find((item) => item.to === revision.number);
   const audit = history.audits.find((item) => item.revision === revision.number);
   const signatures = history.signatures.filter((item) => item.revision === revision.number);
   const confirmations = history.confirmations.filter((item) => item.revision === revision.number);
   const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
-  const draftPages = audit?.findings.filter(isDraftFinding).flatMap((finding) => finding.pageId ?? []) ?? [];
+  const draftPages = [...new Set(audit?.findings.filter(isDraftFinding).flatMap((finding) => finding.pageId ?? []) ?? [])];
   return (
     <div className="grid grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] items-start gap-4 @max-[880px]/canvas:grid-cols-1">
-      <Section
-        title={revision.parent === undefined ? "差异" : `差异 修订 ${revision.parent} → ${revision.number}`}
-        count={diff?.changes.length}
-        className="rounded-lg border bg-card p-4"
-      >
-        {revision.parent === undefined ? (
-          <p className={none}>初始修订</p>
-        ) : diff && diff.changes.length > 0 ? (
-          <ul className="grid text-sm">
-            {diff.changes.map((change, index) => (
-              <ChangeItem key={index} change={change} pages={pages} />
-            ))}
-          </ul>
-        ) : (
-          <p className={none}>无差异记录</p>
-        )}
-      </Section>
+      <div className="grid min-w-0 gap-4 *:rounded-lg *:border *:bg-card *:p-4">
+        <Section title="独立复审" aside={audit && <VerdictBadge verdict={audit.verdict} />}>
+          {audit ? <FindingList findings={audit.findings} /> : <p className={none}>未审计</p>}
+        </Section>
+        <Section title={revision.parent === undefined ? "差异" : `差异 R${revision.parent} → R${revision.number}`}
+          count={diff?.changes.length}>
+          {revision.parent === undefined ? (
+            <p className={none}>初始修订</p>
+          ) : diff && diff.changes.length > 0 ? (
+            <ul className="grid text-sm">
+              {diff.changes.map((change, index) => <ChangeItem key={index} change={change} pages={pages} />)}
+            </ul>
+          ) : (
+            <p className={none}>无差异记录</p>
+          )}
+        </Section>
+      </div>
       <div className="grid gap-4 *:rounded-lg *:border *:bg-card *:p-4">
         {(confirmations.length > 0 || gate.gate === "needsConfirmation") && (
           <Section title="确认" count={confirmations.length}>
@@ -172,10 +175,6 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
             )}
           </Section>
         )}
-        <Section title="审计" aside={audit && <VerdictBadge verdict={audit.verdict} />}>
-          {audit ? <FindingList findings={audit.findings} /> : <p className={none}>未审计</p>}
-        </Section>
-        {isLatest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
         <Section title="署名" count={signatures.length} aside={<GateBadge gate={gate.gate} />}>
           {signatures.length === 0 ? (
             <p className={none}>未签署</p>
@@ -204,11 +203,12 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
               {draftPages.length > 0 ? (
                 <>
                   <span className="text-muted-foreground">{draftSignReason}</span>
-                  {draftPages.map((pageId) => (
-                    <Button key={pageId} asChild variant="link" size="sm" className="h-auto px-0">
-                      <a href={routeHref({ page: "operation", operationId: operationOf(pageId, pages) })}>看差异 · {pageId}</a>
-                    </Button>
-                  ))}
+                  {draftPages.map((pageId) => {
+                    const href = pageHref(pageId, pages);
+                    return href && <Button key={pageId} asChild variant="link" size="sm" className="h-auto px-0">
+                      <a href={href}>看差异 · {pages.find((page) => page.id === pageId)?.sheetName ?? pageId}</a>
+                    </Button>;
+                  })}
                 </>
               ) : (
                 gate.gate !== "ready" && (
@@ -217,7 +217,9 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
               )}
             </div>
           )}
+          {updateActions && <div className="flex flex-wrap gap-2 border-t pt-3">{updateActions}</div>}
         </Section>
+        {isLatest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
       </div>
     </div>
   );
@@ -231,48 +233,94 @@ type ReviewPageProps = {
   onConfirm?: (revision: Revision) => void;
   fileUrl?: (revision: Revision) => string;
   actions?: ReactNode;
+  emptyAction?: ReactNode;
+  notice?: ReactNode;
+  updateActions?: ReactNode;
   /** 在线项目提供，用来列出和处理未解决的评论；Demo 为空。 */
   projectId?: string;
   comments?: Comment[];
 };
 
-export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl, actions, projectId, comments = [] }: ReviewPageProps) {
+export function ReviewPage({
+  review, pages, revision, onSign, onConfirm, fileUrl, actions, emptyAction, notice, updateActions, projectId, comments = [],
+}: ReviewPageProps) {
   const { history } = review;
   const latest = history.revisions.reduce<Revision | undefined>(
     (best, item) => (!best || item.number > best.number ? item : best),
     undefined,
   );
-  const current = history.revisions.find((item) => item.number === revision) ?? latest;
+  const current = revision === undefined ? latest : history.revisions.find((item) => item.number === revision);
   const currentGate = current && review.gates.find((item) => item.revision === current.number);
+  const currentAudit = current && history.audits.find((item) => item.revision === current.number);
+  const download = (item: Revision) => fileUrl ? fileUrl(item) : fixtureUrl(item.file.path);
   return (
-    <div className="grid h-full auto-rows-max content-start gap-4 overflow-auto bg-canvas px-6 pt-5 pb-10">
-      {(history.subject || actions) && (
-        <div className="flex items-center justify-between gap-3">
-          <code className="font-mono text-base font-semibold">{history.subject}</code>
-          {actions}
+    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-base font-semibold">工作簿与复审</h1>
+          {history.subject && <p className="truncate font-mono text-xs text-muted-foreground" title={history.subject}>{history.subject}</p>}
         </div>
+        {actions && <div className="flex flex-wrap items-center gap-2" aria-label="工作簿操作">{actions}</div>}
+      </header>
+      {notice}
+      {current && (
+        <Item variant="outline" size="sm" className="bg-card" role="region" aria-label={`当前修订 R${current.number}`}>
+          <ItemMedia variant="icon" className="text-primary"><FileSpreadsheet aria-hidden="true" /></ItemMedia>
+          <ItemContent className="min-w-0">
+            <ItemTitle className="font-mono text-xs">R{current.number} {current.number === latest?.number
+              ? <Badge variant="outline" className="font-sans text-muted-foreground">最新</Badge>
+              : <Badge variant="secondary" className="font-sans">历史修订</Badge>}</ItemTitle>
+            <ItemDescription className="font-mono">{originLabel(current.origin)} · {formatDateTime(current.createdAt)} · {formatBytes(current.file.size)}</ItemDescription>
+          </ItemContent>
+          <ItemActions className="flex-wrap">
+            {currentAudit && <VerdictBadge verdict={currentAudit.verdict} />}
+            <Button asChild size="sm">
+              <a href={download(current)} download={fileUrl ? undefined : fileName(current.file.path)}>
+                <Download data-icon="inline-start" />下载 XLSX
+              </a>
+            </Button>
+          </ItemActions>
+        </Item>
       )}
-      {history.revisions.length === 0 ? (
+      {!current && (
         <Empty className="border bg-card">
           <EmptyHeader>
             <EmptyMedia variant="icon"><FileSpreadsheet /></EmptyMedia>
-            <EmptyTitle>还没有修订</EmptyTitle>
+            <EmptyTitle>{revision === undefined ? "还没有修订" : `找不到修订 R${revision}`}</EmptyTitle>
           </EmptyHeader>
+          {revision !== undefined && latest ? <EmptyContent><Button asChild size="sm" variant="outline">
+            <a href={routeHref({ page: "review", revision: latest.number })}>查看最新修订</a>
+          </Button></EmptyContent> : emptyAction && <EmptyContent>{emptyAction}</EmptyContent>}
         </Empty>
-      ) : (
-        <div className="overflow-hidden rounded-lg border bg-card">
-          <Table>
+      )}
+      {current && currentGate && (
+        <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
+          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm}
+          projectId={projectId} comments={comments} updateActions={updateActions} />
+      )}
+      {!current && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
+      {history.revisions.length > 0 && (
+        <Collapsible className="group/history overflow-hidden rounded-lg border bg-card">
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" className="w-full justify-start rounded-none px-3">
+              修订历史 <span className="text-xs text-muted-foreground">{history.revisions.length}</span>
+              <ChevronDown className="ml-auto group-data-[state=open]/history:rotate-180" data-icon="inline-end" />
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+          <Separator />
+          <Table aria-label="修订历史">
             <TableHeader>
               <TableRow>
                 <TableHead>修订</TableHead>
                 <TableHead>来源</TableHead>
-                <TableHead className="text-right">大小</TableHead>
+                <TableHead className="text-right @max-[640px]/canvas:hidden">大小</TableHead>
                 <TableHead className="@max-[1000px]/canvas:hidden">SHA-256</TableHead>
-                <TableHead>创建</TableHead>
+                <TableHead className="@max-[640px]/canvas:hidden">创建</TableHead>
                 <TableHead className="@max-[820px]/canvas:hidden">上一修订</TableHead>
                 <TableHead>审计</TableHead>
                 <TableHead>签署</TableHead>
-                <TableHead className="text-right">署名</TableHead>
+                <TableHead className="text-right @max-[640px]/canvas:hidden">署名</TableHead>
                 <TableHead className="text-right @max-[640px]/canvas:hidden">文件</TableHead>
               </TableRow>
             </TableHeader>
@@ -287,32 +335,36 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
                   return (
                     <TableRow
                       key={item.number}
-                      className="cursor-pointer aria-selected:bg-primary-soft"
+                      className="aria-selected:bg-primary-soft"
                       aria-selected={selected}
-                      onClick={() => navigate({ page: "review", revision: item.number })}
                     >
-                      <TableCell className="font-semibold">{item.number}</TableCell>
-                      <TableCell className="max-w-56">
+                      <TableCell>
+                        <Button asChild variant="link" size="sm" className="h-auto px-0 font-mono text-xs">
+                          <a href={routeHref({ page: "review", revision: item.number })} aria-current={selected ? "page" : undefined}
+                            aria-label={`查看修订 R${item.number}`}>R{item.number}</a>
+                        </Button>
+                      </TableCell>
+                      <TableCell className="max-w-28 @min-[40rem]/canvas:max-w-56">
                         <span className="block truncate" title={item.origin.kind === "excelReturn" ? item.origin.fileName : undefined}>
                           {originLabel(item.origin)}
                           {item.origin.kind === "excelReturn" && <span className="text-muted-foreground"> · {item.origin.fileName}</span>}
                         </span>
                       </TableCell>
-                      <TableCell className="text-right">{formatBytes(item.file.size)}</TableCell>
+                      <TableCell className="text-right @max-[640px]/canvas:hidden">{formatBytes(item.file.size)}</TableCell>
                       <TableCell className="@max-[1000px]/canvas:hidden">
                         <code className="font-mono text-xs" title={item.file.sha256}>{item.file.sha256.slice(0, 8)}</code>
                       </TableCell>
-                      <TableCell className="whitespace-nowrap">{formatDateTime(item.createdAt)}</TableCell>
+                      <TableCell className="whitespace-nowrap @max-[640px]/canvas:hidden">{formatDateTime(item.createdAt)}</TableCell>
                       <TableCell className="text-muted-foreground @max-[820px]/canvas:hidden">{item.parent ?? "—"}</TableCell>
                       <TableCell>{audit ? <VerdictBadge verdict={audit.verdict} /> : <span className="text-muted-foreground">—</span>}</TableCell>
                       <TableCell>{gate && <GateBadge gate={gate.gate} />}</TableCell>
-                      <TableCell className="text-right">{signed}</TableCell>
+                      <TableCell className="text-right @max-[640px]/canvas:hidden">{signed}</TableCell>
                       <TableCell className="text-right @max-[640px]/canvas:hidden">
                         <Button asChild variant="link" size="sm" className="h-auto px-0">
                           <a
-                            href={fileUrl ? fileUrl(item) : fixtureUrl(item.file.path)}
+                            href={download(item)}
                             download={fileUrl ? undefined : fileName(item.file.path)}
-                            onClick={(event) => event.stopPropagation()}
+                            aria-label={`下载修订 R${item.number} XLSX`}
                           >
                             <Download data-icon="inline-start" />
                             {fileUrl ? "下载 XLSX" : fileName(item.file.path)}
@@ -324,14 +376,9 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
                 })}
             </TableBody>
           </Table>
-        </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
-      {current && currentGate && (
-        <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
-          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm}
-          projectId={projectId} comments={comments} />
-      )}
-      {!current && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
     </div>
   );
 }

@@ -1113,6 +1113,49 @@ async fn mcp_seat_needs_its_token() -> TestResult {
 }
 
 #[tokio::test]
+async fn mcp_skill_catalog_delivers_complete_bundled_guides_to_reviewers() -> TestResult {
+    let chat = chat(ChatMode::Ask, Some(ID))?;
+    let reviewer = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Review {
+            operation_ids: vec!["OP2".into()],
+        }),
+    )?;
+    assert!(reviewer.tool_names().await?.iter().any(|n| n == "skill"));
+    let listed = chat.main.ok("skill", json!({})).await?;
+    let catalog = listed["skills"].as_array().ok_or("缺少技能目录")?;
+    for (name, guide) in [
+        (
+            "bom-allocation",
+            include_str!("../guides/skills/bom-allocation.md"),
+        ),
+        (
+            "cad-illustration",
+            include_str!("../guides/skills/cad-illustration.md"),
+        ),
+        (
+            "sop-writing",
+            include_str!("../guides/skills/sop-writing.md"),
+        ),
+        (
+            "review-rework",
+            include_str!("../guides/skills/review-rework.md"),
+        ),
+    ] {
+        let entry = catalog.iter().find(|e| e["name"] == name).ok_or(name)?;
+        assert!(entry.get("content").is_none(), "目录不内联正文");
+        let loaded = reviewer.ok("skill", json!({"name": name})).await?;
+        assert_eq!(loaded["name"], name);
+        assert_eq!(loaded["summary"], entry["summary"]);
+        assert_eq!(loaded["content"].as_str(), Some(guide), "{name}");
+    }
+    reviewer
+        .blocked("skill", json!({"name": "../main.md"}))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let chat = chat(ChatMode::Dispatch, Some(ID))?;
     let init = chat
