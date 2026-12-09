@@ -11,6 +11,7 @@ type ProjectEntryDialogProps = {
   action: string;
   onSubmit: (event: FormEvent) => void;
   returnFocus?: HTMLElement;
+  onDismissed?: () => void;
   busy: boolean;
   submitDisabled?: boolean;
   wide?: boolean;
@@ -19,7 +20,7 @@ type ProjectEntryDialogProps = {
 };
 
 export function ProjectEntryDialog({
-  open, onOpenChange, title, action, onSubmit, returnFocus, busy, submitDisabled, wide, error, children,
+  open, onOpenChange, title, action, onSubmit, returnFocus, onDismissed, busy, submitDisabled, wide, error, children,
 }: ProjectEntryDialogProps) {
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
@@ -29,6 +30,7 @@ export function ProjectEntryDialog({
           wide && "sm:max-w-lg",
         )}
         onCloseAutoFocus={(event) => {
+          onDismissed?.();
           if (!returnFocus?.isConnected || !returnFocus.getClientRects().length || returnFocus.closest("[inert], [hidden]")) return;
           event.preventDefault();
           returnFocus.focus({ preventScroll: true });
