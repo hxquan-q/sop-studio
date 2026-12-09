@@ -118,12 +118,19 @@ pub(crate) fn sheet_findings(
         finding.actual = Some(DRAFT_LABEL.to_owned());
         out.push(finding);
     }
-    if ingested
-        && has_steps(page)
-        && let Some(at) = field_cell(layout, SheetField::Steps)?
-        && read::cell(sheet, at).trim().is_empty()
-    {
-        out.push(missing(page, "file-steps", STEPS, "工作表没有作业步骤"));
+    if ingested {
+        match field_cell(layout, SheetField::Steps)? {
+            None => out.push(missing(
+                page,
+                "layout-steps",
+                STEPS,
+                "版式没有指认作业步骤格，不能放行",
+            )),
+            Some(at) if has_steps(page) && read::cell(sheet, at).trim().is_empty() => {
+                out.push(missing(page, "file-steps", STEPS, "工作表没有作业步骤"));
+            }
+            Some(_) => {}
+        }
     }
     Ok(out)
 }
