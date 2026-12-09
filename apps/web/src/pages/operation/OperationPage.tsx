@@ -1,7 +1,7 @@
 import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -46,6 +46,7 @@ type OperationPageProps = {
   review: ReviewHistory | null;
   pages: Page[];
   operationId?: string;
+  pageId?: string;
   assetUrl?: (path: string) => string;
   render?: ReturnType<typeof useRenderJob>;
   authoring?: {
@@ -247,7 +248,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
     ?? project.route[0];
 }
 
-export function OperationPage({ project, library, review, pages, operationId, assetUrl, authoring, render, drafts, comments = [],
+export function OperationPage({ project, library, review, pages, operationId, pageId, assetUrl, authoring, render, drafts, comments = [],
   hideList }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
@@ -255,10 +256,8 @@ export function OperationPage({ project, library, review, pages, operationId, as
     return map;
   }, [pages]);
   const operation = shownOperation(project, pages, operationId);
-  const [pageIndex, setPageIndex] = useState(0);
-  useEffect(() => setPageIndex(0), [operation?.id]);
   const operationPages = (operation && pagesByOperation.get(operation.id)) ?? [];
-  const page = operationPages[pageIndex] ?? operationPages[0];
+  const page = pageId ? operationPages.find((item) => item.id === pageId && item.operationId === operationId) : operationPages[0];
   const pageDrafts = usePageDrafts(drafts, page?.id);
   const [compare, setCompare] = useState(false);
 
@@ -271,6 +270,21 @@ export function OperationPage({ project, library, review, pages, operationId, as
           </EmptyMedia>
           <EmptyTitle>没有工序</EmptyTitle>
         </EmptyHeader>
+      </Empty>
+    );
+  }
+  if (pageId && !page) {
+    return (
+      <Empty className="h-full">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <FileText />
+          </EmptyMedia>
+          <EmptyTitle>找不到这张工序页</EmptyTitle>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button onClick={() => navigate({ page: "operation", operationId: operation.id })}>查看工序</Button>
+        </EmptyContent>
       </Empty>
     );
   }
@@ -318,10 +332,10 @@ export function OperationPage({ project, library, review, pages, operationId, as
           {pageDrafts.error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{pageDrafts.error}</span>}
           <span className="flex-1" />
           {operationPages.length > 1 ? (
-            <Tabs value={String(pageIndex)} onValueChange={(value) => setPageIndex(Number(value))}>
+            <Tabs value={page?.id} onValueChange={(value) => navigate({ page: "operation", operationId: operation.id, pageId: value })}>
               <TabsList className="group-data-horizontal/tabs:h-7">
-                {operationPages.map((item, index) => (
-                  <TabsTrigger key={item.id} value={String(index)}>
+                {operationPages.map((item) => (
+                  <TabsTrigger key={item.id} value={item.id}>
                     {item.sheetName}
                     <CommentCount count={openCount(comments, [item.id])} />
                   </TabsTrigger>

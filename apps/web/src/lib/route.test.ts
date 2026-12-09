@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { parseRoute, routeHref, type Route } from "./route";
 
+describe("工序页路由", () => {
+  it("保留旧工序链接，也能准确定位含特殊字符的续页编号", () => {
+    expect(routeHref({ page: "operation", operationId: "op" })).toBe("#/operation/op");
+    expect(parseRoute("#/operation/op")).toEqual({ page: "operation", operationId: "op" });
+    const route: Route = { page: "operation", operationId: "装配/一", pageId: "续页#2/%" };
+    expect(parseRoute(routeHref(route))).toEqual(route);
+  });
+});
+
 describe("版式路由", () => {
   it("带草稿编号时解析成版式页", () => {
     expect(parseRoute("#/layout/d-1")).toEqual({ page: "layout", draftId: "d-1" });

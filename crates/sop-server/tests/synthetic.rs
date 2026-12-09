@@ -1697,6 +1697,48 @@ fn pin_comment(store: &mut Store) -> Result<String, Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn comments_return_whole_threads_in_the_list_and_by_id() -> TestResult {
+    let mut chat = chat(ChatMode::Ask, Some(ID))?;
+    let id = pin_comment(&mut chat.side)?;
+    let actor = Actor::Engineer {
+        name: Some("复核人".into()),
+    };
+    let long = "核对🔧 \"A\"
+"
+    .repeat(2_000);
+    chat.side
+        .reply_comment(ID, &id, &actor, None, &long, vec!["OP2".into()])?;
+    chat.side
+        .reply_comment(ID, &id, &actor, None, "最后的补充", Vec::new())?;
+    let expected = serde_json::to_value(chat.side.resolve_comment(ID, &id, "复核人")?.thread)?;
+
+    let list = chat
+        .main
+        .ok("comments", json!({"state": "resolved", "pageId": "OP2"}))
+        .await?;
+    let head = &list["comments"]["items"][0];
+    assert_eq!(head["id"], id.as_str());
+    assert_eq!(head["thread"], expected);
+
+    let one = chat.main.ok("comments", json!({"commentId": id})).await?;
+    assert_eq!(one["commentId"], id.as_str());
+    assert_eq!(one["state"], "resolved");
+    let entries: Vec<Value> = one["thread"]["items"]
+        .as_array()
+        .ok_or("缺少评论条目")?
+        .iter()
+        .map(|item| item["entry"].clone())
+        .collect();
+    assert_eq!(Value::Array(entries), expected);
+    let rest = chat
+        .main
+        .ok("comments", json!({"commentId": id, "offset": 2}))
+        .await?;
+    assert_eq!(rest["thread"]["items"][0]["entryIndex"], 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn comment_replies_are_held_by_mode_plan_and_scope() -> TestResult {
     let mut ask = chat(ChatMode::Ask, Some(ID))?;
     let id = pin_comment(&mut ask.side)?;

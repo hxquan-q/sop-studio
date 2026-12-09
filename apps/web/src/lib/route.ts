@@ -2,14 +2,14 @@ import { useEffect, useState } from "react";
 
 export type Route =
   | { page: "project" }
-  | { page: "operation"; operationId?: string }
+  | { page: "operation"; operationId?: string; pageId?: string }
   | { page: "review"; revision?: number }
   | { page: "settings" }
   | { page: "layout"; draftId: string };
 
 export function parseRoute(hash: string): Route {
-  const [page, param] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (page === "operation") return { page: "operation", operationId: param || undefined };
+  const [page, param, pageId] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (page === "operation") return { page, operationId: param || undefined, pageId: param ? pageId || undefined : undefined };
   if (page === "settings") return { page: "settings" };
   if (page === "layout" && param) return { page: "layout", draftId: param };
   if (page === "review") {
@@ -23,8 +23,11 @@ export function routeHref(route: Route): string {
   switch (route.page) {
     case "project":
       return "#/project";
-    case "operation":
-      return route.operationId ? `#/operation/${encodeURIComponent(route.operationId)}` : "#/operation";
+    case "operation": {
+      if (!route.operationId) return "#/operation";
+      const operation = `#/operation/${encodeURIComponent(route.operationId)}`;
+      return route.pageId ? `${operation}/${encodeURIComponent(route.pageId)}` : operation;
+    }
     case "review":
       return route.revision === undefined ? "#/review" : `#/review/${route.revision}`;
     case "settings":
