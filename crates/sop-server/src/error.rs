@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use sop_agent::AgentError;
 use sop_store::StoreError;
+use sop_writer::WriteError;
 
 use crate::api::ErrorBody;
 
@@ -39,7 +40,9 @@ impl From<StoreError> for ApiError {
         let status = match &e {
             StoreError::NotFound(_) => StatusCode::NOT_FOUND,
             StoreError::Conflict(_) | StoreError::PageConflict(_) => StatusCode::CONFLICT,
-            StoreError::Invalid(_) | StoreError::Audit(_) => StatusCode::BAD_REQUEST,
+            StoreError::Invalid(_)
+            | StoreError::Audit(_)
+            | StoreError::Write(WriteError::CellTextTooLong { .. }) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, e.to_string())

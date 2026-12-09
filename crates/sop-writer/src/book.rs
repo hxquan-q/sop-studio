@@ -14,6 +14,8 @@ use crate::grid::Grid;
 use crate::package::Package;
 use crate::template::{self, CALLOUT_PREFIX, OutDrawing, OutSheet, PANEL_PREFIX, Template};
 
+const CELL_TEXT_LIMIT: usize = 32_767;
+
 /// 工作簿里的一页及其是否隐藏。
 #[derive(Debug, Clone, Copy)]
 pub struct BookSheetInput<'a> {
@@ -83,7 +85,16 @@ pub fn write_book_with_drafts(
         for &cell in &managed {
             let style = template.sheet.style(cell);
             match values.get(&cell) {
-                Some(Value::Text(t)) if !t.is_empty() => sheet.set_text(cell, style, t),
+                Some(Value::Text(t)) if !t.is_empty() => {
+                    if t.chars().nth(CELL_TEXT_LIMIT).is_some() {
+                        return Err(WriteError::CellTextTooLong {
+                            page_id: page.id.clone(),
+                            cell,
+                            limit: CELL_TEXT_LIMIT,
+                        });
+                    }
+                    sheet.set_text(cell, style, t);
+                }
                 Some(Value::Number(n)) => sheet.set_number(cell, style, *n),
                 _ => sheet.clear(cell, style),
             }

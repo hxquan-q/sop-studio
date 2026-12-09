@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::cellref::CellRef;
+
 /// sop-writer 的统一错误。
 #[derive(Debug, Error)]
 pub enum WriteError {
@@ -25,6 +27,12 @@ pub enum WriteError {
     },
     #[error("页面数据无法写入：{0}")]
     InvalidPage(String),
+    #[error("工序页 {page_id} 的 {cell} 文本超过 Excel 单元格 {limit} 字符上限")]
+    CellTextTooLong {
+        page_id: String,
+        cell: CellRef,
+        limit: usize,
+    },
     #[error("读取图片 {path} 失败：{source}")]
     Media {
         path: String,
