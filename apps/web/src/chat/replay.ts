@@ -10,6 +10,7 @@ import type { PageWrite } from "../model/PageWrite";
 import type { RepeatedCall } from "../model/RepeatedCall";
 import type { SubAgentInfo } from "../model/SubAgentInfo";
 import type { ToolOutcome } from "../model/ToolOutcome";
+import type { Turn } from "../model/Turn";
 import type { TurnOutcome } from "../model/TurnOutcome";
 import type { WorkbookArtifact } from "../model/WorkbookArtifact";
 import type { UserMessage } from "../model/UserMessage";
@@ -319,9 +320,25 @@ export function runningTurnActivity(state: Replay): "accepted" | "toolRequested"
   return pending ? "toolRequested" : "accepted";
 }
 
-export function waitingQuestion(state: Replay): string | undefined {
-  if (!state.running) return undefined;
-  return Object.entries(state.asks).findLast(([, ask]) => ask.turnId === state.running?.id && ask.answer === undefined)?.[0];
+/** 提问可等到正常结束后再答，但不能让后来的轮次、失败或主动停止复活旧提问。 */
+function replyTurn(state: Replay, recordedTurns: readonly Turn[]): TurnView | undefined {
+  const last = state.items.findLast((item) => item.kind === "turn")?.turn;
+  if (!last || (last.outcome && last.outcome.kind !== "completed")) return;
+  const recorded = recordedTurns.find((turn) => turn.id === last.id);
+  if (recorded && recordedTurns.some((turn) => turn.seq > recorded.seq)) return;
+  return last;
+}
+
+export function questionCanBeAnswered(state: Replay, questionId: string, recordedTurns: readonly Turn[]): boolean {
+  const ask = state.asks[questionId];
+  const turn = replyTurn(state, recordedTurns);
+  return Boolean(turn && ask && !ask.answer && ask.turnId === turn.id);
+}
+
+export function waitingQuestion(state: Replay, recordedTurns: readonly Turn[] = []): string | undefined {
+  const turn = replyTurn(state, recordedTurns);
+  if (!turn) return undefined;
+  return Object.entries(state.asks).findLast(([, ask]) => ask.turnId === turn.id && ask.answer === undefined)?.[0];
 }
 
 /** 本轮每页改了几格：同一格改多次只算一格，页按第一次写入的先后。 */

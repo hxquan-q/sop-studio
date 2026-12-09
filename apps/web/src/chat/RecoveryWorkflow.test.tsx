@@ -31,7 +31,11 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
   let disconnect: () => void = () => {};
   let finishStop: (response: Response) => void = () => {};
   let finishCancel: (response: Response) => void = () => {};
+  let finishAnswer: (response: Response) => void = () => {};
   const mock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations/c1/questions/q2/answer" && init?.method === "POST") {
+      return new Promise<Response>((resolve) => { finishAnswer = resolve; });
+    }
     if (url === "/api/conversations/c1/stop" && init?.method === "POST") return new Promise<Response>((resolve) => { finishStop = resolve; });
     if (url === "/api/renders/render-123" && init?.method === "DELETE") return new Promise<Response>((resolve) => { finishCancel = resolve; });
     if (url === "/api/conversations/c1/messages" && init?.method === "POST") return Response.json({ id: "new" });
@@ -78,6 +82,7 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
     disconnect() { act(disconnect); },
     stop(response = Response.json(null)) { finishStop(response); },
     cancel(response = Response.json(null)) { finishCancel(response); },
+    answer(response = Response.json({ id: "next-turn", seq: 2 })) { finishAnswer(response); },
   };
 }
 
@@ -241,6 +246,45 @@ it("出图摘要与各工具行使用同一公开状态，零进度不声称开�
   expect(summary).not.toHaveTextContent("已入队");
   expect(within(trace).getByRole("button", { name: /生成局部图.*出图失败/ })).toBeVisible();
   expect(screen.queryByText("private-job-path")).not.toBeInTheDocument();
+});
+
+const candidateQuestion: EventBody = { kind: "ask", questionId: "q2", prompt: "选择本次出图位置", findings: [],
+  options: [{ label: "左侧合成支架", sources: [] }, { label: "右侧合成支架", sources: [] }] };
+
+it("正常结束后仍可回答确切候选；HTTP 受理到公开回执之间禁止重复提交", async () => {
+  const f = fixture([start, candidateQuestion, completedTurn]);
+  const card = await screen.findByRole("group", { name: "选择本次出图位置" });
+  const submit = within(card).getByRole("button", { name: "回答" });
+  expect(within(card).getByRole("status")).toHaveTextContent("等你回答");
+  fireEvent.click(within(card).getByRole("button", { name: "右侧合成支架" }));
+  expect(f.writes()).toHaveLength(0);
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  const path = "/api/conversations/c1/questions/q2/answer";
+  expect(f.writes(path)).toHaveLength(1);
+  expect(JSON.parse(f.writes(path)[0]![1]!.body as string)).toEqual({ answer: { kind: "choice", index: 1 } });
+  await act(async () => f.answer());
+  expect(within(card).getByRole("status")).toHaveTextContent("答复已受理，等待记录");
+  expect(submit).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(submit);
+  fireEvent.click(within(card).getByRole("button", { name: "先跳过" }));
+  expect(f.writes(path)).toHaveLength(1);
+  f.emit({ kind: "answer", questionId: "q2", answer: { kind: "choice", index: 1 } });
+  expect(await within(card).findByText("已记录答复")).toBeVisible();
+  expect(within(card).queryByRole("button", { name: "回答" })).not.toBeInTheDocument();
+});
+
+it.each([
+  { name: "失败", after: [failed] },
+  { name: "停止", after: [stopped] },
+  { name: "替代", after: [completedTurn, otherTurn("newer", start)] },
+  { name: "答复", after: [completedTurn, { kind: "answer", questionId: "q2", answer: { kind: "choice", index: 0 } } satisfies EventBody] },
+])("$name 后的旧候选不再请求提交", ({ after }) => {
+  const f = fixture([start, candidateQuestion, ...after]);
+  return screen.findByRole("group", { name: "选择本次出图位置" }).then((card) => {
+    expect(within(card).queryByRole("button", { name: "回答" })).not.toBeInTheDocument();
+    expect(f.writes()).toHaveLength(0);
+  });
 });
 
 it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无法证明的进度", async () => {
