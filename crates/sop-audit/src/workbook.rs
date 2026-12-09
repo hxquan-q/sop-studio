@@ -3,7 +3,7 @@
 //! 关系文件按本地名解析，目标路径同时支持相对写法（`../drawings/drawing1.xml`）
 //! 和包内绝对写法（`/xl/worksheets/sheet1.xml`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use crate::cellref::CellRef;
@@ -41,6 +41,7 @@ pub struct Sheet {
     pub cells: BTreeMap<CellRef, String>,
     /// 有 `ht` 的行，单位磅。
     pub row_heights: BTreeMap<u32, f64>,
+    hidden_rows: BTreeSet<u32>,
     /// 登记了宽度的列，相邻同宽的合成一段；写法不同而宽度相同的文件读出来一样。
     pub columns: Vec<ColumnWidth>,
     /// 合并区，按文字排序。
@@ -194,6 +195,7 @@ impl Workbook {
 
         let mut cells = BTreeMap::new();
         let mut row_heights = BTreeMap::new();
+        let mut hidden_rows = BTreeSet::new();
         if let Some(data) = root.child("sheetData") {
             let mut next_row = 1;
             for row in data.children_named("row") {
@@ -202,6 +204,9 @@ impl Workbook {
                     None => next_row,
                 };
                 next_row = r + 1;
+                if matches!(row.attr("hidden"), Some("1" | "true")) {
+                    hidden_rows.insert(r);
+                }
                 if let Some(ht) = row.attr("ht") {
                     row_heights.insert(r, parse_num::<f64>(ht, "行高")?);
                 }
@@ -271,6 +276,7 @@ impl Workbook {
             hidden: entry.hidden,
             cells,
             row_heights,
+            hidden_rows,
             columns,
             merges,
             shapes,
@@ -353,6 +359,12 @@ impl Workbook {
             }
         }
         Ok(out)
+    }
+}
+
+impl Sheet {
+    pub(crate) fn row_hidden(&self, row: u32) -> bool {
+        self.hidden_rows.contains(&row)
     }
 }
 
