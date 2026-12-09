@@ -49,6 +49,12 @@ export function ChatPanel({
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const { open: sidebarOpen, isMobile } = useSidebar();
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
+  // 请求回执以实时选择为准，不能用请求发出那一刻的会话。
+  const activeCid = useRef(cid);
+  const selectCid = useCallback((id: string | undefined) => {
+    activeCid.current = id;
+    setCid(id);
+  }, []);
   const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid).text);
@@ -107,10 +113,10 @@ export function ChatPanel({
     creating.current = undefined;
     sessionRef.current += 1;
     setSession(sessionRef.current);
-    setCid(id);
+    selectCid(id);
     setDraft(readDraft(id).text);
     setActionError("");
-  }, []);
+  }, [selectCid]);
 
   const newChat = useCallback(() => open(undefined), [open]);
 
@@ -144,7 +150,7 @@ export function ChatPanel({
       (c) => {
         if (sessionRef.current === at) {
           adoptDraft(c.id);
-          setCid(c.id);
+          selectCid(c.id);
           setPicked({ ...carried, cid: c.id });
         }
         return c.id;
@@ -307,7 +313,7 @@ export function ChatPanel({
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
                 void deleteConversation(id).then(() => {
-                  if (id === cid) newChat();
+                  if (id === activeCid.current) newChat();
                   setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
                 }).catch((e: unknown) => setActionError(errorText(e)));
               }} />

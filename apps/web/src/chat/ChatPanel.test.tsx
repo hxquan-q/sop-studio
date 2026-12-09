@@ -160,3 +160,86 @@ it("旧轮重试不会清未发送的文字或附件；实际发送该草稿后�
   expect(await screen.findByRole("combobox", { name: "消息" })).toHaveValue("");
   expect(screen.queryByRole("button", { name: `移除 ${attachment.name}` })).not.toBeInTheDocument();
 });
+
+function historyFixture(foreign = false) {
+  const first = { ...conversation, title: "待删会话甲", projectId: "p1" };
+  const second = { ...conversation, id: "c2", title: "正在写的会话乙", projectId: foreign ? "p2" : "p1" };
+  const draft = "不能被旧会话的删除回执打断";
+  localStorage.setItem("sop-studio.conversation", first.id);
+  sessionStorage.setItem("sop-studio.draft:c2", JSON.stringify({ text: draft }));
+  vi.stubGlobal("EventSource", FakeSource);
+
+  let finish!: (status: number) => void;
+  let deleted = false;
+  const reply = new Promise<Response>((resolve) => {
+    finish = (status) => {
+      deleted = status === 204;
+      resolve(deleted ? new Response(null, { status }) : Response.json({ error: "有未处理的待确认草稿" }, { status }));
+    };
+  });
+  const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/conversations") return Response.json(deleted ? [second] : [first, second]);
+    if (url === "/api/conversations/c1" && options?.method === "DELETE") return reply;
+    if (url === "/api/conversations/c1") return Response.json({ conversation: first, turns: [], tasks: [] });
+    if (url === "/api/conversations/c2") return Response.json({ conversation: second, turns: [], tasks: [] });
+    return new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(
+    <TooltipProvider>
+      <SidebarProvider>
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }}
+          projectNames={new Map([["p1", "工艺甲"], ["p2", "工艺乙"]])}
+          canvasOpen={false} onToggleCanvas={() => {}} />
+      </SidebarProvider>
+    </TooltipProvider>,
+  );
+  return { draft, first, second, fetch, finish };
+}
+
+it("删除当前会话接受实际 204 无响应体，移除记录并打开空白对话", async () => {
+  const { first, fetch, finish } = historyFixture();
+  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
+  fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
+  expect(fetch).toHaveBeenCalledWith("/api/conversations/c1", expect.objectContaining({ method: "DELETE" }));
+
+  await act(async () => { finish(204); });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "新对话", level: 1 })).toBeVisible();
+  expect(screen.queryByRole("button", { name: `删除对话 ${first.title}` })).not.toBeInTheDocument();
+  expect(localStorage.getItem("sop-studio.conversation")).toBeNull();
+});
+
+it.each([false, true])("迟到的 204 不会重置后来打开的对话（跨工程：%s）", async (foreign) => {
+  const { draft, first, second, finish } = historyFixture(foreign);
+  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
+  fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
+  if (foreign) expect(screen.getByRole("heading", { name: "工艺乙", level: 3 })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${second.title}`) }));
+  expect(await screen.findByRole("heading", { name: second.title, level: 1 })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue(draft);
+
+  await act(async () => { finish(204); });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: second.title, level: 1 })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue(draft);
+  expect(localStorage.getItem("sop-studio.conversation")).toBe(second.id);
+  fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
+  expect(screen.queryByRole("button", { name: `删除对话 ${first.title}` })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: new RegExp(`^${second.title}`) })).toHaveAttribute("aria-current", "true");
+});
+
+it("409 保留当前对话和记录，并显示具体的待确认原因", async () => {
+  const { first, finish } = historyFixture();
+  expect(await screen.findByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
+  fireEvent.click(await screen.findByRole("button", { name: `删除对话 ${first.title}` }));
+
+  await act(async () => { finish(409); });
+  expect(screen.getByRole("alert")).toHaveTextContent("有未处理的待确认草稿");
+  expect(screen.getByRole("heading", { name: first.title, level: 1 })).toBeVisible();
+  expect(screen.getByRole("button", { name: `删除对话 ${first.title}` })).toBeInTheDocument();
+  expect(localStorage.getItem("sop-studio.conversation")).toBe(first.id);
+});
