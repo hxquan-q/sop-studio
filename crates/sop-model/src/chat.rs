@@ -209,9 +209,12 @@ pub enum EventBody {
     Reply {
         text: String,
     },
-    /// 思考过程的一段，拼接方式同正文。
+    /// 只用于兼容历史归档；不写入新对话或向界面重放其原文。
     Thought {
         text: String,
+    },
+    Activity {
+        stage: ActivityStage,
     },
     ToolCall {
         call_id: String,
@@ -232,6 +235,9 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         workbook: Option<WorkbookArtifact>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        render_job_id: Option<String>,
     },
     /// 长任务的进度，如出图。
     Job {
@@ -346,6 +352,9 @@ pub enum JobState {
     Failed { message: String },
 }
 
+/// 重启丢失了运行状态，但不代表已经落盘的工序图不存在。
+pub const RENDER_RESTART_UNCONFIRMED: &str = "应用重启后无法确认出图结果，请先核对工序页再重试";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -353,6 +362,15 @@ pub struct RepeatedCall {
     /// 被重复的调用标题。
     pub title: String,
     pub count: u32,
+}
+
+/// ACP 公开活动信号，不包含隐含推理、工具参数或提供商原文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ActivityStage {
+    ModelWorking,
+    ToolPermissionDenied,
 }
 
 /// 提问卡的一个选项。

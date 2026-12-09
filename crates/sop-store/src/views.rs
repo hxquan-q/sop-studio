@@ -259,10 +259,12 @@ impl Store {
     fn draft_conversation(&self, id: &str, draft: &RenderDraft) -> Result<String> {
         required(&draft.rationale, "出图用途")?;
         let turn = self.turn(&draft.turn_id)?;
-        if matches!(
-            turn.outcome,
-            Some(TurnOutcome::Stopped | TurnOutcome::Failed { .. })
-        ) {
+        if self.turn_stop_requested(&draft.turn_id)?
+            || matches!(
+                turn.outcome,
+                Some(TurnOutcome::Stopped | TurnOutcome::Failed { .. })
+            )
+        {
             return Err(StoreError::Conflict(format!(
                 "第 {} 轮已停止或失败，这张图不再挂到页上",
                 turn.seq

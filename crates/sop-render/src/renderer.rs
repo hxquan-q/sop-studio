@@ -3,7 +3,7 @@
 pub(crate) mod viewer;
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -57,8 +57,6 @@ const DIRECTIONS: [[f64; 2]; 8] = [
     [-1.0, 1.0],
     [-1.0, -1.0],
 ];
-
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// 剖切面上的命中点允许的误差，单位毫米。
 const CUT_TOLERANCE: f64 = 1e-6;
@@ -576,10 +574,11 @@ impl Renderer {
     }
 
     fn screenshot(&mut self, orbit: Orbit, size: [u32; 2]) -> Result<Vec<u8>, RenderError> {
-        self.shots += 1;
-        let path = self
-            .work_dir
-            .join(format!("render-{}-{}.png", std::process::id(), self.shots));
+        // 中断的会话可能已写文件但未回复；重开也不能用回同一个输出路径。
+        let scratch = tempfile::Builder::new()
+            .prefix("shot-")
+            .tempdir_in(&self.work_dir)?;
+        let path = scratch.path().join("view.png");
         let path_text = path
             .to_str()
             .ok_or_else(|| RenderError::Invalid("工作目录含有无法识别的字符".to_owned()))?;
@@ -595,11 +594,14 @@ impl Renderer {
             }),
             STEP_TIMEOUT,
         )?;
-        let png = fs::read(&path)?;
-        fs::remove_file(&path)?;
-        if !png.starts_with(&PNG_SIGNATURE) {
-            return Err(RenderError::Protocol("截图不是 PNG 图片".to_owned()));
-        }
+        let png = match fs::read(&path) {
+            Ok(png) => png,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(RenderError::Protocol("SolidCraft 未写出本次截图".into()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        crate::png::complete(&png).ok_or_else(|| RenderError::Protocol("截图 PNG 不完整或损坏".into()))?;
         Ok(png)
     }
 
@@ -2072,7 +2074,7 @@ mod tests {
             ids(&shot(png(true)?, 1000.0)),
             ["render:Panel_T_0:focus-share"]
         );
-        let mut broken = PNG_SIGNATURE.to_vec();
+        let mut broken = b"\x89PNG\r\n\x1a\n".to_vec();
         broken.extend_from_slice(b"not a png");
         assert_eq!(ids(&shot(broken, 2.0)), ["render:Panel_T_0:blank"]);
         Ok(())

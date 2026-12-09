@@ -125,6 +125,10 @@ enum Input {
     JobStarted {
         turn_id: String,
     },
+    JobProgress {
+        turn_id: String,
+        event: Box<EventBody>,
+    },
     /// `note` 为空时作业没排上，只撤掉等待。
     JobDone {
         turn_id: String,
@@ -257,6 +261,19 @@ pub(crate) struct JobWatch {
 }
 
 impl JobWatch {
+    pub(crate) fn progress(&self, job_id: &str, done: u32, total: u32, state: sop_model::JobState) {
+        let _ = self.tx.send(Input::JobProgress {
+            turn_id: self.turn_id.clone(),
+            event: Box::new(EventBody::Job {
+                job_id: job_id.into(),
+                title: "工序出图".into(),
+                done,
+                total,
+                state,
+            }),
+        });
+    }
+
     /// `note` 是交给主 Agent 的一行结果。
     pub(crate) fn finish(mut self, note: String) {
         self.note = Some(note);
@@ -516,6 +533,9 @@ impl Driver {
                     turn.jobs += 1;
                 }
             }
+            Input::JobProgress { turn_id, event } => {
+                self.record(Some(&turn_id), Actor::Studio, *event).await;
+            }
             Input::JobDone { turn_id, note } => {
                 if let Some(turn) = self.turn_mut(&turn_id) {
                     turn.jobs = turn.jobs.saturating_sub(1);
@@ -726,27 +746,31 @@ impl Driver {
             let _ = reply.send(Err(conflict("没有进行中的一轮")));
             return;
         };
-        let _ = reply.send(Ok(()));
         if turn.stopping.is_some() {
+            let _ = reply.send(Ok(()));
             return;
         }
         let id = turn.id.clone();
+        let stop_id = id.clone();
+        let jobs = Arc::clone(&self.state.renders);
+        if let Err(error) = with_store(&self.state, move |store| {
+            store.request_turn_stop(&stop_id)?;
+            crate::renders::cancel_for_turn(&jobs, &stop_id);
+            Ok(())
+        })
+        .await
+        {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        self.state.close_seat(&self.cid, MAIN);
+        let _ = reply.send(Ok(()));
         let subs = std::mem::take(&mut turn.subs);
         turn.followups.clear();
         turn.notices.clear();
         let prompting = turn.prompting.is_some();
         if prompting {
             turn.stopping = Some(Instant::now() + STOP_GRACE);
-        }
-        // 等主 Agent 停下的这段时间里，本轮还没出完的图也不再挂到页上。
-        let (jobs, stop_id) = (Arc::clone(&self.state.renders), id.clone());
-        let cancelled = with_store(&self.state, move |_| {
-            crate::renders::cancel_for_turn(&jobs, &stop_id);
-            Ok(())
-        })
-        .await;
-        if let Err(e) = cancelled {
-            eprintln!("对话 {} 第 {id} 轮的出图未能取消：{}", self.cid, e.message);
         }
         for sub in subs.into_values() {
             self.end_sub(&id, sub, engineer(), SubAgentState::Stopped)
@@ -755,6 +779,7 @@ impl Driver {
         if prompting {
             self.cancel_segment();
         } else {
+            self.close_main().await;
             self.finish(TurnOutcome::Stopped).await;
         }
     }
@@ -850,6 +875,7 @@ impl Driver {
             }
         }
         if turn.stopping.is_some() {
+            self.close_main().await;
             self.finish(TurnOutcome::Stopped).await;
             return;
         }
@@ -1083,12 +1109,22 @@ impl Driver {
                 return;
             }
             AgentUpdate::Title { title, .. } => {
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.stopping.is_some())
+                {
+                    return;
+                }
                 self.retitle(title).await;
                 return;
             }
             other => other,
         };
         let Some(turn) = &mut self.turn else { return };
+        if turn.stopping.is_some() {
+            return;
+        }
         turn.active_at = Instant::now();
         match update {
             AgentUpdate::Event { body, .. } => {
@@ -1113,7 +1149,7 @@ impl Driver {
                 {
                     let idle_secs = turn.repeat.idle_secs();
                     let repeat = RepeatedCall {
-                        title: mcp::title(&tool, &input),
+                        title: mcp::title(&tool).into(),
                         count,
                     };
                     self.stall(idle_secs, Some(repeat)).await;
@@ -1276,10 +1312,8 @@ impl Driver {
                 }
                 let count = sub.repeat.note(format!("{tool} {input}"));
                 if count >= REPEAT_LIMIT {
-                    let message = format!(
-                        "连续 {count} 次「{}」，没有进展，已停下",
-                        mcp::title(&tool, &input)
-                    );
+                    let message =
+                        format!("连续 {count} 次「{}」，没有进展，已停下", mcp::title(&tool));
                     self.fail_sub(agent_id, message).await;
                     self.advance().await;
                 }

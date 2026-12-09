@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -15,9 +16,12 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
-use sop_model::{ChatEvent, ChatMode, DRAFT_LABEL, EventBody, ModelRef, ToolOutcome, UserMessage};
-use sop_server::{AppState, SeatRole, TOKEN_HEADER};
+use sop_model::{
+    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, JobState, ModelRef, ToolOutcome, UserMessage,
+};
+use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{SourceFile, Store};
 use sop_writer::{
     BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
@@ -135,6 +139,11 @@ fn solidcraft_stdio_peer() -> Result {
                 }
             }
             (Some("tools/call"), Some("screenshot")) => {
+                let path = args["path"].as_str().ok_or("screenshot path")?;
+                if trace_path.with_extension("partial").exists() {
+                    fs::write(path, STANDARD.decode(PNG)?)?;
+                    return Ok(());
+                }
                 if trace_path.with_extension("reject").exists() {
                     writeln!(
                         out,
@@ -156,10 +165,18 @@ fn solidcraft_stdio_peer() -> Result {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                fs::write(
-                    args["path"].as_str().ok_or("screenshot path")?,
-                    STANDARD.decode(PNG)?,
-                )?;
+                if !trace_path.with_extension("empty").exists() {
+                    let mut png = STANDARD.decode(PNG)?;
+                    let damage = trace_path.with_extension("damage");
+                    if damage.is_file() {
+                        match fs::read_to_string(damage)?.as_str() {
+                            "truncated" => png.truncate(png.len() - 6),
+                            "crc" => png[42] ^= 1,
+                            other => return Err(format!("unknown damage: {other}").into()),
+                        }
+                    }
+                    fs::write(path, png)?;
+                }
                 json!({})
             }
             other => return Err(format!("unexpected RPC: {other:?}").into()),
@@ -252,7 +269,13 @@ impl Studio {
 
     fn open(dir: TempDir, exe: PathBuf, conversation: Option<String>) -> Result<Self> {
         let data = dir.path().join("studio");
-        let state = AppState::new(Store::open(&data)?, None, Some(exe.clone()))?;
+        let state = AppState::new(Store::open(&data)?, None, Some(exe.clone()))?.with_chat(
+            ChatConfig::new(
+                Arc::new(FakeLauncher::default()),
+                dir.path().join("chat"),
+                "http://127.0.0.1:1".into(),
+            ),
+        )?;
         let mut side = Store::open(&data)?;
         let model = ModelRef {
             provider_id: "test".into(),
@@ -397,6 +420,35 @@ impl Studio {
                     return Result::Ok(job);
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?
+    }
+
+    async fn job_events(&self, id: &str) -> Result<Vec<(u32, u32, JobState)>> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let events: Vec<_> = self
+                    .events()?
+                    .into_iter()
+                    .filter_map(|event| match event.body {
+                        EventBody::Job {
+                            job_id,
+                            done,
+                            total,
+                            state,
+                            ..
+                        } if job_id == id => Some((done, total, state)),
+                        _ => None,
+                    })
+                    .collect();
+                if events
+                    .last()
+                    .is_some_and(|(_, _, state)| *state != JobState::Running)
+                {
+                    return Result::Ok(events);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?
@@ -573,6 +625,173 @@ async fn rejected_render_reports_a_safe_action_in_rest_and_mcp() -> Result {
     assert_eq!(
         studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
         json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_cannot_publish_a_png_from_a_disconnected_renderer() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let args = order(TARGET, &["2/6"]);
+    let first_page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let shot_path = || -> Result<PathBuf> {
+        let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+        for line in trace.lines().rev() {
+            let call: Value = serde_json::from_str(line)?;
+            if call["params"]["name"] == "screenshot" {
+                let path = call["params"]["arguments"]["path"].as_str().ok_or("path")?;
+                return Ok(PathBuf::from(path));
+            }
+        }
+        Err("missing screenshot call".into())
+    };
+    let interrupted = studio.dir.path().join("rpc.partial");
+    fs::write(&interrupted, b"")?;
+    let first = studio.tool("render", args.clone(), true).await?;
+    assert_eq!(
+        studio.finish(&first["jobId"], 10).await?["state"]["code"],
+        "engineUnavailable"
+    );
+    let interrupted_output = shot_path()?;
+    fs::remove_file(interrupted)?;
+
+    // 新会话确认了截图调用，但尚未写新图片；绝不能借用上次留下的文件。
+    let missing = studio.dir.path().join("rpc.empty");
+    fs::write(&missing, b"")?;
+    let mut retry = args.clone();
+    retry["order"]["direction"] = json!("right");
+    let second = studio.tool("render", retry.clone(), true).await?;
+    assert_ne!(first["jobId"], second["jobId"]);
+    let outcome = studio.finish(&second["jobId"], 10).await?;
+    assert_eq!(outcome["state"]["kind"], "failed", "{outcome}");
+    assert_eq!(outcome["state"]["code"], "engineRejected", "{outcome}");
+    let missing_output = shot_path()?;
+    assert_ne!(interrupted_output, missing_output);
+    assert!(!interrupted_output.exists());
+    assert!(!missing_output.exists());
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?,
+        first_page
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let uri = format!("/api/renders/{}", second["jobId"].as_str().ok_or("job ID")?);
+    let (status, bytes) = studio.request(Method::GET, &uri, None, false).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, outcome);
+
+    fs::remove_file(missing)?;
+    let fresh = studio.tool("render", retry, true).await?;
+    assert_ne!(fresh["jobId"], second["jobId"]);
+    assert_eq!(
+        studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let fresh_output = shot_path()?;
+    assert_ne!(missing_output, fresh_output);
+    assert!(!fresh_output.exists());
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    assert_eq!(page["panels"][0]["id"], PANEL);
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+    let workbook = studio.download(&generated["revision"]).await?;
+    assert_workbook(
+        &workbook,
+        &STANDARD.decode(PNG)?,
+        &page["panels"][0]["rect"],
+        true,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_cad_screenshot_cannot_be_published_or_embedded() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let args = order(TARGET, &["2/6"]);
+    let page = format!("pages/{TARGET}");
+    let before = studio.api(&page, None).await?;
+    let damage = studio.dir.path().join("rpc.damage");
+    for kind in ["truncated", "crc"] {
+        fs::write(&damage, kind)?;
+        let queued = studio.tool("render", args.clone(), true).await?;
+        let outcome = studio.finish(&queued["jobId"], 10).await?;
+        if kind == "truncated" && outcome["state"]["kind"] == "done" {
+            let bad = STANDARD.decode(PNG)?;
+            let generated = studio.tool("generate", json!({}), true).await?;
+            let xlsx = studio.download(&generated["revision"]).await?;
+            let rect = &studio.api(&page, None).await?["panels"][0]["rect"];
+            // 基线应能复现真正写入了坏 PNG，而不只是作业标签错误。
+            assert_workbook(&xlsx, &bad[..bad.len() - 6], rect, true)?;
+        }
+        assert_eq!(
+            outcome["state"]["code"], "engineRejected",
+            "{kind}: {outcome}"
+        );
+        assert_eq!(studio.api(&page, None).await?, before);
+        assert_eq!(
+            studio.api(&format!("{page}/drafts"), None).await?,
+            json!([])
+        );
+    }
+    fs::remove_file(damage)?;
+    let queued = studio.tool("render", args, true).await?;
+    assert_eq!(
+        studio.finish(&queued["jobId"], 10).await?["state"]["kind"],
+        "done"
+    );
+    let generated = studio.tool("generate", json!({}), true).await?;
+    let workbook = studio.download(&generated["revision"]).await?;
+    let rect = &studio.api(&page, None).await?["panels"][0]["rect"];
+    assert_workbook(&workbook, &STANDARD.decode(PNG)?, rect, true)?;
+    assert_eq!(generated["gate"], "draft");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+    let queued = studio
+        .tool("render", order(TARGET, &["2/6"]), true)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !studio.dir.path().join("rpc.entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let id = queued["jobId"].as_str().ok_or("job id")?;
+    let (status, _) = studio
+        .request(Method::DELETE, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    fs::remove_file(hold)?;
+    assert_eq!(
+        studio.job_events(id).await?,
+        [(0, 1, JobState::Running), (0, 1, JobState::Cancelled)]
+    );
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}"), None).await?["panels"],
+        json!([])
+    );
+    let studio = studio.reopen()?;
+    let fresh = studio
+        .tool("render", order(TARGET, &["2/6"]), true)
+        .await?;
+    assert_ne!(fresh["jobId"], id);
+    let (status, _) = studio
+        .request(Method::DELETE, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
+        "done"
     );
     Ok(())
 }
@@ -781,6 +1000,200 @@ async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -
     Ok(())
 }
 
+#[tokio::test]
+async fn stopping_live_turn_unblocks_export_before_its_worker_returns() -> Result {
+    check_stop_boundary(Studio::new(None)?, false).await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn stopping_live_turn_cancels_a_native_solidcraft_job() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_stop_boundary(Studio::new(Some((&exe, &step)))?, true).await
+}
+
+async fn check_stop_boundary(studio: Studio, native: bool) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let Studio { app, exe, dir, .. } = studio;
+    drop(app);
+
+    let data = dir.path().join("studio");
+    let root = dir.path().join("live-chat");
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join("chat-settings.json"),
+        serde_json::to_vec(&json!({
+            "providers":[{"id":"local","name":"合成测试","baseUrl":"http://127.0.0.1:1","apiKey":"fixture",
+                "models":[{"id":"m","contextWindow":128000,"maxOutputTokens":8192,"vision":false}]}],
+            "subAgents":0
+        }))?,
+    )?;
+    let state =
+        AppState::new(Store::open(&data)?, None, Some(exe.clone()))?.with_chat(ChatConfig::new(
+            Arc::new(FakeLauncher::default()),
+            root,
+            "http://127.0.0.1:1".into(),
+        ))?;
+    let side = Store::open(&data)?;
+    let model = ModelRef {
+        provider_id: "local".into(),
+        model: "m".into(),
+    };
+    let cid = side
+        .create_conversation("停止出图", Some(PROJECT), ChatMode::Dispatch, model.clone())?
+        .id;
+    let hold = dir.path().join("rpc.hold");
+    if !native {
+        fs::write(&hold, b"")?;
+    }
+    let send = |message: String| UserMessage {
+        text: message,
+        mentions: vec![],
+        focus: None,
+        attachments: vec![],
+    };
+    let turn = state
+        .send_message(
+            &cid,
+            send("!say 开始\n!hang".into()),
+            ChatMode::Dispatch,
+            model.clone(),
+            false,
+        )
+        .await
+        .map_err(|e| e.message)?;
+    let mut live = Studio {
+        app: state.router(),
+        token: String::new(),
+        conversation: cid.clone(),
+        turn: turn.id.clone(),
+        exe,
+        dir,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if live
+                .events()?
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Reply { text } if text == "开始"))
+            {
+                return Result::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    // 通过实际 MCP 路由提交工作，模型替身负责 ACP 的停止确认。
+    live.token = state.open_seat(&cid, "main", SeatRole::Main)?;
+    let queued = live
+        .tool("render", order(TARGET, &["2/6"]), true)
+        .await?;
+    let id = queued["jobId"].as_str().ok_or("missing job id")?.to_owned();
+    if native {
+        // 进入这个阶段意味着真实 SolidCraft 已完成初始化、打开归档 STEP。
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (code, bytes) = live
+                    .request(Method::GET, &format!("/api/renders/{id}"), None, false)
+                    .await?;
+                assert_eq!(code, StatusCode::OK);
+                let job: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(job["state"]["kind"], "running", "{job}");
+                if job["state"]["stage"] == "生成视图" {
+                    return Result::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !live.dir.path().join("rpc.entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    let blocked = live
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    assert_eq!(blocked.0, StatusCode::CONFLICT);
+    state.stop_turn(&cid).await.map_err(|e| e.message)?;
+    assert!(side.turn_stop_requested(&turn.id)?);
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tasks","arguments":{}}});
+    assert_eq!(
+        live.request(Method::POST, &format!("/mcp/{cid}/main"), Some(&body), true)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (code, bytes) = live
+        .request(Method::GET, &format!("/api/renders/{id}"), None, false)
+        .await?;
+    assert_eq!(code, StatusCode::OK);
+    let cancelled: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(cancelled["state"]["code"], "turnStopped");
+    // 导出不等 SolidCraft 的截图请求返回，也不会带入后来才计算完的新图。
+    let revision = live.api("generate", Some(&json!({}))).await?;
+    let page = live.api(&format!("pages/{TARGET}"), None).await?;
+    let book = BookView::open(&live.download(&revision["number"]).await?)?;
+    assert!(
+        book.sheet(page["sheetName"].as_str().ok_or("missing sheet")?)?
+            .shape(PANEL)
+            .is_none()
+    );
+    if !native {
+        fs::remove_file(hold)?;
+    }
+    assert_eq!(
+        live.job_events(&id).await?,
+        [(0, 1, JobState::Running), (0, 1, JobState::Cancelled)]
+    );
+    assert_eq!(
+        live.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if side.turn(&turn.id)?.outcome == Some(sop_model::TurnOutcome::Stopped) {
+                return Result::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let next = state
+        .send_message(
+            &cid,
+            send("!say 可以继续".into()),
+            ChatMode::Dispatch,
+            model,
+            false,
+        )
+        .await
+        .map_err(|e| e.message)?;
+    assert_ne!(next.id, turn.id);
+    assert_eq!(
+        live.request(Method::POST, &format!("/mcp/{cid}/main"), Some(&body), true)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
 async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: DraftEnd) -> Result {
     studio.recipe(TARGET, 2).await?;
     studio.recipe(OTHER, 0).await?;
@@ -838,6 +1251,15 @@ async fn check_workflow(studio: Studio, paths: &[&str], native: bool, end: Draft
         .await?;
     assert_eq!(job["state"]["kind"], "done", "{job}");
     assert_eq!(job["pageId"], TARGET);
+    let id = queued["jobId"].as_str().ok_or("job id")?;
+    assert_eq!(
+        studio.job_events(id).await?,
+        [(0, 1, JobState::Running), (1, 1, JobState::Completed)]
+    );
+    assert!(studio.events()?.iter().any(|event| matches!(&event.body,
+        EventBody::ToolResult { render_job_id: Some(reported), outcome: ToolOutcome::Ok, output, .. }
+            if reported == id && output.is_empty()
+    )));
     let page = studio.api(&format!("pages/{TARGET}"), None).await?;
     let panel = &page["panels"][0];
     assert_eq!(panel["id"], PANEL);

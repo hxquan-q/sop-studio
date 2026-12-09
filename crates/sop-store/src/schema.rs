@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS turns (
     body TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE TABLE IF NOT EXISTS stopped_work (
+    turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     seq INTEGER NOT NULL,
@@ -98,6 +101,11 @@ CREATE TABLE IF NOT EXISTS events (
     body TEXT NOT NULL,
     PRIMARY KEY (conversation_id, seq)
 );
+CREATE INDEX IF NOT EXISTS events_renders ON events (
+    conversation_id, turn_id, json_extract(body, '$.body.jobId'), seq DESC
+) WHERE turn_id IS NOT NULL
+    AND json_extract(body, '$.body.kind') = 'job'
+    AND json_extract(body, '$.body.jobId') GLOB 'render-*';
 CREATE TABLE IF NOT EXISTS ledger_tasks (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     id TEXT NOT NULL,
