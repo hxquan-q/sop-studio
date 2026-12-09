@@ -511,6 +511,171 @@ async fn export_rejects_a_wrong_restored_cad_picture_without_changing_old_revisi
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和 SolidCraft CLI 0.53.0：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn two_operations_keep_distinct_saved_cad_choices_after_reopening() -> TestResult {
+    let (dir, store) = seeded()?;
+    let root = store.root().to_owned();
+    let observer = Store::open(&root)?;
+    let (folder, solidcraft) = stage_public_cylinders(dir.path())?;
+    fs::write(
+        folder.join("bom.xlsx"),
+        sample::bom_xlsx_rows(
+            &[
+                ["PART-1", "1", "支架", "1", "PC"],
+                ["PART-2", "2", "支架", "1", "PC"],
+            ],
+            Some("cylinder_twice"),
+        )?,
+    )?;
+    let app = router(store, None, Some(solidcraft.clone()))?;
+    let (pid, imported) = open_and_import(&app, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    let project = format!("/api/projects/{pid}");
+    let pages = observer.pages(&pid)?;
+    let p1 = pages
+        .iter()
+        .find(|p| p.header.operation_code == "A01")
+        .ok_or("没有第一道合成工序")?;
+    let p2 = pages
+        .iter()
+        .find(|p| p.header.operation_code == "A02")
+        .ok_or("没有第二道合成工序")?;
+    let report = observer.ingest_record(&pid)?;
+    assert_eq!(report.matches.lines.len(), 2);
+    assert!(
+        report
+            .matches
+            .lines
+            .iter()
+            .all(|line| line.candidates.len() == 2)
+    );
+    let chosen = "2/5";
+    let other = report.matches.lines[0]
+        .candidates
+        .iter()
+        .find(|c| c.occurrence_id != chosen)
+        .ok_or("没有另一个实例")?
+        .occurrence_id
+        .as_str();
+    let pages_with_choices = [
+        (p1, 2, "PART-1", chosen, "front", vec![]),
+        (p2, 3, "PART-2", other, "back", vec![chosen]),
+    ];
+    let view_uri = |p: &Page| format!("{project}/pages/{}/views", p.id);
+    for (p, row, _, occurrence, side, context) in &pages_with_choices {
+        let recipe = json!({
+            "by": "工程师", "basis": "合成工序分料", "kind": "assembly", "hsf": false, "esd": false,
+            "noNewMaterial": false, "steps": ["按工程师选择的位置装配"], "parameters": [],
+            "materials": [{"kind": "bom", "bomRow": row, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "合成分料依据"}}]
+        });
+        let recipe = send(
+            &app,
+            post_json(&format!("{project}/pages/{}/recipe", p.id), &recipe)?,
+        )
+        .await?;
+        assert_eq!(recipe.status, StatusCode::OK, "{}", recipe.json()?);
+        let order = json!({"purpose": "localAssembly", "slot": 0, "side": side, "intent": "看清工程师明确选择的实例", "focus": [{"occurrence": occurrence}], "context": context});
+        let job = wait_for_render(&app, &view_uri(p), &order).await?;
+        assert_eq!(job["state"]["kind"], "done", "{job}");
+    }
+    let snapshot = |p: &Page| observer.page(&pid, &p.id);
+    let before_p2 = snapshot(p2)?;
+    let before_p1 = snapshot(p1)?;
+    assert_eq!(before_p1.panels.len(), 1);
+    assert_eq!(before_p2.panels.len(), 1);
+    assert_ne!(before_p1.panels[0].image, before_p2.panels[0].image);
+    let r1 = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(r1.json()?["number"], 1);
+    let download = || get(&format!("{project}/revisions/1/file"));
+    let archived = send(&app, download()?).await?;
+    assert_eq!(archived.status, StatusCode::OK);
+    assert_eq!(r1.json()?["file"]["sha256"], sha256_hex(&archived.body));
+    let book = sop_writer::BookView::open(&archived.body)?;
+    for (p, _, part_no, ..) in &pages_with_choices {
+        let sheet = book.sheet(&p.sheet_name)?;
+        assert_eq!(sheet.text("A5")?.as_deref(), Some(*part_no));
+        let anchor = sheet
+            .shape(&format!("Panel_{}_0", p.id))
+            .and_then(|shape| shape.from)
+            .ok_or("工作簿缺少工序图位")?;
+        assert_eq!((anchor.col, anchor.row), (0, 5));
+    }
+    drop(app);
+
+    // 新服务与 CAD 会话从磁盘重开；只设置本机通道，不运行 Rebon、替身进程或外部模型。
+    let state = AppState::new(Store::open(&root)?, None, Some(solidcraft))?;
+    let mut read_actor = Store::open(&root)?;
+    let model = ModelRef {
+        provider_id: "local".into(),
+        model: "local-fixture".into(),
+    };
+    let conversation =
+        read_actor.create_conversation("核对原工序图", Some(&pid), ChatMode::Ask, model.clone())?;
+    read_actor.start_turn(
+        &conversation.id,
+        UserMessage {
+            text: "核对两道工序现有图位".into(),
+            mentions: Vec::new(),
+            focus: None,
+            attachments: Vec::new(),
+        },
+        ChatMode::Ask,
+        model,
+    )?;
+    let seat = Seat {
+        app: state.router(),
+        uri: format!("/mcp/{}/main", conversation.id),
+        token: state.open_seat(&conversation.id, "main", SeatRole::Main)?,
+    };
+    let mut first_detail = None;
+    for (p, row, _, occurrence, side, _) in &pages_with_choices {
+        let general = seat.ok("render_targets", json!({"pageId": p.id})).await?;
+        assert_eq!(
+            general["operationId"], p.operation_id,
+            "需要从出图目标回到确切工序：{general}"
+        );
+        assert_eq!(general["materials"]["items"][0]["bomRow"], *row);
+        let detail = seat
+            .ok("render_targets", json!({"pageId": p.id, "slot": 0}))
+            .await?;
+        assert_eq!(detail["slot"]["range"], "A6:D8");
+        assert_eq!(detail["cad"]["side"], *side);
+        let focus = &detail["cad"]["selectors"]["items"][0];
+        assert_eq!(focus["role"], "focus");
+        assert_eq!(focus["occurrence"], *occurrence);
+        assert_eq!(
+            focus["materialEvidence"],
+            json!({"count": 1, "match": {"seq": 1, "bomRow": row, "basis": "exactDrawingCandidate", "contested": true}})
+        );
+        if p.id == p1.id {
+            first_detail = Some(detail);
+        }
+    }
+    assert!(
+        seat.blocked("render_targets", json!({"pageId": p1.id, "slot": 1}))
+            .await?
+            .contains("图位")
+    );
+    let evidence = first_detail.ok_or("没有第一图位的证据")?;
+    let cad = &evidence["cad"];
+    let stored_focus = cad["selectors"]["items"][0]["occurrence"]
+        .as_str()
+        .ok_or("没有原焦点路径")?;
+    let replay = json!({"purpose": cad["purpose"], "slot": 0, "side": cad["side"], "intent": cad["intent"], "focus": [{"occurrence": stored_focus}]});
+    let reopened = state.router();
+    let again = wait_for_render(&reopened, &view_uri(p1), &replay).await?;
+    assert_eq!(again["state"]["kind"], "done", "{again}");
+    assert_eq!(observer.page(&pid, &p2.id)?.panels, before_p2.panels);
+    let replayed = seat
+        .ok("render_targets", json!({"pageId": p1.id, "slot": 0}))
+        .await?;
+    assert_eq!(replayed["cad"]["selectors"], cad["selectors"]);
+    assert_eq!(send(&reopened, download()?).await?.body, archived.body);
+    Ok(())
+}
+
 async fn wait_for_render(app: &Router, url: &str, order: &Value) -> Result<Value, Box<dyn Error>> {
     let queued = send(app, post_json(url, order)?).await?;
     assert_eq!(queued.status, StatusCode::ACCEPTED);
@@ -1655,6 +1820,45 @@ fn field<'a>(page: &'a Value, target: &Value) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|f| f["target"] == *target)
+}
+
+#[tokio::test]
+async fn a_picture_without_a_saved_cad_view_is_not_a_reusable_selection() -> TestResult {
+    let chat = chat(ChatMode::Ask, Some(ID))?;
+    let slot = chat
+        .main
+        .ok("render_targets", json!({"pageId": "OP2", "slot": 0}))
+        .await?;
+    assert_eq!(slot["operationId"], "OP2");
+    assert_eq!(slot["slot"]["image"], "media/a.png");
+    assert!(
+        slot.as_object()
+            .and_then(|value| value.get("cad"))
+            .is_some_and(Value::is_null)
+    );
+    assert_eq!(slot["stepAvailable"], false);
+    assert!(
+        chat.main
+            .blocked(
+                "render_targets",
+                json!({"pageId": "OP2", "slot": 0, "materialSeq": 1})
+            )
+            .await?
+            .contains("不能同填")
+    );
+    let outside = chat.seat(
+        "sub-1",
+        chat.sub(SubAgentScope::Review {
+            operation_ids: vec!["OTHER".into()],
+        }),
+    )?;
+    assert!(
+        outside
+            .blocked("render_targets", json!({"pageId": "OP2", "slot": 0}))
+            .await?
+            .contains("没有领到该工序")
+    );
+    Ok(())
 }
 
 #[tokio::test]

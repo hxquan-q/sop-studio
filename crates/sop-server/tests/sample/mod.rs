@@ -32,6 +32,13 @@ pub fn bom_xlsx() -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 pub fn bom_xlsx_with_drawing(drawing: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
+    bom_xlsx_rows(&[["PART-1", "1", "支架", "2", "PC"]], drawing)
+}
+
+pub fn bom_xlsx_rows(
+    lines: &[[&str; 5]],
+    drawing: Option<&str>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let cell = |r: &str, v: &str| format!(r#"<c r="{r}" t="inlineStr"><is><t>{v}</t></is></c>"#);
     let mut header = vec![
         "SAP新物料编码",
@@ -40,12 +47,10 @@ pub fn bom_xlsx_with_drawing(drawing: Option<&str>) -> Result<Vec<u8>, Box<dyn E
         "数量",
         "单位",
     ];
-    let mut line = vec!["PART-1", "1", "支架", "2", "PC"];
-    if let Some(drawing) = drawing {
+    if drawing.is_some() {
         header.push("图号");
-        line.push(drawing);
     }
-    let row = |n: u32, values: &[&str]| {
+    let row = |n: usize, values: &[&str]| {
         let cells: String = values
             .iter()
             .zip(["B", "C", "D", "E", "F", "G"])
@@ -53,10 +58,18 @@ pub fn bom_xlsx_with_drawing(drawing: Option<&str>) -> Result<Vec<u8>, Box<dyn E
             .collect();
         format!(r#"<row r="{n}">{cells}</row>"#)
     };
+    let rows: String = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let values: Vec<_> = line.iter().copied().chain(drawing).collect();
+            row(index + 2, &values)
+        })
+        .collect();
     let sheet = format!(
         r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}{}</sheetData></worksheet>"#,
         row(1, &header),
-        row(2, &line)
+        rows
     );
     let parts = [
         (
