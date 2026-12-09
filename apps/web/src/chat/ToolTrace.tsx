@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, OctagonX, Pause, PenLine, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, Pause, PenLine, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
 import { useId } from "react";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
@@ -19,6 +19,8 @@ const STATES: Record<ToolState, { label: string; tone: WorkbenchTone; icon: Luci
   failed: { label: "调用失败", tone: "danger", icon: OctagonX },
   unknown: { label: "调用无回执", tone: "neutral", icon: CircleDashed },
 };
+const CAD_SELECTION_LABEL = "需先选件";
+
 const TOOL_ICONS: Record<string, LucideIcon> = {
   bom: FileSpreadsheet, generate: FileSpreadsheet, write_page: PenLine, render: FileImage,
   render_status: FileImage, view_image: FileImage, tasks: ListChecks, start_task: ListChecks, submit_task: ListChecks,
@@ -28,10 +30,15 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
   calls: ToolCall[]; phase: ToolPhase; jobs?: Record<string, JobView>; connected: boolean; anchor?: string;
 }) {
   if (!calls.length) return null;
-  const rows = calls.map((call) => ({ call, state: toolState(call, phase), render: renderEvidence(call, jobs, connected) }));
+  const rows = calls.map((call) => ({
+    call,
+    state: toolState(call, phase),
+    render: renderEvidence(call, jobs, connected),
+    cadChoiceRequired: call.tool === "render" && call.outcome?.kind === "blocked" && call.outcome.code === "cadSelectionRequired",
+  }));
   const counts = new Map<string, number>();
-  for (const { state, render } of rows) {
-    const label = render?.label ?? STATES[state].label;
+  for (const { state, render, cadChoiceRequired } of rows) {
+    const label = cadChoiceRequired ? CAD_SELECTION_LABEL : render?.label ?? STATES[state].label;
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   return (
@@ -41,21 +48,22 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
         {[...counts].map(([label, count]) =>
           <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
       </div>}
-      {rows.map(({ call, state, render }, index) => <Tool key={`${call.callId}:${index}`} call={call} state={state}
-        render={render} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
+      {rows.map(({ call, state, render, cadChoiceRequired }, index) => <Tool key={`${call.callId}:${index}`} call={call} state={state}
+        render={render} cadChoiceRequired={cadChoiceRequired} id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
     </Trace>
   );
 }
 
-function Tool({ call, state, render, id }: {
-  call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>; id?: string;
+function Tool({ call, state, render, cadChoiceRequired, id }: {
+  call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>; cadChoiceRequired: boolean; id?: string;
 }) {
   const { label, tone, icon: StatusIcon } = STATES[state];
-  const Icon = render?.kind === "pending" || render?.kind === "missing" ? Clock3
+  const Icon = cadChoiceRequired ? MessageCircleQuestion : render?.kind === "pending" || render?.kind === "missing" ? Clock3
     : render?.kind === "running" ? LoaderCircle : render?.kind === "failed" ? OctagonX
     : render?.kind === "cancelled" || render?.kind === "unsynced" ? CircleDashed
     : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon;
-  const nextStep = state === "blocked" ? "核对前置条件或工程师审批。"
+  const nextStep = cadChoiceRequired ? "出图焦点尚无有效确认；先核对工程师指认的 STEP 实例。"
+    : state === "blocked" ? "核对前置条件或工程师审批。"
     : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined;
   const important = render?.tone === "danger" || state === "failed";
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
@@ -73,7 +81,7 @@ function Tool({ call, state, render, id }: {
                 {call.title}
               </TraceTitle>
               <TraceDescription className="flex min-w-0 max-w-full">
-                <WorkbenchStatus tone={render?.tone ?? tone}>{render?.label ?? label}</WorkbenchStatus>
+                <WorkbenchStatus tone={render?.tone ?? tone}>{cadChoiceRequired ? CAD_SELECTION_LABEL : render?.label ?? label}</WorkbenchStatus>
               </TraceDescription>
             </span>
             {render && <TraceDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs leading-4 text-muted-foreground">
