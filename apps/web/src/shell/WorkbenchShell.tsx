@@ -4,9 +4,10 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { ChatPanel } from "../chat/ChatPanel";
+import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
 import { useChatSettings, usableModels } from "../chat/useChatSettings";
-import { navigate, routeHref, type Route } from "../lib/route";
+import { navigate, navigateProjectRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
@@ -15,6 +16,7 @@ import { shownOperation } from "../pages/operation/OperationPage";
 import { SettingsPage } from "../pages/settings/SettingsPage";
 import { CanvasFrame, isCanvasRoute, useCanvasNav, type CanvasView } from "./CanvasFrame";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar, type ProjectSwitcherMounted } from "./WorkbenchToolbar";
 import { paneLayout, preferredMode, savedSplit, saveMode, saveSplit, type PaneMode } from "./workbenchLayout";
 
@@ -56,9 +58,9 @@ export function WorkbenchShell({ project, chat, children }: {
   const showAgent = mode !== "canvas";
   const showCanvas = mode !== "agent";
   const group = useGroupRef();
+  const navButton = useRef<HTMLButtonElement>(null);
   const split = useRef(savedSplit(localStorage));
   const initialLayout = useRef(paneLayout(mode, split.current));
-  const canvasRegion = useRef<HTMLElement>(null);
   const chatOrigin = useRef<HTMLAnchorElement | null>(null);
   const pendingEntry = useRef<string | null>(null);
   const pendingReturn = useRef<HTMLAnchorElement | null>(null);
@@ -68,6 +70,7 @@ export function WorkbenchShell({ project, chat, children }: {
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
+  const { canvas, requestReference, requestWorkbook } = useCanvasReference(route, ws?.projectId, showCanvas);
   const currentRevision = route.page === "review"
     ? route.revision ?? chat.revisions?.reduce<number | undefined>((max, entry) => Math.max(max ?? 0, entry.number), undefined)
     : undefined;
@@ -107,7 +110,7 @@ export function WorkbenchShell({ project, chat, children }: {
     if (showCanvas && route.page === "operation" && currentPage && href === pendingEntry.current) {
       pendingEntry.current = null;
       if (document.activeElement === chatOrigin.current || document.activeElement === document.body) {
-        canvasRegion.current?.querySelector<HTMLElement>("#workbench-canvas")?.focus({ preventScroll: true });
+        canvas.current?.querySelector<HTMLElement>("#workbench-canvas")?.focus({ preventScroll: true });
       }
     }
     if (!showCanvas && pendingReturn.current) {
@@ -115,7 +118,7 @@ export function WorkbenchShell({ project, chat, children }: {
       pendingReturn.current = null;
       const active = document.activeElement;
       if (trigger.isConnected && !trigger.closest("[hidden], [inert]") &&
-        (active === document.body || canvasRegion.current?.contains(active))) {
+        (active === document.body || canvas.current?.contains(active))) {
         trigger.focus({ preventScroll: true });
       }
     }
@@ -129,7 +132,7 @@ export function WorkbenchShell({ project, chat, children }: {
   function chooseMode(next: PaneMode) {
     if (next === "agent") {
       pendingEntry.current = null;
-      pendingReturn.current = canvasRegion.current?.contains(document.activeElement) ? chatOrigin.current : null;
+      pendingReturn.current = canvas.current?.contains(document.activeElement) ? chatOrigin.current : null;
       chatOrigin.current = null;
     }
     if (compact) setCompactPane(next === "agent" ? "agent" : "canvas");
@@ -149,9 +152,20 @@ export function WorkbenchShell({ project, chat, children }: {
     }
   }
 
-  function openRoute(target: Route) {
+  function inCurrentProject(id: string) {
+    return ws?.projectId === id && ws.project.id === id && (selectedProjectId() ?? ws.projectId) === id;
+  }
+
+  function openRoute(target: Route, projectId?: string, workbook?: WorkbookLanding, stillCurrent?: () => boolean) {
+    if (projectId !== undefined && !inCurrentProject(projectId)) return;
+    if (workbook) {
+      if (!projectId || target.page !== "review" || target.revision === undefined || !stillCurrent?.() ||
+          !ws?.revisions?.some((item) => item.number === target.revision && item.file.sha256 === workbook.sha256)) return;
+      requestWorkbook(projectId, target.revision, workbook, stillCurrent);
+    }
     if (isCanvasRoute(target)) revealWorkspace();
-    navigate(target);
+    if (projectId !== undefined) navigateProjectRoute(projectId, target);
+    else navigate(target);
   }
 
   function openView(view: CanvasView) {
@@ -170,14 +184,15 @@ export function WorkbenchShell({ project, chat, children }: {
   return (
     <SidebarProvider open={railOpen} onOpenChange={setRailOpen} style={SIDEBAR_STYLE}
       className="h-svh min-h-0 flex-col overflow-hidden bg-background">
-      <WorkbenchToolbar project={activeProject} projects={chat.projects} revisions={chat.revisions}
+      <WorkbenchToolbar navButton={navButton} project={activeProject} projects={chat.projects} revisions={chat.revisions}
         mode={mode} compact={compact} pinned={pinned} setMode={chooseMode} onBack={backToWorkspace}
         onOperation={onOperation} onRevision={onRevision} onSelectProject={(id) => {
           revealWorkspace();
           chat.onSelectProject?.(id);
         }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
       <div className="flex min-h-0 min-w-0 flex-1">
-        <ProjectSidebar project={activeProject} folder={chat.folder} folderStatusUnknown={chat.folderStatusUnknown} onOpenFolder={chat.onOpenFolder}
+        <ProjectSidebar navButton={navButton} project={activeProject} folder={chat.folder} folderStatusUnknown={chat.folderStatusUnknown}
+          onOpenFolder={chat.onOpenFolder}
           onSources={() => openView("project")} sourcesActive={showCanvas && route.page === "project"}
           currentOperation={showCanvas ? shown : undefined} onSelectOperation={onOperation}
           revisions={chat.revisions} currentRevision={showCanvas ? currentRevision : undefined}
@@ -190,14 +205,19 @@ export function WorkbenchShell({ project, chat, children }: {
               <div className="h-full min-w-0" id="agent-pane" hidden={!showAgent}>
                 <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                   currentPage={currentPage} onOpenChangePage={openChangePage}
-                  settings={settings} projectNames={names} visible={showAgent}
-                  onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute} />
+                  settings={settings} projectNames={names} visible={showAgent} settingsActive={route.page === "settings"}
+                  onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
+                  onNavigateReference={(request, current) => {
+                    if (!inCurrentProject(request.projectId)) return;
+                    requestReference(request, current);
+                    openRoute(request.destination, request.projectId);
+                  }} />
               </div>
             </ResizablePanel>
             <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
               className={mode === "split" ? "hover:bg-primary/60 active:bg-primary" : "hidden"} />
             <ResizablePanel id="canvas" minSize={460} collapsible collapsedSize={0}>
-              <section ref={canvasRegion} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
+              <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
                 <CanvasFrame route={route} tabbed={Boolean(activeProject) && !pinned} onView={openView}
                   title={route.page === "settings" ? "模型与设置" : route.page === "layout" ? "版式" : "工作区"}>
                   {route.page === "settings" ? <SettingsPage />

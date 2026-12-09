@@ -1,16 +1,7 @@
-import type { Attachment } from "../model/Attachment";
-import { readDraft, saveDraft } from "./drafts";
-
-export type UploadItem = {
-  id: number;
-  file: File;
-  state: "queued" | "uploading" | "failed";
-  error?: string;
-  retry?: boolean;
-};
+import type { DraftFile } from "./DraftAttachments";
 
 class AttachmentDraft {
-  private snapshot: { items: UploadItem[] } = { items: [] };
+  private snapshot: DraftFile[] = [];
   private readonly listeners = new Set<() => void>();
   private sequence = 0;
   conversationId?: string;
@@ -23,35 +14,16 @@ class AttachmentDraft {
     return () => { this.listeners.delete(onChange); };
   };
 
-  private notify(items = this.snapshot.items) {
-    this.snapshot = { items };
+  nextId = () => ++this.sequence;
+
+  change = (updater: (files: DraftFile[]) => DraftFile[]) => {
+    if (this.discarded) return;
+    this.notify(updater(this.snapshot));
+  };
+
+  private notify(files: DraftFile[]) {
+    this.snapshot = files;
     for (const f of this.listeners) f();
-  }
-
-  enqueue(files: File[]) {
-    const items = files.map((file): UploadItem => ({ id: ++this.sequence, file, state: "queued" }));
-    this.change((list) => [...list, ...items]);
-    return items;
-  }
-
-  change(updater: (items: UploadItem[]) => UploadItem[]) {
-    if (!this.discarded) this.notify(updater(this.snapshot.items));
-  }
-
-  receipts() {
-    return readDraft(this.conversationId).attachments;
-  }
-
-  changeReceipts(update: (files: Attachment[]) => Attachment[]) {
-    if (this.discarded) return;
-    saveDraft(this.conversationId, { attachments: update(this.receipts()) });
-    this.notify();
-  }
-
-  complete(id: number, receipt: Attachment) {
-    if (this.discarded) return;
-    saveDraft(this.conversationId, { attachments: [...this.receipts(), receipt] });
-    this.change((items) => items.filter((item) => item.id !== id));
   }
 
   discard() {
@@ -60,7 +32,7 @@ class AttachmentDraft {
   }
 }
 
-// 不把未完成的本地 File 写入存储；每个已经存在的会话在当前标签页共用自己的上传状态。
+// 本地 File 不写入存储；每个已经存在的会话在当前标签页共用自己的待发文件和上传回执。
 const byConversation = new Map<string, AttachmentDraft>();
 
 export function attachmentDraft(id?: string) {

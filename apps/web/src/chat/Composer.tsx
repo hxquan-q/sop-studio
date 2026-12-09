@@ -1,34 +1,33 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, TriangleAlert, X,
+  ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import {
-  Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
-  AttachmentTitle,
-} from "@/components/ui/attachment";
-import { Badge } from "@/components/ui/badge";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
 import { announceWrites, uploadAttachment } from "../lib/chat";
-import { formatBytes } from "../lib/labels";
 import { navigate, type Route } from "../lib/route";
-import { attachmentDraft, bindAttachmentDraft, type UploadItem } from "./attachmentDraft";
+import type { Attachment as AttachmentFile } from "../model/Attachment";
+import { attachmentDraft, bindAttachmentDraft } from "./attachmentDraft";
 import { readDraft, saveDraft } from "./drafts";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
-import { focusLabel, mentionItems, mentionReferences, modeLabels, type Workspace } from "./labels";
-import { usableModels } from "./useChatSettings";
+import { focusLabel, mentionItems, mentionReferences, modeLabels, referenceKey, type Workspace } from "./labels";
+import { DraftAttachments, type DraftFile, type FileAction } from "./DraftAttachments";
+import { DraftReferences } from "./DraftReferences";
+import { ModelPicker } from "./ModelPicker";
+import { controlPending, type ControlPhase } from "./useControlRequest";
 
 const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
   { mode: "dispatch", icon: Hammer },
@@ -43,12 +42,15 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 };
 
 const WORKBOOK = /\.xlsx$/i;
+const NO_MENTIONS: string[] = [];
+const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity-50";
 
 export function Composer({
-  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, stopping = false, disabled, value, onValue, inputRef,
-  pickRef, ledger, alert, ensureConversation, onSend, onStop, run, onNavigate = navigate,
+  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
+  alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
+  attachmentsDisabled = false, modelUnavailable = false, stillActive = () => true,
 }: {
-  /** 这段输入所属的对话；还没建出来时为空。没发出的引用和附件按它记着。 */
+  /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
   ws?: Workspace;
   /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
@@ -61,8 +63,8 @@ export function Composer({
   onMode: (mode: ChatMode) => void;
   onModel: (model: ModelRef) => void;
   running: boolean;
-  /** 已发出停止，这一轮还没结束：不能再停，也不能发送。 */
-  stopping?: boolean;
+  /** 公开事件确认仍在进行的这一轮；不跨连接或轮次沿用插话意图。 */
+  interruptTarget?: string;
   /** 没有可用的模型服务。 */
   disabled: boolean;
   value: string;
@@ -74,28 +76,74 @@ export function Composer({
   alert?: ReactNode;
   ensureConversation: () => Promise<string>;
   /** 交一条消息，成功后清空输入框。 */
-  onSend: (message: UserMessage, interrupt: boolean) => Promise<boolean>;
+  onSend: (message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) => Promise<boolean>;
   onStop: () => void;
-  run: (action: () => Promise<unknown>) => Promise<boolean>;
+  stopPhase?: ControlPhase;
+  restoreRef?: RefObject<((text: string) => boolean) | null>;
+  attachmentsDisabled?: boolean;
+  /** 当前选择无法投递；文字、文件草稿和模型切换仍可编辑。 */
+  modelUnavailable?: boolean;
+  stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
 }) {
-  const [mentions, setMentions] = useState<string[]>(() => readDraft(draftKey).mentions);
+  const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
+  const [selection, setSelection] = useState<{ projectId?: string; ids: string[] }>(
+    () => ({ projectId: mentionProject, ids: readDraft(draftKey).mentions }));
+  const mentions = mentionProject && selection.projectId === mentionProject ? selection.ids : NO_MENTIONS;
+  function setMentions(ids: string[]) {
+    if (!mentionProject) return;
+    setSelection({ projectId: mentionProject, ids });
+  }
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [files] = useState(() => attachmentDraft(draftKey));
-  const { items: uploads } = useSyncExternalStore(files.subscribe, files.getSnapshot);
-  const attachments = files.receipts();
-  const sendInFlight = useRef(false);
+  // 已有对话的待发文件按对话留在本标签页，换对话再回来仍在。
+  const [draftFiles] = useState(() => attachmentDraft(draftKey));
+  const files = useSyncExternalStore(draftFiles.subscribe, draftFiles.getSnapshot);
+  const setFiles = draftFiles.change;
+  const [fileAction, setFileAction] = useState<{ id: number; action: FileAction }>();
   const [sending, setSending] = useState(false);
+  const [deliveryNotice, setDeliveryNotice] = useState("");
+  const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
-  const [workbooks, setWorkbooks] = useState<File[]>([]);
-  const [recognizing, setRecognizing] = useState(0);
-  const recognizingRef = useRef(0);
-  const [acting, setActing] = useState(false);
+  const fileBusy = useRef(false);
+  const composing = useRef(false);
+  const attachmentsBlocked = useRef(attachmentsDisabled);
+  attachmentsBlocked.current = attachmentsDisabled;
+  const canPick = useRef(false);
+  canPick.current = !disabled && !attachmentsDisabled;
   const dragDepth = useRef(0);
+  const sendingNow = useRef(false);
+  const latestValue = useRef(value);
+  latestValue.current = value;
   const fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true);
-  useEffect(() => {
+  const removedRunningAction = useRef<HTMLButtonElement | null>(null);
+  const onRunningActionRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      // React detaches the ref before removing the node. Read actual focus, not the last focus event.
+      if (document.activeElement === button) removedRunningAction.current = button;
+    };
+  }, []);
+  // 停止已在执行的轮次时，不让刚完成上传的跟进消息自动排队。
+  const stopEpoch = useRef(0);
+  const interruptScope = useRef({ target: interruptTarget, epoch: 0 });
+  useLayoutEffect(() => {
+    const previous = interruptScope.current;
+    if (previous.target !== interruptTarget) {
+      interruptScope.current = { target: interruptTarget, epoch: previous.epoch + 1 };
+    }
+  }, [interruptTarget]);
+  useLayoutEffect(() => {
+    const previous = removedRunningAction.current;
+    removedRunningAction.current = null;
+    if (running || !previous || previous.isConnected || document.activeElement !== document.body || !stillActive()) return;
+    const input = inputRef.current;
+    if (input?.isConnected && !input.closest("[hidden], [inert]") && input.checkVisibility?.({ visibilityProperty: true }) !== false) {
+      input.focus({ preventScroll: true });
+    }
+  });
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
@@ -106,118 +154,182 @@ export function Composer({
 
   useEffect(() => {
     if (!pickRef) return;
-    pickRef.current = () => fileInput.current?.click();
+    pickRef.current = () => { if (canPick.current && !fileBusy.current && !sendingNow.current) fileInput.current?.click(); };
     return () => {
       pickRef.current = null;
     };
   }, [pickRef]);
 
-  const focusKey = focus ? JSON.stringify(focus) : "";
-  const focusOn = focus && dismissed !== focusKey ? focus : undefined;
-  const providers = usableModels(settings);
-  const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
+  const focusKey = focus ? JSON.stringify([mentionProject, focus]) : "";
   const empty = !value.trim();
-  const waitingForFiles = uploads.length > 0 || recognizing > 0 || workbooks.length > 0;
-  const showSend = !stopping && (!running || !empty || sending);
-  const placeholder = disabled ? "添加模型服务后就能派活" : running ? "排在这一步之后，Ctrl+Enter 立即插话" : PLACEHOLDERS[mode];
+  const preparing = Boolean(fileAction);
+  const filesLocked = disabled || attachmentsDisabled || preparing || sending;
+  const unchecked = files.some(({ kind }) => kind === "unchecked");
+  const undecided = files.some(({ kind }) => kind === "finished");
+  const stopping = running && controlPending(stopPhase);
+  useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
+  const attachmentsOnly = empty && files.length > 0;
+  const actionDisabled = (empty && !attachmentsOnly) || sending || disabled || modelUnavailable || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const interruptDisabled = actionDisabled || empty || !interruptTarget;
+  const primaryLabel = attachmentsOnly ? (running ? "排队附件" : "发送附件") : (running ? "排队发送" : "发送");
+  useImperativeHandle(restoreRef, () => (text: string) => {
+    if (value.trim() || mentions.length || files.length || preparing || sendingNow.current || running || disabled) return false;
+    onValue(text);
+    inputRef.current?.focus();
+    return true;
+  }, [value, mentions.length, files.length, preparing, running, disabled, onValue, inputRef]);
+  const placeholder = disabled ? "对话暂不可用" : stopping ? "等待本轮停止，可以先编辑草稿" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
-  const items = mentionItems(ws);
+  const items = mentionItems(mentionProject ? ws : undefined);
   const byValue = new Map(items.map((item) => [item.value, item]));
+  const focusOn = focus && dismissed !== focusKey && byValue.has(referenceKey(focus)) ? focus : undefined;
+  const references = [...new Set(mentions)].flatMap((id) => {
+    const item = byValue.get(id);
+    return item ? [item] : [];
+  });
+
+  const inScope = () => mounted.current && stillActive();
+  const ownsFiles = () => inScope() && !attachmentsBlocked.current;
+  const patchFile = (id: number, patch: Partial<DraftFile>) =>
+    setFiles((previous) => previous.map((entry) => entry.id === id ? { ...entry, ...patch } : entry));
+  function refocus(previous?: Element | null, fromDisabled = false) {
+    if (inScope() && previous instanceof HTMLButtonElement &&
+      (document.activeElement === previous || (fromDisabled && document.activeElement === document.body))) inputRef.current?.focus();
+  }
 
   async function submit(interrupt: boolean) {
-    if (empty || sendInFlight.current || disabled || stopping ||
-      files.discarded || files.getSnapshot().items.length > 0 || recognizingRef.current > 0 || workbooks.length > 0) return;
-    sendInFlight.current = true;
+    if ((interrupt ? interruptDisabled : actionDisabled) || sendingNow.current || fileBusy.current || !inScope()) return;
+    const interruptAt = interruptScope.current;
+    if (interrupt && !interruptAt.target) return;
+    const epoch = stopEpoch.current;
+    let abandoned = false;
+    const allowDelivery = () => {
+      if (!inScope()) return false;
+      if (stopEpoch.current !== epoch) {
+        abandoned = true;
+        if (files.length) setDeliveryNotice("发送已中止。草稿和附件已保留。");
+        return false;
+      }
+      if (interrupt && interruptScope.current.epoch !== interruptAt.epoch) {
+        abandoned = true;
+        setDeliveryNotice("当前轮次或连接已变化，未立即插话。草稿和附件已保留。");
+        return false;
+      }
+      return true;
+    };
+    setDeliveryNotice("");
+    setSubmissionUnconfirmed(false);
+    sendingNow.current = true;
     setSending(true);
-    const sent = await onSend({
-      text: value.trim(),
-      mentions: mentionReferences(mentions),
-      focus: focusOn,
-      attachments: files.receipts(),
-    }, interrupt);
-    // 换了对话这个输入框就卸下了，不能去清新对话的输入。
-    if (!mounted.current) return;
-    sendInFlight.current = false;
-    setSending(false);
-    if (sent) {
-      onValue("");
-      setMentions([]);
-      files.changeReceipts(() => []);
-    }
-  }
-
-  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (mentionOpen || e.nativeEvent.isComposing) return;
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void submit(running && (e.ctrlKey || e.metaKey));
-    } else if (e.key === "Escape" && running) {
-      onStop();
-    }
-  }
-
-  async function upload(entries: UploadItem[], trigger?: HTMLButtonElement) {
-    let cid: string;
+    let active: DraftFile | undefined;
     try {
-      cid = files.conversationId ?? await ensureConversation();
-      bindAttachmentDraft(files, cid);
+      const attachments: AttachmentFile[] = [];
+      if (files.length) {
+        if (!ownsFiles()) return;
+        active = files.find((entry) => !entry.receipt);
+        const cid = active ? await ensureConversation() : undefined;
+        if (cid) bindAttachmentDraft(draftFiles, cid);
+        for (const entry of files) {
+          if (!ownsFiles() || !allowDelivery()) return;
+          if (entry.receipt) {
+            attachments.push(entry.receipt);
+            continue;
+          }
+          active = entry;
+          setFileAction({ id: entry.id, action: "upload" });
+          patchFile(entry.id, { error: undefined });
+          const receipt = await uploadAttachment(cid!, entry.file);
+          if (!ownsFiles()) return;
+          patchFile(entry.id, { receipt });
+          attachments.push(receipt);
+        }
+        active = undefined;
+      }
+      if (!allowDelivery() || (files.length > 0 && !ownsFiles())) return;
+      const message: UserMessage = {
+        text: value.trim(),
+        mentions: mentionReferences(references.map(({ value }) => value)),
+        focus: focusOn,
+        attachments,
+      };
+      const sent = interrupt ? await onSend(message, true, allowDelivery) : await onSend(message, false);
+      if (!inScope()) return;
+      if (!sent) {
+        if (!abandoned && attachments.length) setSubmissionUnconfirmed(true);
+        return;
+      }
+      if (latestValue.current === value) {
+        onValue("");
+        setMentions([]);
+      }
+      const sentIds = new Set(files.map(({ id }) => id));
+      setFiles((previous) => previous.filter(({ id }) => !sentIds.has(id)));
     } catch (error) {
-      const ids = new Set(entries.map(({ id }) => id));
-      files.change((list) => list.map((item) => ids.has(item.id)
-        ? { ...item, state: "failed", error: errorText(error) } : item));
-      return;
-    }
-    for (const { id, file } of entries) {
-      if (files.discarded) return;
-      files.change((list) => list.map((item) => item.id === id ? { ...item, state: "uploading" } : item));
-      try {
-        const receipt = await uploadAttachment(cid, file);
-        if (mounted.current && document.activeElement === trigger) inputRef.current?.focus({ preventScroll: true });
-        files.complete(id, receipt);
-      } catch (error) {
-        files.change((list) => list.map((item) => item.id === id
-          ? { ...item, state: "failed", error: errorText(error) } : item));
+      if (active && inScope()) patchFile(active.id, { error: { action: "upload", message: errorText(error) } });
+    } finally {
+      sendingNow.current = false;
+      if (inScope()) {
+        setFileAction(undefined);
+        setSending(false);
       }
     }
   }
 
-  async function stage(selection: File[]) {
-    if (!selection.length || disabled || sendInFlight.current || !mounted.current || files.discarded) return;
-    await upload(files.enqueue(selection));
-  }
-
-  function retry(id: number, trigger: HTMLButtonElement) {
-    const item = files.getSnapshot().items.find((entry) => entry.id === id && entry.state === "failed");
-    if (!item || disabled || sendInFlight.current) return;
-    files.change((list) => list.map((entry) => entry.id === id
-      ? { ...entry, state: "queued", error: undefined, retry: true } : entry));
-    void upload([item], trigger);
-  }
-
-  /** 成品 SOP 不直接作为附件，先在横幅里选要做什么；识别不出（含打不开）的工作簿和其他文件照旧上传。 */
-  async function receive(files: File[]) {
-    if (sendInFlight.current) return;
-    const books = files.filter((file) => WORKBOOK.test(file.name));
-    const plain = files.filter((file) => !WORKBOOK.test(file.name));
-    recognizingRef.current += books.length;
-    setRecognizing(recognizingRef.current);
-    for (const file of books) {
-      const sop = await recognizeWorkbook(file).then(({ sheets }) => sheets.some((sheet) => sheet.sop), () => false);
-      if (sop) setWorkbooks((list) => [...list, file]);
-      else plain.push(file);
+  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (mentionOpen || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      // A file-only draft is sent from the named button, not from an empty textarea.
+      if (!e.repeat && !empty) void submit(running && (e.ctrlKey || e.metaKey));
     }
-    recognizingRef.current -= books.length;
-    setRecognizing(recognizingRef.current);
-    await stage(plain);
   }
 
-  const dismiss = (file: File) => setWorkbooks((list) => list.filter((item) => item !== file));
+  function receive(selection: File[]) {
+    if (disabled || !selection.length || !ownsFiles() || sendingNow.current || fileBusy.current) return;
+    const added = selection.map((file): DraftFile => ({
+      id: draftFiles.nextId(), file, kind: WORKBOOK.test(file.name) ? "unchecked" : "attachment",
+    }));
+    setFiles((previous) => [...previous, ...added]);
+  }
 
-  async function act(file: File, action: () => Promise<void>) {
-    setActing(true);
-    const done = await run(action);
-    setActing(false);
-    if (done) dismiss(file);
+  function remove(id: number) {
+    if (fileBusy.current || sendingNow.current) return;
+    refocus(document.activeElement);
+    setFiles((previous) => previous.filter((entry) => entry.id !== id));
+  }
+
+  async function act(entry: DraftFile, action: "check" | "layout" | "return") {
+    if (filesLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return;
+    if (action === "return" && !projectId) return;
+    const previous = document.activeElement;
+    fileBusy.current = true;
+    setFileAction({ id: entry.id, action: action === "check" ? "check" : "workbook" });
+    patchFile(entry.id, { error: undefined });
+    try {
+      if (action === "check") {
+        const { sheets } = await recognizeWorkbook(entry.file);
+        if (!ownsFiles()) return;
+        const finished = sheets.some((sheet) => sheet.sop);
+        patchFile(entry.id, { kind: finished ? "finished" : "attachment" });
+        refocus(previous, true);
+      } else if (action === "layout") {
+        const draft = await createLayoutDraft(entry.file);
+        if (!ownsFiles()) return;
+        setFiles((previous) => previous.filter(({ id }) => id !== entry.id));
+        onNavigate({ page: "layout", draftId: draft.id });
+      } else {
+        const revision = await uploadRevision(projectId!, entry.file);
+        if (!ownsFiles()) return;
+        announceWrites([]);
+        setFiles((previous) => previous.filter(({ id }) => id !== entry.id));
+        onNavigate({ page: "review", revision: revision.number });
+      }
+    } catch (error) {
+      if (inScope()) patchFile(entry.id, { error: { action: action === "check" ? "check" : "workbook", message: errorText(error) } });
+    } finally {
+      fileBusy.current = false;
+      if (inScope()) setFileAction(undefined);
+    }
   }
 
   const dragHandlers = {
@@ -225,226 +337,160 @@ export function Composer({
       if (!e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       dragDepth.current += 1;
-      setDragging(true);
+      if (!filesLocked) setDragging(true);
     },
     onDragOver: (e: DragEvent) => {
-      if (dragging) e.preventDefault();
+      if (e.dataTransfer.types.includes("Files")) e.preventDefault();
     },
     onDragLeave: () => {
       dragDepth.current = Math.max(0, dragDepth.current - 1);
       if (dragDepth.current === 0) setDragging(false);
     },
     onDrop: (e: DragEvent) => {
-      if (!dragging) return;
+      if (!e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
-      void receive([...e.dataTransfer.files]);
+      if (!filesLocked) receive([...e.dataTransfer.files]);
     },
   };
 
-  const header = focusOn || attachments.length > 0 || uploads.length > 0 || recognizing > 0;
+  const header = focusOn || references.length > 0 || files.length > 0;
+  const hasDraft = !empty || files.length > 0;
+  const processing = fileAction?.action === "check" ? "正在检查 XLSX" : fileAction?.action === "upload" ? "正在上传附件"
+    : fileAction?.action === "workbook" ? "正在处理工作簿" : sending ? "正在发送" : undefined;
+  const status: { label: string; tone: WorkbenchTone } | undefined =
+    processing ? { label: processing, tone: "info" }
+      : stopping ? { label: "等待停止", tone: "info" }
+      : disabled ? { label: "暂不可发送", tone: "neutral" }
+      : files.some(({ error }) => error?.action === "upload") ? { label: "上传未确认", tone: "danger" }
+      : submissionUnconfirmed && files.some(({ receipt }) => receipt) ? { label: "消息未确认", tone: "danger" }
+      : unchecked ? { label: "先检查 XLSX", tone: "warning" }
+      : undecided ? { label: "请选工作簿用途", tone: "warning" }
+      : attachmentsOnly ? { label: "仅附件", tone: "neutral" }
+      : running ? { label: "本轮进行中", tone: "info" } : undefined;
 
   return (
     <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
       {ledger}
       {alert}
-      {workbooks.map((file, index) => (
-        <div role="status" key={`${index}:${file.name}`}
-          className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
-          <FileSpreadsheet className="size-4 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate font-medium">{file.name}</span>
-          <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
-            const draft = await createLayoutDraft(file);
-            onNavigate({ page: "layout", draftId: draft.id });
-          })}>抽取版式</Button>
-          {projectId !== undefined && (
-            <Button size="sm" variant="outline" disabled={acting} onClick={() => void act(file, async () => {
-              const revision = await uploadRevision(projectId, file);
-              announceWrites([]);
-              onNavigate({ page: "review", revision: revision.number });
-            })}>回传复审</Button>
-          )}
-          <Button size="sm" variant="outline" disabled={acting || disabled} onClick={() => {
-            dismiss(file);
-            void stage([file]);
-          }}>作为附件</Button>
-          <Button size="icon-xs" variant="ghost" aria-label={`关闭 ${file.name}`} onClick={() => dismiss(file)}>
-            <X />
-          </Button>
-        </div>
-      ))}
-      <InputGroup className="rounded-lg bg-background">
-        {header && (
-          <InputGroupAddon align="block-start" className="flex-wrap gap-1.5">
-            {focusOn && (
-              <Badge variant="outline" className="h-6 gap-1 pr-0.5 font-normal text-muted-foreground">
-                <FileText />
-                {focusLabel(ws, focusOn)}
-                <Button size="icon-xs" variant="ghost" className="size-5 rounded-full" aria-label="去掉焦点"
-                  onClick={() => setDismissed(focusKey)}>
-                  <X />
-                </Button>
-              </Badge>
-            )}
-            {(attachments.length > 0 || recognizing > 0) && (
-              <AttachmentGroup className="w-full gap-2">
-                {attachments.map((file) => (
-                  <Attachment key={file.id} size="xs">
-                    <AttachmentMedia><FileSpreadsheet /></AttachmentMedia>
-                    <AttachmentContent>
-                      <AttachmentTitle>{file.name}</AttachmentTitle>
-                      <AttachmentDescription>{`已上传 · ${formatBytes(file.bytes)}`}</AttachmentDescription>
-                    </AttachmentContent>
-                    <AttachmentActions>
-                      <AttachmentAction aria-label={`移除 ${file.name}`}
-                        onClick={() => files.changeReceipts((list) => list.filter((f) => f.id !== file.id))}>
-                        <X />
-                      </AttachmentAction>
-                    </AttachmentActions>
-                  </Attachment>
-                ))}
-                {recognizing > 0 && (
-                  <Attachment size="xs" state="processing">
-                    <AttachmentMedia><Spinner /></AttachmentMedia>
-                    <AttachmentContent><AttachmentTitle>{`正在识别 ${recognizing} 个工作簿`}</AttachmentTitle></AttachmentContent>
-                  </Attachment>
-                )}
-              </AttachmentGroup>
-            )}
-            {uploads.length > 0 && (
-              <div role="list" aria-label="待完成的附件" className="flex max-h-44 w-full min-w-0 flex-col gap-1.5 overflow-y-auto p-0.5">
-                {uploads.map(({ id, file, state, error, retry: retrying }) => (
-                  <Attachment key={id} role="listitem" size="xs" state={state === "failed" ? "error" : state === "queued" ? "idle" : "uploading"}
-                    className="w-full flex-nowrap">
-                    <AttachmentMedia aria-hidden="true">
-                      {state === "failed" ? <TriangleAlert /> : state === "uploading" ? <Spinner /> : <FileText />}
-                    </AttachmentMedia>
-                    <AttachmentContent>
-                      <AttachmentTitle title={file.name} className="font-mono">{file.name}</AttachmentTitle>
-                      <AttachmentDescription className="whitespace-normal wrap-anywhere"
-                        role={state === "failed" ? "alert" : "status"}>
-                        {state === "failed" ? `上传失败：${error}` : state === "uploading" ? "正在上传" : "等待上传"}
-                      </AttachmentDescription>
-                    </AttachmentContent>
-                    {(retrying || state === "failed") && (
-                      <AttachmentActions>
-                        <AttachmentAction size="xs" aria-label={`重试 ${file.name}`}
-                          aria-disabled={state !== "failed" || disabled} onClick={(event) => retry(id, event.currentTarget)}>
-                          重试
-                        </AttachmentAction>
-                        {state === "failed" && (
-                          <AttachmentAction aria-label={`移除 ${file.name}`} onClick={() => {
-                            files.change((list) => list.filter((item) => item.id !== id));
-                            inputRef.current?.focus({ preventScroll: true });
-                          }}><X /></AttachmentAction>
-                        )}
-                      </AttachmentActions>
-                    )}
-                  </Attachment>
-                ))}
-              </div>
-            )}
-          </InputGroupAddon>
-        )}
+      {deliveryNotice && <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/35 px-2.5 py-1.5">
+        <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
+        <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
+      </div>}
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg bg-background">
+        <InputGroupAddon align="block-start" className="justify-between gap-2 rounded-t-lg border-b bg-muted/30 px-2.5 py-1.5">
+          <span className="text-xs font-medium text-foreground">{hasDraft ? "未发送草稿" : "消息"}</span>
+          <span role="status" className="min-w-0 text-right empty:hidden">
+            {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
+          </span>
+        </InputGroupAddon>
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
-            const q = term.toLowerCase();
+            const words = term.trim().toLocaleLowerCase().split(/\s+/);
             return options.filter((option) => {
               const item = byValue.get(option);
-              return item !== undefined && `${item.label} ${item.detail}`.toLowerCase().includes(q);
+              const label = item && `${item.group} ${item.label} ${item.detail}`.toLocaleLowerCase();
+              return label !== undefined && words.every((word) => label.includes(word));
             });
           }}>
           <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
-              aria-labelledby={undefined} onKeyDown={onKeyDown} />
+              aria-labelledby={undefined} onKeyDown={onKeyDown}
+              onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
           </MentionInput>
           <MentionContent className="max-h-72 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
             {items.map((item) => (
-              <MentionItem key={item.value} value={item.value} label={item.label}>
-                <code className="font-mono text-xs">{item.label}</code>
-                <span className="min-w-0 flex-1 truncate text-muted-foreground">{item.detail}</span>
+              <MentionItem key={item.value} value={item.value} label={item.label} aria-label={`${item.group} · ${item.label} · ${item.detail}`}>
+                <code className="min-w-0 max-w-36 truncate font-mono text-xs" title={item.label}>{item.label}</code>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground" title={item.detail}>{item.detail}</span>
                 <span className="text-xs text-muted-foreground">{item.group}</span>
               </MentionItem>
             ))}
           </MentionContent>
         </Mention>
-        <InputGroupAddon align="block-end" className="gap-1">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={disabled || sending}
-                onClick={() => fileInput.current?.click()}>
-                <Paperclip />
-              </InputGroupButton>
-            </TooltipTrigger>
-            <TooltipContent>添加文件</TooltipContent>
-          </Tooltip>
-          <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
-            const files = [...(e.currentTarget.files ?? [])];
-            e.currentTarget.value = "";
-            void receive(files);
-          }} />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
-                <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
-              </InputGroupButton>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-36">
-              <DropdownMenuGroup>
-              {MODES.map(({ mode: m, icon: C }) => (
-                <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
-                  <C />{modeLabels[m]}
-                  {m === mode && <Check className="ml-auto" />}
-                </DropdownMenuItem>
-              ))}
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0">
-                {spec?.vision && <Eye aria-label="能读图" />}
-                <span className="truncate">{model?.model ?? "未配置模型"}</span>
-                <ChevronDown className="text-muted-foreground" />
-              </InputGroupButton>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-80 min-w-56">
-              {providers.map((provider) => (
-                <DropdownMenuGroup key={provider.id}>
-                  <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
-                  {provider.models.map((m) => (
-                    <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
-                      <span className="truncate">{m.id}</span>
-                      <span className="ml-auto flex items-center gap-1.5">
-                        {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
-                        {provider.id === model?.providerId && m.id === model.model && <Check />}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
+        {header && (
+          <InputGroupAddon align="block-start" className="min-w-0 flex-col items-start gap-2">
+            <DraftReferences focus={focusOn && focusLabel(ws, focusOn)} references={references}
+              removeFocus={() => { setDismissed(focusKey); inputRef.current?.focus(); }}
+              remove={(value) => { setMentions(mentions.filter((item) => item !== value)); inputRef.current?.focus(); }} />
+            <DraftAttachments files={files} active={fileAction} locked={filesLocked} localLocked={preparing || sending} canReturn={Boolean(projectId)}
+              check={(file) => { void act(file, "check"); }}
+              workbook={(file, action) => { void act(file, action); }}
+              useAsAttachment={(entry) => {
+                if (fileBusy.current || sendingNow.current || !ownsFiles()) return;
+                refocus(document.activeElement);
+                patchFile(entry.id, { kind: "attachment", error: undefined });
+              }} remove={remove} />
+          </InputGroupAddon>
+        )}
+        <InputGroupAddon align="block-end" className="grid min-w-0 gap-2 border-t bg-muted/20 px-2.5 py-2 @min-[34rem]/composer:grid-cols-[minmax(0,1fr)_auto]">
+          <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={filesLocked}
+                  onClick={() => fileInput.current?.click()}>
+                  <Paperclip />
+                </InputGroupButton>
+              </TooltipTrigger>
+              <TooltipContent>加入附件草稿</TooltipContent>
+            </Tooltip>
+            <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
+              const files = [...(e.currentTarget.files ?? [])];
+              e.currentTarget.value = "";
+              receive(files);
+            }} />
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
+                  <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
+                </InputGroupButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-36">
+                <DropdownMenuGroup>
+                {MODES.map(({ mode: m, icon: C }) => (
+                  <DropdownMenuItem key={m} onSelect={() => onMode(m)}>
+                    <C />{modeLabels[m]}
+                    {m === mode && <Check className="ml-auto" />}
+                  </DropdownMenuItem>
+                ))}
                 </DropdownMenuGroup>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-            {running && (stopping ? (
-              <Button size="icon-sm" variant="secondary" aria-label="正在停止" aria-disabled
-                className="rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50">
-                <Spinner />
-              </Button>
-            ) : (
-              <Button size="icon-sm" variant="secondary" className="rounded-full" aria-label="停止" onClick={onStop}>
-                <Square className="fill-current" />
-              </Button>
-            ))}
-            {showSend && (
-              // 用 aria-disabled：InputGroup 里有任何 :disabled 子元素，整个输入框都会变灰。
-              <Button size="icon-sm" className="rounded-full aria-disabled:pointer-events-none aria-disabled:opacity-50"
-                aria-label="发送" aria-disabled={empty || sending || disabled || waitingForFiles} onClick={() => void submit(false)}>
-                {sending ? <Spinner /> : <ArrowUp />}
-              </Button>
-            )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <ModelPicker settings={settings} model={model} disabled={disabled} onModel={onModel} />
+          </div>
+          <div role="group" aria-label="消息发送动作" className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+            {running && <>
+              <Tooltip>
+                <TooltipTrigger asChild><Button size="sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}
+                  className={SEND_ACTION_CLASS} ref={onRunningActionRef}
+                  onClick={() => { if (!stopping) { stopEpoch.current += 1; onStop(); } }}>
+                  {stopping ? <Spinner aria-hidden="true" className="motion-reduce:animate-none" /> : <Square data-icon="inline-start" />}
+                  停止
+                </Button></TooltipTrigger>
+                <TooltipContent>{stopping ? "等待 Studio 确认停止" : "停止本轮"}</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button size="sm" variant="outline" aria-label="立即插话" aria-disabled={interruptDisabled}
+                    className={SEND_ACTION_CLASS} ref={onRunningActionRef} onClick={() => void submit(true)}>
+                    <Zap data-icon="inline-start" />立即插话
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{empty ? "插话需要文字" : "立即插话 · Ctrl+Enter"}</TooltipContent>
+              </Tooltip>
+            </>}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button size="sm" className={SEND_ACTION_CLASS} aria-label={primaryLabel}
+                  aria-disabled={actionDisabled} aria-busy={sending || undefined} onClick={() => void submit(false)}>
+                  {sending ? <Spinner aria-hidden="true" /> : <ArrowUp data-icon="inline-start" />}
+                  {primaryLabel}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : attachmentsOnly ? primaryLabel : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
+            </Tooltip>
           </div>
         </InputGroupAddon>
       </InputGroup>
@@ -452,7 +498,7 @@ export function Composer({
         <div aria-hidden="true"
           className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-primary bg-primary-soft/95 text-primary">
           <FileUp className="size-6" />
-          <p className="font-medium">松开以添加</p>
+          <p className="font-medium">松开以加入草稿</p>
           <span className="text-xs">路线 / BOM / STEP / 成品 SOP</span>
         </div>
       )}

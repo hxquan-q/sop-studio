@@ -155,13 +155,16 @@ function Sidebar({
   className,
   children,
   dir,
+  mobileTriggerRef,
   ...props
 }: React.ComponentProps<"div"> & {
   side?: "left" | "right"
   variant?: "sidebar" | "floating" | "inset"
   collapsible?: "offcanvas" | "icon" | "none"
+  mobileTriggerRef?: React.RefObject<HTMLButtonElement | null>
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
+  const mobileOpener = React.useRef<HTMLElement | null>(null)
 
   if (collapsible === "none") {
     return (
@@ -193,6 +196,19 @@ function Sidebar({
             } as React.CSSProperties
           }
           side={side}
+          onOpenAutoFocus={mobileTriggerRef ? () => {
+            const focused = document.activeElement
+            mobileOpener.current = focused instanceof HTMLElement && focused !== document.body ? focused : null
+          } : undefined}
+          onCloseAutoFocus={mobileTriggerRef ? (event) => {
+            event.preventDefault()
+            const opener = mobileOpener.current
+            mobileOpener.current = null
+            // 让 Radix 等退出动画；另一个对话框或用户已经取得焦点时不再移动。
+            if (document.activeElement !== document.body) return
+            if (opener?.isConnected) opener.focus({ preventScroll: true })
+            if (document.activeElement === document.body) mobileTriggerRef.current?.focus({ preventScroll: true })
+          } : undefined}
         >
           <SheetHeader className="sr-only">
             <SheetTitle>Sidebar</SheetTitle>

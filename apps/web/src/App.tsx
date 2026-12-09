@@ -9,7 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, routeHref, type Route } from "./lib/route";
+import { navigate, routeHref, type Route, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -378,10 +378,6 @@ async function loadCatalog(signal: AbortSignal) {
   return { projects, library };
 }
 
-function selectedProjectId() {
-  return new URLSearchParams(window.location.search).get("project");
-}
-
 function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
@@ -393,7 +389,11 @@ function Live() {
       setSelected(selectedProjectId());
     };
     window.addEventListener("popstate", restore);
-    return () => window.removeEventListener("popstate", restore);
+    window.addEventListener("hashchange", restore);
+    return () => {
+      window.removeEventListener("popstate", restore);
+      window.removeEventListener("hashchange", restore);
+    };
   }, []);
   const [opening, setOpening] = useState(false);
 

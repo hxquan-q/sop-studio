@@ -1,0 +1,61 @@
+import { ChevronDown, Eye } from "lucide-react";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuRadioGroup,
+  DropdownMenuRadioItem, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { InputGroupButton } from "@/components/ui/input-group";
+import type { ChatSettings } from "../model/ChatSettings";
+import type { ModelRef } from "../model/ModelRef";
+import { usableModels } from "./useChatSettings";
+
+const modelKey = (ref: ModelRef) => JSON.stringify([ref.providerId, ref.model]);
+
+export function ModelPicker({ settings, model, disabled, onModel }: {
+  settings?: ChatSettings;
+  model?: ModelRef;
+  disabled: boolean;
+  onModel: (model: ModelRef) => void;
+}) {
+  const providers = usableModels(settings);
+  const selectedProvider = settings?.providers.find(({ id }) => id === model?.providerId);
+  const selectedVision = providers.find(({ id }) => id === model?.providerId)?.models
+    .find(({ id }) => id === model?.model)?.vision;
+  const label = model ? `${model.model}${selectedProvider ? ` · ${selectedProvider.name}` : ""}` : "未选择";
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <InputGroupButton aria-label={`模型：${label}${selectedVision ? "，能读图" : ""}`} disabled={disabled}
+          className="h-8 min-w-0 max-w-32 border border-border/70 bg-background px-2 @min-[34rem]/agent:max-w-52">
+          {selectedVision && <Eye aria-hidden="true" />}
+          <span className="grid min-w-0 text-left leading-tight">
+            <span className="truncate font-medium">{model?.model ?? "未配置模型"}</span>
+            {selectedProvider && <span className="truncate text-xs font-normal text-muted-foreground">{selectedProvider.name}</span>}
+          </span>
+          <ChevronDown aria-hidden="true" className="text-muted-foreground" />
+        </InputGroupButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" collisionPadding={8} className="max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))] w-72 min-w-0 max-w-[calc(100dvw-1rem)]">
+        <DropdownMenuRadioGroup value={model ? modelKey(model) : ""}>
+          {providers.map((provider) => (
+            <DropdownMenuGroup key={provider.id} aria-label={provider.name} className="not-first:mt-1 not-first:border-t not-first:pt-1">
+              <DropdownMenuLabel className="wrap-anywhere">{provider.name}</DropdownMenuLabel>
+              {provider.models.map((spec) => {
+                const next = { providerId: provider.id, model: spec.id };
+                return (
+                  <DropdownMenuRadioItem key={spec.id} value={modelKey(next)}
+                    aria-label={`${spec.id} · ${provider.name}${spec.vision ? "，能读图" : ""}`}
+                    textValue={spec.id} className="min-h-8 wrap-anywhere"
+                    onSelect={() => { if (!model || modelKey(model) !== modelKey(next)) onModel(next); }}>
+                    <span className="min-w-0 flex-1">{spec.id}</span>
+                    {spec.vision && <Eye aria-hidden="true" className="text-muted-foreground" />}
+                  </DropdownMenuRadioItem>
+                );
+              })}
+            </DropdownMenuGroup>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}

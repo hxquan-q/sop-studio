@@ -35,6 +35,7 @@ export function useConversation(cid: string | undefined) {
   const [view, setView] = useState<ConversationView>();
   const [events, setEvents] = useState<ChatEvent[]>([]);
   const [error, setError] = useState("");
+  const [transport, setTransport] = useState<"connected" | "reconnecting">("connected");
   const [missing, setMissing] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
@@ -43,11 +44,12 @@ export function useConversation(cid: string | undefined) {
   useEffect(() => {
     setEvents([]);
     setError("");
+    setTransport("connected");
     setMissing(false);
     setView(undefined);
     if (!cid) return;
     const abort = new AbortController();
-    getConversation(cid, abort.signal).then(setView, (e: unknown) => {
+    getConversation(cid, abort.signal).then((value) => { if (!abort.signal.aborted) setView(value); }, (e: unknown) => {
       if (abort.signal.aborted) return;
       if (e instanceof ApiError && e.status === 404) setMissing(true);
       else setError(errorText(e));
@@ -72,14 +74,14 @@ export function useConversation(cid: string | undefined) {
       }
       // 标题在第一轮里改，轮次的开始和结束也要从对话本身读。
       if (batch.some((e) => e.body.kind === "turnStarted" || e.body.kind === "turnFinished")) {
-        getConversation(cid, abort.signal).then(setView, () => undefined);
+        getConversation(cid, abort.signal).then((value) => { if (!abort.signal.aborted) setView(value); }, () => undefined);
       }
     };
     const close = subscribe(cid, 0, (event) => {
       if (event.conversationId !== cid) return;
       pending.push(event);
       timer ??= setTimeout(flush, BATCH_MS);
-    }, () => setError("和 Studio 的连接断了"));
+    }, () => setError("和 Studio 的连接断了"), setTransport);
     return () => {
       abort.abort();
       close();
@@ -87,6 +89,6 @@ export function useConversation(cid: string | undefined) {
     };
   }, [cid, attempt]);
 
-  const state = useMemo(() => replay(events), [events]);
-  return { view, state, error, missing, reload };
+  const state = useMemo(() => replay(events.filter((event) => event.conversationId === cid)), [events, cid]);
+  return { view: view?.conversation.id === cid ? view : undefined, state, error, transport, missing, reload };
 }
