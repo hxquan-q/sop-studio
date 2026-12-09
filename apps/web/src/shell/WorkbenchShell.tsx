@@ -27,6 +27,7 @@ export type WorkbenchProject = {
   revisions?: readonly Revision[];
   currentProjectId?: string;
   folder?: FolderState;
+  folderStatusUnknown?: boolean;
   onSelectProject?: (projectId: string) => void;
   onOpenFolder: () => void;
   onEditProject?: () => void;
@@ -138,7 +139,7 @@ export function WorkbenchShell({ project, chat, children }: {
           chat.onSelectProject?.(id);
         }} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
       <div className="flex min-h-0 min-w-0 flex-1">
-        <ProjectSidebar project={activeProject} folder={chat.folder} onOpenFolder={chat.onOpenFolder}
+        <ProjectSidebar project={activeProject} folder={chat.folder} folderStatusUnknown={chat.folderStatusUnknown} onOpenFolder={chat.onOpenFolder}
           onSources={() => openView("project")} sourcesActive={showCanvas && route.page === "project"}
           currentOperation={showCanvas ? shown : undefined} onSelectOperation={onOperation}
           revisions={chat.revisions} currentRevision={showCanvas ? currentRevision : undefined}

@@ -43,9 +43,11 @@ function NavigationGroup({ title, count, children }: { title: string; count: num
   );
 }
 
-function SourceFlag({ folder }: { folder?: FolderState }) {
+function SourceFlag({ folder, statusUnknown }: { folder?: FolderState; statusUnknown?: boolean }) {
+  if (statusUnknown) return <Badge variant="outline" className="bg-warning-soft text-warning">状态未核验</Badge>;
   if (!folder) return null;
   if (folder.missing) return <Badge variant="outline" className="bg-warning-soft text-warning">待定位</Badge>;
+  if (folder.truncated) return <Badge variant="outline" className="bg-warning-soft text-warning">扫描未列全</Badge>;
   switch (folder.import.kind) {
     case "waiting":
       return <Badge variant="outline" className="bg-warning-soft text-warning">
@@ -61,11 +63,12 @@ function SourceFlag({ folder }: { folder?: FolderState }) {
 }
 
 export function ProjectSidebar({
-  project, folder, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
+  project, folder, folderStatusUnknown, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
   revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings,
 }: {
   project?: Project;
   folder?: FolderState;
+  folderStatusUnknown?: boolean;
   onOpenFolder: () => void;
   onSources: () => void;
   sourcesActive: boolean;
@@ -106,7 +109,7 @@ export function ProjectSidebar({
                     onClick={() => choose(onSources)}>
                     <FolderOpen className="text-muted-foreground" />
                     <span className="flex-1">项目资料</span>
-                    <SourceFlag folder={folder} />
+                    <SourceFlag folder={folder} statusUnknown={folderStatusUnknown} />
                   </SidebarMenuButton>
                 ) : (
                   <SidebarMenuButton onClick={() => choose(onOpenFolder)}>

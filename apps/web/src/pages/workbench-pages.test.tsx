@@ -152,3 +152,48 @@ it("缺少对应差异记录不同于已核验无差异，签名账本按归档�
   rerender(<ReviewPage review={{ ...mismatched, history: { ...mismatched.history, diffs: [{ from: 1, to: 2, changes: [] }] } }} pages={[]} />);
   expect(within(screen.getByRole("region", { name: "文件差异" })).getByText("与上一修订无差异")).toBeVisible();
 });
+
+it("用途冲突从状态直接进入待处理文件，扫描不全时不伪造可重试归档", () => {
+  const assign = vi.fn();
+  const reload = vi.fn();
+  const importNow = vi.fn();
+  const state: FolderState = {
+    projectId: "p", folder: "/p", outputDir: "输出", truncated: false, missing: false,
+    import: { kind: "waiting", missing: [], duplicated: ["bom"], ambiguous: ["待指认.xlsx"] },
+    files: ([
+      { path: "只看正确的.step", recognized: ["step"] },
+      { path: "BOM-A.xlsx", recognized: ["bom"] },
+      { path: "BOM-B.xlsx", recognized: ["bom"] },
+      { path: "待指认.xlsx", recognized: ["bom", "route"] },
+      { path: "输出/归档.xlsx", recognized: ["bom"] },
+    ] satisfies Pick<FolderState["files"][number], "path" | "recognized">[]).map((item) => ({ ...item, size: 4, modified: date })),
+  };
+  const folder: FolderView = { state, busy: false, scanning: false, error: "", actionError: "",
+    assign, reload, importNow,
+    intake: { files: [], pending: false, error: "", placed: 0, add: vi.fn(), remove: vi.fn(), submit: vi.fn() },
+  };
+  const workbench = (view: FolderView) => (
+    <TooltipProvider><SourceWorkbench folder={view} archived={false} disabled={false} onRelocate={vi.fn()} /></TooltipProvider>
+  );
+  const { rerender } = render(workbench(folder));
+  const review = screen.getByRole("button", { name: "核对待处理文件" });
+  fireEvent.click(review);
+  expect(screen.getByRole("textbox", { name: "按文件名或路径查找" })).toHaveFocus();
+  expect(screen.getByRole("button", { name: "只看待核对" })).toHaveAttribute("aria-pressed", "true");
+  const files = within(screen.getByRole("table", { name: "项目文件" }));
+  expect(files.getByText("待指认.xlsx")).toBeVisible();
+  expect(files.getByText("BOM-B.xlsx")).toBeVisible();
+  expect(files.queryByText("只看正确的.step")).not.toBeInTheDocument();
+  expect(files.queryByText("输出/归档.xlsx")).not.toBeInTheDocument();
+  expect(assign).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+  expect(importNow).not.toHaveBeenCalled();
+
+  rerender(workbench({ ...folder, state: { ...state, truncated: true, import: { kind: "failed", reason: "旧失败" } } }));
+  expect(screen.getByText("项目文件未列全，暂停导入")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "重新导入" })).not.toBeInTheDocument();
+  expect(screen.queryByText("旧失败")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "重新扫描项目文件" }));
+  expect(reload).toHaveBeenCalledOnce();
+  expect(importNow).not.toHaveBeenCalled();
+});

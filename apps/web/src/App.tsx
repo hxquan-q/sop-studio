@@ -129,7 +129,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     refresh();
     refreshCatalog();
   }, [refresh, refreshCatalog]);
-  const folder = useFolder(projectId, Boolean(loaded?.folder), onImported);
+  const folder = useFolder(projectId, loaded?.folder, onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
@@ -200,6 +200,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
           folder: loaded?.folder ? folder.state : undefined,
+          folderStatusUnknown: Boolean(loaded?.folder && folder.error),
           onSelectProject: selectProject,
           onOpenFolder,
           onEditProject: loaded && (() => setDialog("info")),
@@ -285,11 +286,11 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
             title={loaded.folder ? "重新定位项目文件夹" : "绑定项目文件夹"} action={loaded.folder ? "定位" : "绑定"} initialPath={loaded.folder}
             onSubmit={async (path) => {
-              await updateProject(projectId, { folder: path });
+              const updated = await updateProject(projectId, { folder: path });
               setDialog(undefined);
               refresh();
               refreshCatalog();
-              if (loaded.folder) folder.reload();
+              if (updated.folder === loaded.folder) folder.reload();
             }} />
           {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {

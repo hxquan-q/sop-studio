@@ -13,6 +13,7 @@ import type { FileRole } from "../model/FileRole";
 import type { FolderFile } from "../model/FolderFile";
 import type { FolderState } from "../model/FolderState";
 import type { FolderView } from "../shell/useFolder";
+import type { ReviewSourceFiles } from "./SourceImportFeedback";
 
 const ASSIGNABLE: FileRole[] = ["step", "assembly", "bom", "route", "finishedSop"];
 const SOURCE_ICONS = [Box, Table2, ListOrdered];
@@ -60,8 +61,9 @@ function FileRoleMenu({ file, disabled, assign }: { file: FolderFile; disabled: 
 const PAGE_SIZE = 12;
 type SourceGroup = (typeof requiredSources)[number];
 
-export function SourceInventory({ state, folder, locked, beforeFiles }: {
-  state: FolderState; folder: FolderView; locked: boolean; beforeFiles: ReactNode;
+export function SourceInventory({ state, folder, locked, feedback, queue }: {
+  state: FolderState; folder: FolderView; locked: boolean;
+  feedback: (review: ReviewSourceFiles) => ReactNode; queue: (review: ReviewSourceFiles) => ReactNode;
 }) {
   const inventoryId = useId();
   const searchInput = useRef<HTMLInputElement>(null);
@@ -106,6 +108,16 @@ export function SourceInventory({ state, folder, locked, beforeFiles }: {
     else focusSearch.current = true;
   }
 
+  function reviewFiles(onlyAttention: boolean) {
+    setScope(null);
+    setOpen(true);
+    setSearch("");
+    setAttentionOnly(onlyAttention);
+    setLimit(PAGE_SIZE);
+    if (open) focusFilter();
+    else focusSearch.current = true;
+  }
+
   function clearFilters() {
     setScope(null);
     setSearch("");
@@ -116,28 +128,29 @@ export function SourceInventory({ state, folder, locked, beforeFiles }: {
 
   return (
     <>
-          <ul aria-label="所需原件" className="grid min-w-0 divide-y border-t @min-[46rem]/canvas:grid-cols-3 @min-[46rem]/canvas:divide-x @min-[46rem]/canvas:divide-y-0">
-            {requiredSources.map((group, index) => {
-              const { label, roles } = group;
-              const entry = sourceStatus(state, roles);
-              const [text, tone] = SOURCE_STATUS[entry.status];
-              const Icon = SOURCE_ICONS[index] ?? File;
-              return <li key={label} className="flex min-w-0 flex-col gap-1.5 px-4 py-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="mr-auto text-sm font-semibold">{label}</span><WorkbenchStatus tone={tone}>{text}</WorkbenchStatus>
-                </div>
-                {entry.files[0] ? <button type="button"
-                  className="truncate rounded-sm text-left text-xs text-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label={`查看原件：${label}`} title={entry.files.map((file) => file.path).join("、")}
-                  aria-controls={inventoryId} aria-expanded={open && scope === group}
-                  onClick={() => reveal(group)}>
-                  <code>{entry.files[0].path}</code>{entry.files.length > 1 && ` 等 ${entry.files.length} 份`}
-                </button> : <p className="text-xs text-muted-foreground">{roles.map((role) => roleLabels[role]).join(" / ")}</p>}
-              </li>;
-            })}
-          </ul>
-      {beforeFiles}
+      {feedback(reviewFiles)}
+      <ul aria-label="所需原件" className="grid min-w-0 divide-y border-t @min-[46rem]/canvas:grid-cols-3 @min-[46rem]/canvas:divide-x @min-[46rem]/canvas:divide-y-0">
+        {requiredSources.map((group, index) => {
+          const { label, roles } = group;
+          const entry = sourceStatus(state, roles);
+          const [text, tone] = SOURCE_STATUS[entry.status];
+          const Icon = SOURCE_ICONS[index] ?? File;
+          return <li key={label} className="flex min-w-0 flex-col gap-1.5 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+              <span className="mr-auto text-sm font-semibold">{label}</span><WorkbenchStatus tone={folder.error ? "neutral" : tone}>{folder.error ? `上次：${text}` : text}</WorkbenchStatus>
+            </div>
+            {entry.files[0] ? <button type="button"
+              className="truncate rounded-sm text-left text-xs text-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={`查看原件：${label}`} title={entry.files.map((file) => file.path).join("、")}
+              aria-controls={inventoryId} aria-expanded={open && scope === group}
+              onClick={() => reveal(group)}>
+              <code>{entry.files[0].path}</code>{entry.files.length > 1 && ` 等 ${entry.files.length} 份`}
+            </button> : <p className="text-xs text-muted-foreground">{roles.map((role) => roleLabels[role]).join(" / ")}</p>}
+          </li>;
+        })}
+      </ul>
+      {queue(reviewFiles)}
       <Collapsible open={open} onOpenChange={setOpen} className="group/files border-t">
         <CollapsibleTrigger asChild>
           <Button ref={disclosure} variant="ghost" className="w-full justify-start rounded-none px-4" aria-controls={inventoryId}>
