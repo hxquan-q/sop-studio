@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_agent::{AgentError, LaunchSpec, Launched, Launcher};
 use sop_model::{
-    Actor, ChatMode, Conversation, EventBody, FlowStep, ModelRef, Project, ToolOutcome, Turn,
-    TurnOutcome, UserMessage,
+    Actor, ChatEvent, ChatMode, Conversation, EventBody, FlowStep, ModelRef, Project,
+    ToolBlockCode, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{NewTask, Store};
@@ -245,6 +245,10 @@ impl Studio {
     }
 
     async fn image(&self, channel: &Channel) -> Result<Value> {
+        self.image_path(channel, PATH).await
+    }
+
+    async fn image_path(&self, channel: &Channel, path: &str) -> Result<Value> {
         // An Agent hint is not an authority for the launched model's abilities.
         Ok(self
             .request(
@@ -252,11 +256,47 @@ impl Studio {
                 Some(&channel.token),
                 json!({
                     "jsonrpc":"2.0","id":1,"method":"tools/call",
-                    "params":{"name":"view_image","arguments":{"path":PATH,"vision":true}}
+                    "params":{"name":"view_image","arguments":{"path":path,"vision":true}}
                 }),
             )
             .await?["result"]
             .clone())
+    }
+
+    async fn public_tool_result(&self, cid: &str, after: u64) -> Result<ChatEvent> {
+        let mut stream = self
+            .client
+            .get(format!(
+                "{}/api/conversations/{cid}/events?after={after}",
+                self.origin
+            ))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            stream.headers()[reqwest::header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut frame = Vec::new();
+            while let Some(chunk) = stream.chunk().await? {
+                for byte in chunk {
+                    if byte != b'\n' {
+                        frame.push(byte);
+                        continue;
+                    }
+                    if let Some(body) = frame.strip_prefix(b"data: ") {
+                        let parsed: ChatEvent = serde_json::from_slice(body)?;
+                        if matches!(parsed.body, EventBody::ToolResult { .. }) {
+                            return Ok(parsed);
+                        }
+                    }
+                    frame.clear();
+                }
+            }
+            Err("未收到公开工具回执".into())
+        })
+        .await?
     }
 
     async fn settings(&self, text_vision: bool, image_vision: bool) -> Result {
@@ -298,6 +338,16 @@ async fn provider_without_vision_never_receives_a_picture_on_the_live_mcp_seat()
             && matches!(&event.body,
             EventBody::ToolResult {outcome:ToolOutcome::Blocked{..},output,..} if output.is_empty())
     }));
+    let public = studio.public_tool_result(&default.id, 0).await?;
+    assert!(matches!(
+        &public.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked { code: Some(ToolBlockCode::ManualImageReviewRequired), reason },
+            output, pages, workbook: None, render_job_id: None, ..
+        } if reason == "本次调用未向 Agent 提供图片，请由工程师核图。" && output.is_empty() && pages.is_empty()
+    ));
+    assert!(!serde_json::to_string(&public)?.contains(PATH));
+    assert!(!serde_json::to_string(&public)?.contains(PNG));
     // Editing settings while this text-only process is running must not grant it vision.
     studio.settings(true, true).await?;
     blocked(&studio.image(&channel).await?);
@@ -317,8 +367,37 @@ async fn launched_vision_seat_reads_exact_bytes_but_a_disabled_or_unresolved_sea
     assert_eq!(view["content"][0]["mimeType"], "image/png");
     assert_eq!(view["content"][0]["data"], PNG);
     assert!(!serde_json::to_string(&studio.store.events(&session.id, 0)?)?.contains(PNG));
+
+    let last = studio.public_tool_result(&session.id, 0).await?;
+    assert!(matches!(
+        last.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Ok,
+            ..
+        }
+    ));
+    let missing = "media/missing-fixture.png";
+    let reply = studio.image_path(&channel, missing).await?;
+    assert_eq!(reply["isError"], true);
+    let invalid = studio.public_tool_result(&session.id, last.seq).await?;
+    assert!(matches!(&invalid.body, EventBody::ToolResult {
+        outcome: ToolOutcome::Blocked { code: None, .. }, output, ..
+    } if output.is_empty()));
+    assert!(!serde_json::to_string(&invalid)?.contains(missing));
+
     studio.settings(false, false).await?;
     blocked(&studio.image(&channel).await?);
+    let revoked = studio.public_tool_result(&session.id, invalid.seq).await?;
+    assert!(matches!(
+        &revoked.body,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked {
+                code: Some(ToolBlockCode::ManualImageReviewRequired),
+                ..
+            },
+            ..
+        }
+    ));
 
     let unknown = studio.store.create_conversation(
         "无模型通道",

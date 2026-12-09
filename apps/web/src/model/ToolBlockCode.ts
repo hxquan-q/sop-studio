@@ -3,4 +3,4 @@
 /**
  * 服务器确定且可公开的工具阻塞类别；不带选件路径或对话目标。
  */
-export type ToolBlockCode = "cadSelectionRequired";
+export type ToolBlockCode = "cadSelectionRequired" | "manualImageReviewRequired";

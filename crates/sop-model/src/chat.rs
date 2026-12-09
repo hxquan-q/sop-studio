@@ -352,6 +352,7 @@ pub enum ToolOutcome {
 #[ts(export)]
 pub enum ToolBlockCode {
     CadSelectionRequired,
+    ManualImageReviewRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
