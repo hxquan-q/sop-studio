@@ -135,6 +135,14 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 用单件俯视图核对：800 px、distance 40 mm，理论 25 px/mm；实测环心 (399.5, 399.5)，外圈半径 168 px（理论 168.75），误差小于 1 px。斜视图的核对见上文“整机会话实测”。
 
+## STEP 单位与嵌套实例
+
+用 SolidCraft CLI 0.53.0 验收[公开双实例 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)的原始毫米、等价英寸及装配英寸/零件毫米三种表达。第二个实例的相机目标均为世界坐标 `[75, 0, 10] mm`，取景尺度、拾取坐标和工位引线一致。配方单位描述引擎输出，不表示源文件声明的单位。
+
+另以合成子装配验证同一叶节点位于两个不同父路径时可以分别出图。旋转和平移后另一个实例仍按完整路径定位到正确世界坐标；关闭并重开模型后，同一图位的相机、锚点、引线和 PNG 一致。范围限这两份小样件，不推断所有混合单位或装配格式。
+
+设置 `SOP_SOLIDCRAFT`（0.53.0 CLI）和 `SOP_PUBLIC_STEP`（上述公开 STEP），运行 `cargo test --locked -p sop-render --test native_step_units -- --ignored --test-threads=1`。
+
 ## 许可与分发
 
 - 本体 MIT OR Apache-2.0，几何内核 solidcore 为 Apache-2.0；第三方依赖均为宽松许可，含 GPL/LGPL 的只有可选择 MIT 或 Apache 的双许可项。
@@ -145,7 +153,6 @@ Z 轴朝上。不给 `fov` 时是正交投影：图高对应 `0.8 · distance` m
 
 | 项目 | 影响 | 已有线索 |
 |---|---|---|
-| 以嵌套实例为焦点出图 | 子装配里的零件能否单独隔离、取景和打锚点 | 拾取已返回三层路径，应用查属性时传完整 `path`；实际出图只做过第二层实例 |
 | MCP `open` 比 CLI `run` 慢的原因 | 首次出图要等多久 | CLI 解析加网格 280–306 s，MCP `open` 1,416–2,134 s |
 | GLB 导出是否保留实例名和路径 | 以后做三维预览时能否按实例高亮 | 两版都有 `file.export {format:"glb"}`；应用目前不导出 GLB |
 | roll 不为 0 的相机 | 以后需要倾斜构图时的锚点位置 | 应用的相机 roll 恒为 0，投影只验过这种情况 |
