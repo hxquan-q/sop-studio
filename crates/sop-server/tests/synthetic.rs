@@ -777,6 +777,73 @@ async fn store_errors_map_to_status_codes() -> TestResult {
 }
 
 #[tokio::test]
+async fn exporting_again_recognizes_an_identical_output_but_preserves_excel_edits() -> TestResult {
+    let (dir, app) = app()?;
+    let folder = stocked(dir.path(), "导出重试样件")?;
+    let (pid, imported) = open_and_import(&app, &folder).await?;
+    assert_eq!(imported["import"]["kind"], "imported", "{imported}");
+    let project = format!("/api/projects/{pid}");
+    let generate = || post_json(&format!("{project}/generate"), &json!({}));
+    let first = send(&app, generate()?).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    let first = first.json()?;
+    assert_eq!(first["number"], 1);
+    assert!(first["outputSkipped"].is_null(), "{first}");
+    let output_dir = folder.join(sop_store::OUTPUT_DIR);
+    let files = fs::read_dir(&output_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    let working = files[0].path();
+    let exact = fs::read(&working)?;
+    assert_eq!(first["file"]["sha256"], sha256_hex(&exact));
+
+    let retry = send(&app, generate()?).await?;
+    assert_eq!(retry.status, StatusCode::OK);
+    let retry = retry.json()?;
+    assert_eq!(retry["number"], 1);
+    assert_eq!(retry["file"]["sha256"], first["file"]["sha256"]);
+    assert!(
+        retry["outputSkipped"].is_null(),
+        "相同的导出副本已齐，不应报没写入：{retry}"
+    );
+    assert_eq!(fs::read(&working)?, exact);
+
+    // 模拟工程师在项目文件夹的副本上补了一句作业说明，仍是有效工作簿。
+    let shell = "xl/worksheets/sheet1.xml";
+    let mut workbook = sop_writer::Package::from_bytes(&exact)?;
+    let before = workbook.text(shell)?;
+    let edited = before.replace("装配支架", "装配支架（现场补充说明）");
+    assert_ne!(edited, before, "没有修改目标工序");
+    workbook.set(shell, edited.into_bytes());
+    let edited = workbook.to_bytes()?;
+    let book = sop_writer::BookView::open(&edited)?;
+    assert!(!book.sheet_names().is_empty());
+    fs::write(&working, &edited)?;
+    let kept = send(&app, generate()?).await?;
+    assert_eq!(kept.status, StatusCode::OK);
+    let kept = kept.json()?;
+    assert_eq!(kept["number"], 1);
+    assert!(
+        kept["outputSkipped"]
+            .as_str()
+            .is_some_and(|why| why.contains("没有覆盖")),
+        "{kept}"
+    );
+    assert_eq!(fs::read(&working)?, edited);
+
+    let archived = send(&app, get(&format!("{project}/revisions/1/file"))?).await?;
+    assert_eq!(archived.status, StatusCode::OK);
+    assert_eq!(archived.body, exact);
+    let review = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        review["history"]["revisions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn generate_return_and_sign() -> TestResult {
     let (dir, app) = app()?;
     let reply = send(
