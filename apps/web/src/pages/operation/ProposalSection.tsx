@@ -1,5 +1,5 @@
 import { ArrowRight } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -23,6 +23,7 @@ export function usePageProposals(source: DraftSource | undefined, pageId: string
   const [result, setResult] = useState<ProposalRead>();
   const [attempt, setAttempt] = useState(0);
   const readVersion = useRef(0);
+  const [manualRead, setManualRead] = useState<{ projectId: string; pageId: string; attempt: number }>();
   const current = result?.projectId === projectId ? result : undefined;
   useEffect(() => {
     setResult((previous) => previous?.projectId === projectId ? previous : undefined);
@@ -45,7 +46,14 @@ export function usePageProposals(source: DraftSource | undefined, pageId: string
     return () => controller.abort();
   }, [projectId, attempt]);
 
-  const retry = () => setAttempt(++readVersion.current);
+  const readAgain = () => {
+    const next = ++readVersion.current;
+    setAttempt(next);
+    return next;
+  };
+  const retry = () => {
+    if (projectId) setManualRead({ projectId, pageId, attempt: readAgain() });
+  };
   const decided = (receipt: Proposal) => {
     setResult((previous) => {
       if (!previous || previous.projectId !== receipt.projectId) return previous;
@@ -53,35 +61,52 @@ export function usePageProposals(source: DraftSource | undefined, pageId: string
         item.id === receipt.id && item.pageId === receipt.pageId ? receipt : item) };
     });
     if (receipt.state.kind === "accepted") source?.refresh();
-    retry();
+    readAgain();
   };
-  return {
-    proposals: (current?.list ?? []).filter((item) => item.projectId === projectId && item.pageId === pageId),
-    error: current?.error ?? "",
-    loading: Boolean(projectId && current?.attempt !== attempt),
-    retry,
-    decided,
-  };
+  const proposals = (current?.list ?? []).filter((item) => item.projectId === projectId && item.pageId === pageId);
+  const loading = Boolean(projectId && current?.attempt !== attempt);
+  const showEmpty = Boolean(current && !loading && !current.error && proposals.length === 0
+    && manualRead?.projectId === projectId && manualRead?.pageId === pageId && manualRead.attempt === current.attempt);
+  return { proposals, error: current?.error ?? "", loading, showEmpty, retry, decided };
 }
 
-export function ProposalSection({ projectId, proposals, error, loading, retry, decided }: {
+export function ProposalSection({ projectId, proposals, error, loading, showEmpty, retry, decided }: {
   projectId: string;
   proposals: Proposal[];
   error: string;
   loading: boolean;
+  showEmpty: boolean;
   retry: () => void;
   decided: (receipt: Proposal) => void;
 }) {
+  const empty = useRef<HTMLParagraphElement>(null);
+  const returnFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (loading) return;
+    if (showEmpty && returnFocus.current && document.activeElement === document.body) {
+      empty.current?.focus({ preventScroll: true });
+    }
+    returnFocus.current = false;
+  }, [loading, showEmpty]);
+
   return (
-    <Section title="修改建议" count={proposals.length}>
+    <Section title="修改建议" count={proposals.length || undefined}>
       {loading && <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
         <Spinner aria-hidden="true" />正在读取修改建议
       </p>}
       {error && <div className="flex flex-wrap items-center gap-2">
         {!loading && <p className={alertClass} role="alert">{error}</p>}
         <Button type="button" size="sm" variant="outline" aria-disabled={loading} className="aria-disabled:opacity-50"
-          onClick={() => { if (!loading) retry(); }}>重试读取建议</Button>
+          onClick={(event) => {
+            if (loading) return;
+            returnFocus.current = document.activeElement === event.currentTarget;
+            retry();
+          }}>重试读取建议</Button>
       </div>}
+      {showEmpty && <p ref={empty} role="status" tabIndex={-1}
+        className="rounded-sm text-sm text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring">
+        本页没有修改建议
+      </p>}
       <div className="flex flex-col gap-2">
         {proposals.map((proposal) => (
           <ProposalCard key={JSON.stringify([projectId, proposal.pageId, proposal.id])}

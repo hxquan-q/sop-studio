@@ -252,14 +252,14 @@ function PageWorkspace({
       </div>}
     </>
   );
-  const proposalSection = drafts && (proposals.proposals.length > 0 || proposals.error) ? (
+  const proposalSection = drafts && (proposals.proposals.length > 0 || proposals.error || proposals.showEmpty) ? (
     <ProposalSection projectId={drafts.projectId} proposals={proposals.proposals} error={proposals.error}
-      loading={proposals.loading} retry={proposals.retry} decided={proposals.decided} />
+      loading={proposals.loading} showEmpty={proposals.showEmpty} retry={proposals.retry} decided={proposals.decided} />
   ) : null;
   const rail: RailItem[] = [];
   if (cells.length > 0) rail.push({ label: "本页改动", icon: GitCompare, count: cells.length, tone: "accent",
     content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={select} assetUrl={assetUrl} /></div> });
-  if (proposalSection) rail.push({ label: "修改建议", icon: Lightbulb, count: proposals.proposals.length, tone: "accent",
+  if (proposalSection) rail.push({ label: "修改建议", icon: Lightbulb, count: proposals.proposals.length || undefined, tone: "accent",
     content: <div className={inspectorClass}>{proposalSection}</div> });
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
     content: <div className={inspectorClass}><FindingSection findings={findings} onSelect={select} /></div> });
