@@ -9,7 +9,7 @@ import { errorText } from "../lib/api";
 import { ProjectEntryDialog } from "./ProjectEntryDialog";
 
 /** 选一个本机文件夹：桌面版可以浏览，网页里填路径。 */
-export function FolderDialog({ open, onOpenChange, title, action, initialPath = "", onSubmit, returnFocus }: {
+export function FolderDialog({ open, onOpenChange, title, action, initialPath = "", onSubmit, returnFocus, onDismissed }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -18,6 +18,7 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
   /** 失败时抛错，错误显示在对话框里。 */
   onSubmit: (path: string) => Promise<void>;
   returnFocus?: HTMLElement;
+  onDismissed?: () => void;
 }) {
   const [path, setPath] = useState(initialPath);
   const [error, setError] = useState("");
@@ -52,7 +53,7 @@ export function FolderDialog({ open, onOpenChange, title, action, initialPath = 
 
   return (
     <ProjectEntryDialog open={open} onOpenChange={onOpenChange} title={title} action={action}
-      onSubmit={(event) => void submit(event)} returnFocus={returnFocus}
+      onSubmit={(event) => void submit(event)} returnFocus={returnFocus} onDismissed={onDismissed}
       busy={busy} submitDisabled={!path.trim()} error={error} wide
     >
       <Field>

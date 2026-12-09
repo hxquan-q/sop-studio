@@ -41,10 +41,13 @@ const CANVAS_OPEN_KEY = "sop-studio.canvas-open";
 const RAIL_OPEN_KEY = "sop-studio.rail-open";
 
 type CanvasView = "project" | "operation" | "review";
+type ProjectEntry = { id: string; waitForDialog: boolean };
+type ProjectLanding = { focusReady: boolean; finish: () => void };
 
 /** 在线模式的主工作台用到的项目数据和操作；Demo 不传。 */
 type ChatSlot = {
   workspace?: Workspace;
+  projectLanding?: ProjectLanding;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
   currentProjectId?: string;
@@ -113,7 +116,10 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   const { route, go } = useCanvasNav();
   const settings = useChatSettings();
   const isMobile = useIsMobile();
-  const [canvasOpen, setCanvasOpen] = useState(() => localStorage.getItem(CANVAS_OPEN_KEY) === "1" || route.page !== "project");
+  const landing = chat.projectLanding;
+  const [canvasOpen, setCanvasOpen] = useState(() =>
+    Boolean(landing) || localStorage.getItem(CANVAS_OPEN_KEY) === "1" || route.page !== "project",
+  );
   const [railOpen, setRailOpen] = useState(() => localStorage.getItem(RAIL_OPEN_KEY) !== "0");
   const [canvasMax, setCanvasMax] = useState(false);
   const chatPanel = usePanelRef();
@@ -157,13 +163,33 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   }, [route]);
 
   const closeCanvas = useCallback(() => {
+    landing?.finish();
     pendingEntry.current = null;
     pendingReturn.current = canvasRegion.current?.contains(document.activeElement) ? chatOrigin.current : null;
     chatOrigin.current = null;
     if (pinned) navigate({ page: "project" });
     setCanvasOpen(false);
     setCanvasMax(false);
-  }, [pinned]);
+  }, [landing, pinned]);
+
+  useLayoutEffect(() => {
+    if (!landing) return;
+    if (route.page !== "project") {
+      // hashchange 可晚于新项目的挂载；只有用户已经离开目标才取消。
+      if (window.location.hash !== routeHref({ page: "project" })) landing.finish();
+      return;
+    }
+    if (!canvasOpen) {
+      setCanvasOpen(true);
+      return;
+    }
+    if (!landing.focusReady) return;
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === document.body) canvasContent.current?.focus({ preventScroll: true });
+      landing.finish();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [canvasOpen, landing, route.page]);
 
   function openChangePage(anchor: HTMLAnchorElement) {
     chatOrigin.current = anchor;
@@ -269,6 +295,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
         </div>
       </header>
       <main ref={canvasContent} tabIndex={-1} aria-label="画布内容"
+        aria-describedby={route.page === "project" && project ? "project-overview-title" : undefined}
         className="@container/canvas min-h-0 flex-1 overflow-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
         {onSettings ? <SettingsPage />
           : layoutDraft !== undefined ? <LayoutPage key={layoutDraft} draftId={layoutDraft} />
@@ -405,12 +432,16 @@ type ProjectSelector = {
   selectProject: (id: string) => void;
 };
 
-function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog }: ProjectSelector & {
+function LiveProject({
+  projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog, entry, finishEntry,
+}: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
   onOpenFolder: (opener?: HTMLElement) => void;
   openProject: (id: string) => void;
   refreshCatalog: () => void;
+  entry?: ProjectEntry;
+  finishEntry: () => void;
 }) {
   const loader = useCallback((signal: AbortSignal) => loadProject(projectId, signal), [projectId]);
   const { result, retry, refresh } = useResource(loader);
@@ -494,6 +525,10 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
         project={data?.project}
         chat={{
           workspace: data && { projectId, project: data.project, pages: data.pages },
+          projectLanding: entry && {
+            focusReady: result.status !== "loading" && !entry.waitForDialog,
+            finish: finishEntry,
+          },
           projects,
           revisions: data?.review.history.revisions,
           currentProjectId: projectId,
@@ -601,6 +636,8 @@ function Live() {
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [opening, setOpening] = useState(false);
+  const [entry, setEntry] = useState<ProjectEntry>();
+  const finishEntry = useCallback(() => setEntry(undefined), []);
   const folderOpener = useRef<HTMLElement | undefined>(undefined);
   const beginOpenFolder = useCallback((opener?: HTMLElement) => {
     folderOpener.current = opener;
@@ -616,22 +653,35 @@ function Live() {
   }, []);
 
   const listed = result.status === "ready" ? result.data.projects : undefined;
+  const active = listed?.find((project) => project.id === selected)?.id ?? listed?.[0]?.id;
+  const chooseProject = (id: string) => {
+    if (id !== active) setEntry({ id, waitForDialog: false });
+    selectProject(id);
+  };
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
-  const opened = useCallback((id: string) => {
+  const opened = useCallback((id: string, origin?: "folder") => {
+    setEntry(origin === "folder" && id !== active ? { id, waitForDialog: true } : undefined);
     selectProject(id);
     setOpening(false);
     if (listed?.some((project) => project.id === id)) refresh();
     else retry();
-  }, [selectProject, listed, refresh, retry]);
+  }, [active, selectProject, listed, refresh, retry]);
 
   const dialog = (
     <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开" returnFocus={folderOpener.current}
-      onSubmit={async (path) => opened((await openFolder(path)).id)} />
+      onDismissed={() => setEntry((current) =>
+        current?.waitForDialog ? { id: current.id, waitForDialog: false } : current,
+      )}
+      onSubmit={async (path) => opened((await openFolder(path)).id, "folder")} />
   );
   const chat = {
     projects: listed,
+    projectLanding: entry && {
+      focusReady: result.status !== "loading" && !entry.waitForDialog,
+      finish: finishEntry,
+    },
     onOpenFolder: beginOpenFolder,
     onOpenProject: opened,
   };
@@ -642,10 +692,11 @@ function Live() {
     body = <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
   } else {
     const { projects, library } = result.data;
-    const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
+    const projectId = active;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onOpenFolder={beginOpenFolder} openProject={opened} refreshCatalog={refresh} />
+        selectProject={chooseProject} onOpenFolder={beginOpenFolder} openProject={opened} refreshCatalog={refresh}
+        entry={entry?.id === projectId ? entry : undefined} finishEntry={finishEntry} />
     ) : (
       <Shell chat={chat}>
         {() => (

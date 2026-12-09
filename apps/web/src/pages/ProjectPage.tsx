@@ -167,6 +167,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   };
   return (
     <div className="flex min-h-full flex-col gap-4 bg-canvas px-6 pt-5 pb-8 @max-[560px]/canvas:px-3">
+      <h1 id="project-overview-title" className="text-base font-semibold [overflow-wrap:anywhere]">{project.name}</h1>
       <StateOverview project={project} filter={filter} onFilter={pickFilter} />
       <Tabs value={tab} onValueChange={setTab} className="gap-3">
         <TabsList>
