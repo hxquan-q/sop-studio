@@ -45,14 +45,17 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
           <ChevronsUpDown data-icon="inline-end" className="text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-w-[calc(100vw-2rem)] min-w-60" onCloseAutoFocus={(event) => {
-        if (!handingOffFocus.current) return;
-        handingOffFocus.current = false;
-        // 焦点交给目标工程或弹窗，关闭旧菜单时不拉回旧按钮。
-        event.preventDefault();
-      }}>
-        <DropdownMenuLabel>项目</DropdownMenuLabel>
-        <DropdownMenuGroup>
+      <DropdownMenuContent align="start" collisionPadding={8}
+        className="flex min-w-[min(15rem,calc(100vw-1rem))] max-w-[min(27rem,calc(100vw-1rem))] flex-col overscroll-contain [@media(max-height:11rem)]:block"
+        onCloseAutoFocus={(event) => {
+          if (!handingOffFocus.current) return;
+          handingOffFocus.current = false;
+          // 焦点交给目标工程或弹窗，关闭旧菜单时不拉回旧按钮。
+          event.preventDefault();
+        }}>
+        <DropdownMenuLabel className="shrink-0">项目</DropdownMenuLabel>
+        {projects.length > 0 && <DropdownMenuGroup aria-label="项目列表"
+          className="min-h-7 min-w-0 overflow-y-auto overscroll-contain [@media(max-height:11rem)]:overflow-visible">
           {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => {
             if (item.id !== project.id) handingOffFocus.current = true;
             onSelect(item.id);
@@ -61,9 +64,9 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
             {item.id === project.id && <Check aria-label="当前项目" />}
           </DropdownMenuItem>)}
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
+        </DropdownMenuGroup>}
+        <DropdownMenuSeparator className="shrink-0" />
+        <DropdownMenuGroup aria-label="项目操作" className="shrink-0">
           {onEditProject && <DropdownMenuItem onSelect={() => {
             if (!infoTrigger.current) return;
             handingOffFocus.current = true;
