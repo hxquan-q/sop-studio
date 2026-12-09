@@ -5,6 +5,7 @@ import { recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
 import type { Attachment } from "../model/Attachment";
 import type { UserMessage } from "../model/UserMessage";
+import { discardAttachmentDraft } from "./attachmentDraft";
 import { Composer } from "./Composer";
 
 vi.mock("../lib/api", async (importOriginal) => ({
@@ -30,9 +31,9 @@ async function run(action: () => Promise<unknown>) {
   }
 }
 
-function renderComposer(value = "", onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true)) {
+function renderComposer(value = "", onSend = vi.fn(async (_message: UserMessage, _interrupt: boolean) => true), draftKey?: string) {
   return render(
-    <TooltipProvider><Composer mode="dispatch" onMode={() => {}} onModel={() => {}} running={false} disabled={false}
+    <TooltipProvider><Composer draftKey={draftKey} mode="dispatch" onMode={() => {}} onModel={() => {}} running={false} disabled={false}
       value={value} onValue={() => {}} inputRef={{ current: null }} ensureConversation={async () => "c1"}
       onSend={onSend} onStop={() => {}} run={run} /></TooltipProvider>,
   );
@@ -46,6 +47,7 @@ function drop(target: Element, ...files: File[]) {
 
 afterEach(() => {
   cleanup();
+  discardAttachmentDraft("c1");
   sessionStorage.clear();
 });
 
@@ -125,4 +127,48 @@ it("工程师可显式移除失败文件后继续发送，其余文件不被移�
   expect(onSend).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
   expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ attachments: [uploaded] }), false);
+});
+
+it("切出再回来仍等待原附件回执，旧编辑器完成上传后直接更新新编辑器", async () => {
+  const file = new File(["STEP"], "keep.step");
+  const receipt: Attachment = { id: "keep", name: file.name, mediaType: file.type, bytes: file.size };
+  let finish!: (value: Attachment) => void;
+  vi.mocked(uploadAttachment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const send = vi.fn(async (_message: UserMessage, _interrupt: boolean) => false);
+  const first = renderComposer("原会话草稿", send, "c1");
+  drop(first.container.querySelector("[data-slot=composer]")!, file);
+  expect(await screen.findByText("正在上传")).toBeVisible();
+  first.unmount();
+
+  const other = renderComposer("另一个会话", send, "c2");
+  expect(screen.queryByText(file.name)).not.toBeInTheDocument();
+  other.unmount();
+
+  renderComposer("原会话草稿", send, "c1");
+  const button = screen.getByRole("button", { name: "发送" });
+  expect(screen.getByText(file.name)).toBeVisible();
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "Enter" });
+  expect(send).not.toHaveBeenCalled();
+
+  await act(async () => { finish(receipt); });
+  expect(screen.getByRole("button", { name: "移除 keep.step" })).toBeVisible();
+  expect(button).toHaveAttribute("aria-disabled", "false");
+  fireEvent.click(button);
+  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ attachments: [receipt] }), false);
+});
+
+it("已删除会话淘汰正在上传的队列，迟到的回执不会再写回草稿", async () => {
+  const one = new File(["STEP"], "late.step");
+  const two = new File(["BOM"], "not-requested.csv");
+  let finish!: (value: Attachment) => void;
+  vi.mocked(uploadAttachment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const mount = renderComposer("将删除的会话", undefined, "c1");
+  drop(mount.container.querySelector("[data-slot=composer]")!, one, two);
+  expect(await screen.findByText("正在上传")).toBeVisible();
+  act(() => { discardAttachmentDraft("c1"); });
+  mount.unmount();
+  await act(async () => { finish({ id: "late", name: one.name, mediaType: one.type, bytes: one.size }); });
+  expect(uploadAttachment).toHaveBeenCalledExactlyOnceWith("c1", one);
+  expect(sessionStorage.getItem("sop-studio.draft:c1")).toBeNull();
 });

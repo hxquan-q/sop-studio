@@ -2,7 +2,7 @@ import {
   ArrowUp, Check, ChevronDown, Eye, FileSpreadsheet, FileText, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, TriangleAlert, X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia,
   AttachmentTitle,
@@ -20,7 +20,7 @@ import { createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from 
 import { announceWrites, uploadAttachment } from "../lib/chat";
 import { formatBytes } from "../lib/labels";
 import { navigate } from "../lib/route";
-import type { Attachment as AttachmentFile } from "../model/Attachment";
+import { attachmentDraft, bindAttachmentDraft, type UploadItem } from "./attachmentDraft";
 import { readDraft, saveDraft } from "./drafts";
 import type { ChatMode } from "../model/ChatMode";
 import type { ChatSettings } from "../model/ChatSettings";
@@ -43,14 +43,6 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 };
 
 const WORKBOOK = /\.xlsx$/i;
-
-type UploadItem = {
-  id: number;
-  file: File;
-  state: "queued" | "uploading" | "failed";
-  error?: string;
-  retry?: boolean;
-};
 
 export function Composer({
   draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, stopping = false, disabled, value, onValue, inputRef,
@@ -88,10 +80,9 @@ export function Composer({
 }) {
   const [mentions, setMentions] = useState<string[]>(() => readDraft(draftKey).mentions);
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [attachments, setAttachments] = useState<AttachmentFile[]>(() => readDraft(draftKey).attachments);
-  const uploadsRef = useRef<UploadItem[]>([]);
-  const sequence = useRef(0);
-  const [uploads, setUploads] = useState<UploadItem[]>([]);
+  const [files] = useState(() => attachmentDraft(draftKey));
+  const { items: uploads } = useSyncExternalStore(files.subscribe, files.getSnapshot);
+  const attachments = files.receipts();
   const sendInFlight = useRef(false);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -110,7 +101,7 @@ export function Composer({
     };
   }, []);
 
-  useEffect(() => saveDraft(draftKey, { mentions, attachments }), [draftKey, mentions, attachments]);
+  useEffect(() => saveDraft(draftKey, { mentions }), [draftKey, mentions]);
 
   useEffect(() => {
     if (!pickRef) return;
@@ -134,14 +125,14 @@ export function Composer({
 
   async function submit(interrupt: boolean) {
     if (empty || sendInFlight.current || disabled || stopping ||
-      uploadsRef.current.length > 0 || recognizingRef.current > 0 || workbooks.length > 0) return;
+      files.discarded || files.getSnapshot().items.length > 0 || recognizingRef.current > 0 || workbooks.length > 0) return;
     sendInFlight.current = true;
     setSending(true);
     const sent = await onSend({
       text: value.trim(),
       mentions: mentionReferences(mentions),
       focus: focusOn,
-      attachments,
+      attachments: files.receipts(),
     }, interrupt);
     // 换了对话这个输入框就卸下了，不能去清新对话的输入。
     if (!mounted.current) return;
@@ -150,7 +141,7 @@ export function Composer({
     if (sent) {
       onValue("");
       setMentions([]);
-      setAttachments([]);
+      files.changeReceipts(() => []);
     }
   }
 
@@ -164,50 +155,40 @@ export function Composer({
     }
   }
 
-  function changeUploads(change: (current: UploadItem[]) => UploadItem[]) {
-    uploadsRef.current = change(uploadsRef.current);
-    if (mounted.current) setUploads(uploadsRef.current);
-  }
-
   async function upload(entries: UploadItem[], trigger?: HTMLButtonElement) {
     let cid: string;
     try {
-      cid = await ensureConversation();
+      cid = files.conversationId ?? await ensureConversation();
+      bindAttachmentDraft(files, cid);
     } catch (error) {
       const ids = new Set(entries.map(({ id }) => id));
-      changeUploads((list) => list.map((item) => ids.has(item.id)
+      files.change((list) => list.map((item) => ids.has(item.id)
         ? { ...item, state: "failed", error: errorText(error) } : item));
       return;
     }
     for (const { id, file } of entries) {
-      changeUploads((list) => list.map((item) => item.id === id ? { ...item, state: "uploading" } : item));
+      if (files.discarded) return;
+      files.change((list) => list.map((item) => item.id === id ? { ...item, state: "uploading" } : item));
       try {
         const receipt = await uploadAttachment(cid, file);
-        if (mounted.current) {
-          setAttachments((list) => [...list, receipt]);
-          if (document.activeElement === trigger) inputRef.current?.focus({ preventScroll: true });
-        } else {
-          saveDraft(cid, { attachments: [...readDraft(cid).attachments, receipt] });
-        }
-        changeUploads((list) => list.filter((item) => item.id !== id));
+        if (mounted.current && document.activeElement === trigger) inputRef.current?.focus({ preventScroll: true });
+        files.complete(id, receipt);
       } catch (error) {
-        changeUploads((list) => list.map((item) => item.id === id
+        files.change((list) => list.map((item) => item.id === id
           ? { ...item, state: "failed", error: errorText(error) } : item));
       }
     }
   }
 
-  async function stage(files: File[]) {
-    if (!files.length || disabled || sendInFlight.current || !mounted.current) return;
-    const entries = files.map((file): UploadItem => ({ id: ++sequence.current, file, state: "queued" }));
-    changeUploads((list) => [...list, ...entries]);
-    await upload(entries);
+  async function stage(selection: File[]) {
+    if (!selection.length || disabled || sendInFlight.current || !mounted.current || files.discarded) return;
+    await upload(files.enqueue(selection));
   }
 
   function retry(id: number, trigger: HTMLButtonElement) {
-    const item = uploadsRef.current.find((entry) => entry.id === id && entry.state === "failed");
+    const item = files.getSnapshot().items.find((entry) => entry.id === id && entry.state === "failed");
     if (!item || disabled || sendInFlight.current) return;
-    changeUploads((list) => list.map((entry) => entry.id === id
+    files.change((list) => list.map((entry) => entry.id === id
       ? { ...entry, state: "queued", error: undefined, retry: true } : entry));
     void upload([item], trigger);
   }
@@ -316,7 +297,7 @@ export function Composer({
                     </AttachmentContent>
                     <AttachmentActions>
                       <AttachmentAction aria-label={`移除 ${file.name}`}
-                        onClick={() => setAttachments((list) => list.filter((f) => f.id !== file.id))}>
+                        onClick={() => files.changeReceipts((list) => list.filter((f) => f.id !== file.id))}>
                         <X />
                       </AttachmentAction>
                     </AttachmentActions>
@@ -353,7 +334,7 @@ export function Composer({
                         </AttachmentAction>
                         {state === "failed" && (
                           <AttachmentAction aria-label={`移除 ${file.name}`} onClick={() => {
-                            changeUploads((list) => list.filter((item) => item.id !== id));
+                            files.change((list) => list.filter((item) => item.id !== id));
                             inputRef.current?.focus({ preventScroll: true });
                           }}><X /></AttachmentAction>
                         )}
