@@ -190,6 +190,25 @@ pub struct Panel {
     pub rect: Rect,
 }
 
+impl Panel {
+    pub const ARCHIVED_PNG_DIRECTORY: &str = "media/";
+    pub const ARCHIVED_PNG_EXTENSION: &str = ".png";
+    pub const ARCHIVED_PNG_DIGEST_LEN: usize = 16;
+
+    /// Studio 按 SHA-256 前缀归档的配图。普通旧图片没有可核对的摘要。
+    pub fn archived_image_digest(&self) -> Option<&str> {
+        let prefix = self
+            .image
+            .strip_prefix(Self::ARCHIVED_PNG_DIRECTORY)?
+            .strip_suffix(Self::ARCHIVED_PNG_EXTENSION)?;
+        (prefix.len() == Self::ARCHIVED_PNG_DIGEST_LEN
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .then_some(prefix)
+    }
+}
+
 /// 标注框及其指针。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

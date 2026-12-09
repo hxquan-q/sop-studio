@@ -1,5 +1,6 @@
 //! 对最终 XLSX 逐页复审：把文件里的实际内容与配方期望逐项比对。
 
+use sha2::{Digest, Sha256};
 use sop_model::{
     AuditResult, CompanyLibrary, DocumentField, FieldRef, Finding, HeaderField, HeaderFlag, Layout,
     MaterialAttr, Page, Project, Severity, SheetField, SignRole, Source, SourceKind, TableColumn,
@@ -124,7 +125,7 @@ fn audit_book(
         let sheet_drafts = draft::sheet_findings(layout, page, &sheet, ingested)?;
         draft |= !sheet_drafts.is_empty();
         findings.extend(sheet_drafts);
-        findings.extend(check_page(layout, page, &sheet, ingested)?);
+        findings.extend(check_page(layout, page, &sheet, Some(book), ingested)?);
     }
     findings.extend(allocation.findings());
     Ok(AuditResult {
@@ -157,14 +158,20 @@ pub(crate) fn layout<'a>(library: &'a CompanyLibrary, id: &str) -> Result<&'a La
         .ok_or_else(|| AuditError::MissingLayout(id.to_owned()))
 }
 
-/// 复审一张工序页。
+/// 复审一张工序页。只给工作表时，不能核对工作簿包内的图片字节。
 pub fn audit_page(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Finding>> {
     let mut findings = draft::sheet_findings(layout, page, sheet, false)?;
-    findings.extend(check_page(layout, page, sheet, false)?);
+    findings.extend(check_page(layout, page, sheet, None, false)?);
     Ok(findings)
 }
 
-fn check_page(layout: &Layout, page: &Page, sheet: &Sheet, ingested: bool) -> Result<Vec<Finding>> {
+fn check_page(
+    layout: &Layout,
+    page: &Page,
+    sheet: &Sheet,
+    book: Option<&Workbook>,
+    ingested: bool,
+) -> Result<Vec<Finding>> {
     let mut check = Check {
         layout,
         page,
@@ -177,7 +184,7 @@ fn check_page(layout: &Layout, page: &Page, sheet: &Sheet, ingested: bool) -> Re
     check.parameters()?;
     check.tools()?;
     check.checkboxes(ingested);
-    check.panels();
+    check.panels(book);
     check.callouts();
     check.document()?;
     check.signoff()?;
@@ -520,7 +527,7 @@ impl Check<'_> {
         }
     }
 
-    fn panels(&mut self) {
+    fn panels(&mut self, book: Option<&Workbook>) {
         let grid = Grid::new(&self.layout.map.grid);
         let slots = self
             .layout
@@ -530,9 +537,12 @@ impl Check<'_> {
             .filter_map(|name| grid.area(name).map(|(cell, area)| (name, cell, area)))
             .collect::<Vec<_>>();
         for panel in &self.page.panels {
-            let picture = read::shape(self.sheet, &panel.id)
-                .filter(|s| matches!(s.kind, ShapeKind::Pic { media: Some(_) }));
-            let Some(picture) = picture else {
+            let Some((picture, media)) =
+                read::shape(self.sheet, &panel.id).and_then(|shape| match &shape.kind {
+                    ShapeKind::Pic { media: Some(media) } => Some((shape, media)),
+                    _ => None,
+                })
+            else {
                 self.push(Issue {
                     key: format!("panel:{}", panel.id),
                     severity: Severity::Blocking,
@@ -553,12 +563,37 @@ impl Check<'_> {
                 cx: i64::from(panel.rect.cx),
                 cy: i64::from(panel.rect.cy),
             };
-            // 只有配方落在已登记图位内时，才能确定该图片应占哪个图位。
-            let Some((expected, _, area)) = slots
+            let registered = slots
                 .iter()
                 .filter(|(_, _, area)| contains_panel(area, &planned, 0))
-                .min_by_key(|(_, _, area)| area.cx.saturating_mul(area.cy))
-            else {
+                .min_by_key(|(_, _, area)| area.cx.saturating_mul(area.cy));
+            if let (Some(expected), Some(bytes)) = (
+                panel.archived_image_digest(),
+                book.and_then(|book| book.part(media)),
+            ) {
+                let actual: String = Sha256::digest(bytes)
+                    .iter()
+                    .take(expected.len() / 2)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                // Excel 另存也可能重编码原图，字节变化需要人核对，而不是一律阻断。
+                if actual != expected {
+                    self.push(Issue {
+                        key: format!("panel:{}:image", panel.id),
+                        severity: Severity::Review,
+                        target: FieldRef::Panel {
+                            id: panel.id.clone(),
+                        },
+                        message: "内嵌图片与已保存出图不同，请人工核对",
+                        expected: expected.to_owned(),
+                        actual,
+                        cell: registered.map(|(_, cell, _)| *cell),
+                        sources: &[],
+                    });
+                }
+            }
+            // 只有配方落在已登记图位内时，才能确定该图片应占哪个图位。
+            let Some((expected, _, area)) = registered else {
                 continue;
             };
             let actual = picture.bounds(&grid);
