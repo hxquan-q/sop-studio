@@ -15,7 +15,7 @@ use sop_model::{
 use crate::camera::{Bounds, Orbit, Vec3, add, dot, scale, sub};
 use crate::plan::{self, Mark};
 use crate::session::Session;
-use crate::{RenderError, RenderedView, ViewRequest};
+use crate::{FocusTarget, RenderError, RenderedView, ViewRequest};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 冷读大装配实测接近 36 分钟，留足余量。
@@ -593,7 +593,11 @@ impl Renderer {
             });
         }
         let mut marks = Vec::with_capacity(focus.len());
-        for (index, (part, target)) in focus.iter().zip(&request.focus).enumerate() {
+        for (index, (part, text)) in focus
+            .iter()
+            .zip(callout_labels(focus, &request.focus))
+            .enumerate()
+        {
             let k = index + 1;
             let id = format!("{}{k}", request.callout_prefix);
             let hit = shot.hits.get(index).cloned().flatten();
@@ -626,10 +630,7 @@ impl Renderer {
             }
             marks.push(Mark {
                 k,
-                text: target
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| display_name(&part.name).to_owned()),
+                text,
                 tip: shot.orbit.project(point, size[0], size[1]),
                 anchored: hit.is_some(),
             });
@@ -792,6 +793,34 @@ fn image_size(rect: Rect) -> [u32; 2] {
     let shrink = (MAX_SIDE / width.max(height)).min(1.0);
     let side = |value: f64| (value * shrink).round().max(MIN_SIDE) as u32;
     [side(width), side(height)]
+}
+
+fn callout_labels(focus: &[Part], targets: &[FocusTarget]) -> Vec<String> {
+    let selected: Vec<_> = focus
+        .iter()
+        .zip(targets)
+        .map(|(part, target)| {
+            let label = target
+                .label
+                .as_deref()
+                .unwrap_or_else(|| display_name(&part.name));
+            (part, target.label.is_some(), label)
+        })
+        .collect();
+    let mut counts = BTreeMap::new();
+    for (_, _, label) in &selected {
+        *counts.entry(*label).or_insert(0_usize) += 1;
+    }
+    selected
+        .into_iter()
+        .map(|(part, manual, label)| {
+            if !manual && counts.get(label).is_some_and(|&count| count > 1) {
+                format!("[{}] {label}", join(&part.path))
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// 去掉组件名末尾的实例序号，如「密封圈:1」显示为「密封圈」。
@@ -1038,5 +1067,39 @@ mod tests {
         assert_eq!(sampled.last().map(|part| part.path.clone()), Some(vec![19]));
         assert_eq!(probe_sample(&parts[..4], 6).len(), 4);
         Ok(())
+    }
+
+    #[test]
+    fn conflicting_defaults_use_exact_paths_without_rewriting_manual_labels() {
+        let fixture = |leaf, name: &str| Part {
+            path: vec![2, leaf],
+            name: name.into(),
+            definitions: Vec::new(),
+            bounds: Bounds {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+        };
+        let parts = [
+            fixture(4, "支架:1"),
+            fixture(5, "支架:2"),
+            fixture(6, "垫圈:1"),
+        ];
+        let mut targets: Vec<_> = parts
+            .iter()
+            .map(|part| FocusTarget {
+                occurrence: join(&part.path),
+                label: None,
+            })
+            .collect();
+        assert_eq!(
+            callout_labels(&parts, &targets),
+            ["[2/4] 支架", "[2/5] 支架", "垫圈"]
+        );
+        targets[0].label = Some("支架".into());
+        assert_eq!(
+            callout_labels(&parts, &targets),
+            ["支架", "[2/5] 支架", "垫圈"]
+        );
     }
 }
