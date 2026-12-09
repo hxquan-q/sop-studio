@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
-use crate::cellref::CellRef;
+use crate::cellref::{CellRef, parse_range};
 use crate::dom::Element;
 use crate::error::{AuditError, Result};
 
@@ -471,6 +471,17 @@ impl Workbook {
 impl Sheet {
     pub(crate) fn row_hidden(&self, row: u32) -> bool {
         self.hidden_rows.contains(&row)
+    }
+
+    /// 扩到文件实际的合并区，只有所有行都隐藏才算整个内容区不可见。
+    pub(crate) fn cell_rows_hidden(&self, at: CellRef) -> bool {
+        let last = self
+            .merges
+            .iter()
+            .filter_map(|area| parse_range(area).ok())
+            .find(|(start, end)| *start == at && end.row >= at.row)
+            .map_or(at.row, |(_, end)| end.row);
+        (at.row..=last).all(|row| self.row_hidden(row))
     }
 }
 

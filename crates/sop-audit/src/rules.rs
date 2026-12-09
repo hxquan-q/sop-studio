@@ -226,7 +226,7 @@ fn check_page(
     };
     check.header()?;
     check.materials()?;
-    check.text()?;
+    check.text(ingested)?;
     check.parameters()?;
     check.tools()?;
     check.checkboxes(ingested);
@@ -449,11 +449,33 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn text(&mut self) -> Result<()> {
+    fn text(&mut self, ingested: bool) -> Result<()> {
         for (field, section, key) in TEXT_SECTIONS {
-            if let Some((at, want, got)) = self.field(field)?
-                && want.trim() != got.trim()
+            let Some((at, want, got)) = self.field(field)? else {
+                continue;
+            };
+            if ingested
+                && section == TextSection::Steps
+                && !want.trim().is_empty()
+                && !got.trim().is_empty()
+                && !self.sheet.hidden
+                && self.sheet.cell_rows_hidden(at)
             {
+                self.push(Issue {
+                    key: "text:steps-hidden".into(),
+                    severity: Severity::Blocking,
+                    target: FieldRef::Text {
+                        section,
+                        index: None,
+                    },
+                    message: "作业步骤区的行已全部隐藏，请恢复可见后重新交稿",
+                    expected: "可见".into(),
+                    actual: "已隐藏".into(),
+                    cell: Some(at),
+                    sources: &[],
+                });
+            }
+            if want.trim() != got.trim() {
                 self.push(Issue {
                     key: format!("text:{key}"),
                     severity: Severity::Review,

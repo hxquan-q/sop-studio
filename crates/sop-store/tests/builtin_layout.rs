@@ -327,6 +327,117 @@ fn excel_return_cannot_sign_when_a_required_operation_sheet_is_hidden() -> TestR
     Ok(())
 }
 
+fn hide_step_rows(bytes: &[u8], first: u32, last: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    use sop_writer::xml;
+
+    const PART: &str = "xl/worksheets/sheet2.xml";
+    let mut package = Package::from_bytes(bytes)?;
+    let mut xml = package.text(PART)?;
+    let root = xml::root(&xml)?.inner.ok_or("missing sheet body")?;
+    let sheet_data = xml::child(&xml, root, "sheetData")?
+        .and_then(|data| data.inner)
+        .ok_or("missing sheet data")?;
+    let mut edited = 0;
+    for mut row in xml::children(&xml, sheet_data)?.into_iter().rev() {
+        if row.local() != "row"
+            || !row
+                .attr("r")
+                .and_then(|number| number.parse::<u32>().ok())
+                .is_some_and(|number| (first..=last).contains(&number))
+        {
+            continue;
+        }
+        row.attrs.retain(|(key, _)| key != "hidden");
+        row.attrs.push(("hidden".into(), "1".into()));
+        xml.replace_range(
+            row.start_tag,
+            &xml::start_tag(&row.name, &row.attrs, row.inner.is_none()),
+        );
+        edited += 1;
+    }
+    assert_eq!(edited, last - first + 1);
+    package.set(PART, xml.into_bytes());
+    Ok(package.to_bytes()?)
+}
+
+#[test]
+fn return_with_entire_visible_sheet_step_block_hidden_cannot_be_signed() -> TestResult {
+    const ID: &str = "hidden-steps";
+    let (_dir, mut store) = empty_store()?;
+    let mut product = draft(ID)?;
+    let mut op = product.project.route[0].clone();
+    op.id = "OP3".into();
+    op.code = "OP3".into();
+    op.name = "复核位置".into();
+    product.project.route.push(op);
+    store.create_project(product, &[], None, None)?;
+    store.save_recipe(ID, "OP2", approved_recipe("核对来料"))?;
+    let mut recipe = approved_recipe("核对安装位置");
+    recipe.steps.push("记录复核结果".into());
+    store.save_recipe(ID, "OP3", recipe)?;
+
+    let first = store.generate(ID)?;
+    let (_, original) = store.revision_bytes(ID, first.number)?;
+    assert_eq!(store.gate(ID, first.number)?.gate, SignGate::Ready);
+    let signature = store.sign(
+        ID,
+        first.number,
+        &first.file.sha256,
+        "现场复核人",
+        SignRole::Approver,
+    )?;
+
+    let partial = hide_step_rows(&original, 14, 14)?;
+    let hidden = hide_step_rows(&original, 5, 14)?;
+    let workbook = Workbook::open(&hidden)?;
+    let sheet = workbook.sheet("OP3")?;
+    assert!(!sheet.hidden);
+    assert!(sheet.merges.iter().any(|range| range == "A5:N14"));
+    assert_eq!(
+        read::cell(&sheet, sop_audit::cellref::CellRef::parse("A5")?),
+        "1、核对安装位置\n2、记录复核结果"
+    );
+    if let Some(out) = std::env::var_os("SOP_HIDDEN_STEPS_TEST_EXPORT") {
+        let out = std::path::PathBuf::from(out);
+        fs::write(out.join("visible.xlsx"), &original)?;
+        fs::write(out.join("partially-hidden.xlsx"), &partial)?;
+        fs::write(out.join("steps-hidden.xlsx"), &hidden)?;
+    }
+
+    let partial = store.upload(ID, "仍有可见步骤区域.xlsx", &partial)?;
+    assert_eq!(store.gate(ID, partial.number)?.gate, SignGate::Ready);
+    let returned = store.upload(ID, "作业步骤区隐藏.xlsx", &hidden)?;
+    let review = store.review(ID)?;
+    let audit = review.audits.last().ok_or("missing returned audit")?;
+    assert_eq!(
+        (audit.verdict, store.gate(ID, returned.number)?.gate),
+        (Verdict::Blocked, SignGate::Blocked),
+        "{audit:#?}"
+    );
+    let [finding] = &audit.findings[..] else {
+        return Err(format!("expected exactly one visibility finding: {audit:#?}").into());
+    };
+    assert_eq!(finding.id, "OP3:text:steps-hidden");
+    assert_eq!(finding.page_id.as_deref(), Some("OP3"));
+    assert_eq!(finding.sources[0].reference, "OP3!A5");
+    assert!(matches!(
+        store.sign(
+            ID,
+            returned.number,
+            &returned.file.sha256,
+            "现场复核人",
+            SignRole::Approver
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+
+    let restored = store.upload(ID, "恢复步骤可见.xlsx", &original)?;
+    assert_eq!(store.gate(ID, restored.number)?.gate, SignGate::Ready);
+    assert_eq!(store.revision_bytes(ID, first.number)?.1, original);
+    assert_eq!(store.review(ID)?.signatures, vec![signature]);
+    Ok(())
+}
+
 #[test]
 fn mixed_workbook_keeps_incomplete_operation_and_pending_figure_unapproved() -> TestResult {
     const ID: &str = "mixed-steps";
