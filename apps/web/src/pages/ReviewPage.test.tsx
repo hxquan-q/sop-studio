@@ -114,3 +114,25 @@ it("把当前和历史修订的版本号做成可聚焦链接，准确标示所�
   expect(historical).toHaveAttribute("aria-current", "page");
   expect(current).not.toHaveAttribute("aria-current");
 });
+
+
+it("历史字段差异保留两个完整连续值和准确工作表，而不是截断成摘要", () => {
+  const before = "OLD_" + "PART_CTL_".repeat(20);
+  const after = "NEW_" + "PART_CTL_".repeat(20);
+  const evidence: ReviewState = {
+    ...withPageEvidence,
+    history: {
+      ...withPageEvidence.history,
+      diffs: [{ from: 1, to: 2, changes: [{
+        kind: "field", pageId: "page-next", field: { kind: "text", section: "standard" },
+        before, after, covered: false,
+      }] }],
+    },
+  };
+  render(<ReviewPage {...props} review={evidence} pages={worksheets} revision={2} />);
+  expect(screen.getByText("历史修订 R2 · 只读")).toBeInTheDocument();
+  expect(screen.getByText(before)).toHaveTextContent(before);
+  expect(screen.getByText(after)).toHaveTextContent(after);
+  expect(screen.getByRole("link", { name: "当前工序页 · 合成续页" })).toHaveAttribute("href", "#/operation/op-a/page-next");
+  expect(screen.queryByRole("button", { name: /^签署/ })).not.toBeInTheDocument();
+});

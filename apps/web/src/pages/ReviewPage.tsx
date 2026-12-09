@@ -100,12 +100,12 @@ function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
           </Badge>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-        <span className="rounded-sm bg-destructive-soft px-1.5 py-px text-destructive line-through decoration-destructive/50">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-xs">
+        <span className="min-w-0 max-w-full rounded-sm bg-destructive-soft px-1.5 py-px whitespace-pre-wrap text-destructive line-through decoration-destructive/50 wrap-anywhere">
           {change.before || "（空）"}
         </span>
-        <ArrowRight className="size-3.5 text-muted-foreground" aria-label="改为" />
-        <span className="rounded-sm bg-success-soft px-1.5 py-px text-success">{change.after || "（空）"}</span>
+        <ArrowRight className="size-3.5 shrink-0 text-muted-foreground" aria-label="改为" />
+        <span className="min-w-0 max-w-full rounded-sm bg-success-soft px-1.5 py-px whitespace-pre-wrap text-success wrap-anywhere">{change.after || "（空）"}</span>
       </div>
       {change.source && <SourceList sources={[change.source]} />}
     </li>
