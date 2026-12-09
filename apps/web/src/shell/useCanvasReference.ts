@@ -11,6 +11,7 @@ type Request = {
   anchor: string;
   sheetTab?: string;
   alignAfterLayout?: boolean;
+  returnable?: boolean;
 };
 
 function showCurrentSheet(tab: HTMLElement) {
@@ -26,10 +27,13 @@ function showCurrentSheet(tab: HTMLElement) {
 export function useCanvasReference(route: Route, projectId: string | undefined, visible: boolean) {
   const canvas = useRef<HTMLElement>(null);
   const pending = useRef<Request | null>(null);
+  const source = useRef<Request | null>(null);
+  const returning = useRef<Request | null>(null);
   const [serial, setSerial] = useState(0);
 
   function requestLanding(request: Request) {
     pending.current = request;
+    source.current = null;
     // 激活已经打开的页面也要转移焦点，此时没有 hashchange。
     setSerial((value) => value + 1);
   }
@@ -38,13 +42,36 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
     const { pageId, operationId } = destination;
     requestLanding({ projectId, origin, stillCurrent, href: routeHref(destination),
       anchor: pageId === undefined ? `operation:${operationId}` : `page:${pageId}`,
-      sheetTab: pageId === undefined ? undefined : `sheet:${pageId}` });
+      sheetTab: pageId === undefined ? undefined : `sheet:${pageId}`, returnable: true });
   }
 
   function requestWorkbook(projectId: string, revision: number, { origin, sha256 }: WorkbookLanding, stillCurrent: () => boolean) {
     requestLanding({ projectId, origin, stillCurrent, href: routeHref({ page: "review", revision }),
       anchor: `workbook:${revision}:${sha256}`, alignAfterLayout: true });
   }
+
+  function sameVisit(request: Request) {
+    return request.projectId === projectId && (selectedProjectId() ?? projectId) === request.projectId
+      && location.hash === request.href && routeHref(route) === request.href && request.stillCurrent();
+  }
+
+  function returnToReference() {
+    const request = source.current;
+    if (!visible || !request || !sameVisit(request)) return false;
+    source.current = null;
+    returning.current = request;
+    return true;
+  }
+
+  useLayoutEffect(() => {
+    if (source.current && !sameVisit(source.current)) source.current = null;
+    if (visible) return;
+    const request = returning.current;
+    returning.current = null;
+    if (request && sameVisit(request) && request.origin.isConnected && !request.origin.closest("[hidden], [inert]")) {
+      request.origin.focus({ preventScroll: true });
+    }
+  }, [route, projectId, visible]);
 
   useLayoutEffect(() => {
     const abandon = () => { pending.current = null; };
@@ -83,6 +110,7 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
     const anchor = locate(request.anchor);
     const sheetTab = request.sheetTab === undefined ? undefined : locate(request.sheetTab);
     pending.current = null;
+    if (request.returnable && (anchor || sheetTab)) source.current = request;
     if (sheetTab) showCurrentSheet(sheetTab);
     if (anchor && !anchor.closest("[hidden]") && anchor.checkVisibility?.() !== false) {
       anchor.focus({ preventScroll: true });
@@ -105,5 +133,5 @@ export function useCanvasReference(route: Route, projectId: string | undefined, 
     sheetTab?.focus({ preventScroll: true });
   }, [route, visible, projectId, serial]);
 
-  return { canvas, requestReference, requestWorkbook };
+  return { canvas, requestReference, requestWorkbook, returnToReference };
 }

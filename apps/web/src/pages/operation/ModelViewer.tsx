@@ -1,4 +1,6 @@
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Box } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -49,6 +51,9 @@ function useViewerStatus(projectId: string) {
   const [status, setStatus] = useState<ViewerStatus>();
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
+  const [preparing, setPreparing] = useState(false);
+  const [explicitlyOpened, setExplicitlyOpened] = useState(false);
+  const preparingNow = useRef(false);
   const running = status?.job?.state.kind === "running" ? status.job.id : undefined;
 
   useEffect(() => {
@@ -94,12 +99,20 @@ function useViewerStatus(projectId: string) {
   }, [busy, version]);
 
   async function prepare() {
+    if (!status || busy || running || preparingNow.current) return;
+    preparingNow.current = true;
+    setPreparing(true);
+    setExplicitlyOpened(true);
     setError("");
     try {
       const job = await prepareViewer(projectId);
       setStatus((current) => current && { ...current, job });
+      if (job.state.kind === "done") setVersion((value) => value + 1);
     } catch (failure) {
       setError(errorText(failure));
+    } finally {
+      preparingNow.current = false;
+      setPreparing(false);
     }
   }
 
@@ -108,7 +121,7 @@ function useViewerStatus(projectId: string) {
     setVersion((value) => value + 1);
   }
 
-  return { status, error, running: Boolean(running), busy, prepare, reload };
+  return { status, error, running: Boolean(running), busy, preparing, explicitlyOpened, prepare, reload };
 }
 
 /** 载入 GLB；选件位置预览复用场景，但不启用任何拾取或选择处理。 */
@@ -333,12 +346,18 @@ function Tree({ nodes }: { nodes: TreeNode[] }) {
  * 工序配图旁的三维模型。悬停高亮只按显示网格；点击把视线交给 SolidCraft 拾取，
  * 选中哪个实例只认拾取结果，再由 `focusFor` 换成出图表单的焦点选项。
  */
-export function ModelViewer({ projectId, focusFor, onFill }: {
-  projectId: string;
-  focusFor: (occurrence: string) => string | undefined;
-  onFill: (option: string) => void;
-}) {
-  const { status, error, running, busy, prepare, reload } = useViewerStatus(projectId);
+type ModelViewerProps = { projectId: string } & (
+  { mode: "browse" } | {
+    mode?: "pick";
+    focusFor: (occurrence: string) => string | undefined;
+    onFill: (option: string) => void;
+  }
+);
+
+export function ModelViewer(props: ModelViewerProps) {
+  const { projectId } = props;
+  const browse = props.mode === "browse";
+  const { status, error, running, busy, preparing, explicitlyOpened, prepare, reload } = useViewerStatus(projectId);
   // 命中结果记着拾取时的 STEP 摘要，模型换过就不再显示，免得把旧模型的实例填进表单。
   const [picked, setPicked] = useState<{ step: string; hit: PickHit | null }>();
   const [picking, setPicking] = useState(false);
@@ -348,7 +367,7 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
   const hit = picked && picked.step === status?.step ? picked.hit : undefined;
 
   async function pick(ray: Ray) {
-    if (!status || !pickable || picking) return;
+    if (browse || !status || !pickable || picking) return;
     setPicking(true);
     setPickError("");
     try {
@@ -364,13 +383,17 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
     }
   }
 
-  const view = useModelScene(url, { mode: "pick", onPick: (ray) => void pick(ray), point: hit?.point });
+  const view = useModelScene(url, browse ? { mode: "inspect" }
+    : { mode: "pick", onPick: (ray) => void pick(ray), point: hit?.point });
   const job = status?.job;
-  const option = hit ? focusFor(hit.occurrence) : undefined;
+  const option = hit && !browse ? props.focusFor(hit.occurrence) : undefined;
   const ready = Boolean(status?.model && pickable);
+  const canPrepare = !busy && !running && !preparing && !ready;
 
   return <section className="model-viewer" aria-label="三维模型">
     <div className="model-viewer-bar">
+      {browse && !status && !error && <span role="status" className="text-sm text-muted-foreground"><Spinner aria-hidden="true" />读取三维模型状态</span>}
+      {browse && !status && error && <Button type="button" size="sm" variant="outline" onClick={reload}>重试读取状态</Button>}
       {running && job?.state.kind === "running" && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />{job.state.stage}</span>}
       {!running && job?.state.kind === "failed" && <span className="text-sm text-destructive" role="alert">{job.state.reason}</span>}
       {busy && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />SolidCraft 正忙</span>}
@@ -378,18 +401,22 @@ export function ModelViewer({ projectId, focusFor, onFill }: {
       {picking && <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner />拾取中</span>}
       {(error || view.error || pickError) && <span className="text-sm text-destructive" role="alert">{error || view.error || pickError}</span>}
       <span className="model-viewer-spacer" />
-      {status && !running && !busy && !ready && <Button type="button" size="sm" variant="outline" onClick={() => void prepare()}>打开三维模型</Button>}
+      {status && ((!running && !busy && !ready) || explicitlyOpened) && <Button type="button" size="sm" variant="outline"
+        className={browse ? "min-h-11 sm:min-h-8" : undefined}
+        aria-disabled={!canPrepare} onClick={() => { if (canPrepare) void prepare(); }}>
+        {ready ? "模型已打开" : preparing || running ? "正在打开模型" : "打开三维模型"}
+      </Button>}
     </div>
     {url && <div className="model-viewer-body">
-      <div className="model-viewer-stage" ref={view.host} data-pickable={pickable ? "true" : undefined} />
+      <div className="model-viewer-stage" ref={view.host} data-pickable={!browse && pickable ? "true" : undefined} />
       {view.tree.length > 0 && <nav className="model-viewer-tree" aria-label="装配树"><Tree nodes={view.tree} /></nav>}
     </div>}
     {hit === null && <p className="model-viewer-hit" role="status">未命中</p>}
-    {hit && <div className="model-viewer-hit" role="status">
+    {hit && !browse && <div className="model-viewer-hit" role="status">
       <strong>{hit.name ?? hit.occurrence}</strong>
       <code>{hit.occurrence}</code>
       {hit.body && <span>{hit.body}</span>}
-      <Button type="button" size="sm" disabled={!option} onClick={() => option && onFill(option)}>填入焦点件</Button>
+      <Button type="button" size="sm" disabled={!option} onClick={() => option && props.onFill(option)}>填入焦点件</Button>
     </div>}
   </section>;
 }
@@ -408,4 +435,31 @@ export function CadBoundsScene({ url, bounds, occurrence }: {
       <p role="alert" className="text-sm text-destructive">无法载入三维模型</p>
     </div>}
   </div>;
+}
+
+
+export function WorkbenchModelDialog({ projectId, disabled }: { projectId: string; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const title = useRef<HTMLHeadingElement>(null);
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <DialogTrigger asChild>
+      <Button type="button" variant="ghost" size="sm" disabled={disabled}>
+        <Box data-icon="inline-start" />三维模型
+      </Button>
+    </DialogTrigger>
+    {open && <DialogContent showCloseButton={false}
+      className="grid min-w-0 max-h-[calc(100dvh-1.5rem)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:max-w-3xl"
+      onOpenAutoFocus={(event) => { event.preventDefault(); title.current?.focus(); }}>
+      <header className="border-b px-4 py-3">
+        <DialogTitle tabIndex={-1} ref={title} className="outline-none">工序三维模型</DialogTitle>
+        <DialogDescription className="sr-only">查看当前项目的模型，不生成工序图。</DialogDescription>
+      </header>
+      <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3">
+        <ModelViewer projectId={projectId} mode="browse" />
+      </div>
+      <footer className="flex justify-end border-t bg-muted/30 px-4 py-2">
+        <DialogClose asChild><Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-8">返回纸面</Button></DialogClose>
+      </footer>
+    </DialogContent>}
+  </Dialog>;
 }

@@ -31,7 +31,7 @@ import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
-import { ModelViewer } from "./ModelViewer";
+import { ModelViewer, WorkbenchModelDialog } from "./ModelViewer";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { RenderStatus } from "./RenderStatus";
 import { SheetPreview } from "./SheetPreview";
@@ -236,6 +236,7 @@ function PageWorkspace({
               disabled={authoring.locked || editing || render.busy} onClick={(event) => openDock({ kind: "render" }, event.currentTarget)}>
               <ImagePlus data-icon="inline-start" />生成工序图
             </Button> : <Badge variant="outline" className="text-muted-foreground">{render ? "未配置图位" : "工序图不可用"}</Badge>}
+            {render && <WorkbenchModelDialog projectId={project.id} disabled={editing || authoring.locked} />}
           </>}
           <Button ref={inspectButton} type="button" variant="ghost" size="sm" aria-expanded={dock?.kind === "inspect"}
             aria-controls={dock ? dockId : undefined} disabled={editing} onClick={(event) => {

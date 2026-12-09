@@ -73,7 +73,7 @@ export function WorkbenchShell({ project, chat, children }: {
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
-  const { canvas, requestReference, requestWorkbook } = useCanvasReference(route, ws?.projectId, showCanvas);
+  const { canvas, requestReference, requestWorkbook, returnToReference } = useCanvasReference(route, ws?.projectId, showCanvas);
   const currentRevision = route.page === "review"
     ? route.revision ?? chat.revisions?.reduce<number | undefined>((max, entry) => Math.max(max ?? 0, entry.number), undefined)
     : undefined;
@@ -158,7 +158,7 @@ export function WorkbenchShell({ project, chat, children }: {
     if (next === "agent") {
       landing?.finish();
       pendingEntry.current = null;
-      pendingReturn.current = canvas.current?.contains(document.activeElement) ? chatOrigin.current : null;
+      pendingReturn.current = !returnToReference() && canvas.current?.contains(document.activeElement) ? chatOrigin.current : null;
       chatOrigin.current = null;
     }
     if (compact) setCompactPane(next === "agent" ? "agent" : "canvas");
