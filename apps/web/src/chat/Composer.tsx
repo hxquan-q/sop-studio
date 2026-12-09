@@ -1,11 +1,11 @@
 import {
-  ArrowUp, Check, ChevronDown, Eye, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
+  ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
@@ -25,7 +25,7 @@ import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, mentionItems, mentionReferences, modeLabels, referenceKey, type Workspace } from "./labels";
 import { DraftAttachments, type DraftFile, type FileAction } from "./DraftAttachments";
 import { DraftReferences } from "./DraftReferences";
-import { usableModels } from "./useChatSettings";
+import { ModelPicker } from "./ModelPicker";
 import { controlPending, type ControlPhase } from "./useControlRequest";
 
 const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
@@ -47,7 +47,7 @@ const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity
 export function Composer({
   draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
-  attachmentsDisabled = false, stillActive = () => true,
+  attachmentsDisabled = false, modelUnavailable = false, stillActive = () => true,
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -80,6 +80,8 @@ export function Composer({
   stopPhase?: ControlPhase;
   restoreRef?: RefObject<((text: string) => boolean) | null>;
   attachmentsDisabled?: boolean;
+  /** 当前选择无法投递；文字、文件草稿和模型切换仍可编辑。 */
+  modelUnavailable?: boolean;
   stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
 }) {
@@ -156,8 +158,6 @@ export function Composer({
   }, [pickRef]);
 
   const focusKey = focus ? JSON.stringify([mentionProject, focus]) : "";
-  const providers = usableModels(settings);
-  const spec = providers.find((p) => p.id === model?.providerId)?.models.find((m) => m.id === model?.model);
   const empty = !value.trim();
   const preparing = Boolean(fileAction);
   const filesLocked = disabled || attachmentsDisabled || preparing || sending;
@@ -166,7 +166,7 @@ export function Composer({
   const stopping = running && controlPending(stopPhase);
   useLayoutEffect(() => { if (stopping) stopEpoch.current += 1; }, [stopping]);
   const attachmentsOnly = empty && files.length > 0;
-  const actionDisabled = (empty && !attachmentsOnly) || sending || disabled || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
+  const actionDisabled = (empty && !attachmentsOnly) || sending || disabled || modelUnavailable || preparing || stopping || unchecked || undecided || Boolean(files.length && attachmentsDisabled);
   const interruptDisabled = actionDisabled || empty || !interruptTarget;
   const primaryLabel = attachmentsOnly ? (running ? "排队附件" : "发送附件") : (running ? "排队发送" : "发送");
   useImperativeHandle(restoreRef, () => (text: string) => {
@@ -454,31 +454,7 @@ export function Composer({
                 </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <InputGroupButton aria-label={`模型：${model?.model ?? "未选择"}`} disabled={disabled} className="min-w-0 max-w-28 @min-[34rem]/agent:max-w-44">
-                  {spec?.vision && <Eye aria-label="能读图" />}
-                  <span className="truncate">{model?.model ?? "未配置模型"}</span>
-                  <ChevronDown className="text-muted-foreground" />
-                </InputGroupButton>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="max-h-80 min-w-56">
-                {providers.map((provider) => (
-                  <DropdownMenuGroup key={provider.id}>
-                    <DropdownMenuLabel>{provider.name}</DropdownMenuLabel>
-                    {provider.models.map((m) => (
-                      <DropdownMenuItem key={m.id} onSelect={() => onModel({ providerId: provider.id, model: m.id })}>
-                        <span className="truncate">{m.id}</span>
-                        <span className="ml-auto flex items-center gap-1.5">
-                          {m.vision && <Eye aria-label="能读图" className="text-muted-foreground" />}
-                          {provider.id === model?.providerId && m.id === model.model && <Check />}
-                        </span>
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuGroup>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <ModelPicker settings={settings} model={model} disabled={disabled} onModel={onModel} />
           </div>
           <div role="group" aria-label="消息发送动作" className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             {running && <>

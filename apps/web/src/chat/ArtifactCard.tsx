@@ -109,6 +109,10 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
             <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>
           </div>
           <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
+          {revisionEvidence && <AttachmentDescription className="whitespace-normal">对话内不可预览 · 可下载或查看修订</AttachmentDescription>}
+          {!target && <AttachmentDescription className="whitespace-normal">
+            {artifact.kind === "panel" ? "在工序页核对当前图位" : "在生成与复审页核对已归档修订"}
+          </AttachmentDescription>}
         </AttachmentContent>
         {target && action && <AttachmentActions className="col-start-2 min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
           {preview && <ArtifactPreview key={preview} title={title} location={detail} fileUrl={preview}

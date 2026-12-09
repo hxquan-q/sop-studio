@@ -55,6 +55,7 @@ export type TurnView = {
   finishedAt?: string;
   outcome?: TurnOutcome;
   parts: Part[];
+  executionObserved: boolean;
   /** 本轮写入，按写入先后。 */
   writes: PageWrite[];
   conflicts: { pageId: string; by: Actor }[];
@@ -139,6 +140,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
           model: body.model,
           startedAt: event.at,
           parts: [],
+          executionObserved: false,
           writes: [],
           conflicts: [],
           pages: [],
@@ -149,6 +151,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       }
       case "reply":
+        if (turn && body.text.trim() && (actor.kind === "agent" || sub?.info.turnId === turn.id)) turn.executionObserved = true;
         if (last?.kind === "reply") last.text += body.text;
         else push({ kind: "reply", key, text: body.text });
         break;
@@ -165,6 +168,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
           (actor.kind === "studio" ? calls.get(callKey(body.callId, "agent")) : undefined);
         if (call && !call.outcome) {
           call.outcome = body.outcome;
+          if (turn && body.outcome.kind === "ok") turn.executionObserved = true;
           call.finishedAt = event.at;
           call.pages = body.pages;
           // 旧服务没有结构化出图回执；不读取 output 来猜作业身份。
@@ -181,6 +185,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
       case "job": {
         const known = jobs[body.jobId];
         if (known && (known.conversationId !== event.conversationId || known.turnId !== event.turnId || known.state.kind !== "running")) break;
+        if (turn && (body.state.kind === "running" || body.state.kind === "completed")) turn.executionObserved = true;
         jobs[body.jobId] = { conversationId: event.conversationId, turnId: event.turnId,
           title: body.title, done: body.done, total: body.total, state: body.state };
         if (!known) push({ kind: "job", key, jobId: body.jobId });
@@ -207,6 +212,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       }
       case "subAgent": {
+        if (turn && body.agent.turnId === turn.id && body.agent.state.kind === "running") turn.executionObserved = true;
         const known = agents[body.agent.id];
         if (known) {
           known.info = body.agent;
@@ -224,6 +230,7 @@ export function replay(events: readonly ChatEvent[]): Replay {
         const { write } = body;
         const owner = turns.get(write.turnId);
         owner?.writes.push(write);
+        if (turn && turn === owner && write.state.kind === "draft") turn.executionObserved = true;
         if (write.target.kind !== "panel") break;
         const id = JSON.stringify([event.conversationId, write.projectId, write.turnId, write.id]);
         const prior = panels.get(id);
@@ -292,6 +299,17 @@ function publicActivity(body: { kind: string }) {
   if (body.kind === "thought") return "modelWorking";
   if (body.kind !== "activity" || !("stage" in body)) return undefined;
   return body.stage === "modelWorking" || body.stage === "toolPermissionDenied" ? body.stage : undefined;
+}
+
+/** A legacy tool call can be a request that Studio later rejects, not evidence of execution. */
+export function runningTurnActivity(state: Replay): "accepted" | "toolRequested" | "working" | undefined {
+  const turn = state.running;
+  if (!turn) return undefined;
+  if (turn.executionObserved) return "working";
+  const pendingToolCall = (part: Part) => part.kind === "tools" && part.calls.some(({ outcome }) => !outcome);
+  const pending = turn.parts.some((part) => pendingToolCall(part) ||
+    (part.kind === "agents" && part.ids.some((id) => state.agents[id]?.info.turnId === turn.id && state.agents[id]?.blocks.some(pendingToolCall))));
+  return pending ? "toolRequested" : "accepted";
 }
 
 export function waitingQuestion(state: Replay): string | undefined {

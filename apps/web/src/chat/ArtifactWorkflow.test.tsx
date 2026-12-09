@@ -111,6 +111,7 @@ it("历史图片或文件摘要不一致时不提供入口，旧图位链接也�
   expect(await screen.findByText("当前项目中未匹配到此版本的配图", {}, hydrated)).toBeInTheDocument();
   expect(screen.getByText("当前项目中未匹配到此修订的文件摘要")).toBeInTheDocument();
   expect(screen.queryByRole("link", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /预览 工序配图/ })).not.toBeInTheDocument();
   window.location.hash = routeHref({ page: "operation", operationId: "op", pageId, panelFocus: { id: panelId, projectId: pid, image } });
   expect(await screen.findByText("找不到此版本的工序配图")).toBeVisible();
   expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
@@ -123,6 +124,7 @@ it("已打开其他项目的对话时不显示产物操作，也不读取那段�
   await screen.findByText("生成配图和工作簿", {}, hydrated);
   expect(screen.queryByRole("group", { name: /工序配图|SOP 工作簿/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: /查看配图|查看工作簿修订/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /预览 工序配图/ })).not.toBeInTheDocument();
 });
 
 it("不从显示文本、失败结果、跨轮编号或其他工具推断修订", () => {
@@ -173,4 +175,47 @@ it("同一产物区只预览确切 PNG；工作簿保留修订入口、原始下
   fireEvent.click(evidence);
   expect(within(workbook).getByText(digest)).toBeVisible();
   expect(fetcher.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+});
+
+it("同一图位 PNG 可独立预览和重读；关闭还原焦点，定位仍到确切续页", async () => {
+  const fetcher = serve();
+  render(<App />);
+  const preview = await screen.findByRole("button", { name: "预览 工序配图 · 图位 2：20 定位盖板 · 装配续页" }, hydrated);
+  const previous = window.location.hash;
+  preview.focus();
+  fireEvent.click(preview);
+  const dialog = await screen.findByRole("dialog", { name: "工序配图 · 图位 2" });
+  expect(within(dialog).getByText("20 定位盖板 · 装配续页 · 草稿图位 PNG")).toBeVisible();
+  expect(within(dialog).getByRole("status")).toHaveTextContent("正在读取配图");
+  expect(dialog.querySelector("img")).toHaveAttribute("src", `/api/projects/project/files/${image}`);
+  fireEvent.error(dialog.querySelector("img")!);
+  expect(within(dialog).getByRole("alert")).toHaveTextContent("无法读取配图");
+  expect(within(dialog).queryByRole("img")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "重新读取预览" }));
+  expect(dialog.querySelector("img")).toHaveAttribute("src", `/api/projects/project/files/${image}?preview-attempt=1`);
+  fireEvent.load(dialog.querySelector("img")!);
+  expect(within(dialog).getByRole("img")).toBeVisible();
+  expect(window.location.hash).toBe(previous);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(preview).toHaveFocus());
+  fireEvent.click(preview);
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("link", { name: "在工序定位图位" }));
+  const dock = await screen.findByRole("complementary", { name: "工序检查器" });
+  await waitFor(() => expect(dock).toHaveFocus());
+  expect(within(dock).getByRole("img", { name: "当前工序配图" })).toHaveAttribute("src", `/api/projects/project/files/${image}`);
+  expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it("归档 XLSX 不用其他版本替代预览，凭证和下载仍对应同一份修订", async () => {
+  const fetcher = serve();
+  render(<App />);
+  const archive = within(await screen.findByRole("group", { name: "SOP 工作簿 · R1" }, hydrated));
+  expect(archive.getByText("对话内不可预览 · 可下载或查看修订")).toBeVisible();
+  expect(archive.queryByRole("button", { name: /预览/ })).toBeNull();
+  fireEvent.click(archive.getByRole("button", { name: "归档凭证" }));
+  expect(archive.getByText(digest)).toBeVisible();
+  expect(archive.getByText("Studio 生成")).toBeVisible();
+  expect(archive.getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(fetcher.mock.calls.some(([url]) => url.endsWith("/revisions/1/file"))).toBe(false);
 });

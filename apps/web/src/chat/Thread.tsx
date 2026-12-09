@@ -111,7 +111,7 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   <span className="text-muted-foreground">{modeLabels[turn.mode]}</span>
                 </MessageHeader>}
                 <TurnBlocks blocks={group.blocks} ctx={ctx} live={live} isTail={isTail} turn={turn} />
-                {isTail && live && group.blocks.length === 0 && <Trace>
+                {isTail && live && !ctx.stopping && !turn.executionObserved && group.blocks.length === 0 && <Trace>
                   <TraceLine>
                     <TraceIcon><LoaderCircle className="text-primary motion-safe:animate-spin" /></TraceIcon>
                     <TraceTitle>已接收，等待执行</TraceTitle>

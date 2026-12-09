@@ -265,3 +265,19 @@ it("工具被阻断时无需展开也能看到安全提示，原始字段不显�
   expect(within(tool).getByText("核对前置条件或工程师审批。")).toBeVisible();
   expect(within(tool).queryByText(/private-/)).not.toBeInTheDocument();
 });
+
+it("顶部等待和正文一致；工具请求和实际执行分开，插话不重显示首次等待", async () => {
+  const f = fixture([start]);
+  expect(await screen.findByText("已接收", { exact: true })).toBeVisible();
+  expect(screen.getByText("已接收，等待执行")).toBeVisible();
+  expect(screen.queryByText("执行中", { exact: true })).not.toBeInTheDocument();
+  f.emit(call);
+  expect(await screen.findByText("工具已请求")).toBeVisible();
+  f.emit(result);
+  expect(await screen.findByText("执行中", { exact: true })).toBeVisible();
+  f.emit({ kind: "steer", message: { text: "合成补充事项", mentions: [], attachments: [] } });
+  expect(await screen.findByText("合成补充事项")).toBeVisible();
+  expect(screen.queryByText("已接收，等待执行")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "排队发送" })).toBeVisible();
+  expect(f.writes()).toHaveLength(0);
+});
