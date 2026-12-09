@@ -1444,10 +1444,12 @@ impl Store {
             let prior = &rest[i];
             let added =
                 matches!(prior.target, FieldRef::Material { .. }) && prior.before.is_empty();
-            if !matches!(prior.state, WriteState::Reverted { .. })
-                || added
-                || prior.after != origin.before
-            {
+            // 图位的值只记图片路径；同样的图换了视图或标注也是别人改过，要比整组图位。
+            let follows = match prior.target {
+                FieldRef::Panel { .. } => self.panel_follows(prior, &origin)?,
+                _ => prior.after == origin.before,
+            };
+            if !matches!(prior.state, WriteState::Reverted { .. }) || added || !follows {
                 break;
             }
             origin = prior.clone();

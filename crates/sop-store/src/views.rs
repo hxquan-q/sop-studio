@@ -297,6 +297,15 @@ impl Store {
         from_json(&body)
     }
 
+    /// 图位草稿 `next` 写入前的图位正是 `prior` 挂上的样子：图、视图和标注都一样。
+    pub(crate) fn panel_follows(&self, prior: &PageWrite, next: &PageWrite) -> Result<bool> {
+        let (prior, next) = (
+            self.panel_change(prior)?.after,
+            self.panel_change(next)?.before,
+        );
+        Ok(prior.panel == next.panel && prior.view == next.view && prior.callouts == next.callouts)
+    }
+
     /// 图位草稿挂上的图是否还在：之后又出过图或被撤回过就不在了。
     pub(crate) fn panel_draft_holds(
         &self,
