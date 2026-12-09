@@ -87,10 +87,11 @@ pub fn write_book_with_drafts(
             match values.get(&cell) {
                 Some(Value::Text(t)) if !t.is_empty() => {
                     if t.chars().nth(CELL_TEXT_LIMIT).is_some() {
-                        return Err(WriteError::InvalidPage(format!(
-                            "工序页 {} 的 {cell} 文本超过 Excel 单元格 {CELL_TEXT_LIMIT} 字符上限",
-                            page.id
-                        )));
+                        return Err(WriteError::CellTextTooLong {
+                            page_id: page.id.clone(),
+                            cell,
+                            limit: CELL_TEXT_LIMIT,
+                        });
                     }
                     sheet.set_text(cell, style, t);
                 }

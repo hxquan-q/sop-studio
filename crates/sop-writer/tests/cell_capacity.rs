@@ -56,10 +56,14 @@ fn overlong_numbered_step_is_not_exported_as_an_excel_cell() -> TestResult {
         Err(rust_xlsxwriter::XlsxError::MaxStringLengthExceeded)
     ));
     match workbook(&layout, &template, &page) {
-        Err(WriteError::InvalidPage(message)) => {
-            assert!(message.contains("OP-31"), "{message}");
-            assert!(message.contains("A5"), "{message}");
-            assert!(message.contains("32767"), "{message}");
+        Err(WriteError::CellTextTooLong {
+            page_id,
+            cell,
+            limit,
+        }) => {
+            assert_eq!(page_id, "OP-31");
+            assert_eq!(cell.to_string(), "A5");
+            assert_eq!(limit, CELL_LIMIT);
         }
         Err(error) => return Err(error.into()),
         Ok(book) => {

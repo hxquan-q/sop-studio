@@ -24,12 +24,13 @@ use futures_util::StreamExt;
 use sample::{ROUTE, assembly, bom_xlsx, bom_xlsx_with_drawing, form};
 use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
+use sop_ingest::ProductDraft;
 use sop_model::{
     Actor, ChatEvent, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FlowStep, ModelRef, Page,
-    Project, SubAgentState, ToolOutcome, Turn, TurnOutcome, UserMessage,
+    Project, Revision, SubAgentState, TaskState, ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig};
-use sop_store::{NewTask, Store, sha256_hex};
+use sop_store::{NewTask, Store, StoreError, sha256_hex};
 use sop_writer::drawing::Drawing;
 use sop_writer::package::{parse_rels, rels_path, resolve_target};
 use sop_writer::{BookView, SourceBook};
@@ -172,6 +173,219 @@ async fn scripted_tool(h: &Harness, text: &str) -> Result<(Turn, Value), Box<dyn
         .ok_or("没有 MCP 工具结果")?;
     assert_eq!(output.0, ToolOutcome::Ok, "{}", output.1);
     Ok((turn, serde_json::from_str(&output.1)?))
+}
+
+#[tokio::test]
+async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let mut lib = library()?;
+    lib.layouts.clear(); // Use the same built-in workbook choice as a new project.
+    h.side.put_library(&lib)?;
+    let mut project = project()?;
+    project.id = "recipe-capacity".into();
+    let project = h.side.create_project(
+        ProductDraft {
+            project,
+            bom: Vec::new(),
+            matches: serde_json::from_value(json!({"lines": [], "unmatchedOccurrences": []}))?,
+            allocations: Vec::new(),
+            findings: Vec::new(),
+        },
+        &[],
+        None,
+        None,
+    )?;
+    let id = &project.id;
+    let root = format!("/api/projects/{id}");
+    let page = h.side.pages(id)?.into_iter().next().ok_or("没有工序页")?;
+    let recipe_uri = format!("{root}/pages/{}/recipe", page.id);
+    let review_uri = format!("{root}/review");
+    let generate_uri = format!("{root}/generate");
+    let recipe = |step| {
+        json!({
+            "by": "示例工程师", "basis": "合成工序依据", "kind": "assembly",
+            "hsf": false, "esd": false, "noNewMaterial": true,
+            "steps": [step], "materials": [], "parameters": []
+        })
+    };
+    h.cid = h
+        .side
+        .create_conversation("复审修订", Some(id), ChatMode::Dispatch, model("m"))?
+        .id;
+    let (status, saved) = h
+        .http(Method::POST, &recipe_uri, Some(recipe("核对工装".into())))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, generated) = h.http(Method::POST, &generate_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{generated}");
+    let r1: Revision = serde_json::from_value(generated)?;
+    assert_eq!(r1.number, 1);
+    let (status, signed) = h
+        .http(
+            Method::POST,
+            &format!("{root}/revisions/1/sign"),
+            Some(json!({"sha256": r1.file.sha256, "name": "示例复核人", "role": "reviewer"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    let (status, initial_review) = h.http(Method::GET, &review_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{initial_review}");
+    assert_eq!(initial_review["history"]["signatures"], json!([signed]));
+    let initial_history = h.side.review(id)?;
+    let (_, current) = scripted_tool(&h, "!tool review {}").await?;
+    assert_eq!(current["revision"], 1, "{current}");
+    assert_eq!(current["current"], true, "{current}");
+
+    let long = "检".repeat(32_767); // Authoring is allowed; numbered export is not.
+    let (status, saved) = h
+        .http(Method::POST, &recipe_uri, Some(recipe(long.clone())))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(saved["steps"][0] == long, "草稿保存不能截断");
+    let (status, review) = h.http(Method::GET, &review_uri, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        review["history"]["revisions"],
+        initial_review["history"]["revisions"]
+    );
+    assert_eq!(
+        review["history"]["signatures"],
+        initial_review["history"]["signatures"]
+    );
+    assert!(
+        h.side.review(id)? == initial_history,
+        "已存的 R1 审计记录不随草稿改变"
+    );
+    let response = h
+        .state
+        .router()
+        .oneshot(
+            Request::get(format!("{root}/revisions/1/file"))
+                .header(header::HOST, "127.0.0.1:5180")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        sha256_hex(&to_bytes(response.into_body(), 1024 * 1024).await?),
+        r1.file.sha256
+    );
+    let (_, archived) = scripted_tool(&h, "!tool review {}").await?;
+    assert_eq!(archived["revision"], 1, "{archived}");
+    assert_eq!(archived["current"], false, "{archived}");
+    assert_eq!(
+        archived["verdict"],
+        review["history"]["audits"][0]["verdict"]
+    );
+    assert_eq!(archived["gate"], review["gates"][0]["gate"]);
+    assert!(h.side.current_revision(id)?.is_none());
+
+    let (status, result) = h.http(Method::POST, &generate_uri, None).await?;
+    let message = result["error"].as_str().ok_or("没有生成错误")?;
+    assert!(
+        [page.id.as_str(), "A5", "32767"]
+            .iter()
+            .all(|text| message.contains(text)),
+        "{result}"
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert_eq!(h.side.latest_revision(id)?, Some(r1.clone()));
+
+    let mut tasks = Vec::new();
+    for step in [FlowStep::Generate, FlowStep::Review] {
+        let task = h.side.add_task(
+            &h.cid,
+            None,
+            &Actor::Engineer { name: None },
+            NewTask {
+                title: format!("核验 {step:?}"),
+                done_when: "有当前有效工作簿".into(),
+                step,
+                depends_on: Vec::new(),
+                operation_ids: vec![page.operation_id.clone()],
+            },
+        )?;
+        scripted_tool(
+            &h,
+            &format!("!tool start_task {}", json!({"taskId": task.id})),
+        )
+        .await?;
+        let (_, submitted) = scripted_tool(
+            &h,
+            &format!("!tool submit_task {}", json!({"taskId": task.id})),
+        )
+        .await?;
+        if step == FlowStep::Generate {
+            assert_eq!(
+                submitted["task"]["state"]["kind"], "inProgress",
+                "{submitted}"
+            );
+            assert!(
+                submitted["problems"][0]
+                    .as_str()
+                    .is_some_and(|problem| problem.contains("A5") && problem.contains("32767")),
+                "{submitted}"
+            );
+        } else {
+            assert_eq!(
+                submitted["task"]["state"]["kind"], "verifying",
+                "{submitted}"
+            );
+        }
+        tasks.push(task.id);
+    }
+    let (status, saved) = h
+        .http(
+            Method::POST,
+            &recipe_uri,
+            Some(recipe("重新核对工装".into())),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, generated) = h.http(Method::POST, &generate_uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{generated}");
+    let r2: Revision = serde_json::from_value(generated)?;
+    assert_eq!(r2.parent, Some(1));
+    assert_eq!(h.side.current_revision(id)?, Some(r2));
+    let (_, review) = scripted_tool(&h, "!tool review {}").await?;
+    assert_eq!(review["revision"], 2, "{review}");
+    assert_eq!(review["current"], true, "{review}");
+    let (_, submitted) = scripted_tool(
+        &h,
+        &format!("!tool submit_task {}", json!({"taskId": tasks[0]})),
+    )
+    .await?;
+    assert_eq!(submitted["task"]["state"]["kind"], "done", "{submitted}");
+    let review_task = h
+        .side
+        .tasks(&h.cid)?
+        .into_iter()
+        .find(|task| task.id == tasks[1])
+        .ok_or("没有复审任务")?;
+    assert_eq!(
+        review_task.state,
+        TaskState::Done,
+        "无拦截的 R2 应完成等待中的复审任务"
+    );
+
+    let layout = h
+        .side
+        .library()?
+        .layouts
+        .into_iter()
+        .next()
+        .ok_or("没有母版")?;
+    fs::write(
+        h.side.root().join("library").join(layout.template_file),
+        b"not a workbook",
+    )?;
+    assert!(
+        matches!(h.side.current_revision(id), Err(StoreError::Write(_))),
+        "无关的母版错误应原样返回"
+    );
+    let (status, _) = h.http(Method::POST, &generate_uri, None).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(())
 }
 
 #[tokio::test]

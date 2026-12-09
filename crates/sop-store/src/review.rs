@@ -10,7 +10,7 @@ use sop_model::{
     WorkState,
 };
 use sop_writer::book::write_book_with_drafts;
-use sop_writer::{BookSheetInput, Template};
+use sop_writer::{BookSheetInput, Template, WriteError};
 
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
@@ -241,6 +241,12 @@ pub(crate) fn required(value: &str, what: &str) -> Result<String> {
     }
 }
 
+enum RevisionCurrency {
+    Current(Revision),
+    Stale,
+    UnwritableDraft(WriteError),
+}
+
 impl Store {
     fn review_ingest(&self, id: &str) -> Result<Option<IngestRecord>> {
         match self.ingest_record(id) {
@@ -392,11 +398,27 @@ impl Store {
 
     /// 最新修订与按当前配方写出的工作簿字节相同时返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
+        match self.revision_currency(id)? {
+            RevisionCurrency::Current(rev) => Ok(Some(rev)),
+            RevisionCurrency::Stale | RevisionCurrency::UnwritableDraft(_) => Ok(None),
+        }
+    }
+
+    fn revision_currency(&self, id: &str) -> Result<RevisionCurrency> {
         let Some(latest) = self.latest_revision(id)? else {
-            return Ok(None);
+            return Ok(RevisionCurrency::Stale);
         };
-        let sha = sha256_hex(&self.book_bytes(id)?);
-        Ok((latest.file.sha256 == sha).then_some(latest))
+        match self.book_bytes(id) {
+            Ok(bytes) if sha256_hex(&bytes) == latest.file.sha256 => {
+                Ok(RevisionCurrency::Current(latest))
+            }
+            Ok(_) => Ok(RevisionCurrency::Stale),
+            // 可编辑但尚不能出表的草稿不影响已登记修订的读取。
+            Err(StoreError::Write(err @ WriteError::CellTextTooLong { .. })) => {
+                Ok(RevisionCurrency::UnwritableDraft(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 按主流程的一步从项目数据核验，返回没做到的地方，空表示通过。起草和复审要对照
@@ -424,9 +446,12 @@ impl Store {
                 }
                 None => no_ingest(),
             },
-            FlowStep::Generate => match self.current_revision(id)? {
-                Some(_) => Vec::new(),
-                None => vec!["最新修订与当前页面不一致，或还没有修订".to_owned()],
+            FlowStep::Generate => match self.revision_currency(id)? {
+                RevisionCurrency::Current(_) => Vec::new(),
+                RevisionCurrency::Stale => {
+                    vec!["最新修订与当前页面不一致，或还没有修订".to_owned()]
+                }
+                RevisionCurrency::UnwritableDraft(err) => vec![err.to_string()],
             },
             FlowStep::Draft | FlowStep::Review => match self.current_revision(id)? {
                 Some(rev) => {
