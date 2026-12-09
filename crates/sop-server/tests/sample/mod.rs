@@ -28,19 +28,27 @@ pub fn assembly() -> Value {
 
 /// 只有表头和一行料的 BOM 工作簿。
 pub fn bom_xlsx() -> Result<Vec<u8>, Box<dyn Error>> {
+    bom_xlsx_with_drawing(None)
+}
+
+pub fn bom_xlsx_with_drawing(drawing: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
     let cell = |r: &str, v: &str| format!(r#"<c r="{r}" t="inlineStr"><is><t>{v}</t></is></c>"#);
-    let header = [
+    let mut header = vec![
         "SAP新物料编码",
         "序号",
         "物料描述（名称＋规格）",
         "数量",
         "单位",
     ];
-    let line = ["PART-1", "1", "支架", "2", "PC"];
+    let mut line = vec!["PART-1", "1", "支架", "2", "PC"];
+    if let Some(drawing) = drawing {
+        header.push("图号");
+        line.push(drawing);
+    }
     let row = |n: u32, values: &[&str]| {
         let cells: String = values
             .iter()
-            .zip(["B", "C", "D", "E", "F"])
+            .zip(["B", "C", "D", "E", "F", "G"])
             .map(|(v, col)| cell(&format!("{col}{n}"), v))
             .collect();
         format!(r#"<row r="{n}">{cells}</row>"#)

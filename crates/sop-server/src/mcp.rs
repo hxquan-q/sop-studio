@@ -23,10 +23,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, CommentState, EventBody, FieldRef,
-    Finding, FlowStep, FolderImport, FolderState, OperationKind, ProjectPatch, Severity, Source,
-    SourceKind, SubAgentInfo, SubAgentScope, TaskState, ToolOutcome, WorkState,
+    Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole, OperationKind,
+    ProjectPatch, Severity, Source, SourceKind, SubAgentInfo, SubAgentScope, TaskState,
+    ToolOutcome, WorkState,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -210,7 +212,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_targets",
         access: Access::All,
-        description: "出图前读取一张工序页的版本、版式图位（slot 从 0 起，image 是已有的图，draft 表示是还没确认的 Agent 草稿图）和本页物料对应的 STEP 实例路径（materials 的 occurrences，可直接填 render 的 focus；为空时用 bom 或 occurrences 查候选，认不准就问工程师，不要猜）。stepAvailable 为 false 时没有 STEP，不能出图。",
+        description: "读取工序页的版本、版式图位（slot 从 0 起，draft 是尚未确认的草稿图）和本页已分料的物料。occurrences 是已登记的实例；用 materialSeq 指定本页物料序号，按 offset 翻查归档 BOM 行的候选。候选不是工序归属；有重名、争用、图号不全、多个实例不能定位或没有几何时先问工程师，不要猜。stepAvailable 为 false 时没有 STEP 原件。",
     },
     ToolDef {
         name: "render_status",
@@ -354,8 +356,16 @@ fn input_schema(name: &str) -> Value {
             }),
             &[],
         ),
-        "page" | "render_targets" => object(
+        "page" => object(
             json!({"pageId": text("页编号"), "offset": offset}),
+            &["pageId"],
+        ),
+        "render_targets" => object(
+            json!({
+                "pageId": text("页编号"),
+                "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq；填写时按候选实例翻页，否则按物料翻页"},
+                "offset": offset,
+            }),
             &["pageId"],
         ),
         "review" => object(
@@ -906,6 +916,15 @@ struct ProjectInfoArgs {
 #[serde(rename_all = "camelCase")]
 struct PageArgs {
     page_id: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderTargetsArgs {
+    page_id: String,
+    material_seq: Option<u32>,
     #[serde(default)]
     offset: usize,
 }
@@ -1491,6 +1510,57 @@ fn require_ingest(store: &Store, pid: &str) -> sop_store::Result<IngestRecord> {
     })
 }
 
+fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> Option<&'a BomLine> {
+    if !matches!(material.role, MaterialRole::Direct) {
+        return None;
+    }
+    // 必须能回到已分料的唯一 BOM 来源；相同料号、名称或显示顺序不构成关联。
+    let mut matches = record
+        .bom
+        .iter()
+        .filter(|line| line.part_no == material.part_no && material.sources.contains(&line.source));
+    let line = matches.next()?;
+    matches.next().is_none().then_some(line)
+}
+
+fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
+    let mut best_other = HashMap::new();
+    for c in record
+        .matches
+        .lines
+        .iter()
+        .filter(|line| line.row != row)
+        .flat_map(|line| &line.candidates)
+    {
+        best_other
+            .entry(c.occurrence_id.as_str())
+            .and_modify(|rank: &mut u32| *rank = (*rank).min(c.rank))
+            .or_insert(c.rank);
+    }
+    record
+        .matches
+        .lines
+        .iter()
+        .filter(|line| line.row == row)
+        .flat_map(|line| &line.candidates)
+        .map(|c| {
+            let basis = match c.basis {
+                MatchBasis::Drawing { needs_confirmation: false, .. } => "exactDrawing",
+                MatchBasis::Drawing { needs_confirmation: true, .. } => "partialDrawing",
+                MatchBasis::ControlledAlias { .. } => "controlledAlias",
+                MatchBasis::Name { .. } => "nameOnly",
+            };
+            json!({
+                "occurrence": c.occurrence_id,
+                "label": c.path.last().map(|label| clip(label, 120, "…")),
+                "bodyCount": c.body_count,
+                "basis": basis,
+                "contested": best_other.get(c.occurrence_id.as_str()).is_some_and(|&rank| rank <= c.rank),
+            })
+        })
+        .collect()
+}
+
 fn state_json(state: &WorkState) -> sop_store::Result<Value> {
     Ok(match state {
         WorkState::Conflict { findings } => json!({"kind": "conflict", "findings": findings.len()}),
@@ -1822,7 +1892,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             })))
         }
         "render_targets" => {
-            let a: PageArgs = parse(args)?;
+            let a: RenderTargetsArgs = parse(args)?;
             let pid = ctx.project()?;
             let current = store.versioned_page(pid, &a.page_id)?;
             let page = &current.page;
@@ -1852,25 +1922,65 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     json!({"slot": n, "range": range, "image": image, "draft": draft})
                 })
                 .collect();
-            let materials = page
-                .materials
-                .iter()
-                .map(|m| {
-                    json!({
-                        "seq": m.seq,
-                        "partNo": m.part_no,
-                        "name": m.name,
-                        "occurrences": m.occurrences,
-                    })
-                })
-                .collect();
-            Ok(Output::json(json!({
+            let record = ingest(store, pid)?;
+            let material_row = |material| {
+                record
+                    .as_ref()
+                    .and_then(|record| archived_material(record, material))
+            };
+            let mut out = json!({
                 "pageId": page.id,
                 "version": current.version,
                 "stepAvailable": step_available,
                 "slots": slots,
-                "materials": chunk(materials, a.offset),
-            })))
+            });
+            if let Some(seq) = a.material_seq {
+                let material = page
+                    .materials
+                    .iter()
+                    .find(|m| m.seq == seq)
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("工序页 {} 的物料序号 {seq}", page.id))
+                    })?;
+                let line = material_row(material);
+                let candidates = match (step_available, record.as_ref(), line) {
+                    (true, Some(record), Some(line)) => material_candidates(record, line.row),
+                    _ => Vec::new(),
+                };
+                out["materialSeq"] = json!(seq);
+                out["bomRow"] = json!(line.map(|line| line.row));
+                out["candidates"] = chunk(candidates, a.offset);
+            } else {
+                let materials = page
+                    .materials
+                    .iter()
+                    .map(|m| {
+                        let line = material_row(m);
+                        let candidate_count = match (step_available, record.as_ref(), line) {
+                            (true, Some(record), Some(line)) => Some(
+                                record
+                                    .matches
+                                    .lines
+                                    .iter()
+                                    .filter(|entry| entry.row == line.row)
+                                    .map(|entry| entry.candidates.len())
+                                    .sum::<usize>(),
+                            ),
+                            _ => None,
+                        };
+                        json!({
+                            "seq": m.seq,
+                            "partNo": m.part_no,
+                            "name": m.name,
+                            "occurrences": m.occurrences,
+                            "bomRow": line.map(|line| line.row),
+                            "candidateCount": candidate_count,
+                        })
+                    })
+                    .collect();
+                out["materials"] = chunk(materials, a.offset);
+            }
+            Ok(Output::json(out))
         }
         "review" => {
             let a: Listing = parse(args)?;
@@ -2414,6 +2524,111 @@ mod tests {
         let last = chunk(items, 399);
         assert_eq!(last["items"].as_array().map(Vec::len), Some(1));
         assert!(last["nextOffset"].is_null());
+    }
+
+    #[test]
+    fn render_evidence_is_source_scoped_and_candidate_pages_keep_exact_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sop_ingest::{BomMatch, MatchCandidate, MatchReport};
+
+        let source = Source {
+            kind: SourceKind::Bom,
+            reference: "生产物料清单!B2".into(),
+            note: None,
+        };
+        let mut bom: BomLine = serde_json::from_value(json!({
+            "row": 2, "sequence": "1", "partNo": "SYN-1", "name": "示例件",
+            "unit": "PC", "keyMaterial": false, "source": source,
+        }))?;
+        let mut material: MaterialLine = serde_json::from_value(json!({
+            "seq": 1, "partNo": "SYN-1", "name": "示例件", "occurrences": [],
+            "role": {"kind": "direct"}, "qtyPage": {"kind": "count", "value": 1},
+            "sources": [],
+        }))?;
+        let candidate = |n: usize, rank, basis, body_count| MatchCandidate {
+            occurrence_id: format!("2/{n}"),
+            path: vec!["同名实例".repeat(100)],
+            body_count,
+            basis,
+            rank,
+        };
+        let exact = || MatchBasis::Drawing {
+            drawing_no: "SYN-PART".into(),
+            needs_confirmation: false,
+        };
+        let same_name = || MatchBasis::Name {
+            name: "示例件".into(),
+        };
+        let first = BomMatch {
+            row: 2,
+            candidates: (0..350)
+                .map(|n| candidate(n, 1, exact(), 1))
+                .chain([candidate(350, 4, same_name(), 0)])
+                .collect(),
+        };
+        let competing = BomMatch {
+            row: 3,
+            candidates: vec![candidate(0, 1, exact(), 1), candidate(1, 4, same_name(), 1)],
+        };
+        let mut record = IngestRecord {
+            sources: Vec::new(),
+            bom: vec![bom.clone()],
+            allocations: Vec::new(),
+            findings: Vec::new(),
+            matches: MatchReport {
+                lines: vec![first, competing],
+                unmatched_occurrences: Vec::new(),
+            },
+        };
+        assert!(
+            archived_material(&record, &material).is_none(),
+            "料号和名字都一样也不能认作同一来源"
+        );
+        material.sources.push(source.clone());
+        assert_eq!(
+            archived_material(&record, &material).map(|line| line.row),
+            Some(2)
+        );
+        bom.row = 3;
+        bom.source.reference = "生产物料清单!B3".into();
+        record.bom.push(bom.clone());
+        material.sources.push(bom.source);
+        assert!(
+            archived_material(&record, &material).is_none(),
+            "不能随意择一行"
+        );
+
+        let details = material_candidates(&record, 2);
+        assert_eq!(details[0]["contested"], true);
+        assert_eq!(
+            details[1]["contested"], false,
+            "不同等级的重名不压过精确图号"
+        );
+        assert_eq!(details[350]["basis"], "nameOnly");
+        assert_eq!(details[350]["bodyCount"], 0);
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let slice = chunk(details.clone(), offset);
+            assert!(tokens(&slice.to_string()) <= RESULT_TOKENS);
+            for item in slice["items"].as_array().ok_or("没有候选分片")? {
+                seen.push(
+                    item["occurrence"]
+                        .as_str()
+                        .ok_or("实例编号不应被截断")?
+                        .to_owned(),
+                );
+            }
+            let Some(next) = slice["nextOffset"].as_u64() else {
+                break;
+            };
+            let next = usize::try_from(next)?;
+            assert!(next > offset && next < details.len());
+            offset = next;
+        }
+        assert!(offset > 0, "测试需实际翻页");
+        assert_eq!(seen, (0..351).map(|n| format!("2/{n}")).collect::<Vec<_>>());
+        Ok(())
     }
 
     #[test]
