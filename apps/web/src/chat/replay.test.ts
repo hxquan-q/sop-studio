@@ -4,7 +4,7 @@ import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { PageWrite } from "../model/PageWrite";
-import { changedPages, replay, runningTurnActivity, thoughtSeconds, waitingQuestion } from "./replay";
+import { changedPages, questionCanBeAnswered, replay, runningTurnActivity, thoughtSeconds, waitingQuestion } from "./replay";
 
 const model = { providerId: "p1", model: "qwen3" };
 const agent: Actor = { kind: "agent", model };
@@ -218,4 +218,22 @@ it("工具请求未确认不算执行；匹配本轮的结果或真实作业才�
   expect(runningTurnActivity(replay(events(started, [studio, job])))).toBe("working");
   expect(runningTurnActivity(replay(events(started, [studio, { ...job, state: { kind: "cancelled" } }])))).toBe("accepted");
   expect(runningTurnActivity(replay(events(started, [agent, { kind: "reply", text: "合成公开回复" }])))).toBe("working");
+});
+
+it("只用 Studio 事件替代同工程同工序页同物料的旧选件，历史回答保持原样", () => {
+  const scope = { projectId: "p", operationId: "op", pageId: "sheet", materialSeq: 1, bomRow: 2,
+    bomEvidenceSha256: "a".repeat(64), stepSha256: "b".repeat(64), occurrences: ["1/2", "1/3"] };
+  const ask = (questionId: string, cadSelection = scope): EventBody =>
+    ({ kind: "ask", questionId, prompt: questionId, options: [], findings: [], cadSelection });
+  const state = replay(events(started,
+    [studio, ask("q1")], [studio, ask("q2", { ...scope, pageId: "other" })],
+    [engineer, { kind: "answer", questionId: "q1", answer: { kind: "choice", index: 1 } }],
+    [studio, ask("q3", { ...scope, bomRow: 3 })], [agent, ask("q4")],
+    [studio, { kind: "turnFinished", outcome: { kind: "completed" }, cells: 0, pages: [] }]));
+  expect(state.asks.q1).toMatchObject({ superseded: true, answer: { kind: "choice", index: 1 } });
+  expect(state.asks.q4?.cadSelection).toBeUndefined();
+  expect(questionCanBeAnswered(state, "q1", [])).toBe(false);
+  expect(questionCanBeAnswered(state, "q2", [])).toBe(true);
+  expect(questionCanBeAnswered(state, "q3", [])).toBe(true);
+  expect(waitingQuestion(state, [], (id) => id === "q4" || id === "q3")).toBe("q2");
 });

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
+import type { Actor } from "../model/Actor";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
 import type { UserMessage } from "../model/UserMessage";
@@ -22,11 +23,13 @@ const call: EventBody = { kind: "toolCall", callId: "gen", tool: "generate", tit
 const result: EventBody = { kind: "toolResult", callId: "gen", outcome: { kind: "ok" }, pages: [], output: "", workbook: validReceipt };
 const otherTurn = (turnId: string, body: EventBody) => ({ turnId, body });
 
-function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], owner = "p") {
+type FixtureEvent = EventBody | { turnId: string; body: EventBody; actor?: Actor };
+
+function fixture(initial: FixtureEvent[], owner = "p") {
   localStorage.setItem("sop-studio.conversation", "c1");
   localStorage.setItem("sop-studio.workbench-mode", "agent");
   const convo = { id: "c1", projectId: owner, title: "停止与恢复", mode: "dispatch", model, createdAt: now, updatedAt: now };
-  let send!: (body: EventBody | { turnId: string; body: EventBody }) => void;
+  let send!: (body: FixtureEvent) => void;
   let sequence = 0;
   let disconnect: () => void = () => {};
   let finishStop: (response: Response) => void = () => {};
@@ -65,7 +68,7 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
     constructor() {
       disconnect = () => { this.readyState = 0; this.onerror?.(); };
       send = (part) => {
-        const event: ChatEvent = { seq: ++sequence, conversationId: "c1", at: now, actor: {kind:"agent",model},
+        const event: ChatEvent = { seq: ++sequence, conversationId: "c1", at: now, actor: ("actor" in part ? part.actor : undefined) ?? {kind:"agent",model},
           turnId: "turnId" in part ? part.turnId : "t1", body: "body" in part ? part.body : part };
         this.onmessage?.({ data: JSON.stringify(event) });
       };
@@ -78,7 +81,7 @@ function fixture(initial: (EventBody | { turnId: string; body: EventBody })[], o
     writes(path?: string) {
       return mock.mock.calls.filter(([url, init]) => (!path || url === path) && ["POST", "DELETE"].includes(init?.method ?? ""));
     },
-    emit(part: EventBody | { turnId: string; body: EventBody }) { act(() => send(part)); },
+    emit(part: FixtureEvent) { act(() => send(part)); },
     disconnect() { act(disconnect); },
     stop(response = Response.json(null)) { finishStop(response); },
     cancel(response = Response.json(null)) { finishCancel(response); },
@@ -272,6 +275,51 @@ it("正常结束后仍可回答确切候选；HTTP 受理到公开回执之间�
   f.emit({ kind: "answer", questionId: "q2", answer: { kind: "choice", index: 1 } });
   expect(await within(card).findByText("已记录答复")).toBeVisible();
   expect(within(card).queryByRole("button", { name: "回答" })).not.toBeInTheDocument();
+});
+
+const cadQuestion = (questionId: string, bomRow: number, projectId = "p"): FixtureEvent => ({
+  turnId: "t1", actor: { kind: "studio" },
+  body: { kind: "ask", questionId, prompt: `合成选件 · BOM 第 ${bomRow} 行`, findings: [],
+    options: [{ label: "STEP 实例 /a/1", sources: [] }, { label: "STEP 实例 /a/2", sources: [] }],
+    cadSelection: { projectId, operationId: "assembly", pageId: "page", materialSeq: 3, bomRow,
+      bomEvidenceSha256: "a".repeat(64), stepSha256: "b".repeat(64), occurrences: ["/a/1", "/a/2"] },
+  },
+});
+
+it("同一页同一物料的新选件代替旧卡；409 后不重复提交、不冒称已选", async () => {
+  const f = fixture([start, cadQuestion("q1", 13), cadQuestion("q2", 14), completedTurn]);
+  const previous = await screen.findByRole("group", { name: "合成选件 · BOM 第 13 行" });
+  const current = screen.getByRole("group", { name: "合成选件 · BOM 第 14 行" });
+  expect(within(previous).getByRole("status")).toHaveTextContent("选件问题已替代");
+  expect(within(previous).queryByRole("button", { name: "回答" })).toBeNull();
+  expect(within(current).getByRole("status")).toHaveTextContent("等你回答");
+  const choice = within(current).getByRole("button", { name: "STEP 实例 /a/2" });
+  const answer = within(current).getByRole("button", { name: "回答" });
+  expect(choice).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(choice);
+  expect(f.writes()).toHaveLength(0);
+  answer.focus();
+  fireEvent.click(answer);
+  expect(f.writes()).toHaveLength(1);
+  await act(async () => f.answer(Response.json({ error: "synthetic-private-marker" }, { status: 409 })));
+  expect(within(current).getByRole("status")).toHaveTextContent("选件未确认");
+  expect(within(current).getByRole("alert")).toHaveTextContent("请核对当前工序");
+  expect(within(current).queryByText(/synthetic-private-marker/)).toBeNull();
+  expect(within(current).queryByRole("button", { name: "回答" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "定位提问" })).toBeNull();
+  expect(choice).toBeDisabled();
+  expect(choice).toHaveAttribute("aria-pressed", "false");
+  expect(current).toHaveFocus();
+  expect(f.writes()).toHaveLength(1);
+});
+
+it("另一工程的选件元数据不能使当前工程出现定位或回答操作", async () => {
+  const f = fixture([start, cadQuestion("q2", 14, "other"), completedTurn]);
+  const current = await screen.findByRole("group", { name: "合成选件 · BOM 第 14 行" });
+  expect(within(current).queryByRole("link", { name: /查看工序页/ })).toBeNull();
+  expect(within(current).queryByRole("button", { name: "回答" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "定位提问" })).toBeNull();
+  expect(f.writes()).toHaveLength(0);
 });
 
 it.each([

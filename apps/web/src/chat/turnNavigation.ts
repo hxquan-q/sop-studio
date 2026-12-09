@@ -1,4 +1,5 @@
 import { renderJobEvidence } from "./executionStatus";
+import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { describeArtifact } from "./ArtifactCard";
 import type { Workspace } from "./labels";
@@ -39,6 +40,8 @@ type DirectoryContext = {
   state: Replay;
   feedAvailable: boolean;
   stopping: boolean;
+  unavailableQuestion?: (questionId: string) => boolean;
+  turns?: readonly Turn[];
   cid?: string;
   conversationProject?: string;
   conversationLoaded?: boolean;
@@ -76,9 +79,9 @@ export function questionDestination(state: Replay, questionId: string): Transcri
   return undefined;
 }
 
-export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, conversationLoaded, activeProjectId, ws }: DirectoryContext) {
+export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, conversationLoaded, activeProjectId, ws, turns: recordedTurns, unavailableQuestion }: DirectoryContext) {
   const results: DirectoryEntry[] = [];
-  const openQuestion = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
+  const openQuestion = feedAvailable && !stopping ? waitingQuestion(state, recordedTurns, unavailableQuestion) : undefined;
   const turns = state.items.filter((item) => item.kind === "turn").map((item) => item.turn);
   const workspace = cid && ws && conversationProject === ws.projectId ? ws : undefined;
   const available = feedAvailable && !stopping;
