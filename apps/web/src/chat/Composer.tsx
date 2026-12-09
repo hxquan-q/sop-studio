@@ -424,7 +424,7 @@ export function Composer({
                 if (fileBusy.current || sendingNow.current || !ownsFiles()) return;
                 refocus(document.activeElement);
                 patchFile(entry.id, { kind: "attachment", error: undefined });
-              }} remove={remove} />
+              }} remove={(id) => { remove(id); inputRef.current?.focus({ preventScroll: true }); }} />
           </InputGroupAddon>
         )}
         <InputGroupAddon align="block-end" className="grid min-w-0 gap-2 border-t bg-muted/20 px-2.5 py-2 @min-[34rem]/composer:grid-cols-[minmax(0,1fr)_auto]">
