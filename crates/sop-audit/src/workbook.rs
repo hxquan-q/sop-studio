@@ -319,7 +319,14 @@ impl Workbook {
                 None => String::new(),
             },
             Some("inlineStr") => c.child("is").map(rich_text).unwrap_or_default(),
-            Some("str" | "b" | "e") => value().unwrap_or_default(),
+            // 逻辑值的 0/1 是包内写法，不是工作表上的数字。
+            Some("b") => match value().as_deref().map(str::trim) {
+                None | Some("") => String::new(),
+                Some("1" | "true") => "TRUE".to_owned(),
+                Some("0" | "false") => "FALSE".to_owned(),
+                Some(_) => return Err(AuditError::Xml("工作表包含无效的逻辑值".to_owned())),
+            },
+            Some("str" | "e") => value().unwrap_or_default(),
             _ => value().map(|v| number_text(&v)).unwrap_or_default(),
         };
         let text = decode_escapes(&raw)
