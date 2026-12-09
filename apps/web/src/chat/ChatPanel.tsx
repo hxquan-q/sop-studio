@@ -18,6 +18,7 @@ import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { Composer } from "./Composer";
+import { adoptDraft, readDraft, saveDraft } from "./drafts";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
@@ -50,8 +51,10 @@ export function ChatPanel({
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
   const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
+  // 发出停止的那一轮；它真正结束（事件流里不再进行中）前一直算正在停止。
+  const [stopped, setStopped] = useState<string>();
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
@@ -64,6 +67,8 @@ export function ChatPanel({
     if (cid) localStorage.setItem(CONVERSATION_KEY, cid);
     else localStorage.removeItem(CONVERSATION_KEY);
   }, [cid]);
+
+  useEffect(() => saveDraft(cid, { text: draft }), [cid, draft]);
 
   const enabled = settings.status === "ready";
   const updatedAt = view?.conversation.updatedAt;
@@ -103,7 +108,7 @@ export function ChatPanel({
     sessionRef.current += 1;
     setSession(sessionRef.current);
     setCid(id);
-    setDraft("");
+    setDraft(readDraft(id).text);
     setActionError("");
   }, []);
 
@@ -138,6 +143,7 @@ export function ChatPanel({
     creating.current ??= createConversation({ projectId: ws?.projectId, mode, model }).then(
       (c) => {
         if (sessionRef.current === at) {
+          adoptDraft(c.id);
           setCid(c.id);
           setPicked({ ...carried, cid: c.id });
         }
@@ -156,6 +162,19 @@ export function ChatPanel({
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
       await sendMessage(id, message, mode, model, interrupt);
+      // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
+      saveDraft(id, { text: "", mentions: [], attachments: [] });
+    });
+  }
+
+  const running = state.running?.id;
+  const stopping = running !== undefined && stopped === running;
+
+  function stop() {
+    if (!cid || running === undefined || stopping) return;
+    setStopped(running);
+    void run(() => stopTurn(cid)).then((ok) => {
+      if (!ok) setStopped(undefined);
     });
   }
 
@@ -175,6 +194,8 @@ export function ChatPanel({
     ws, cid, state, turns: view?.turns ?? [], currentOperation, run,
     resend: (message) => void send(message, false),
     editPlan: () => input.current?.focus(),
+    stop,
+    stopping,
   };
 
   const owner = view?.conversation.projectId;
@@ -308,13 +329,11 @@ export function ChatPanel({
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
       {enabled && (
         <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
-          <Composer key={session} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
+          <Composer key={session} draftKey={cid} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={Boolean(state.running)} disabled={!usable} value={draft} onValue={setDraft} inputRef={input} pickRef={pick}
-            ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
-            ensureConversation={ensure} onSend={send} onStop={() => {
-              if (cid) void run(() => stopTurn(cid));
-            }} run={run} />
+            running={Boolean(state.running)} stopping={stopping} disabled={!usable} value={draft} onValue={setDraft}
+            inputRef={input} pickRef={pick} ledger={<Ledger tasks={state.tasks} cid={cid} run={run} />} alert={alert}
+            ensureConversation={ensure} onSend={send} onStop={stop} run={run} />
         </div>
       )}
     </section>

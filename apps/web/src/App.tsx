@@ -251,7 +251,11 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
       />
       <div className="flex min-w-0 flex-1">
         {isMobile ? (
-          showCanvas ? canvas : conversation
+          // 两边都挂着，切换只换显示：对话里没发的草稿和附件不丢。
+          <>
+            <div hidden={showCanvas} className="contents">{conversation}</div>
+            <div hidden={!showCanvas} className="contents">{canvas}</div>
+          </>
         ) : (
           <ResizablePanelGroup orientation="horizontal" defaultLayout={layout.defaultLayout} onLayoutChanged={layout.onLayoutChanged}>
             <ResizablePanel id="chat" panelRef={chatPanel} minSize="340px" collapsible collapsedSize={0}
@@ -363,14 +367,19 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const { result, retry, refresh } = useResource(loader);
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const loaded = result.status === "ready" ? result.data.project : undefined;
-  const folder = useFolder(projectId, Boolean(loaded?.folder), refresh);
+  // 首次导入时后端顺带把内置版式建进库，图位从库里读，库也要重读。
+  const onImported = useCallback(() => {
+    refresh();
+    refreshCatalog();
+  }, [refresh, refreshCatalog]);
+  const folder = useFolder(projectId, Boolean(loaded?.folder), onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const [generateError, setGenerateError] = useState("");
   const revisionInput = useRef<HTMLInputElement>(null);
   const data = result.status === "ready" ? result.data : undefined;
-  const render = useRenderJob(projectId, data?.canRender ?? false, retry);
+  const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
   async function generateDraft() {
@@ -379,7 +388,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     try {
       const revision = await generate(projectId);
       navigate({ page: "review", revision: revision.number });
-      retry();
+      refresh();
     } catch (error) {
       setGenerateError(errorText(error));
     } finally {
@@ -392,7 +401,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     setGenerateError("");
     try {
       await saveRecipe(projectId, pageId, recipe);
-      retry();
+      refresh();
     } finally {
       setMutation(undefined);
     }
@@ -404,7 +413,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     try {
       const revision = await uploadRevision(projectId, file);
       navigate({ page: "review", revision: revision.number });
-      retry();
+      refresh();
     } catch (error) {
       setGenerateError(errorText(error));
     } finally {
@@ -464,7 +473,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                     fileUrl={(item) => revisionUrl(projectId, item.number)}
                     actions={review.history.revisions.length > 0 && <div className="flex items-center gap-2">
                       {review.history.audits.some((a) => a.revision === latest && a.findings.some(isDraftFinding)) && (
-                        <BatchConfirmDrafts projectId={projectId} disabled={Boolean(mutation)} done={retry} />
+                        <BatchConfirmDrafts projectId={projectId} disabled={Boolean(mutation)} done={refresh} />
                       )}
                       <input ref={revisionInput} type="file" accept=".xlsx" aria-label="回传工作簿" hidden
                         onChange={(event) => {
@@ -481,7 +490,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                 )}
               </div>
               {decision && <RevisionDecision projectId={projectId} action={decision}
-                close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); retry(); }} />}
+                close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); refresh(); }} />}
             </div>
           );
         }}
@@ -526,19 +535,23 @@ function Live() {
     navigate({ page: "project" });
   }, []);
 
-  // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。
+  const listed = result.status === "ready" ? result.data.projects : undefined;
+
+  // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
+  // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
   const opened = useCallback((id: string) => {
     selectProject(id);
     setOpening(false);
-    retry();
-  }, [selectProject, retry]);
+    if (listed?.some((project) => project.id === id)) refresh();
+    else retry();
+  }, [selectProject, listed, refresh, retry]);
 
   const dialog = (
     <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开"
       onSubmit={async (path) => opened((await openFolder(path)).id)} />
   );
   const chat = {
-    projects: result.status === "ready" ? result.data.projects : undefined,
+    projects: listed,
     onOpenFolder: () => setOpening(true),
     onOpenProject: opened,
   };
