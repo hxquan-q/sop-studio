@@ -277,13 +277,11 @@ async fn folder_state_with_review(
 /// 这个项目进行中的导入。
 fn running(state: &AppState, id: &str) -> Option<FolderImport> {
     let jobs = state.imports.lock().unwrap_or_else(PoisonError::into_inner);
-    jobs.values().find_map(|e| match &e.job.state {
-        ImportState::Running { stage } if e.job.project_id == id => Some(FolderImport::Running {
-            job_id: e.job.id.clone(),
-            stage: stage.clone(),
-        }),
-        _ => None,
-    })
+    let entry = jobs
+        .values()
+        .find(|e| e.job.project_id == id && matches!(e.job.state, ImportState::Running { .. }))?;
+    let view = entry.view();
+    job_import(&view.id, &view.state)
 }
 
 /// 资料齐了：有进行中的导入就报它；这组原件上次失败且不是显式要求时报失败；`trigger` 允许时
@@ -311,7 +309,8 @@ async fn auto_import(
                     if review.is_some() {
                         return Err(reference_changed());
                     }
-                    return Ok(job_import(&entry.job.id, &entry.job.state));
+                    let view = entry.view();
+                    return Ok(job_import(&view.id, &view.state));
                 }
                 ImportState::Failed { .. } | ImportState::Cancelled if same => {
                     return Ok(job_import(&entry.job.id, &entry.job.state));
@@ -370,6 +369,7 @@ async fn auto_import(
         stamp,
         selection,
         omit_reference: review,
+        retry_invalid_step_cache: explicit,
     };
     let pid = project.id.clone();
     let started = imports::start(state, new, move |_, outcome| {
@@ -387,21 +387,27 @@ async fn auto_import(
         Err(e) if confirmed => Err(e),
         // 检查时可能已导入，或工程师刚改了绑定、用途：重读。
         Err(e) if e.status == StatusCode::CONFLICT => Ok(None),
-        Err(e) => Ok(Some(FolderImport::Failed { reason: e.message })),
+        Err(e) => Ok(Some(FolderImport::Failed {
+            reason: e.message,
+            diagnostic: None,
+        })),
     }
 }
 
 fn job_import(job_id: &str, state: &ImportState) -> Option<FolderImport> {
     match state {
-        ImportState::Running { stage } => Some(FolderImport::Running {
+        ImportState::Running { stage, progress } => Some(FolderImport::Running {
             job_id: job_id.to_owned(),
             stage: stage.clone(),
+            progress: *progress,
         }),
-        ImportState::Failed { reason } => Some(FolderImport::Failed {
+        ImportState::Failed { reason, diagnostic } => Some(FolderImport::Failed {
             reason: reason.clone(),
+            diagnostic: diagnostic.clone(),
         }),
         ImportState::Cancelled => Some(FolderImport::Failed {
             reason: "已手动取消".into(),
+            diagnostic: None,
         }),
         ImportState::Done => None,
     }

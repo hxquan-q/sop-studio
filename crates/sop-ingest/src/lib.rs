@@ -12,7 +12,7 @@ mod workbook_declarations;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sop_model::{Finding, MaterialLine, Project, Source};
+use sop_model::{Finding, MaterialLine, Project, Source, StepImportCode};
 use ts_rs::TS;
 
 pub use assembly::{Occurrence, read_occurrences};
@@ -82,6 +82,11 @@ pub enum IngestError {
     Json(#[from] serde_json::Error),
     #[error("SolidCraft（{exe}）{message}")]
     SolidCraft { exe: String, message: String },
+    #[error("STEP 装配读取失败：{code:?}")]
+    StepAssembly {
+        code: StepImportCode,
+        exit_code: Option<i32>,
+    },
     #[error("读写 {path} 失败：{source}")]
     Io {
         path: String,
