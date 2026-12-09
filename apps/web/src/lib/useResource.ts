@@ -3,7 +3,7 @@ import { errorText } from "./api";
 
 type Resource<T> =
   | { status: "loading" }
-  | { status: "error"; error: string }
+  | { status: "error"; error: string; cause: unknown }
   | { status: "ready"; data: T };
 
 export function useResource<T>(load: (signal: AbortSignal) => Promise<T>) {
@@ -17,7 +17,7 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>) {
         if (!controller.signal.aborted) setResult({ status: "ready", data });
       },
       (error: unknown) => {
-        if (!controller.signal.aborted) setResult({ status: "error", error: errorText(error) });
+        if (!controller.signal.aborted) setResult({ status: "error", error: errorText(error), cause: error });
       },
     );
     return () => controller.abort();

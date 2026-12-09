@@ -31,6 +31,14 @@ export class ApiError extends Error {
   }
 }
 
+export class ReviewReadError extends Error {
+  readonly status?: number;
+  constructor(error: unknown) {
+    super(errorText(error));
+    this.status = error instanceof ApiError ? error.status : undefined;
+  }
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -69,7 +77,10 @@ export async function loadProject(projectId: string, signal?: AbortSignal) {
   const [project, pages, review, ingest, render, comments] = await Promise.all([
     request<Project>(path, { signal }),
     request<Page[]>(`${path}/pages`, { signal }),
-    request<ReviewState>(`${path}/review`, { signal }),
+    request<ReviewState>(`${path}/review`, { signal }).catch((error: unknown) => {
+      if (signal?.aborted) throw error;
+      throw new ReviewReadError(error);
+    }),
     request<IngestRecord>(`${path}/ingest`, { signal }).catch(absentOn404<IngestRecord>),
     request<RenderStatus>(`/render?${scope}`, { signal }),
     request<Comment[]>(`${path}/comments`, { signal }),

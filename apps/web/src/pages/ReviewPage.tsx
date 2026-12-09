@@ -1,5 +1,5 @@
 import { FileSpreadsheet } from "lucide-react";
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchPageHeader, WorkbenchState } from "@/components/workbench";
 import type { Comment } from "../model/Comment";
@@ -29,11 +29,16 @@ type ReviewPageProps = {
   /** 在线项目提供，用来列出和处理未解决的评论；Demo 为空。 */
   projectId?: string;
   comments?: Comment[];
+  restoreFocus?: () => boolean;
 };
 
 export function ReviewPage({
-  review, pages, revision, onSign, onConfirm, fileUrl, actions, emptyAction, notice, updateActions, projectId, projectName, comments = [],
+  review, pages, revision, onSign, onConfirm, fileUrl, actions, emptyAction, notice, updateActions, projectId, projectName, comments = [], restoreFocus,
 }: ReviewPageProps) {
+  const recoveryTitle = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (restoreFocus?.() && document.activeElement === document.body) recoveryTitle.current?.focus();
+  }, [restoreFocus]);
   const { history } = review;
   const revisions = [...history.revisions].sort((a, b) => b.number - a.number);
   const latest = revisions[0];
@@ -49,7 +54,7 @@ export function ReviewPage({
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
-      <WorkbenchPageHeader title="工作簿与复审" meta={projectName ?? (!current ? history.subject : undefined)} />
+      <WorkbenchPageHeader title={<span ref={recoveryTitle} tabIndex={-1} className="rounded-sm focus-visible:outline-2 focus-visible:outline-ring">工作簿与复审</span>} meta={projectName ?? (!current ? history.subject : undefined)} />
       {notice}
       {current && latest ? (
         <>
