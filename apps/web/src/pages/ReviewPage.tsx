@@ -1,5 +1,5 @@
 import { FileSpreadsheet } from "lucide-react";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchPageHeader, WorkbenchState } from "@/components/workbench";
 import type { Comment } from "../model/Comment";
@@ -44,6 +44,7 @@ export function ReviewPage({
   const audit = history.audits.find((item) => item.revision === number);
   const freshness = review.workbookFreshness?.find((item) => item.revision === number)?.state ?? "unknown";
   const verdicts = new Map(history.audits.map((item) => [item.revision, item.verdict]));
+  const filesEvidence = useRef<HTMLDivElement>(null);
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
@@ -53,8 +54,9 @@ export function ReviewPage({
         <>
           <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
-            href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions} />
-          <ReviewDetails revision={current} diff={diff} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
+            href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions}
+            onViewChanges={diff?.changes.length ? () => filesEvidence.current?.focus() : undefined} />
+          <ReviewDetails revision={current} diff={diff} changesRef={filesEvidence} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
             signatures={history.signatures.filter((item) => item.revision === number)}
             confirmations={history.confirmations.filter((item) => item.revision === number)}
             projectId={projectId} comments={comments} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />
