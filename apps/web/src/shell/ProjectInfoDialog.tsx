@@ -1,18 +1,17 @@
 import { useState, type FormEvent } from "react";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Spinner } from "@/components/ui/spinner";
 import { errorText, updateProject } from "../lib/api";
 import type { Project } from "../model/Project";
+import { ProjectEntryDialog } from "./ProjectEntryDialog";
 
 /** 改项目名称、型号和版本；名称和型号会写进各工序页页眉。打开时才挂上，表单取那一刻的值。 */
-export function ProjectInfoDialog({ project, open, onOpenChange, onSaved }: {
+export function ProjectInfoDialog({ project, open, onOpenChange, onSaved, returnFocus }: {
   project: Project;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
+  returnFocus?: HTMLElement;
 }) {
   const [values, setValues] = useState({ name: project.name, model: project.model, revision: project.revision });
   const [error, setError] = useState("");
@@ -47,24 +46,15 @@ export function ProjectInfoDialog({ project, open, onOpenChange, onSaved }: {
   );
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
-        <form onSubmit={(e) => void submit(e)} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>项目信息</DialogTitle>
-          </DialogHeader>
-          <FieldGroup>
-            {field("name", "名称")}
-            {field("model", "型号", true)}
-            {field("revision", "版本", true)}
-          </FieldGroup>
-          {error && <p role="alert" className="text-sm break-all text-destructive">{error}</p>}
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button>
-            <Button type="submit" disabled={busy || !values.name.trim()}>{busy && <Spinner />}保存</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <ProjectEntryDialog open={open} onOpenChange={onOpenChange} title="项目信息" action="保存"
+      onSubmit={(event) => void submit(event)} returnFocus={returnFocus}
+      busy={busy} submitDisabled={!values.name.trim()} error={error}
+    >
+      <FieldGroup className="gap-4">
+        {field("name", "名称")}
+        {field("model", "型号", true)}
+        {field("revision", "版本", true)}
+      </FieldGroup>
+    </ProjectEntryDialog>
   );
 }

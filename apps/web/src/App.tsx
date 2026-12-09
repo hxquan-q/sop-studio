@@ -50,9 +50,9 @@ type ChatSlot = {
   currentProjectId?: string;
   folder?: FolderView;
   onSelectProject?: (projectId: string) => void;
-  onOpenFolder: () => void;
-  onRelocate?: () => void;
-  onEditProject?: () => void;
+  onOpenFolder: (opener?: HTMLElement) => void;
+  onRelocate?: (opener?: HTMLElement) => void;
+  onEditProject?: (opener?: HTMLElement) => void;
   onOpenProject: (projectId: string) => void;
 };
 
@@ -288,7 +288,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
         onOpenFolder={chat.onOpenFolder}
         onEditProject={chat.onEditProject}
         folder={chat.folder}
-        onRelocate={() => chat.onRelocate?.()}
+        onRelocate={(opener) => chat.onRelocate?.(opener)}
         currentOperation={shown}
         onSelectOperation={(operationId) => navigate({ page: "operation", operationId })}
         revisions={chat.revisions}
@@ -408,7 +408,7 @@ type ProjectSelector = {
 function LiveProject({ projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog }: ProjectSelector & {
   projectId: string;
   library: CompanyLibrary | null;
-  onOpenFolder: () => void;
+  onOpenFolder: (opener?: HTMLElement) => void;
   openProject: (id: string) => void;
   refreshCatalog: () => void;
 }) {
@@ -423,6 +423,11 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   }, [refresh, refreshCatalog]);
   const folder = useFolder(projectId, Boolean(loaded?.folder), onImported);
   const [dialog, setDialog] = useState<"relocate" | "info">();
+  const dialogOpener = useRef<HTMLElement | undefined>(undefined);
+  function openDialog(kind: "relocate" | "info", opener?: HTMLElement) {
+    dialogOpener.current = opener;
+    setDialog(kind);
+  }
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
   const navigationVersion = useRef(0);
@@ -495,8 +500,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           folder: loaded?.folder ? folder : undefined,
           onSelectProject: selectProject,
           onOpenFolder,
-          onRelocate: () => setDialog("relocate"),
-          onEditProject: loaded && (() => setDialog("info")),
+          onRelocate: (opener) => openDialog("relocate", opener),
+          onEditProject: loaded && ((opener) => openDialog("info", opener)),
           onOpenProject: openProject,
         }}
         actions={
@@ -568,14 +573,14 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
       {loaded && (
         <>
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
-            title="重新定位项目文件夹" action="定位" initialPath={loaded.folder}
+            title="重新定位项目文件夹" action="定位" initialPath={loaded.folder} returnFocus={dialogOpener.current}
             onSubmit={async (path) => {
               await updateProject(projectId, { folder: path });
               setDialog(undefined);
               refresh();
               folder.reload();
             }} />
-          {dialog === "info" && <ProjectInfoDialog project={loaded} open onOpenChange={(open) => { if (!open) setDialog(undefined); }}
+          {dialog === "info" && <ProjectInfoDialog project={loaded} open returnFocus={dialogOpener.current} onOpenChange={(open) => { if (!open) setDialog(undefined); }}
             onSaved={() => {
               refresh();
               refreshCatalog();
@@ -596,6 +601,11 @@ function Live() {
   useEffect(() => onWrites(() => refresh()), [refresh]);
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [opening, setOpening] = useState(false);
+  const folderOpener = useRef<HTMLElement | undefined>(undefined);
+  const beginOpenFolder = useCallback((opener?: HTMLElement) => {
+    folderOpener.current = opener;
+    setOpening(true);
+  }, []);
 
   const selectProject = useCallback((id: string) => {
     const url = new URL(window.location.href);
@@ -617,12 +627,12 @@ function Live() {
   }, [selectProject, listed, refresh, retry]);
 
   const dialog = (
-    <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开"
+    <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开" returnFocus={folderOpener.current}
       onSubmit={async (path) => opened((await openFolder(path)).id)} />
   );
   const chat = {
     projects: listed,
-    onOpenFolder: () => setOpening(true),
+    onOpenFolder: beginOpenFolder,
     onOpenProject: opened,
   };
   let body: ReactNode;
@@ -635,12 +645,12 @@ function Live() {
     const projectId = projects.find((project) => project.id === selected)?.id ?? projects[0]?.id;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectProject} onOpenFolder={() => setOpening(true)} openProject={opened} refreshCatalog={refresh} />
+        selectProject={selectProject} onOpenFolder={beginOpenFolder} openProject={opened} refreshCatalog={refresh} />
     ) : (
       <Shell chat={chat}>
         {() => (
           <EmptyCanvas title="还没有项目">
-            <Button onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
+            <Button onClick={(event) => beginOpenFolder(event.currentTarget)}><FolderOpen />打开文件夹</Button>
           </EmptyCanvas>
         )}
       </Shell>

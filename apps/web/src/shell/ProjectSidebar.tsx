@@ -1,5 +1,5 @@
 import { Check, ChevronDown, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, Layers, PencilLine, Settings } from "lucide-react";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -64,10 +64,10 @@ export function ProjectSidebar({
   projects?: readonly Project[];
   currentProjectId?: string;
   onSelectProject?: (projectId: string) => void;
-  onOpenFolder?: () => void;
-  onEditProject?: () => void;
+  onOpenFolder?: (opener?: HTMLElement) => void;
+  onEditProject?: (opener?: HTMLElement) => void;
   folder?: FolderView;
-  onRelocate: () => void;
+  onRelocate: (opener?: HTMLElement) => void;
   currentOperation?: string;
   onSelectOperation: (operationId: string) => void;
   revisions?: readonly Revision[];
@@ -77,6 +77,7 @@ export function ProjectSidebar({
   settingsActive: boolean;
   onSettings: () => void;
 }) {
+  const projectMenu = useRef<HTMLButtonElement>(null);
   const activeId = currentProjectId ?? ws?.projectId;
   const active = project ?? projects?.find((p) => p.id === activeId);
   const ready = settings.status === "ready" ? settings.settings : undefined;
@@ -100,7 +101,7 @@ export function ProjectSidebar({
             {projects && projects.length > 0 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <SidebarMenuButton size="lg" aria-label="切换项目" title={active?.folder}
+                  <SidebarMenuButton ref={projectMenu} size="lg" aria-label="切换项目" title={active?.folder}
                     className="border bg-background shadow-xs data-[state=open]:bg-sidebar-accent">
                     <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-soft text-primary">
                       <FolderKanban className="size-4" />
@@ -122,12 +123,12 @@ export function ProjectSidebar({
                     </DropdownMenuItem>
                   ))}
                   <DropdownMenuSeparator />
-                  {onEditProject && <DropdownMenuItem onSelect={onEditProject}><PencilLine />项目信息</DropdownMenuItem>}
-                  {onOpenFolder && <DropdownMenuItem onSelect={onOpenFolder}><FolderOpen />打开文件夹</DropdownMenuItem>}
+                  {onEditProject && <DropdownMenuItem onSelect={() => onEditProject(projectMenu.current ?? undefined)}><PencilLine />项目信息</DropdownMenuItem>}
+                  {onOpenFolder && <DropdownMenuItem onSelect={() => onOpenFolder(projectMenu.current ?? undefined)}><FolderOpen />打开文件夹</DropdownMenuItem>}
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <SidebarMenuButton size="lg" className="border border-dashed" onClick={onOpenFolder}>
+              <SidebarMenuButton size="lg" className="border border-dashed" onClick={(event) => onOpenFolder?.(event.currentTarget)}>
                 <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
                   <FolderOpen className="size-4" />
                 </span>
