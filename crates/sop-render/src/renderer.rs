@@ -107,6 +107,8 @@ struct Shot {
     /// 每个焦点件第一条落在自身可见表面上的拾取结果。
     hits: Vec<Option<Hit>>,
     shared_appearance: bool,
+    alternate_side: bool,
+    size: [u32; 2],
 }
 
 #[derive(Clone)]
@@ -161,11 +163,26 @@ impl Renderer {
 
     /// 按要求出一张图。模型的显示状态在返回前恢复；恢复失败时会话标记为中断。
     pub fn render(&mut self, request: &ViewRequest) -> Result<RenderedView, RenderError> {
+        self.render_with_direction(request, false)
+    }
+
+    /// 正反双图的每个图位仍可调整取景，但必须保留其请求的观察侧。
+    pub fn render_on_requested_side(
+        &mut self,
+        request: &ViewRequest,
+    ) -> Result<RenderedView, RenderError> {
+        self.render_with_direction(request, true)
+    }
+
+    fn render_with_direction(
+        &mut self,
+        request: &ViewRequest,
+        requested_side_only: bool,
+    ) -> Result<RenderedView, RenderError> {
         if self.session.is_broken() {
             return Err(RenderError::Broken);
         }
         let paths = validate(request)?;
-        let size = image_size(request.rect);
         let focus = paths
             .focus
             .iter()
@@ -178,7 +195,14 @@ impl Renderer {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut changes = Changes::default();
-        let staged = self.stage(request, &paths, &focus, &context, size, &mut changes);
+        let staged = self.stage(
+            request,
+            &paths,
+            &focus,
+            &context,
+            &mut changes,
+            requested_side_only,
+        );
         let shot = match (staged, self.restore(&changes)) {
             (Ok(shot), Ok(())) => shot,
             (Err(error), Ok(())) => return Err(error),
@@ -187,7 +211,7 @@ impl Renderer {
                 return Err(staged.err().unwrap_or(restore));
             }
         };
-        Ok(self.assemble(request, &paths, &focus, size, shot))
+        Ok(self.assemble(request, &paths, &focus, shot))
     }
 
     fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
@@ -223,9 +247,10 @@ impl Renderer {
         paths: &Paths,
         focus: &[Part],
         context: &[Part],
-        size: [u32; 2],
         changes: &mut Changes,
+        requested_side_only: bool,
     ) -> Result<Shot, RenderError> {
+        let size = image_size(request.rect);
         let isolate = request.purpose != ViewPurpose::Overview;
         let shown: Vec<Vec<u64>> = paths.focus.iter().chain(&paths.context).cloned().collect();
         if isolate {
@@ -340,6 +365,7 @@ impl Renderer {
             orbit = orbit.flipped();
         }
 
+        let requested_orbit = orbit;
         let visible_scope = isolate.then_some(&shown[..]);
         let probe = probe_sample(focus, 6);
         let probe_slice = if probe.len() < focus.len() {
@@ -352,6 +378,10 @@ impl Renderer {
         let mut winning_probe = Some(initial_probe);
         if !probe_slice.is_empty() && best_hits < probe_slice.len() {
             for candidate in fallback_orbits(orbit, isolated_bounds, aspect, fill) {
+                if requested_side_only && dot(requested_orbit.forward(), candidate.forward()) <= 0.0
+                {
+                    continue;
+                }
                 let candidate_hits =
                     self.pick(candidate, probe_slice, &paths.hidden, visible_scope)?;
                 let count = candidate_hits.iter().filter(|h| h.is_some()).count();
@@ -376,6 +406,8 @@ impl Renderer {
             png,
             hits,
             shared_appearance: !neutral_focus.is_empty(),
+            alternate_side: dot(requested_orbit.forward(), orbit.forward()) <= 0.0,
+            size,
         })
     }
 
@@ -526,9 +558,9 @@ impl Renderer {
         request: &ViewRequest,
         paths: &Paths,
         focus: &[Part],
-        size: [u32; 2],
         shot: Shot,
     ) -> RenderedView {
+        let size = shot.size;
         let mut anchors = Vec::new();
         let mut verified = Vec::new();
         let mut findings = Vec::new();
@@ -541,6 +573,20 @@ impl Renderer {
                     id: request.view_id.clone(),
                 },
                 message: "焦点与参照复用同一组件，图片以白模展示。请按实例标注核对，或仅指定焦点件重新出图。".to_owned(),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
+        if shot.alternate_side {
+            findings.push(Finding {
+                id: format!("render:{}:alternate-side", request.view_id),
+                severity: Severity::Review,
+                page_id: None,
+                target: FieldRef::Panel {
+                    id: request.view_id.clone(),
+                },
+                message: "请求方向的焦点件被遮挡，已改从另一侧出图，请核对实际视角。".to_owned(),
                 expected: None,
                 actual: None,
                 sources: Vec::new(),
