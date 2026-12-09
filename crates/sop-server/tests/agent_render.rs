@@ -4,6 +4,7 @@
 #[allow(dead_code, reason = "这里只复用合成 BOM")]
 mod sample;
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -19,10 +20,11 @@ use serde_json::{Value, json};
 use sop_agent::fake::FakeLauncher;
 use sop_ingest::{ProjectMeta, SolidCraft, import_project};
 use sop_model::{
-    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, JobState, ModelRef, ToolOutcome, UserMessage,
+    ChatEvent, ChatMode, DRAFT_LABEL, EventBody, FileRole, JobState, ModelRef, Quantity,
+    ToolOutcome, UserMessage,
 };
 use sop_server::{AppState, ChatConfig, SeatRole, TOKEN_HEADER};
-use sop_store::{SourceFile, Store};
+use sop_store::{FolderCache, SourceFile, Store, scan_folder, sha256_hex};
 use sop_writer::{
     BookView, CellRef, Package, SourceBook, drawing::Drawing, package, sheet::SheetXml,
 };
@@ -38,6 +40,10 @@ const PANEL: &str = "Panel_A02_1";
 const INTENT: &str = "核对两处支架的安装位置";
 const PEER_LOG: &str = "SOP_TEST_SOLIDCRAFT_PEER_LOG";
 const PRIVATE_DIAGNOSTIC: &str = "/private/local-project/engine-stderr sentinel-private-token";
+const LEGACY_BOM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/fixtures/legacy-production-bom.xls"
+);
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
 
@@ -736,6 +742,64 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let studio = Studio::new(Some((&exe, &step)))?;
+    studio.recipe(TARGET, 2).await?;
+    let rendered = studio
+        .tool("render", order(TARGET, &["2/4", "2/5"]), true)
+        .await?;
+    assert_eq!(
+        studio.finish(&rendered["jobId"], 60).await?["state"]["kind"],
+        "done"
+    );
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let png = fs::read(
+        store.project_file(PROJECT, page["panels"][0]["image"].as_str().ok_or("panel")?)?,
+    )?;
+    let generated = studio.tool("generate", json!({}), true).await?;
+    let xlsx = studio.download(&generated["revision"]).await?;
+    assert_workbook(&xlsx, &png, &page["panels"][0]["rect"], true)?;
+
+    studio.api(&format!("pages/{TARGET}/recipe"), Some(&json!({
+        "by":"测试工程师","basis":"合成工艺路线","kind":"assembly", "hsf":false,"esd":false,"noNewMaterial":false,
+        "steps":["核对".repeat(16_384)],"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}}],"parameters":[]
+    }))).await?;
+    let (status, output) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/generate"),
+            Some(&json!({})),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    let msg: Value = serde_json::from_slice(&output)?;
+    let error = msg["error"].as_str().ok_or("message")?;
+    assert!(
+        error.contains(TARGET) && error.contains("A5") && error.contains("32767"),
+        "{error}"
+    );
+    assert_eq!(store.revisions(PROJECT)?.len(), 1);
+    assert_eq!(studio.download(&generated["revision"]).await?, xlsx);
+    Ok(())
+}
+
 async fn engineer_render(studio: &Studio, slot: usize) -> Result {
     let path = format!("/api/projects/{PROJECT}/pages/{TARGET}/views");
     let order = json!({"slot": slot, "side":"front", "purpose":"localAssembly", "intent":"人工核对装配面",
@@ -1001,6 +1065,116 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
 }
 
 #[tokio::test]
+async fn reordered_same_name_focus_keeps_callouts_on_each_occurrence() -> Result {
+    check_stable_occurrence_callouts(Studio::new(None)?, ["2/6", "3/6"]).await
+}
+
+#[tokio::test]
+#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+async fn native_occurrences_keep_callouts_when_reordered_or_selected_alone() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    check_stable_occurrence_callouts(Studio::new(Some((&exe, &step)))?, ["2/4", "2/5"]).await
+}
+
+async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> Result {
+    studio.recipe(TARGET, 2).await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, input) = store.step_source(PROJECT)?;
+    let redundant = [a.to_owned(), format!("0{a}")];
+    let mut manual = json!({"slot": SLOT, "side":"front", "purpose":"localAssembly",
+        "intent":"人工核对装配面"});
+    manual["focus"] = json!(
+        redundant
+            .iter()
+            .map(|path| json!({"occurrence":path}))
+            .collect::<Vec<_>>()
+    );
+    let (status, body) = studio
+        .request(
+            Method::POST,
+            &format!("/api/projects/{PROJECT}/pages/{TARGET}/views"),
+            Some(&manual),
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("标注一次"));
+    let render = async |focus: &[&str]| -> Result<BTreeMap<String, String>> {
+        let mut request = order(TARGET, &[]);
+        request["order"]["focus"] = json!(
+            focus
+                .iter()
+                .map(|path| json!({
+                    "occurrence": path, "label": "同名零件"
+                }))
+                .collect::<Vec<_>>()
+        );
+        request["order"]["direction"] = json!("top");
+        let receipt = studio.tool("render", request, true).await?;
+        assert_eq!(
+            studio.finish(&receipt["jobId"], 60).await?["state"]["kind"],
+            "done"
+        );
+        let (status, project) = studio
+            .request(
+                Method::GET,
+                &format!("/api/projects/{PROJECT}"),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let project: Value = serde_json::from_slice(&project)?;
+        let anchors = project["views"][0]["anchors"].as_array().ok_or("anchors")?;
+        let got: BTreeMap<String, String> = anchors
+            .iter()
+            .map(|anchor| -> Result<_> {
+                Ok((
+                    anchor["occurrencePath"]
+                        .as_str()
+                        .ok_or("occurrence path")?
+                        .into(),
+                    anchor["id"].as_str().ok_or("anchor ID")?.into(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+        let callouts = page["callouts"].as_array().ok_or("callouts")?;
+        assert_eq!(callouts.len(), focus.len());
+        for path in focus {
+            let id = got.get(*path).ok_or("missing exact occurrence")?;
+            assert!(
+                callouts
+                    .iter()
+                    .any(|c| c["id"] == id.as_str() && c["anchorId"] == id.as_str())
+            );
+        }
+        Ok(got)
+    };
+    let first = render(&[a, b]).await?;
+    assert_ne!(first[a], first[b]);
+    assert!(first.values().all(|id| id.contains(&input.sha256[..32])));
+    let reversed = render(&[b, a]).await?;
+    assert_eq!(reversed, first, "输入顺序不能交换同名件的标注身份");
+    let only_b = render(&[b]).await?;
+    assert_eq!(only_b[b], first[b], "子集不能把另一件的标注身份借来");
+    let rev = studio.tool("generate", json!({}), true).await?;
+    let xlsx = studio.download(&rev["revision"]).await?;
+    let book = BookView::open(&xlsx)?;
+    assert!(book.sheet(TARGET)?.shape(&first[b]).is_some());
+    assert!(book.sheet(TARGET)?.shape(&first[a]).is_none());
+    assert!(book.sheet(OTHER)?.shape(&first[b]).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_instances_reach_page_slot_draft_and_downloadable_workbook() -> Result {
     check_workflow(Studio::new(None)?, &["2/6", "3/6"], false, DraftEnd::Revert).await
 }
@@ -1040,6 +1214,173 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
         DraftEnd::ConfirmAfterRestart,
     )
     .await
+}
+
+#[test]
+fn legacy_bom_scanner_reads_only_the_production_sheet() -> Result {
+    let legacy = Path::new(LEGACY_BOM);
+    let legacy_bytes = fs::read(legacy)?;
+    assert!(legacy_bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"));
+    let rows = sop_ingest::read_bom(legacy)?;
+    let [line] = rows.as_slice() else {
+        return Err("只应导入生产物料清单的一条物料".into());
+    };
+    assert_eq!(line.part_no, "PART-1");
+    assert_eq!(line.drawing_no.as_deref(), Some("cylinder_twice"));
+    assert_eq!(line.position.as_deref(), Some("P01,P02"));
+    assert_eq!(line.quantity, Some(Quantity::Count { value: 2 }));
+    assert_eq!(line.row, 2);
+
+    let dir = TempDir::new()?;
+    let scan_dir = dir.path().join("scan");
+    fs::create_dir(&scan_dir)?;
+    fs::copy(legacy, scan_dir.join("legacy-bom.xls"))?;
+    let mut scan_db = Store::open(dir.path().join("scan-state"))?;
+    let folder = scan_db.open_folder(scan_dir.to_str().ok_or("scan folder")?)?;
+    let scanned = scan_folder(
+        &scan_db.folder_snapshot(&folder.id)?,
+        &FolderCache::default(),
+    )?;
+    let source = scanned
+        .files
+        .iter()
+        .find(|file| file.path == "legacy-bom.xls")
+        .ok_or("缺少旧版 BOM 原件")?;
+    assert_eq!(source.recognized, [FileRole::Bom]);
+    Ok(())
+}
+
+fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
+    let dir = TempDir::new()?;
+    let step = dir.path().join("controlled.step");
+    let route = dir.path().join("route.csv");
+    let bom = Path::new(LEGACY_BOM);
+    fs::copy(source, &step)?;
+    fs::write(
+        &route,
+        "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
+    )?;
+    let tree = SolidCraft::new(exe).assembly(&step, &dir.path().join("cad-cache"))?;
+    let draft = import_project(
+        ProjectMeta {
+            id: PROJECT.into(),
+            name: "合成装配".into(),
+            model: String::new(),
+            revision: "1".into(),
+        },
+        &route,
+        bom,
+        &tree,
+        &[],
+    )?;
+    let files = [
+        SourceFile {
+            name: "route.csv",
+            path: &route,
+        },
+        SourceFile {
+            name: "legacy-bom.xls",
+            path: bom,
+        },
+        SourceFile {
+            name: "controlled.step",
+            path: &step,
+        },
+    ];
+    let mut store = Store::open(dir.path().join("studio"))?;
+    store.create_project(draft, &files, Some(2), None)?;
+    let mut library = store.library()?;
+    library.layouts[0].map.panel_slots = vec!["O4:AD14".into(), "O15:AD26".into()];
+    store.put_library(&library)?;
+    drop(store);
+    Studio::open(dir, exe.to_owned(), None)
+}
+
+/// 双圆柱公开样本、合成工序和真实 BIFF8 物料工作簿；不依赖私有生产资料。
+#[tokio::test]
+#[ignore = "由 scripts/check-cad-workbook.mjs 提供固定版本 SolidCraft 和公开 STEP"]
+async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    let legacy = Path::new(LEGACY_BOM);
+    assert_eq!(
+        sop_ingest::file_sha256(&step)?,
+        "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
+    );
+    let studio = studio_with_legacy_bom(&exe, &step)?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archived = store.ingest_record(PROJECT)?;
+    assert_eq!(archived.bom, sop_ingest::read_bom(legacy)?);
+    let bom_hash = sop_ingest::file_sha256(legacy)?;
+    assert!(archived.sources.iter().any(|file| file.sha256 == bom_hash));
+    assert_eq!(
+        studio.targets(TARGET).await?["materials"]["total"],
+        0,
+        "不自动分料"
+    );
+    studio.recipe(TARGET, 2).await?;
+    let untouched = studio.api(&format!("pages/{OTHER}"), None).await?;
+    assert_eq!(
+        studio.api(&format!("pages/{TARGET}/drafts"), None).await?,
+        json!([])
+    );
+    let mut detail = order(TARGET, &["2/5"]);
+    detail["order"]["style"] = json!("whiteModel");
+    detail["order"]["direction"] = json!("top");
+    let queued = studio.tool("render", detail, true).await?;
+    let job = studio.finish(&queued["jobId"], 120).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+
+    let page = studio.api(&format!("pages/{TARGET}"), None).await?;
+    let panels = page["panels"].as_array().ok_or("工序图位")?;
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0]["id"], PANEL);
+    let (status, project) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let project: Value = serde_json::from_slice(&project)?;
+    let views = project["views"].as_array().ok_or("工序视图")?;
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0]["source"]["recipe"]["selectors"],
+        json!([{"occurrencePath":"2/5","role":"focus"}])
+    );
+    assert_eq!(views[0]["anchors"][0]["occurrencePath"], "2/5");
+
+    let image = panels[0]["image"].as_str().ok_or("工序配图")?;
+    let (status, png) = studio
+        .request(
+            Method::GET,
+            &format!("/api/projects/{PROJECT}/files/{image}"),
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 1024);
+    assert_eq!(
+        studio.api(&format!("pages/{OTHER}"), None).await?,
+        untouched
+    );
+
+    let generated = studio.tool("generate", json!({}), true).await?;
+    assert_eq!(generated["gate"], "draft");
+    let workbook = studio.download(&generated["revision"]).await?;
+    assert_workbook(&workbook, &png, &panels[0]["rect"], true)?;
+    let number = u32::try_from(generated["revision"].as_u64().ok_or("修订号")?)?;
+    assert_eq!(
+        store.revision(PROJECT, number)?.file.sha256,
+        sha256_hex(&workbook)
+    );
+    Ok(())
 }
 
 #[tokio::test]
