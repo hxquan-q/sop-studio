@@ -1417,9 +1417,9 @@ impl Store {
         Ok(out)
     }
 
-    /// 撤回 `w` 时退回到哪次写入之前。`w` 盖掉的是同一格上一条还没确认的草稿、那条草稿后来
-    /// 被撤回了，`w` 写入前的值就已被否掉，接着往前退。上一条在 `w` 写入前就撤回了的，
-    /// `w` 写入前的值是撤回之后别人改的，到此为止；新增物料行的草稿也到此为止。
+    /// 撤回 `w` 时退回到哪次写入之前。`w` 写入时这一格上还挂着的上一条草稿写下的正是 `w`
+    /// 写入前的值、那条草稿后来被撤回了，这个值就已被否掉，接着往前退。写入前已经定下的草稿
+    /// 不算挂着：之后的值是别人改的，到此为止。新增物料行的草稿也到此为止。
     fn revert_origin(&self, w: &PageWrite) -> Result<PageWrite> {
         let earlier: Vec<PageWrite> = list(
             &self.db,
@@ -1428,17 +1428,30 @@ impl Store {
              ORDER BY rowid DESC",
             [w.project_id.as_str(), w.page_id.as_str(), w.id.as_str()],
         )?;
+        let earlier: Vec<PageWrite> = earlier
+            .into_iter()
+            .filter(|p| p.target == w.target)
+            .collect();
+        let pending_at = |p: &PageWrite, t: &str| match &p.state {
+            WriteState::Draft => true,
+            WriteState::Confirmed { at, .. } | WriteState::Reverted { at, .. } => {
+                not_earlier(at, t)
+            }
+        };
         let mut origin = w.clone();
-        for prior in earlier.into_iter().filter(|p| p.target == w.target) {
-            let WriteState::Reverted { at, .. } = &prior.state else {
-                break;
-            };
+        let mut rest = &earlier[..];
+        while let Some(i) = rest.iter().position(|p| pending_at(p, &origin.at)) {
+            let prior = &rest[i];
             let added =
                 matches!(prior.target, FieldRef::Material { .. }) && prior.before.is_empty();
-            if !not_earlier(at, &origin.at) || added || prior.after != origin.before {
+            if !matches!(prior.state, WriteState::Reverted { .. })
+                || added
+                || prior.after != origin.before
+            {
                 break;
             }
-            origin = prior;
+            origin = prior.clone();
+            rest = &rest[i + 1..];
         }
         Ok(origin)
     }
