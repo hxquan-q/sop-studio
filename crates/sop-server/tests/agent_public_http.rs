@@ -4,13 +4,14 @@
 mod sample;
 
 use std::{
+    collections::BTreeSet,
     env,
     error::Error,
     fs,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -24,10 +25,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_agent::{AgentError, LaunchSpec, Launched, Launcher, fake::FakeLauncher};
 use sop_model::{
-    AnswerChoice, Attachment, ChatEvent, ChatMode, Conversation, EventBody, FieldRef, JobState,
-    ModelRef, Page, PageWrite, Project, ReceiptSourceBinding, ReceiptWorkbook, ReviewState,
-    RevisionReceipt, SelectorRole, ShapeKind, SignGate, TextSection, ToolOutcome, Turn,
-    TurnOutcome, UserMessage, ViewSource, WorkbookArtifact, WriteState,
+    Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, Conversation, EventBody, FieldRef,
+    JobState, ModelRef, Page, PageWrite, Project, ReceiptSourceBinding, ReceiptWorkbook,
+    ReviewState, RevisionReceipt, SelectorRole, ShapeKind, SignGate, TextSection, ToolOutcome,
+    Turn, TurnOutcome, UserMessage, ViewSource, WorkbookArtifact, WriteState,
 };
 use sop_server::{AppState, ChatConfig, ConversationView};
 use sop_store::{IngestRecord, Store, sha256_hex};
@@ -49,10 +50,51 @@ const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本页配图核对";
 
+/// 只观察测试 ACP 对端从真实 MCP 获得的 cadSelection 字段；不改帧、不存原始工具回包。
+type CadReadings = Arc<Mutex<Vec<Value>>>;
+
+struct CadObserver {
+    line: Vec<u8>,
+    calls: BTreeSet<String>,
+    readings: CadReadings,
+}
+
+impl CadObserver {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte != b'\n' {
+                self.line.push(byte);
+                continue;
+            }
+            if let Ok(frame) = serde_json::from_slice::<Value>(&self.line) {
+                let update = &frame["params"]["update"];
+                let kind = update["sessionUpdate"].as_str();
+                if let Some(id) = update["toolCallId"].as_str() {
+                    if kind == Some("tool_call") && update["title"] == "mcp__studio__render_targets"
+                    {
+                        self.calls.insert(id.to_owned());
+                    } else if kind == Some("tool_call_update")
+                        && self.calls.remove(id)
+                        && let Some(reply) = update["content"][0]["content"]["text"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        && let Some(selection) = reply.get("cadSelection")
+                        && let Ok(mut readings) = self.readings.lock()
+                    {
+                        readings.push(selection.clone());
+                    }
+                }
+            }
+            self.line.clear();
+        }
+    }
+}
+
 /// Reader 和 writer 各持一份租约。退出时检查两者确实已被旧 Driver 释放。
 struct Pipe<T> {
     inner: T,
     live: Arc<AtomicUsize>,
+    observe: Option<CadObserver>,
 }
 
 impl<T> Pipe<T> {
@@ -61,6 +103,7 @@ impl<T> Pipe<T> {
         Self {
             inner,
             live: Arc::clone(live),
+            observe: None,
         }
     }
 }
@@ -77,7 +120,14 @@ impl<T: AsyncRead + Unpin> AsyncRead for Pipe<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Ok(())))
+            && let Some(observer) = self.observe.as_mut()
+        {
+            observer.feed(&buf.filled()[before..]);
+        }
+        read
     }
 }
 
@@ -102,6 +152,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Pipe<T> {
 struct TrackedLauncher {
     fake: FakeLauncher,
     live: Arc<AtomicUsize>,
+    readings: CadReadings,
 }
 
 impl Launcher for TrackedLauncher {
@@ -111,8 +162,14 @@ impl Launcher for TrackedLauncher {
             writer,
             child,
         } = self.fake.launch(spec)?;
+        let mut reader = Pipe::new(reader, &self.live);
+        reader.observe = Some(CadObserver {
+            line: Vec::new(),
+            calls: BTreeSet::new(),
+            readings: Arc::clone(&self.readings),
+        });
         Ok(Launched {
-            reader: Box::new(Pipe::new(reader, &self.live)),
+            reader: Box::new(reader),
             writer: Box::new(Pipe::new(writer, &self.live)),
             child,
         })
@@ -128,13 +185,19 @@ struct Running {
 }
 
 impl Running {
-    async fn open(root: &Path, solidcraft: &Path, fake: &FakeLauncher) -> Result<Self> {
+    async fn open(
+        root: &Path,
+        solidcraft: &Path,
+        fake: &FakeLauncher,
+        readings: &CadReadings,
+    ) -> Result<Self> {
         let root = root.to_owned();
         let solidcraft = solidcraft.to_owned();
         let live = Arc::new(AtomicUsize::new(0));
         let launcher = TrackedLauncher {
             fake: fake.clone(),
             live: Arc::clone(&live),
+            readings: Arc::clone(readings),
         };
         let (ready, address) = oneshot::channel();
         let (close, signal) = oneshot::channel();
@@ -199,6 +262,7 @@ struct Studio {
     client: Client,
     runtime: Option<Running>,
     fake: FakeLauncher,
+    readings: CadReadings,
     solidcraft: PathBuf,
     root: PathBuf,
     origin: Url,
@@ -222,7 +286,8 @@ impl Studio {
             "必须先观察到旧 ACP 的两个连接端"
         );
         self.stop().await?;
-        let service = Running::open(&self.root, &self.solidcraft, &self.fake).await?;
+        let service =
+            Running::open(&self.root, &self.solidcraft, &self.fake, &self.readings).await?;
         self.origin = service.origin.clone();
         self.runtime = Some(service);
         Ok(())
@@ -374,6 +439,18 @@ impl Studio {
             .collect())
     }
 
+    async fn cad_status(&self, scope: &Value) -> Result<Value> {
+        let previous = self.readings.lock().map_err(|_| "CAD状态探针锁失败")?.len();
+        self.tool("render_targets", scope.clone()).await?;
+        let readings = self.readings.lock().map_err(|_| "CAD状态探针锁失败")?;
+        assert_eq!(
+            readings.len(),
+            previous + 1,
+            "没有收到实际 MCP 的一份 CAD 状态"
+        );
+        Ok(readings[previous].clone())
+    }
+
     async fn tool(&self, tool: &str, args: Value) -> Result<(Turn, Vec<ChatEvent>)> {
         let turn = self
             .send(format!("!tool {tool} {args}"), Vec::new())
@@ -384,7 +461,7 @@ impl Studio {
     }
 }
 
-fn successful_tool<'a>(events: &'a [ChatEvent], name: &str) -> Result<&'a EventBody> {
+fn tool_result<'a>(events: &'a [ChatEvent], name: &str) -> Result<&'a EventBody> {
     let call_id = events
         .iter()
         .find_map(|event| match &event.body {
@@ -392,13 +469,17 @@ fn successful_tool<'a>(events: &'a [ChatEvent], name: &str) -> Result<&'a EventB
             _ => None,
         })
         .ok_or_else(|| format!("没有实际工具调用：{name}"))?;
-    let result = events
+    events
         .iter()
         .find_map(|event| match &event.body {
             result @ EventBody::ToolResult { call_id: id, .. } if id == call_id => Some(result),
             _ => None,
         })
-        .ok_or_else(|| format!("没有实际工具回执：{name}"))?;
+        .ok_or_else(|| format!("没有实际工具回执：{name}").into())
+}
+
+fn successful_tool<'a>(events: &'a [ChatEvent], name: &str) -> Result<&'a EventBody> {
+    let result = tool_result(events, name)?;
     let EventBody::ToolResult { outcome, .. } = result else {
         return Err("错误的工具回执类型".into());
     };
@@ -443,7 +524,8 @@ async fn run(restart: bool) -> Result {
         }))?,
     )?;
     let fake = FakeLauncher::default();
-    let runtime = Running::open(temp.path(), &solidcraft, &fake).await?;
+    let readings = Arc::new(Mutex::new(Vec::new()));
+    let runtime = Running::open(temp.path(), &solidcraft, &fake, &readings).await?;
     let origin = runtime.origin.clone();
     let client = Client::builder()
         .no_proxy()
@@ -455,6 +537,7 @@ async fn run(restart: bool) -> Result {
         runtime: Some(runtime),
         solidcraft,
         fake,
+        readings,
         root: temp.path().to_owned(),
         origin,
         conversation: String::new(),
@@ -547,34 +630,97 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         "noNewMaterial": false, "materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":1},"basis":reason}],
         "rationale":"先分配一件，装配位置有两个候选，不能猜实例", "sources":[reason]
     })).await?;
-    studio
-        .tool("render_targets", json!({"pageId":page.id,"materialSeq":1}))
-        .await?;
+    let scope = json!({"pageId":page.id,"materialSeq":1});
+    assert_eq!(studio.cad_status(&scope).await?, Value::Null);
+    let mut canonical = [first.occurrence_id.clone(), chosen.occurrence_id.clone()];
+    canonical.sort_unstable();
 
-    let labels = [
-        format!("首个候选 {}", first.occurrence_id),
-        format!("另一个候选 {}", chosen.occurrence_id),
-    ];
-    let (ask_turn, asked) = studio
+    // 普通模型问题允许引用 CAD，但即使工程师选择该文本，也不是结构化选件授权。
+    let (_, generic) = studio
         .tool(
             "ask",
             json!({
-                "question":"A01只装一件，但公开图中两处同名支架，工艺应取哪个实例？",
-                "options":[{"label":labels[0]},{"label":labels[1]}]
+                "question":"先核对第一个候选？",
+                "options":[{"label":format!("STEP 实例 {}", canonical[0]),
+                    "sources":[{"kind":"cad","reference":canonical[0]}]}]
             }),
         )
         .await?;
-    let (ask_seq, question_id) = asked
+    let generic_id = generic
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::Ask {
+                question_id,
+                cad_selection: None,
+                ..
+            } if matches!(e.actor, Actor::Agent { .. }) => Some(question_id),
+            _ => None,
+        })
+        .ok_or("普通问题不应有结构化选件范围")?;
+    let ordinary: Turn = studio
+        .post(
+            &format!("{}/questions/{generic_id}/answer", studio.conversation),
+            json!({"answer":{"kind":"choice","index":0}}),
+        )
+        .await?;
+    studio.finish(&ordinary).await?;
+    assert_eq!(studio.cad_status(&scope).await?, Value::Null);
+    let custom = json!({"cadSelection":scope,"options":[{"label":canonical[0]}]});
+    let invalid_ask = studio
+        .send(format!("!tool ask {custom}"), Vec::new())
+        .await?;
+    let refused = studio.finish(&invalid_ask).await?;
+    assert!(matches!(
+        tool_result(&refused, "ask")?,
+        EventBody::ToolResult {
+            outcome: ToolOutcome::Blocked { .. },
+            ..
+        }
+    ));
+    assert!(
+        !refused
+            .iter()
+            .any(|event| matches!(event.body, EventBody::Ask { .. }))
+    );
+
+    let (ask_turn, asked) = studio.tool("ask", json!({"cadSelection":scope})).await?;
+    let (ask_seq, question_id, choice_scope, labels) = asked
         .iter()
         .find_map(|e| match &e.body {
             EventBody::Ask {
                 question_id,
                 options,
+                cad_selection: Some(scope),
                 ..
-            } if options.iter().map(|o| &o.label).eq(labels.iter()) => Some((e.seq, question_id)),
+            } if e.actor == Actor::Studio => Some((e.seq, question_id, scope, options)),
             _ => None,
         })
-        .ok_or("有两个真实候选的提问没有出现在界面事件中")?;
+        .ok_or("真实 Agent 的 ask 未产生 Studio 规范候选")?;
+    assert_eq!(choice_scope.project_id, pid);
+    assert_eq!(choice_scope.operation_id, page.operation_id);
+    assert_eq!(choice_scope.page_id, page.id);
+    assert_eq!((choice_scope.material_seq, choice_scope.bom_row), (1, 2));
+    assert_eq!(choice_scope.step_sha256, STEP_SHA);
+    let bom_evidence = (
+        &ingest.bom[0],
+        ingest.bom_source.as_ref().map(|source| &source.sha256),
+    );
+    assert_eq!(
+        choice_scope.bom_evidence_sha256,
+        sha256_hex(&serde_json::to_vec(&bom_evidence)?)
+    );
+    assert_eq!(choice_scope.occurrences, canonical);
+    assert_eq!(
+        labels
+            .iter()
+            .map(|option| option.label.clone())
+            .collect::<Vec<_>>(),
+        canonical
+            .iter()
+            .map(|occurrence| format!("STEP 实例 {occurrence}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(labels.iter().all(|option| option.sources.is_empty()));
     let review_uri = format!("{project}/review");
     assert_waiting(studio, &page_uri, &review_uri).await?;
     let ask_end = asked.last().ok_or("没有提问轮结束事件")?.seq;
@@ -606,6 +752,39 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
     }
     let answer_uri = format!("{}/questions/{question_id}/answer", studio.conversation);
     let choice = json!({"answer":{"kind":"choice","index":1}});
+    let neighbor_chat: Conversation = studio.post("/api/conversations", json!({
+        "projectId":pid,"title":"同项目的另一条正常对话","mode":"dispatch","model":studio.model
+    })).await?;
+    assert_eq!(
+        studio
+            .post_response(
+                &format!(
+                    "/api/conversations/{}/questions/{question_id}/answer",
+                    neighbor_chat.id
+                ),
+                choice.clone()
+            )
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let wrong: ConversationView = studio
+        .read(&format!("/api/conversations/{}", neighbor_chat.id))
+        .await?;
+    assert!(wrong.turns.is_empty());
+    assert_eq!(
+        studio
+            .post_response(&answer_uri, json!({"answer":{"kind":"choice","index":2}}))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        studio.cad_status(&scope).await?,
+        Value::Null,
+        "别的对话或无效索引不会写入确认"
+    );
+    assert_waiting(studio, &page_uri, &review_uri).await?;
     let answer_turn: Turn = studio.post(&answer_uri, choice.clone()).await?;
     let answer_events = studio.finish(&answer_turn).await?;
     if restart {
@@ -629,13 +808,14 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
     assert!(answer_events.iter().any(|event| matches!(&event.body,
         EventBody::Answer { question_id: id, answer: AnswerChoice::Choice { index: 1 } } if id == question_id)));
     assert!(answer_events.iter().any(|event| matches!(&event.body,
-        EventBody::TurnStarted { message, .. } if message.text.contains(&labels[1]))));
-    // 只有从公开事件看到人的实际选择后，才把这项选择写入确定性的后续 ACP 指令。
-    let selected = labels[1]
-        .rsplit_once(' ')
-        .ok_or("选项未带有实际实例路径")?
-        .1;
-    assert_eq!(selected, chosen.occurrence_id);
+        EventBody::TurnStarted { message, .. } if message.text.contains(&labels[1].label))));
+    // 用真实 MCP 回执中的规范实例，而不是模型的普通选项或一段用户文本。
+    let proof = studio.cad_status(&scope).await?;
+    assert_eq!(
+        proof,
+        json!({"questionId":question_id,"occurrence":canonical[1]})
+    );
+    let selected = proof["occurrence"].as_str().ok_or("正式回执没有确认实例")?;
     let answer_citation = format!("工程师回答 {question_id}：{selected}");
     let (step_turn, _) = studio.tool("write_page", json!({
         "pageId":page.id,"baseVersion":version()?,
