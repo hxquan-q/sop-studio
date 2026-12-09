@@ -24,7 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
-import { navigate, routeHref } from "../lib/route";
+import { routeHref, type Route } from "../lib/route";
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
@@ -38,8 +38,7 @@ export type ThreadContext = {
   cid?: string;
   state: Replay;
   turns: Turn[];
-  /** 编审页当前打开的工序，改动卡片里对应的那行高亮。 */
-  currentOperation?: string;
+  currentPage?: string;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   resend: (message: UserMessage) => void;
@@ -47,6 +46,7 @@ export type ThreadContext = {
   /** 停止进行中的一轮；已发出停止、这一轮还没结束时为 `stopping`。 */
   stop: () => void;
   stopping: boolean;
+  onNavigate: (route: Route) => void;
 };
 
 export function Thread({ ctx }: { ctx: ThreadContext }) {
@@ -360,7 +360,8 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
                 }}><Square /></Button>
               )}
               {operationId && (
-                <Button size="xs" variant="ghost" onClick={() => navigate({ page: "operation", operationId })}>看差异</Button>
+                <Button size="xs" variant="ghost"
+                  onClick={() => ctx.onNavigate({ page: "operation", operationId, pageId: firstPage })}>看差异</Button>
               )}
             </div>
             <CollapsibleContent>
@@ -559,7 +560,7 @@ function ErrorCard({ block, ctx, turn }: { block: Extract<Block, { kind: "error"
             <RotateCcw />重试
           </Button>
         )}
-        <Button size="sm" variant="ghost" onClick={() => navigate({ page: "settings" })}>去设置</Button>
+        <Button size="sm" variant="ghost" onClick={() => ctx.onNavigate({ page: "settings" })}>去设置</Button>
       </div>
     </div>
   );
@@ -609,11 +610,19 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       <ul className="flex flex-col p-1">
         {rows.map((row) => {
           const op = pageOperation(ctx.ws, row.pageId);
-          const current = op.operationId !== undefined && op.operationId === ctx.currentOperation;
+          const current = op.operationId !== undefined && row.pageId === ctx.currentPage;
+          const target: Route | undefined = op.operationId === undefined ? undefined
+            : { page: "operation", operationId: op.operationId, pageId: row.pageId };
           return (
             <li key={row.pageId}>
-              <a href={op.operationId ? routeHref({ page: "operation", operationId: op.operationId }) : undefined}
+              <a href={target ? routeHref(target) : undefined}
                 aria-current={current ? "page" : undefined}
+                onClick={(event) => {
+                  if (target && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                    event.preventDefault();
+                    ctx.onNavigate(target);
+                  }
+                }}
                 className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
                 <code className="font-mono text-xs">{op.code}</code>
                 <span className="min-w-0 flex-1 truncate">{op.name}</span>
@@ -632,7 +641,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
               <span className="min-w-0 flex-1 truncate">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
               {op.operationId && (
                 <Button size="xs" variant="outline" className="bg-background" onClick={() => {
-                  if (op.operationId) navigate({ page: "operation", operationId: op.operationId });
+                  if (op.operationId) ctx.onNavigate({ page: "operation", operationId: op.operationId, pageId: conflict.pageId });
                 }}>看两边</Button>
               )}
             </li>

@@ -6,7 +6,7 @@ import { cellFor, type DraftCell } from "./drafts";
 
 type Preview = {
   selected: FieldRef | null;
-  select: (ref: FieldRef | null) => void;
+  select: (ref: FieldRef | null, origin?: HTMLElement) => void;
   flagged: FieldRef[];
   /** 本页 Agent 草稿改过的格。 */
   drafts: DraftCell[];
@@ -80,12 +80,12 @@ export function Pick({ target, className, style, label, look = "cell", children 
     className,
     lookClass(look, isSelected, isFlagged, isChanged),
   );
-  const choose = () => select(isSelected ? null : target);
-  const onKeyDown = (event: KeyboardEvent) => {
+  const choose = (origin: HTMLElement) => select(isSelected ? null : target, origin);
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       event.stopPropagation();
-      choose();
+      choose(event.currentTarget);
     }
   };
   return (
@@ -98,7 +98,7 @@ export function Pick({ target, className, style, label, look = "cell", children 
       style={style}
       onClick={(event) => {
         event.stopPropagation();
-        choose();
+        choose(event.currentTarget);
       }}
       onKeyDown={onKeyDown}
     >

@@ -11,7 +11,8 @@ import type { Page } from "../../model/Page";
 import type { Side } from "../../model/Side";
 import type { ViewOrder } from "../../model/ViewOrder";
 import type { ViewPurpose } from "../../model/ViewPurpose";
-import { alertClass, selectClass } from "./form";
+import { selectClass } from "./form";
+import { EditorForm } from "./EditorForm";
 
 export function focusGroups(page: Page, ingest: IngestRecord) {
   return page.materials.flatMap((material) => {
@@ -83,9 +84,13 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
     const form = new FormData(event.currentTarget);
     const field = (name: string) => String(form.get(name) ?? "").trim();
     const focus = purpose === "overview" ? [] : rows.map((row) => {
-      const [bomRow, occurrence = ""] = field(`focus-${row}`).split(":");
-      const material = groups.find((group) => group.row === Number(bomRow))?.material;
-      return { occurrence, label: field(`label-${row}`) || material?.name };
+      // No parsing of CAD instance identifiers: they are opaque and may include separators.
+      const value = field(`focus-${row}`);
+      for (const group of groups) {
+        const candidate = group.candidates.find((item) => `${group.row}:${item.occurrenceId}` === value);
+        if (candidate) return { occurrence: candidate.occurrenceId, label: field(`label-${row}`) || group.material.name };
+      }
+      return { occurrence: "", label: "" };
     });
     if (focus.some((item) => !item.occurrence)) {
       setError("请选择装配实例");
@@ -107,8 +112,8 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
     }
   }
 
-  return <form className="flex flex-col gap-5 p-4" onSubmit={submit}>
-    <h2 className="text-base font-semibold">生成工序图</h2>
+  return <EditorForm title="生成工序图" sheetName={page.sheetName} submit={submit} submitLabel={submitting ? "正在提交…" : "开始出图"}
+    cancelLabel="返回工序" busy={submitting} close={close} error={error}>
     <FieldSet className="gap-3" disabled={submitting}>
       <div className="grid grid-cols-2 gap-3">
         <Field>
@@ -180,10 +185,5 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
         </Button>
       </div>
     </FieldSet>}
-    {error && <p className={alertClass} role="alert">{error}</p>}
-    <div className="flex flex-wrap items-center gap-2">
-      <Button type="submit" disabled={submitting}>{submitting ? "正在提交…" : "开始出图"}</Button>
-      <Button type="button" variant="outline" onClick={close} disabled={submitting}>返回工序</Button>
-    </div>
-  </form>;
+  </EditorForm>;
 }

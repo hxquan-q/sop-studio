@@ -135,8 +135,8 @@ export function getRender(id: string, signal: AbortSignal) {
   return request<RenderJob>(`/renders/${encodeURIComponent(id)}`, { signal });
 }
 
-export function listRenders(signal: AbortSignal) {
-  return request<RenderJob[]>("/renders", { signal });
+export function listRenders(projectId: string, signal: AbortSignal) {
+  return request<RenderJob[]>(`/renders?${new URLSearchParams({ projectId })}`, { signal });
 }
 
 export function generate(projectId: string) {

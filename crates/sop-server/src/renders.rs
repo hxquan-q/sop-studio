@@ -162,14 +162,14 @@ const WAITING: &str = "等待前一张图完成";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct StatusQuery {
+pub(crate) struct ProjectQuery {
     project_id: Option<String>,
 }
 
 /// `GET /api/render[?projectId=]`。
 pub(crate) async fn status(
     State(state): State<AppState>,
-    Query(query): Query<StatusQuery>,
+    Query(query): Query<ProjectQuery>,
 ) -> ApiResult<Json<RenderStatus>> {
     let available = match (state.solidcraft.is_some(), query.project_id) {
         (false, _) => false,
@@ -507,10 +507,22 @@ pub(crate) fn check_idle(jobs: &Jobs, project_id: &str) -> sop_store::Result<()>
     Ok(())
 }
 
-/// `GET /api/renders`：本次运行中提交过的出图作业，新的在前。
-pub(crate) async fn jobs(State(state): State<AppState>) -> Json<Vec<RenderJob>> {
+/// `GET /api/renders[?projectId=]`：本次运行中提交过的出图作业，新的在前。
+pub(crate) async fn jobs(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectQuery>,
+) -> Json<Vec<RenderJob>> {
     let jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut list: Vec<RenderJob> = jobs.values().map(|entry| entry.job.clone()).collect();
+    let mut list: Vec<RenderJob> = jobs
+        .values()
+        .filter(|entry| {
+            query
+                .project_id
+                .as_deref()
+                .is_none_or(|id| entry.job.project_id == id)
+        })
+        .map(|entry| entry.job.clone())
+        .collect();
     list.sort_by_key(|job| std::cmp::Reverse(job_number(&job.id)));
     Json(list)
 }
@@ -528,6 +540,10 @@ pub(crate) async fn job(
 
 #[cfg(test)]
 mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
     use super::*;
 
     fn jobs(entries: &[(&str, &str, Option<&str>, RenderJobState)]) -> Jobs {
@@ -604,5 +620,61 @@ mod tests {
         ));
         assert!(check_idle(&jobs, "p2").is_ok());
         assert!(check_idle(&jobs, "p3").is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_jobs_filters_by_project_without_changing_default_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::new(Store::open(dir.path())?, None, None)?;
+        {
+            let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
+            for (n, id) in [(1, "project-a"), (2, "project-b"), (3, "project-a")] {
+                let job = RenderJob {
+                    id: format!("render-{n}"),
+                    project_id: id.into(),
+                    page_id: "OP".into(),
+                    state: RenderJobState::Running {
+                        stage: WAITING.into(),
+                    },
+                };
+                jobs.insert(
+                    job.id.clone(),
+                    Queued {
+                        job,
+                        slots: vec![0],
+                        turn_id: None,
+                    },
+                );
+            }
+        }
+
+        let app = state.router();
+        for (path, expected) in [
+            (
+                "/api/renders",
+                ["render-3", "render-2", "render-1"].as_slice(),
+            ),
+            (
+                "/api/renders?projectId=project-a",
+                ["render-3", "render-1"].as_slice(),
+            ),
+            ("/api/renders?projectId=other", [].as_slice()),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::HOST, "localhost")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let jobs: Vec<RenderJob> =
+                serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await?)?;
+            let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+            assert_eq!(ids.as_slice(), expected, "{path}");
+        }
+        Ok(())
     }
 }

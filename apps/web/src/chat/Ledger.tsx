@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { cancelTask } from "../lib/chat";
-import { navigate } from "../lib/route";
+import type { Route } from "../lib/route";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { TaskState } from "../model/TaskState";
 
@@ -24,10 +24,11 @@ const STATES: Record<TaskState["kind"], { icon: LucideIcon; label: string; tone:
 const LIVE = new Set<TaskState["kind"]>(["todo", "inProgress", "verifying", "awaitingAnswer"]);
 
 /** 任务账本：贴在输入框上方，Agent 拆出的任务和各自进度。 */
-export function Ledger({ tasks, cid, run }: {
+export function Ledger({ tasks, cid, run, onNavigate }: {
   tasks: LedgerTask[];
   cid?: string;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
+  onNavigate: (route: Route) => void;
 }) {
   if (!tasks.length) return null;
   const counted = tasks.filter((t) => t.state.kind !== "cancelled");
@@ -74,7 +75,7 @@ export function Ledger({ tasks, cid, run }: {
                   <span className="mt-1 ml-6 flex items-center gap-2 text-xs text-destructive">
                     <span className="min-w-0 flex-1">{task.state.reason}</span>
                     {operationId && (
-                      <Button size="xs" variant="outline" onClick={() => navigate({ page: "operation", operationId })}>去处理</Button>
+                      <Button size="xs" variant="outline" onClick={() => onNavigate({ page: "operation", operationId })}>去处理</Button>
                     )}
                   </span>
                 )}

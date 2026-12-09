@@ -57,8 +57,8 @@ it("对话面板重建后，这段对话没发出的文字还在；换到别的�
   const panel = () => (
     <TooltipProvider>
       <SidebarProvider>
-        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-          onToggleCanvas={() => {}} />
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+          onNavigate={() => {}} />
       </SidebarProvider>
     </TooltipProvider>
   );
@@ -86,8 +86,8 @@ it("重试出错的那一轮不会清掉输入框里还没发的内容", async (
   const panel = () => (
     <TooltipProvider>
       <SidebarProvider>
-        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-          onToggleCanvas={() => {}} />
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+          onNavigate={() => {}} />
       </SidebarProvider>
     </TooltipProvider>
   );
@@ -122,8 +122,8 @@ it("停止发出后到这一轮结束前显示正在停止，不能再停；停�
   render(
     <TooltipProvider>
       <SidebarProvider>
-        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-          onToggleCanvas={() => {}} />
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+          onNavigate={() => {}} />
       </SidebarProvider>
     </TooltipProvider>,
   );
@@ -163,8 +163,8 @@ it("旧轮重试不会清未发送的文字或附件；实际发送该草稿后�
   const panel = () => (
     <TooltipProvider>
       <SidebarProvider>
-        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} canvasOpen={false}
-          onToggleCanvas={() => {}} />
+        <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+          onNavigate={() => {}} />
       </SidebarProvider>
     </TooltipProvider>
   );

@@ -1,71 +1,106 @@
-import { useEffect, useState } from "react";
-import { errorText, getRender, listRenders, renderView } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { errorText, listRenders, renderView } from "./api";
 import type { RenderJob } from "../model/RenderJob";
 import type { ViewOrder } from "../model/ViewOrder";
 
+const ACTIVE_REFRESH = 1250;
+const IDLE_REFRESH = 3500;
+const EMPTY_JOBS: RenderJob[] = [];
+const running = (job: RenderJob) => job.state.kind === "running";
+
 export function useRenderJob(projectId: string, available: boolean, refreshPage: () => void) {
-  const [job, setJob] = useState<RenderJob>();
-  const [submitting, setSubmitting] = useState(false);
-  const [pollError, setPollError] = useState("");
-  const [restoreAttempt, setRestoreAttempt] = useState(0);
-  const running = job?.state.kind === "running" ? job.id : undefined;
+  const [snapshot, setSnapshot] = useState<{ projectId: string; jobs: RenderJob[] }>();
+  const [foreground, setForeground] = useState<{ projectId: string; id: string }>();
+  const [submittingProject, setSubmittingProject] = useState<string>();
+  const [error, setError] = useState<{ projectId: string; text: string }>();
+  const [attempt, setAttempt] = useState(0);
+  const generation = useRef(0);
+  const latest = useRef<typeof snapshot>(undefined);
+  const jobs = snapshot?.projectId === projectId ? snapshot.jobs : EMPTY_JOBS;
+  const preferred = foreground?.projectId === projectId ? jobs.find((item) => item.id === foreground.id) : undefined;
+  const job = preferred && running(preferred) ? preferred : jobs.find(running) ?? jobs[0];
 
   useEffect(() => {
     if (!available) return;
     const controller = new AbortController();
-    void listRenders(controller.signal).then((jobs) => {
-      if (!controller.signal.aborted) {
-        const projectJobs = jobs.filter((item) => item.projectId === projectId);
-        setJob((current) => current ?? projectJobs.find((item) => item.state.kind === "running") ?? projectJobs[0]);
-      }
-    }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setPollError(errorText(error));
-    });
-    return () => controller.abort();
-  }, [projectId, available, restoreAttempt]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let checking = false;
 
-  useEffect(() => {
-    if (!running || pollError) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
+    async function check() {
+      if (checking || controller.signal.aborted || document.hidden) return;
+      checking = true;
+      const version = generation.current;
+      let delay = IDLE_REFRESH;
       try {
-        const next = await getRender(running, controller.signal);
-        if (controller.signal.aborted) return;
-        setJob(next);
-        if (next.state.kind === "running") {
-          timer = setTimeout(poll, 1250);
-        } else {
-          // 双面作业逐面挂图；背面失败时也要读回已挂上的正面。
-          refreshPage();
+        const next = (await listRenders(projectId, controller.signal)).filter((item) => item.projectId === projectId);
+        if (controller.signal.aborted || version !== generation.current) return;
+        const previous = latest.current?.projectId === projectId ? latest.current.jobs : undefined;
+        delay = next.some(running) ? ACTIVE_REFRESH : IDLE_REFRESH;
+        const published = next.some((item) =>
+          item.state.kind === "done" && previous?.find((old) => old.id === item.id)?.state.kind !== "done");
+        const changed = !previous || JSON.stringify(previous) !== JSON.stringify(next);
+        if (changed) {
+          const value = { projectId, jobs: next };
+          latest.current = value;
+          setSnapshot(value);
         }
-      } catch (error) {
-        if (!controller.signal.aborted) setPollError(errorText(error));
+        setError(undefined);
+        if (published) refreshPage();
+      } catch (cause) {
+        if (!controller.signal.aborted && version === generation.current) {
+          setError({ projectId, text: errorText(cause) });
+        }
+      } finally {
+        checking = false;
+        if (!controller.signal.aborted && !document.hidden) timer = setTimeout(check, delay);
       }
-    };
-    timer = setTimeout(poll, 1250);
+    }
+
+    function onVisibility() {
+      clearTimeout(timer);
+      if (!document.hidden) void check();
+    }
+
+    document.addEventListener("visibilitychange", onVisibility);
+    void check();
     return () => {
       controller.abort();
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [running, pollError, refreshPage]);
+  }, [projectId, available, refreshPage, attempt]);
 
   async function start(pageId: string, order: ViewOrder) {
-    setSubmitting(true);
-    setPollError("");
+    ++generation.current;
+    setSubmittingProject(projectId);
+    setError(undefined);
     try {
       const next = await renderView(projectId, pageId, order);
-      setJob(next);
-      if (next.state.kind !== "running") refreshPage();
+      ++generation.current;
+      const previous = latest.current?.projectId === projectId ? latest.current.jobs : EMPTY_JOBS;
+      const value = { projectId, jobs: [next, ...previous.filter((item) => item.id !== next.id)] };
+      latest.current = value;
+      setSnapshot(value);
+      setForeground({ projectId, id: next.id });
+      if (next.state.kind === "done") refreshPage();
     } finally {
-      setSubmitting(false);
+      setSubmittingProject((current) => current === projectId ? undefined : current);
+      setAttempt((value) => value + 1);
     }
   }
 
   function resume() {
-    setPollError("");
-    if (!running) setRestoreAttempt((value) => value + 1);
+    setError(undefined);
+    setAttempt((value) => value + 1);
   }
 
-  return { job, busy: submitting || Boolean(running), pollError, resume, start };
+  function jobForPage(pageId: string) {
+    return jobs.find((item) => item.pageId === pageId && running(item)) ?? jobs.find((item) => item.pageId === pageId);
+  }
+
+  return {
+    job, busy: available && (submittingProject === projectId || jobs.some(running)),
+    pollError: error?.projectId === projectId ? error.text : "",
+    jobForPage, resume, start,
+  };
 }

@@ -1,7 +1,3 @@
-import { X } from "lucide-react";
-import type { ReactNode } from "react";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { FieldRef } from "../../model/FieldRef";
 import type { Finding } from "../../model/Finding";
@@ -13,8 +9,8 @@ import { FindingList } from "../../components/FindingList";
 import { Section } from "../../components/Section";
 import { SourceList } from "../../components/SourceList";
 import { StateBadge } from "../../components/StateBadge";
+import { PanelComparison } from "./PanelComparison";
 import { emuToMm } from "../../lib/emu";
-import { fixtureUrl } from "../../data/fixtures";
 import { findingsFor } from "../../lib/fieldRef";
 import {
   documentFieldLabels,
@@ -34,8 +30,6 @@ import { cellFor, roundsLabel, type DraftCell } from "./drafts";
 import { protectionNeedsDecision } from "./protection";
 
 type Inspected = { title: string; rows: FieldRow[]; sources: Source[] | null };
-
-export const inspectorClass = "grid content-start gap-5 p-4";
 
 function rectMm(rect: Rect): string {
   return `${emuToMm(rect.x)}, ${emuToMm(rect.y)} · ${emuToMm(rect.cx)} × ${emuToMm(rect.cy)} mm`;
@@ -188,61 +182,32 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
-/** 图位草稿的一侧：前后都是项目目录里的图片路径，空表示没有图。 */
-function DraftImage({ label, alt, path, assetUrl }: {
-  label: string;
-  alt: string;
-  path: string;
-  assetUrl: (path: string) => string;
+function ChangeList({ cells, onPick, assetUrl }: {
+  cells: DraftCell[]; onPick?: (target: FieldRef) => void; assetUrl?: (path: string) => string;
 }) {
   return (
-    <span className="flex min-w-0 flex-col gap-1">
-      <span className="text-muted-foreground">{label}</span>
-      {path ? (
-        <img src={assetUrl(path)} alt={alt} className="aspect-4/3 w-full rounded-sm border bg-muted object-contain" />
-      ) : (
-        <span className="grid aspect-4/3 place-items-center rounded-sm border border-dashed border-input bg-muted/30 text-muted-foreground">
-          无图
-        </span>
-      )}
-    </span>
-  );
-}
-
-function ChangeList({ cells, onPick, assetUrl = fixtureUrl }: {
-  cells: DraftCell[];
-  onPick?: (target: FieldRef) => void;
-  assetUrl?: (path: string) => string;
-}) {
-  return (
-    <ul className="flex flex-col gap-2">
+    <ul className="divide-y">
       {cells.map((cell, index) => {
         const body = (
           <>
             <span className="text-xs text-muted-foreground">{refLabel(cell.target)}</span>
             <span className="font-semibold group-hover/change:text-primary">{cell.rationale}</span>
-            {cell.target.kind === "panel" ? (
-              <span className="grid grid-cols-2 gap-2 text-xs">
-                <DraftImage label="原" alt="原图" path={cell.before} assetUrl={assetUrl} />
-                <DraftImage label="改为" alt="草稿图" path={cell.after} assetUrl={assetUrl} />
-              </span>
-            ) : (
-              <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs wrap-anywhere">
-                <span>原 <b className="font-mono text-muted-foreground line-through">{cell.before || "（空）"}</b></span>
-                <span>改为 <b className="font-mono text-review">{cell.after || "（空）"}</b></span>
-              </span>
-            )}
+            {cell.target.kind !== "panel" && <span className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs wrap-anywhere">
+              <span>原 <b className="font-mono text-muted-foreground line-through">{cell.before || "（空）"}</b></span>
+              <span>改为 <b className="font-mono text-review">{cell.after || "（空）"}</b></span>
+            </span>}
             <span className="text-xs text-muted-foreground">Agent · 第 {cell.round} 轮</span>
           </>
         );
         return (
-          <li key={index} className="flex flex-col gap-2 rounded-lg border bg-card px-3 py-2.5">
+          <li key={index} className="flex min-w-0 flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
             {onPick ? (
               <button type="button" className="group/change flex w-full cursor-pointer flex-col gap-1 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
                 onClick={() => onPick(cell.target)}>{body}</button>
             ) : (
               <div className="flex flex-col gap-1">{body}</div>
             )}
+            {cell.target.kind === "panel" && <PanelComparison before={cell.before} after={cell.after} assetUrl={assetUrl} />}
             <SourceList sources={cell.sources} />
           </li>
         );
@@ -293,43 +258,21 @@ type InspectorProps = {
   project: Project;
   library: CompanyLibrary | null;
   findings: Finding[];
-  selected: FieldRef | null;
+  selected: FieldRef;
   isIngested?: boolean;
-  onSelect: (ref: FieldRef | null) => void;
   /** 本页 Agent 草稿。 */
   cells: DraftCell[];
-  /** 在线项目的修改建议。 */
-  proposals?: ReactNode;
   assetUrl?: (path: string) => string;
 };
 
-export function Inspector({ page, project, library, findings, selected, onSelect, isIngested = false, cells, proposals, assetUrl }: InspectorProps) {
-  const inspected = selected ? inspect(selected, page, project, library, isIngested) : null;
-  if (!selected || !inspected) {
-    return (
-      <div className={inspectorClass}>
-        {cells.length > 0 && <ChangeSection cells={cells} onSelect={onSelect} assetUrl={assetUrl} />}
-        {proposals}
-        <FindingSection findings={findings} onSelect={onSelect} />
-        <PageSection page={page} cells={cells} />
-      </div>
-    );
-  }
+export function Inspector({ page, project, library, findings, selected, isIngested = false, cells, assetUrl }: InspectorProps) {
+  const inspected = inspect(selected, page, project, library, isIngested);
+  if (!inspected) return <div className="p-4"><PageSection page={page} cells={cells} /></div>;
   const hits = findingsFor(selected, findings);
   const change = cellFor(cells, selected);
   return (
-    <div className={inspectorClass}>
-      <header className="flex items-center justify-between gap-2">
-        <h2 className="text-base font-semibold wrap-anywhere">{inspected.title}</h2>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button type="button" variant="ghost" size="icon-sm" aria-label="取消选择" onClick={() => onSelect(null)}>
-              <X />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>取消选择</TooltipContent>
-        </Tooltip>
-      </header>
+    <div className="grid content-start gap-4 p-4">
+      <h3 className="text-sm font-semibold wrap-anywhere">{inspected.title}</h3>
       <FieldList rows={inspected.rows} />
       {change && (
         <Section title="Agent 改动">

@@ -1,3 +1,6 @@
+import { useId } from "react";
+import { PanelComparison } from "./PanelComparison";
+import { SheetIndex, sheetSections } from "./SheetIndex";
 import type { HeaderField } from "../../model/HeaderField";
 import type { MaterialAttr } from "../../model/MaterialAttr";
 import type { Page } from "../../model/Page";
@@ -51,7 +54,7 @@ function TextBlock({ section, items }: { section: TextSection; items: string[] }
         <ul className="[&>li+li]:border-t [&>li+li]:border-dashed">
           {items.map((item, index) => (
             <li key={index}>
-              <Pick target={{ kind: "text", section, index }} className="px-2 py-1">
+              <Pick target={{ kind: "text", section, index }} className="px-2 py-1.5 wrap-anywhere">
                 <span className="mr-1 text-muted-foreground">{index + 1}.</span>
                 <Changed target={{ kind: "text", section, index }}>{item}</Changed>
               </Pick>
@@ -193,14 +196,27 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
   assetUrl?: (path: string) => string;
   isIngested?: boolean;
 }) {
-  const { select, drafts } = usePreview();
+  const { select, drafts, compare } = usePreview();
+  const sheetId = useId();
+  const panelChanges = compare ? drafts.filter((entry) => entry.target.kind === "panel") : [];
+  const sectionProps = (kind: keyof typeof sheetSections) => ({
+    id: `${sheetId}-${kind}`, "aria-label": sheetSections[kind], tabIndex: -1,
+  });
   const standard = { kind: "text", section: "standard", index: 0 } as const;
   const signers = (Object.keys(signRoleLabels) as (keyof typeof signRoleLabels)[]).map((role) => ({
     role,
     name: page.signoff[role],
   }));
   return (
-    <article className="@container/sheet mx-auto max-w-[1180px] border border-input bg-card text-[13px] leading-[1.45] shadow-[0_1px_3px_rgba(15,23,42,0.06)]" onClick={() => select(null)}>
+    <article aria-label={`作业指导书 · ${page.sheetName}`} className="@container/sheet mx-auto min-w-0 max-w-[1180px] border border-input bg-card text-[13px] leading-normal shadow-xs" onClick={() => select(null)}>
+      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-input px-3 py-2">
+        <h2 className="text-base font-semibold">作业指导书</h2>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {page.document.number && <code className="wrap-anywhere">{page.document.number}</code>}
+          <span className="whitespace-nowrap">第 {page.document.page} / {page.document.pages} 页</span>
+          <SheetIndex prefix={sheetId} />
+        </div>
+      </header>
       <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)_minmax(2.5rem,0.6fr)] border-b border-input @max-[640px]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
         {headerFields.map((field) => {
           const flag = field === "hsf" || field === "esd" || field === "keyStation";
@@ -209,7 +225,7 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
               <span className={cn("border-b border-input bg-muted/50 px-2 py-[3px] text-xs text-muted-foreground", flag && "text-center")}>
                 {headerFieldLabels[field]}
               </span>
-              <span className={cn("px-2 py-1.5 font-semibold", flag && "text-center whitespace-nowrap")}>
+              <span className={cn("px-2 py-1.5 font-semibold wrap-anywhere", flag && "text-center whitespace-nowrap")}>
                 <Changed target={{ kind: "header", field }}>{headerValue(page, field, isIngested)}</Changed>
               </span>
             </Pick>
@@ -217,19 +233,23 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
         })}
       </div>
 
-      <div className="border-b border-input p-3">
+      <section {...sectionProps("figure")} className="grid min-w-0 gap-2 border-b border-input p-3">
         <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
-      </div>
+        {panelChanges.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
+          <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>
+          <PanelComparison before={change.before} after={change.after} assetUrl={assetUrl} large />
+        </div>)}
+      </section>
 
-      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">
+      <section {...sectionProps("materials")} className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-input [&>*+*]:border-l [&>*+*]:border-input @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">
         <MaterialTable page={page} />
         <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <ParameterTable page={page} />
           <ToolTable page={page} />
         </div>
-      </div>
+      </section>
 
-      <div className="grid grid-cols-3 border-b border-input [&>*+*]:border-l [&>*+*]:border-input">
+      <section {...sectionProps("steps")} className="grid grid-cols-1 border-b border-input [&>*+*]:border-t [&>*+*]:border-input @min-[38rem]/sheet:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] @min-[38rem]/sheet:[&>*+*]:border-t-0 @min-[38rem]/sheet:[&>*+*]:border-l">
         <TextBlock section="steps" items={page.steps} />
         <div className="[&>*+*]:border-t [&>*+*]:border-input">
           <TextBlock section="mutualCheck" items={page.mutualCheck} />
@@ -247,9 +267,9 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
             </p>
           </div>
         </div>
-      </div>
+      </section>
 
-      <footer className="grid grid-cols-2 text-xs [&>*+*]:border-l [&>*+*]:border-input">
+      <footer {...sectionProps("record")} className="grid grid-cols-1 text-xs [&>*+*]:border-t [&>*+*]:border-input @min-[32rem]/sheet:grid-cols-2 @min-[32rem]/sheet:[&>*+*]:border-l @min-[32rem]/sheet:[&>*+*]:border-t-0">
         <dl className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] content-start">
           <Pick target={{ kind: "document", field: "number" }} className={docCell}>
             <dt className={docTerm}>{documentFieldLabels.number}</dt>

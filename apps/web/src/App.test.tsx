@@ -78,21 +78,20 @@ it("空存储直接打开文件夹建项目", async () => {
 
 it("窄屏下切到画布再切回，输入框里的字还在", async () => {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
-  localStorage.setItem("sop-studio.canvas-open", "0");
   stubApi({ "/api/projects": () => Response.json([]), "/api/conversations": () => Response.json([]) });
   render(<App />);
+  fireEvent.click(await screen.findByRole("radio", { name: "只看 Agent" }));
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
 
-  fireEvent.click(screen.getByRole("button", { name: "画布" }));
+  fireEvent.click(screen.getByRole("radio", { name: "只看画布" }));
   expect(screen.queryByRole("combobox", { name: "消息" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "收起画布" }));
+  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
 
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("先别发");
 });
 
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
   const fetch = oneProject({}, { "/api/folders/open": () => Response.json({ id: "p1" }) });
-  localStorage.setItem("sop-studio.canvas-open", "0");
   render(<App />);
   const switcher = await screen.findByRole("button", { name: "切换项目" });
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });

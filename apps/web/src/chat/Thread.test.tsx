@@ -19,7 +19,7 @@ it("结束的一轮里没有结果的工具调用标为未完成，不算完成"
     event(3, { kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 }),
   ]);
   const ctx: ThreadContext = {
-    state, turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false,
+    state, turns: [], run: async () => true, resend: () => {}, editPlan: () => {}, stop: () => {}, stopping: false, onNavigate: () => {},
   };
   const { container } = render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
 

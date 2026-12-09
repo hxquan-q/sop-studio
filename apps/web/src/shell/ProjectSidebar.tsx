@@ -1,26 +1,23 @@
-import { Check, ChevronDown, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, Layers, PencilLine, Settings } from "lucide-react";
+import { ChevronDown, FileSpreadsheet, FolderOpen, Settings } from "lucide-react";
 import type { ReactNode } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
-  Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu,
-  SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarTrigger, useSidebar,
+  Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader,
+  SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar,
 } from "@/components/ui/sidebar";
 import { cn } from "@/lib/utils";
-import type { Workspace } from "../chat/labels";
-import { relativeTime } from "../chat/labels";
-import { defaultModel, usableModels, type SettingsState } from "../chat/useChatSettings";
-import { stateLabels, type StateKind } from "../lib/labels";
+import { defaultModel, type SettingsState } from "../chat/useChatSettings";
+import { originLabel, stateLabels, type StateKind } from "../lib/labels";
+import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
-import type { FolderState } from "../model/FolderState";
 import { FolderOutputs } from "./FolderOutputs";
 
+const ACTIVE_ROW = "data-active:bg-primary-soft data-active:text-primary";
 const STATE_DOTS: Record<StateKind, string> = {
   draft: "border border-muted-foreground/50 bg-transparent",
-  generating: "bg-primary animate-pulse",
+  generating: "animate-pulse bg-primary",
   failed: "bg-destructive",
   conflict: "bg-conflict",
   needsConfirmation: "bg-warning",
@@ -28,21 +25,13 @@ const STATE_DOTS: Record<StateKind, string> = {
   signed: "bg-success",
 };
 
-const ORIGINS: Record<Revision["origin"]["kind"], string> = {
-  generated: "生成",
-  regenerated: "重新生成",
-  excelReturn: "Excel 回传",
-};
-
-/** 可折叠的一组，标题右边是条数。 */
-function Section({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
+function NavigationGroup({ title, count, children }: { title: string; count: number; children: ReactNode }) {
   return (
     <Collapsible defaultOpen className="group/section">
-      <SidebarGroup>
+      <SidebarGroup className="gap-0.5 px-2 py-1.5">
         <SidebarGroupLabel asChild>
-          <CollapsibleTrigger className="w-full">
-            {title}
-            {count !== undefined && <span className="ml-1.5 tabular-nums">{count}</span>}
+          <CollapsibleTrigger className="h-7 w-full gap-1.5 hover:bg-sidebar-accent/60">
+            {title}<span className="tabular-nums">{count}</span>
             <ChevronDown className="ml-auto transition-transform group-data-[state=closed]/section:-rotate-90" />
           </CollapsibleTrigger>
         </SidebarGroupLabel>
@@ -54,19 +43,30 @@ function Section({ title, count, children }: { title: string; count?: number; ch
   );
 }
 
-/** 左侧项目栏：资料、工序、修订和输出。 */
+function SourceFlag({ folder }: { folder?: FolderState }) {
+  if (!folder) return null;
+  if (folder.missing) return <Badge variant="outline" className="bg-warning-soft text-warning">待定位</Badge>;
+  switch (folder.import.kind) {
+    case "waiting":
+      return <Badge variant="outline" className="bg-warning-soft text-warning">
+        {folder.import.missing.length ? `缺 ${folder.import.missing.length} 项` : "待导入"}
+      </Badge>;
+    case "running":
+      return <Badge variant="outline" className="bg-primary-soft text-primary">导入中</Badge>;
+    case "failed":
+      return <Badge variant="outline" className="bg-destructive-soft text-destructive">导入失败</Badge>;
+    case "imported":
+      return folder.import.changed.length ? <Badge variant="outline" className="bg-warning-soft text-warning">有改动</Badge> : null;
+  }
+}
+
 export function ProjectSidebar({
-  ws, project, projects, currentProjectId, onSelectProject, onOpenFolder, onEditProject, folder, onSources, sourcesActive, currentOperation,
-  onSelectOperation, revisions, currentRevision, onSelectRevision, settings, settingsActive, onSettings,
+  project, folder, onOpenFolder, onSources, sourcesActive, currentOperation, onSelectOperation,
+  revisions = [], currentRevision, onSelectRevision, settings, settingsActive, onSettings,
 }: {
-  ws?: Workspace;
   project?: Project;
-  projects?: readonly Project[];
-  currentProjectId?: string;
-  onSelectProject?: (projectId: string) => void;
-  onOpenFolder?: () => void;
-  onEditProject?: () => void;
   folder?: FolderState;
+  onOpenFolder: () => void;
   onSources: () => void;
   sourcesActive: boolean;
   currentOperation?: string;
@@ -78,134 +78,98 @@ export function ProjectSidebar({
   settingsActive: boolean;
   onSettings: () => void;
 }) {
-  const { isMobile, setOpenMobile } = useSidebar();
-  const go = (action: () => void) => {
+  const { isMobile, open, setOpenMobile } = useSidebar();
+  const choose = (action: () => void) => {
     if (isMobile) setOpenMobile(false);
     action();
   };
-  const activeId = currentProjectId ?? ws?.projectId;
-  const active = project ?? projects?.find((p) => p.id === activeId);
-  const ready = settings.status === "ready" ? settings.settings : undefined;
-  const usable = usableModels(ready).length > 0;
-  const modelLabel = settings.status === "off" ? "对话未启用"
-    : settings.status === "error" ? "读不到对话设置"
-    : settings.status === "loading" ? "读取中"
-    : usable ? defaultModel(ready)?.model.split("/").pop() ?? "" : "未配置模型";
-  const subtitle = active?.folder ?? [active?.model, active?.revision].filter(Boolean).join(" · ");
-
+  const ready = settings.status === "ready" ? defaultModel(settings.settings) : undefined;
+  const model = settings.status === "off" ? "Agent 未启用"
+    : settings.status === "error" ? "无法读取模型设置"
+    : settings.status === "loading" ? "读取模型设置"
+    : ready?.model.split("/").pop() || "未配置模型";
+  const operations = project?.route ?? [];
+  const sortedRevisions = [...revisions].sort((a, b) => b.number - a.number);
   return (
-    <Sidebar role="complementary" aria-label="导航">
-      <SidebarHeader className="gap-3">
-        <div className="flex h-8 items-center gap-2 px-2">
-          <Layers className="size-4 text-primary" />
-          <span className="flex-1 font-semibold">SOP Studio</span>
-          <SidebarTrigger aria-label="收起侧栏" className="-mr-1 text-muted-foreground" />
-        </div>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            {projects && projects.length > 0 ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <SidebarMenuButton size="lg" aria-label="切换项目" title={active?.folder}
-                    className="border bg-background shadow-xs data-[state=open]:bg-sidebar-accent">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-soft text-primary">
-                      <FolderKanban className="size-4" />
-                    </span>
-                    <span className="grid min-w-0 flex-1 leading-tight">
-                      <span className="truncate font-medium">{active?.name ?? "选择项目"}</span>
-                      {subtitle && <span className="truncate font-mono text-xs text-muted-foreground">{subtitle}</span>}
-                    </span>
-                    <ChevronsUpDown className="ml-auto text-muted-foreground" />
+    <Sidebar className="top-12 bottom-auto h-[calc(100svh-3rem)]">
+      <div id="project-navigation" role="complementary" aria-label="导航" inert={!isMobile && !open} aria-hidden={!isMobile && !open}
+        className="flex h-full min-h-0 min-w-0 flex-col">
+        <SidebarHeader className="min-h-10 shrink-0 justify-center border-b border-sidebar-border px-4 py-1.5">
+          <h2 className="min-w-0 truncate text-xs font-semibold text-muted-foreground">{isMobile && project ? project.name : "项目导航"}</h2>
+        </SidebarHeader>
+        <SidebarContent>
+          <SidebarGroup className="p-2">
+            <SidebarMenu>
+              <SidebarMenuItem>
+                {project ? (
+                  <SidebarMenuButton className={ACTIVE_ROW} isActive={sourcesActive} aria-current={sourcesActive ? "page" : undefined}
+                    onClick={() => choose(onSources)}>
+                    <FolderOpen className="text-muted-foreground" />
+                    <span className="flex-1">项目资料</span>
+                    <SourceFlag folder={folder} />
                   </SidebarMenuButton>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="w-(--radix-dropdown-menu-trigger-width) min-w-60">
-                  <DropdownMenuLabel>项目</DropdownMenuLabel>
-                  <DropdownMenuGroup>
-                    {projects.map((p) => (
-                      <DropdownMenuItem key={p.id} onSelect={() => go(() => onSelectProject?.(p.id))}>
-                        <FolderKanban />
-                        <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                        {p.id === activeId && <Check />}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuGroup>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuGroup>
-                    {onEditProject && <DropdownMenuItem onSelect={() => go(onEditProject)}><PencilLine />项目信息</DropdownMenuItem>}
-                    {onOpenFolder && <DropdownMenuItem onSelect={() => go(onOpenFolder)}><FolderOpen />打开文件夹</DropdownMenuItem>}
-                  </DropdownMenuGroup>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : (
-              <SidebarMenuButton size="lg" className="border border-dashed" onClick={() => go(() => onOpenFolder?.())}>
-                <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
-                  <FolderOpen className="size-4" />
-                </span>
-                <span className="font-medium">打开文件夹</span>
-              </SidebarMenuButton>
-            )}
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarHeader>
-      <SidebarContent>
-        {active && <SidebarGroup className="pb-0">
+                ) : (
+                  <SidebarMenuButton onClick={() => choose(onOpenFolder)}>
+                    <FolderOpen className="text-muted-foreground" /><span>打开文件夹</span>
+                  </SidebarMenuButton>
+                )}
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </SidebarGroup>
+          {operations.length > 0 && (
+            <NavigationGroup title="工序页" count={operations.length}>
+              <SidebarMenu>
+                {operations.map((operation) => {
+                  const active = currentOperation === operation.id;
+                  return (
+                    <SidebarMenuItem key={operation.id}>
+                      <SidebarMenuButton isActive={active} aria-current={active ? "page" : undefined} className={ACTIVE_ROW}
+                        title={operation.name} onClick={() => choose(() => onSelectOperation(operation.id))}>
+                        <span role="img" aria-label={stateLabels[operation.state.kind]}
+                          className={cn("size-1.5 shrink-0 rounded-full", STATE_DOTS[operation.state.kind])} />
+                        <code className="shrink-0 font-mono text-xs text-muted-foreground">{operation.code}</code>
+                        <span className="min-w-0 truncate">{operation.name}</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </NavigationGroup>
+          )}
+          {sortedRevisions.length > 0 && (
+            <NavigationGroup title="修订" count={sortedRevisions.length}>
+              <SidebarMenu>
+                {sortedRevisions.map((revision) => {
+                  const active = currentRevision === revision.number;
+                  return (
+                    <SidebarMenuItem key={revision.number}>
+                      <SidebarMenuButton isActive={active} aria-current={active ? "page" : undefined} className={ACTIVE_ROW}
+                        onClick={() => choose(() => onSelectRevision(revision.number))}>
+                        <FileSpreadsheet className="text-muted-foreground" />
+                        <code className="font-mono text-xs">R{revision.number}</code>
+                        <span className="min-w-0 truncate text-muted-foreground">{originLabel(revision.origin)}</span>
+                        {revision.number === sortedRevisions[0]?.number && <span className="ml-auto shrink-0 text-xs text-muted-foreground">最新</span>}
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </NavigationGroup>
+          )}
+          {folder && <FolderOutputs state={folder} />}
+        </SidebarContent>
+        <SidebarFooter className="shrink-0 border-t border-sidebar-border">
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton isActive={sourcesActive} aria-current={sourcesActive ? "page" : undefined} onClick={() => go(onSources)}>
-                <FolderOpen className="text-muted-foreground" />
-                <span>项目资料</span>
+              <SidebarMenuButton isActive={settingsActive} aria-current={settingsActive ? "page" : undefined} className={ACTIVE_ROW}
+                title={model} onClick={() => choose(onSettings)} aria-label="模型与设置">
+                <Settings className="text-muted-foreground" />
+                <span className="flex-1 truncate text-xs">{model}</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>
-        </SidebarGroup>}
-        {ws && ws.project.route.length > 0 && (
-          <Section title="工序页" count={ws.project.route.length}>
-            <SidebarMenu>
-              {ws.project.route.map((op) => (
-                <SidebarMenuItem key={op.id}>
-                  <SidebarMenuButton isActive={currentOperation === op.id} aria-current={currentOperation === op.id ? "true" : undefined}
-                    onClick={() => go(() => onSelectOperation(op.id))}>
-                    <span role="img" aria-label={stateLabels[op.state.kind]}
-                      className={cn("size-2 shrink-0 rounded-full", STATE_DOTS[op.state.kind])} />
-                    <code className="font-mono text-xs text-muted-foreground">{op.code}</code>
-                    <span className="truncate">{op.name}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
-          </Section>
-        )}
-        {revisions && revisions.length > 0 && (
-          <Section title="修订" count={revisions.length}>
-            <SidebarMenu>
-              {[...revisions].reverse().map((revision) => (
-                <SidebarMenuItem key={revision.number}>
-                  <SidebarMenuButton isActive={currentRevision === revision.number} aria-current={currentRevision === revision.number ? "page" : undefined}
-                    onClick={() => go(() => onSelectRevision(revision.number))}>
-                    <FileSpreadsheet className="text-muted-foreground" />
-                    <span className="font-mono text-xs">{`R${revision.number}`}</span>
-                    <span className="truncate text-muted-foreground">{ORIGINS[revision.origin.kind]}</span>
-                    <span className="ml-auto shrink-0 text-xs text-muted-foreground">{relativeTime(revision.createdAt)}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
-          </Section>
-        )}
-        {folder && <FolderOutputs state={folder} />}
-      </SidebarContent>
-      <SidebarFooter>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton isActive={settingsActive} onClick={() => go(onSettings)} aria-label="模型与设置">
-              <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", usable ? "bg-success" : "bg-muted-foreground/40")} />
-              <span className="truncate">{modelLabel}</span>
-              <Settings className="ml-auto text-muted-foreground" />
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
-      <SidebarRail aria-label="切换侧栏" title="切换侧栏" />
+        </SidebarFooter>
+      </div>
     </Sidebar>
   );
 }

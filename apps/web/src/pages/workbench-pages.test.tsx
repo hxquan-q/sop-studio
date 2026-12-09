@@ -1,0 +1,100 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { FolderState } from "@/model/FolderState";
+import type { Project } from "@/model/Project";
+import type { ReviewState } from "@/model/ReviewState";
+import type { FolderView } from "@/shell/useFolder";
+import { ProjectPage } from "./ProjectPage";
+import { ReviewPage } from "./ReviewPage";
+import { SourceWorkbench } from "./SourceWorkbench";
+
+afterEach(cleanup);
+const date = "2025-01-01T00:00:00Z";
+
+it("从资料类别定位冲突文件，支持路径与待核对筛选，不把输出目录当原件", () => {
+  const state: FolderState = {
+    projectId: "p", folder: "/p", outputDir: "输出", truncated: false, missing: false,
+    import: { kind: "waiting", missing: [], duplicated: ["bom"], ambiguous: [] },
+    files: ([
+      { path: "几何.step", recognized: ["step"] }, { path: "路线.xlsx", recognized: ["route"] },
+      { path: "甲/bom.xlsx", recognized: ["bom"] }, { path: "乙/bom.xlsx", recognized: ["bom"] },
+      { path: "输出/副本.xlsx", recognized: ["bom"] },
+    ] satisfies Pick<FolderState["files"][number], "path" | "recognized">[]).map((file) => ({ ...file, size: 4, modified: date })),
+  };
+  const folder: FolderView = { state, busy: false, error: "", assign: vi.fn(), reload: vi.fn(), importNow: vi.fn(), upload: vi.fn() };
+  render(<TooltipProvider><SourceWorkbench folder={folder} archived={false} disabled={false} onRelocate={vi.fn()} /></TooltipProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "查看原件：生产 BOM" }));
+  const table = screen.getByRole("table", { name: "项目文件" });
+  expect(within(table).getAllByText("用途重复")).toHaveLength(2);
+  expect(within(table).queryByText("路线.xlsx")).toBeNull();
+  expect(within(table).queryByText("输出/副本.xlsx")).toBeNull();
+  fireEvent.change(screen.getByRole("textbox", { name: "按文件名或路径查找" }), { target: { value: "乙/" } });
+  expect(within(table).getByRole("button", { name: "指定 乙/bom.xlsx 的用途" })).toBeEnabled();
+  expect(within(table).queryByText("甲/bom.xlsx")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "清除类别筛选：生产 BOM" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "按文件名或路径查找" }), { target: { value: "" } });
+  expect(within(table).getByText("路线.xlsx")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "只看待核对" }));
+  expect(within(table).queryByText("路线.xlsx")).toBeNull();
+  expect(within(table).getByText("甲/bom.xlsx")).toBeInTheDocument();
+});
+
+it("按原始工序号查找，保留关键/不投料标识，并可清除无结果筛选", () => {
+  const project: Project = { id: "p", name: "样例", model: "", revision: "", views: [], datums: [], substitutions: [], book: [],
+    route: [
+      { id: "r1", name: "装配", code: "A01", kind: "assembly", keyStation: false, noNewMaterial: false, state: { kind: "draft" } },
+      { id: "r2", name: "复检", code: "Q02", kind: "inspection", keyStation: true, noNewMaterial: true, state: { kind: "readyForReview" } },
+    ] };
+  render(<ProjectPage project={project} pages={[]} />);
+  const table = screen.getByRole("table", { name: "工艺路线" });
+  const search = screen.getByRole("textbox", { name: "查找工序号或名称" });
+  fireEvent.change(search, { target: { value: "q02" } });
+  expect(within(table).queryByText("装配")).toBeNull();
+  expect(within(table).getByText("关键工位")).toBeVisible();
+  expect(within(table).getByText("不投料")).toBeVisible();
+  fireEvent.change(search, { target: { value: "找不到" } });
+  fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+  expect(within(table).getByRole("link", { name: "打开工序 A01 装配" })).toBeVisible();
+});
+
+const review: ReviewState = {
+  history: { subject: "样例", revisions: [1, 2].map((number) => ({
+    number, createdAt: date, origin: { kind: "generated" }, file: { path: `rev/${number}.xlsx`, size: 40, sha256: String(number).repeat(64) },
+  })), audits: [{ revision: 2, verdict: "blocked", findings: [
+    { id: "warning", message: "缺少来源依据", severity: "blocking", target: { kind: "document", field: "number" }, sources: [] },
+  ] }], confirmations: [], signatures: [], diffs: [] },
+  gates: [{ revision: 1, gate: "ready", unchecked: [] }, { revision: 2, gate: "blocked", unchecked: [] }],
+};
+
+it("历史修订只下载所选 XLSX，不沿用新修订的复审结论或签署入口", async () => {
+  const onSign = vi.fn();
+  render(<ReviewPage review={review} pages={[]} revision={1} onSign={onSign} fileUrl={(item) => `/workbook/${item.number}`} />);
+  const artifact = screen.getByRole("region", { name: "当前修订 R1" });
+  expect(within(artifact).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/workbook/1");
+  expect(within(artifact).getByText("1".repeat(64))).toBeVisible();
+  expect(screen.queryByRole("button", { name: /签署 ·/ })).toBeNull();
+  expect(screen.queryByText("缺少来源依据")).toBeNull();
+  fireEvent.keyDown(within(artifact).getByRole("button", { name: "修订历史" }), { key: "Enter" });
+  const other = await screen.findByRole("menuitem", { name: "查看修订 R2" });
+  expect(other).toHaveAttribute("href", "#/review/2");
+});
+
+it("签署门禁暂缺也展示本次独立复审，不允许签署", () => {
+  render(<ReviewPage review={{ ...review, gates: [] }} pages={[]} onSign={vi.fn()} />);
+  expect(screen.getByText("缺少来源依据")).toBeVisible();
+  expect(screen.getByRole("button", { name: /签署 ·/ })).toBeDisabled();
+});
+
+it("没有定位页的 Agent 草稿仍不能署名", () => {
+  const state: ReviewState = {
+    ...review,
+    history: { ...review.history, audits: [{ revision: 2, verdict: "draft", findings: [
+      { id: "agent-draft:unmapped", message: "草稿尚未定位", severity: "review", target: { kind: "document", field: "number" }, sources: [] },
+    ] }] },
+    gates: [{ revision: 2, gate: "ready", unchecked: [] }],
+  };
+  render(<ReviewPage review={state} pages={[]} onSign={vi.fn()} />);
+  expect(screen.getByRole("button", { name: /签署 ·/ })).toBeDisabled();
+  expect(screen.getByText("有草稿，确认后才能署名")).toBeVisible();
+});

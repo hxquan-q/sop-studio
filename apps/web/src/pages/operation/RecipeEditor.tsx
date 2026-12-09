@@ -17,7 +17,8 @@ import type { RecipeMaterial } from "../../model/RecipeMaterial";
 import type { RecipeUpdate } from "../../model/RecipeUpdate";
 import type { Source } from "../../model/Source";
 import type { SourceKind } from "../../model/SourceKind";
-import { alertClass, selectClass } from "./form";
+import { selectClass } from "./form";
+import { EditorForm } from "./EditorForm";
 import { protectionNeedsDecision } from "./protection";
 
 type MaterialRow = { id: number; kind: RecipeMaterial["kind"]; reference: string; name?: string; amount?: Quantity; source?: Source };
@@ -123,8 +124,8 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
     }
   }
 
-  return <form className="flex flex-col gap-5 p-4" onSubmit={submit}>
-    <h2 className="text-base font-semibold">工序配方</h2>
+  return <EditorForm title="工序配方" sheetName={page.sheetName} submit={submit} submitLabel={locked ? "正在保存…" : "保存工序"}
+    cancelLabel="返回检查" busy={locked} close={close} error={error}>
     <FieldSet className="gap-3" disabled={locked}>
       <FieldLegend variant="label">作业要求</FieldLegend>
       <Field>
@@ -237,10 +238,5 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
         <Input id={`${fieldId}-basis`} name="basis" defaultValue={lastDecision?.basis.note} required />
       </Field>
     </FieldSet>
-    {error && <p className={alertClass} role="alert">{error}</p>}
-    <div className="flex flex-wrap items-center gap-2">
-      <Button type="submit" disabled={locked}>{locked ? "正在保存…" : "保存工序"}</Button>
-      <Button type="button" variant="outline" disabled={locked} onClick={close}>返回检查</Button>
-    </div>
-  </form>;
+  </EditorForm>;
 }
