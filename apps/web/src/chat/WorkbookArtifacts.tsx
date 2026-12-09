@@ -34,7 +34,7 @@ export function WorkbookArtifacts({ ctx, turn }: { ctx: ThreadContext; turn: Tur
         {entries.map(({ number }) => (
           <li key={number} className="flex min-w-0 flex-wrap items-center gap-2 px-1 py-1.5">
             <span className="min-w-0 flex-1 font-mono text-xs font-medium">R{number} · XLSX</span>
-            <Badge variant={number === latest ? "secondary" : "outline"}>{number === latest ? "最新修订" : "历史修订"}</Badge>
+            <Badge variant={number === latest ? "secondary" : "outline"}>{number === latest ? "最新归档" : "历史归档"}</Badge>
             <Button size="xs" variant="ghost" asChild>
               <a href={reviewHref(projectId, number)} aria-label={'查看修订 R'+number} onClick={(event) => {
                 if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&

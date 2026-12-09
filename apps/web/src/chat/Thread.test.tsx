@@ -140,9 +140,9 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
   expect(screen.getByRole("link", { name: "查看修订 R2" })).toHaveAttribute("href", "/?project=p#/review/2");
   expect(screen.getByRole("link", { name: "查看修订 R3" })).toHaveAttribute("href", "/?project=p#/review/3");
   expect(screen.getAllByRole("link", { name: /^查看修订/ })).toHaveLength(2);
-  expect(screen.getAllByText("历史修订", { exact: true })).toHaveLength(2);
+  expect(screen.getAllByText("历史归档", { exact: true })).toHaveLength(2);
   rerender(view({ ...current, revisions: [revision(2), revision(3)] }));
-  expect(screen.getByText("最新修订", { exact: true })).toBeVisible();
+  expect(screen.getByText("最新归档", { exact: true })).toBeVisible();
   rerender(view({ ...current, revisions: [revision(2), revision(3, { kind: "excelReturn", fileName: "回收.xlsx" })] }));
   expect(screen.queryByRole("link", { name: "查看修订 R3" })).not.toBeInTheDocument();
   rerender(view({ ...current, conversationProject: "other" }));
