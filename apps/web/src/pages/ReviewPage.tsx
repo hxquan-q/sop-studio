@@ -51,8 +51,8 @@ function DigestMatch({ sha256, revision }: { sha256: string; revision: Revision 
   );
 }
 
-function operationOf(pageId: string, pages: Page[]): string {
-  return pages.find((page) => page.id === pageId)?.operationId ?? pageId;
+function currentPageHref(page: Page): string {
+  return routeHref({ page: "operation", operationId: page.operationId, pageId: page.id });
 }
 
 /** 签署按钮旁的原因；未解决的评论写明条数和所在页。 */
@@ -64,17 +64,19 @@ function gateReason(gate: Exclude<SignGate, "ready">, comments: Comment[]): stri
 }
 
 function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
-  const operationId = change.pageId ? operationOf(change.pageId, pages) : null;
-  const pageLink = change.pageId && operationId && (
-    <a className="font-mono text-xs font-semibold text-primary hover:underline" href={routeHref({ page: "operation", operationId })}>
-      {change.pageId}
+  const page = change.pageId ? pages.find(({ id }) => id === change.pageId) : undefined;
+  const pageRef = page ? (
+    <a className="max-w-full text-xs font-semibold text-primary wrap-anywhere hover:underline" href={currentPageHref(page)}>
+      当前工序页 · {page.sheetName || page.id}
     </a>
-  );
+  ) : change.pageId ? (
+    <code className="max-w-full font-mono text-xs text-muted-foreground wrap-anywhere">{change.pageId}</code>
+  ) : null;
   if (change.kind === "fileOnly") {
     return (
       <li className="grid gap-1.5 border-t py-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          {pageLink}
+          {pageRef}
           <span className="text-muted-foreground">仅文件</span>
         </div>
         <p className="text-muted-foreground">{change.description}</p>
@@ -84,7 +86,7 @@ function ChangeItem({ change, pages }: { change: FileChange; pages: Page[] }) {
   return (
     <li className="grid gap-1.5 border-t py-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        {pageLink}
+        {pageRef}
         <span className="text-muted-foreground">{refLabel(change.field)}</span>
         {change.covered ? (
           <Badge variant="outline" className="text-muted-foreground">
@@ -204,11 +206,16 @@ function RevisionDetail({ review: { history }, revision, gate, pages, isLatest, 
               {draftPages.length > 0 ? (
                 <>
                   <span className="text-muted-foreground">{draftSignReason}</span>
-                  {draftPages.map((pageId) => (
-                    <Button key={pageId} asChild variant="link" size="sm" className="h-auto px-0">
-                      <a href={routeHref({ page: "operation", operationId: operationOf(pageId, pages) })}>看差异 · {pageId}</a>
-                    </Button>
-                  ))}
+                  {draftPages.map((pageId) => {
+                    const page = pages.find(({ id }) => id === pageId);
+                    return page ? (
+                      <Button key={pageId} asChild variant="link" size="sm" className="h-auto min-w-0 max-w-full whitespace-normal px-0 wrap-anywhere">
+                        <a href={currentPageHref(page)}>看差异 · {page.sheetName || page.id}</a>
+                      </Button>
+                    ) : (
+                      <span key={pageId} className="max-w-full text-muted-foreground wrap-anywhere">工序页不可用 · {pageId}</span>
+                    );
+                  })}
                 </>
               ) : (
                 gate.gate !== "ready" && (
