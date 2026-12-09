@@ -336,10 +336,22 @@ pub enum ToolOutcome {
     /// 被模式或门禁挡下，原因写给工程师看。
     Blocked {
         reason: String,
+        /// 只有服务器确证的公开原因会带类别；历史或其他拒绝不填。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        code: Option<ToolBlockCode>,
     },
     Failed {
         message: String,
     },
+}
+
+/// 服务器确定且可公开的工具阻塞类别；不带选件路径或对话目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ToolBlockCode {
+    CadSelectionRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

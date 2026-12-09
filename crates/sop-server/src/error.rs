@@ -2,6 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use sop_agent::AgentError;
+use sop_model::ToolBlockCode;
 use sop_store::StoreError;
 
 use crate::api::ErrorBody;
@@ -12,6 +13,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
     code: Option<&'static str>,
+    tool_block: Option<ToolBlockCode>,
 }
 
 impl ApiError {
@@ -20,12 +22,25 @@ impl ApiError {
             status,
             message: message.into(),
             code: None,
+            tool_block: None,
         }
     }
 
     pub(crate) fn with_code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
+    }
+
+    pub(crate) fn cad_selection_required(material_seq: u32) -> Self {
+        let mut error = Self::bad_request(format!(
+            "工序物料第 {material_seq} 项有多个可靠实例；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
+        ));
+        error.tool_block = Some(ToolBlockCode::CadSelectionRequired);
+        error
+    }
+
+    pub(crate) fn tool_block(&self) -> Option<ToolBlockCode> {
+        self.tool_block
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {

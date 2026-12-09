@@ -28,7 +28,7 @@ use sop_model::{
     Actor, AnswerChoice, AskOption, ChatEvent, ChatMode, Comment, CommentState, EventBody,
     FieldRef, Finding, FlowStep, FolderImport, FolderState, MaterialLine, MaterialRole,
     OperationKind, Page, ProjectPatch, SelectorRole, Severity, Source, SubAgentInfo, SubAgentScope,
-    TaskState, ToolOutcome, ViewSource, WorkState, WorkbookArtifact,
+    TaskState, ToolBlockCode, ToolOutcome, ViewSource, WorkState, WorkbookArtifact,
 };
 use sop_store::{
     ConversationUpdate, DraftCell, Incoming, IngestRecord, NewTask, OperationDraft, RecipeMaterial,
@@ -553,8 +553,15 @@ pub(crate) fn public_tool(name: &str) -> &str {
 pub(crate) fn public_outcome(outcome: &ToolOutcome) -> ToolOutcome {
     match outcome {
         ToolOutcome::Ok => ToolOutcome::Ok,
-        ToolOutcome::Blocked { .. } => ToolOutcome::Blocked {
-            reason: "工具未获准或缺少所需条件，请核对工序状态".into(),
+        ToolOutcome::Blocked { code, .. } => ToolOutcome::Blocked {
+            reason: match code {
+                Some(ToolBlockCode::CadSelectionRequired) => {
+                    "出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。"
+                }
+                None => "工具未获准或缺少所需条件，请核对工序状态",
+            }
+            .into(),
+            code: *code,
         },
         ToolOutcome::Failed { .. } => ToolOutcome::Failed {
             message: "工具未完成，请核对项目状态后重试".into(),
@@ -1120,6 +1127,11 @@ async fn call(
             let outcome = if e.status.is_client_error() {
                 ToolOutcome::Blocked {
                     reason: e.message.clone(),
+                    code: if tool.name == "render" {
+                        e.tool_block()
+                    } else {
+                        None
+                    },
                 }
             } else {
                 ToolOutcome::Failed {
@@ -2693,6 +2705,35 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
 mod tests {
     use super::*;
     use sop_model::SourceKind;
+
+    #[test]
+    fn only_the_typed_cad_gate_code_survives_public_projection() {
+        let private = "cadSelectionRequired fixture-detail";
+        let generic = ToolOutcome::Blocked {
+            reason: private.into(),
+            code: None,
+        };
+        assert_eq!(
+            public_outcome(&generic),
+            ToolOutcome::Blocked {
+                reason: "工具未获准或缺少所需条件，请核对工序状态".into(),
+                code: None,
+            }
+        );
+        let typed = ToolOutcome::Blocked {
+            reason: private.into(),
+            code: Some(ToolBlockCode::CadSelectionRequired),
+        };
+        let public = public_outcome(&typed);
+        assert_eq!(
+            public,
+            ToolOutcome::Blocked {
+                reason: "出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。".into(),
+                code: Some(ToolBlockCode::CadSelectionRequired),
+            }
+        );
+        assert_eq!(public_outcome(&public), public);
+    }
 
     #[tokio::test]
     async fn folder_open_attachments_follow_the_checked_project_binding()

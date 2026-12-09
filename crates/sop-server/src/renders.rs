@@ -22,7 +22,7 @@ use ts_rs::TS;
 
 use crate::error::ApiError;
 use crate::imports::job_number;
-use crate::mcp::cad_choice::{self, RenderSelectionProof};
+use crate::mcp::cad_choice::{self, RenderCheck, RenderSelectionProof};
 use crate::routes::{ApiResult, AppState, with_store};
 use crate::viewer;
 
@@ -405,7 +405,7 @@ pub(crate) async fn queue(
     } else {
         None
     };
-    let (step, file, rects, work_dir, agent_selection) = with_store(state, move |store| {
+    let checked = with_store(state, move |store| {
         let page = store.page(&id, &page)?;
         let (step, file) = store.step_source(&id).map_err(|e| match e {
             StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
@@ -420,8 +420,18 @@ pub(crate) async fn queue(
             if store.turn_stop_requested(&turn_id)? || store.turn(&turn_id)?.outcome.is_some() {
                 return Err(StoreError::Conflict("这一轮已经结束，不再执行".into()));
             }
-            let proof =
-                cad_choice::check_render(store, &cid, &id, &page, &file.sha256, &focus, &hidden)?;
+            let proof = match cad_choice::check_render(
+                store,
+                &cid,
+                &id,
+                &page,
+                &file.sha256,
+                &focus,
+                &hidden,
+            )? {
+                RenderCheck::Ready(proof) => proof,
+                RenderCheck::NeedsConfirmation { material_seq } => return Ok(Err(material_seq)),
+            };
             Some(AgentSelection {
                 cid,
                 operation_id,
@@ -450,9 +460,11 @@ pub(crate) async fn queue(
                 Ok(grid.area(range)?)
             })
             .collect::<sop_store::Result<Vec<_>>>()?;
-        Ok((step, file, rects, work_dir(store), agent_selection))
+        Ok(Ok((step, file, rects, work_dir(store), agent_selection)))
     })
     .await?;
+    let (step, file, rects, work_dir, agent_selection) =
+        checked.map_err(ApiError::cad_selection_required)?;
     let draft = agent.as_ref().map(|agent| {
         let mut sources = vec![Source {
             kind: SourceKind::Cad,
@@ -721,7 +733,7 @@ fn run(
             .requests
             .first()
             .ok_or(RenderFailureCode::SelectionChanged)?;
-        let actual = cad_choice::check_render(
+        let RenderCheck::Ready(actual) = cad_choice::check_render(
             &store,
             &selection.cid,
             &work.project_id,
@@ -735,7 +747,10 @@ fn run(
                 RenderFailureCode::SelectionChanged
             }
             _ => RenderFailureCode::StorageUnavailable,
-        })?;
+        })?
+        else {
+            return Err(RenderFailureCode::SelectionChanged);
+        };
         if selection.proof != actual {
             return Err(RenderFailureCode::SelectionChanged);
         }
