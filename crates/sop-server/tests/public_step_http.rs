@@ -1,17 +1,18 @@
-//! 以真实本机 TCP 从公开 STEP 到两道工序出图、下载和工作簿回收失败后重试。
+//! 以真实本机 TCP 从公开 STEP 到两道工序出图、下载、回收重试和已签审历史。
 //! 需要 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT；不启动 Rebon、外部模型、浏览器或 Excel。
 
 #[allow(dead_code, reason = "只复用合成路线和 BOM，不使用 Axum 的上传辅助")]
 mod sample;
 
-use std::{env, error::Error, fs, path::PathBuf, process::Command, time::Duration};
+use std::{env, error::Error, fs, path::PathBuf, time::Duration};
 
 use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Policy};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
-    FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState, Revision,
-    RevisionOrigin, SelectorRole, Side, TextSection, ViewSource,
+    AuditResult, FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState,
+    Revision, RevisionOrigin, RevisionReceipt, SelectorRole, Side, SignGate, Signature,
+    TextSection, Verdict, ViewSource,
 };
 use sop_server::{ErrorBody, RenderJob, RenderJobState, router, serve};
 use sop_store::{IngestRecord, Store, sha256_hex};
@@ -82,16 +83,18 @@ async fn response_json<T: DeserializeOwned>(
 }
 
 #[tokio::test]
-#[ignore = "需要公开 cylinder_twice STEP 和真实 SolidCraft CLI 0.53.0；设置 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+#[ignore = "需要公开 cylinder_twice STEP 和仓库固定的真实 SolidCraft CLI；设置 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn public_step_folder_to_two_workbook_pictures_and_excel_return_over_http() -> TestResult {
     let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
         .canonicalize()?;
-    let version = Command::new(&solidcraft).arg("--version").output()?;
-    assert!(version.status.success());
-    assert_eq!(
-        String::from_utf8(version.stdout)?.trim(),
-        "solidcraft-cli 0.53.0"
-    );
+    let version = sop_ingest::SolidCraft::new(&solidcraft).version()?;
+    let manifest: Value = serde_json::from_str(include_str!("../../../scripts/sidecars.json"))?;
+    let pin = manifest["x86_64-pc-windows-msvc"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == "solidcraft-cli"))
+        .and_then(|item| item["version"].as_str())
+        .ok_or("缺少当前 SolidCraft 固定版本")?;
+    assert_eq!(version, pin);
     let step = fs::read(env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
     assert_eq!(sha256_hex(&step), STEP_SHA, "不是上游钉定的公开 STEP");
 
@@ -290,8 +293,23 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
     );
 
     let review_uri = format!("{project}/review");
+    let signature: Signature = http
+        .post(
+            &format!("{project}/revisions/1/sign"),
+            json!({"sha256": revision.file.sha256, "name": "首版复审人", "role": "approver"}),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(
+        (signature.revision, &signature.sha256),
+        (1, &revision.file.sha256)
+    );
+    let signed_receipt: RevisionReceipt =
+        http.read(&format!("{project}/revisions/1/receipt")).await?;
+    assert_eq!(signed_receipt.xlsx_sha256, signature.sha256);
     let before_return: ReviewState = http.read(&review_uri).await?;
     assert_eq!(before_return.history.revisions, vec![revision.clone()]);
+    assert_eq!(before_return.history.signatures, vec![signature.clone()]);
     let project_before_return: Project = http.read(&project).await?;
 
     let changed = edit_return_note(&original, &images[1].sheet)?;
@@ -396,10 +414,159 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
     ), "{diff:?}");
     let stored: Vec<Page> = http.read(&format!("{project}/pages")).await?;
     assert_eq!(stored, saved, "回传的工作簿不能倒写工序配方");
+    verify_history_after_rerender(
+        http,
+        &project,
+        return_page,
+        &images,
+        (&b.occurrence_id, &a.occurrence_id),
+        SignedHistory {
+            original: &original,
+            signature: &signature,
+            receipt: &signed_receipt,
+            audit: before_return.history.audits.first().ok_or("R1 缺少复审")?,
+        },
+    )
+    .await?;
     eprintln!(
-        "Excel-return revision verified, total {:?}",
+        "Excel-return and signed archive verified, total {:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+struct SignedHistory<'a> {
+    original: &'a [u8],
+    signature: &'a Signature,
+    receipt: &'a RevisionReceipt,
+    audit: &'a AuditResult,
+}
+
+async fn verify_history_after_rerender(
+    http: &Http,
+    project: &str,
+    page: &Page,
+    old: &[ImageEvidence],
+    (focus, context): (&str, &str),
+    signed: SignedHistory<'_>,
+) -> TestResult {
+    let page_uri = format!("{project}/pages/{}", page.id);
+    let job: RenderJob = http
+        .post(
+            &format!("{page_uri}/views"),
+            json!({"purpose":"localAssembly", "intent":"换一个角度复核同一安装位", "slot":0,
+               "side":"front", "direction":"isometric",
+               "focus":[{"occurrence":focus}], "context":[context]}),
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+    wait_render(http, &job.id).await?;
+
+    let current: Page = http.read(&page_uri).await?;
+    let [panel] = &current.panels[..] else {
+        return Err("重新出图应替换同一个图位".into());
+    };
+    let png = http
+        .get(&format!("{project}/files/{}", panel.image))
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let changed = ImageEvidence {
+        code: old[1].code,
+        part: old[1].part,
+        sheet: current.sheet_name,
+        panel: panel.id.clone(),
+        sha256: sha256_hex(&png),
+    };
+    assert_ne!(
+        changed.sha256, old[1].sha256,
+        "须验证真实的新视图，不是再次取回相同图片"
+    );
+
+    let fresh: Revision = http
+        .post(&format!("{project}/generate"), json!({}), StatusCode::OK)
+        .await?;
+    assert_eq!((fresh.number, fresh.parent), (3, Some(2)));
+    let download = |r| format!("{project}/revisions/{r}/file");
+    let fresh_bytes = workbook(http, &download(3)).await?;
+    assert_eq!(sha256_hex(&fresh_bytes), fresh.file.sha256);
+    assert_picture(&fresh_bytes, &old[0])?;
+    assert_picture(&fresh_bytes, &changed)?;
+    assert_eq!(
+        BookView::open(&fresh_bytes)?
+            .sheet(&changed.sheet)?
+            .text("A5")?
+            .as_deref(),
+        Some("1、按工序图确认装配位置")
+    );
+
+    let damaged = edit_return_cell(&fresh_bytes, &changed.sheet, "A5", None)?;
+    let draft: Revision = response_json(
+        upload_return(http, project, damaged.clone()).await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!((draft.number, draft.parent), (4, Some(3)));
+    let draft_bytes = workbook(http, &download(4)).await?;
+    assert_eq!(draft_bytes, damaged);
+    assert_eq!(sha256_hex(&draft_bytes), draft.file.sha256);
+    assert_picture(&draft_bytes, &old[0])?;
+    assert_picture(&draft_bytes, &changed)?;
+    assert_eq!(
+        BookView::open(&draft_bytes)?
+            .sheet(&changed.sheet)?
+            .text("A5")?,
+        None
+    );
+
+    let review: ReviewState = http.read(&format!("{project}/review")).await?;
+    assert_eq!(review.history.signatures, vec![signed.signature.clone()]);
+    assert_eq!(review.history.audits.first(), Some(signed.audit));
+    assert!(
+        review
+            .gates
+            .iter()
+            .any(|gate| gate.revision == draft.number && gate.gate == SignGate::Draft)
+    );
+    assert!(review.history.audits.iter().any(|a| {
+        a.revision == draft.number
+            && a.verdict == Verdict::Draft
+            && a.findings.iter().any(|f| {
+                f.page_id.as_deref() == Some(page.id.as_str())
+                    && f.id.ends_with(":draft:file-steps")
+            })
+    }));
+    let error: ErrorBody = http
+        .post(
+            &format!("{project}/revisions/4/sign"),
+            json!({"sha256": draft.file.sha256, "name": "返稿复核人", "role":"approver"}),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert!(error.error.contains("草稿"));
+    assert_eq!(
+        http.read::<ReviewState>(&format!("{project}/review"))
+            .await?,
+        review
+    );
+
+    let retained = workbook(http, &download(1)).await?;
+    assert_eq!(retained, signed.original);
+    assert_eq!(sha256_hex(&retained), signed.signature.sha256);
+    for evidence in old {
+        assert_picture(&retained, evidence)?;
+    }
+    let receipt: RevisionReceipt = http.read(&format!("{project}/revisions/1/receipt")).await?;
+    assert_eq!(&receipt, signed.receipt);
+    assert_eq!(workbook(http, &download(3)).await?, fresh_bytes);
+    if let Some(out) = env::var_os("SOP_HISTORY_TEST_EXPORT").map(PathBuf::from) {
+        fs::write(out.join("signed-r1.xlsx"), &retained)?;
+        fs::write(out.join("rerendered-r3.xlsx"), &fresh_bytes)?;
+        fs::write(out.join("draft-r4.xlsx"), &draft_bytes)?;
+    }
+    eprintln!("History: signed R1 exact, rerendered R3 exact, returned R4 remains draft");
     Ok(())
 }
 
@@ -462,7 +629,17 @@ async fn workbook(http: &Http, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
             .and_then(|v| v.to_str().ok()),
         Some(XLSX)
     );
-    assert!(response.headers().contains_key(header::CONTENT_DISPOSITION));
+    let revision = url.rsplit('/').nth(1).ok_or("下载 URL 缺少修订号")?;
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with(&format!(
+                "attachment; filename=\"revision-{revision}.xlsx\""
+            ))),
+        "下载名必须与请求的历史修订一致"
+    );
     Ok(response.bytes().await?.to_vec())
 }
 
@@ -518,6 +695,15 @@ fn assert_picture(bytes: &[u8], expected: &ImageEvidence) -> TestResult {
 }
 
 fn edit_return_note(bytes: &[u8], sheet_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    edit_return_cell(bytes, sheet_name, "H25", Some(RETURNED_NOTE))
+}
+
+fn edit_return_cell(
+    bytes: &[u8],
+    sheet_name: &str,
+    cell: &str,
+    text: Option<&str>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let book = SourceBook::open(bytes)?;
     let sheet = book
         .sheets()
@@ -526,8 +712,13 @@ fn edit_return_note(bytes: &[u8], sheet_name: &str) -> Result<Vec<u8>, Box<dyn E
         .ok_or("没有工作表")?;
     let mut package = book.package().clone();
     let mut xml = book.sheet_xml(sheet_name)?;
-    let note = CellRef::parse("H25")?;
-    xml.set_text(note, xml.style(note), RETURNED_NOTE);
+    let at = CellRef::parse(cell)?;
+    let style = xml.style(at);
+    if let Some(text) = text {
+        xml.set_text(at, style, text);
+    } else {
+        xml.clear(at, style);
+    }
     package.set(&sheet.part, xml.to_xml().into_bytes());
     Ok(package.to_bytes()?)
 }
