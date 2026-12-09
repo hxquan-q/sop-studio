@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, FileText, GitCompare, Info, Lightbulb, MessageSquare, OctagonAlert, Star } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
@@ -150,6 +150,71 @@ function PageWorkspace({
 }) {
   const [selected, setSelected] = useState<FieldRef | null>(null);
   const [editing, setEditing] = useState<"recipe" | "render">();
+  const paper = useRef<HTMLDivElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  const entry = useRef<{ opener: HTMLElement | null; top: number; left: number }>(null);
+  const tookPaperSpace = useRef(false);
+  const inspectionMode = editing ?? (selected ? "field" : "summary");
+  const inspecting = inspectionMode !== "summary";
+
+  function rememberEntry() {
+    if (inspecting) return;
+    entry.current = {
+      opener: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      top: paper.current?.scrollTop ?? 0,
+      left: paper.current?.scrollLeft ?? 0,
+    };
+  }
+
+  function select(target: FieldRef | null) {
+    if (target) rememberEntry();
+    setSelected(target);
+  }
+
+  function edit(mode: "recipe" | "render") {
+    rememberEntry();
+    setEditing(mode);
+  }
+
+  useLayoutEffect(() => {
+    const sheet = paper.current;
+    const detail = inspector.current;
+    if (!sheet || !detail) return;
+
+    if (inspectionMode !== "summary") {
+      const focusWhenPaperHides = () => {
+        if (sheet.getClientRects().length) return;
+        tookPaperSpace.current = true;
+        const focus = document.activeElement;
+        if (focus === document.body || focus === entry.current?.opener || sheet.contains(focus)) {
+          detail.scrollTop = 0;
+          detail.focus({ preventScroll: true });
+        }
+      };
+      focusWhenPaperHides();
+      if (typeof ResizeObserver === "undefined") return;
+      // The resizable Canvas can cross the CSS container breakpoint without a navigation.
+      const observer = new ResizeObserver(focusWhenPaperHides);
+      observer.observe(sheet);
+      return () => observer.disconnect();
+    }
+
+    const previous = entry.current;
+    entry.current = null;
+    if (!tookPaperSpace.current) return;
+    tookPaperSpace.current = false;
+    if (previous) {
+      sheet.scrollTop = previous.top;
+      sheet.scrollLeft = previous.left;
+    }
+    const focus = document.activeElement;
+    if (focus !== document.body && !detail.contains(focus)) return;
+
+    const opener = previous?.opener;
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus({ preventScroll: true });
+    else sheet.focus({ preventScroll: true });
+  }, [inspectionMode]);
+
   const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
   const job = render?.job?.pageId === page.id ? render?.job : undefined;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
@@ -167,8 +232,8 @@ function PageWorkspace({
   const pageActions = (
     <>
       {authoring && <div className="flex flex-wrap items-center gap-2 px-4 pt-4">
-        <Button type="button" onClick={() => setEditing("recipe")} disabled={authoring.locked}>编制工序</Button>
-        {render && slots.length > 0 && <Button type="button" variant="outline" onClick={() => setEditing("render")}
+        <Button type="button" onClick={() => edit("recipe")} disabled={authoring.locked}>编制工序</Button>
+        {render && slots.length > 0 && <Button type="button" variant="outline" onClick={() => edit("render")}
           disabled={authoring.locked}>生成工序图</Button>}
       </div>}
       {render?.pollError && (!render.job || job?.state.kind === "running") ? <div className="flex flex-col items-start gap-2 px-4 pt-4">
@@ -193,11 +258,11 @@ function PageWorkspace({
   ) : null;
   const rail: RailItem[] = [];
   if (cells.length > 0) rail.push({ label: "本页改动", icon: GitCompare, count: cells.length, tone: "accent",
-    content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={setSelected} assetUrl={assetUrl} /></div> });
+    content: <div className={inspectorClass}><ChangeSection cells={cells} onSelect={select} assetUrl={assetUrl} /></div> });
   if (proposalSection) rail.push({ label: "修改建议", icon: Lightbulb, count: proposals.proposals.length, tone: "accent",
     content: <div className={inspectorClass}>{proposalSection}</div> });
   if (findings.length > 0) rail.push({ label: "本页发现", icon: OctagonAlert, count: findings.length,
-    content: <div className={inspectorClass}><FindingSection findings={findings} onSelect={setSelected} /></div> });
+    content: <div className={inspectorClass}><FindingSection findings={findings} onSelect={select} /></div> });
   const commentSection = drafts ? <div className={inspectorClass}>
     <CommentSection projectId={drafts.projectId} pageId={page.id} comments={comments} slots={slots} selected={selected}
       draft={commentDraft} />
@@ -206,14 +271,20 @@ function PageWorkspace({
     content: commentSection });
   rail.push({ label: "页面", icon: Info,
     content: <>{pageActions}<div className={inspectorClass}><PageSection page={page} cells={cells} /></div></> });
-  const railShown = !selected && !editing;
+  const railShown = !inspecting;
 
   return (
-    <PreviewProvider value={{ selected, select: setSelected, flagged, drafts: cells, compare }}>
-      <div role="region" aria-label="作业指导书纸面" tabIndex={0} className={canvasClass}>
+    <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
+      <div ref={paper} role="region" aria-label="作业指导书纸面" tabIndex={0}
+        className={cn(canvasClass, inspecting && "@max-[768px]/opmain:hidden")}>
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
-      <aside aria-label="检查器内容" className={cn(sideClass, railShown && "@max-[1180px]/opmain:hidden")}>
+      <aside ref={inspector} aria-label="检查器内容" tabIndex={-1}
+        className={cn(
+          sideClass,
+          railShown ? "@max-[1180px]/opmain:hidden" : "@max-[768px]/opmain:col-span-full @max-[768px]/opmain:w-full @max-[768px]/opmain:border-l-0",
+          "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+        )}>
         {editing === "recipe" && authoring ? (
           <RecipeEditor page={page} operation={operation} route={project.route} ingest={authoring.ingest}
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)}
@@ -225,7 +296,7 @@ function PageWorkspace({
           <>
             {pageActions}
             <Inspector page={page} project={project} library={library} findings={findings} selected={selected}
-              onSelect={setSelected} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} assetUrl={assetUrl} />
+              onSelect={select} isIngested={Boolean(authoring)} cells={cells} proposals={proposalSection} assetUrl={assetUrl} />
             {commentSection}
           </>
         )}
