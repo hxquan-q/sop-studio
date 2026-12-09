@@ -11,6 +11,7 @@ use crate::api::ErrorBody;
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    code: Option<&'static str>,
 }
 
 impl ApiError {
@@ -18,7 +19,13 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            code: None,
         }
+    }
+
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -42,7 +49,11 @@ impl From<StoreError> for ApiError {
             StoreError::Invalid(_) | StoreError::Audit(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        Self::new(status, e.to_string())
+        let mut error = Self::new(status, e.to_string());
+        if let StoreError::Audit(problem) = e {
+            error.code = problem.excel_return_code();
+        }
+        error
     }
 }
 
@@ -66,6 +77,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorBody {
                 error: self.message,
+                code: self.code.map(str::to_owned),
             }),
         )
             .into_response()

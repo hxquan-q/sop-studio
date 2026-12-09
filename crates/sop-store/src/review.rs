@@ -439,6 +439,26 @@ impl Store {
         input_digest: Option<&str>,
     ) -> Result<Revision> {
         let mut project = self.project(id)?;
+        let returned = if matches!(origin, RevisionOrigin::ExcelReturn { .. }) {
+            let pages = self.pages(id)?;
+            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes).map_err(|error| {
+                use sop_audit::AuditError;
+                use sop_ingest::CompoundExcelFormat;
+                if error.excel_return_code().is_some() {
+                    return error;
+                }
+                match sop_ingest::classify_compound_excel(bytes) {
+                    Some(CompoundExcelFormat::LegacyXls) => AuditError::ExcelReturnLegacyXls,
+                    Some(CompoundExcelFormat::PasswordProtected) => {
+                        AuditError::ExcelReturnPasswordProtected
+                    }
+                    None => AuditError::ExcelReturnUnreadable,
+                }
+            })?;
+            Some((pages, workbook))
+        } else {
+            None
+        };
         let latest = self.latest_revision(id)?;
         let sha = sha256_hex(bytes);
         if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
@@ -452,26 +472,32 @@ impl Store {
             return Ok(l.clone());
         }
         let library = self.library()?;
-        let pages = self.pages(id)?;
+        let (pages, return_book) = match returned {
+            Some((pages, book)) => (pages, Some(book)),
+            None => (self.pages(id)?, None),
+        };
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
-        let audit = if let Some(ingest) = self.review_ingest(id)? {
-            sop_audit::audit_ingested(
-                &library,
-                &project,
-                &pages,
-                &ingest.findings,
-                &audit_bom(&ingest.bom),
-                number,
-                bytes,
-            )?
-        } else {
-            let mut audit = sop_audit::audit(&library, &pages, number, bytes)?;
+        let ingested = self.review_ingest(id)?;
+        let imported = ingested.as_ref().map(|record| record.findings.as_slice());
+        let bom = ingested
+            .as_ref()
+            .map(|record| audit_bom(&record.bom))
+            .unwrap_or_default();
+        let mut audit = match (return_book, imported) {
+            (Some(book), imported) => {
+                book.audit(&library, &project, &pages, imported, &bom, number)?
+            }
+            (None, Some(findings)) => sop_audit::audit_ingested(
+                &library, &project, &pages, findings, &bom, number, bytes,
+            )?,
+            (None, None) => sop_audit::audit(&library, &pages, number, bytes)?,
+        };
+        if imported.is_none() {
             audit.findings.extend(route_findings(&project, &pages));
             if audit.verdict != Verdict::Draft {
                 audit.verdict = sop_audit::verdict(&audit.findings);
             }
-            audit
-        };
+        }
         let diff = match &latest {
             Some(parent) => {
                 let (_, before) = self.revision_bytes(id, parent.number)?;
@@ -518,6 +544,48 @@ impl Store {
         Ok(rev)
     }
 
+    /// 只从通过归档摘要验证的修订和它自己的 XLSX 读取凭证。
+    pub fn revision_receipt(&self, id: &str, number: u32) -> Result<sop_model::RevisionReceipt> {
+        use sop_model::{ReceiptPicture, ReceiptSourceBinding, ReceiptWorkbook, RevisionReceipt};
+
+        self.project(id)?;
+        let (revision, bytes) = self.revision_bytes(id, number)?;
+        let workbook = sop_audit::Workbook::open_for_receipt(&bytes)
+            .and_then(|book| {
+                let sheet_names = book.sheet_names().into_iter().map(str::to_owned).collect();
+                let mut image_hashes = BTreeMap::new();
+                let embedded_pictures = book
+                    .receipt_pictures()?
+                    .into_iter()
+                    .map(|picture| ReceiptPicture {
+                        sheet_name: picture.sheet.into(),
+                        drawing_name: picture.name,
+                        sha256: image_hashes
+                            .entry(picture.media_part)
+                            .or_insert_with(|| sha256_hex(picture.bytes))
+                            .clone(),
+                        from_cell: picture.from_cell,
+                        to_cell: picture.to_cell,
+                    })
+                    .collect();
+                Ok(ReceiptWorkbook::Observed {
+                    sheet_names,
+                    embedded_pictures,
+                })
+            })
+            .unwrap_or(ReceiptWorkbook::NotInspected);
+        Ok(RevisionReceipt {
+            schema_version: 1,
+            project_id: id.into(),
+            revision: revision.number,
+            xlsx_sha256: revision.file.sha256,
+            size: u32::try_from(bytes.len()).map_err(|_| StoreError::RevisionMismatch(number))?,
+            created_at: revision.created_at,
+            workbook,
+            source_binding: ReceiptSourceBinding::NotRecorded,
+        })
+    }
+
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
     /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
@@ -535,11 +603,12 @@ impl Store {
         Ok(rev)
     }
 
-    /// 最新修订与按当前配方写出的工作簿字节相同时返回它。
+    /// 最新修订的归档确实可用，且与按当前配方写出的工作簿字节相同时返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
         let Some(latest) = self.latest_revision(id)? else {
             return Ok(None);
         };
+        self.checked_revision_data(id, &latest)?;
         let sha = sha256_hex(&self.book_input(id)?.bytes()?);
         Ok((latest.file.sha256 == sha).then_some(latest))
     }

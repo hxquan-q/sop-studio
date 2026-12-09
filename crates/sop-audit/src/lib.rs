@@ -15,5 +15,7 @@ pub use bom::BomRow;
 pub use diff::diff;
 pub use draft::recipe_draft_findings;
 pub use error::{AuditError, Result};
-pub use rules::{audit, audit_ingested, audit_page, history_text, tool_text, verdict};
+pub use rules::{
+    ReturnWorkbook, audit, audit_ingested, audit_page, history_text, tool_text, verdict,
+};
 pub use workbook::{Sheet, Workbook};

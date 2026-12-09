@@ -2042,10 +2042,19 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     items.push(json!({"kind": "change", "change": change}));
                 }
             }
+            let current = store.current_revision(pid);
+            let archive_warning = match &current {
+                Err(
+                    error @ (StoreError::RevisionMismatch(_)
+                    | StoreError::RevisionUnavailable { .. }),
+                ) => Some(error.to_string()),
+                _ => None,
+            };
             Ok(Output::json(json!({
                 "revision": latest.number,
                 "origin": latest.origin,
-                "current": store.current_revision(pid).ok().flatten().is_some(),
+                "current": current.is_ok_and(|revision| revision.is_some()),
+                "archiveWarning": archive_warning,
                 "workbookFreshness": review.workbook_freshness.as_deref().unwrap_or_default().iter()
                     .find(|entry| entry.revision == latest.number).map(|entry| entry.state)
                     .unwrap_or(sop_model::WorkbookFreshness::Unknown),

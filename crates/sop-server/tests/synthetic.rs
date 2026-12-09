@@ -361,6 +361,424 @@ async fn generate_return_and_sign() -> TestResult {
 }
 
 #[tokio::test]
+async fn excel_return_format_feedback_preserves_archive_and_signature() -> TestResult {
+    const OLD_EXCEL: &str = "application/vnd.ms-excel";
+    let (dir, app) = app()?;
+    let project = format!("/api/projects/{ID}");
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&generated.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256, "name":"编制人", "role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    let review_url = format!("{project}/review");
+    let baseline = send(&app, get(&review_url)?).await?.json()?;
+    let book_url = format!("{project}/revisions/{}/file", first.number);
+    let original = send(&app, get(&book_url)?).await?.body;
+    let store = Store::open(dir.path().join("data"))?;
+    let files = || {
+        fs::read_dir(store.project_dir(ID)?.join("revisions"))
+            .map(|items| items.count())
+            .map_err(Box::<dyn Error>::from)
+    };
+    let legacy = include_bytes!("sample/office-return-legacy.xls");
+    let locked = include_bytes!("sample/office-return-open-protected.xlsx");
+    let send_book = async |name: &str, mime: &str, bytes: &[u8]| {
+        let request = Request::post(format!("{project}/revisions?fileName={name}"))
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(bytes.to_vec()))?;
+        send(&app, request).await
+    };
+    let mut actual = Vec::new();
+    for (name, mime, bytes, status, code, advice) in [
+        (
+            "empty.xlsx",
+            XLSX,
+            b"".as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnEmpty",
+            "重新选择",
+        ),
+        (
+            "old.xls",
+            OLD_EXCEL,
+            legacy.as_slice(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "excelReturnXlsxRequired",
+            "另存",
+        ),
+        (
+            "renamed.xlsx",
+            XLSX,
+            legacy.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnLegacyXls",
+            "不要仅改扩展名",
+        ),
+        (
+            "protected.xlsx",
+            XLSX,
+            locked.as_slice(),
+            StatusCode::BAD_REQUEST,
+            "excelReturnPasswordProtected",
+            "按组织规则",
+        ),
+    ] {
+        let failed = send_book(name, mime, bytes).await?;
+        let body = failed.json()?;
+        assert_eq!(failed.status, status, "{name}: {body}");
+        assert_eq!(send(&app, get(&review_url)?).await?.json()?, baseline);
+        assert_eq!(files()?, 1);
+        assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+        actual.push((name, body, code, advice));
+    }
+    for (name, error, code, advice) in actual {
+        assert_eq!(error["code"], code, "{name}: {error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(advice)),
+            "{error}"
+        );
+        for detail in [
+            "/tmp/",
+            "EncryptedPackage",
+            "InvalidArchive",
+            "Could not find",
+            "Zip archive",
+        ] {
+            assert!(!error.to_string().contains(detail), "{error}");
+        }
+    }
+
+    // 可打开的工作簿允许有工作表保护。该保护不同于文件打开密码。
+    let mut corrected = sop_writer::Package::read(std::io::Cursor::new(&original))?;
+    let sheet = "xl/worksheets/sheet1.xml";
+    let ordinary = corrected.text(sheet)?;
+    let sheet_with_protection = ordinary.replacen(
+        "</sheetData>",
+        "</sheetData><sheetProtection sheet=\"1\"/>",
+        1,
+    );
+    assert_ne!(sheet_with_protection, ordinary);
+    corrected.set(sheet, sheet_with_protection.into_bytes());
+    let corrected = corrected.to_bytes()?;
+    let accepted = send_book("corrected.xlsx", XLSX, &corrected).await?;
+    assert_eq!(accepted.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&accepted.body)?;
+    assert_eq!((second.number, second.parent), (2, Some(first.number)));
+    assert_eq!(
+        send(&app, get(&format!("{project}/revisions/2/file"))?)
+            .await?
+            .body,
+        corrected
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, original);
+    assert_eq!(
+        send(&app, get(&review_url)?).await?.json()?["history"]["signatures"],
+        baseline["history"]["signatures"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn excel_return_scope_error_keeps_signed_history_and_allows_explicit_correction() -> TestResult
+{
+    let (dir, app) = app()?;
+    let project = format!("/api/projects/{ID}");
+    let uploaded = format!("{project}/revisions?fileName=returned.xlsx");
+    let generated = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(generated.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&generated.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256, "name":"编制人", "role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK);
+    let baseline = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        baseline["history"]["signatures"]
+            .as_array()
+            .ok_or("signatures")?
+            .len(),
+        1
+    );
+    let book_url = format!("{project}/revisions/{}/file", first.number);
+    let prior = send(&app, get(&book_url)?).await?.body;
+    let picture_url = format!("{project}/files/media/a.png");
+    let picture = send(&app, get(&picture_url)?).await?.body;
+    let store = Store::open(dir.path().join("data"))?;
+    let project_dir = store.project_dir(ID)?;
+    let original_page = store.page(ID, "OP2")?;
+    let file_count = || fs::read_dir(project_dir.join("revisions")).map(|items| items.count());
+    assert_eq!(file_count()?, 1);
+
+    let mut renamed = recipe()?;
+    renamed.sheet_name = "工作表1".into();
+    let ordinary_workbook = edited_file(&project_dir, &renamed)?;
+    assert_eq!(
+        sop_writer::BookView::open(&ordinary_workbook)?.sheet_names(),
+        ["工作表1"]
+    );
+    let failed = send(&app, post_xlsx(&uploaded, ordinary_workbook)?).await?;
+    assert_eq!(
+        failed.status,
+        StatusCode::BAD_REQUEST,
+        "不匹配任何工序页不能产生新修订"
+    );
+    let problem = failed.json()?;
+    assert_eq!(problem["code"], "excelReturnNoMatchingSheets");
+    assert!(
+        problem["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("从当前项目下载") && s.contains("工作表名称"))
+    );
+    assert_eq!(
+        send(&app, get(&format!("{project}/review"))?)
+            .await?
+            .json()?,
+        baseline
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, prior);
+    assert_eq!(send(&app, get(&picture_url)?).await?.body, picture);
+    assert_eq!(store.page(ID, "OP2")?, original_page);
+    assert_eq!(file_count()?, 1);
+    assert_eq!(
+        store.latest_revision(ID)?.ok_or("latest")?.number,
+        first.number
+    );
+
+    let mut corrected = sop_writer::Package::read(std::io::Cursor::new(&prior))?;
+    let workbook_xml = corrected.text("xl/workbook.xml")?;
+    corrected.set("xl/workbook.xml", format!("{workbook_xml}\n").into_bytes());
+    let corrected = corrected.to_bytes()?;
+    assert!(corrected != prior, "普通另存应产生不同的实际 XLSX 原始字节");
+    let fixed = send(&app, post_xlsx(&uploaded, corrected.clone())?).await?;
+    assert_eq!(fixed.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&fixed.body)?;
+    assert_eq!((second.number, second.parent), (2, Some(first.number)));
+    assert_eq!(
+        send(&app, get(&format!("{project}/revisions/2/file"))?)
+            .await?
+            .body,
+        corrected
+    );
+    assert_eq!(send(&app, get(&book_url)?).await?.body, prior);
+    assert_eq!(send(&app, get(&picture_url)?).await?.body, picture);
+    let after = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(
+        after["history"]["signatures"],
+        baseline["history"]["signatures"]
+    );
+    assert!(
+        !after["history"]["signatures"]
+            .as_array()
+            .ok_or("signatures")?
+            .iter()
+            .any(|item| item["revision"] == 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn excel_return_requires_an_established_project_page_scope() -> TestResult {
+    let (dir, app) = app()?;
+    let blank = dir.path().join("empty-project");
+    fs::create_dir(&blank)?;
+    let opened = send(
+        &app,
+        post_json("/api/folders/open", &json!({"path":blank}))?,
+    )
+    .await?;
+    assert_eq!(opened.status, StatusCode::OK);
+    let opened = opened.json()?;
+    let id = opened["id"].as_str().ok_or("project ID")?;
+    let store = Store::open(dir.path().join("data"))?;
+    assert!(store.pages(id)?.is_empty());
+    let valid_office_book = edited_file(&store.project_dir(ID)?, &recipe()?)?;
+    let failed = send(
+        &app,
+        post_xlsx(
+            &format!("/api/projects/{id}/revisions?fileName=returned.xlsx"),
+            valid_office_book,
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        failed.status,
+        StatusCode::BAD_REQUEST,
+        "没有工序范围不能用上传资料建立签审修订"
+    );
+    let problem = failed.json()?;
+    assert_eq!(problem["code"], "excelReturnNoProjectPages");
+    assert!(
+        problem["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("先") && s.contains("导入"))
+    );
+    assert!(store.revisions(id)?.is_empty());
+    assert!(store.pages(id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn archived_workbook_download_verifies_both_urls_without_rewriting_history() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (dir, app) = app()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(sop_server::serve(listener, app.clone()));
+    let wire_get = async |uri: &str| -> Result<(String, Vec<u8>), Box<dyn Error>> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                format!("GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
+        let split = raw
+            .windows(4)
+            .position(|end| end == b"\r\n\r\n")
+            .ok_or("HTTP response headers")?;
+        Ok((
+            String::from_utf8(raw[..split].to_vec())?,
+            raw[split + 4..].to_vec(),
+        ))
+    };
+    let project = format!("/api/projects/{ID}");
+    let first = send(&app, post_json(&format!("{project}/generate"), &json!({}))?).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    let first: Revision = serde_json::from_slice(&first.body)?;
+    let signed = send(
+        &app,
+        post_json(
+            &format!("{project}/revisions/{}/sign", first.number),
+            &json!({"sha256":first.file.sha256,"name":"编制人","role":"drafter"}),
+        )?,
+    )
+    .await?;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.json()?);
+    let signature = signed.json()?;
+    let prior_url = format!("{project}/revisions/{}/file", first.number);
+    let prior = send(&app, get(&prior_url)?).await?;
+    assert_eq!(prior.status, StatusCode::OK);
+
+    let root = dir.path().join("data");
+    let side = Store::open(&root)?;
+    let mut edited = recipe()?;
+    edited.materials[1].qty_page = Quantity::Count { value: 5 };
+    let book = edited_file(&side.project_dir(ID)?, &edited)?;
+    let second = send(
+        &app,
+        post_xlsx(
+            &format!("{project}/revisions?fileName=returned.xlsx"),
+            book.clone(),
+        )?,
+    )
+    .await?;
+    assert_eq!(second.status, StatusCode::OK);
+    let second: Revision = serde_json::from_slice(&second.body)?;
+    assert_ne!(first.file.sha256, second.file.sha256);
+    let exact = format!("{project}/revisions/{}/file", second.number);
+    let alias = format!("{project}/files/{}", second.file.path);
+    for uri in [&exact, &alias] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert_eq!(reply.headers[header::CONTENT_TYPE], XLSX);
+        assert_eq!(reply.body, book);
+    }
+
+    let path = side.project_file(ID, &second.file.path)?;
+    let partial = &book[..book.len() / 2];
+    fs::write(&path, partial)?;
+    let (headers, body) = wire_get(&alias).await?;
+    assert!(headers.starts_with("HTTP/1.1 500"), "{headers}");
+    assert!(
+        serde_json::from_slice::<Value>(&body)?["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("校验"))
+    );
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri} served bad bytes"
+        );
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("校验") && error.contains("原件"), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+        assert!(!reply.headers.contains_key(header::CONTENT_DISPOSITION));
+    }
+    assert_eq!(fs::read(&path)?, partial);
+
+    fs::remove_file(&path)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+        let error = reply.json()?["error"]
+            .as_str()
+            .ok_or("missing error")?
+            .to_owned();
+        assert!(error.contains("原件"), "{error}");
+        assert!(!error.contains(root.to_string_lossy().as_ref()), "{error}");
+        assert!(!error.contains(&second.file.path), "{error}");
+    }
+    assert!(!path.exists());
+    assert_eq!(side.revision(ID, second.number)?, second);
+    let historical = send(&app, get(&prior_url)?).await?;
+    assert_eq!(historical.status, StatusCode::OK);
+    assert_eq!(historical.body, prior.body);
+    let (headers, body) = wire_get(&prior_url).await?;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert_eq!(body, prior.body);
+    let history = send(&app, get(&format!("{project}/review"))?)
+        .await?
+        .json()?;
+    assert!(
+        history["history"]["signatures"]
+            .as_array()
+            .is_some_and(|items| items.contains(&signature))
+    );
+
+    // 只有工程师从备份放回完全相同的文件，才再次接受下载。
+    fs::write(path, &book)?;
+    for uri in [&alias, &exact] {
+        let reply = send(&app, get(uri)?).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, book);
+    }
+    let loose = "revisions/unregistered.xlsx";
+    fs::write(side.project_file(ID, loose)?, partial)?;
+    let unregistered = send(&app, get(&format!("{project}/files/{loose}"))?).await?;
+    assert_eq!(unregistered.status, StatusCode::NOT_FOUND);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn proposal_round_trip() -> TestResult {
     let (_dir, app) = app()?;
     let draft = json!({

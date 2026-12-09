@@ -13,6 +13,8 @@ import type { ReviewState } from "../../model/ReviewState";
 import type { Revision } from "../../model/Revision";
 import type { RevisionGate } from "../../model/RevisionGate";
 import type { Verdict } from "../../model/Verdict";
+import { signOrder } from "./archiveSignatures";
+import { RevisionReceiptDownload } from "./RevisionReceiptDownload";
 
 type Freshness = NonNullable<ReviewState["workbookFreshness"]>[number]["state"];
 const freshnessLabels: Record<Freshness, { label: string; tone: WorkbenchTone }> = {
@@ -71,10 +73,12 @@ function RevisionHistory({ revisions, current, verdicts }: {
 }
 
 export function WorkbookRevision({
-  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, href, useDownloadAttribute, actions,
+  verifiedSignatureCount,
+  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions,
 }: {
+  verifiedSignatureCount: number;
   current: Revision; latest: Revision; revisions: readonly Revision[]; verdicts: ReadonlyMap<number, Verdict>;
-  gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
+  gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; projectId?: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const focusAfterReturn = useRef(false);
@@ -82,6 +86,7 @@ export function WorkbookRevision({
   const verdict = verdicts.get(current.number);
   const snapshot = freshnessLabels[freshness] ?? freshnessLabels.unknown;
   const displayedGate = gate?.gate === "blocked" ? "blocked" : hasDrafts ? "draft" : gate?.gate;
+  const archiveSigned = verifiedSignatureCount === signOrder.length;
   const filename = current.file.path.split(/[/\\]/).pop() || current.file.path;
 
   useLayoutEffect(() => {
@@ -102,6 +107,7 @@ export function WorkbookRevision({
             <div className="flex flex-wrap items-center gap-1.5">
               <code className="text-xs font-semibold">R{current.number}</code>
               <WorkbenchStatus>{isLatest ? "最新修订" : "历史修订 · 只读"}</WorkbenchStatus>
+              {archiveSigned && <WorkbenchStatus tone="success">归档已签齐</WorkbenchStatus>}
             </div>
             <h2 ref={titleRef} tabIndex={-1}
               className="rounded-sm text-base leading-6 font-semibold wrap-anywhere focus:ring-2 focus:ring-ring">
@@ -126,7 +132,8 @@ export function WorkbookRevision({
         <ReviewFact label="生成快照"><WorkbenchStatus tone={snapshot.tone}>{snapshot.label}</WorkbenchStatus></ReviewFact>
         <ReviewFact label="独立复审">{verdict ? <VerdictBadge verdict={verdict} /> : <WorkbenchStatus>未审计</WorkbenchStatus>}</ReviewFact>
         <ReviewFact label="签审门禁">{!isLatest ? <WorkbenchStatus>只读</WorkbenchStatus>
-          : displayedGate ? <GateBadge gate={displayedGate} /> : <WorkbenchStatus>状态未知</WorkbenchStatus>}</ReviewFact>
+          : archiveSigned && displayedGate === "ready" ? <WorkbenchStatus>无待签角色</WorkbenchStatus>
+            : displayedGate ? <GateBadge gate={displayedGate} /> : <WorkbenchStatus>状态未知</WorkbenchStatus>}</ReviewFact>
         <ReviewFact label="文件差异">{current.parent === undefined ? "初始修订" : diff ? `${diff.changes.length} 项` : "无对比记录"}</ReviewFact>
       </dl>
 
@@ -141,6 +148,10 @@ export function WorkbookRevision({
         <ReviewFact label="文件大小"><span className="text-xs">{formatBytes(current.file.size)}</span></ReviewFact>
         <ReviewFact label="SHA-256" className="col-span-full @min-[41rem]/canvas:col-span-1"><code className="block text-[11px] break-all select-all">{current.file.sha256}</code></ReviewFact>
       </dl>
+
+      {projectId && !useDownloadAttribute && <RevisionReceiptDownload
+        key={JSON.stringify([projectId, current.number, current.file.sha256, current.file.size])}
+        projectId={projectId} revision={current.number} sha256={current.file.sha256} size={current.file.size} />}
 
       {(!isLatest || actions) && <>
         <Separator />
