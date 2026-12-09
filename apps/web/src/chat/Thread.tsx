@@ -32,11 +32,13 @@ import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolBatch } from "./ToolBatch";
+import { PanelPreview, panelPreviews } from "./PanelPreview";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
   ws?: Workspace;
   cid?: string;
+  conversationProject?: string;
   state: Replay;
   turns: Turn[];
   /** 编审页当前打开的工序，改动卡片里对应的那行高亮。 */
@@ -570,7 +572,9 @@ export function actorName(actor: Actor) {
 function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const rows = changedPages(turn.writes);
   const cells = rows.reduce((sum, row) => sum + row.cells, 0);
-  const seq = ctx.turns.find((t) => t.id === turn.id)?.seq;
+  const record = ctx.turns.find((t) => t.id === turn.id && t.conversationId === ctx.cid);
+  const previews = record && !turn.reverted ? panelPreviews(ctx.ws, ctx.conversationProject, turn.id, turn.writes) : [];
+  const seq = record?.seq;
   const [confirming, setConfirming] = useState(false);
   const [name, setName] = useState(engineerName);
   const [busy, setBusy] = useState(false);
@@ -596,6 +600,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       <ul className="flex flex-col p-1">
         {rows.map((row) => {
           const op = pageOperation(ctx.ws, row.pageId);
+          const images = previews.filter(({ pageId }) => pageId === row.pageId);
           const current = op.operationId !== undefined && op.operationId === ctx.currentOperation;
           return (
             <li key={row.pageId}>
@@ -607,6 +612,13 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                 <span className="text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
                 <ChevronRight className="size-4 text-muted-foreground" />
               </a>
+              {images.length > 0 && (
+                <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
+                  {images.map((entry) => (
+                    <PanelPreview key={JSON.stringify([entry.projectId, entry.pageId, entry.id, entry.image])} entry={entry} />
+                  ))}
+                </div>
+              )}
             </li>
           );
         })}

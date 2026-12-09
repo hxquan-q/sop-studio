@@ -190,8 +190,11 @@ export function ChatPanel({
 
   const groups = groupByProject(conversations.list, projectNames);
 
+  const currentProject = new URLSearchParams(window.location.search).get("project");
+  const conversationProject = cid && view?.conversation.id === cid && (!currentProject || ws?.projectId === currentProject)
+    ? view.conversation.projectId : undefined;
   const ctx: ThreadContext = {
-    ws, cid, state, turns: view?.turns ?? [], currentOperation, run,
+    ws, cid, state, turns: view?.turns ?? [], currentOperation, run, conversationProject,
     resend: (message) => void send(message, false, "history"),
     editPlan: () => input.current?.focus(),
     stop,
