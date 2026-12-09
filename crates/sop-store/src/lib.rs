@@ -22,7 +22,7 @@ mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
 pub use chat::{ConversationUpdate, DraftCell, NewTask, OperationDraft, TaskChange, Verification};
-pub use create::{IngestRecord, SourceFile};
+pub use create::{IngestRecord, SourceFile, WorkbookImportEvidence};
 pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field_value};
 pub use error::{Result, StoreError};
 pub use folder::{FolderSnapshot, Incoming, OUTPUT_DIR, place_files};

@@ -20,7 +20,10 @@ use sop_model::{
     ReferenceAssessment, ReferenceImportDecision, ReferenceReview, StepImportCode,
     StepImportDiagnostic, StepImportStage,
 };
-use sop_store::{FolderSnapshot, IngestRecord, SourceFile, Stamp, Store, finished_sop_layout};
+use sop_store::{
+    FolderSnapshot, IngestRecord, SourceFile, Stamp, Store, WorkbookImportEvidence,
+    finished_sop_layout,
+};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
@@ -455,7 +458,9 @@ fn run(
         return Err("已手动取消".into());
     }
     stage(ImportPhase::CheckWorkbookSources);
-    let (mut source_assessment, omit_reference) = assess_reference(&form, jobs, job_id)?;
+    let bom_source = read_workbook_evidence(&form.bom)?;
+    let (mut source_assessment, omit_reference) =
+        assess_reference(&form, &bom_source, jobs, job_id)?;
     if is_cancelled() {
         return Err("已手动取消".into());
     }
@@ -532,13 +537,16 @@ fn run(
         return Err("已手动取消".into());
     }
     store
-        .import_into_with_reference(
+        .import_into_with_workbook_evidence(
             &id,
             draft,
             &sources,
             step_index,
             layout_id.as_deref(),
-            source_assessment,
+            WorkbookImportEvidence {
+                bom_source: Some(bom_source),
+                reference_assessment: source_assessment,
+            },
         )
         .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
@@ -547,8 +555,17 @@ fn run(
     Ok(())
 }
 
+fn read_workbook_evidence(input: &Upload) -> Result<ImportWorkbookEvidence, String> {
+    Ok(ImportWorkbookEvidence {
+        path: input.name.clone(),
+        sha256: file_sha256(&input.path).map_err(|_| "无法核对工作簿原件摘要".to_owned())?,
+        declarations: read_workbook_declarations(&input.path).unwrap_or_default(),
+    })
+}
+
 fn assess_reference(
     form: &ImportInputs,
+    bom: &ImportWorkbookEvidence,
     jobs: &Jobs,
     job_id: &str,
 ) -> Result<(Option<ReferenceAssessment>, bool), String> {
@@ -559,18 +576,10 @@ fn assess_reference(
             Ok((None, false))
         };
     };
-    let read = |input: &Upload| -> Result<ImportWorkbookEvidence, String> {
-        Ok(ImportWorkbookEvidence {
-            path: input.name.clone(),
-            sha256: file_sha256(&input.path).map_err(|_| "无法核对工作簿原件摘要".to_owned())?,
-            declarations: read_workbook_declarations(&input.path).unwrap_or_default(),
-        })
-    };
-    let bom = read(&form.bom)?;
-    let reference = read(sop)?;
+    let reference = read_workbook_evidence(sop)?;
     let comparison = bom.declarations.compare_variant(&reference.declarations);
     let assessment = ReferenceAssessment {
-        bom,
+        bom: bom.clone(),
         reference,
         comparison,
         decision: ReferenceImportDecision::NotUsed,
