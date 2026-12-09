@@ -23,7 +23,7 @@ type Read = {
 
 type Block = { snapshot: FolderState; message: string };
 type Recovery = { reading: boolean; absentAt?: FolderState };
-export type ReferencePanelMode = "idle" | "review" | "unavailable";
+export type ReferencePanelMode = "idle" | "checking" | "review" | "unavailable";
 
 function located({ value, sheet, cell }: WorkbookDeclaration) {
   return <>
@@ -78,10 +78,11 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
     void getReferenceReview(projectId, abort.signal).then(
       (result) => {
         if (abort.signal.aborted) return;
-        const review = result?.comparison === "different" && result.decision === "notUsed"
-          && [result.bom.path, result.reference.path].every((path) => snapshot.files.some((file) => file.path === path))
-          ? result : null;
-        setRead({ snapshot, attempt, result: { review } });
+        const matches = result?.comparison === "different" && result.decision === "notUsed"
+          && [result.bom.path, result.reference.path].every((path) => snapshot.files.some((file) => file.path === path));
+        setRead({ snapshot, attempt, result: result && !matches
+          ? { unavailable: "核对记录与当前原件不一致。请核对项目原件，再重新读取核对事项。" }
+          : { review: result } });
       },
       (error: unknown) => {
         if (abort.signal.aborted) return;
@@ -100,7 +101,8 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
   const blocked = snapshot && block?.snapshot === snapshot ? block.message : undefined;
   const unavailable = observed && "unavailable" in observed ? observed.unavailable : undefined;
   const problem = blocked || unavailable || (stale ? "这项核对已失效，请重新扫描原件，等待新的核对事项。" : undefined);
-  const checking = !!recovery?.reading && !!snapshot && (!observed || locked);
+  const rereading = !!recovery?.reading;
+  const checking = !!snapshot && !problem && (!observed || (rereading && locked));
   const noReview = !!snapshot && !checking && !problem && (
     recovery?.absentAt === snapshot || (!!recovery?.reading && !!observed && "review" in observed && !observed.review)
   );
@@ -158,12 +160,15 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
     <>
       {(problem || checking || noReview) && (
         <div className="grid gap-2 border-t px-4 py-3">
-          {checking ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Spinner aria-hidden="true" />正在读取最新的核对事项…
-          </p> : problem ? <p role="alert" className="text-sm text-destructive wrap-anywhere">{problem}</p>
+          {checking ? <div role="status" className="grid gap-1 text-sm text-muted-foreground">
+            <p className="flex items-center gap-2">
+              <Spinner aria-hidden="true" />{rereading ? "正在读取最新的核对事项…" : "正在读取来源核对状态…"}
+            </p>
+            {!rereading && <p>读完后再显示适用的导入操作或人工核对事项。</p>}
+          </div> : problem ? <p role="alert" className="text-sm text-destructive wrap-anywhere">{problem}</p>
             : <p ref={recoveryStatus} tabIndex={-1} role="status"
               className="text-sm text-muted-foreground">当前没有待核对的参考工作簿。</p>}
-          {(problem || checking) && <Button ref={retryButton} type="button" size="sm" variant="outline"
+          {(problem || (checking && rereading)) && <Button ref={retryButton} type="button" size="sm" variant="outline"
             className="justify-self-start aria-disabled:opacity-50" aria-disabled={!active || checking || undefined}
             onClick={reload}><RotateCcw data-icon="inline-start" />重新读取核对事项</Button>}
         </div>
@@ -233,5 +238,5 @@ export function SourceReferenceReview({ projectId, snapshot, locked, approve, re
       )}
     </>
   );
-  return renderPanel(review ? "review" : problem || checking ? "unavailable" : "idle", panel);
+  return renderPanel(review ? "review" : checking ? "checking" : problem ? "unavailable" : "idle", panel);
 }

@@ -32,7 +32,7 @@ function FolderFeedback({ folder, locked, managedFailure }: {
   const state = folder.state;
   const status = state?.import;
   const available = state && !state.missing;
-  const failed = status?.kind === "failed" && !managedFailure;
+  const failed = status?.kind === "failed" && !managedFailure && !folder.error && !state?.truncated;
   if (!folder.error && !folder.actionError && !folder.scanning && !failed &&
     !(available && (state.truncated || status?.kind === "running" ||
         (folder.busy && !folder.intake.pending) || (status?.kind === "imported" && status.changed.length > 0)))) return null;
@@ -103,7 +103,9 @@ export function SourceWorkbench({ folder, project, archived, referenceDecision, 
     return (
       <WorkbenchSection title="受控原件" className="overflow-hidden" bodyClassName="-mx-4 -mb-4"
         meta={mode === "review" ? <WorkbenchStatus tone="warning">待核对原件</WorkbenchStatus>
-          : mode === "unavailable" ? <WorkbenchStatus tone="warning">核对状态未确认</WorkbenchStatus>
+          : mode === "checking" ? <WorkbenchStatus tone="info">核对状态读取中</WorkbenchStatus>
+            : mode === "unavailable" ? <WorkbenchStatus tone="warning">核对状态未确认</WorkbenchStatus>
+              : folder?.error ? <WorkbenchStatus tone="warning">状态未核验</WorkbenchStatus>
             : state ? <FolderStatus state={state} /> : !folder && archived ? <WorkbenchStatus tone="success">已归档</WorkbenchStatus> : undefined}
         actions={available && folder ? (
           <>
