@@ -1,9 +1,8 @@
 import {
-  Brain, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
-  LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
-  type LucideIcon,
+  Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  ArrowUpRight, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -15,12 +14,11 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
+import { Separator } from "@/components/ui/separator";
 import { MessageScrollerItem } from "@/components/ui/message-scroller";
 import { Progress } from "@/components/ui/progress";
-import { Spinner } from "@/components/ui/spinner";
-import {
-  Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
-} from "@/components/ui/trace";
+import { Trace, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
+import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
@@ -29,9 +27,12 @@ import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
-import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
-import { ArtifactCard } from "./ArtifactCard";
-import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
+import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
+import { ArtifactCard, describeArtifact } from "./ArtifactCard";
+import { changedPages, type Block, type Replay, type TurnView } from "./replay";
+import { ToolTrace } from "./ToolTrace";
+import { controlPending, useControlRequest } from "./useControlRequest";
+import { blockAnchorId, turnGroups, userMessageId } from "./turnNavigation";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -39,15 +40,16 @@ export type ThreadContext = {
   cid?: string;
   conversationProject?: string;
   state: Replay;
+  feedAvailable: boolean;
   turns: Turn[];
   currentPage?: string;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
-  resend: (message: UserMessage) => void;
-  editPlan: () => void;
-  /** 停止进行中的一轮；已发出停止、这一轮还没结束时为 `stopping`。 */
-  stop: () => void;
+  canRecover: boolean;
   stopping: boolean;
+  onStop: () => void;
+  restoreRequest: (message: UserMessage) => void;
+  editPlan: () => void;
   onNavigate: (route: Route) => void;
 };
 
@@ -67,31 +69,22 @@ export function Thread({ ctx }: { ctx: ThreadContext }) {
   );
 }
 
-type Group = { kind: "agent"; key: string; blocks: Block[] } | Extract<Part, { kind: "steer" | "compacted" }>;
-
 function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
-  const live = !turn.outcome;
-  const groups: Group[] = [];
-  for (const part of turn.parts) {
-    const last = groups.at(-1);
-    if (part.kind === "steer" || part.kind === "compacted") groups.push(part);
-    else if (last?.kind === "agent") last.blocks.push(part);
-    else groups.push({ kind: "agent", key: part.key, blocks: [part] });
-  }
-  if (groups.at(-1)?.kind !== "agent") groups.push({ kind: "agent", key: `${turn.id}-tail`, blocks: [] });
+  const live = ctx.feedAvailable && ctx.state.running?.id === turn.id && !ctx.state.stalled;
+  const groups = turnGroups(turn);
   const tail = groups.length - 1;
+  const firstAgent = groups.findIndex((group) => group.kind === "agent");
 
   return (
     <>
-      <UserItem id={`${turn.id}-user`} message={turn.message} ws={ctx.ws} />
+      <UserItem id={userMessageId(turn.id)} message={turn.message} ws={ctx.ws} />
       {groups.map((group, i) => {
         if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ws={ctx.ws} />;
         if (group.kind === "compacted") {
           return (
             <MessageScrollerItem key={group.key} messageId={group.key}>
-              <div role="separator"
-                className="flex items-center gap-3 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">
-                上下文已整理
+              <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                <Separator className="min-w-0 flex-1" /><span>上下文已整理</span><Separator className="min-w-0 flex-1" />
               </div>
             </MessageScrollerItem>
           );
@@ -101,18 +94,23 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
           <MessageScrollerItem key={group.key} messageId={group.key}>
             <Message>
               <MessageContent className="gap-3">
-                {group.blocks.map((block, j) => (
-                  <BlockView key={block.key} block={block} ctx={ctx} live={live} last={isTail && j === group.blocks.length - 1}
-                    turn={turn} />
-                ))}
-                {isTail && live && group.blocks.length === 0 && (
-                  <TraceLine status="running">
-                    <TraceIcon><LoaderCircle className="animate-spin" /></TraceIcon>
-                    <TraceTitle>正在处理</TraceTitle>
+                {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-1.5 px-0 text-xs font-normal">
+                  <span className="grid size-6 shrink-0 place-items-center rounded-md border bg-primary-soft text-primary">
+                    <Activity className="size-3.5" aria-hidden="true" />
+                  </span>
+                  <span className="font-semibold text-foreground">Agent</span>
+                  <span className="text-muted-foreground">{modeLabels[turn.mode]}</span>
+                </MessageHeader>}
+                <TurnBlocks blocks={group.blocks} ctx={ctx} live={live} isTail={isTail} turn={turn} />
+                {isTail && live && group.blocks.length === 0 && <Trace>
+                  <TraceLine>
+                    <TraceIcon><LoaderCircle className="text-primary motion-safe:animate-spin" /></TraceIcon>
+                    <TraceTitle>已接收，等待执行</TraceTitle>
                   </TraceLine>
-                )}
-                {isTail && !live && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
-                {isTail && !live && <MessageFooter className="px-0 font-normal">{turnFooter(turn)}</MessageFooter>}
+                </Trace>}
+                {isTail && turn.outcome && turn.writes.length > 0 && <Changes turn={turn} ctx={ctx} />}
+                {isTail && turn.outcome && turn.outcome.kind !== "completed" && <TurnRecovery turn={turn} ctx={ctx} />}
+                {isTail && turn.outcome && <MessageFooter className="flex-wrap px-0 font-normal wrap-anywhere">{turnFooter(turn)}</MessageFooter>}
               </MessageContent>
             </Message>
           </MessageScrollerItem>
@@ -124,17 +122,16 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
 
 function turnFooter(turn: TurnView) {
   const parts = [turn.model.model];
-  if (turn.finishedAt) parts.push(`用时 ${formatDuration(Date.parse(turn.finishedAt) - Date.parse(turn.startedAt))}`);
+  const elapsed = turn.finishedAt && Date.parse(turn.finishedAt) - Date.parse(turn.startedAt);
+  if (typeof elapsed === "number" && elapsed >= 0) parts.push(`用时 ${formatDuration(elapsed)}`);
   const pages = changedPages(turn.writes).length;
   if (pages) parts.push(`改了 ${pages} 页`);
-  if (turn.outcome?.kind === "stopped") parts.push("已停止");
-  if (turn.outcome?.kind === "failed") parts.push("出错");
   return parts.join(" · ");
 }
 
 function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: Workspace }) {
   return (
-    <MessageScrollerItem messageId={id} scrollAnchor>
+    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <Message align="end">
         <MessageContent className="items-end">
           {message.focus && (
@@ -152,12 +149,66 @@ function UserItem({ id, message, ws }: { id: string; message: UserMessage; ws?: 
             </Attachment>
           ))}
           <Bubble variant="muted" align="end">
-            <BubbleContent className="whitespace-pre-wrap">{message.text}</BubbleContent>
+            <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>
         </MessageContent>
       </Message>
     </MessageScrollerItem>
   );
+}
+
+function isProcess(block: Block) {
+  return block.kind === "thought" || block.kind === "permissionDenied" || block.kind === "tools" || block.kind === "job" || block.kind === "agents";
+}
+
+function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
+  blocks: Block[]; ctx: ThreadContext; live: boolean; isTail: boolean; turn: TurnView;
+}) {
+  const groups: { key: string; kind: "process" | "outputs" | "other"; blocks: Block[] }[] = [];
+  for (const block of blocks) {
+    const kind = isProcess(block) ? "process" : block.kind === "artifact" ? "outputs" : "other";
+    const previous = groups.at(-1);
+    if (kind !== "other" && previous?.kind === kind) previous.blocks.push(block);
+    else groups.push({ key: block.key, kind, blocks: [block] });
+  }
+
+  function renderBlock(block: Block) {
+    const last = isTail && blocks.at(-1) === block;
+    const anchor = blockAnchorId(turn.id, block.key);
+    if (block.kind === "ask") return <BlockView key={block.key} block={block} ctx={ctx} live={live} last={last} turn={turn} />;
+    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} live={live} anchor={anchor} />;
+    return (
+      <div key={block.key} id={anchor} tabIndex={-1} className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
+        <BlockView block={block} ctx={ctx} live={live} last={last} turn={turn} />
+      </div>
+    );
+  }
+
+  return groups.map((group) => {
+    if (group.kind === "process") {
+      return (
+        <section key={group.key} aria-label="执行记录" className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-muted/30 px-3 py-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+            <Activity aria-hidden="true" className="size-3.5 shrink-0" />执行记录
+          </div>
+          {group.blocks.map(renderBlock)}
+        </section>
+      );
+    }
+    if (group.kind === "outputs") {
+      if (!ctx.cid || !ctx.ws || ctx.conversationProject !== ctx.ws.projectId) return null;
+      return (
+        <section key={group.key} aria-label="本轮产物" className="flex min-w-0 flex-col gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+            <FileSpreadsheet aria-hidden="true" className="size-3.5" />本轮产物
+          </div>
+          {group.blocks.map(renderBlock)}
+        </section>
+      );
+    }
+    const [block] = group.blocks;
+    return block && renderBlock(block);
+  });
 }
 
 function BlockView({ block, ctx, live, last, turn }: {
@@ -170,30 +221,28 @@ function BlockView({ block, ctx, live, last, turn }: {
   turn?: TurnView;
 }) {
   switch (block.kind) {
-    case "thought": {
-      const secs = thoughtSeconds(block);
-      const thinking = live && secs === undefined;
+    case "thought":
       return (
         <Trace>
-          <TraceCollapsible>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={thinking ? "running" : undefined}>
-                <TraceIcon><Brain /></TraceIcon>
-                <TraceTitle>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</TraceTitle>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent className="text-xs whitespace-pre-wrap">{block.text}</TraceCollapsibleContent>
-          </TraceCollapsible>
+          <TraceLine>
+            <TraceIcon>{live && last && !block.endedAt
+              ? <LoaderCircle className="text-primary motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
+            <TraceTitle>{live && last && !block.endedAt ? "模型处理中" : "模型处理"}</TraceTitle>
+          </TraceLine>
         </Trace>
       );
-    }
+    case "permissionDenied":
+      return <Trace><TraceLine>
+        <TraceIcon><ShieldAlert className="text-warning" /></TraceIcon>
+        <TraceTitle className="whitespace-normal wrap-anywhere">权限请求已被 Studio 拒绝</TraceTitle>
+      </TraceLine></Trace>;
     case "artifact":
       return ctx.cid && ctx.cid === block.conversationId && ctx.conversationProject === ctx.ws?.projectId && ctx.ws
         ? <ArtifactCard artifact={block.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} /> : null;
     case "reply":
       return <Markdown streaming={live && last}>{block.text}</Markdown>;
     case "tools":
-      return <Tools calls={block.calls} live={live} />;
+      return <ToolTrace calls={block.calls} live={live} />;
     case "agents":
       return <Agents ids={block.ids} ctx={ctx} />;
     case "job":
@@ -205,116 +254,8 @@ function BlockView({ block, ctx, live, last, turn }: {
     case "stall":
       return <Stall block={block} ctx={ctx} />;
     case "error":
-      return <ErrorCard block={block} ctx={ctx} turn={turn} />;
+      return turn?.outcome?.kind === "failed" ? null : <ErrorNotice provider={Boolean(block.provider)} ctx={ctx} />;
   }
-}
-
-// 工具
-
-const TOOL_ICONS: Record<string, LucideIcon> = {
-  write_page: PenLine,
-  render: Image,
-  render_status: Image,
-  view_image: Image,
-  dispatch: Users,
-  ask: MessageCircleQuestion,
-  tasks: ListChecks,
-  add_task: ListChecks,
-  start_task: ListChecks,
-  submit_task: ListChecks,
-  cancel_task: ListChecks,
-  propose_plan: ListChecks,
-  bom: FileSpreadsheet,
-  generate: FileText,
-};
-
-type ToolState = "done" | "running" | "blocked" | "failed" | "interrupted";
-
-function toolState(call: ToolCall, live: boolean): ToolState {
-  // 所属的一轮已经停止或出错，工具却没回结果：没做完，不算完成。
-  if (!call.outcome) return live ? "running" : "interrupted";
-  return call.outcome.kind === "ok" ? "done" : call.outcome.kind;
-}
-
-/** 连续的工具调用归成一组；被挡下的单独成行，写明原因。 */
-function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
-  const segments: ({ kind: "run"; calls: ToolCall[] } | { kind: "blocked"; call: ToolCall })[] = [];
-  for (const call of calls) {
-    const last = segments.at(-1);
-    if (call.outcome?.kind === "blocked") segments.push({ kind: "blocked", call });
-    else if (last?.kind === "run") last.calls.push(call);
-    else segments.push({ kind: "run", calls: [call] });
-  }
-  return (
-    <Trace>
-      {segments.map((segment) => {
-        if (segment.kind === "blocked") return <Tool key={segment.call.callId} call={segment.call} live={live} />;
-        const [first] = segment.calls;
-        if (!first) return null;
-        if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
-        const running = segment.calls.findLast((c) => toolState(c, live) === "running");
-        return (
-          <TraceCollapsible key={first.callId}>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={running ? "running" : undefined}>
-                <TraceIcon>{running ? <LoaderCircle className="animate-spin" /> : <Wrench />}</TraceIcon>
-                <TraceTitle>{running?.title ?? `${first.title} 等`}</TraceTitle>
-                <TraceDescription>{`${segment.calls.length} 个工具`}</TraceDescription>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent>
-              <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
-            </TraceCollapsibleContent>
-          </TraceCollapsible>
-        );
-      })}
-    </Trace>
-  );
-}
-
-function Tool({ call, live }: { call: ToolCall; live: boolean }) {
-  const state = toolState(call, live);
-  const C = state === "blocked" ? ShieldAlert : state === "running" ? LoaderCircle : state === "failed" ? OctagonX
-    : state === "interrupted" ? CircleMinus : TOOL_ICONS[call.tool] ?? Wrench;
-  const meta = state === "failed" ? "失败" : state === "interrupted" ? "未完成" : undefined;
-  const reason = call.outcome?.kind === "blocked" ? call.outcome.reason : call.outcome?.kind === "failed" ? call.outcome.message : "";
-  return (
-    <TraceCollapsible data-state-kind={state}>
-      <TraceCollapsibleTrigger>
-        <TraceLine status={state === "running" ? "running" : state === "failed" ? "error" : undefined}
-          className={cn(state === "blocked" && "text-warning")}>
-          <TraceIcon><C className={cn(state === "running" && "animate-spin")} /></TraceIcon>
-          <TraceTitle>{call.title}</TraceTitle>
-          {meta && <TraceDescription>{meta}</TraceDescription>}
-        </TraceLine>
-      </TraceCollapsibleTrigger>
-      {reason && (
-        <p className={cn("mt-1 ml-6 text-xs", state === "blocked" ? "text-warning" : "text-destructive")}>{reason}</p>
-      )}
-      <TraceCollapsibleContent>
-        <dl className="flex flex-col gap-2 text-xs">
-          <div className="flex flex-col gap-1">
-            <dt className="text-muted-foreground">参数</dt>
-            <dd><Pre>{call.input}</Pre></dd>
-          </div>
-          {call.output ? (
-            <div className="flex flex-col gap-1">
-              <dt className="text-muted-foreground">返回</dt>
-              <dd><Pre>{call.output}</Pre></dd>
-            </div>
-          ) : null}
-        </dl>
-      </TraceCollapsibleContent>
-    </TraceCollapsible>
-  );
-}
-
-function Pre({ children }: { children: string }) {
-  return (
-    <pre className="max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] leading-4 whitespace-pre-wrap text-foreground">
-      {children}
-    </pre>
-  );
 }
 
 // 子 Agent
@@ -334,13 +275,13 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
         if (!view) return null;
         const { info, blocks } = view;
         const name = subAgentName(ctx.ws, info);
-        const running = info.state.kind === "running";
+        const running = ctx.feedAvailable && info.state.kind === "running";
         const lastTool = blocks.findLast((b) => b.kind === "tools");
         const sub = info.state.kind === "running"
           ? (lastTool?.kind === "tools" ? lastTool.calls.at(-1)?.title : undefined) ?? "进行中"
           : info.state.kind === "completed"
             ? info.scope.kind === "review" ? "复核完毕" : `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
-            : info.state.kind === "stopped" ? "已停止" : info.state.message;
+            : info.state.kind === "stopped" ? "已停止" : "执行失败";
         const firstPage = info.state.kind === "completed" ? info.state.pages[0] : undefined;
         const operationId = firstPage === undefined ? undefined : pageOperation(ctx.ws, firstPage).operationId;
         const C = info.state.kind === "running" ? LoaderCircle : info.state.kind === "completed" ? CircleCheck
@@ -352,8 +293,8 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
             <div className="flex items-center gap-2 px-3 py-2">
               <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/agent:rotate-90" />
-                <C className={cn("size-4 shrink-0", AGENT_TONES[info.state.kind], running && "animate-spin")} />
-                <span className="shrink-0 font-medium">{name}</span>
+                <C className={cn("size-4 shrink-0", AGENT_TONES[info.state.kind], running && "motion-safe:animate-spin")} />
+                <span className="min-w-0 text-xs font-medium wrap-anywhere">{name}</span>
                 <span className={cn("min-w-0 truncate text-xs text-muted-foreground", info.state.kind === "failed" && "text-destructive")}>
                   {sub}
                 </span>
@@ -389,37 +330,54 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
 
 function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
   const job = ctx.state.jobs[jobId];
-  const [busy, setBusy] = useState(false);
-  const [cancelled, setCancelled] = useState(false);
+  const group = useRef<HTMLDivElement>(null);
+  const cancelFocused = useRef(false);
+  const { phase, request } = useControlRequest(job?.state.kind === "running" ? jobId : undefined);
+  const running = ctx.feedAvailable && job?.state.kind === "running";
+  const pending = controlPending(phase);
+  useLayoutEffect(() => {
+    if (!job || job.state.kind === "running" || !cancelFocused.current) return;
+    cancelFocused.current = false;
+    if (document.activeElement === document.body) group.current?.focus();
+  }, [job?.state.kind]);
+
   if (!job) return null;
-  const percent = job.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
-  const running = job.state.kind === "running" && !cancelled;
-  const canCancel = running && (jobId.startsWith("render-") || jobId.startsWith("import-"));
-  const status = cancelled ? "已取消"
-    : job.state.kind === "completed" ? "完成" : job.state.kind === "cancelled" ? "已取消"
-    : job.state.kind === "failed" ? job.state.message : `${job.done}/${job.total}`;
+  const hasCount = Number.isFinite(job.total) && job.total > 0;
+  const percent = hasCount ? Math.min(100, Math.max(0, (job.done / job.total) * 100)) : undefined;
+  const render = jobId.startsWith("render-");
+  const canCancel = running && (render || jobId.startsWith("import-"));
+  const flag = job.state.kind === "completed" ? <WorkbenchStatus tone="success">已完成</WorkbenchStatus>
+    : job.state.kind === "cancelled" ? <WorkbenchStatus>已取消</WorkbenchStatus>
+    : job.state.kind === "failed" ? <WorkbenchStatus tone="danger">执行失败</WorkbenchStatus>
+    : !running ? <WorkbenchStatus>状态未同步</WorkbenchStatus>
+    : phase === "accepted" ? <WorkbenchStatus tone="info">等待取消</WorkbenchStatus>
+    : phase === "requesting" ? <WorkbenchStatus tone="info">正在请求取消</WorkbenchStatus>
+    : <WorkbenchStatus tone="info">正在执行</WorkbenchStatus>;
   return (
-    <div className="flex items-center gap-3 rounded-lg border bg-card px-3 py-2 text-sm">
-      {running ? <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" />
-        : job.state.kind === "completed" ? <CircleCheck className="size-4 shrink-0 text-success" />
-        : <Image className="size-4 shrink-0 text-muted-foreground" />}
-      <span className="shrink-0 font-medium">{job.title}</span>
-      <Progress value={percent} aria-label={job.title} className="min-w-16 flex-1" />
-      <span className={cn("shrink-0 text-xs text-muted-foreground tabular-nums", job.state.kind === "failed" && "text-destructive")}>
-        {status}
-      </span>
-      {canCancel && (
-        <Button size="icon-xs" variant="ghost" aria-label={`取消${job.title}`} disabled={busy} onClick={async () => {
-          if (busy) return;
-          setBusy(true);
-          try {
-            const ok = await ctx.run(() => jobId.startsWith("render-") ? cancelRender(jobId) : cancelImport(jobId));
-            if (ok) setCancelled(true);
-          } finally {
-            setBusy(false);
-          }
-        }}><Square /></Button>
-      )}
+    <div ref={group} tabIndex={-1} role="group" aria-label={job.title}
+      className="flex min-w-0 flex-col gap-1.5 rounded-md border bg-card px-2.5 py-2 text-sm focus:ring-2 focus:ring-ring">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {running ? <LoaderCircle className="size-4 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
+          : <Image className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
+        <span className="min-w-0 flex-1 text-xs font-medium wrap-anywhere">{job.title}</span>
+        <span role="status">{flag}</span>
+        {canCancel && (
+          <Button size="icon-xs" variant="ghost" aria-label={`取消${job.title}`} aria-disabled={pending || ctx.stopping}
+            onFocus={() => { cancelFocused.current = true; }}
+            onBlur={(event) => { if (event.relatedTarget) cancelFocused.current = false; }}
+            onClick={() => { if (!ctx.stopping) void request(() => render ? cancelRender(jobId) : cancelImport(jobId)); }}>
+            <Square />
+          </Button>
+        )}
+      </div>
+      {running && percent !== undefined && <div className="flex items-center gap-2 pl-6">
+        <Progress value={percent} aria-label={job.title} className="min-w-0 flex-1" />
+        <span className="text-xs text-muted-foreground tabular-nums">{job.done} / {job.total}</span>
+      </div>}
+      {phase === "rejected" && <p className="pl-6 text-xs text-destructive wrap-anywhere" role="alert">未收到取消请求确认。请核对作业状态后再试。</p>}
+      {job.state.kind === "failed" && <p className="pl-6 text-xs text-destructive wrap-anywhere">
+        {render ? "未确认出图结果。请先核对工序页，再决定是否重试。" : "无法确认作业结果。请先核对资料。"}
+      </p>}
     </div>
   );
 }
@@ -434,11 +392,13 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   if (!ask) return null;
   const answer = ask.answer;
   const done = answer !== undefined;
+  const canAnswer = ctx.feedAvailable && !ctx.stopping && ctx.state.running !== undefined && ask.turnId === ctx.state.running.id;
+  const waiting = !done && canAnswer;
   const chosen = answer?.kind === "choice" ? answer.index : done ? undefined : picked;
 
   const reply = async (choice: AnswerChoice) => {
     const cid = ctx.cid;
-    if (!cid || busy) return;
+    if (!cid || busy || !waiting) return;
     setBusy(true);
     try {
       await ctx.run(() => answerQuestion(cid, questionId, choice));
@@ -452,19 +412,20 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   };
 
   return (
-    <div role="group" aria-label={ask.prompt}
-      className={cn("flex flex-col gap-3 rounded-lg border p-3 text-sm",
-        done ? "bg-card" : "border-warning/30 bg-warning-soft")}>
-      <p className="flex items-start gap-2 font-medium">
-        <MessageCircleQuestion className={cn("mt-0.5 size-4 shrink-0", done ? "text-muted-foreground" : "text-warning")} />
-        {ask.prompt}
-      </p>
+    <div role="group" aria-label={ask.prompt} id={`ask-${questionId}`} tabIndex={-1}
+      className={cn("flex min-w-0 flex-col gap-3 rounded-lg border p-3 text-sm focus:ring-2 focus:ring-ring",
+        waiting ? "border-warning/30 bg-warning-soft" : "bg-card")}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <MessageCircleQuestion className={cn("size-4 shrink-0", waiting ? "text-warning" : "text-muted-foreground")} aria-hidden="true" />
+        <WorkbenchStatus tone={waiting ? "warning" : "neutral"}>{waiting ? "等你回答" : done ? "已记录答复" : ctx.feedAvailable ? "提问已结束" : "状态未同步"}</WorkbenchStatus>
+      </div>
+      <p className="font-medium wrap-anywhere">{ask.prompt}</p>
       <div className="flex flex-col gap-1.5">
         {ask.options.map((option, i) => (
-          <button type="button" key={i} aria-pressed={chosen === i} disabled={done || busy}
+          <button type="button" key={i} aria-pressed={chosen === i} disabled={!waiting || busy}
             onClick={() => { setPicked(i); setOther(""); }}
             className="flex flex-col items-start gap-0.5 rounded-md border bg-background px-3 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
-            <span className="font-medium">{option.label}</span>
+            <span className="font-medium wrap-anywhere">{option.label}</span>
             {option.sources.length > 0 && (
               <span className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
                 {option.sources.map((s, j) => (
@@ -476,7 +437,7 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
         ))}
         {answer?.kind === "other"
           ? <p className="text-muted-foreground">{`你的答复：${answer.text}`}</p>
-          : !done && (
+          : waiting && (
             <Input placeholder="其他…" aria-label="其他答案" value={other} disabled={busy} className="bg-background"
               onChange={(e) => { setOther(e.target.value); setPicked(undefined); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submit(); }} />
@@ -484,8 +445,8 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
       </div>
       {done ? (
         answer.kind === "skipped" && <p className="text-muted-foreground">已跳过</p>
-      ) : (
-        <div className="flex gap-2">
+      ) : waiting && (
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={busy || (picked === undefined && !other.trim())} onClick={submit}>回答</Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void reply({ kind: "skipped" })}>先跳过</Button>
         </div>
@@ -502,13 +463,16 @@ function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: Th
   const open = !block.approved && !block.superseded;
   return (
     <div className="flex flex-col gap-3 rounded-lg border bg-card p-3 text-sm">
-      <p className="flex items-center gap-2 font-medium"><ListChecks className="size-4 text-muted-foreground" />计划</p>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <p className="flex items-center gap-2 font-medium"><ListChecks className="size-4 text-muted-foreground" aria-hidden="true" />执行计划</p>
+        <WorkbenchStatus tone={open ? "warning" : "neutral"}>{open ? "待工程师批准" : block.approved ? "已批准" : "已被替换"}</WorkbenchStatus>
+      </div>
       <ol className="flex list-decimal flex-col gap-1 pl-6 marker:text-muted-foreground">
-        {titles.map((title, i) => <li key={i}>{title}</li>)}
+        {titles.map((title, i) => <li key={i} className="wrap-anywhere">{title}</li>)}
       </ol>
       {open ? (
         <div className="flex gap-2">
-          <Button size="sm" disabled={busy || Boolean(ctx.state.running)} onClick={async () => {
+          <Button size="sm" disabled={busy || !ctx.feedAvailable || Boolean(ctx.state.running)} onClick={async () => {
             const cid = ctx.cid;
             if (!cid || busy) return;
             setBusy(true);
@@ -520,9 +484,7 @@ function Plan({ block, ctx }: { block: Extract<Block, { kind: "plan" }>; ctx: Th
           }}>开始执行</Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={ctx.editPlan}>修改计划</Button>
         </div>
-      ) : (
-        <p className="text-xs text-muted-foreground">{block.approved ? "已确认，开始执行" : "已有新计划"}</p>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -541,33 +503,66 @@ function Stall({ block, ctx }: { block: Extract<Block, { kind: "stall" }>; ctx: 
       <p className="min-w-0 flex-1">{block.open ? text : `${text}已处理。`}</p>
       {block.open && cid && (
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
-          <Button size="sm" variant="ghost" disabled={ctx.stopping} onClick={ctx.stop}>
-            {ctx.stopping && <Spinner />}{ctx.stopping ? "正在停止" : "停止"}
-          </Button>
+          <Button size="sm" variant="outline" disabled={!ctx.feedAvailable || ctx.stopping}
+            onClick={() => void ctx.run(() => resumeTurn(cid))}>继续</Button>
+          <Button size="sm" variant="ghost" aria-disabled={!ctx.feedAvailable || ctx.stopping}
+            onClick={() => { if (ctx.feedAvailable && !ctx.stopping) ctx.onStop(); }}>停止</Button>
         </div>
       )}
     </div>
   );
 }
 
-function ErrorCard({ block, ctx, turn }: { block: Extract<Block, { kind: "error" }>; ctx: ThreadContext; turn?: TurnView }) {
+function ErrorNotice({ provider, ctx }: { provider: boolean; ctx: ThreadContext }) {
   return (
-    <div role="alert" className="flex flex-wrap items-start gap-2 rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-sm">
-      <Unplug className="mt-0.5 size-4 shrink-0 text-destructive" />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p className="font-medium text-destructive">{block.provider ? `${block.provider} 出错` : "出错了"}</p>
-        <code className="font-mono text-xs break-all text-foreground">{block.message}</code>
-      </div>
-      <div className="flex gap-2">
-        {turn && !ctx.state.running && (
-          <Button size="sm" variant="outline" className="bg-background" onClick={() => ctx.resend(turn.message)}>
-            <RotateCcw />重试
-          </Button>
-        )}
-        <Button size="sm" variant="ghost" onClick={() => ctx.onNavigate({ page: "settings" })}>去设置</Button>
-      </div>
+    <div role="alert" className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/20 bg-destructive-soft px-3 py-2 text-sm">
+      <p className="flex min-w-0 items-center gap-1.5 font-medium text-destructive">
+        <Unplug className="size-4 shrink-0" aria-hidden="true" />
+        {provider ? "模型服务报告错误" : "运行报告错误"}
+      </p>
+      {provider && <Button size="sm" variant="outline" onClick={() => ctx.onNavigate({ page: "settings" })}>检查模型设置</Button>}
     </div>
+  );
+}
+
+function TurnRecovery({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
+  const failed = turn.outcome?.kind === "failed";
+  const providerFailed = failed && turn.parts.some((block) => block.kind === "error" && Boolean(block.provider));
+  const { ws } = ctx;
+  const verified = ws && ctx.cid && ctx.conversationProject === ws.projectId
+    ? turn.parts.flatMap((block) => {
+      if (block.kind !== "artifact" || block.conversationId !== ctx.cid
+        || (block.artifact.kind === "panel" && block.artifact.write.turnId !== turn.id)) return [];
+      const item = describeArtifact(block.artifact, ws);
+      return item?.target ? [{ title: item.title, route: item.target }] : [];
+    }).at(-1)
+    : undefined;
+  return (
+    <section aria-label="本轮结果与恢复" className={cn("grid min-w-0 gap-2 rounded-lg border px-3 py-2.5",
+      failed ? "border-destructive/25 bg-destructive-soft/35" : "bg-muted/35")}>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {failed ? <OctagonX className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+          : <CircleMinus className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
+        <h3 className={cn("min-w-0 text-sm font-semibold", failed && "text-destructive")}>{failed ? "本轮失败" : "本轮已停止"}</h3>
+      </div>
+      {(failed || verified) && <p className="text-xs text-muted-foreground wrap-anywhere">
+        {verified ? "本轮已产生的可核验产物仍可查看。"
+          : providerFailed ? "请检查模型服务设置后再决定是否重新提交。" : "未完成的操作不会自动重试。"}
+      </p>}
+      {(verified || ctx.canRecover || providerFailed) && <div className="flex flex-wrap items-center gap-1.5">
+        {verified && <Button size="sm" variant="outline" aria-label={`查看本轮产物：${verified.title}`}
+          onClick={() => ctx.onNavigate(verified.route)}>
+          查看本轮产物<ArrowUpRight data-icon="inline-end" />
+        </Button>}
+        {ctx.canRecover && turn.message.text.trim() && <Button size="sm" variant={verified ? "ghost" : "outline"}
+          onClick={() => ctx.restoreRequest(turn.message)}>
+          <PenLine data-icon="inline-start" />编辑原请求
+        </Button>}
+        {providerFailed && <Button size="sm" variant="ghost" onClick={() => ctx.onNavigate({ page: "settings" })}>
+          检查模型设置
+        </Button>}
+      </div>}
+    </section>
   );
 }
 

@@ -1,7 +1,7 @@
-import { FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { ArrowDown, FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Kbd } from "@/components/ui/kbd";
 import {
@@ -11,7 +11,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../lib/api";
 import { createConversation, deleteConversation, listConversations, sendMessage, stopTurn, updateConversation } from "../lib/chat";
-import type { Route } from "../lib/route";
+import { selectedProjectId, type Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { Conversation } from "../model/Conversation";
 import type { FolderState } from "../model/FolderState";
@@ -24,6 +24,10 @@ import { adoptDraft, readDraft, saveDraft } from "./drafts";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
+import { controlPending, useControlRequest } from "./useControlRequest";
+import { waitingQuestion } from "./replay";
+import { TranscriptNavigator, type TranscriptJump } from "./TranscriptNavigator";
+import { questionDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import { useConversation } from "./useConversation";
 import { defaultModel, usableModels, type SettingsState } from "./useChatSettings";
@@ -45,15 +49,16 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
-  const { view, state, error, missing, reload } = useConversation(cid);
+  const { view, state, error, transport, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
-  // 发出停止的那一轮；它真正结束（事件流里不再进行中）前一直算正在停止。
-  const [stopped, setStopped] = useState<string>();
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
+  const jump = useRef<TranscriptJump | null>(null);
+  const restore = useRef<((text: string) => boolean) | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState("");
   const creating = useRef<Promise<string> | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
@@ -89,12 +94,13 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const usable = usableModels(ready).length > 0;
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
+    const at = sessionRef.current;
     setActionError("");
     try {
       await action();
       return true;
     } catch (e) {
-      setActionError(errorText(e));
+      if (sessionRef.current === at) setActionError(errorText(e));
       return false;
     }
   }, []);
@@ -106,6 +112,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     setCid(id);
     setDraft(readDraft(id).text);
     setActionError("");
+    setRecoveryNotice("");
   }, []);
 
   const newChat = useCallback(() => open(undefined), [open]);
@@ -147,33 +154,25 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         return c.id;
       },
       (e: unknown) => {
-        creating.current = undefined;
+        if (sessionRef.current === at) creating.current = undefined;
         throw e;
       },
     );
     return creating.current;
   }
 
-  /** `typed` 为输入框里发出的消息；重发旧消息时输入框里的内容没发出，留着。 */
-  function send(message: UserMessage, interrupt: boolean, typed: boolean) {
+  function send(message: UserMessage, interrupt: boolean) {
+    let sent = false;
     return run(async () => {
+      if (!stillActive()) return;
       if (!model) throw new Error("先在设置里添加模型服务");
       const id = await ensure();
+      if (!stillActive()) return;
       await sendMessage(id, message, mode, model, interrupt);
       // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
-      if (typed) saveDraft(id, { text: "", mentions: [], attachments: [] });
-    });
-  }
-
-  const running = state.running?.id;
-  const stopping = running !== undefined && stopped === running;
-
-  function stop() {
-    if (!cid || running === undefined || stopping) return;
-    setStopped(running);
-    void run(() => stopTurn(cid)).then((ok) => {
-      if (!ok) setStopped(undefined);
-    });
+      saveDraft(id, { text: "", mentions: [], attachments: [] });
+      sent = true;
+    }).then((ok) => ok && sent);
   }
 
   function changeMode(next: ChatMode) {
@@ -189,12 +188,26 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  const feedAvailable = !error && transport === "connected";
+  const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
+  const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
+  const stop = useControlRequest(cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined);
+  const stopping = controlPending(stop.phase);
+  const questionId = feedAvailable && !stopping ? waitingQuestion(state) : undefined;
+  const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
+    && owner === ws?.projectId && (!ws || ws.project.id === owner));
+  const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
   const ctx: ThreadContext = {
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
-    resend: (message) => void send(message, false, false),
-    editPlan: () => input.current?.focus(),
-    stop,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, feedAvailable, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    canRecover,
     stopping,
+    onStop,
+    restoreRequest: (message) => {
+      if (!canRecover || !message.text.trim()) return;
+      const ready = restore.current?.(message.text);
+      setRecoveryNotice(ready ? "已将原文填入输入框。不会自动发送，也不带原来的附件或引用。" : "输入框有未发送的草稿或附件。保留现有内容，请先处理后再取回原文。");
+    },
+    editPlan: () => input.current?.focus(),
   };
 
   const alert = (
@@ -204,6 +217,40 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <FolderOpen className="size-4 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">{`这段对话属于项目「${projectNames.get(owner) ?? owner}」`}</span>
           {onOpenProject && <Button size="sm" variant="outline" onClick={() => onOpenProject(owner)}>打开</Button>}
+        </div>
+      )}
+      {error && state.items.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-2">
+          <p role="alert" className="text-xs text-destructive wrap-anywhere">{error}</p>
+          <Button size="xs" variant="outline" onClick={reload}>重新连接</Button>
+        </div>
+      )}
+      {questionId && (
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
+          <span className="font-medium text-warning">本轮等待你的答复</span>
+          <Button size="xs" variant="outline" onClick={() => {
+            const target = questionDestination(state, questionId);
+            if (target && jump.current?.(target)) return;
+            const card = document.getElementById(`ask-${questionId}`);
+            card?.scrollIntoView?.({ block: "nearest" });
+            card?.focus({ preventScroll: true });
+          }}>定位提问</Button>
+        </div>
+      )}
+      {state.running && stop.phase !== "idle" && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs">
+          {stop.phase === "rejected" ? <>
+            <p role="alert" className="text-destructive">未收到停止请求确认。请核对本轮状态。</p>
+            <Button size="xs" variant="outline" onClick={onStop} disabled={!feedAvailable}>再尝试停止</Button>
+          </> : <p role="status" className="text-muted-foreground">
+            {stop.phase === "requesting" ? "正在请求停止本轮" : "停止请求已受理，等待本轮结束"}
+          </p>}
+        </div>
+      )}
+      {recoveryNotice && (
+        <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs">
+          <p role="status" className="min-w-0 text-muted-foreground wrap-anywhere">{recoveryNotice}</p>
+          <Button size="icon-xs" variant="ghost" aria-label="关闭恢复提示" onClick={() => setRecoveryNotice("")}><X /></Button>
         </div>
       )}
       {actionError && (
@@ -225,7 +272,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     body = <Notice icon={<Unplug />} title="对话没有启用" />;
   } else if (settings.status === "error") {
     body = <Notice icon={<Unplug />} title="读不到对话设置" description={settings.error} />;
-  } else if (error) {
+  } else if (error && !state.items.length) {
     body = (
       <Notice icon={<Unplug />} title="读不到这段对话" description={error}>
         <div className="flex gap-2">
@@ -243,7 +290,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   } else if (!state.items.length) {
     body = (
       <Centered>
-        <ChatStarters workspace={owner && owner !== ws?.projectId ? undefined : ws} folder={folder} focus={focus} draft={draft}
+        <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} draft={draft}
           onNavigate={onNavigate} onPickWorkbook={() => pick.current?.()} onFill={(prompt) => {
             setDraft((previous) => previous || prompt);
             input.current?.focus();
@@ -252,28 +299,37 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     );
   } else {
     body = (
-      <MessageScrollerProvider autoScroll>
-        <MessageScroller className="min-h-0 flex-1">
+      <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport aria-label="对话记录">
             <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-3 pt-4 pb-7 @min-[28rem]/agent:px-4">
               <Thread ctx={ctx} />
             </MessageScrollerContent>
           </MessageScrollerViewport>
-          <MessageScrollerButton aria-label="滚到最新" />
+          <MessageScrollerButton aria-label="滚到最新" size="sm" variant="outline" behavior="instant" className="rounded-full shadow-sm">
+            <ArrowDown data-icon="inline-start" />回到最新
+          </MessageScrollerButton>
         </MessageScroller>
-      </MessageScrollerProvider>
     );
   }
 
   return (
     <section aria-label="对话" className="@container/agent flex h-full w-full min-w-0 flex-col bg-background">
+      <MessageScrollerProvider key={cid} autoScroll>
       <header className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
         <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
           {cid ? view?.conversation.title ?? "Agent" : "Agent"}
         </h2>
-        {state.running && <Badge variant="outline" className="bg-primary-soft text-primary">运行中</Badge>}
+        <div role="status" className="min-w-0 shrink-0 empty:hidden">
+          {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
+            : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
+            : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
+            : questionId ? <WorkbenchStatus tone="warning">等你回答</WorkbenchStatus>
+            : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
+            : state.running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+        </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} />}
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
@@ -292,16 +348,17 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         </div>
       </header>
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
+      </MessageScrollerProvider>
       {enabled && (
         <div className="shrink-0 border-t bg-card px-3 py-2.5 @min-[28rem]/agent:px-4">
           <div className="mx-auto w-full max-w-3xl">
-          <Composer key={session} draftKey={cid} ws={ws} projectId={owner ? (owner === ws?.projectId ? owner : undefined) : ws?.projectId}
+          <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
+            attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={Boolean(state.running)} stopping={stopping} disabled={!usable} value={draft} onValue={setDraft}
-            inputRef={input} pickRef={pick} ledger={<Ledger tasks={state.tasks} cid={cid} run={run} onNavigate={onNavigate} />}
-            alert={alert} onNavigate={onNavigate}
-            ensureConversation={ensure} onSend={(message, interrupt) => send(message, interrupt, true)} onStop={stop}
-            run={run} />
+            running={feedAvailable && Boolean(state.running)} disabled={!usable || !feedAvailable || Boolean(cid && !view)} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            stopPhase={stop.phase} restoreRef={restore}
+            ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
+            ensureConversation={ensure} onSend={send} onStop={onStop} />
           </div>
         </div>
       )}

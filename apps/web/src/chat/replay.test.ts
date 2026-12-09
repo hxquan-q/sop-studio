@@ -4,7 +4,7 @@ import type { ChatEvent } from "../model/ChatEvent";
 import type { EventBody } from "../model/EventBody";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { PageWrite } from "../model/PageWrite";
-import { changedPages, replay, thoughtSeconds } from "./replay";
+import { changedPages, replay, waitingQuestion } from "./replay";
 
 const model = { providerId: "p1", model: "qwen3" };
 const agent: Actor = { kind: "agent", model };
@@ -47,7 +47,7 @@ function task(id: string, state: LedgerTask["state"]): LedgerTask {
   return { id, conversationId: "c1", title: id, doneWhen: "", step: "draft", dependsOn: [], state, rework: 0, operationIds: [] };
 }
 
-it("连续的回复片段拼成一段，思考记下用时", () => {
+it("连续回复拼接，旧 thought 事件只保留阶段，不保留私有正文", () => {
   const r = replay(events(
     started,
     [agent, { kind: "thought", text: "先看" }],
@@ -58,8 +58,9 @@ it("连续的回复片段拼成一段，思考记下用时", () => {
   const turn = r.items[0]?.kind === "turn" ? r.items[0].turn : undefined;
   expect(turn?.parts.map((p) => p.kind)).toEqual(["thought", "reply"]);
   const [thought, reply] = turn?.parts ?? [];
-  expect(thought?.kind === "thought" && thought.text).toBe("先看一下");
-  expect(thought?.kind === "thought" && thoughtSeconds(thought)).toBe(4);
+  expect(thought?.kind === "thought" && thought.endedAt).toBe("2026-12-04T08:00:06.000Z");
+  expect(JSON.stringify(turn)).not.toContain("先看");
+  expect(JSON.stringify(turn)).not.toContain("一下");
   expect(reply?.kind === "reply" && reply.text).toBe("改成 2 件");
   expect(r.running?.id).toBe("t1");
 });
@@ -142,4 +143,50 @@ it("重复送到的事件只算一次", () => {
   const turn = r.items[0]?.kind === "turn" ? r.items[0].turn : undefined;
   expect(turn?.parts).toEqual([{ kind: "reply", key: "2", text: "好" }]);
   expect(r.seq).toBe(2);
+});
+
+
+it("工具 ID 按 Agent 分开；终态不可被重复通知覆盖，也不保存原始参数/输出", () => {
+  const sub: Actor = { kind: "subAgent", agentId: "s1" };
+  const r = replay(events(
+    started,
+    [studio, { kind: "subAgent", agent: { id: "s1", taskId: "k", turnId: "t1", scope: { kind: "draft", operationIds: [] },
+      brief: "配图", state: { kind: "running" } } }],
+    [agent, { kind: "toolCall", callId: "same", tool: "bom", title: "读取 BOM", input: "private payload" }],
+    [sub, { kind: "toolCall", callId: "same", tool: "render", title: "启动出图", input: "{}" }],
+    [agent, { kind: "toolResult", callId: "same", outcome: { kind: "ok" }, output: "private result", pages: ["A05"] }],
+    [agent, { kind: "toolResult", callId: "same", outcome: { kind: "failed", message: "重复" }, output: "", pages: [] }],
+    [studio, { kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0 }],
+  ));
+  const item = r.items.find((item) => item.kind === "turn");
+  const main = item?.turn.parts.find((part) => part.kind === "tools");
+  const child = r.agents.s1?.blocks.find((part) => part.kind === "tools");
+  expect(main?.calls[0]?.outcome?.kind).toBe("ok");
+  expect(main?.calls[0]?.pages).toEqual(["A05"]);
+  expect(child?.calls[0]?.outcome).toBeUndefined();
+  expect(JSON.stringify(r)).not.toContain("private");
+  expect(r.running).toBeUndefined();
+});
+
+it("仅将当前轮次未回答的提问暴露为待答入口", () => {
+  const ask: EventBody = { kind: "ask", questionId: "q1", prompt: "用几件？", options: [], findings: [] };
+  const base = [started, [agent, ask]] satisfies [Actor, EventBody, string?][];
+  expect(waitingQuestion(replay(events(...base)))).toBe("q1");
+  expect(waitingQuestion(replay(events(...base, [studio, {
+    kind: "turnFinished", outcome: { kind: "stopped" }, pages: [], cells: 0,
+  }])))).toBeUndefined();
+});
+
+
+it("新 activity 只承认已定义的公开阶段，不把未知新事件显示成正在工作", () => {
+  const activity = (stage: string) => ({ kind: "activity", stage }) as unknown as EventBody;
+  const r = replay(events(
+    started,
+    [agent, activity("not-a-public-stage")],
+    [agent, activity("modelWorking")],
+    [agent, activity("modelWorking")],
+    [studio, activity("toolPermissionDenied")],
+  ));
+  const item = r.items[0];
+  expect(item?.kind === "turn" && item.turn.parts.map(({ kind }) => kind)).toEqual(["thought", "permissionDenied"]);
 });

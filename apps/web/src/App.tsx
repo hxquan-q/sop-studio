@@ -9,7 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, routeHref, type Route } from "./lib/route";
+import { navigate, routeHref, type Route, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -305,10 +305,6 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
 async function loadCatalog(signal: AbortSignal) {
   const [projects, library] = await Promise.all([listProjects(signal), getLibrary(signal)]);
   return { projects, library };
-}
-
-function selectedProjectId() {
-  return new URLSearchParams(window.location.search).get("project");
 }
 
 function Live() {

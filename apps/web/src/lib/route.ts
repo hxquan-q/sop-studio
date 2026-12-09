@@ -9,6 +9,10 @@ export type Route =
   | { page: "settings" }
   | { page: "layout"; draftId: string };
 
+export function selectedProjectId() {
+  return new URLSearchParams(window.location.search).get("project");
+}
+
 export function parseRoute(hash: string): Route {
   const [path, query] = hash.replace(/^#\/?/, "").split("?");
   let segments: string[];
