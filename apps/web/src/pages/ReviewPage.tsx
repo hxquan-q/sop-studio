@@ -53,7 +53,7 @@ export function ReviewPage({
         <>
           <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
-            href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions} />
+            projectId={projectId} href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions} />
           <ReviewDetails revision={current} diff={diff} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
             signatures={history.signatures.filter((item) => item.revision === number)}
             confirmations={history.confirmations.filter((item) => item.revision === number)}

@@ -512,6 +512,48 @@ impl Store {
         Ok(rev)
     }
 
+    /// 只从通过归档摘要验证的修订和它自己的 XLSX 读取凭证。
+    pub fn revision_receipt(&self, id: &str, number: u32) -> Result<sop_model::RevisionReceipt> {
+        use sop_model::{ReceiptPicture, ReceiptSourceBinding, ReceiptWorkbook, RevisionReceipt};
+
+        self.project(id)?;
+        let (revision, bytes) = self.revision_bytes(id, number)?;
+        let workbook = sop_audit::Workbook::open_for_receipt(&bytes)
+            .and_then(|book| {
+                let sheet_names = book.sheet_names().into_iter().map(str::to_owned).collect();
+                let mut image_hashes = BTreeMap::new();
+                let embedded_pictures = book
+                    .receipt_pictures()?
+                    .into_iter()
+                    .map(|picture| ReceiptPicture {
+                        sheet_name: picture.sheet.into(),
+                        drawing_name: picture.name,
+                        sha256: image_hashes
+                            .entry(picture.media_part)
+                            .or_insert_with(|| sha256_hex(picture.bytes))
+                            .clone(),
+                        from_cell: picture.from_cell,
+                        to_cell: picture.to_cell,
+                    })
+                    .collect();
+                Ok(ReceiptWorkbook::Observed {
+                    sheet_names,
+                    embedded_pictures,
+                })
+            })
+            .unwrap_or(ReceiptWorkbook::NotInspected);
+        Ok(RevisionReceipt {
+            schema_version: 1,
+            project_id: id.into(),
+            revision: revision.number,
+            xlsx_sha256: revision.file.sha256,
+            size: u32::try_from(bytes.len()).map_err(|_| StoreError::RevisionMismatch(number))?,
+            created_at: revision.created_at,
+            workbook,
+            source_binding: ReceiptSourceBinding::NotRecorded,
+        })
+    }
+
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
     /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {

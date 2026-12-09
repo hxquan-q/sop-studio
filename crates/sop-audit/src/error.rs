@@ -5,6 +5,8 @@ use thiserror::Error;
 /// sop-audit 的统一错误。
 #[derive(Debug, Error)]
 pub enum AuditError {
+    #[error("超出修订凭证的工作簿读取范围")]
+    ReceiptLimit,
     #[error("读取 XLSX 压缩包失败：{0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("XML 内容无法解析：{0}")]
