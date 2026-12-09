@@ -240,6 +240,70 @@ impl Studio {
         Ok(())
     }
 
+    async fn public_render_refusal(
+        &self,
+        order: Value,
+        agent_hint: &str,
+        expected: Value,
+    ) -> Result {
+        use futures_util::StreamExt;
+
+        let store = Store::open(self.dir.path().join("studio"))?;
+        let last = store
+            .events(&self.conversation, 0)?
+            .last()
+            .map_or(0, |event| event.seq);
+        let page = order["pageId"].as_str().ok_or("目标工序页")?;
+        let drafts = format!("pages/{page}/drafts");
+        let before = self.api(&drafts, None).await?;
+        self.assert_render_blocked(order, agent_hint).await?;
+        assert_eq!(self.api(&drafts, None).await?, before);
+        let reply = self
+            .app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/conversations/{}/events?after={last}",
+                    self.conversation
+                ))
+                .header(header::HOST, "127.0.0.1")
+                .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut stream = reply.into_body().into_data_stream();
+        let event = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut render_call = None;
+            while let Some(frame) = stream.next().await {
+                let frame = frame?;
+                for line in std::str::from_utf8(&frame)?
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                {
+                    let event: Value = serde_json::from_str(line)?;
+                    let body = &event["body"];
+                    if body["kind"] == "toolCall" && body["tool"] == "render" {
+                        render_call = body["callId"].as_str().map(str::to_owned);
+                    }
+                    if body["kind"] == "toolResult"
+                        && render_call
+                            .as_deref()
+                            .is_some_and(|id| body["callId"] == id)
+                    {
+                        return Result::Ok(event);
+                    }
+                }
+            }
+            Err("公开事件流没有出图拒绝回执".into())
+        })
+        .await??;
+        assert_eq!(event["body"]["outcome"], expected, "{event}");
+        assert_eq!(event["body"]["output"], "");
+        assert_eq!(event["body"]["pages"], json!([]));
+        assert!(event["body"].get("renderJobId").is_none());
+        Ok(())
+    }
+
     async fn post_answer(&self, question: &str, answer: AnswerChoice) -> Result<Response> {
         let response = self
             .app
@@ -565,11 +629,14 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     studio.recipe_at(OTHER, 1).await?;
     let targets = json!({"pageId":TARGET,"materialSeq":1});
     let ask = json!({"cadSelection":targets});
+    let needs_choice = json!({"kind":"blocked","code":"cadSelectionRequired",
+            "reason":"出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。"});
     studio
-        .assert_render_blocked(order("02/004", "top"), "cadSelection")
+        .public_render_refusal(order("02/004", "top"), "cadSelection", needs_choice.clone())
         .await?;
+    let generic = json!({"kind":"blocked","reason":"工具未获准或缺少所需条件，请核对工序状态"});
     studio
-        .assert_render_blocked(order("2", "top"), "不在本工序")
+        .public_render_refusal(order("2", "top"), "不在本工序", generic)
         .await?;
     studio
         .assert_render_blocked(order_for(&["2/4", "2/5"], "top"), "实例组合未确定")
@@ -775,7 +842,7 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     }
 
     studio
-        .assert_render_blocked(order("2/4", "top"), "cadSelection")
+        .public_render_refusal(order("2/4", "top"), "cadSelection", needs_choice)
         .await?;
     let queued = studio.tool("render", order("2/5", "top")).await?;
     assert_eq!(

@@ -485,6 +485,7 @@ fn chat_events_round_trip() -> TestResult {
                 call_id: "k1".into(),
                 outcome: ToolOutcome::Blocked {
                     reason: "问答模式只读".into(),
+                    code: None,
                 },
                 output: String::new(),
                 workbook: None,

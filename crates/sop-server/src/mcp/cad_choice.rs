@@ -254,6 +254,12 @@ impl RenderSelectionProof {
     }
 }
 
+/// 只专门分类可由现有结构化问答解决的单焦点阻塞。
+pub(crate) enum RenderCheck {
+    Ready(RenderSelectionProof),
+    NeedsConfirmation { material_seq: u32 },
+}
+
 pub(crate) fn check_render(
     store: &Store,
     cid: &str,
@@ -262,17 +268,17 @@ pub(crate) fn check_render(
     step_sha256: &str,
     focus: &[sop_render::FocusTarget],
     hidden: &[String],
-) -> Result<RenderSelectionProof> {
+) -> Result<RenderCheck> {
     if store.conversation(cid)?.project_id.as_deref() != Some(project_id) {
         return Err(StoreError::Conflict(
             "对话已不在这个项目，请重新核对工序".into(),
         ));
     }
     if focus.is_empty() {
-        return Ok(RenderSelectionProof::default());
+        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     }
     let Some(record) = ingest(store, project_id)? else {
-        return Ok(RenderSelectionProof::default());
+        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     };
     let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
     let mut allowed = HashSet::new();
@@ -312,7 +318,7 @@ pub(crate) fn check_render(
         }
     }
     if ambiguous.is_empty() {
-        return Ok(RenderSelectionProof::default());
+        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     }
     if targets.iter().any(|&target| !allowed.contains(target)) {
         return Err(StoreError::Invalid(
@@ -359,10 +365,9 @@ pub(crate) fn check_render(
             .and_then(|events| recorded_choice(events, &row.scope))
             .filter(|choice| choice.occurrence.as_str() == selected[0].as_str());
         if choice.is_none() {
-            return Err(StoreError::Invalid(format!(
-                "工序物料第 {} 项有多个可靠实例；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
-                row.scope.material_seq,
-            )));
+            return Ok(RenderCheck::NeedsConfirmation {
+                material_seq: row.scope.material_seq,
+            });
         }
         row.confirmed = choice;
     }
@@ -374,7 +379,7 @@ pub(crate) fn check_render(
         ));
     }
     ambiguous.sort_unstable_by_key(|row| row.scope.material_seq);
-    Ok(RenderSelectionProof(ambiguous))
+    Ok(RenderCheck::Ready(RenderSelectionProof(ambiguous)))
 }
 
 fn resolved_without_choice(
