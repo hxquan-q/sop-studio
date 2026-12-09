@@ -44,7 +44,7 @@ export type ThreadContext = {
   /** 编审页当前打开的工序，改动卡片里对应的那行高亮。 */
   currentOperation?: string;
   currentPage?: string;
-  onRevealCanvas?: () => void;
+  onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   resend: (message: UserMessage) => void;
@@ -583,9 +583,9 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
     return page && workspace?.project.route.some(({ id }) => id === page.operationId)
       ? { page: "operation", operationId: page.operationId, pageId } : undefined;
   }
-  function revealIfSame(event: MouseEvent<HTMLAnchorElement>, href: string) {
-    if (window.location.hash === href && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-      ctx.onRevealCanvas?.();
+  function openChangePage(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      ctx.onOpenChangePage?.(event.currentTarget);
     }
   }
   const [confirming, setConfirming] = useState(false);
@@ -631,7 +631,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
           return (
             <li key={row.pageId}>
               {href ? (
-                <a href={href} onClick={(event) => revealIfSame(event, href)}
+                <a href={href} onClick={openChangePage}
                   aria-current={row.pageId === ctx.currentPage ? "page" : undefined}
                   className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
                   {details}<ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
@@ -657,7 +657,7 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
               <span className="min-w-0 flex-1 truncate">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
               {destination && (
                 <Button size="xs" variant="outline" className="bg-background" asChild>
-                  <a href={routeHref(destination)} onClick={(event) => revealIfSame(event, routeHref(destination))}>看两边</a>
+                  <a href={routeHref(destination)} onClick={openChangePage}>看两边</a>
                 </Button>
               )}
             </li>

@@ -1,5 +1,5 @@
 import { FileSearch, FolderOpen, Maximize2, Minimize2, Upload, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +17,7 @@ import { useChatSettings } from "./chat/useChatSettings";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, useRoute, type Route } from "./lib/route";
+import { navigate, routeHref, useRoute, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -117,6 +117,11 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   const [railOpen, setRailOpen] = useState(() => localStorage.getItem(RAIL_OPEN_KEY) !== "0");
   const [canvasMax, setCanvasMax] = useState(false);
   const chatPanel = usePanelRef();
+  const canvasRegion = useRef<HTMLElement>(null);
+  const canvasContent = useRef<HTMLElement>(null);
+  const chatOrigin = useRef<HTMLAnchorElement | null>(null);
+  const pendingEntry = useRef<string | null>(null);
+  const pendingReturn = useRef<HTMLAnchorElement | null>(null);
   const onSettings = route.page === "settings";
   const layoutDraft = route.page === "layout" ? route.draftId : undefined;
   const pinned = onSettings || layoutDraft !== undefined;
@@ -149,16 +154,55 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
     if (changed && route.page !== "project") setCanvasOpen(true);
   }, [route]);
 
+  const closeCanvas = useCallback(() => {
+    pendingEntry.current = null;
+    pendingReturn.current = canvasRegion.current?.contains(document.activeElement) ? chatOrigin.current : null;
+    chatOrigin.current = null;
+    if (pinned) navigate({ page: "project" });
+    setCanvasOpen(false);
+    setCanvasMax(false);
+  }, [pinned]);
+
+  function openChangePage(anchor: HTMLAnchorElement) {
+    chatOrigin.current = anchor;
+    pendingEntry.current = anchor.hash;
+    if (window.location.hash === anchor.hash) setCanvasOpen(true);
+  }
+
+  useLayoutEffect(() => {
+    if (pendingEntry.current && window.location.hash !== pendingEntry.current) {
+      // 有别的导航先完成时，日后打开同一地址也不再接管焦点。
+      pendingEntry.current = null;
+      chatOrigin.current = null;
+    }
+    if (showCanvas && route.page === "operation" && shownPage && routeHref(route) === pendingEntry.current) {
+      pendingEntry.current = null;
+      if (document.activeElement === chatOrigin.current || document.activeElement === document.body) {
+        canvasContent.current?.focus({ preventScroll: true });
+      }
+    }
+    if (!showCanvas && pendingReturn.current) {
+      const trigger = pendingReturn.current;
+      pendingReturn.current = null;
+      const active = document.activeElement;
+      if (trigger.isConnected && !trigger.closest("[hidden], [inert]") &&
+        (active === document.body || canvasRegion.current?.contains(active))) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+  }, [route, showCanvas, shownPage]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
-        setCanvasOpen((open) => !open);
+        if (canvasOpen && !pinned) closeCanvas();
+        else setCanvasOpen((open) => !open);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [canvasOpen, pinned, closeCanvas]);
 
   useEffect(() => {
     const panel = chatPanel.current;
@@ -167,11 +211,6 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
     else panel.expand();
   }, [canvasMax, chatPanel, showCanvas]);
 
-  const closeCanvas = () => {
-    if (pinned) navigate({ page: "project" });
-    setCanvasOpen(false);
-    setCanvasMax(false);
-  };
   const openView = (view: CanvasView) => {
     go(view);
     setCanvasOpen(true);
@@ -186,7 +225,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
       focus={shown ? { kind: "operation", operationId: shown } : undefined}
       currentOperation={shown}
       currentPage={shownPage}
-      onRevealCanvas={() => setCanvasOpen(true)}
+      onOpenChangePage={openChangePage}
       settings={settings}
       projectNames={names}
       onOpenProject={(id) => {
@@ -200,7 +239,7 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
   );
 
   const canvas = (
-    <section aria-label="产物画布" className="flex h-full w-full min-w-0 flex-col bg-canvas">
+    <section ref={canvasRegion} aria-label="产物画布" className="flex h-full w-full min-w-0 flex-col bg-canvas">
       <header className="flex h-12 shrink-0 items-center gap-3 border-b bg-background px-3">
         {onSettings ? (
           <h2 className="text-sm font-medium">模型与设置</h2>
@@ -226,7 +265,8 @@ function Workbench({ project, actions, chat, children }: ShellProps & { chat: Ch
           <IconAction label="收起画布" onClick={closeCanvas}><X /></IconAction>
         </div>
       </header>
-      <main className="@container/canvas min-h-0 flex-1 overflow-auto">
+      <main ref={canvasContent} tabIndex={-1} aria-label="画布内容"
+        className="@container/canvas min-h-0 flex-1 overflow-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
         {onSettings ? <SettingsPage />
           : layoutDraft !== undefined ? <LayoutPage key={layoutDraft} draftId={layoutDraft} />
           : children(route)}
