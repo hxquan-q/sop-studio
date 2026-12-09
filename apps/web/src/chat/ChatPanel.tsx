@@ -188,6 +188,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  const foreignEmptyOwner = owner && owner !== ws?.projectId && !state.items.length && !error && settings.status === "ready"
+    ? owner : undefined;
   const feedAvailable = !error && transport === "connected";
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
@@ -212,7 +214,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 
   const alert = (
     <>
-      {owner && owner !== ws?.projectId && (
+      {owner && owner !== ws?.projectId && !foreignEmptyOwner && (
         <div role="status" className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-sm">
           <FolderOpen className="size-4 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">{`这段对话属于项目「${projectNames.get(owner) ?? owner}」`}</span>
@@ -281,6 +283,14 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         </div>
       </Notice>
     );
+  } else if (foreignEmptyOwner) {
+    const name = projectNames.get(foreignEmptyOwner);
+    body = (
+      <Notice icon={<FolderOpen />} title="这是另一项目的空对话"
+        description={name ? `归属项目：${name}` : "归属项目暂不可用"}>
+        {name && onOpenProject && <Button size="sm" onClick={() => onOpenProject(foreignEmptyOwner)}>打开所属项目</Button>}
+      </Notice>
+    );
   } else if (!state.items.length && !usable) {
     body = (
       <Notice icon={<Plug />} title="先添加模型服务">
@@ -291,7 +301,8 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     body = (
       <Centered>
         <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} draft={draft}
-          onNavigate={onNavigate} onPickWorkbook={() => pick.current?.()} onFill={(prompt) => {
+          opened={Boolean(cid)} canEdit={feedAvailable} onCompose={() => input.current?.focus()}
+          onNavigate={onNavigate} onPickWorkbook={feedAvailable ? () => pick.current?.() : undefined} onFill={(prompt) => {
             setDraft((previous) => previous || prompt);
             input.current?.focus();
           }} />
