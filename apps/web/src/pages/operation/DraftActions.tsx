@@ -1,5 +1,9 @@
 import { CircleCheck, Undo2 } from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -11,19 +15,20 @@ import { alertClass } from "./form";
 
 type Action = "confirm" | "revert";
 
-const actionLabels: Record<Action, string> = { confirm: "确认草稿", revert: "撤回本页" };
-
-/** 页头的草稿操作：改后 / 对比切换、撤回本页、确认草稿。署名人没记下时先问一次。 */
-export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
+/** 页头的草稿操作。撤回要确认具体工作表；确认原有署名规则不变。 */
+export function DraftActions({ projectId, pageId, operationCode, sheetName, compare, setCompare, done }: {
   projectId: string;
   pageId: string;
+  operationCode: string;
+  sheetName: string;
   compare: boolean;
   setCompare: (compare: boolean) => void;
   /** 确认或撤回之后重读草稿和项目。 */
   done: () => void;
 }) {
   const id = useId();
-  const [asking, setAsking] = useState<Action>();
+  const [askingName, setAskingName] = useState(false);
+  const [reverting, setReverting] = useState(false);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -34,30 +39,50 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
     try {
       await (action === "confirm" ? confirmDrafts : revertDrafts)(projectId, pageId, by);
       done();
+      return true;
     } catch (failure) {
       setError(errorText(failure));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  function start(action: Action) {
+  function startConfirm() {
     const by = engineerName();
-    if (by) void run(action, by);
-    else setAsking(action);
+    if (by) void run("confirm", by);
+    else setAskingName(true);
   }
 
   function submitName(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!asking || !name.trim()) return;
-    rememberEngineer(name);
-    setAsking(undefined);
-    void run(asking, name.trim());
+    const by = name.trim();
+    if (!by || busy) return;
+    rememberEngineer(by);
+    setAskingName(false);
+    void run("confirm", by);
+  }
+
+  function changeReverting(open: boolean) {
+    if (busy) return;
+    if (open) {
+      setName(engineerName());
+      setError("");
+    }
+    setReverting(open);
+  }
+
+  async function submitRevert(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const by = name.trim();
+    if (!by || busy) return;
+    rememberEngineer(by);
+    if (await run("revert", by)) setReverting(false);
   }
 
   return (
-    <>
-      {error && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{error}</span>}
+    <AlertDialog open={reverting} onOpenChange={changeReverting}>
+      {error && !reverting && <span className="min-w-0 truncate text-sm text-destructive" role="alert">{error}</span>}
       <div className="flex flex-none items-center gap-2">
         <Tabs value={compare ? "diff" : "after"} onValueChange={(value) => setCompare(value === "diff")}>
           <TabsList className="group-data-horizontal/tabs:h-7">
@@ -65,33 +90,62 @@ export function DraftActions({ projectId, pageId, compare, setCompare, done }: {
             <TabsTrigger value="diff">对比</TabsTrigger>
           </TabsList>
         </Tabs>
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => start("revert")}>
-          <Undo2 data-icon="inline-start" />撤回本页
-        </Button>
-        <Button type="button" size="sm" disabled={busy} onClick={() => start("confirm")}>
+        <AlertDialogTrigger asChild>
+          <Button type="button" variant="outline" size="sm" disabled={busy}>
+            <Undo2 data-icon="inline-start" />撤回本页
+          </Button>
+        </AlertDialogTrigger>
+        <Button type="button" size="sm" disabled={busy} onClick={startConfirm}>
           <CircleCheck data-icon="inline-start" />确认草稿
         </Button>
       </div>
-      {asking && (
-        <Dialog open onOpenChange={(open) => { if (!open) setAsking(undefined); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>撤回本页草稿？</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <dl className="grid w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-left">
+              <dt>工序</dt><dd className="font-mono text-foreground">{operationCode}</dd>
+              <dt>工作表</dt><dd className="wrap-anywhere text-foreground">{sheetName}</dd>
+              <dt>撤回</dt><dd>本页待确认草稿</dd>
+              <dt>保留</dt><dd>其他工作表、已确认内容</dd>
+            </dl>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <form onSubmit={(event) => void submitRevert(event)} className="flex flex-col gap-4">
+          {error && <p className={alertClass} role="alert">{error}</p>}
+          <Field>
+            <FieldLabel htmlFor={id}>撤回人姓名</FieldLabel>
+            <Input id={id} value={name} onChange={(event) => setName(event.target.value)}
+              autoComplete="name" required disabled={busy} />
+          </Field>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <Button type="submit" variant="destructive" disabled={!name.trim() || busy}>
+              {busy ? "正在撤回…" : "撤回本页草稿"}
+            </Button>
+          </AlertDialogFooter>
+        </form>
+      </AlertDialogContent>
+      {askingName && (
+        <Dialog open onOpenChange={(open) => { if (!open) setAskingName(false); }}>
           <DialogContent showCloseButton={false} aria-describedby={undefined}>
             <DialogHeader>
-              <DialogTitle>{actionLabels[asking]}</DialogTitle>
+              <DialogTitle>确认草稿</DialogTitle>
             </DialogHeader>
             <form onSubmit={submitName} className="flex flex-col gap-4">
               <Field>
-                <FieldLabel htmlFor={id}>{asking === "confirm" ? "确认人姓名" : "撤回人姓名"}</FieldLabel>
+                <FieldLabel htmlFor={id}>确认人姓名</FieldLabel>
                 <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
               </Field>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setAsking(undefined)}>取消</Button>
-                <Button type="submit" disabled={!name.trim()}>{actionLabels[asking]}</Button>
+                <Button type="button" variant="outline" onClick={() => setAskingName(false)}>取消</Button>
+                <Button type="submit" disabled={!name.trim()}>确认草稿</Button>
               </DialogFooter>
             </form>
           </DialogContent>
         </Dialog>
       )}
-    </>
+    </AlertDialog>
   );
 }
 
