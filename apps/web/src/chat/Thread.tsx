@@ -273,7 +273,7 @@ function BlockView({ block, ctx, live, last, turn, toolPhase }: {
     case "agents":
       return <Agents ids={block.ids} ctx={ctx} />;
     case "job":
-      return <Job jobId={block.jobId} ctx={ctx} />;
+      return <Job jobKey={block.jobKey} ctx={ctx} />;
     case "ask":
       return <Ask questionId={block.questionId} ctx={ctx} />;
     case "plan":
@@ -356,12 +356,13 @@ function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
 
 // 长任务
 
-function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
-  const job = ctx.state.jobs[jobId];
+function Job({ jobKey, ctx }: { jobKey: string; ctx: ThreadContext }) {
+  const job = ctx.state.jobs[jobKey];
   const group = useRef<HTMLDivElement>(null);
   const cancelFocused = useRef(false);
-  const { phase, request } = useControlRequest(job?.state.kind === "running" ? jobId : undefined);
-  const running = ctx.feedAvailable && job?.state.kind === "running";
+  const { phase, request } = useControlRequest(job?.state.kind === "running" ? jobKey : undefined);
+  const running = ctx.feedAvailable && job?.state.kind === "running"
+    && job.conversationId === ctx.cid && job.turnId === ctx.state.running?.id;
   const pending = controlPending(phase);
   useLayoutEffect(() => {
     if (!job || job.state.kind === "running" || !cancelFocused.current) return;
@@ -371,6 +372,7 @@ function Job({ jobId, ctx }: { jobId: string; ctx: ThreadContext }) {
 
   if (!job) return null;
   const progress = measuredProgress(job);
+  const jobId = job.id;
   const render = jobId.startsWith("render-");
   const renderProgress = render && running ? renderJobEvidence(job, ctx.feedAvailable) : undefined;
   const canCancel = running && (render || jobId.startsWith("import-"));

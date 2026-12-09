@@ -1,5 +1,5 @@
 import type { WorkbenchTone } from "@/components/workbench";
-import type { JobView, ToolCall } from "./replay";
+import { scopedJobKey, type JobView, type ToolCall } from "./replay";
 
 export type ToolPhase = "live" | "paused" | "unsynced" | "settled";
 export type ToolState = "done" | "running" | "paused" | "unsynced" | "blocked" | "failed" | "unknown";
@@ -38,8 +38,8 @@ export function renderJobEvidence(job: JobView, connected: boolean): RenderEvide
 /** 只认原生 render 调用带回的作业 ID，以及同一对话、同一轮的公开作业事件。 */
 export function renderEvidence(call: ToolCall, jobs: Record<string, JobView> | undefined, connected: boolean): RenderEvidence | undefined {
   if (!call.turnId || !call.renderJobId) return;
-  const job = jobs?.[call.renderJobId];
-  if (!job || job.conversationId !== call.conversationId || job.turnId !== call.turnId) {
+  const job = jobs?.[scopedJobKey(call.conversationId, call.turnId, call.renderJobId)];
+  if (!job) {
     return { kind: "missing", label: "出图结果未返回", tone: "neutral", needsReview: true };
   }
   return renderJobEvidence(job, connected);

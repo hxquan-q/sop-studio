@@ -36,7 +36,7 @@ export type Block =
   | { kind: "reply"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCall[] }
   | { kind: "agents"; key: string; ids: string[] }
-  | { kind: "job"; key: string; jobId: string }
+  | { kind: "job"; key: string; jobKey: string }
   | { kind: "ask"; key: string; questionId: string }
   /** `superseded`：之后又交了新计划，这份不能再确认。 */
   | { kind: "plan"; key: string; taskIds: string[]; approved: boolean; superseded: boolean }
@@ -67,7 +67,7 @@ export type TurnView = {
 };
 
 export type AgentView = { info: SubAgentInfo; blocks: Block[] };
-export type JobView = { conversationId: string; turnId?: string; title: string; done: number; total: number; state: JobState };
+export type JobView = { id: string; conversationId: string; turnId?: string; title: string; done: number; total: number; state: JobState };
 export type AskView = { prompt: string; options: AskOption[]; turnId?: string; answer?: AnswerChoice };
 
 /** 不属于哪一轮的事件，如应用重启后补记的错误。 */
@@ -87,6 +87,10 @@ export type Replay = {
   /** 已处理到的最后一个事件序号。 */
   seq: number;
 };
+
+export function scopedJobKey(conversationId: string, turnId: string | undefined, jobId: string) {
+  return JSON.stringify([conversationId, turnId, jobId]);
+}
 
 /** 把一个对话的事件按序号重放成界面上的对话历史。 */
 export function replay(events: readonly ChatEvent[]): Replay {
@@ -183,12 +187,13 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       }
       case "job": {
-        const known = jobs[body.jobId];
-        if (known && (known.conversationId !== event.conversationId || known.turnId !== event.turnId || known.state.kind !== "running")) break;
+        const jobKey = scopedJobKey(event.conversationId, event.turnId, body.jobId);
+        const known = jobs[jobKey];
+        if (known && known.state.kind !== "running") break;
         if (turn && (body.state.kind === "running" || body.state.kind === "completed")) turn.executionObserved = true;
-        jobs[body.jobId] = { conversationId: event.conversationId, turnId: event.turnId,
+        jobs[jobKey] = { id: body.jobId, conversationId: event.conversationId, turnId: event.turnId,
           title: body.title, done: body.done, total: body.total, state: body.state };
-        if (!known) push({ kind: "job", key, jobId: body.jobId });
+        if (!known) push({ kind: "job", key, jobKey });
         break;
       }
       case "task":
