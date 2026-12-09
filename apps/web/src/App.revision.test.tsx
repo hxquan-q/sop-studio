@@ -25,8 +25,8 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-function fixture(start = 2) {
-  window.history.replaceState(null, "", `/?project=demo#/review/${start}`);
+function fixture(start: number | null = 2) {
+  window.history.replaceState(null, "", start === null ? "/?project=demo#/review" : `/?project=demo#/review/${start}`);
   localStorage.setItem("sop-studio.canvas-open", "1");
   let complete!: () => void;
   let fail!: (message: string) => void;
@@ -137,5 +137,18 @@ it.each(["generate", "return"] as const)("迟到的 %s 失败不污染只读归�
   expect(screen.getByRole("button", { name: "生成 SOP" })).toBeEnabled();
   await showRevision(1, false);
   expect(screen.queryByText(problem)).not.toBeInTheDocument();
+  expect(writes()).toHaveLength(1);
+});
+
+
+it("默认签审和显式当前修订是同一查看范围，失败回执随该修订返回", async () => {
+  const { fail, writes } = fixture(null);
+  await screen.findByText("当前修订 R2");
+  fireEvent.click(screen.getByRole("button", { name: "生成 SOP" }));
+  await showRevision(1, false);
+  await act(async () => { fail("合成工作簿错误"); });
+  expect(screen.queryByText("合成工作簿错误")).not.toBeInTheDocument();
+  await showRevision(2, true);
+  expect(await screen.findByRole("alert")).toHaveTextContent("合成工作簿错误");
   expect(writes()).toHaveLength(1);
 });

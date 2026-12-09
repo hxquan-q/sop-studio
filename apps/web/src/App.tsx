@@ -17,7 +17,7 @@ import { useChatSettings } from "./chat/useChatSettings";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, routeHref, useRoute, type Route } from "./lib/route";
+import { navigate, parseRoute, routeHref, useRoute, type Route } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -432,6 +432,16 @@ type ProjectSelector = {
   selectProject: (id: string) => void;
 };
 
+/** 默认签审和同一显式修订是同一个报错上下文。保留 URL 内的项目。 */
+function workbookErrorScope(href: string, latest?: number) {
+  const url = new URL(href);
+  const route = parseRoute(url.hash);
+  if (route.page === "review") {
+    url.hash = routeHref({ page: "review", revision: route.revision ?? latest });
+  }
+  return url.href;
+}
+
 function LiveProject({
   projectId, library, onOpenFolder, projects, selectProject, openProject, refreshCatalog, entry, finishEntry,
 }: ProjectSelector & {
@@ -475,14 +485,19 @@ function LiveProject({
       window.removeEventListener("popstate", leftView);
     };
   }, []);
-  const [workbookError, setWorkbookError] = useState<{ href: string; message: string }>();
+  const [workbookError, setWorkbookError] = useState<{ scope: string; message: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
   const data = result.status === "ready" ? result.data : undefined;
+  const latest = data?.review.history.revisions.reduce<number | undefined>(
+    (number, revision) => number === undefined ? revision.number : Math.max(number, revision.number),
+    undefined,
+  );
   const render = useRenderJob(projectId, data?.canRender ?? false, refresh);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
   async function saveWorkbook(kind: "generate" | "return", request: () => Promise<Revision>) {
     const startedAt = window.location.href;
+    const failureScope = workbookErrorScope(startedAt, latest);
     const startedVersion = navigationVersion.current;
     setMutation(kind);
     setWorkbookError(undefined);
@@ -494,7 +509,7 @@ function LiveProject({
       }
       refresh();
     } catch (error) {
-      setWorkbookError({ href: startedAt, message: errorText(error) });
+      setWorkbookError({ scope: failureScope, message: errorText(error) });
     } finally {
       setMutation(undefined);
     }
@@ -550,15 +565,11 @@ function LiveProject({
           if (result.status === "loading") return <Loading />;
           if (result.status === "error") return <LoadError error={result.error} retry={retry} />;
           const { project, pages, review, ingest, canRender, comments } = result.data;
-          const latest = review.history.revisions.reduce<number | undefined>(
-            (number, revision) => number === undefined ? revision.number : Math.max(number, revision.number),
-            undefined,
-          );
           const openRevision = route.page === "review" ? route.revision ?? latest : undefined;
           const activeDecision = decision && decision.revision.number === latest && decision.revision.number === openRevision
             ? decision : undefined;
           // 错误属于发起操作的页面；浏览归档不会继承它，回到发起页仍可处理。
-          const workbookErrorHere = workbookError?.href === window.location.href ? workbookError.message : undefined;
+          const workbookErrorHere = workbookError?.scope === workbookErrorScope(window.location.href, latest) ? workbookError.message : undefined;
           return (
             <div className={
               route.page === "operation" ? "flex h-full min-h-0 flex-col overflow-clip" : "flex min-h-full flex-col"
