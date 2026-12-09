@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{HeaderFlag, Layout, Orientation, Paper, Rect, SheetGrid, StoredFile};
+use crate::{HeaderFlag, Layout, Orientation, Paper, Rect, SheetGrid, SheetKind, StoredFile};
 
 /// 绘图形状的种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -156,13 +156,35 @@ pub struct LayoutCheck {
 /// 工作簿里的一张工作表像不像成品 SOP。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct RecognizedSheet {
     pub name: String,
     /// 有图片也有合并区，按作业指导书处理。
     pub sop: bool,
     /// 打印区域和字段格对得上的已有版式编号。
     pub matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<ReferenceSheetClassification>,
+}
+
+/// 参考工作表在原件中的明确声明，不是项目工序的确认或分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "basis",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ReferenceSheetClassification {
+    /// 从原件当前工作表范围的 SOP_SheetRole 命名常量读出。
+    Declared {
+        sheet_kind: SheetKind,
+    },
+    /// 没有已知的明确声明；外观和页签名不能证明用途。
+    NotDeclared,
+    /// 声明重复、不是支持的常量或无法识读。
+    InvalidDeclaration,
+    UnreadableSheet,
 }
 
 /// 拖入的工作簿逐张工作表的识别结果。
