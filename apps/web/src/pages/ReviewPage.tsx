@@ -13,6 +13,7 @@ import { isDraftFinding } from "./operation/drafts";
 import { ReviewDetails, type ConfirmHandler, type SignHandler } from "./review/ReviewDetails";
 import { countVerifiedArchiveSignatures } from "./review/archiveSignatures";
 import { WorkbookRevision } from "./review/WorkbookRevision";
+import { ReviewPendingFigures } from "./review/ReviewPendingFigures";
 
 type ReviewPageProps = {
   review: ReviewState;
@@ -60,6 +61,8 @@ export function ReviewPage({
       {notice}
       {current && latest ? (
         <>
+          {isLatest && projectId && gate?.gate !== "ready" &&
+            <ReviewPendingFigures audit={audit} pages={pages} revision={current} projectId={projectId} />}
           <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
             verifiedSignatureCount={countVerifiedArchiveSignatures(current, signatures)}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
