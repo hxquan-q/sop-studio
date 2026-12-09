@@ -290,7 +290,9 @@ export function OperationPage({ project, library, review, pages, operationId, pa
   }, [pages]);
   const operation = shownOperation(project, pages, operationId);
   const operationPages = (operation && pagesByOperation.get(operation.id)) ?? [];
-  const page = pageId ? operationPages.find((item) => item.id === pageId) : operationPages[0];
+  const page = pageId
+    ? (operationId === operation?.id ? operationPages.find(({ id }) => id === pageId) : undefined)
+    : operationPages[0];
   const pageDrafts = usePageDrafts(drafts, page?.id);
   const [compare, setCompare] = useState(false);
 
@@ -323,7 +325,8 @@ export function OperationPage({ project, library, review, pages, operationId, pa
         assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts} draftError={pageDrafts.error}
         cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
         sheetNavigation={<SheetNavigation pages={operationPages} page={page} comments={comments} />}
-        draftActions={drafts && pageDrafts.cells.length > 0 && <DraftActions projectId={drafts.projectId} pageId={page.id} sheetName={page.sheetName} count={pageDrafts.cells.length}
+        draftActions={drafts && pageDrafts.cells.length > 0 && <DraftActions key={JSON.stringify([drafts.projectId, page.id])}
+          projectId={drafts.projectId} pageId={page.id} operationCode={operation.code} sheetName={page.sheetName} count={pageDrafts.cells.length}
           compare={compare} setCompare={setCompare} done={() => { pageDrafts.reload(); drafts.refresh(); }} />}
         comments={comments.filter((comment) => comment.pageId === page.id)} />
         : <div className="min-h-0 flex-1 overflow-auto bg-canvas p-4">

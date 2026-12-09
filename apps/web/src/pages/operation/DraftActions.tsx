@@ -14,10 +14,11 @@ type Action = "confirm" | "revert";
 
 const actionLabels: Record<Action, string> = { confirm: "确认草稿", revert: "撤回本页" };
 
-/** 姓名可以记住，确认和撤回仍需工程师逐页决定。 */
-export function DraftActions({ projectId, pageId, sheetName, count, compare, setCompare, done }: {
+/** 姓名可以记住，确认和撤回仍需工程师逐页决定。撤回要确认具体工作表。 */
+export function DraftActions({ projectId, pageId, operationCode, sheetName, count, compare, setCompare, done }: {
   projectId: string;
   pageId: string;
+  operationCode: string;
   sheetName: string;
   count: number;
   compare: boolean;
@@ -50,8 +51,10 @@ export function DraftActions({ projectId, pageId, sheetName, count, compare, set
       rememberEngineer(by);
       setAsking(undefined);
       done();
+      return true;
     } catch (failure) {
       setError(errorText(failure));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -77,8 +80,17 @@ export function DraftActions({ projectId, pageId, sheetName, count, compare, set
           if (opener.current?.isConnected) { event.preventDefault(); opener.current.focus({ preventScroll: true }); }
         }}>
           <AlertDialogHeader>
-            <AlertDialogTitle>{actionLabels[asking]}</AlertDialogTitle>
-            <AlertDialogDescription>{sheetName} · {count} 项草稿</AlertDialogDescription>
+            <AlertDialogTitle>{asking === "revert" ? "撤回本页草稿？" : actionLabels[asking]}</AlertDialogTitle>
+            {asking === "revert" ? (
+              <AlertDialogDescription asChild>
+                <dl className="grid w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-left">
+                  <dt>工序</dt><dd className="font-mono text-foreground">{operationCode}</dd>
+                  <dt>工作表</dt><dd className="wrap-anywhere text-foreground">{sheetName}</dd>
+                  <dt>撤回</dt><dd>本页待确认草稿</dd>
+                  <dt>保留</dt><dd>其他工作表、已确认内容</dd>
+                </dl>
+              </AlertDialogDescription>
+            ) : <AlertDialogDescription>{sheetName} · {count} 项草稿</AlertDialogDescription>}
           </AlertDialogHeader>
           <form onSubmit={submit} className="flex flex-col gap-4">
             <Field>
@@ -89,7 +101,7 @@ export function DraftActions({ projectId, pageId, sheetName, count, compare, set
             <AlertDialogFooter>
               <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
               <Button type="submit" variant={asking === "revert" ? "destructive" : "default"} disabled={!name.trim() || busy}>
-                {actionLabels[asking]}
+                {asking === "revert" ? (busy ? "正在撤回…" : "撤回本页草稿") : actionLabels[asking]}
               </Button>
             </AlertDialogFooter>
           </form>

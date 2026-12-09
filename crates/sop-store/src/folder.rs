@@ -261,7 +261,14 @@ pub(crate) fn write_output(project: &Project, rev: &Revision, bytes: &[u8]) -> O
     }
     let dir = folder.join(OUTPUT_DIR);
     let path = dir.join(format!("{}_R{}.xlsx", file_stem(&project.name), rev.number));
-    let exists = || Some(format!("{} 已有同名文件，没有覆盖", path.display()));
+    let exists = || {
+        // 同一修订的副本已在工程目录，重试不算跳过输出。
+        let identical = path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == u64::from(rev.file.size))
+            && digest(&path).is_ok_and(|sha| sha == rev.file.sha256);
+        (!identical).then(|| format!("{} 已有同名文件，没有覆盖", path.display()))
+    };
     let failed = |e: io::Error| Some(format!("写入 {} 失败：{e}", path.display()));
     if path.exists() {
         return exists();

@@ -1,9 +1,9 @@
 import {
-  Brain, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
+  Activity, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
   LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, RotateCcw, ShieldAlert, Square, Undo2, Unplug, Users, Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -32,6 +32,8 @@ import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, formatDuration, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard } from "./ArtifactCard";
 import { changedPages, thoughtSeconds, type Block, type Part, type Replay, type ToolCall, type TurnView } from "./replay";
+import { ToolBatch } from "./ToolBatch";
+import { PanelPreview, panelPreviews } from "./PanelPreview";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -41,6 +43,7 @@ export type ThreadContext = {
   state: Replay;
   turns: Turn[];
   currentPage?: string;
+  onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   /** 跑一个操作，失败时在输入框上方提示。 */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   resend: (message: UserMessage) => void;
@@ -172,18 +175,14 @@ function BlockView({ block, ctx, live, last, turn }: {
   switch (block.kind) {
     case "thought": {
       const secs = thoughtSeconds(block);
-      const thinking = live && secs === undefined;
+      const processing = live && secs === undefined;
       return (
         <Trace>
-          <TraceCollapsible>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={thinking ? "running" : undefined}>
-                <TraceIcon><Brain /></TraceIcon>
-                <TraceTitle>{thinking ? "思考中…" : secs === undefined ? "思考过程" : `思考了 ${secs} 秒`}</TraceTitle>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent className="text-xs whitespace-pre-wrap">{block.text}</TraceCollapsibleContent>
-          </TraceCollapsible>
+          <TraceLine role={processing ? "status" : undefined} status={processing ? "running" : undefined}>
+            <TraceIcon>{processing ? <LoaderCircle className="motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
+            <TraceTitle>{processing ? "模型处理中" : "模型处理"}</TraceTitle>
+            {secs !== undefined && <TraceDescription>{`${secs} 秒`}</TraceDescription>}
+          </TraceLine>
         </Trace>
       );
     }
@@ -252,20 +251,10 @@ function Tools({ calls, live }: { calls: ToolCall[]; live: boolean }) {
         const [first] = segment.calls;
         if (!first) return null;
         if (segment.calls.length === 1) return <Tool key={first.callId} call={first} live={live} />;
-        const running = segment.calls.findLast((c) => toolState(c, live) === "running");
         return (
-          <TraceCollapsible key={first.callId}>
-            <TraceCollapsibleTrigger>
-              <TraceLine status={running ? "running" : undefined}>
-                <TraceIcon>{running ? <LoaderCircle className="animate-spin" /> : <Wrench />}</TraceIcon>
-                <TraceTitle>{running?.title ?? `${first.title} 等`}</TraceTitle>
-                <TraceDescription>{`${segment.calls.length} 个工具`}</TraceDescription>
-              </TraceLine>
-            </TraceCollapsibleTrigger>
-            <TraceCollapsibleContent>
-              <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
-            </TraceCollapsibleContent>
-          </TraceCollapsible>
+          <ToolBatch key={first.callId} title={first.title} states={segment.calls.map((call) => toolState(call, live))}>
+            <Trace>{segment.calls.map((call) => <Tool key={call.callId} call={call} live={live} />)}</Trace>
+          </ToolBatch>
         );
       })}
     </Trace>
@@ -589,7 +578,22 @@ export function actorName(actor: Actor) {
 function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
   const rows = changedPages(turn.writes);
   const cells = rows.reduce((sum, row) => sum + row.cells, 0);
-  const seq = ctx.turns.find((t) => t.id === turn.id)?.seq;
+  const record = ctx.turns.find((t) => t.id === turn.id && t.conversationId === ctx.cid);
+  const previews = record && !turn.reverted ? panelPreviews(ctx.ws, ctx.conversationProject, turn.id, turn.writes) : [];
+  const seq = record?.seq;
+  const workspace = record && ctx.ws?.projectId === ctx.conversationProject && ctx.ws?.project.id === ctx.ws?.projectId ? ctx.ws : undefined;
+  function exactPage(pageId: string): Extract<Route, { page: "operation" }> | undefined {
+    const page = workspace?.pages.find(({ id }) => id === pageId);
+    return page && workspace?.project.route.some(({ id }) => id === page.operationId)
+      ? { page: "operation", operationId: page.operationId, pageId } : undefined;
+  }
+  function openChangePage(event: MouseEvent<HTMLAnchorElement>, target: Route) {
+    if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      ctx.onOpenChangePage?.(event.currentTarget);
+      ctx.onNavigate(target);
+    }
+  }
   const [confirming, setConfirming] = useState(false);
   const [name, setName] = useState(engineerName);
   const [busy, setBusy] = useState(false);
@@ -614,40 +618,53 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
       </div>
       <ul className="flex flex-col p-1">
         {rows.map((row) => {
-          const op = pageOperation(ctx.ws, row.pageId);
-          const current = op.operationId !== undefined && row.pageId === ctx.currentPage;
-          const target: Route | undefined = op.operationId === undefined ? undefined
-            : { page: "operation", operationId: op.operationId, pageId: row.pageId };
+          const op = pageOperation(workspace, row.pageId);
+          const sheet = workspace?.pages.find(({ id }) => id === row.pageId)?.sheetName;
+          const images = previews.filter(({ pageId }) => pageId === row.pageId);
+          const target = turn.writes.some((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId &&
+            write.turnId === turn.id) ? exactPage(row.pageId) : undefined;
+          const href = target && routeHref(target);
+          const details = (
+            <>
+              <code className="font-mono text-xs">{op.code}</code>
+              <span className="min-w-0 flex-1">
+                {op.name && <span className="block truncate">{op.name}</span>}
+                {sheet && <span className="block truncate text-xs text-muted-foreground">{sheet}</span>}
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
+            </>
+          );
           return (
             <li key={row.pageId}>
-              <a href={target ? routeHref(target) : undefined}
-                aria-current={current ? "page" : undefined}
-                onClick={(event) => {
-                  if (target && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-                    event.preventDefault();
-                    ctx.onNavigate(target);
-                  }
-                }}
-                className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
-                <code className="font-mono text-xs">{op.code}</code>
-                <span className="min-w-0 flex-1 truncate">{op.name}</span>
-                <span className="text-xs text-muted-foreground tabular-nums">{`${row.cells} 格`}</span>
-                <ChevronRight className="size-4 text-muted-foreground" />
-              </a>
+              {target && href ? (
+                <a href={href} onClick={(event) => openChangePage(event, target)}
+                  aria-current={row.pageId === ctx.currentPage ? "page" : undefined}
+                  className="group/row flex items-center gap-2 rounded-md px-2 py-1.5 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary">
+                  {details}<ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                </a>
+              ) : <div className="flex items-center gap-2 px-2 py-1.5">{details}</div>}
+              {images.length > 0 && (
+                <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
+                  {images.map((entry) => (
+                    <PanelPreview key={JSON.stringify([entry.projectId, entry.pageId, entry.id, entry.image])} entry={entry} />
+                  ))}
+                </div>
+              )}
             </li>
           );
         })}
         {turn.conflicts.map((conflict, i) => {
-          const op = pageOperation(ctx.ws, conflict.pageId);
+          const op = pageOperation(workspace, conflict.pageId);
+          const destination = exactPage(conflict.pageId);
           return (
             <li key={`conflict-${i}`} className="flex items-center gap-2 rounded-md bg-conflict-soft px-2 py-1.5 text-conflict">
               <GitMerge className="size-4 shrink-0" />
               <code className="font-mono text-xs">{op.code}</code>
               <span className="min-w-0 flex-1 truncate">{`${actorName(conflict.by)}先改了这页，没有覆盖`}</span>
-              {op.operationId && (
-                <Button size="xs" variant="outline" className="bg-background" onClick={() => {
-                  if (op.operationId) ctx.onNavigate({ page: "operation", operationId: op.operationId, pageId: conflict.pageId });
-                }}>看两边</Button>
+              {destination && (
+                <Button size="xs" variant="outline" className="bg-background" asChild>
+                  <a href={routeHref(destination)} onClick={(event) => openChangePage(event, destination)}>看两边</a>
+                </Button>
               )}
             </li>
           );

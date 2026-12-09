@@ -241,6 +241,7 @@ fn run(
         &model.sha256,
         &model.work_dir,
         stage,
+        &|| None,
     )
     .map_err(|e| e.to_string())?;
     if model.glb.is_file() {

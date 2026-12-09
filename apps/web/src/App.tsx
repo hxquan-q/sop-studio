@@ -133,6 +133,20 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const [dialog, setDialog] = useState<"relocate" | "info">();
   const [mutation, setMutation] = useState<"generate" | "recipe" | "return">();
   const [decision, setDecision] = useState<RevisionAction>();
+  const navigationVersion = useRef(0);
+  useEffect(() => {
+    const leftView = () => {
+      navigationVersion.current += 1;
+      setDecision(undefined);
+    };
+    window.addEventListener("hashchange", leftView);
+    window.addEventListener("popstate", leftView);
+    return () => {
+      navigationVersion.current += 1;
+      window.removeEventListener("hashchange", leftView);
+      window.removeEventListener("popstate", leftView);
+    };
+  }, []);
   const [workbookError, setWorkbookError] = useState("");
   const [outputWarning, setOutputWarning] = useState<{ revision: number; reason: string }>();
   const revisionInput = useRef<HTMLInputElement>(null);
@@ -148,21 +162,32 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
   const authoringLocked = Boolean(mutation) || Boolean(decision) || folder.busy || folder.state?.import.kind === "running";
   const workLocked = authoringLocked || render.busy;
 
-  async function generateDraft() {
-    setMutation("generate");
+  async function saveWorkbook(kind: "generate" | "return", request: () => Promise<Revision>) {
+    const startedAt = window.location.href;
+    const startedVersion = navigationVersion.current;
+    setMutation(kind);
     setWorkbookError("");
     try {
-      const revision = await generate(projectId);
+      const revision = await request();
       if (!ownsWorkspace()) return;
-      setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
-      navigate({ page: "review", revision: revision.number });
+      if (kind === "generate") {
+        setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
+      }
+      // 回执会更新修订清单，但用户离开后不能替他再选页；走开再返回也算离开。
+      if (window.location.href === startedAt && navigationVersion.current === startedVersion) {
+        navigate({ page: "review", revision: revision.number });
+      }
       refresh();
-      if (loaded?.folder) folder.reload();
+      if (kind === "generate" && loaded?.folder) folder.reload();
     } catch (error) {
-      setWorkbookError(`生成 SOP 失败：${errorText(error)}`);
+      setWorkbookError(`${kind === "generate" ? "生成 SOP" : "回传 XLSX"} 失败：${errorText(error)}`);
     } finally {
       setMutation(undefined);
     }
+  }
+
+  function generateDraft() {
+    return saveWorkbook("generate", () => generate(projectId));
   }
 
   async function updateRecipe(pageId: string, recipe: RecipeUpdate) {
@@ -175,19 +200,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
     }
   }
 
-  async function returnWorkbook(file: File) {
-    setMutation("return");
-    setWorkbookError("");
-    try {
-      const revision = await uploadRevision(projectId, file);
-      if (!ownsWorkspace()) return;
-      navigate({ page: "review", revision: revision.number });
-      refresh();
-    } catch (error) {
-      setWorkbookError(`回传 XLSX 失败：${errorText(error)}`);
-    } finally {
-      setMutation(undefined);
-    }
+  function returnWorkbook(file: File) {
+    return saveWorkbook("return", () => uploadRevision(projectId, file));
   }
 
   return (
@@ -214,6 +228,8 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
           const regeneratePrimary = latest === undefined ||
             review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale");
+          const activeDecision = decision && decision.revision.number === latest && decision.revision.number === viewedRevision
+            ? decision : undefined;
           return (
             <>
               {route.page === "operation" ? (
@@ -274,7 +290,7 @@ function LiveProject({ projectId, library, onOpenFolder, projects, selectProject
                   sources={{ folder: project.folder ? folder : undefined, archived: Boolean(ingest),
                     onRelocate: () => setDialog("relocate"), disabled: Boolean(mutation) || Boolean(decision) }} />
               )}
-              {decision && <RevisionDecision projectId={projectId} action={decision}
+              {activeDecision && <RevisionDecision projectId={projectId} action={activeDecision}
                 close={() => setDecision(undefined)} onSaved={() => { setDecision(undefined); refresh(); }} />}
             </>
           );

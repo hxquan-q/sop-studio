@@ -27,7 +27,7 @@ export type ToolCall = {
 export type ChatArtifact = { kind: "panel"; write: PageWrite } | { kind: "workbook"; workbook: WorkbookArtifact };
 export type Block =
   | { kind: "artifact"; key: string; conversationId: string; artifact: ChatArtifact }
-  | { kind: "thought"; key: string; text: string; startedAt: string; endedAt?: string }
+  | { kind: "thought"; key: string; startedAt: string; endedAt?: string }
   | { kind: "reply"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCall[] }
   | { kind: "agents"; key: string; ids: string[] }
@@ -134,8 +134,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
         else push({ kind: "reply", key, text: body.text });
         break;
       case "thought":
-        if (last?.kind === "thought" && last.endedAt === undefined) last.text += body.text;
-        else push({ kind: "thought", key, text: body.text, startedAt: event.at });
+        // 旧事件仅用于显示活动阶段，正文不进入可渲染数据。
+        if (last?.kind !== "thought" || last.endedAt !== undefined) push({ kind: "thought", key, startedAt: event.at });
         break;
       case "toolCall": {
         const call: ToolCall = { callId: body.callId, tool: body.tool, title: body.title, input: body.input };

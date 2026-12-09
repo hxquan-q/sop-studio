@@ -23,6 +23,7 @@
 - 用 `render` 指定 `pageId`，在 `order` 中填 `purpose`、`slot`、`side`、`intent` 和 `focus`。`focus[].occurrence` 抄 `occurrences` 或候选的 `occurrence`，不拼路径，不拿 `label` 当实例路径；`focus[].label` 写件名或位置编号，不带序号前缀。`context`、`hidden` 只用已核实的实例路径，不以隐藏目标件或补画不存在的件处理遮挡。
 - 爆炸图：`focus` 填装入件，`context` 填被装入的腔体或基座。不填 `explode.direction` 时沿「参照件中心 → 焦点件中心」移开；装入方向不是这个方向时，按世界坐标给出 `explode.direction`。`distance` 一般不填。焦点件只在出图时临时移开，出图后复原，不改模型。
 - 剖视图：`origin` 取在要看的位置上，`normal` 指向要剖掉的一侧；相机从剖掉的一侧看向剖面，标注只落在保留下来的材料上。`side` 只能填 `front`；要看另一侧，把 `normal` 反过来另出一张。
+- 工程师要求按原选择重出时，用 `render_targets({pageId, slot})` 读该图位已保存的实例、角色和方向，`selectors` 从 `offset` 起整段返回。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
 - 同一图位还在排队的旧作业会被新排的替代。已被手动取消或替代的作业、缺模型的失败，不原样循环重排。
 
 - 用户要看**某一个已确定的重复实例**时，先核对安装方位等依据，再只把该实例放进 `focus`。这是取景范围，不改变分料或整机用量。仍缺身份依据或工序分配不确定时停下问。

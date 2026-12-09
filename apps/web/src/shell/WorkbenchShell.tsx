@@ -56,6 +56,10 @@ export function WorkbenchShell({ project, chat, children }: {
   const group = useGroupRef();
   const split = useRef(savedSplit(localStorage));
   const initialLayout = useRef(paneLayout(mode, split.current));
+  const canvasRegion = useRef<HTMLElement>(null);
+  const chatOrigin = useRef<HTMLAnchorElement | null>(null);
+  const pendingEntry = useRef<string | null>(null);
+  const pendingReturn = useRef<HTMLAnchorElement | null>(null);
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
   const ws = chat.workspace;
   const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
@@ -92,7 +96,40 @@ export function WorkbenchShell({ project, chat, children }: {
     group.current?.setLayout(paneLayout(mode, split.current));
   }, [group, mode]);
 
+  useLayoutEffect(() => {
+    if (pendingEntry.current && window.location.hash !== pendingEntry.current) {
+      // 有别的导航先完成时，日后打开同一地址也不再接管焦点。
+      pendingEntry.current = null;
+      chatOrigin.current = null;
+    }
+    if (showCanvas && route.page === "operation" && currentPage && href === pendingEntry.current) {
+      pendingEntry.current = null;
+      if (document.activeElement === chatOrigin.current || document.activeElement === document.body) {
+        canvasRegion.current?.querySelector<HTMLElement>("#workbench-canvas")?.focus({ preventScroll: true });
+      }
+    }
+    if (!showCanvas && pendingReturn.current) {
+      const trigger = pendingReturn.current;
+      pendingReturn.current = null;
+      const active = document.activeElement;
+      if (trigger.isConnected && !trigger.closest("[hidden], [inert]") &&
+        (active === document.body || canvasRegion.current?.contains(active))) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+  }, [href, route.page, showCanvas, currentPage]);
+
+  function openChangePage(anchor: HTMLAnchorElement) {
+    chatOrigin.current = anchor;
+    pendingEntry.current = anchor.hash;
+  }
+
   function chooseMode(next: PaneMode) {
+    if (next === "agent") {
+      pendingEntry.current = null;
+      pendingReturn.current = canvasRegion.current?.contains(document.activeElement) ? chatOrigin.current : null;
+      chatOrigin.current = null;
+    }
     if (compact) setCompactPane(next === "agent" ? "agent" : "canvas");
     else setDesktopMode(next);
   }
@@ -150,7 +187,7 @@ export function WorkbenchShell({ project, chat, children }: {
             <ResizablePanel id="agent" minSize={284} collapsible collapsedSize={0}>
               <div className="h-full min-w-0" id="agent-pane" hidden={!showAgent}>
                 <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
-                  currentPage={currentPage}
+                  currentPage={currentPage} onOpenChangePage={openChangePage}
                   settings={settings} projectNames={names} visible={showAgent}
                   onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute} />
               </div>
@@ -158,7 +195,7 @@ export function WorkbenchShell({ project, chat, children }: {
             <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
               className={mode === "split" ? "hover:bg-primary/60 active:bg-primary" : "hidden"} />
             <ResizablePanel id="canvas" minSize={460} collapsible collapsedSize={0}>
-              <section aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
+              <section ref={canvasRegion} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
                 <CanvasFrame route={route} tabbed={Boolean(activeProject) && !pinned} onView={openView}
                   title={route.page === "settings" ? "模型与设置" : route.page === "layout" ? "版式" : "工作区"}>
                   {route.page === "settings" ? <SettingsPage />

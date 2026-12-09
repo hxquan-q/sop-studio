@@ -18,6 +18,7 @@ import type { FolderState } from "../model/FolderState";
 import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
+import { discardAttachmentDraft } from "./attachmentDraft";
 import { ChatStarters } from "./ChatStarters";
 import { Composer } from "./Composer";
 import { adoptDraft, readDraft, saveDraft } from "./drafts";
@@ -30,13 +31,18 @@ import { defaultModel, usableModels, type SettingsState } from "./useChatSetting
 
 const CONVERSATION_KEY = "sop-studio.conversation";
 
+type StopAttempt = { turnId: string; state: "pending" } | { turnId: string; state: "failed"; error: string };
+
 /** 中间的对话：标题栏、对话记录和输入框。 */
-export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNames, onOpenProject, visible, onNavigate }: {
+export function ChatPanel({
+  ws, folder, focus, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, visible, onNavigate,
+}: {
   ws?: Workspace;
   folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
   currentPage?: string;
+  onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   settings: SettingsState;
   projectNames: ReadonlyMap<string, string>;
   onOpenProject?: (projectId: string) => void;
@@ -45,12 +51,18 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
+  // 请求回执以实时选择为准，不能用请求发出那一刻的会话。
+  const activeCid = useRef(cid);
+  const selectCid = useCallback((id: string | undefined) => {
+    activeCid.current = id;
+    setCid(id);
+  }, []);
   const { view, state, error, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
-  // 发出停止的那一轮；它真正结束（事件流里不再进行中）前一直算正在停止。
-  const [stopped, setStopped] = useState<string>();
+  const stopRequests = useRef(new Map<string, StopAttempt>());
+  const [stopAttempts, setStopAttempts] = useState<ReadonlyMap<string, StopAttempt>>(new Map());
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pick = useRef<(() => void) | null>(null);
@@ -103,10 +115,10 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
     creating.current = undefined;
     sessionRef.current += 1;
     setSession(sessionRef.current);
-    setCid(id);
+    selectCid(id);
     setDraft(readDraft(id).text);
     setActionError("");
-  }, []);
+  }, [selectCid]);
 
   const newChat = useCallback(() => open(undefined), [open]);
 
@@ -141,7 +153,7 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
       (c) => {
         if (sessionRef.current === at) {
           adoptDraft(c.id);
-          setCid(c.id);
+          selectCid(c.id);
           setPicked({ ...carried, cid: c.id });
         }
         return c.id;
@@ -166,13 +178,28 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   }
 
   const running = state.running?.id;
-  const stopping = running !== undefined && stopped === running;
+  const latestStop = cid ? stopAttempts.get(cid) : undefined;
+  const currentStop = latestStop?.turnId === running ? latestStop : undefined;
+  const stopping = currentStop?.state === "pending";
+  const stopError = currentStop?.state === "failed" ? currentStop.error : undefined;
+
+  function updateStop(id: string, request?: StopAttempt) {
+    if (request) stopRequests.current.set(id, request);
+    else stopRequests.current.delete(id);
+    setStopAttempts(new Map(stopRequests.current));
+  }
 
   function stop() {
-    if (!cid || running === undefined || stopping) return;
-    setStopped(running);
-    void run(() => stopTurn(cid)).then((ok) => {
-      if (!ok) setStopped(undefined);
+    if (!cid || running === undefined) return;
+    const previous = stopRequests.current.get(cid);
+    if (previous?.turnId === running && previous.state === "pending") return;
+    const request: StopAttempt = { turnId: running, state: "pending" };
+    updateStop(cid, request);
+    // HTTP 成功不等于已停止；终态只由轮次事件确认。迟到的失败也只能更新发出时的请求。
+    void stopTurn(cid).catch((e: unknown) => {
+      if (stopRequests.current.get(cid) === request) {
+        updateStop(cid, { turnId: running, state: "failed", error: errorText(e) });
+      }
     });
   }
 
@@ -189,8 +216,11 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  const currentProject = new URLSearchParams(window.location.search).get("project");
   const ctx: ThreadContext = {
-    ws: owner && owner !== ws?.projectId ? undefined : ws, cid, conversationProject: owner, state, turns: view?.turns ?? [], currentPage, run, onNavigate,
+    ws: owner && owner !== ws?.projectId ? undefined : ws, cid,
+    conversationProject: !currentProject || ws?.projectId === currentProject ? owner : undefined,
+    state, turns: view?.turns ?? [], currentPage, onOpenChangePage, run, onNavigate,
     resend: (message) => void send(message, false, false),
     editPlan: () => input.current?.focus(),
     stop,
@@ -206,11 +236,14 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           {onOpenProject && <Button size="sm" variant="outline" onClick={() => onOpenProject(owner)}>打开</Button>}
         </div>
       )}
-      {actionError && (
+      {(stopError ?? actionError) && (
         <p role="alert" className="flex items-start gap-2 rounded-lg bg-destructive-soft px-3 py-2 text-sm text-destructive">
-          <span className="min-w-0 flex-1 break-all">{actionError}</span>
+          <span className="min-w-0 flex-1 break-all">{stopError ?? actionError}</span>
           <Button size="icon-xs" variant="ghost" aria-label="关闭提示" className="text-destructive hover:text-destructive"
-            onClick={() => setActionError("")}>
+            onClick={() => {
+              if (stopError !== undefined && cid) updateStop(cid);
+              else setActionError("");
+            }}>
             <X />
           </Button>
         </p>
@@ -233,6 +266,14 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
           <Button size="sm" variant="outline" onClick={newChat}>新对话</Button>
         </div>
       </Notice>
+    );
+  } else if (view?.conversation.id === cid && view?.turns.length && !state.items.length) {
+    body = (
+      <Centered>
+        <div role="status" aria-label="读取对话记录" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Spinner aria-hidden="true" />读取对话记录
+        </div>
+      </Centered>
     );
   } else if (!state.items.length && !usable) {
     body = (
@@ -272,13 +313,14 @@ export function ChatPanel({ ws, folder, focus, currentPage, settings, projectNam
         <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
           {cid ? view?.conversation.title ?? "Agent" : "Agent"}
         </h2>
-        {state.running && <Badge variant="outline" className="bg-primary-soft text-primary">运行中</Badge>}
+        {state.running && <Badge variant="outline" className="bg-primary-soft text-primary">{stopping ? "正在停止" : "运行中"}</Badge>}
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
                 void deleteConversation(id).then(() => {
-                  if (id === cid) newChat();
+                  discardAttachmentDraft(id);
+                  if (id === activeCid.current) newChat();
                   setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
                 }).catch((e: unknown) => setActionError(errorText(e)));
               }} />

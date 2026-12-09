@@ -16,6 +16,7 @@ use sop_writer::{BookSheetInput, Template, WriteError};
 use crate::chat::draft_findings;
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
+use crate::export_media::ExportMedia;
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
 
@@ -671,6 +672,7 @@ impl Store {
             })
             .map(|page| page.sheet_name.clone())
             .collect();
+        let export = ExportMedia::new(self.project_dir(id)?, &project, &pages);
         let mut media = BTreeMap::new();
         for image in pages
             .iter()
@@ -678,11 +680,15 @@ impl Store {
             .map(|p| &p.image)
             .collect::<BTreeSet<_>>()
         {
-            let path = self.project_file(id, image).map_err(|_| {
+            self.project_file(id, image).map_err(|_| {
                 StoreError::Integrity("归档工序图路径无效，请检查本机项目文件".into())
             })?;
-            let bytes = fs::read(&path).map_err(|_| {
-                StoreError::Integrity("归档工序图读不到，请检查本机项目文件".into())
+            // 原生 CAD 图片按记录的摘要核对；读不到时不带本机路径。
+            let bytes = export.load(image).map_err(|e| match e {
+                WriteError::Media { .. } => {
+                    StoreError::Integrity("归档工序图读不到，请检查本机项目文件".into())
+                }
+                other => other.into(),
             })?;
             media.insert(image.clone(), bytes);
         }

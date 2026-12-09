@@ -3,4 +3,4 @@
 /**
  * 可展示的失败类别；引擎 stderr、临时目录与存储错误详情不进入对话。
  */
-export type RenderFailureCode = "cancelled" | "turnStopped" | "superseded" | "sourceUnavailable" | "sourceChanged" | "pageChanged" | "slotConflict" | "engineUnavailable" | "engineTimeout" | "engineRejected" | "storageUnavailable";
+export type RenderFailureCode = "cancelled" | "turnStopped" | "superseded" | "sourceUnavailable" | "sourceChanged" | "sourceMismatch" | "pageChanged" | "slotConflict" | "engineUnavailable" | "engineTimeout" | "engineRejected" | "storageUnavailable";

@@ -15,7 +15,7 @@ import type { PageWrite } from "../model/PageWrite";
 import type { ProviderDraft } from "../model/ProviderDraft";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
-import { projectPath, request } from "./api";
+import { projectPath, request, requestNoContent } from "./api";
 
 function send<T>(method: string, path: string, body?: unknown) {
   return request<T>(path, body === undefined ? { method } : {
@@ -87,7 +87,7 @@ export function updateConversation(cid: string, patch: ConversationPatch) {
 }
 
 export function deleteConversation(cid: string) {
-  return send<null>("DELETE", conversationPath(cid));
+  return requestNoContent(conversationPath(cid), { method: "DELETE" });
 }
 
 export function cancelRender(jobId: string) {

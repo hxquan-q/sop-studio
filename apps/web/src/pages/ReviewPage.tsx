@@ -20,6 +20,7 @@ type ReviewPageProps = {
   onSign?: SignHandler;
   onConfirm?: (revision: Revision) => void;
   fileUrl?: (revision: Revision) => string;
+  /** 当前修订的项目操作；历史修订只读。 */
   actions?: ReactNode;
   emptyAction?: ReactNode;
   notice?: ReactNode;
@@ -65,8 +66,8 @@ export function ReviewPage({
             title={revision === undefined ? "还没有修订" : `找不到修订 R${revision}`}
             actions={latest ? <Button asChild size="sm" variant="outline">
               <a href={routeHref({ page: "review", revision: latest.number })}><FileSpreadsheet data-icon="inline-start" />查看最新修订</a>
-            </Button> : <div className="flex flex-wrap justify-center gap-2">{actions}{emptyAction}</div>} />
-          {!latest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
+            </Button> : <div className="flex flex-wrap justify-center gap-2">{revision === undefined && actions}{emptyAction}</div>} />
+          {!latest && revision === undefined && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
         </>
       )}
     </div>
