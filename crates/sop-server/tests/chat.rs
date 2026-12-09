@@ -390,6 +390,25 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
     assert_eq!(after.status(), StatusCode::OK);
     assert_eq!(to_bytes(after.into_body(), usize::MAX).await?, workbook);
     fs::write(&archived_path, &original)?;
+    let second = choices
+        .iter()
+        .filter_map(|c| c["occurrence"].as_str())
+        .find(|&id| id != occurrence)
+        .ok_or("没有第二个实例")?;
+    let (_, result) = scripted_render(&h, &format!("工程师指定画另一个实例 {second}，放第一图位。\n!tool render {}", json!({"pageId": page.id, "order": {"purpose": "localAssembly", "slot": 0, "side": "back", "intent": "对照另一侧的实例", "context": [occurrence], "focus": [{"occurrence": second}]}}))).await?;
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    let second_panel = h
+        .side
+        .page(pid, &page.id)?
+        .panels
+        .into_iter()
+        .find(|p| p.id != panel.id)
+        .ok_or("第一个图位没有配图")?;
+    assert_ne!(
+        second_panel.image, panel.image,
+        "两个图位需各有可区分的图片"
+    );
+    check_return_with_missing_picture(&h, &project, page, &second_panel, panel).await?;
     Ok(())
 }
 
@@ -406,6 +425,15 @@ async fn scripted_render(h: &Harness, call: &str) -> Result<(Turn, Value), Box<d
 /// 沿指定工作表、图形锚点和 OOXML 关系定位最终图片，不能把任意包内媒体当成该图位的图。
 fn picture_sha256(workbook: &[u8], sheet: &str, panel: &str) -> Result<String, Box<dyn Error>> {
     let book = SourceBook::open(workbook)?;
+    let media = embedded_picture_part(&book, sheet, panel)?;
+    Ok(sha256_hex(book.package().get(&media).ok_or("缺少图片")?))
+}
+
+fn embedded_picture_part(
+    book: &SourceBook,
+    sheet: &str,
+    panel: &str,
+) -> Result<String, Box<dyn Error>> {
     let package = book.package();
     let sheet = &book
         .sheets()
@@ -427,10 +455,98 @@ fn picture_sha256(workbook: &[u8], sheet: &str, panel: &str) -> Result<String, B
         .into_iter()
         .find(|r| r.kind() == "image" && !r.external && anchor.embeds.contains(&r.id))
         .ok_or("图位没有图片关系")?;
-    let bytes = package
-        .get(&resolve_target(&part, &image.target))
-        .ok_or("缺少图片")?;
-    Ok(sha256_hex(bytes))
+    Ok(resolve_target(&part, &image.target))
+}
+
+async fn check_return_with_missing_picture(
+    h: &Harness,
+    project: &str,
+    page: &Page,
+    lost: &sop_model::Panel,
+    kept: &sop_model::Panel,
+) -> TestResult {
+    let (status, revision) = h
+        .http(
+            Method::POST,
+            &format!("{project}/generate"),
+            Some(json!({})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{revision}");
+    assert_eq!(revision["number"], 2);
+    let download = || {
+        Request::get(format!("{project}/revisions/2/file"))
+            .header(header::HOST, "127.0.0.1:5180")
+            .body(Body::empty())
+    };
+    let file = h.state.router().oneshot(download()?).await?;
+    assert_eq!(file.status(), StatusCode::OK);
+    let original = to_bytes(file.into_body(), usize::MAX).await?;
+    assert_eq!(revision["file"]["sha256"], sha256_hex(&original));
+    let book = SourceBook::open(&original)?;
+    let lost_part = embedded_picture_part(&book, &page.sheet_name, &lost.id)?;
+    let kept_part = embedded_picture_part(&book, &page.sheet_name, &kept.id)?;
+    assert_ne!(lost_part, kept_part);
+    let view = BookView::open(&original)?.sheet(&page.sheet_name)?;
+    let anchor = |panel: &sop_model::Panel| {
+        view.shape(&panel.id)
+            .and_then(|s| s.from)
+            .map(|p| (p.col, p.row))
+    };
+    assert_eq!(anchor(lost), Some((0, 5)));
+    assert_eq!(anchor(kept), Some((4, 5)));
+    let mut returned = book.package().clone();
+    // 归还的 XLSX 仍保留原图位与关系，但首张图的部件没有随文件送回。
+    returned.remove(&lost_part);
+    let kept_bytes = returned.get(&kept_part).ok_or("完整图位不应被移除")?;
+    assert_eq!(
+        sha256_hex(kept_bytes),
+        picture_sha256(&original, &page.sheet_name, &kept.id)?
+    );
+    let response = h
+        .state
+        .router()
+        .oneshot(
+            Request::post(format!("{project}/revisions?fileName=returned.xlsx"))
+                .header(header::HOST, "127.0.0.1:5180")
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+                .body(Body::from(returned.to_bytes()?))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let returned: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(returned["number"], 3);
+    let (status, review) = h
+        .http(Method::GET, &format!("{project}/review"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    let findings = review["history"]["audits"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|a| a["revision"] == 3))
+        .and_then(|a| a["findings"].as_array())
+        .ok_or("缺少返回版本的复审明细")?;
+    let missing_picture = |panel: &sop_model::Panel| format!("{}:panel:{}", page.id, panel.id);
+    assert!(
+        findings.iter().any(|finding| finding["pageId"] == page.id
+            && finding["id"] == missing_picture(lost)
+            && finding["target"] == json!({"kind": "panel", "id": lost.id})
+            && finding["severity"] == "blocking"),
+        "缺图应定位到该工序的第一图位：{findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding["id"] == missing_picture(kept)),
+        "不应归咎正常图位：{findings:?}"
+    );
+    let retained = h.state.router().oneshot(download()?).await?;
+    assert_eq!(retained.status(), StatusCode::OK);
+    assert_eq!(to_bytes(retained.into_body(), usize::MAX).await?, original);
+    Ok(())
 }
 
 impl Harness {
