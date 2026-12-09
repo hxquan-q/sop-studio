@@ -230,6 +230,7 @@ type ReviewPageProps = {
   onSign?: SignHandler;
   onConfirm?: (revision: Revision) => void;
   fileUrl?: (revision: Revision) => string;
+  /** 当前修订的项目操作；历史修订只读。 */
   actions?: ReactNode;
   /** 在线项目提供，用来列出和处理未解决的评论；Demo 为空。 */
   projectId?: string;
@@ -242,14 +243,32 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
     (best, item) => (!best || item.number > best.number ? item : best),
     undefined,
   );
-  const current = history.revisions.find((item) => item.number === revision) ?? latest;
+  const current = revision === undefined ? latest : history.revisions.find((item) => item.number === revision);
+  const isLatest = current !== undefined && current.number === latest?.number;
+  const missing = revision !== undefined && !current;
   const currentGate = current && review.gates.find((item) => item.revision === current.number);
   return (
     <div className="grid h-full auto-rows-max content-start gap-4 overflow-auto bg-canvas px-6 pt-5 pb-10">
-      {(history.subject || actions) && (
-        <div className="flex items-center justify-between gap-3">
-          <code className="font-mono text-base font-semibold">{history.subject}</code>
-          {actions}
+      {(history.subject || current) && (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {history.subject && <code className="max-w-full truncate font-mono text-base font-semibold">{history.subject}</code>}
+            {current && (
+              <Badge variant={isLatest ? "secondary" : "outline"}>
+                {isLatest ? `当前修订 R${current.number}` : `历史修订 R${current.number} · 只读`}
+              </Badge>
+            )}
+          </div>
+          {current && (
+            <Button asChild variant="outline" size="sm" className="@min-[641px]/canvas:hidden">
+              <a href={fileUrl ? fileUrl(current) : fixtureUrl(current.file.path)}
+                download={fileUrl ? undefined : fileName(current.file.path)}
+                aria-label={`下载修订 R${current.number} XLSX`}>
+                <Download data-icon="inline-start" />下载 XLSX
+              </a>
+            </Button>
+          )}
+          {isLatest && actions}
         </div>
       )}
       {history.revisions.length === 0 ? (
@@ -326,12 +345,23 @@ export function ReviewPage({ review, pages, revision, onSign, onConfirm, fileUrl
           </Table>
         </div>
       )}
+      {missing && latest && (
+        <Empty className="border bg-card">
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><FileX /></EmptyMedia>
+            <EmptyTitle>未找到修订 R{revision}</EmptyTitle>
+          </EmptyHeader>
+          <Button asChild variant="outline" size="sm">
+            <a href={routeHref({ page: "review", revision: latest.number })}>打开当前修订 R{latest.number}</a>
+          </Button>
+        </Empty>
+      )}
       {current && currentGate && (
         <RevisionDetail review={review} revision={current} gate={currentGate} pages={pages}
-          isLatest={current.number === latest?.number} onSign={onSign} onConfirm={onConfirm}
+          isLatest={isLatest} onSign={onSign} onConfirm={onConfirm}
           projectId={projectId} comments={comments} />
       )}
-      {!current && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
+      {!current && !missing && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
     </div>
   );
 }
