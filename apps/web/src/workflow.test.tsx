@@ -125,7 +125,7 @@ it("从默认资料画布补齐原件，导入成功后直接进入工序编制"
   const fetch = serve({ initiallyImported: false });
   render(<App />);
   const sources = await screen.findByRole("region", { name: "受控原件" });
-  await within(sources).findByText("等待导入");
+  await within(sources).findByText("缺少原件 · 2 项");
   expect(within(sources).getAllByText("缺少")).toHaveLength(2);
   expect(within(sources).getByText("部件.step")).toBeVisible();
   expect(screen.queryByRole("link", { name: "进入工序" })).not.toBeInTheDocument();
@@ -148,7 +148,7 @@ it("扫描失败可以重读；批次移除、切画布和重试不产生额外�
   const sources = await screen.findByRole("region", { name: "受控原件" });
   expect(await within(sources).findByRole("alert")).toHaveTextContent("文件夹尚不可读");
   fireEvent.click(within(sources).getByRole("button", { name: "重新读取" }));
-  await within(sources).findByText("等待导入");
+  await within(sources).findByText("缺少原件 · 2 项");
 
   const bom = new File(["bom"], "bom.xlsx");
   const repeated = new File(["different"], "BOM.xlsx");
