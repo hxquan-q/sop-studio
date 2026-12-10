@@ -1,4 +1,4 @@
-//! 以真实本机 TCP 从公开 STEP 到两道工序出图、下载、回收重试和已签审历史。
+//! 以真实本机 TCP 从公开 STEP 到两道工序出图、历史导出和回传重试。
 //! 需要 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT；不启动 Rebon、外部模型、浏览器或 Excel。
 
 #[allow(dead_code, reason = "只复用合成路线和 BOM，不使用 Axum 的上传辅助")]
@@ -10,9 +10,9 @@ use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Polic
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
-    AuditResult, FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState,
-    Revision, RevisionOrigin, RevisionReceipt, SelectorRole, Side, SignGate, Signature,
-    TextSection, Verdict, ViewSource,
+    AuditResult, Confirmation, FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState,
+    Revision, RevisionOrigin, RevisionReceipt, SelectorRole, ShapeKind, Side, SignGate, SignRole, Signature,
+    TextSection, Verdict, ViewSource, WorkState,
 };
 use sop_server::{ErrorBody, RenderJob, RenderJobState, router, serve};
 use sop_store::{IngestRecord, Store, sha256_hex};
@@ -33,6 +33,14 @@ const STEP_SHA: &str = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const RETURNED_NOTE: &str = "合成回传：检查装配方向";
 const RETURNED_NAME: &str = "returned.xlsx";
+const INITIAL_STEP: &str = "按工序图确认装配位置";
+const REISSUED_STEP: &str = "核对正面图后确认第二道工序";
+const APPROVER: &str = "合成验收批准人";
+
+enum Workflow {
+    ReturnRetry,
+    ReissuedHistory,
+}
 
 struct Http {
     client: Client,
@@ -85,6 +93,16 @@ async fn response_json<T: DeserializeOwned>(
 #[tokio::test]
 #[ignore = "需要公开 cylinder_twice STEP 和仓库固定的真实 SolidCraft CLI；设置 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
 async fn public_step_folder_to_two_workbook_pictures_and_excel_return_over_http() -> TestResult {
+    run(Workflow::ReturnRetry).await
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和仓库固定的真实 SolidCraft CLI；设置 SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn reissued_workbook_keeps_historical_images_and_approval_over_http() -> TestResult {
+    run(Workflow::ReissuedHistory).await
+}
+
+async fn run(workflow: Workflow) -> TestResult {
     let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
         .canonicalize()?;
     let version = sop_ingest::SolidCraft::new(&solidcraft).version()?;
@@ -129,13 +147,13 @@ async fn public_step_folder_to_two_workbook_pictures_and_excel_return_over_http(
             .build()?,
     };
     let server = tokio::spawn(serve(listener, app));
-    let result = exercise(&http, folder).await;
+    let result = exercise(&http, folder, workflow).await;
     server.abort();
     let _ = server.await;
     result
 }
 
-async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
+async fn exercise(http: &Http, folder: PathBuf, workflow: Workflow) -> TestResult {
     let started = Instant::now();
     let opened: Project = http
         .post("/api/folders/open", json!({"path": folder}), StatusCode::OK)
@@ -165,22 +183,26 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
     let pages: Vec<Page> = http.read(&format!("{project}/pages")).await?;
     let mut saved = Vec::new();
     let mut images = Vec::new();
-    for (code, part, row, focus, side, context) in [
+    for (code, part, row, figure) in [
         (
             "A01",
             "PART-1",
             2,
-            &a.occurrence_id,
-            Side::Front,
-            Vec::new(),
+            CadFigure {
+                focus: &a.occurrence_id,
+                side: Side::Front,
+                context: &[],
+            },
         ),
         (
             "A02",
             "PART-2",
             3,
-            &b.occurrence_id,
-            Side::Back,
-            vec![&a.occurrence_id],
+            CadFigure {
+                focus: &b.occurrence_id,
+                side: Side::Back,
+                context: &[&a.occurrence_id],
+            },
         ),
     ] {
         let page = pages
@@ -188,83 +210,17 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
             .find(|p| p.header.operation_code == code)
             .ok_or("缺少工序")?;
         assert_eq!(page.layout_id, "a3-landscape");
-        let page_uri = format!("{project}/pages/{}", page.id);
-        let _recipe: Page = http
-            .post(
-                &format!("{page_uri}/recipe"),
-                json!({
-                    "by": "工程师", "basis": "合成验收时逐工序分料", "kind": "assembly", "hsf": false, "esd": false,
-                    "noNewMaterial": false, "steps": ["按工序图确认装配位置"], "parameters": [],
-                    "materials": [{"kind": "bom", "bomRow": row, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "工序明确选择"}}]
-                }),
-                StatusCode::OK,
-            )
-            .await?;
-        let before_render = Instant::now();
-        let job: RenderJob = http
-            .post(
-                &format!("{page_uri}/views"),
-                json!({"purpose":"localAssembly", "intent":"核对明确选择的安装位", "slot":0, "side":side,
-                       "focus":[{"occurrence":focus}], "context":context}),
-                StatusCode::ACCEPTED,
-            )
-            .await?;
-        assert_eq!(job.project_id, opened.id);
-        assert_eq!(job.page_id, page.id);
-        wait_render(http, &job.id).await?;
-
-        let finished: Page = http.read(&page_uri).await?;
-        assert_eq!(finished.panels.len(), 1);
-        let panel = &finished.panels[0];
-        let edited_project: Project = http.read(&project).await?;
-        let actual = edited_project
-            .views
-            .iter()
-            .find(|view| view.id == panel.view_id)
-            .ok_or("没有已保存的图")?;
-        let ViewSource::Cad { recipe } = &actual.source else {
-            return Err("图未绑定真实 CAD 配方".into());
-        };
-        assert_eq!(recipe.side, side);
-        let selected = recipe
-            .selectors
-            .iter()
-            .find(|selector| selector.role == SelectorRole::Focus)
-            .ok_or("没有绑定焦点")?;
-        assert_eq!(selected.occurrence_path, *focus);
-
-        let mut png_url = http.origin.join(&format!("{project}/files/"))?;
-        {
-            let mut segments = png_url.path_segments_mut().map_err(|()| "无效文件 URL")?;
-            segments.pop_if_empty();
-            for segment in panel.image.split('/') {
-                segments.push(segment);
-            }
-        }
-        let png = http.get(png_url.path()).await?.error_for_status()?;
-        assert_eq!(
-            png.headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("image/png")
-        );
-        let png = png.bytes().await?;
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        images.push(ImageEvidence {
-            code,
-            part,
-            sheet: finished.sheet_name.clone(),
-            panel: panel.id.clone(),
-            sha256: sha256_hex(&png),
-        });
+        save_recipe(http, &project, page, row, INITIAL_STEP).await?;
+        let (finished, image) = render_figure(http, &project, page, part, figure).await?;
         saved.push(finished);
-        eprintln!(
-            "{code} render: {:?}, PNG {}",
-            before_render.elapsed(),
-            images.last().ok_or("没有配图")?.sha256
-        );
+        images.push(image);
     }
     assert_ne!(images[0].sha256, images[1].sha256, "两个工序共用了同一张图");
+
+    let review_uri = format!("{project}/review");
+    let before_generate: ReviewState = http.read(&review_uri).await?;
+    assert!(before_generate.history.revisions.is_empty());
+    assert!(before_generate.history.signatures.is_empty());
 
     let t = Instant::now();
     let revision: Revision = http
@@ -292,7 +248,19 @@ async fn exercise(http: &Http, folder: PathBuf) -> TestResult {
         revision.file.sha256
     );
 
-    let review_uri = format!("{project}/review");
+    if matches!(workflow, Workflow::ReissuedHistory) {
+        return exercise_reissue(
+            http,
+            &project,
+            [&saved[0], &saved[1]],
+            [&images[0], &images[1]],
+            &revision,
+            &original,
+            &b.occurrence_id,
+        )
+        .await;
+    }
+
     let signature: Signature = http
         .post(
             &format!("{project}/revisions/1/sign"),
@@ -570,6 +538,249 @@ async fn verify_history_after_rerender(
     Ok(())
 }
 
+async fn exercise_reissue(
+    http: &Http,
+    project: &str,
+    pages: [&Page; 2],
+    images: [&ImageEvidence; 2],
+    r1: &Revision,
+    original: &[u8],
+    focus: &str,
+) -> TestResult {
+    let history_url = format!("{project}/review");
+    let download = |n| format!("{project}/revisions/{n}/file");
+    let review: ReviewState = http.read(&history_url).await?;
+    if review.gates[0].gate == SignGate::NeedsConfirmation {
+        let _: Confirmation = http
+            .post(
+                &format!("{project}/revisions/1/confirm"),
+                json!({"name": "合成验收复核人", "sha256": r1.file.sha256}),
+                StatusCode::OK,
+            )
+            .await?;
+    }
+    let approval: Signature = http
+        .post(
+            &format!("{project}/revisions/1/sign"),
+            json!({"name": APPROVER, "role": "approver", "sha256": r1.file.sha256}),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!((approval.revision, approval.role), (1, SignRole::Approver));
+    assert_eq!(approval.sha256, r1.file.sha256);
+    let approved: ReviewState = http.read(&history_url).await?;
+    assert_eq!(approved.gates[0].gate, SignGate::Ready);
+    assert_eq!(approved.history.signatures, vec![approval.clone()]);
+    let signed: Project = http.read(project).await?;
+    for op in &signed.route {
+        assert_eq!(op.state, WorkState::Signed { revision: 1 });
+    }
+
+    // 工程师经原工序编辑入口修改步骤，再用真实内核重出同一 O4 图位。
+    let edited = save_recipe(http, project, pages[1], 3, REISSUED_STEP).await?;
+    assert_eq!(edited.steps, vec![REISSUED_STEP]);
+    assert_eq!(edited.panels, pages[1].panels, "改步骤不应换图");
+    let (revised_page, replacement) = render_figure(
+        http,
+        project,
+        &edited,
+        "PART-2",
+        CadFigure {
+            focus,
+            side: Side::Front,
+            context: &[],
+        },
+    )
+    .await?;
+    assert_eq!(replacement.panel, images[1].panel, "替图仍占原有图位");
+    assert_ne!(replacement.sha256, images[1].sha256);
+    assert_ne!(replacement.sha256, images[0].sha256);
+    assert_eq!(revised_page.steps, vec![REISSUED_STEP]);
+    let still_archived: ReviewState = http.read(&history_url).await?;
+    assert_eq!(still_archived.history.revisions, vec![r1.clone()]);
+    assert_eq!(still_archived.history.signatures, vec![approval.clone()]);
+    assert_eq!(workbook(http, &download(1)).await?, original);
+
+    let r2: Revision = http
+        .post(&format!("{project}/generate"), json!({}), StatusCode::OK)
+        .await?;
+    assert_eq!(
+        (r2.number, r2.parent, &r2.origin),
+        (2, Some(1), &RevisionOrigin::Regenerated)
+    );
+    let reissued = workbook(http, &download(2)).await?;
+    assert_eq!(sha256_hex(&reissued), r2.file.sha256);
+    assert_ne!(r2.file.sha256, r1.file.sha256);
+    for (book, second, expected) in [
+        (original, images[1], INITIAL_STEP),
+        (&reissued, &replacement, REISSUED_STEP),
+    ] {
+        assert_picture(book, images[0])?;
+        assert_picture(book, second)?;
+        let opened = BookView::open(book)?;
+        assert_step(&opened, &images[0].sheet, INITIAL_STEP)?;
+        assert_step(&opened, &second.sheet, expected)?;
+    }
+
+    let history: ReviewState = http.read(&history_url).await?;
+    assert_eq!(history.history.revisions, vec![r1.clone(), r2.clone()]);
+    assert_eq!(history.history.signatures, vec![approval.clone()]);
+    assert_eq!(
+        history.history.confirmations,
+        approved.history.confirmations
+    );
+    assert_eq!(history.history.audits[0], approved.history.audits[0]);
+    assert_eq!(history.gates[0], approved.gates[0]);
+    assert_eq!(history.gates[1].gate, SignGate::NeedsConfirmation);
+    let after_generation: Project = http.read(project).await?;
+    assert!(
+        after_generation
+            .route
+            .iter()
+            .all(|op| !matches!(op.state, WorkState::Signed { .. }))
+    );
+    assert_eq!(workbook(http, &download(1)).await?, original);
+    eprintln!(
+        "R1 approved/unchanged; R2 new picture {}, workbook {}",
+        replacement.sha256, r2.file.sha256
+    );
+
+    // 合法回传 R2 的备注改动，不替换当版用图，也不新的继承任何批准。
+    let changed = edit_return_note(&reissued, &replacement.sheet)?;
+    let r3: Revision = response_json(
+        upload_return(http, project, changed.clone()).await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!((r3.number, r3.parent), (3, Some(2)));
+    let archived = workbook(http, &download(3)).await?;
+    assert_eq!(archived, changed);
+    assert_picture(&archived, images[0])?;
+    assert_picture(&archived, &replacement)?;
+    let opened = BookView::open(&archived)?;
+    assert_step(&opened, &replacement.sheet, REISSUED_STEP)?;
+    assert_eq!(
+        opened.sheet(&replacement.sheet)?.text("H25")?.as_deref(),
+        Some(RETURNED_NOTE)
+    );
+
+    let returned_history: ReviewState = http.read(&history_url).await?;
+    assert_eq!(returned_history.history.revisions, vec![r1.clone(), r2, r3]);
+    assert_eq!(returned_history.history.signatures, vec![approval]);
+    assert_eq!(
+        returned_history.history.confirmations,
+        approved.history.confirmations
+    );
+    assert_eq!(workbook(http, &download(1)).await?, original);
+    assert_eq!(workbook(http, &download(2)).await?, reissued);
+    Ok(())
+}
+
+async fn save_recipe(
+    http: &Http,
+    project: &str,
+    page: &Page,
+    row: u32,
+    step: &str,
+) -> Result<Page, Box<dyn Error>> {
+    http.post(
+        &format!("{project}/pages/{}/recipe", page.id),
+        json!({
+            "by": "工程师", "basis": "合成验收时逐工序分料", "kind": "assembly", "hsf": false, "esd": false,
+            "noNewMaterial": false, "steps": [step], "parameters": [], "materials": [{"kind": "bom", "bomRow": row, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "工序明确选择"}}]
+        }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+struct CadFigure<'a> {
+    focus: &'a str,
+    side: Side,
+    context: &'a [&'a str],
+}
+
+async fn render_figure(
+    http: &Http,
+    project: &str,
+    page: &Page,
+    part: &'static str,
+    figure: CadFigure<'_>,
+) -> Result<(Page, ImageEvidence), Box<dyn Error>> {
+    let before = Instant::now();
+    let page_uri = format!("{project}/pages/{}", page.id);
+    let job: RenderJob = http
+        .post(
+            &format!("{page_uri}/views"),
+            json!({"purpose":"localAssembly", "intent":"核对明确选择的安装位", "slot":0, "side":figure.side,
+                       "focus":[{"occurrence":figure.focus}], "context":figure.context}),
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+    assert_eq!(format!("/api/projects/{}", job.project_id), project);
+    assert_eq!(job.page_id, page.id);
+    wait_render(http, &job.id).await?;
+
+    let finished: Page = http.read(&page_uri).await?;
+    let [panel] = finished.panels.as_slice() else {
+        return Err("工序应只有一张已保存的图".into());
+    };
+    let edited_project: Project = http.read(project).await?;
+    let actual = edited_project
+        .views
+        .iter()
+        .find(|view| view.id == panel.view_id)
+        .ok_or("没有已保存的图")?;
+    let ViewSource::Cad { recipe } = &actual.source else {
+        return Err("图未绑定真实 CAD 配方".into());
+    };
+    assert_eq!(recipe.side, figure.side);
+    let selected = recipe
+        .selectors
+        .iter()
+        .find(|selector| selector.role == SelectorRole::Focus)
+        .ok_or("没有绑定焦点")?;
+    assert_eq!(selected.occurrence_path, figure.focus);
+
+    let mut png_url = http.origin.join(&format!("{project}/files/"))?;
+    {
+        let mut segments = png_url.path_segments_mut().map_err(|()| "无效文件 URL")?;
+        segments.pop_if_empty();
+        for segment in panel.image.split('/') {
+            segments.push(segment);
+        }
+    }
+    let png = http.get(png_url.path()).await?.error_for_status()?;
+    assert_eq!(
+        png.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let png = png.bytes().await?;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let image = ImageEvidence {
+        code: finished.header.operation_code.clone(),
+        part,
+        sheet: finished.sheet_name.clone(),
+        panel: panel.id.clone(),
+        sha256: sha256_hex(&png),
+    };
+    eprintln!(
+        "{} render: {:?}, PNG {}",
+        image.code,
+        before.elapsed(),
+        image.sha256
+    );
+    Ok((finished, image))
+}
+
+fn assert_step(book: &BookView, sheet: &str, expected: &str) -> TestResult {
+    let displayed = book.sheet(sheet)?.text("A5")?.unwrap_or_default();
+    assert_eq!(displayed, format!("1、{expected}"), "{sheet} A5");
+    Ok(())
+}
+
 async fn upload_return(
     http: &Http,
     project: &str,
@@ -612,7 +823,7 @@ async fn wait_render(http: &Http, id: &str) -> TestResult {
         match job.state {
             RenderJobState::Done { .. } => return Ok(()),
             RenderJobState::Running { .. } => sleep(Duration::from_millis(200)).await,
-            RenderJobState::Failed { reason, .. } => {
+            RenderJobState::Failed { reason } => {
                 return Err(format!("真实出图失败：{reason}").into());
             }
         }
@@ -644,7 +855,7 @@ async fn workbook(http: &Http, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 struct ImageEvidence {
-    code: &'static str,
+    code: String,
     part: &'static str,
     sheet: String,
     panel: String,
@@ -654,8 +865,17 @@ struct ImageEvidence {
 fn assert_picture(bytes: &[u8], expected: &ImageEvidence) -> TestResult {
     let view = BookView::open(bytes)?;
     let sheet = view.sheet(&expected.sheet)?;
-    assert_eq!(sheet.text("S1")?.as_deref(), Some(expected.code));
+    assert_eq!(sheet.text("S1")?.as_deref(), Some(expected.code.as_str()));
     assert_eq!(sheet.text("B28")?.as_deref(), Some(expected.part));
+    assert_eq!(
+        sheet
+            .shapes()
+            .iter()
+            .filter(|shape| shape.kind == ShapeKind::Picture)
+            .count(),
+        1,
+        "同一工序不应混入别的版本或工序的图片"
+    );
     let anchor = sheet
         .shape(&expected.panel)
         .and_then(|s| s.from)
