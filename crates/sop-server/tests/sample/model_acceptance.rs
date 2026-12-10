@@ -26,7 +26,9 @@ pub(super) fn check<'a>(
     png: &[u8],
 ) -> Result {
     let pages: Vec<_> = pages.into_iter().collect();
-    assert_eq!(pages.len(), 2);
+    let require =
+        |ok: bool, reason: &'static str| -> Result { if ok { Ok(()) } else { Err(reason.into()) } };
+    require(pages.len() == 2, "应有两道工序")?;
     let input = |code| {
         pages
             .iter()
@@ -38,7 +40,7 @@ pub(super) fn check<'a>(
     let [panel] = target.panels.as_slice() else {
         return Err("A01 必须恰有一张图".into());
     };
-    assert!(other.panels.is_empty());
+    require(other.panels.is_empty(), "A02 不能有配图")?;
     let view = project
         .views
         .iter()
@@ -53,73 +55,82 @@ pub(super) fn check<'a>(
         .filter(|selector| selector.role == SelectorRole::Focus)
         .map(|selector| selector.occurrence_path.as_str())
         .collect();
-    assert_eq!(focus, ["2/5"]);
+    require(focus == ["2/5"], "图稿焦点不是已指定的实例")?;
     let [revision] = review.history.revisions.as_slice() else {
         return Err("必须仅有一份修订".into());
     };
-    assert_eq!(revision.number, 1);
-    assert!(review.history.signatures.is_empty());
-    assert!(
+    require(
+        revision.number == 1 && review.history.signatures.is_empty(),
+        "必须是未署名 R1",
+    )?;
+    require(
         review
             .gates
             .iter()
-            .any(|gate| gate.revision == 1 && gate.gate == SignGate::Draft)
-    );
-    assert_eq!(receipt.project_id, project.id);
-    assert_eq!(receipt.revision, 1);
+            .any(|gate| gate.revision == 1 && gate.gate == SignGate::Draft),
+        "R1 不在草稿状态",
+    )?;
+    require(
+        receipt.project_id == project.id && receipt.revision == 1,
+        "归档回执不对应项目 R1",
+    )?;
     let book_sha = sha256_hex(xlsx);
-    assert_eq!(receipt.xlsx_sha256, book_sha);
-    assert_eq!(revision.file.sha256, book_sha);
+    require(
+        receipt.xlsx_sha256 == book_sha && revision.file.sha256 == book_sha,
+        "工作簿与归档摘要不一致",
+    )?;
     let book = BookView::open(xlsx)?;
     let sheet = book.sheet(&target.sheet_name)?;
-    assert!(
+    require(
         sheet.text("S1")?.as_deref() == Some("A01"),
-        "A01 工序号不匹配"
-    );
-    assert!(
+        "A01 工序号不匹配",
+    )?;
+    require(
         sheet.text("B28")?.as_deref() == Some("PART-1"),
-        "B28 不是已知 BOM 料号"
-    );
+        "B28 不是已知 BOM 料号",
+    )?;
     let [step] = target.steps.as_slice() else {
         return Err("A01 应有且仅有一句实际作业步骤".into());
     };
-    assert!(
+    require(
         !step.trim().is_empty() && step != HOLD_STEP,
-        "必须用真正的步骤代替占位"
-    );
-    assert!(
+        "必须用真正的步骤代替占位",
+    )?;
+    require(
         sheet.text("A5")? == Some(format!("1、{step}")),
-        "A5 与已保存作业步骤不一致"
-    );
+        "A5 与已保存作业步骤不一致",
+    )?;
     let from = sheet
         .shape(&panel.id)
         .and_then(|shape| shape.from)
         .ok_or("缺少 A01 锚点")?;
-    assert_eq!((from.col, from.row), (14, 3));
-    assert_eq!(
+    require((from.col, from.row) == (14, 3), "A01 配图不在 O4")?;
+    require(
         sheet
             .shapes()
             .iter()
             .filter(|s| s.kind == ShapeKind::Picture)
-            .count(),
-        1
-    );
+            .count()
+            == 1,
+        "A01 工作表必须只有一张配图",
+    )?;
     let other = book.sheet(&other.sheet_name)?;
-    assert!(
+    require(
         other.text("S1")?.as_deref() == Some("A02"),
-        "A02 工序号不匹配"
-    );
-    assert!(
+        "A02 工序号不匹配",
+    )?;
+    require(
         other
             .shapes()
             .iter()
-            .all(|shape| shape.kind != ShapeKind::Picture)
-    );
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert!(
+            .all(|shape| shape.kind != ShapeKind::Picture),
+        "A02 工作表不应新增图片",
+    )?;
+    require(png.starts_with(b"\x89PNG\r\n\x1a\n"), "下载图不是 PNG")?;
+    require(
         embedded_png(xlsx, &target.sheet_name, &panel.id)? == png,
-        "O4 内嵌图与下载 PNG 字节不一致"
-    );
+        "O4 内嵌图与下载 PNG 字节不一致",
+    )?;
     let ReceiptWorkbook::Observed {
         embedded_pictures, ..
     } = &receipt.workbook
@@ -129,10 +140,13 @@ pub(super) fn check<'a>(
     let [picture] = embedded_pictures.as_slice() else {
         return Err("归档必须仅有一张图".into());
     };
-    assert_eq!(picture.sheet_name, target.sheet_name);
-    assert_eq!(picture.drawing_name, panel.id);
-    assert_eq!(picture.from_cell.as_deref(), Some("O4"));
-    assert_eq!(picture.sha256, sha256_hex(png));
+    require(
+        picture.sheet_name == target.sheet_name
+            && picture.drawing_name == panel.id
+            && picture.from_cell.as_deref() == Some("O4")
+            && picture.sha256 == sha256_hex(png),
+        "归档回执与 O4 图稿不一致",
+    )?;
     Ok(())
 }
 
