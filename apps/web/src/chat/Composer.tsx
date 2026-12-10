@@ -1,5 +1,5 @@
 import {
-  ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, Square, X, Zap,
+  ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, PencilLine, Square, SquareSlash, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
@@ -8,6 +8,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
+import { Kbd } from "@/components/ui/kbd";
 import { Mention, MentionContent, MentionInput, MentionItem } from "@/components/ui/mention";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -24,6 +25,7 @@ import type { ModelRef } from "../model/ModelRef";
 import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { focusLabel, mentionItems, mentionReferences, modeLabels, referenceKey, type Workspace } from "./labels";
+import type { PromptStarter } from "./ChatStarters";
 import { DraftAttachments, type DraftFile, type FileAction } from "./DraftAttachments";
 import { DraftReferences } from "./DraftReferences";
 import { ModelPicker } from "./ModelPicker";
@@ -48,7 +50,7 @@ const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity
 export function Composer({
   draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
-  attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true,
+  attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true, commands = [],
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -87,6 +89,8 @@ export function Composer({
   modelUnavailable?: boolean;
   stillActive?: () => boolean;
   onNavigate?: (route: Route) => void;
+  /** 空输入框里键入 / 时列出的派活模板，选中只填入输入框。 */
+  commands?: PromptStarter[];
 }) {
   const statusId = useId();
   const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
@@ -98,6 +102,7 @@ export function Composer({
     setSelection({ projectId: mentionProject, ids });
   }
   const [mentionOpen, setMentionOpen] = useState(false);
+  const [commandsOpen, setCommandsOpen] = useState(false);
   // 已有对话的待发文件按对话留在本标签页，换对话再回来仍在。
   const [draftFiles] = useState(() => attachmentDraft(draftKey));
   const files = useSyncExternalStore(draftFiles.subscribe, draftFiles.getSnapshot);
@@ -185,6 +190,9 @@ export function Composer({
   }, [value, mentions.length, files.length, preparing, running, disabled, onValue, inputRef]);
   const placeholder = disabled ? "对话暂不可用" : stopping ? "等待本轮停止，可以先编辑草稿" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
+  const commandMenu = commands.length > 0 && !disabled;
+  // 菜单随断线或导入卸下时不走 onOpenChange；不复位的话条件恢复时会自己弹出来抢焦点。
+  if (commandsOpen && !commandMenu) setCommandsOpen(false);
   const items = mentionItems(mentionProject ? ws : undefined);
   const byValue = new Map(items.map((item) => [item.value, item]));
   const focusOn = focus && dismissed !== focusKey && byValue.has(referenceKey(focus)) ? focus : undefined;
@@ -282,6 +290,11 @@ export function Composer({
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (mentionOpen || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.key === "/" && !value && commandMenu && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      setCommandsOpen(true);
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       // A file-only draft is sent from the named button, not from an empty textarea.
@@ -383,7 +396,6 @@ export function Composer({
   };
 
   const header = focusOn || references.length > 0 || files.length > 0;
-  const hasDraft = !empty || files.length > 0;
   const processing = fileAction?.action === "check" ? "正在检查 XLSX" : fileAction?.action === "upload" ? "正在上传附件"
     : fileAction?.action === "workbook" ? "正在处理工作簿" : sending ? "正在发送" : undefined;
   const status: { label: string; tone: WorkbenchTone } | undefined =
@@ -406,12 +418,6 @@ export function Composer({
         <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
       </div>}
       <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg bg-background">
-        <InputGroupAddon align="block-start" className="justify-between gap-2 rounded-t-lg border-b bg-muted/30 px-2.5 py-1.5">
-          <span className="text-xs font-medium text-foreground">{hasDraft ? "未发送草稿" : "消息"}</span>
-          <span id={statusId} role="status" className="min-w-0 text-right empty:hidden">
-            {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
-          </span>
-        </InputGroupAddon>
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
@@ -452,7 +458,7 @@ export function Composer({
               }} remove={(id) => { remove(id); inputRef.current?.focus({ preventScroll: true }); }} />
           </InputGroupAddon>
         )}
-        <InputGroupAddon align="block-end" className="grid min-w-0 gap-2 border-t bg-muted/20 px-2.5 py-2 @min-[34rem]/composer:grid-cols-[minmax(0,1fr)_auto]">
+        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-2 gap-y-1.5 px-2 pt-1 pb-2">
           <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -486,8 +492,37 @@ export function Composer({
               </DropdownMenuContent>
             </DropdownMenu>
             <ModelPicker settings={settings} model={model} disabled={disabled} onModel={onModel} />
+            {commandMenu && <DropdownMenu open={commandsOpen} onOpenChange={setCommandsOpen}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <InputGroupButton size="icon-xs" aria-label="快捷指令"><SquareSlash /></InputGroupButton>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent>快捷指令 <Kbd>/</Kbd></TooltipContent>
+              </Tooltip>
+              <DropdownMenuContent align="start" collisionPadding={8} className="w-64 max-w-[calc(100dvw-1rem)]"
+                onCloseAutoFocus={(e) => {
+                  e.preventDefault();
+                  const input = inputRef.current;
+                  input?.focus();
+                  input?.setSelectionRange(input.value.length, input.value.length);
+                }}>
+                <DropdownMenuGroup>
+                  {commands.map((command) => (
+                    <DropdownMenuItem key={command.label} disabled={!empty} className="whitespace-normal wrap-anywhere"
+                      onSelect={() => onValue(command.prompt)}>
+                      <PencilLine />{command.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>}
           </div>
-          <div role="group" aria-label="消息发送动作" className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          <div role="group" aria-label="消息发送动作" className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+            <span id={statusId} role="status" className="min-w-0 empty:hidden">
+              {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
+            </span>
             {running && <>
               <Tooltip>
                 <TooltipTrigger asChild><Button size="sm" variant="ghost" aria-label="停止本轮" aria-disabled={stopping}

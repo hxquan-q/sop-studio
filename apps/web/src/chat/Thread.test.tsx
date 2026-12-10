@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { MessageScrollerProvider } from "@/components/ui/message-scroller";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ChatEvent } from "../model/ChatEvent";
 import { replay } from "./replay";
 import { Thread, type ThreadContext } from "./Thread";
@@ -45,8 +46,9 @@ it("模型处理只显示公开状态和时间，不提供可展开的内部内�
 
   const reply = { ...event(3, { kind: "reply", text: "合成公开答复" }), at: "2026-01-01T00:00:02Z" };
   rerender(<MessageScrollerProvider><Thread ctx={view([reply])} /></MessageScrollerProvider>);
-  expect(screen.getByText("模型处理", { exact: true })).toBeVisible();
-  expect(screen.getByText("2 秒", { exact: true })).toBeVisible();
+  const thought = screen.getByText("模型处理", { exact: true }).closest("[data-slot=trace-line]");
+  expect(thought).toBeVisible();
+  expect(thought).toHaveTextContent("2 秒");
   expect(screen.getByText("合成公开答复")).toBeVisible();
   expect(container).not.toHaveTextContent("synthetic-nonpublic-marker");
 });
@@ -134,7 +136,7 @@ it("只在同项目、同轮有真实生成回执及归档时显示可定位的�
     project: { id: "p", name: "合成工程", model: "", revision: "", views: [], datums: [], substitutions: [], book: [], route: [] } };
   ws.revisions = [2, 3, 4, 5, 6, 7, 9, 10].map((number) => revision(number));
   const current = context(state, { ws, cid: "c1", conversationProject: "p" });
-  const view = (ctx: ThreadContext) => <MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>;
+  const view = (ctx: ThreadContext) => <TooltipProvider><MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider></TooltipProvider>;
   const { rerender } = render(view(current));
   expect(screen.getByRole("link", { name: "查看修订 R2 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/2");
   expect(screen.getByRole("link", { name: "查看修订 R3 · 合成工程" })).toHaveAttribute("href", "/?project=p#/review/3");
@@ -301,4 +303,45 @@ it("仅结构化 view_image 授权阻断显示待人工核图，而不泄露路�
   expect(trace.queryByRole("button", { name: /重试|核图操作/ })).toBeNull();
   expect(trace.queryByRole("link")).toBeNull();
   expect(container).not.toHaveTextContent(secret);
+});
+
+it("执行记录摘要按出图作业结论计失败，按回执计未获准，正常返回的调用不上色", () => {
+  const state = replay([
+    event(1, { kind: "turnStarted", message: { text: "合成出图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, { kind: "toolCall", callId: "r", tool: "render", title: "合成出图", input: "{}" }),
+    event(3, { kind: "toolResult", callId: "r", outcome: { kind: "ok" }, output: "", pages: [], renderJobId: "render-1" }),
+    event(4, { kind: "job", jobId: "render-1", title: "合成出图", done: 0, total: 1, state: { kind: "failed", message: "合成错误" } }),
+    event(5, { kind: "toolCall", callId: "g", tool: "render_targets", title: "合成核对", input: "{}" }),
+    event(6, { kind: "toolResult", callId: "g", outcome: { kind: "blocked", reason: "合成门禁" }, output: "", pages: [] }),
+    event(7, { kind: "toolCall", callId: "b", tool: "bom", title: "合成读取", input: "{}" }),
+    event(8, { kind: "toolResult", callId: "b", outcome: { kind: "ok" }, output: "", pages: [] }),
+    event(9, { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 }),
+  ]);
+  const view = within(render(<TooltipProvider><MessageScrollerProvider><Thread ctx={context(state)} /></MessageScrollerProvider></TooltipProvider>).container);
+  const summary = view.getByRole("group", { name: "执行记录" }).querySelector("summary")!;
+  expect(summary).toHaveTextContent("工具 3 次");
+  expect(summary).toHaveTextContent("失败 1");
+  expect(summary).toHaveTextContent("未获准 1");
+  const done = within(view.getByRole("button", { name: /合成读取/ })).getByText("调用完成");
+  expect(done).not.toHaveClass("text-success");
+});
+
+it("复制回复只复制本轮公开回复，成功和失败都播报", async () => {
+  const state = replay([
+    event(1, { kind: "turnStarted", message: { text: "合成请求", mentions: [], attachments: [] }, mode: "ask", model: agent.model }),
+    event(2, { kind: "reply", text: "合成第一段" }),
+    event(3, { kind: "toolCall", callId: "b", tool: "bom", title: "合成读取", input: "{}" }),
+    event(4, { kind: "toolResult", callId: "b", outcome: { kind: "ok" }, output: "synthetic-tool-output", pages: [] }),
+    event(5, { kind: "reply", text: "合成第二段" }),
+    event(6, { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 }),
+  ]);
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const view = within(render(<TooltipProvider><MessageScrollerProvider><Thread ctx={context(state)} /></MessageScrollerProvider></TooltipProvider>).container);
+  fireEvent.click(view.getByRole("button", { name: "复制回复" }));
+  expect(writeText).toHaveBeenCalledWith("合成第一段\n\n合成第二段");
+  expect(await view.findByRole("button", { name: "已复制回复" })).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: "已复制回复" }));
+  expect(await view.findByRole("button", { name: "复制失败" })).toBeVisible();
+  expect(view.getByText("复制失败", { selector: "[aria-live]" })).toBeInTheDocument();
 });

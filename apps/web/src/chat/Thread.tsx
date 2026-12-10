@@ -1,8 +1,8 @@
 import {
-  Activity, ArrowUpRight, ChevronRight, CircleCheck, CircleMinus, FileSpreadsheet, FileText, GitMerge, Hourglass, Image, ListChecks,
-  LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
+  Activity, ArrowUpRight, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Copy, FileSpreadsheet, FileText, GitMerge, Hourglass, Image,
+  ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { Markdown } from "@/components/markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
@@ -18,6 +18,7 @@ import { Message, MessageContent, MessageFooter, MessageHeader } from "@/compone
 import { Separator } from "@/components/ui/separator";
 import { MessageScrollerItem, useMessageScroller } from "@/components/ui/message-scroller";
 import { Progress } from "@/components/ui/progress";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
@@ -32,7 +33,7 @@ import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePreviewDialog";
-import { measuredProgress, renderEvidence, renderJobEvidence, type ToolPhase } from "./executionStatus";
+import { measuredProgress, renderEvidence, renderJobEvidence, toolState, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
@@ -136,7 +137,10 @@ function TurnItems({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   <span className="text-xs text-muted-foreground">有工具未完成或结果未确认</span>
                   <Button type="button" size="xs" variant="outline" onClick={() => ctx.restoreRequest(turn.message)}>编辑此轮请求</Button>
                 </div>}
-                {isTail && turn.outcome && <MessageFooter className="flex-wrap px-0 font-normal wrap-anywhere">{turnFooter(turn)}</MessageFooter>}
+                {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1 px-0 font-normal wrap-anywhere">
+                  <CopyReply text={replyText(turn)} />
+                  <span>{turnFooter(turn)}</span>
+                </MessageFooter>}
               </MessageContent>
             </Message>
           </MessageScrollerItem>
@@ -153,6 +157,81 @@ function turnFooter(turn: TurnView) {
   const pages = changedPages(turn.writes).length;
   if (pages) parts.push(`改了 ${pages} 页`);
   return parts.join(" · ");
+}
+
+/** 本轮主 Agent 的公开回复，插话前后的各段按先后接起来。 */
+function replyText(turn: TurnView) {
+  return turn.parts.flatMap((part) => part.kind === "reply" && part.text.trim() ? [part.text.trim()] : []).join("\n\n");
+}
+
+function CopyReply({ text }: { text: string }) {
+  const [result, setResult] = useState<"copied" | "failed">();
+  useEffect(() => {
+    if (!result) return;
+    const timer = setTimeout(() => setResult(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
+  if (!text) return null;
+  const label = result === "copied" ? "已复制回复" : result === "failed" ? "复制失败" : "复制回复";
+  return (
+    <>
+      <span aria-live="polite" className="sr-only">{result ? label : ""}</span>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button type="button" size="icon-xs" variant="ghost" aria-label={label}
+            className={cn("-ml-1 text-muted-foreground", result === "failed" && "text-destructive hover:text-destructive")}
+            onClick={() => {
+              navigator.clipboard.writeText(text).then(() => setResult("copied"), () => setResult("failed"));
+            }}>
+            {result === "copied" ? <Check /> : result === "failed" ? <CircleAlert /> : <Copy />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+    </>
+  );
+}
+
+function useNow(ticking: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  return now;
+}
+
+/** 执行记录收起时的一行：工具次数、用时，只把失败和未获准单独标出来。 */
+function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: ToolPhase; ctx: ThreadContext; live: boolean }) {
+  const now = useNow(live);
+  const calls = blocks.flatMap((block) => block.kind === "tools" ? block.calls : []);
+  const spans = blocks.flatMap((block) => block.kind === "thought" ? [[block.startedAt, block.endedAt]]
+    : block.kind === "tools" ? block.calls.map((call) => [call.startedAt, call.finishedAt]) : []);
+  const starts = spans.map(([at]) => Date.parse(at ?? "")).filter(Number.isFinite);
+  const ends = spans.map(([, at]) => Date.parse(at ?? "")).filter(Number.isFinite);
+  const start = starts.length ? Math.min(...starts) : undefined;
+  const end = live ? now : ends.length ? Math.max(...ends) : undefined;
+  const elapsed = start !== undefined && end !== undefined && end >= start ? end - start : undefined;
+  let failed = 0;
+  let blocked = 0;
+  for (const call of calls) {
+    const state = toolState(call, phase);
+    if (state === "failed" || renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.kind === "failed") failed += 1;
+    else if (state === "blocked") blocked += 1;
+  }
+  const current = live ? calls.findLast((call) => !call.outcome)?.title : undefined;
+  return (
+    <>
+      {current && <span className="min-w-0 max-w-full truncate text-foreground" title={current}>{current}</span>}
+      {calls.length > 0 && <span className="shrink-0">工具 {calls.length} 次</span>}
+      {/* summary 是可聚焦控件，每秒改名会让读屏反复朗读；运行状态由标题栏的状态播报。 */}
+      {elapsed !== undefined && <span aria-hidden={live || undefined} className="shrink-0">{formatDuration(elapsed)}</span>}
+      {failed > 0 && <WorkbenchStatus tone="danger">{`失败 ${failed}`}</WorkbenchStatus>}
+      {blocked > 0 && <WorkbenchStatus tone="warning">{`未获准 ${blocked}`}</WorkbenchStatus>}
+    </>
+  );
 }
 
 function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx: ThreadContext }) {
@@ -225,14 +304,19 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
     );
   }
 
-  return groups.map((group) => {
+  return groups.map((group, index) => {
     if (group.kind === "process") {
       const settled = turn.outcome?.kind === "completed" && group.blocks.every((block) =>
         block.kind === "thought" || (block.kind === "tools" && block.calls.every((call) => call.outcome?.kind === "ok")));
+      const running = live && isTail && index === groups.length - 1;
       return (
-        <details key={group.key} aria-label="执行记录" open={!settled} className="min-w-0 rounded-md bg-muted/30 px-2 py-1">
-          <summary className="flex min-w-0 cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <Activity aria-hidden="true" className="size-3.5 shrink-0" />执行记录
+        <details key={group.key} aria-label="执行记录" open={!settled} className="group/process min-w-0 rounded-md bg-muted/30 px-2 py-1">
+          <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground [&::-webkit-details-marker]:hidden">
+            {running
+              ? <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 text-primary motion-safe:animate-spin" />
+              : <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-open/process:rotate-90" />}
+            <span className="shrink-0 font-medium text-foreground">执行记录</span>
+            <ProcessDigest blocks={group.blocks} phase={phase} ctx={ctx} live={running} />
           </summary>
           <div className="mt-1.5 flex flex-col gap-1.5">{group.blocks.map(renderBlock)}</div>
         </details>

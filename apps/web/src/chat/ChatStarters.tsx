@@ -7,9 +7,15 @@ import type { Reference } from "../model/Reference";
 import type { Workspace } from "./labels";
 
 type Starter = { label: string; route: Route } | { label: string; prompt: string };
+export type PromptStarter = Extract<Starter, { prompt: string }>;
 
 const SOURCES: Route = { page: "project" };
 const ENGINEER = "不要代替工程师确认草稿、署名或放行。";
+
+/** 按项目资料和当前工序给出的下一步；空对话的起点和输入框的 / 快捷指令共用。 */
+export function starterPrompts(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined) {
+  return nextSteps(ws, snapshot, focus).filter((step): step is PromptStarter => "prompt" in step);
+}
 
 function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined): Starter[] {
   if (!ws) return [];

@@ -12,7 +12,7 @@ import type { JobView, ToolCall } from "./replay";
 import { toolAnchorId } from "./turnNavigation";
 
 const STATES: Record<ToolState, { label: string; tone: WorkbenchTone; icon: LucideIcon }> = {
-  done: { label: "调用完成", tone: "success", icon: CircleCheck },
+  done: { label: "调用完成", tone: "neutral", icon: CircleCheck },
   running: { label: "调用中", tone: "info", icon: LoaderCircle },
   paused: { label: "暂停待回执", tone: "warning", icon: Pause },
   unsynced: { label: "调用未同步", tone: "neutral", icon: Unplug },

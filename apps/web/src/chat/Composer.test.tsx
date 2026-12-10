@@ -296,10 +296,9 @@ it.each(["下一轮", "连接短暂中断"] as const)("等待上传时%s使原�
   expect(uploadAttachment).toHaveBeenCalledOnce();
 });
 
-it("未发送草稿、实际文件阻断和当前轮发送方式都通过文字呈现", () => {
+it("实际文件阻断和当前轮发送方式都通过文字呈现", () => {
   const { drop, onSend, onStop } = renderComposer({ running: true });
   const form = screen.getByRole("group", { name: "Agent 输入区" });
-  expect(within(form).getByText("未发送草稿")).toBeVisible();
   expect(within(form).getByRole("status")).toHaveTextContent("本轮进行中");
   const actions = within(form).getByRole("group", { name: "消息发送动作" });
   expect(within(actions).getByRole("button", { name: "停止本轮" })).toHaveTextContent("停止");
@@ -532,4 +531,32 @@ it("已删除会话淘汰正在上传的队列，迟到的回执不会再写回�
   expect(uploadAttachment).toHaveBeenCalledExactlyOnceWith("c1", step);
   expect(mount.onSend).not.toHaveBeenCalled();
   expect(sessionStorage.getItem("sop-studio.draft:c1")).toBeNull();
+});
+
+it("空输入框键入 / 打开快捷指令，选中只填入不发送；正文中的 / 照常输入", async () => {
+  const commands = [{ label: "生成 XLSX 与独立复审", prompt: "合成复审指令" }];
+  const { onValue, onSend, update } = renderComposer({ value: "", commands });
+  const input = screen.getByRole("combobox", { name: "消息" });
+  fireEvent.keyDown(input, { key: "/" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "生成 XLSX 与独立复审" }));
+  expect(onValue).toHaveBeenCalledExactlyOnceWith("合成复审指令");
+  update({ value: "合成复审指令", commands });
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "消息" })).toHaveFocus());
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("合成复审指令");
+  expect(onSend).not.toHaveBeenCalled();
+
+  update({ value: "A05", commands });
+  expect(fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "/" })).toBe(true);
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+});
+
+it("快捷指令打开时输入框被禁用，恢复后菜单不会自己弹出", async () => {
+  const commands = [{ label: "生成 XLSX 与独立复审", prompt: "合成复审指令" }];
+  const { update } = renderComposer({ value: "", commands });
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "/" });
+  expect(await screen.findByRole("menu")).toBeInTheDocument();
+  update({ value: "", commands, disabled: true });
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  update({ value: "", commands, disabled: false });
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 });

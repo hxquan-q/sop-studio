@@ -27,7 +27,7 @@
 | 复审、Agent 写入 | `bg-review-soft text-review` |
 | 错误、阻断 | `bg-destructive-soft text-destructive` |
 
-工作台中的状态统一用 `WorkbenchStatus`（封装 `Badge variant="outline"`），不在业务页拼颜色。未知、未运行、没有数据都不是「成功」；不要用绿色代替后端结论。
+工作台中的状态统一用 `WorkbenchStatus`（封装 `Badge variant="outline"`），不在业务页拼颜色。未知、未运行、没有数据都不是「成功」；不要用绿色代替后端结论。Agent 执行过程里正常返回的工具调用用 `neutral`，绿色留给任务、出图和产物的完成；彩色只给需要处理或仍在进行的项。
 
 ## 字与密度
 

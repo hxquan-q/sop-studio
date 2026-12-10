@@ -20,7 +20,7 @@ import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { discardAttachmentDraft } from "./attachmentDraft";
 import { ChatProjectContext } from "./ChatProjectContext";
-import { ChatStarters } from "./ChatStarters";
+import { ChatStarters, starterPrompts } from "./ChatStarters";
 import { Composer } from "./Composer";
 import { adoptDraft, readDraft, saveDraft } from "./drafts";
 import { groupByProject, History } from "./History";
@@ -506,6 +506,7 @@ export function ChatPanel({
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
             running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
+            commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus) : undefined}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
           </div>
