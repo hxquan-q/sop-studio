@@ -32,6 +32,7 @@ import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
 import { ModelViewer, WorkbenchModelDialog } from "./ModelViewer";
+import type { Vec3 } from "./modelFrame";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { RenderStatus } from "./RenderStatus";
 import { SheetPreview } from "./SheetPreview";
@@ -134,6 +135,8 @@ function PageWorkspace({
   const [dock, setDock] = useState<Dock | null>(null);
   const [tab, setTab] = useState("page");
   const [fill, setFill] = useState<FocusFill>();
+  const [currentView, setCurrentView] = useState<() => Vec3>();
+  const onView = useCallback((read: (() => Vec3) | undefined) => setCurrentView(() => read), []);
   const dockId = useId();
   const aside = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
@@ -267,7 +270,8 @@ function PageWorkspace({
         {dock?.kind === "render" && authoring && render && (
           <ModelViewer projectId={project.id}
             focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
-            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))} />
+            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
+            onView={onView} />
         )}
         <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
       </div>
@@ -281,7 +285,7 @@ function PageWorkspace({
             locked={authoring.locked} save={(recipe) => authoring.save(page.id, recipe)} close={closeDock} />
         ) : dock.kind === "render" && authoring && render ? (
           <RenderForm page={page} ingest={authoring.ingest} slots={slots} start={(order) => render.start(page.id, order)} close={closeDock}
-            fill={fill} />
+            fill={fill} currentView={currentView} />
         ) : <>
           <div className="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-2">
             <h2 className="text-sm font-semibold">{selected ? "字段检查" : "工序检查器"}</h2>

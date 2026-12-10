@@ -40,6 +40,7 @@ fn repeated_default_names_keep_each_label_bound_to_its_own_occurrence() -> TestR
         },
         explode: None,
         section: None,
+        view_direction: None,
     };
     let output = native.render(&request)?;
     assert_eq!(output.callouts.len(), 2);

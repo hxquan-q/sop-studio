@@ -1,7 +1,7 @@
 import { Box3, Group, Mesh, PerspectiveCamera, Ray, Raycaster, Vector3, type Object3D } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { describe, expect, it } from "vitest";
-import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, toSolidCraft, type Vec3 } from "./modelFrame";
+import { assemblyTree, glbToSolidCraft, solidCraftRay, toNdc, toSolidCraft, viewDirection, type Vec3 } from "./modelFrame";
 
 /** 按 glTF 2.0 二进制格式拼一个 GLB：头、JSON 块、BIN 块，各块按 4 字节对齐。 */
 function glb(json: object, bin: Uint8Array): ArrayBuffer {
@@ -144,6 +144,33 @@ describe("视线", () => {
     expect(toNdc(110, 70, rect)).toEqual({ x: 0, y: 0 });
     expect(toNdc(10, 20, rect)).toEqual({ x: -1, y: 1 });
     expect(toNdc(210, 120, rect)).toEqual({ x: 1, y: -1 });
+  });
+});
+
+describe("观察方向", () => {
+  /** SolidCraft 环绕相机的视线方向，与 sop-render `Orbit::forward` 同一公式。 */
+  const forward = (yaw: number, pitch: number): Vec3 => [
+    Math.sin(yaw) * Math.cos(pitch),
+    Math.cos(yaw) * Math.cos(pitch),
+    -Math.sin(pitch),
+  ];
+
+  it("预览相机的方向就是 SolidCraft 环绕相机的视线方向", () => {
+    const target = new Vector3(25.8, 144.4, 9.35);
+    for (const [yaw, pitch] of [[0.6, 0.55], [0.52, 0.78], [-2.1, -0.3], [3.0, 1.2]] as const) {
+      const look = forward(yaw, pitch);
+      const camera = new PerspectiveCamera();
+      camera.up.set(0, 0, 1);
+      camera.position.copy(target).addScaledVector(new Vector3(...look), -300);
+      camera.lookAt(target);
+      expectClose(viewDirection(camera), look);
+    }
+  });
+
+  it("SolidCraft 的 Z 朝上对应 glTF 的 Y 朝上，+Y 对应 glTF 的 −Z", () => {
+    const toGlb = glbToSolidCraft().invert();
+    expectClose(new Vector3(0, 0, 1).transformDirection(toGlb).toArray() as Vec3, [0, 1, 0]);
+    expectClose(new Vector3(0, 1, 0).transformDirection(toGlb).toArray() as Vec3, [0, 0, -1]);
   });
 });
 

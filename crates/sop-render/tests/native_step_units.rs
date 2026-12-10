@@ -41,6 +41,7 @@ fn order(slot: u8, occurrence: &str) -> ViewRequest {
         },
         explode: None,
         section: None,
+        view_direction: None,
     }
 }
 

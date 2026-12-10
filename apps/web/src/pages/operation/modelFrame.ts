@@ -47,6 +47,11 @@ export function solidCraftRay(camera: Camera, ndc: { x: number; y: number }): { 
   };
 }
 
+/** 相机从自身指向目标的单位方向，用场景世界坐标，也就是 SolidCraft 坐标，可直接作为出图的观察方向。 */
+export function viewDirection(camera: Camera): Vec3 {
+  return camera.getWorldDirection(new Vector3()).toArray() as Vec3;
+}
+
 export type TreeNode = { id: number; name: string; children: TreeNode[] };
 
 /**

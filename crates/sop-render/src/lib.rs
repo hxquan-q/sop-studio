@@ -59,6 +59,9 @@ pub struct ViewRequest {
     pub explode: Option<Explode>,
     /// 剖开后出图，锚点只取保留一侧的命中。
     pub section: Option<SectionPlane>,
+    /// 观察方向：世界坐标（Z 轴朝上）中从相机指向目标的方向，按单位向量使用。给了就沿它看，
+    /// 取景距离和缩放仍自动决定，roll 为 0，也不换备选视角；只配正面图，不能和剖视图同时用。
+    pub view_direction: Option<[f64; 3]>,
 }
 
 /// 出图结果：带配方的视图、图片、排好的标注和需要工程师核对的问题。

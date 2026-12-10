@@ -1224,6 +1224,7 @@ fn view_request(
         rect: PANEL,
         explode: None,
         section: None,
+        view_direction: None,
     }
 }
 

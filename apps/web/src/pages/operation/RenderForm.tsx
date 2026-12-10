@@ -1,6 +1,7 @@
 import { Plus, Trash2 } from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -39,18 +40,25 @@ export function pickedFocus(groups: ReturnType<typeof focusGroups>, occurrence: 
 /** 三维视图送来的焦点选项；`seq` 每次填入加一，同一选项也能再填。 */
 export type FocusFill = { option: string; seq: number };
 
-export function RenderForm({ page, ingest, slots, start, close, fill }: {
+/**
+ * `currentView` 在三维预览载入模型后给出，读当前视角的观察方向；用当前视角时只出正面图。
+ */
+export function RenderForm({ page, ingest, slots, start, close, fill, currentView }: {
   page: Page;
   ingest: IngestRecord;
   slots: string[];
   start: (order: ViewOrder) => Promise<void>;
   close: () => void;
   fill?: FocusFill;
+  currentView?: () => [number, number, number];
 }) {
   const fieldId = useId();
   const groups = focusGroups(page, ingest);
   const [purpose, setPurpose] = useState<ViewPurpose>(groups.length ? "localAssembly" : "overview");
-  const [side, setSide] = useState<Side>("front");
+  const [chosenSide, setSide] = useState<Side>("front");
+  const [selectedView, setSelectedView] = useState<typeof currentView>();
+  const viewing = selectedView !== undefined;
+  const side: Side = viewing ? "front" : chosenSide;
   const [rows, setRows] = useState<number[]>([0]);
   const [nextId, setNextId] = useState(1);
   const [chosen, setChosen] = useState<Record<number, string>>({});
@@ -81,6 +89,10 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
+    if (viewing && selectedView !== currentView) {
+      setError("三维预览已变更，请重新选择或取消「用当前视角」");
+      return;
+    }
     const form = new FormData(event.currentTarget);
     const field = (name: string) => String(form.get(name) ?? "").trim();
     const focus = purpose === "overview" ? [] : rows.map((row) => {
@@ -103,7 +115,10 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
     setSubmitting(true);
     setError("");
     try {
-      await start({ purpose, side, slot: Number(field("slot")), intent: field("intent"), focus });
+      await start({
+        purpose, side, slot: Number(field("slot")), intent: field("intent"), focus,
+        viewDirection: selectedView?.(),
+      });
       close();
     } catch (failure) {
       setError(errorText(failure));
@@ -126,13 +141,18 @@ export function RenderForm({ page, ingest, slots, start, close, fill }: {
         </Field>
         <Field>
           <FieldLabel htmlFor={`${fieldId}-side`}>观察方向</FieldLabel>
-          <select id={`${fieldId}-side`} className={selectClass} name="side" value={side} onChange={(event) => setSide(event.target.value as Side)}>
+          <select id={`${fieldId}-side`} className={selectClass} name="side" value={side} disabled={viewing} onChange={(event) => setSide(event.target.value as Side)}>
             <option value="front">正面</option>
             <option value="back">背面</option>
             <option value="both" disabled={slots.length < 2}>正反两面</option>
           </select>
         </Field>
       </div>
+      {(currentView || viewing) && <Field orientation="horizontal">
+        <Checkbox id={`${fieldId}-current-view`} checked={viewing}
+          onCheckedChange={(checked) => setSelectedView(() => checked === true ? currentView : undefined)} />
+        <FieldLabel htmlFor={`${fieldId}-current-view`}>用当前视角</FieldLabel>
+      </Field>}
       <Field>
         <FieldLabel htmlFor={`${fieldId}-slot`}>工作表图位</FieldLabel>
         <select id={`${fieldId}-slot`} className={selectClass} key={side} name="slot" defaultValue={Math.max(0, freeSlot)}>
