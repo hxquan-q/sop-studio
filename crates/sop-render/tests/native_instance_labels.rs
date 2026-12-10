@@ -19,6 +19,8 @@ fn repeated_default_names_keep_each_label_bound_to_its_own_occurrence() -> TestR
         view_id: "Panel_A01_0".into(),
         callout_prefix: "Callout_A01_0_".into(),
         purpose: ViewPurpose::LocalAssembly,
+        style: None,
+        direction: None,
         focus: ["2/4", "2/5"]
             .into_iter()
             .map(|occurrence| FocusTarget {
@@ -36,6 +38,8 @@ fn repeated_default_names_keep_each_label_bound_to_its_own_occurrence() -> TestR
             cx: 3_810_000,
             cy: 1_905_000,
         },
+        explode: None,
+        section: None,
     };
     let output = native.render(&request)?;
     assert_eq!(output.callouts.len(), 2);
