@@ -9,9 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, JobState, LedgerTask, MaterialAttr, ModelRef, Operation,
-    OperationKind, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision, Severity, Source, SourceKind,
-    SubAgentInfo, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage, WriteState,
+    FieldRef, Finding, FlowStep, JobState, LedgerTask, MaterialAttr, MaterialRole, ModelRef,
+    Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision, Severity,
+    Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn, TurnOutcome,
+    UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -276,6 +277,88 @@ pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> 
         });
     }
     Ok(out)
+}
+
+/// 有未确认草稿的页上，物料表里有、作业步骤里认不出的物料，每件一条阻断项。
+/// 认得出指步骤写了它的料号，或写了它的物料描述里本页其他物料没有的一段。
+/// 预制件不查；工程师确认草稿后也不再查。
+pub(crate) fn unnamed_materials(pages: &[Page], drafts: &[Finding]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for page in pages {
+        let drafted = drafts
+            .iter()
+            .any(|f| f.page_id.as_deref() == Some(page.id.as_str()));
+        if !drafted || page.steps.iter().all(|s| s.trim().is_empty()) {
+            continue;
+        }
+        let steps = plain(&page.steps.join("\n"));
+        let own: Vec<_> = page
+            .materials
+            .iter()
+            .filter(|m| !matches!(m.role, MaterialRole::Restated { .. }))
+            .collect();
+        let segments: Vec<Vec<String>> = own.iter().map(|m| name_segments(&m.name)).collect();
+        for (i, m) in own.iter().enumerate() {
+            let shared = |s: &String| {
+                segments
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && other.contains(s))
+            };
+            let named = steps.contains(&plain(&m.part_no))
+                || segments[i]
+                    .iter()
+                    .any(|s| !shared(s) && steps.contains(s.as_str()));
+            if named {
+                continue;
+            }
+            out.push(Finding {
+                id: format!("agent-steps:{}:{}", page.id, m.part_no),
+                severity: Severity::Blocking,
+                page_id: Some(page.id.clone()),
+                target: FieldRef::Text {
+                    section: TextSection::Steps,
+                    index: None,
+                },
+                message: format!(
+                    "物料表第{}行「{}」（{}）在作业步骤里没有写到，按当前物料表重写步骤",
+                    m.seq, m.name, m.part_no
+                ),
+                expected: None,
+                actual: None,
+                sources: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+/// 比对用：去掉空白，统一大小写、乘号和全角括号。
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '×' | '*' | '＊' => 'x',
+            '（' => '(',
+            '）' => ')',
+            c => c,
+        })
+        .collect()
+}
+
+/// 物料描述按反斜杠分段，去掉环保标记「Ro」，只留两个字以上的段。
+fn name_segments(name: &str) -> Vec<String> {
+    name.split('\\')
+        .map(|segment| {
+            let words: Vec<&str> = segment
+                .split_whitespace()
+                .filter(|w| !w.eq_ignore_ascii_case("ro") && !w.eq_ignore_ascii_case("rohs"))
+                .collect();
+            plain(&words.concat())
+        })
+        .filter(|s| s.chars().count() >= 2)
+        .collect()
 }
 
 impl Store {

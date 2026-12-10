@@ -2072,6 +2072,43 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
     Ok(())
 }
 
+/// 有 Agent 草稿的页，物料表里有而作业步骤没写到的物料逐件报出；步骤补上后不再报，
+/// 工程师确认草稿后也不再查。
+#[test]
+fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (_cid, turn) = running_turn(&mut store)?;
+    let unnamed = |store: &Store| -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(store
+            .review_state(ID)?
+            .history
+            .audits
+            .last()
+            .ok_or("没有复审")?
+            .findings
+            .iter()
+            .filter(|f| f.id.starts_with("agent-steps:"))
+            .map(|f| f.id.clone())
+            .collect())
+    };
+
+    store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
+    store.generate(ID)?;
+    assert_eq!(unnamed(&store)?, ["agent-steps:OP2:C-003"]);
+
+    store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        2,
+        vec![step("涂胶水后核对间隙")],
+    )?;
+    store.generate(ID)?;
+    assert!(unnamed(&store)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn reverting_a_turn_restores_its_drafts_but_keeps_later_edits() -> TestResult {
     let (_dir, mut store) = store()?;

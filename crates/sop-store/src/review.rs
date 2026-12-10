@@ -13,7 +13,7 @@ use sop_model::{
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
 
-use crate::chat::draft_findings;
+use crate::chat::{draft_findings, unnamed_materials};
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
@@ -484,6 +484,9 @@ impl Store {
         let agent_drafts = draft_findings(&self.db, id)?;
         if !agent_drafts.is_empty() {
             audit.verdict = Verdict::Draft;
+            audit
+                .findings
+                .extend(unnamed_materials(&self.pages(id)?, &agent_drafts));
             audit.findings.extend(agent_drafts);
             return Ok(());
         }
