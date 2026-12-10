@@ -282,7 +282,7 @@ pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> 
     Ok(out)
 }
 
-/// 未确认的草稿改过物料表、工序或作业步骤的页上，物料表里有、作业步骤里认不出的物料，
+/// 未确认的草稿改过物料表或作业步骤的页上，物料表里有、作业步骤里认不出的物料，
 /// 每件一条阻断项。认得出指步骤写了它的料号，或写了它的物料描述里本页其他物料没有的一个词。
 /// 预制件不查；工程师确认草稿后也不再查。
 pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Result<Vec<Finding>> {
@@ -298,7 +298,6 @@ pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Re
                 && matches!(
                     w.target,
                     FieldRef::Material { .. }
-                        | FieldRef::Operation { .. }
                         | FieldRef::Text {
                             section: TextSection::Steps,
                             ..
@@ -350,15 +349,13 @@ pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Re
     Ok(out)
 }
 
-/// 比对用：去掉空白，统一大小写、乘号和全角括号。
+/// 比对用：去掉空白和括号，统一大小写和乘号。
 fn plain(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
-        .filter(|c| !c.is_whitespace())
+        .filter(|c| !c.is_whitespace() && !matches!(c, '(' | ')' | '（' | '）'))
         .map(|c| match c {
             '×' | '*' | '＊' => 'x',
-            '（' => '(',
-            '）' => ')',
             c => c,
         })
         .collect()
@@ -1748,11 +1745,12 @@ impl Store {
                             apply_value(&mut page, &w.target, &origin.before, &f)?;
                             changed = true;
                         }
-                        // 照工程师答复写下的裁定随草稿一起撤掉。
+                        // 照工程师答复写下的裁定随草稿一起撤掉；工程师自己改的或确认的不动。
                         if let Some(at) = page.overrides.iter().rposition(|o| {
                             o.field == w.target
                                 && o.after == w.after
                                 && o.basis.kind == SourceKind::Engineer
+                                && o.basis.reference.ends_with(" 答复")
                                 && w.sources.contains(&o.basis)
                         }) {
                             page.overrides.remove(at);

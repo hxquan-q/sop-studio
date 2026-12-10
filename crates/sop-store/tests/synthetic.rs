@@ -2076,7 +2076,7 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
 }
 
 /// 草稿改过物料表或作业步骤的页，物料表里有而作业步骤没写到的物料逐件报出；
-/// 步骤补上后不再报。只改了页头的页不查。
+/// 步骤补上后不再报。只改了页头或工序类别的页不查。
 #[test]
 fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
     let (_dir, mut store) = store()?;
@@ -2105,10 +2105,25 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
         answer: None,
     };
     store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![esd])?;
+    store.draft_operation(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        2,
+        OperationDraft {
+            kind: Some(OperationKind::Inspection),
+            no_new_material: None,
+            materials: None,
+            rationale: "按工艺路线改类别".into(),
+            sources: Vec::new(),
+        },
+    )?;
     store.generate(ID)?;
     assert!(unnamed(&store)?.is_empty());
 
-    store.write_drafts(ID, "OP2", &turn, &agent(), 2, vec![step("核对间隙")])?;
+    let version = store.versioned_page(ID, "OP2")?.version;
+    store.write_drafts(ID, "OP2", &turn, &agent(), version, vec![step("核对间隙")])?;
     store.generate(ID)?;
     assert_eq!(unnamed(&store)?, ["agent-steps:OP2:C-003"]);
 
@@ -2117,7 +2132,7 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
         "OP2",
         &turn,
         &agent(),
-        3,
+        version + 1,
         vec![step("涂胶水后核对间隙")],
     )?;
     store.generate(ID)?;
