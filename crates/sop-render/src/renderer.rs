@@ -481,10 +481,11 @@ impl Renderer {
         } else {
             None
         };
+        let chosen = request.view_direction.map(Orbit::angles_from_direction);
         let mut orbit = if let Some(bounds) = isolated_bounds {
-            let (yaw, pitch) = request
-                .direction
-                .map_or((DEFAULT_YAW, DEFAULT_PITCH), Orbit::angles);
+            let (yaw, pitch) = chosen
+                .or_else(|| request.direction.map(Orbit::angles))
+                .unwrap_or((DEFAULT_YAW, DEFAULT_PITCH));
             Orbit::framing(bounds, yaw, pitch, aspect, fill)
         } else {
             let fit = self.session.command(
@@ -492,7 +493,9 @@ impl Renderer {
                 json!({ "aspect": aspect }),
                 STEP_TIMEOUT,
             )?;
-            Orbit::from_fit(&fit)?
+            let fit = Orbit::from_fit(&fit)?;
+            // 整机图沿用取景给出的目标和距离，只换方向。
+            chosen.map_or(fit, |(yaw, pitch)| Orbit { yaw, pitch, ..fit })
         };
         if request.side == Side::Back {
             orbit = orbit.flipped();
@@ -512,7 +515,8 @@ impl Renderer {
         let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope, cut)?;
         let mut best_hits = initial_probe.iter().filter(|s| s.hit.is_some()).count();
         let mut winning_probe = Some(initial_probe);
-        if request.direction.is_none() && !probe_slice.is_empty() && best_hits < probe_slice.len() {
+        // 工程师指定的方向不换成备选视角，看不到的焦点件照常列为待核项。
+        if request.direction.is_none() && chosen.is_none() && !probe_slice.is_empty() && best_hits < probe_slice.len() {
             let candidates = fallback_orbits(orbit, isolated_bounds, aspect, fill)
                 .into_iter()
                 .filter(|candidate| cut.is_none_or(|cut| cut.faces(*candidate)));
@@ -985,6 +989,21 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
     }
     if request.side == Side::Both {
         return Err(RenderError::Invalid("双面请分别出正面和背面".to_owned()));
+    }
+    if let Some(direction) = request.view_direction {
+        if request.section.is_some() {
+            return Err(RenderError::Invalid(
+                "剖视图的观察方向由剖切面决定，不能另给".to_owned(),
+            ));
+        }
+        if request.side != Side::Front {
+            return Err(RenderError::Invalid(
+                "给了观察方向时 side 只能为 front".to_owned(),
+            ));
+        }
+        if !nonzero(direction) {
+            return Err(RenderError::Invalid("观察方向无效".to_owned()));
+        }
     }
     if request.purpose == ViewPurpose::Overview
         && (request.style.is_some() || request.direction.is_some())
@@ -1595,6 +1614,9 @@ mod tests {
         pub const CONTEXT: [u64; 2] = [1, 3];
         /// 焦点件下面的子实例。
         pub const CHILD: [u64; 3] = [1, 2, 5];
+        /// 脚本化的整机取景结果。
+        pub const FIT_TARGET: Vec3 = [0.0, 0.0, -10.0];
+        pub const FIT_DISTANCE: f64 = 400.0;
 
         #[derive(Default)]
         pub struct World {
@@ -1800,6 +1822,9 @@ mod tests {
                         world.rays = rays;
                         json!({ "frame": "rays", "hits": hits })
                     }
+                    "render.camera.fit" => json!({ "camera": {
+                        "target": FIT_TARGET, "yaw": 0.6, "pitch": 0.55, "distance": FIT_DISTANCE
+                    } }),
                     "screenshot" => {
                         let target = params["path"].as_str().unwrap_or_default();
                         fs::write(target, &self.png)?;
@@ -1884,19 +1909,134 @@ mod tests {
                 },
                 explode,
                 section,
+                view_direction: None,
             }
         }
     }
 
     use fake::{
-        CHILD, CONTEXT, FOCUS, Fake, Quirks, TestResult, World, child_first, context_in_front,
-        focus_first, png, request, see,
+        CHILD, CONTEXT, FIT_DISTANCE, FIT_TARGET, FOCUS, Fake, Quirks, TestResult, World,
+        child_first, context_in_front, focus_first, png, request, see,
     };
 
     const AUTO: Explode = Explode {
         direction: None,
         distance: None,
     };
+
+    /// 从斜上方看过去的观察方向，故意不是单位向量。
+    const LOOK: Vec3 = [1.0, -2.0, -1.0];
+
+    fn unit(v: Vec3) -> Vec3 {
+        scale(v, 1.0 / norm(v))
+    }
+
+    fn recipe_camera(view: &RenderedView) -> Result<sop_model::Camera, Box<dyn std::error::Error>> {
+        let ViewSource::Cad { recipe } = &view.view.source else {
+            return Err("应带 CAD 配方".into());
+        };
+        Ok(recipe.camera.clone())
+    }
+
+    /// 出图结果，以及假会话收到的命令和拾取射线。
+    type Rendered = (RenderedView, Vec<String>, Vec<Value>);
+
+    fn render_with(
+        pick: fn(&Value) -> Value,
+        request: &ViewRequest,
+    ) -> Result<Rendered, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, pick).renderer(dir.path());
+        let view = renderer.render(request)?;
+        let world = see(&world);
+        Ok((view, world.calls.clone(), world.rays.clone()))
+    }
+
+    #[test]
+    fn view_direction_sets_the_camera_and_skips_fallbacks() -> TestResult {
+        // 参照件挡住焦点件：不给方向时会去试备选视角，给了就沿给的方向看。
+        let (_, calls, _) = render_with(context_in_front, &request(None, None))?;
+        assert!(calls.iter().filter(|c| *c == "view.pick").count() > 1);
+
+        let mut chosen = request(None, None);
+        chosen.view_direction = Some(LOOK);
+        let (view, calls, rays) = render_with(context_in_front, &chosen)?;
+        assert_eq!(
+            calls.iter().filter(|c| *c == "view.pick").count(),
+            1,
+            "{calls:?}"
+        );
+        let camera = recipe_camera(&view)?;
+        assert!(norm(sub(unit(sub(camera.target, camera.eye)), unit(LOOK))) < 1e-9);
+        assert_eq!(camera.up, [0.0, 0.0, 1.0]);
+        let ray = rays.first().ok_or("应发出拾取射线")?;
+        assert!(norm(sub(vec3_of(&ray["dir"]), unit(LOOK))) < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn overview_turns_to_the_direction_and_keeps_fit_framing() -> TestResult {
+        let mut chosen = request(None, None);
+        chosen.purpose = ViewPurpose::Overview;
+        chosen.view_direction = Some(LOOK);
+        let (view, _, _) = render_with(focus_first, &chosen)?;
+        let camera = recipe_camera(&view)?;
+        assert!(norm(sub(camera.target, FIT_TARGET)) < 1e-9);
+        assert!((norm(sub(camera.target, camera.eye)) - FIT_DISTANCE).abs() < 1e-9);
+        assert!(norm(sub(unit(sub(camera.target, camera.eye)), unit(LOOK))) < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_camera_renders_the_same_camera_again() -> TestResult {
+        let mut first = request(None, None);
+        first.view_direction = Some(LOOK);
+        let camera = recipe_camera(&render_with(focus_first, &first)?.0)?;
+
+        let mut again = request(None, None);
+        again.view_direction = Some(sub(camera.target, camera.eye));
+        let repeat = recipe_camera(&render_with(focus_first, &again)?.0)?;
+        assert!(norm(sub(camera.eye, repeat.eye)) < 1e-9);
+        assert!(norm(sub(camera.target, repeat.target)) < 1e-9);
+        assert!((camera.scale - repeat.scale).abs() < 1e-9);
+        assert_eq!(
+            (camera.up, camera.projection),
+            (repeat.up, repeat.projection)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn view_direction_rejects_back_side_section_and_zero() -> TestResult {
+        let mut back = request(None, None);
+        back.side = Side::Back;
+        let plane = SectionPlane {
+            origin: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let section = request(None, Some(plane));
+        let mut zero = request(None, None);
+        zero.view_direction = Some([0.0; 3]);
+        for (mut bad, expected) in [
+            (back, "side 只能为 front"),
+            (section, "由剖切面决定"),
+            (zero, "观察方向无效"),
+        ] {
+            bad.view_direction.get_or_insert(LOOK);
+            let message = bad.check().err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(message.contains(expected), "{message}");
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+            assert!(matches!(
+                renderer.render(&bad),
+                Err(RenderError::Invalid(_))
+            ));
+            assert!(see(&world).calls.is_empty(), "不碰会话就拒绝");
+        }
+        Ok(())
+    }
 
     #[test]
     fn explode_unlocks_moves_and_restores() -> TestResult {

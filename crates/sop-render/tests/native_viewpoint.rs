@@ -37,6 +37,7 @@ fn request(slot: usize, side: Side, paths: &[&str]) -> ViewRequest {
         },
         explode: None,
         section: None,
+        view_direction: None,
     }
 }
 
