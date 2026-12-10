@@ -2,7 +2,11 @@
 import type { Quantity } from "./Quantity";
 import type { Source } from "./Source";
 
-export type RecipeMaterial = { "kind": "bom", bomRow: number, name?: string, 
+export type RecipeMaterial = { "kind": "bom", bomRow: number, 
+/**
+ * 生产物料清单之外的物料表名，如调试物料单；不填即生产物料清单。
+ */
+sheet?: string, name?: string, 
 /**
  * 本工序用量的数据来源是工艺证据，不能用整机 BOM 代填。
  */

@@ -10,7 +10,7 @@ use std::error::Error;
 use std::fs;
 
 use serde_json::json;
-use sop_ingest::{BomLine, MatchReport, ProductDraft};
+use sop_ingest::{BomLine, BomSheet, MatchReport, ProductDraft};
 use sop_model::{
     CompanyLibrary, OperationKind, Project, Quantity, Severity, SignGate, Source, SourceKind,
     Verdict,
@@ -57,6 +57,7 @@ fn bom_line(row: u32, part_no: &str, count: u32) -> BomLine {
         position: None,
         key_material: false,
         qty_product: qty,
+        remark: None,
         source: Source {
             kind: SourceKind::Bom,
             reference: format!("第{row}行"),
@@ -80,6 +81,8 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
         ProductDraft {
             project,
             bom: vec![line],
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
@@ -105,6 +108,7 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
             steps: vec!["装入支架".into()],
             materials: vec![RecipeMaterial::Bom {
                 bom_row: 2,
+                sheet: None,
                 name: None,
                 quantity: Quantity::Count { value: 1 },
                 basis: Source {
@@ -138,6 +142,103 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
     assert_eq!(
         store.gate(ID, rev.number)?.gate,
         SignGate::NeedsConfirmation
+    );
+    Ok(())
+}
+
+/// 调试物料单与生产物料清单的行号会重复，按表名和行号分料，来源各自回到原表。
+#[test]
+fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let project: Project = serde_json::from_value(json!({
+        "id": ID, "name": "示例产品", "model": "M-1", "revision": "V1.00",
+        "route": [{"id": "OP2", "code": "OP2", "name": "预制盖板", "kind": "prefabrication",
+                   "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}}],
+        "book": [], "views": [], "datums": [], "substitutions": []
+    }))?;
+    let mut main = bom_line(2, "PART-1", 2);
+    main.specification = Some("M3 螺母".into());
+    let mut tuning = bom_line(2, "TUNE-1", 3);
+    tuning.name = "调谐螺杆".into();
+    tuning.source.reference = "调试物料单第2行".into();
+    store.create_project(
+        ProductDraft {
+            project,
+            bom: vec![main],
+            bom_fields: Vec::new(),
+            bom_sheets: vec![BomSheet {
+                name: "调试物料单".into(),
+                fields: Vec::new(),
+                parent_row: None,
+                lines: vec![tuning],
+                error: None,
+            }],
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: Vec::new(),
+        },
+        &[],
+        None,
+        None,
+    )?;
+    let basis = Source {
+        kind: SourceKind::Engineer,
+        reference: "工艺卡".into(),
+        note: None,
+    };
+    let material = |sheet: Option<&str>, row: u32, count: u32| RecipeMaterial::Bom {
+        bom_row: row,
+        sheet: sheet.map(str::to_owned),
+        name: None,
+        quantity: Quantity::Count { value: count },
+        basis: basis.clone(),
+    };
+    let recipe = |materials| RecipeUpdate {
+        by: "工程师".into(),
+        base_version: None,
+        basis: "按工艺要求裁定".into(),
+        kind: OperationKind::Prefabrication,
+        hsf: false,
+        esd: false,
+        no_new_material: false,
+        steps: vec!["穿调谐螺杆".into()],
+        materials,
+        parameters: Vec::new(),
+    };
+    if store
+        .save_recipe(ID, "OP2", recipe(vec![material(Some("调试物料单"), 9, 1)]))
+        .is_ok()
+    {
+        return Err("调试物料单没有的行不应能分料".into());
+    }
+    let page = store.save_recipe(
+        ID,
+        "OP2",
+        recipe(vec![
+            material(None, 2, 2),
+            material(Some("调试物料单"), 2, 3),
+        ]),
+    )?;
+    let lines: Vec<_> = page
+        .materials
+        .iter()
+        .map(|m| {
+            (
+                m.part_no.as_str(),
+                m.name.as_str(),
+                m.sources[0].reference.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("PART-1", "支架\\M3 螺母", "第2行"),
+            ("TUNE-1", "调谐螺杆", "调试物料单第2行"),
+        ]
     );
     Ok(())
 }

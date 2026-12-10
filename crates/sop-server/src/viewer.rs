@@ -525,6 +525,8 @@ while ($true) {
                 "book": [], "views": [], "datums": [], "substitutions": []
             }))?,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: serde_json::from_value(json!({"lines": [], "unmatchedOccurrences": []}))?,
             allocations: Vec::new(),
             findings: Vec::new(),

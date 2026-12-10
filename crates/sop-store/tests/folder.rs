@@ -62,6 +62,36 @@ fn bom_sheet() -> String {
     [row(1, &cells(1, &header)), row(2, &cells(2, &line))].concat()
 }
 
+/// 调试物料单：表头上方一行「料号：…」，接一行物料。
+fn debug_sheet() -> String {
+    [
+        row(1, &[text("A1", "料号：DEBUG-KIT")]),
+        row(
+            2,
+            &[
+                text("A2", "序号"),
+                text("B2", "SAP新物料编码"),
+                text("C2", "物料描述（名称＋规格）"),
+                text("D2", "数量"),
+                text("E2", "单位"),
+                text("F2", "备注"),
+            ],
+        ),
+        row(
+            3,
+            &[
+                text("A3", "1"),
+                text("B3", "TUNE-1"),
+                text("C3", "调谐螺杆\\M4x8"),
+                text("D3", "3"),
+                text("E3", "PC"),
+                text("F3", "借用"),
+            ],
+        ),
+    ]
+    .concat()
+}
+
 /// xlsx 工作簿：每张表的表名和 sheetData 内容。
 fn workbook(sheets: &[(&str, String)]) -> Result<Vec<u8>, Box<dyn Error>> {
     const SHEET_TYPE: &str =
@@ -137,7 +167,11 @@ fn stocked(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     fs::write(folder.join("路线.csv"), ROUTE)?;
     fs::write(
         folder.join("资料").join("清单.xlsx"),
-        workbook(&[("生产物料清单", bom_sheet())])?,
+        workbook(&[
+            ("封面", row(1, &[text("A1", "生产物料清单")])),
+            ("生产物料清单", bom_sheet()),
+            ("调试物料单", debug_sheet()),
+        ])?,
     )?;
     fs::write(folder.join("实例.json"), assembly()?)?;
     Ok(folder)
@@ -596,6 +630,30 @@ fn imports_into_the_empty_project_and_marks_changed_sources() -> TestResult {
         ]
     );
     assert_eq!(record.bom.len(), 1);
+    let [debug] = record.bom_sheets.as_slice() else {
+        return Err(format!("应只读出调试物料单：{:?}", record.bom_sheets).into());
+    };
+    let line = record
+        .bom_line(Some("调试物料单"), 3)
+        .ok_or("导入记录里缺调试物料单第3行")?;
+    assert_eq!(
+        (
+            debug.name.as_str(),
+            debug.fields[0].value.as_str(),
+            line.part_no.as_str(),
+            line.specification.as_deref(),
+            line.remark.as_deref(),
+            line.source.reference.as_str(),
+        ),
+        (
+            "调试物料单",
+            "DEBUG-KIT",
+            "TUNE-1",
+            Some("M4x8"),
+            Some("借用"),
+            "调试物料单第3行"
+        )
+    );
     assert_eq!(
         fs::read(store.project_file(&id, "sources/资料/清单.xlsx")?)?,
         fs::read(folder.join("资料").join("清单.xlsx"))?,

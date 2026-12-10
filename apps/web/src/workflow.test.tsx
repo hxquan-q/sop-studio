@@ -16,7 +16,7 @@ const project: Project = {
   id: "project", name: "装配项目", model: "", revision: "", folder: "D:/项目/样品", book: [], views: [], datums: [], substitutions: [],
   route: [{ id: "op", code: "01", name: "装配", kind: "assembly", keyStation: false, noNewMaterial: false, state: { kind: "draft" } }],
 };
-const ingest: IngestRecord = { sources: [], bom: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] };
+const ingest: IngestRecord = { sources: [], bom: [], bomFields: [], bomSheets: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] };
 
 function sheet(id: string, name: string, step: string, n: number): Page {
   return {

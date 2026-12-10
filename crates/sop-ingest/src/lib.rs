@@ -18,7 +18,7 @@ use sop_model::{Finding, MaterialLine, Project, Source, StepImportCode};
 use ts_rs::TS;
 
 pub use assembly::{Occurrence, read_occurrences};
-pub use bom::{BomLine, read_bom};
+pub use bom::{BomBook, BomField, BomLine, BomSheet, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use office_format::{CompoundExcelFormat, classify_compound_excel};
 pub use reference_directory::{REFERENCE_ROUTE_DRAFT, ReferenceDirectory, reference_directory};
@@ -62,7 +62,12 @@ pub struct OperationAllocation {
 #[ts(export)]
 pub struct ProductDraft {
     pub project: Project,
+    /// 生产物料清单的物料行。
     pub bom: Vec<BomLine>,
+    /// 生产物料清单表头上方的料号、描述、版本等标注。
+    pub bom_fields: Vec<BomField>,
+    /// BOM 工作簿里其余的物料表，如调试物料单、PCBA。
+    pub bom_sheets: Vec<BomSheet>,
     pub matches: MatchReport,
     pub allocations: Vec<OperationAllocation>,
     pub findings: Vec<Finding>,
@@ -115,7 +120,11 @@ pub fn import_project(
         operations,
         mut findings,
     } = read_route(route)?;
-    let bom = read_bom(bom)?;
+    let BomBook {
+        lines: bom,
+        fields: bom_fields,
+        sheets: bom_sheets,
+    } = read_bom(bom)?;
     let occurrences = read_occurrences(assembly_json)?;
     let (matches, match_findings) = match_bom(&bom, &occurrences, aliases);
     findings.extend(match_findings);
@@ -133,6 +142,8 @@ pub fn import_project(
             folder: None,
         },
         bom,
+        bom_fields,
+        bom_sheets,
         matches,
         allocations: Vec::new(),
         findings,

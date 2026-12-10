@@ -188,6 +188,8 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
         ProductDraft {
             project,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: serde_json::from_value(json!({"lines": [], "unmatchedOccurrences": []}))?,
             allocations: Vec::new(),
             findings: Vec::new(),
@@ -777,6 +779,8 @@ async fn review_keeps_the_revision_generated_by_the_agent_when_a_new_one_exists(
         ProductDraft {
             project,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: serde_json::from_value(json!({"lines": [], "unmatchedOccurrences": []}))?,
             allocations: Vec::new(),
             findings: Vec::new(),

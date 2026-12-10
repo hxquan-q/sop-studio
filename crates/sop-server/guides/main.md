@@ -27,8 +27,8 @@
 open_folder 打开，文件夹不存在时 Studio 会建；路径只在句中提到、后面还接着字，或还没给时，用 ask
 把路径列成选项请工程师选，不要自己定路径。对话里的附件编号填进 attachments，会复制进文件夹。
 附件只有名称、类型、大小和编号，内容不进上下文。已有项目用 open_project，再用 project 看现状。
-项目名称默认取文件夹名；型号和版本必须由工程师给出，不知道就用 ask 问，得到后用 update_project
-写入，不要从文件名推断。
+项目名称默认取文件夹名；型号和版本必须由工程师给出，不知道就用 ask 问（可把 bom 返回的 fields 里的
+料号、描述、版本列作选项），得到后用 update_project 写入，不要从文件名推断。
 
 工序页按下面的顺序推进。多步的活每一步用 add_task 记一项，step 填对应的步，依赖填前一步。
 project 返回的 imported 为 false、又没有 folder 时（例如从成品 SOP 建的项目）没有导入记录，跳过
@@ -45,7 +45,9 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    不要自己用 ask 先问：Studio 会发确认卡，返回 questionId 时结束这一轮，工程师确认后再调用一次。
    只沿用工序号、名称和顺序，步骤、参数、分料、署名另按本项目受控资料处理。来源无效时按工具原因
    请工程师选其他参考文件或提供路线；原件变化后重新预览。起草后按返回的 import 状态继续。
-2. BOM 匹配（bomMatch）：用 import_findings 和 bom 看待核项和每行的 STEP 实例候选，把 `bom:` 开头
+2. BOM 匹配（bomMatch）：bom 除生产物料清单外还列出调试物料单、PCBA 等其他物料表的行（sheet 为表名），
+   判断 BOM 里有没有某种料（胶、调谐件、标签、包材）要连同这些表一起查。
+   用 import_findings 和 bom 看待核项和每行的 STEP 实例候选，把 `bom:` 开头
    的待核项整理出候选和依据，合进一个 ask 交工程师裁定，待核项编号填进 findings。这些待核项都
    裁定过，这一步才算完成。
 3. 起草（draft）：逐道工序用 page 读，先用 draft_operation 起草工序类别和 BOM 分料（填进物料表，

@@ -43,6 +43,9 @@ pub struct RecipeUpdate {
 pub enum RecipeMaterial {
     Bom {
         bom_row: u32,
+        /// 生产物料清单之外的物料表名，如调试物料单；不填即生产物料清单。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// 本工序用量的数据来源是工艺证据，不能用整机 BOM 代填。
@@ -274,6 +277,7 @@ pub(crate) fn build_materials(
         let line = match input {
             RecipeMaterial::Bom {
                 bom_row,
+                sheet,
                 name,
                 quantity,
                 basis,
@@ -284,11 +288,12 @@ pub(crate) fn build_materials(
                     ));
                 }
                 check_source(&basis)?;
-                let bom = ingest
-                    .bom
-                    .iter()
-                    .find(|line| line.row == bom_row)
-                    .ok_or_else(|| StoreError::NotFound(format!("生产 BOM 第 {bom_row} 行")))?;
+                let bom = ingest.bom_line(sheet.as_deref(), bom_row).ok_or_else(|| {
+                    StoreError::NotFound(match &sheet {
+                        Some(sheet) => format!("BOM「{sheet}」第 {bom_row} 行"),
+                        None => format!("生产 BOM 第 {bom_row} 行"),
+                    })
+                })?;
                 let qty = amount(&quantity, &bom.unit)?;
                 if let Some(whole) = bom.qty_product.as_ref().and_then(numeric) {
                     let qty = qty.ok_or_else(|| {
@@ -315,9 +320,11 @@ pub(crate) fn build_materials(
                         )));
                     }
                 }
-                let name = match name {
-                    Some(name) => required(&name, "物料名称")?.to_owned(),
-                    None => bom.name.clone(),
+                // 缺省用 BOM 物料描述原文：只写名称时，同名的螺钉、盖板在页面上分不出规格。
+                let name = match (name, &bom.specification) {
+                    (Some(name), _) => required(&name, "物料名称")?.to_owned(),
+                    (None, Some(spec)) => format!("{}\\{spec}", bom.name),
+                    (None, None) => bom.name.clone(),
                 };
                 MaterialLine {
                     seq,

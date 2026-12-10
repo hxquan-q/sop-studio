@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../../lib/api";
+import type { BomLine } from "../../model/BomLine";
 import { formatQuantity, operationKindLabels, sourceKindLabels } from "../../lib/labels";
 import type { IngestRecord } from "../../model/IngestRecord";
 import type { Operation } from "../../model/Operation";
@@ -22,6 +23,8 @@ import { EditorForm } from "./EditorForm";
 import { protectionNeedsDecision } from "./protection";
 
 type MaterialRow = { id: number; kind: RecipeMaterial["kind"]; reference: string; name?: string; amount?: Quantity; source?: Source };
+/** 一行 BOM 物料；`sheet` 为生产物料清单之外的物料表名。 */
+type BomChoice = { key: string; sheet?: string; line: BomLine };
 type ParameterRow = { id: number; name?: string; value?: string; unit?: string; sources?: Source[]; inheritedFrom?: string };
 
 function SourceField({ name, source }: { name: string; source?: Source }) {
@@ -63,15 +66,20 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
   const prior = route.slice(0, route.findIndex((item) => item.id === operation.id));
   const lastDecision = page.overrides.findLast((entry) => entry.field.kind === "operation" && entry.basis.kind === "engineer");
   const awaitingKind = !lastDecision && ingest.findings.some((finding) => finding.id === `operation:${operation.code}:kind`);
+  const bomChoices: BomChoice[] = [
+    ...ingest.bom.map((line) => ({ key: String(line.row), line })),
+    ...ingest.bomSheets.flatMap((sheet) => sheet.lines.map((line) => ({ key: `${sheet.name}#${line.row}`, sheet: sheet.name, line }))),
+  ];
+  const bomByKey = new Map(bomChoices.map((choice) => [choice.key, choice]));
   const [material, setMaterial] = useState<MaterialRow[]>(() => page.materials.map((line, id) => {
     if (line.role.kind === "restated") {
       const { fromOperation } = line.role;
       return { id, kind: "restated", reference: prior.find((op) => op.code === fromOperation)?.id ?? "",
         name: line.name, amount: line.qtyPage, source: line.sources[0] };
     }
-    const bom = ingest.bom.find((row) => row.partNo === line.partNo &&
+    const bom = bomChoices.find(({ line: row }) => row.partNo === line.partNo &&
       line.sources.some((source) => row.source.reference === source.reference && source.kind === "bom"));
-    return { id, kind: "bom", reference: bom ? String(bom.row) : "", name: line.name,
+    return { id, kind: "bom", reference: bom?.key ?? "", name: line.name,
       amount: line.qtyPage, source: line.sources[1] };
   }));
   const [parameters, setParameters] = useState<ParameterRow[]>(() => page.parameters.map((item, id) => ({ ...item, id })));
@@ -99,11 +107,11 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
       const raw = field(`m-amount-${row.id}`);
       const basis = source(`m-source-${row.id}`, row.source);
       if (row.kind === "restated") return { kind: "restated", operationId: row.reference, name, count: Number(raw), basis };
-      const bom = ingest.bom.find((item) => item.row === Number(row.reference))!;
+      const { sheet, line: bom } = bomByKey.get(row.reference)!;
       const quantity: Quantity = raw === "适量" ? { kind: "asNeeded" } : bom.unit.toUpperCase() === "PC"
         ? { kind: "count", value: Number(raw) }
         : { kind: "measured", value: Number(raw), unit: bom.unit };
-      return { kind: "bom", bomRow: bom.row, name: name || undefined, quantity, basis };
+      return { kind: "bom", bomRow: bom.row, sheet, name: name || undefined, quantity, basis };
     });
     setError("");
     try {
@@ -159,7 +167,7 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
         <FieldLabel htmlFor={`${fieldId}-no-new`}>无新增投料</FieldLabel>
       </Field>
       {material.map((row, index) => {
-        const bom = row.kind === "bom" ? ingest.bom.find((item) => item.row === Number(row.reference)) : undefined;
+        const bom = row.kind === "bom" ? bomByKey.get(row.reference)?.line : undefined;
         const discretion = bom !== undefined && !bom.qtyProduct;
         const rowId = `${fieldId}-m-${row.id}`;
         return <div className="flex flex-col gap-2 rounded-md border p-2.5" key={row.id}>
@@ -174,8 +182,8 @@ export function RecipeEditor({ page, operation, route, ingest, locked, save, clo
               setMaterial(material.map((item) => item.id === row.id ? { ...item, reference } : item));
             }}>
               <option value="">请选择</option>
-              {row.kind === "bom" ? ingest.bom.map((item) => <option value={item.row} key={item.row}>
-                {item.partNo} · {item.name}（第 {item.row} 行）
+              {row.kind === "bom" ? bomChoices.map(({ key, sheet, line: item }) => <option value={key} key={key}>
+                {item.partNo} · {item.name}（{sheet ?? ""}第 {item.row} 行）
               </option>) : prior.map((item) => <option value={item.id} key={item.id}>{item.code} · {item.name}</option>)}
             </select>
           </Field>

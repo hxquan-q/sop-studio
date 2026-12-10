@@ -10,4 +10,8 @@ row: number, sequence: string, parentSequence: string | null, partNo: string, dr
 /**
  * 未填定额（如 `\\`）为 null，与明确写了「适量」不同。
  */
-quantity: Quantity | null, unit: string, position: string | null, keyMaterial: boolean, qtyProduct: Quantity | null, source: Source, };
+quantity: Quantity | null, unit: string, position: string | null, keyMaterial: boolean, qtyProduct: Quantity | null, 
+/**
+ * 备注列原文，如「借用」「生产自备」「尾箱使用」。
+ */
+remark: string | null, source: Source, };

@@ -191,7 +191,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "update_project",
         access: Access::Main,
-        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问，不要从文件名或表格标题推断。已有工序页时名称和型号会改到每页页眉，只能由工程师在项目信息里改，这里会被拒绝。",
+        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问（可把 bom 返回的 fields 里的料号、描述、版本列作选项），不要从文件名或表格标题推断。已有工序页时名称和型号会改到每页页眉，只能由工程师在项目信息里改，这里会被拒绝。",
     },
     ToolDef {
         name: "project",
@@ -201,7 +201,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "bom",
         access: Access::All,
-        description: "按关键词检索导入的 BOM 行，带每行的 STEP 实例候选（依据和排名）和待核项。只有从 BOM 和 STEP 新建的项目才有。",
+        description: "按关键词检索导入的 BOM 行。生产物料清单的行 sheet 为空，带 STEP 实例候选（依据和排名）和待核项；调试物料单、PCBA 等其他物料表的行 sheet 为表名，没有 STEP 候选，胶、调谐件、标签和包材常在这些表里。fields 是生产物料清单表头上方的料号、描述、版本等标注，sheets 列出其他物料表的标注、行数、读取错误和 parentRow（该表展开的是生产物料清单里哪一行，如 PCBA、调试辅料；整件领用该行时不再另列表内子件）。只有从 BOM 和 STEP 新建的项目才有。",
     },
     ToolDef {
         name: "occurrences",
@@ -465,7 +465,7 @@ fn input_schema(name: &str) -> Value {
                 "noNewMaterial": {"type": "boolean", "description": "本工序无新增投料时填 true"},
                 "materials": {
                     "type": "array",
-                    "description": "本工序物料清单（覆盖本页物料表）；bom 项填 {kind:'bom', bomRow, quantity:{kind:'count',value:N}|{kind:'measured',value:N,unit}|{kind:'asNeeded'}, basis:{kind,reference,note}}，restated 项填 {kind:'restated', operationId, name, count, basis}",
+                    "description": "本工序物料清单（覆盖本页物料表）；bom 项填 {kind:'bom', bomRow, sheet, quantity:{kind:'count',value:N}|{kind:'measured',value:N,unit}|{kind:'asNeeded'}, basis:{kind,reference,note}}，restated 项填 {kind:'restated', operationId, name, count, basis}；sheet 照抄 bom 返回的表名，生产物料清单的行不填；name 不填时用 BOM 物料描述原文",
                     "items": {"type": "object"},
                 },
                 "rationale": text("为什么这样分料或定类"),
@@ -2038,6 +2038,23 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let record = require_ingest(store, pid)?;
             let settled = store.settled_findings(pid)?;
             let terms = terms(a.query.as_deref());
+            let line_item = |sheet: Option<&str>, line: &BomLine| {
+                json!({
+                    "sheet": sheet,
+                    "row": line.row,
+                    "sequence": line.sequence,
+                    "partNo": line.part_no,
+                    "drawingNo": line.drawing_no,
+                    "name": line.name,
+                    "specification": line.specification,
+                    "quantity": line.quantity,
+                    "unit": line.unit,
+                    "qtyProduct": line.qty_product,
+                    "keyMaterial": line.key_material,
+                    "position": line.position,
+                    "remark": line.remark,
+                })
+            };
             let mut items = Vec::new();
             for line in &record.bom {
                 let prefix = format!("bom:{}:", line.row);
@@ -2069,25 +2086,39 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         })
                     })
                     .collect();
-                let item = json!({
-                    "row": line.row,
-                    "sequence": line.sequence,
-                    "partNo": line.part_no,
-                    "drawingNo": line.drawing_no,
-                    "name": line.name,
-                    "specification": line.specification,
-                    "quantity": line.quantity,
-                    "unit": line.unit,
-                    "qtyProduct": line.qty_product,
-                    "keyMaterial": line.key_material,
-                    "candidates": candidates,
-                    "findings": findings,
-                });
+                let mut item = line_item(None, line);
+                item["candidates"] = json!(candidates);
+                item["findings"] = json!(findings);
                 if hit(&terms, &item) {
                     items.push(item);
                 }
             }
-            Ok(Output::json(json!({"bom": chunk(items, a.offset)})))
+            for sheet in &record.bom_sheets {
+                for line in &sheet.lines {
+                    let item = line_item(Some(&sheet.name), line);
+                    if hit(&terms, &item) {
+                        items.push(item);
+                    }
+                }
+            }
+            let sheets: Vec<Value> = record
+                .bom_sheets
+                .iter()
+                .map(|sheet| {
+                    json!({
+                        "name": sheet.name,
+                        "fields": sheet.fields,
+                        "parentRow": sheet.parent_row,
+                        "lines": sheet.lines.len(),
+                        "error": sheet.error,
+                    })
+                })
+                .collect();
+            Ok(Output::json(json!({
+                "fields": record.bom_fields,
+                "sheets": sheets,
+                "bom": chunk(items, a.offset),
+            })))
         }
         "occurrences" => {
             let a: Listing = parse(args)?;
@@ -3236,6 +3267,10 @@ mod tests {
             sources: Vec::new(),
 
             bom: vec![bom.clone()],
+
+            bom_fields: Vec::new(),
+
+            bom_sheets: Vec::new(),
 
             allocations: Vec::new(),
 

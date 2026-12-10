@@ -102,7 +102,7 @@ it("keeps a model-only entry without image slots, starts one prepare only on act
   const start = vi.fn(async () => undefined);
   render(<TooltipProvider>
     <OperationPage project={project} library={null} review={null} operationId="operation" pageId="first" pages={[page]}
-      authoring={{ ingest: { sources: [], bom: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] },
+      authoring={{ ingest: { sources: [], bom: [], bomFields: [], bomSheets: [], matches: { lines: [], unmatchedOccurrences: [] }, allocations: [], findings: [] },
         save: vi.fn(async () => undefined), locked: false }}
       render={{ busy: false, job: undefined, jobForPage: () => undefined, pollError: "", resume: vi.fn(), start }} />
   </TooltipProvider>);

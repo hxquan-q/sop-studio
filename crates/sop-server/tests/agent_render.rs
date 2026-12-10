@@ -1544,14 +1544,34 @@ async fn native_agent_auto_callouts_distinguish_reviewed_same_name_paths() -> Re
 }
 
 #[test]
-fn legacy_bom_scanner_reads_only_the_production_sheet() -> Result {
+fn legacy_bom_reads_other_material_sheets_apart_from_the_production_sheet() -> Result {
     let legacy = Path::new(LEGACY_BOM);
     let legacy_bytes = fs::read(legacy)?;
     assert!(legacy_bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"));
-    let rows = sop_ingest::read_bom(legacy)?;
-    let [line] = rows.as_slice() else {
-        return Err("只应导入生产物料清单的一条物料".into());
+    let book = sop_ingest::read_bom(legacy)?;
+    let [line] = book.lines.as_slice() else {
+        return Err("生产物料清单只有一条物料，其他物料表不能并入".into());
     };
+    let others: Vec<_> = book
+        .sheets
+        .iter()
+        .map(|sheet| {
+            let parts: Vec<_> = sheet
+                .lines
+                .iter()
+                .map(|line| (line.part_no.as_str(), line.source.reference.as_str()))
+                .collect();
+            (sheet.name.as_str(), parts, sheet.error.as_deref())
+        })
+        .collect();
+    assert_eq!(
+        others,
+        [
+            ("PCBA", vec![("PCB-TEST", "PCBA第2行")], None),
+            ("调试物料", vec![("TUNE-TEST", "调试物料第2行")], None),
+        ],
+        "封面和修订记录没有物料表头，PCBA 与调试物料单独读出"
+    );
     assert_eq!(line.part_no, "PART-1");
     assert_eq!(line.drawing_no.as_deref(), Some("cylinder_twice"));
     assert_eq!(line.position.as_deref(), Some("P01,P02"));
@@ -1639,7 +1659,9 @@ async fn native_legacy_bom_reaches_its_exact_operation_and_workbook_slot() -> Re
     let studio = studio_with_legacy_bom(&exe, &step)?;
     let store = Store::open(studio.dir.path().join("studio"))?;
     let archived = store.ingest_record(PROJECT)?;
-    assert_eq!(archived.bom, sop_ingest::read_bom(legacy)?);
+    let book = sop_ingest::read_bom(legacy)?;
+    assert_eq!(archived.bom, book.lines);
+    assert_eq!(archived.bom_sheets, book.sheets);
     let bom_hash = sop_ingest::file_sha256(legacy)?;
     assert!(archived.sources.iter().any(|file| file.sha256 == bom_hash));
     assert_eq!(

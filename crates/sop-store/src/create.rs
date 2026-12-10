@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sop_ingest::{BomLine, MatchReport, OperationAllocation, ProductDraft};
+use sop_ingest::{BomField, BomLine, BomSheet, MatchReport, OperationAllocation, ProductDraft};
 use sop_model::{
     BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, Operation, Page, PageHeader,
     Project, ReferenceAssessment, ReferenceImportDecision, SheetKind, Signoff, StoredFile,
@@ -47,7 +47,14 @@ pub struct WorkbookImportEvidence {
 pub struct IngestRecord {
     /// 归档的原件，路径相对项目目录。
     pub sources: Vec<StoredFile>,
+    /// 生产物料清单的物料行。
     pub bom: Vec<BomLine>,
+    /// 生产物料清单表头上方的料号、描述、版本等标注。
+    #[serde(default)]
+    pub bom_fields: Vec<BomField>,
+    /// BOM 工作簿里其余的物料表，如调试物料单、PCBA；旧导入记录里没有。
+    #[serde(default)]
+    pub bom_sheets: Vec<BomSheet>,
     pub matches: MatchReport,
     /// 已确认的工序分料；导入时为空。
     pub allocations: Vec<OperationAllocation>,
@@ -56,6 +63,17 @@ pub struct IngestRecord {
     pub bom_source: Option<ImportWorkbookEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_assessment: Option<ReferenceAssessment>,
+}
+
+impl IngestRecord {
+    /// 按工作表和原件行号找 BOM 行；不给工作表即生产物料清单。
+    pub fn bom_line(&self, sheet: Option<&str>, row: u32) -> Option<&BomLine> {
+        let lines = match sheet {
+            None => &self.bom,
+            Some(name) => &self.bom_sheets.iter().find(|s| s.name == name)?.lines,
+        };
+        lines.iter().find(|line| line.row == row)
+    }
 }
 
 /// 出图用的原件角色和原件在项目文件夹里的位置只留在本地归档，不改变导入记录的 API。
@@ -80,6 +98,8 @@ enum ArchivedGeometry {
 /// 导入结果里除项目之外的部分。
 struct Ingested {
     bom: Vec<BomLine>,
+    bom_fields: Vec<BomField>,
+    bom_sheets: Vec<BomSheet>,
     matches: MatchReport,
     allocations: Vec<OperationAllocation>,
     findings: Vec<Finding>,
@@ -242,6 +262,8 @@ impl Store {
             let record = IngestRecord {
                 sources: archived,
                 bom: ingested.bom,
+                bom_fields: ingested.bom_fields,
+                bom_sheets: ingested.bom_sheets,
                 matches: ingested.matches,
                 allocations: ingested.allocations,
                 findings: ingested.findings,
@@ -433,6 +455,8 @@ fn split(draft: ProductDraft) -> (Project, Ingested) {
     let ProductDraft {
         project,
         bom,
+        bom_fields,
+        bom_sheets,
         matches,
         allocations,
         findings,
@@ -441,6 +465,8 @@ fn split(draft: ProductDraft) -> (Project, Ingested) {
         project,
         Ingested {
             bom,
+            bom_fields,
+            bom_sheets,
             matches,
             allocations,
             findings,

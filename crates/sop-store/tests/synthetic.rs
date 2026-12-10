@@ -214,6 +214,8 @@ fn imported_draft_cannot_be_confirmed_by_erasing_the_sheet_marker_or_route_state
         ProductDraft {
             project,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
@@ -519,6 +521,8 @@ fn replacing_a_recipe_retires_its_old_ingest_without_deleting_originals() -> Tes
         ProductDraft {
             project: imported,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),
@@ -1996,6 +2000,8 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
         ProductDraft {
             project,
             bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
             matches: MatchReport {
                 lines: Vec::new(),
                 unmatched_occurrences: Vec::new(),

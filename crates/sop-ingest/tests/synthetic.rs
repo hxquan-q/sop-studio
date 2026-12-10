@@ -486,7 +486,7 @@ fn table_notes_end_directory_and_bom_but_bad_rows_still_fail() -> TestResult {
         }
     }
     small_bom(&bom, &[row(3, &[text("A3", "注：结构件须填写图纸号")])])?;
-    if read_bom(&bom)?.len() != 1 {
+    if read_bom(&bom)?.lines.len() != 1 {
         problems.push("BOM 表尾备注没有结束物料表");
     }
     for (case, tail) in [

@@ -37,6 +37,8 @@ fn draft(id: &str) -> Result<ProductDraft, Box<dyn Error>> {
     Ok(ProductDraft {
         project,
         bom: Vec::new(),
+        bom_fields: Vec::new(),
+        bom_sheets: Vec::new(),
         matches: MatchReport {
             lines: Vec::new(),
             unmatched_occurrences: Vec::new(),
