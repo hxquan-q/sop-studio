@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getLayoutDraft, getLibrary, layoutDraftPreview, saveLayoutDraft } from "../../lib/api";
 import type { LayoutDraft } from "../../model/LayoutDraft";
@@ -66,7 +66,16 @@ const preview: SheetPreview = {
   shapes: [],
 };
 
+const scrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+
+afterEach(() => {
+  cleanup();
+  if (scrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", scrollIntoView);
+  else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+});
+
 beforeEach(() => {
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   vi.clearAllMocks();
   vi.mocked(getLayoutDraft).mockResolvedValue(draft);
   vi.mocked(getLibrary).mockResolvedValue({ layouts: [], standards: [], tools: [], stepPhrases: [], standardParts: [], consumables: [] });
@@ -90,4 +99,45 @@ it("指认工序名称后点格，保存的版式里记下这个格；点在合�
   const [id, update] = vi.mocked(saveLayoutDraft).mock.calls.at(-1)!;
   expect(id).toBe("d1");
   expect(update.layout.map.fields).toContainEqual({ field: "operationName", cell: "B2" });
+});
+
+it("版式草稿保存失败时保留编辑内容，重试发送同一工作副本", async () => {
+  vi.mocked(saveLayoutDraft).mockRejectedValueOnce(new Error("草稿暂不可写"));
+  render(<TooltipProvider><LayoutPage draftId="d1" /></TooltipProvider>);
+  const id = await screen.findByRole("textbox", { name: "版式编号" });
+  fireEvent.change(id, { target: { value: "synthetic-layout" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent("草稿暂不可写");
+  expect(id).toHaveValue("synthetic-layout");
+  const retry = screen.getByRole("button", { name: "重试保存" });
+  retry.focus();
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "重试保存" })).not.toBeInTheDocument());
+  expect(screen.getByRole("combobox", { name: "工作表" })).toHaveFocus();
+  expect(vi.mocked(saveLayoutDraft).mock.calls).toHaveLength(2);
+  expect(vi.mocked(saveLayoutDraft).mock.calls[1]).toEqual(vi.mocked(saveLayoutDraft).mock.calls[0]);
+});
+
+it("换表保存失败时不显示旧表为新选择，保留工作簿并允许重试原工作表", async () => {
+  const first = { ...draft, sheets: ["S1", "S2"] };
+  let active = "S1";
+  vi.mocked(getLayoutDraft).mockResolvedValue(first);
+  vi.mocked(layoutDraftPreview).mockImplementation(async () => ({ ...preview, sheet: active }));
+  vi.mocked(saveLayoutDraft).mockRejectedValueOnce(new Error("工作表不能切换"));
+  vi.mocked(saveLayoutDraft).mockImplementation(async (_id, update) => {
+    active = update.sheet;
+    return { ...first, ...update };
+  });
+  render(<TooltipProvider><LayoutPage draftId="d1" /></TooltipProvider>);
+  expect(await screen.findByRole("group", { name: "工作表 S1" })).toBeInTheDocument();
+  const picker = screen.getByRole("combobox", { name: "工作表" });
+  fireEvent.keyDown(picker, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("option", { name: "S2" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("工作表不能切换");
+  expect(screen.queryByRole("group", { name: "工作表 S1" })).not.toBeInTheDocument();
+  expect(screen.getByText("工作表尚未切换")).toBeInTheDocument();
+  expect(screen.getByText("sample.xlsx")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "重试保存" }));
+  expect(await screen.findByRole("group", { name: "工作表 S2" })).toBeInTheDocument();
+  expect(vi.mocked(saveLayoutDraft).mock.calls.map(([, update]) => update.sheet)).toEqual(["S2", "S2"]);
 });

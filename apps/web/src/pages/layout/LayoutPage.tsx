@@ -1,5 +1,5 @@
 import { FileSpreadsheet } from "lucide-react";
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -37,8 +37,8 @@ function Failed({ error, retry }: { error: string; retry: () => void }) {
   );
 }
 
-function Loading() {
-  return <div className="grid h-full place-items-center"><Spinner className="size-6" aria-label="读取中" /></div>;
+function Loading({ label = "读取中" }: { label?: string }) {
+  return <div className="grid h-full place-items-center"><Spinner className="size-6" aria-label={label} /></div>;
 }
 
 function placeAt(list: readonly string[][], at: number, columns: string[]): string[][] {
@@ -73,6 +73,24 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
   const [busy, setBusy] = useState<"check" | "commit">();
   const [error, setError] = useState("");
   const [by, setBy] = useState(engineerName);
+  const [retryingSave, setRetryingSave] = useState(false);
+  const saveRetryPending = useRef(false);
+  const saveRetry = useRef<HTMLButtonElement>(null);
+  const sheetSelector = useRef<HTMLButtonElement>(null);
+
+  async function retrySave() {
+    if (saveRetryPending.current || save.status !== "error" || busy || readOnly) return;
+    saveRetryPending.current = true;
+    setRetryingSave(true);
+    try {
+      if (await flush() && document.activeElement === saveRetry.current) {
+        sheetSelector.current?.focus({ preventScroll: true });
+      }
+    } finally {
+      saveRetryPending.current = false;
+      setRetryingSave(false);
+    }
+  }
 
   const sheet = preview.status === "ready" ? preview.data : undefined;
   const index = useMemo(() => sheet && indexSheet(sheet), [sheet]);
@@ -226,7 +244,7 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
           <FileSpreadsheet className="size-4" aria-hidden="true" /><span className="max-w-70 truncate">{draft.fileName}</span>
         </span>
         <Select value={work.sheet} disabled={readOnly || busy !== undefined} onValueChange={selectSheet}>
-          <SelectTrigger size="sm" className="max-w-55 min-w-30" aria-label="工作表"><SelectValue /></SelectTrigger>
+          <SelectTrigger ref={sheetSelector} size="sm" className="max-w-55 min-w-30" aria-label="工作表"><SelectValue /></SelectTrigger>
           <SelectContent>
             {draft.sheets.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
           </SelectContent>
@@ -244,13 +262,22 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
             </TabsList>
           </Tabs>
         )}
-        <span className="ml-auto text-xs text-muted-foreground data-[state=error]:text-destructive" role="status" data-state={save.status}>
-          {saveLabel}
-        </span>
+        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <span className="min-w-0 text-xs text-muted-foreground wrap-anywhere data-[state=error]:text-destructive"
+            role={save.status === "error" ? "alert" : "status"} data-state={save.status}>{saveLabel}</span>
+          {!readOnly && (save.status === "error" || retryingSave) && (
+            <Button ref={saveRetry} type="button" variant="outline" size="sm" aria-disabled={retryingSave || !!busy}
+              onClick={() => void retrySave()}>重试保存</Button>
+          )}
+        </div>
       </header>
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(320px,400px)] @max-[880px]/canvas:grid-cols-1 @max-[880px]/canvas:grid-rows-[minmax(360px,60%)_auto] @max-[880px]/canvas:overflow-auto">
         <div className="flex min-h-0 min-w-0 flex-col bg-canvas">
-          {preview.status === "loading" ? (
+          {switching ? (
+            save.status === "error" ? (
+              <p className="grid h-full place-items-center p-4 text-sm text-muted-foreground">工作表尚未切换</p>
+            ) : <Loading label="正在切换工作表" />
+          ) : preview.status === "loading" ? (
             <Loading />
           ) : preview.status === "error" ? (
             <Failed error={preview.error} retry={retryPreview} />
