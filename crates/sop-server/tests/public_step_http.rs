@@ -10,9 +10,9 @@ use reqwest::{Client, Method, Response, StatusCode, Url, header, redirect::Polic
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sop_model::{
-    AuditResult, Confirmation, FieldRef, FileChange, FolderImport, FolderState, Page, Project, ReviewState,
-    Revision, RevisionOrigin, RevisionReceipt, SelectorRole, ShapeKind, Side, SignGate, SignRole, Signature,
-    TextSection, Verdict, ViewSource, WorkState,
+    AuditResult, Confirmation, FieldRef, FileChange, FolderImport, FolderState, Page, Project,
+    ReviewState, Revision, RevisionOrigin, RevisionReceipt, SelectorRole, ShapeKind, Side,
+    SignGate, SignRole, Signature, TextSection, Verdict, ViewSource, WorkState,
 };
 use sop_server::{ErrorBody, RenderJob, RenderJobState, router, serve};
 use sop_store::{IngestRecord, Store, sha256_hex};
@@ -442,7 +442,7 @@ async fn verify_history_after_rerender(
         .await?;
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     let changed = ImageEvidence {
-        code: old[1].code,
+        code: old[1].code.clone(),
         part: old[1].part,
         sheet: current.sheet_name,
         panel: panel.id.clone(),
@@ -823,7 +823,7 @@ async fn wait_render(http: &Http, id: &str) -> TestResult {
         match job.state {
             RenderJobState::Done { .. } => return Ok(()),
             RenderJobState::Running { .. } => sleep(Duration::from_millis(200)).await,
-            RenderJobState::Failed { reason } => {
+            RenderJobState::Failed { reason, .. } => {
                 return Err(format!("真实出图失败：{reason}").into());
             }
         }
