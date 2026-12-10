@@ -238,6 +238,10 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         render_job_id: Option<String>,
+        /// 仅此出图拒绝发生前，确已存在且仍可回答的同轮 Studio 选件题。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cad_question: Option<CadRenderQuestion>,
     },
     /// 长任务的进度，如出图。
     Job {
@@ -344,6 +348,18 @@ pub enum ToolOutcome {
     Failed {
         message: String,
     },
+}
+
+/// 出图受阻时可定位的同工程选件提问，不含文件路径或其他候选资料。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CadRenderQuestion {
+    pub question_id: String,
+    pub project_id: String,
+    pub operation_id: String,
+    pub page_id: String,
+    pub material_seq: u32,
 }
 
 /// 服务器确定且可公开的工具阻塞类别；不带选件路径或对话目标。

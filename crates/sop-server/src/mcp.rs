@@ -1162,9 +1162,14 @@ async fn call(
     } else {
         execute(state, &ctx, tool.name, args).await
     };
+    let mut cad_question = None;
     let (mut outcome, mut output) = match result {
         Ok(output) => (ToolOutcome::Ok, output),
-        Err(e) => {
+        Err(mut e) => {
+            if tool.name == "render" && e.tool_block() == Some(ToolBlockCode::CadSelectionRequired)
+            {
+                cad_question = e.cad_question.take().map(|question| *question);
+            }
             let outcome = if e.status.is_client_error() {
                 ToolOutcome::Blocked {
                     reason: e.message.clone(),
@@ -1209,6 +1214,9 @@ async fn call(
                 code: image_tool.then_some(ToolBlockCode::ManualImageReviewRequired),
             };
         }
+        let cad_question = cad_question.filter(|target| {
+            cad_choice::render_question_available(store, &ctx.cid, &ctx.turn_id, target)
+        });
         store.append_event(
             &ctx.cid,
             Some(&ctx.turn_id),
@@ -1220,6 +1228,7 @@ async fn call(
                 pages,
                 workbook,
                 render_job_id,
+                cad_question,
             },
         )?;
         Ok((outcome != ToolOutcome::Ok, output.image, output.text))

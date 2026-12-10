@@ -2,7 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use sop_agent::AgentError;
-use sop_model::ToolBlockCode;
+use sop_model::{CadRenderQuestion, ToolBlockCode};
 use sop_store::StoreError;
 
 use crate::api::ErrorBody;
@@ -14,6 +14,7 @@ pub struct ApiError {
     pub message: String,
     code: Option<&'static str>,
     tool_block: Option<ToolBlockCode>,
+    pub(crate) cad_question: Option<Box<CadRenderQuestion>>,
 }
 
 impl ApiError {
@@ -23,6 +24,7 @@ impl ApiError {
             message: message.into(),
             code: None,
             tool_block: None,
+            cad_question: None,
         }
     }
 
@@ -31,11 +33,15 @@ impl ApiError {
         self
     }
 
-    pub(crate) fn cad_selection_required(material_seq: u32) -> Self {
+    pub(crate) fn cad_selection_required(
+        material_seq: u32,
+        question: Option<CadRenderQuestion>,
+    ) -> Self {
         let mut error = Self::bad_request(format!(
             "工序物料第 {material_seq} 项有多个可靠实例；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
         ));
         error.tool_block = Some(ToolBlockCode::CadSelectionRequired);
+        error.cad_question = question.map(Box::new);
         error
     }
 

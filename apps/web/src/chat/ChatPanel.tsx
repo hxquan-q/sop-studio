@@ -29,7 +29,7 @@ import { Ledger } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { runningTurnActivity, waitingQuestionIds } from "./replay";
 import { TranscriptNavigator, type QuestionsOpener, type TranscriptJump } from "./TranscriptNavigator";
-import { questionDestination } from "./turnNavigation";
+import { questionDestination, type TranscriptDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
 import type { SentReferenceVisit } from "./SentReferences";
 import type { WorkbookLanding } from "./ArtifactCard";
@@ -72,6 +72,7 @@ export function ChatPanel({
   const [draft, setDraft] = useState(() => readDraft(cid).text);
   const [actionError, setActionError] = useState("");
   const [cadConflicts, setCadConflicts] = useState<ReadonlySet<string>>(() => new Set());
+  const [cadReplies, setCadReplies] = useState<ReadonlySet<string>>(() => new Set());
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
   const input = useRef<HTMLTextAreaElement | null>(null);
   const chatRegion = useRef<HTMLElement>(null);
@@ -278,7 +279,28 @@ export function ChatPanel({
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
+  const locateQuestion = (target: TranscriptDestination, projectId?: string) => {
+    if (projectId && (selectedProjectId() ?? ws?.projectId) !== projectId) return;
+    if (jump.current?.(target)) return;
+    const card = document.getElementById(target.focusId);
+    if (!card || !chatRegion.current?.contains(card)) return;
+    card.scrollIntoView?.({ block: "nearest" });
+    card.focus({ preventScroll: true });
+  };
+  const trackCadReply = useCallback((id: string, pending: boolean) => {
+    const key = JSON.stringify([cid, id]);
+    setCadReplies((previous) => {
+      if (previous.has(key) === pending) return previous;
+      const next = new Set(previous);
+      if (pending) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, [cid]);
   const ctx: ThreadContext = {
+    onLocateQuestion: locateQuestion,
+    cadReplyPending: (id) => cadReplies.has(JSON.stringify([cid, id])),
+    onCadReplyPending: trackCadReply,
     onNavigate: (route, projectId, workbook) => {
       const at = sessionRef.current;
       onNavigate(route, projectId, workbook, () => sessionRef.current === at);
@@ -334,11 +356,7 @@ export function ChatPanel({
             }
             const id = questionIds[0];
             const target = id && questionDestination(state, id, view?.turns, unavailableQuestion);
-            if (!target || jump.current?.(target)) return;
-            const card = document.getElementById(target.focusId);
-            if (!card || !chatRegion.current?.contains(card)) return;
-            card.scrollIntoView?.({ block: "nearest" });
-            card.focus({ preventScroll: true });
+            if (target) locateQuestion(target);
           }}>{questionIds.length > 1 ? "查看待答提问" : "定位提问"}</Button>
         </div>
       )}

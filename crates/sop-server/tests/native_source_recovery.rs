@@ -245,6 +245,7 @@ impl Studio {
         order: Value,
         agent_hint: &str,
         expected: Value,
+        cad_question: Option<Value>,
     ) -> Result {
         use futures_util::StreamExt;
 
@@ -298,6 +299,11 @@ impl Studio {
         })
         .await??;
         assert_eq!(event["body"]["outcome"], expected, "{event}");
+        assert_eq!(
+            event["body"].get("cadQuestion"),
+            cad_question.as_ref(),
+            "{event}"
+        );
         assert_eq!(event["body"]["output"], "");
         assert_eq!(event["body"]["pages"], json!([]));
         assert!(event["body"].get("renderJobId").is_none());
@@ -632,11 +638,16 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     let needs_choice = json!({"kind":"blocked","code":"cadSelectionRequired",
             "reason":"出图前需要确认 CAD 实例。请在 Agent 的选件提问中选择。"});
     studio
-        .public_render_refusal(order("02/004", "top"), "cadSelection", needs_choice.clone())
+        .public_render_refusal(
+            order("02/004", "top"),
+            "cadSelection",
+            needs_choice.clone(),
+            None,
+        )
         .await?;
     let generic = json!({"kind":"blocked","reason":"工具未获准或缺少所需条件，请核对工序状态"});
     studio
-        .public_render_refusal(order("2", "top"), "不在本工序", generic)
+        .public_render_refusal(order("2", "top"), "不在本工序", generic, None)
         .await?;
     studio
         .assert_render_blocked(order_for(&["2/4", "2/5"], "top"), "实例组合未确定")
@@ -691,6 +702,18 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     );
     assert_eq!(scope.0.step_sha256, archived.sha256);
     assert_eq!(scope.0.occurrences, ["2/4", "2/5"]); // 根组件 2 没有自身实体，不是选项。
+    studio
+        .public_render_refusal(
+            order("2/5", "top"),
+            "cadSelection",
+            needs_choice.clone(),
+            Some(json!({"questionId":qid,"projectId":PROJECT,"pageId":TARGET,
+                "operationId":TARGET,"materialSeq":1})),
+        )
+        .await?;
+    assert!(!store.events(&studio.conversation, 0)?.iter().any(|event| {
+        matches!(&event.body, EventBody::Answer { question_id, .. } if question_id == qid)
+    }));
     assert_eq!(
         scope
             .1
@@ -842,7 +865,12 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     }
 
     studio
-        .public_render_refusal(order("2/4", "top"), "cadSelection", needs_choice)
+        .public_render_refusal(
+            order("2/4", "top"),
+            "cadSelection",
+            needs_choice.clone(),
+            None,
+        )
         .await?;
     let queued = studio.tool("render", order("2/5", "top")).await?;
     assert_eq!(
@@ -889,6 +917,9 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
     let mut restored_wrong = original.clone();
     restored_wrong.push(b'\n'); // 同一有效模型，但不是已确认摘要的原件。
     fs::write(&source, restored_wrong)?;
+    studio
+        .public_render_refusal(order("2/5", "top"), "cadSelection", needs_choice, None)
+        .await?;
     let response = studio
         .post_answer(qid, AnswerChoice::Choice { index: 0 })
         .await?;

@@ -359,10 +359,20 @@ fn public_event(body: &mut EventBody) {
             call_id,
             outcome,
             output,
+            cad_question,
             ..
         } => {
             public_call_id(call_id);
             *outcome = crate::mcp::public_outcome(outcome);
+            if !matches!(
+                outcome,
+                sop_model::ToolOutcome::Blocked {
+                    code: Some(sop_model::ToolBlockCode::CadSelectionRequired),
+                    ..
+                }
+            ) {
+                *cad_question = None;
+            }
             output.clear();
         }
         EventBody::TurnFinished { outcome, .. } => public_turn_outcome(outcome),

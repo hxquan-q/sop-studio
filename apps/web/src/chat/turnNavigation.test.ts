@@ -4,7 +4,7 @@ import type { EventBody } from "../model/EventBody";
 import type { Page } from "../model/Page";
 import type { Workspace } from "./labels";
 import { replay } from "./replay";
-import { blockAnchorId, questionDestination, readDirectory, toolAnchorId, turnGroups } from "./turnNavigation";
+import { blockAnchorId, blockedCadQuestionDestination, questionDestination, readDirectory, toolAnchorId, turnGroups } from "./turnNavigation";
 
 const model = { providerId: "local", model: "demo" };
 const date = "2026-12-08T02:30:00Z";
@@ -138,4 +138,42 @@ it("同轮多个真正可答提问均按公开顺序定位，完成轮仍可去�
     { id: "now", conversationId: "c", seq: 2, startedAt: date, mode: "dispatch", model },
     { id: "not-yet-replayed", conversationId: "c", seq: 3, startedAt: date, mode: "dispatch", model },
   ] }).filter((entry) => entry.group === "decision")).toEqual([]);
+});
+
+it("出图回执只能定位此前已存在、范围相同并且仍可答的 Studio 选件题", () => {
+  const cad = { projectId: "p", operationId: "op", pageId: "sheet", materialSeq: 3, bomRow: 4,
+    bomEvidenceSha256: hash, stepSha256: hash, occurrences: ["2/4", "2/5"] };
+  const target = { questionId: "q", projectId: "p", operationId: "op", pageId: "sheet", materialSeq: 3 };
+  const typed: EventBody = { ...ask, cadSelection: cad };
+  const render: EventBody = { kind: "toolCall", callId: "r", tool: "render", title: "出图", input: "" };
+  const receipt: EventBody = { kind: "toolResult", callId: "r", output: "", pages: [], cadQuestion: target,
+    outcome: { kind: "blocked", reason: "安全提示", code: "cadSelectionRequired" } };
+  const answer: EventBody = { kind: "answer", questionId: "q", answer: { kind: "choice", index: 0 } };
+  const base = [[start, false], [typed, true], [render, false], [receipt, false], [complete, false]] satisfies [EventBody, boolean][];
+  const read = (bodies: [EventBody, boolean][]) => {
+    const state = replay(bodies.map(([body, studio], i): ChatEvent => ({
+      body, turnId: "t", conversationId: "c", at: date, seq: i + 1, actor: studio ? { kind: "studio" } : { kind: "agent", model },
+    })));
+    const item = state.items.find((entry) => entry.kind === "turn");
+    const tools = item?.kind === "turn" && item.turn.parts.find((entry) => entry.kind === "tools");
+    if (!tools || tools.kind !== "tools" || !tools.calls[0]) throw Error("缺合成出图回执");
+    return { call: tools.calls[0], ctx: { state, feedAvailable: true, stopping: false, conversationLoaded: true, cid: "c",
+      conversationProject: "p", activeProjectId: "p" } };
+  };
+  const real = read(base);
+  expect(blockedCadQuestionDestination(real.ctx, real.call)?.focusId).toBe("ask-q");
+  for (const guard of [{ feedAvailable: false }, { stopping: true }, { cid: "other" },
+    { activeProjectId: "other" }, { conversationLoaded: false }, { unavailableQuestion: () => true }, { cadReplyPending: () => true }]) {
+    expect(blockedCadQuestionDestination({ ...real.ctx, ...guard }, real.call)).toBeUndefined();
+  }
+  for (const queued of [
+    [[start, false], [render, false], [receipt, false], [typed, true], [complete, false]],
+    [[start, false], [typed, false], [render, false], [receipt, false], [complete, false]],
+    [[start, false], [typed, true], [render, false], [{ ...receipt, cadQuestion: { ...target, pageId: "elsewhere" } }, false], [complete, false]],
+    [...base, [answer, false]],
+    [...base, [{ ...typed, questionId: "replacement" }, true]],
+  ] satisfies [EventBody, boolean][][]) {
+    const stale = read(queued);
+    expect(blockedCadQuestionDestination(stale.ctx, stale.call)).toBeUndefined();
+  }
 });
