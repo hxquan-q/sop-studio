@@ -47,7 +47,7 @@ async function switchToBeta() {
   fireEvent.keyDown(await screen.findByRole("button", { name: "切换项目" }), { key: "Enter" });
   fireEvent.click(await screen.findByRole("menuitem", { name: "工程 beta" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "切换项目" })).toHaveTextContent("工程 beta"));
-  await screen.findByRole("tab", { name: "资料", selected: true });
+  await screen.findByRole("tab", { name: "工作簿", selected: true });
 }
 
 afterEach(() => {
@@ -66,8 +66,8 @@ it.each(["generate", "return"])("切换项目后，旧项目的 %s 完成不能�
   expect(fetch.mock.calls.filter(([url, init]) => url.startsWith("/api/projects/alpha/") && init?.method === "POST")).toHaveLength(1);
   await switchToBeta();
   await act(complete);
-  expect(window.location.search + window.location.hash).toBe("?project=beta#/project");
-  expect(screen.getByRole("tab", { name: "资料", selected: true })).toBeVisible();
+  expect(window.location.search + window.location.hash).toBe("?project=beta#/operation");
+  expect(screen.getByRole("tab", { name: "工作簿", selected: true })).toBeVisible();
 });
 
 it("不存在的项目链接不会静默打开列表首项的同号修订", async () => {
@@ -78,8 +78,8 @@ it("不存在的项目链接不会静默打开列表首项的同号修订", asyn
   expect(fetch.mock.calls.map(([url]) => url)).not.toContain("/api/projects/alpha");
   expect(screen.queryByRole("link", { name: "下载 XLSX" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "打开工程 alpha" }));
-  expect(await screen.findByRole("tab", { name: "资料", selected: true })).toBeVisible();
-  expect(window.location.search + window.location.hash).toBe("?project=alpha#/project");
+  expect(await screen.findByRole("tab", { name: "工作簿", selected: true })).toBeVisible();
+  expect(window.location.search + window.location.hash).toBe("?project=alpha#/operation");
 });
 
 it("后退和前进同时还原项目与工作区位置", async () => {
@@ -93,5 +93,5 @@ it("后退和前进同时还原项目与工作区位置", async () => {
   expect(window.location.search + window.location.hash).toBe("?project=alpha#/review/1");
   window.history.forward();
   await waitFor(() => expect(screen.getByRole("button", { name: "切换项目" })).toHaveTextContent("工程 beta"));
-  expect(await screen.findByRole("tab", { name: "资料", selected: true })).toBeVisible();
+  expect(await screen.findByRole("tab", { name: "工作簿", selected: true })).toBeVisible();
 });

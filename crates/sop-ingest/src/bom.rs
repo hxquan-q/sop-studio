@@ -236,6 +236,8 @@ fn parse_bom(rows: &[Row]) -> Result<Vec<BomLine>, IngestError> {
             IngestError::Invalid(format!("{SHEET}找不到序号、料号、物料描述、数量和单位表头"))
         })?;
     let mut lines = Vec::new();
+    // 表尾备注写在序号列、料号描述数量单位都空，第一条这样的行是表尾，之后不能再有物料。
+    let mut table_end = None;
     for (number, row) in &rows[header + 1..] {
         let sequence = cell(row, Some(cols.sequence));
         let part = cell(row, Some(cols.part));
@@ -243,6 +245,21 @@ fn parse_bom(rows: &[Row]) -> Result<Vec<BomLine>, IngestError> {
             continue;
         }
         let description = cell(row, Some(cols.description));
+        let qty_text = cell(row, Some(cols.qty));
+        let unit_text = cell(row, Some(cols.unit));
+        if !sequence.is_ascii()
+            && [part, description, qty_text, unit_text]
+                .iter()
+                .all(|v| v.is_empty())
+        {
+            table_end.get_or_insert(*number);
+            continue;
+        }
+        if let Some(end) = table_end {
+            return Err(IngestError::Invalid(format!(
+                "{SHEET}第{end}行的备注之后还有物料（第{number}行），请核对原件"
+            )));
+        }
         if sequence.is_empty() || part.is_empty() || description.is_empty() {
             return Err(IngestError::Invalid(format!(
                 "{SHEET}第{number}行缺少主体物料的序号、料号或描述"

@@ -41,7 +41,7 @@ const sections = [
 ];
 
 const shortcuts: [string, string[]][] = [
-  ["打开 / 收起画布", ["Ctrl", "L"]],
+  ["查找工序或修订", ["Ctrl", "K"]],
   ["新对话", ["Ctrl", "N"]],
   ["立即插话", ["Ctrl", "Enter"]],
   ["停止", ["Esc"]],

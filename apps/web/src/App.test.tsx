@@ -52,11 +52,14 @@ function oneProject(project: Record<string, unknown>, extra: Record<string, Rout
 
 const calls = (fetch: ReturnType<typeof stubApi>, url: string) => fetch.mock.calls.filter(([called]) => called === url).length;
 
-it("读不到夹具时显示空状态", async () => {
+it("演示与在线共用同一工作台；读不到夹具时工作簿显示空状态", async () => {
   window.history.replaceState(null, "", "/?demo=1");
   vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 404 })));
   render(<App />);
   expect(await screen.findByText("未读取到项目数据")).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "对话" })).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "工作簿", selected: true })).toBeInTheDocument();
+  expect(screen.getByText("演示")).toBeInTheDocument();
 });
 
 it("空存储直接打开文件夹建项目", async () => {
@@ -69,7 +72,7 @@ it("空存储直接打开文件夹建项目", async () => {
   vi.stubGlobal("fetch", fetch);
   render(<App />);
   expect(await screen.findByText("还没有项目")).toBeInTheDocument();
-  fireEvent.click(within(screen.getByRole("complementary", { name: "导航" })).getByText("打开文件夹"));
+  fireEvent.click(within(screen.getByRole("main", { name: "画布内容" })).getByRole("button", { name: "打开文件夹" }));
   expect(await screen.findByRole("heading", { name: "打开项目文件夹" })).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("文件夹"), { target: { value: "D:/项目/样品" } });
   fireEvent.click(screen.getByRole("button", { name: "打开" }));
@@ -152,17 +155,19 @@ it("从续页返回默认工序页后，切到项目再回来仍显示默认页"
   window.history.back();
   expect(await canvas.findByRole("link", { name: "样品首表", current: "page" })).toBeInTheDocument();
 
-  fireEvent.keyDown(canvas.getByRole("tab", { name: "资料" }), { key: "Enter" });
-  expect(await canvas.findByRole("tab", { name: "资料", selected: true })).toBeInTheDocument();
-  fireEvent.keyDown(canvas.getByRole("tab", { name: "工序" }), { key: "Enter" });
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "项目设置" }), { key: "Enter" });
+  expect(await canvas.findByRole("tab", { name: "项目设置", selected: true })).toBeInTheDocument();
+  expect(window.location.hash).toBe("#/project");
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "工作簿" }), { key: "Enter" });
   expect(await canvas.findByRole("link", { name: "样品首表", current: "page" })).toBeInTheDocument();
   expect(window.location.hash).toBe("#/operation");
 });
 
-it.each(["menu", "open folder"] as const)("从 %s 进入不同项目时打开项目画布并转移焦点", async (entry) => {
+it.each(["menu", "open folder"] as const)("窄屏只看 Agent 时从 %s 进入不同项目，打开其工作簿并转移焦点", async (entry) => {
   const next = { id: "p2", name: "合成目标项目", model: "", revision: "", route: [], book: [], views: [] };
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
   localStorage.setItem("sop-studio.canvas-open", "0");
-  window.history.replaceState(null, "", "/?project=p1#/project");
+  window.history.replaceState(null, "", "/?project=p1");
   let opened = entry === "menu";
   const fetch = oneProject({}, {
     "/api/projects": () => Response.json([
@@ -180,6 +185,7 @@ it.each(["menu", "open folder"] as const)("从 %s 进入不同项目时打开项
   });
   render(<App />);
   const switcher = await screen.findByRole("button", { name: "切换项目" });
+  expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
   switcher.focus();
   fireEvent.keyDown(switcher, { key: "Enter" });
   if (entry === "menu") {
@@ -196,6 +202,7 @@ it.each(["menu", "open folder"] as const)("从 %s 进入不同项目时打开项
   expect(content).toHaveAccessibleDescription(next.name);
   await waitFor(() => expect(content).toHaveFocus());
   expect(window.location.search).toBe("?project=p2");
-  expect(window.location.hash).toBe("#/project");
+  expect(window.location.hash).toBe("#/operation");
+  expect(screen.getByRole("radio", { name: "只看画布" })).toBeChecked();
   expect(calls(fetch, "/api/folders/open")).toBe(entry === "menu" ? 0 : 1);
 });

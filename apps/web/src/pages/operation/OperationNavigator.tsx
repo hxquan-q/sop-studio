@@ -59,19 +59,13 @@ export function OperationNavigator({ route, active }: { route: Operation[]; acti
 }
 
 /** 跳页走真实工作表链接，保留后退、复制和新标签页。 */
-export function SheetNavigation({ pages, page, comments }: { pages: Page[]; page: Page; comments: Comment[] }) {
-  if (pages.length <= 1) return <div aria-label={`当前工作表 · ${page.sheetName}`} role="group" tabIndex={-1}
-    data-canvas-focus={`sheet:${page.id}`}
-    className="flex min-w-0 items-center gap-2 rounded-sm text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">
-    <Sheet aria-hidden="true" className="size-4 shrink-0" />
-    <span className="truncate text-sm font-medium text-foreground" title={page.sheetName}>{page.sheetName}</span>
-    <CommentCount count={openCount(comments, [page.id])} />
-  </div>;
-  return <nav aria-label="工作表" data-slot="sheet-navigation" className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto p-0.5">
-    {pages.map((item) => <Button asChild size="sm" key={item.id} variant={page.id === item.id ? "secondary" : "ghost"}>
+export function SheetNavigation({ pages, page, comments }: { pages: Page[]; page?: Page; comments: Comment[] }) {
+  if (!pages.length) return null;
+  return <nav aria-label="工作表" data-slot="sheet-navigation" className="flex min-w-0 max-w-full items-center shrink-0 gap-px overflow-x-auto border-t bg-muted/50 px-2 py-1">
+    {pages.map((item) => <Button asChild size="sm" className="shrink-0 rounded-none border-b-2 border-transparent aria-[current=page]:border-primary aria-[current=page]:bg-card" key={item.id} variant={page?.id === item.id ? "secondary" : "ghost"}>
       <a href={routeHref({ page: "operation", operationId: item.operationId, pageId: item.id })}
-        aria-current={page.id === item.id ? "page" : undefined}
-        data-canvas-focus={page.id === item.id ? `sheet:${item.id}` : undefined}>
+        aria-current={page?.id === item.id ? "page" : undefined}
+        data-canvas-focus={page?.id === item.id ? `sheet:${item.id}` : undefined}>
         <Sheet aria-hidden="true" data-icon="inline-start" />
         {item.sheetName}<CommentCount count={openCount(comments, [item.id])} />
       </a>

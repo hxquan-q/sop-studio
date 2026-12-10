@@ -91,7 +91,7 @@ pub struct ImportWorkbookEvidence {
     pub declarations: WorkbookDeclarations,
 }
 
-/// 导入时如何对待参考文件。没有任何值允许复制参考文件的工艺或自动签署。
+/// 导入时如何对待参考文件。没有任何值允许复制参考文件的参数、步骤或署名，也不会自动签署。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -99,6 +99,8 @@ pub enum ReferenceImportDecision {
     NotUsed,
     LayoutOnly,
     OmittedByEngineer,
+    /// 工艺路线是经工程师在对话里确认、从参考文件「目录」起草的：只取工序号、名称和顺序。
+    RouteDirectory,
 }
 
 /// 导入所核对的两份原件及参考文件用途。

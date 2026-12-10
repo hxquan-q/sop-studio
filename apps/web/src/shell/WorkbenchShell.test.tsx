@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { Project } from "../model/Project";
+import type { Revision } from "../model/Revision";
 
 const viewport = window.innerWidth;
 const scrollMethod = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
@@ -18,13 +19,15 @@ const settings: ChatSettings = {
     models: [{ id: "model", contextWindow: 8192, maxOutputTokens: 1024, vision: false }] }],
   subAgents: 2, limits: { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
 };
+const revision = (number: number): Revision => ({ number, origin: { kind: "generated" }, createdAt: "2026-01-01T00:00:00Z",
+  file: { path: `r/${number}.xlsx`, size: 65536, sha256: String(number).repeat(64) } });
 
-function serve(model: boolean, projects: readonly Project[] = [project]) {
+function serve(model: boolean, projects: readonly Project[] = [project], revisions: Revision[] = []) {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     if (url === "/api/projects") return Response.json(projects);
     if (url === "/api/projects/work") return Response.json(project);
     if (url === "/api/projects/work/review") return Response.json({
-      history: { subject: "", revisions: [], diffs: [], audits: [], confirmations: [], signatures: [] }, gates: [],
+      history: { subject: "", revisions, diffs: [], audits: [], confirmations: [], signatures: [] }, gates: [],
     });
     if (url === "/api/projects/work/pages" || url === "/api/projects/work/comments" || url === "/api/chat/conversations") {
       return Response.json([]);
@@ -51,25 +54,26 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-it("桌面默认不给未启用的 Agent 留空栏，且可以手动并排", async () => {
+it("桌面上对话常驻左侧、工作簿在右侧，未启用 Agent 时也默认打开工作簿", async () => {
   width(1440);
   serve(false);
   render(<App />);
-  expect(await screen.findByRole("heading", { name: "装配项目" }, { timeout: 4000 })).toBeVisible();
-  expect(screen.getByRole("radio", { name: "只看画布" })).toBeChecked();
-  expect(screen.queryByRole("region", { name: "对话" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("radio", { name: "并排显示" }));
-  expect(await screen.findByRole("region", { name: "对话" })).toBeVisible();
-  expect(screen.getByRole("region", { name: "产物画布" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "准备原件" }, { timeout: 4000 })).toBeVisible();
+  expect(screen.getByRole("region", { name: "对话" })).toBeVisible();
+  const canvas = screen.getByRole("region", { name: "产物画布" });
+  expect(canvas).toBeVisible();
+  expect(within(canvas).getByRole("tab", { name: "工作簿", selected: true })).toBeInTheDocument();
   expect(screen.getByRole("separator", { name: "调整 Agent 和画布宽度" })).toBeInTheDocument();
-  expect(localStorage.getItem("sop-studio.workbench-mode")).toBe("split");
+  expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  expect(screen.queryByRole("complementary", { name: "导航" })).not.toBeInTheDocument();
+  expect(window.location.hash).toBe("");
 });
 
 it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => {
   width(390);
   serve(true);
   render(<App />);
-  await screen.findByRole("heading", { name: "装配项目" }, { timeout: 4000 });
+  await screen.findByRole("heading", { name: "准备原件" }, { timeout: 4000 });
   expect(screen.queryByRole("radio", { name: "并排显示" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
   const agent = await screen.findByRole("region", { name: "对话" });
@@ -82,13 +86,11 @@ it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => 
   expect(input).toHaveValue("核对待签工序");
 });
 
-it("从 Agent 用键盘搜索可打开真实工序，设置返回时保留该路由", async () => {
+it("键盘搜索打开真实工序；全局模型设置在设置区打开，回到工作簿时保留该工序", async () => {
   width(1440);
   serve(true);
   render(<App />);
-  await screen.findByRole("heading", { name: "装配项目" }, { timeout: 4000 });
-  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
-  expect(screen.queryByRole("region", { name: "产物画布" })).not.toBeInTheDocument();
+  await screen.findByRole("heading", { name: "准备原件" }, { timeout: 4000 });
   fireEvent.keyDown(window, { key: "k", ctrlKey: true });
   const search = await screen.findByRole("dialog", { name: "查找工序或修订" });
   const query = within(search).getByRole("combobox");
@@ -98,37 +100,51 @@ it("从 Agent 用键盘搜索可打开真实工序，设置返回时保留该路
   fireEvent.keyDown(query, { key: "Enter" });
   await waitFor(() => expect(window.location.hash).toBe("#/operation/measure"));
   expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
-  const sidebar = screen.getByRole("complementary", { name: "导航" });
-  fireEvent.click(within(sidebar).getByRole("button", { name: "模型与设置" }));
-  fireEvent.click(await screen.findByRole("button", { name: "返回工作区" }));
+
+  fireEvent.click(screen.getByRole("button", { name: "模型与设置" }));
+  await waitFor(() => expect(window.location.hash).toBe("#/settings"));
+  const canvas = within(screen.getByRole("region", { name: "产物画布" }));
+  expect(await canvas.findByRole("tab", { name: "项目设置", selected: true })).toBeInTheDocument();
+  const global = within(canvas.getByRole("region", { name: "全局" }));
+  expect(global.getByRole("link", { name: "模型与设置" })).toHaveAttribute("aria-current", "page");
+  expect(within(canvas.getByRole("region", { name: "项目" })).queryByRole("link", { name: "模型与设置" })).not.toBeInTheDocument();
+
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "工作簿" }), { key: "Enter" });
   expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
   expect(window.location.hash).toBe("#/operation/measure");
 });
 
-it("移动导航退出时恢复实际打开者，不丢草稿，也不重设画布", async () => {
-  width(390);
-  serve(true);
+it("资料和已签修订的旧链接在项目设置中打开，修订历史可直接跳转", async () => {
+  width(1440);
+  serve(true, [project], [revision(1), revision(2)]);
+  window.history.replaceState(null, "", "/?project=work#/review/1");
   render(<App />);
-  await screen.findByRole("heading", { name: "装配项目" }, { timeout: 4000 });
-  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
-  const input = within(await screen.findByRole("region", { name: "对话" })).getByLabelText("消息");
-  fireEvent.change(input, { target: { value: "继续核对该轮" } });
-  const toggle = screen.getByRole("button", { name: "切换项目导航" });
-  toggle.focus();
-  fireEvent.click(toggle);
-  const dialog = await screen.findByRole("dialog");
-  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
-  fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape" });
-  await waitFor(() => expect(toggle).toHaveFocus());
-  expect(input).toHaveValue("继续核对该轮");
+  expect(await screen.findByRole("tab", { name: "项目设置", selected: true }, { timeout: 4000 })).toBeInTheDocument();
+  const canvas = within(screen.getByRole("region", { name: "产物画布" }));
+  const sections = within(canvas.getByRole("navigation", { name: "设置分区" }));
+  const history = within(await sections.findByRole("list", { name: "修订" }));
+  expect(history.getByRole("link", { name: /^R1/ })).toHaveAttribute("aria-current", "page");
+  expect(history.getByRole("link", { name: /^R2.*最新/ })).toHaveAttribute("href", "#/review/2");
+  expect(await canvas.findByRole("region", { name: "当前修订 R1" })).toBeInTheDocument();
 
-  input.focus();
-  fireEvent.keyDown(input, { key: "b", ctrlKey: true });
-  const viaShortcut = await screen.findByRole("dialog");
-  await waitFor(() => expect(viaShortcut.contains(document.activeElement)).toBe(true));
-  fireEvent.keyDown(document.activeElement ?? viaShortcut, { key: "Escape" });
-  await waitFor(() => expect(input).toHaveFocus());
-  expect(window.location.hash).toBe("");
+  fireEvent.click(sections.getByRole("link", { name: /^资料/ }));
+  await waitFor(() => expect(window.location.hash).toBe("#/project"));
+  expect(await canvas.findByRole("heading", { name: "装配项目" })).toBeVisible();
+  expect(window.location.search).toBe("?project=work");
+});
+
+it("没有项目时工作簿给出打开文件夹入口，设置区只保留全局分区", async () => {
+  width(1440);
+  serve(true, []);
+  render(<App />);
+  expect(await screen.findByText("还没有项目", {}, { timeout: 4000 })).toBeVisible();
+  expect(screen.getByRole("button", { name: "打开文件夹" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "切换项目" })).not.toBeInTheDocument();
+  const canvas = within(screen.getByRole("region", { name: "产物画布" }));
+  fireEvent.keyDown(canvas.getByRole("tab", { name: "设置" }), { key: "Enter" });
+  const sections = within(await canvas.findByRole("navigation", { name: "设置分区" }));
+  expect(sections.queryByRole("region", { name: "项目" })).not.toBeInTheDocument();
+  expect(sections.getByRole("link", { name: "模型与设置" })).toBeInTheDocument();
 });
 
 it("项目切换器将完整项目列表和两个原有操作放在独立分组中", async () => {

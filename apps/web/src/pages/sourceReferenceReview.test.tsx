@@ -30,6 +30,8 @@ const approval = (review: ReferenceReview): OmitReference => ({
 });
 
 function serve(options: { read?: (id: string) => Promise<Response>; submit?: () => Response; referenceListed?: () => boolean } = {}) {
+  // 核对卡在项目设置的资料页；工作台默认落在工作簿。
+  window.history.replaceState(null, "", "/#/project");
   const posted: { id: string; body: OmitReference }[] = [];
   const reads: string[] = [];
   let running = false;

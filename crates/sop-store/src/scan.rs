@@ -436,13 +436,19 @@ fn recognize(path: &Path) -> Result<Recognition> {
     let zip = head.starts_with(b"PK\x03\x04");
     let mut roles = Vec::new();
     if sop_ingest::is_workbook(path).map_err(ingest_error)? {
-        if sop_ingest::read_route(path).is_ok() {
+        let finished = zip && finished_sop(path);
+        let route = if finished {
+            sop_ingest::recognize_route(path)
+        } else {
+            sop_ingest::read_route(path).is_ok()
+        };
+        if route {
             roles.push(FileRole::Route);
         }
         if sop_ingest::read_bom(path).is_ok() {
             roles.push(FileRole::Bom);
         }
-        if zip && finished_sop(path) {
+        if finished {
             roles.push(FileRole::FinishedSop);
         }
     } else if json_like(&head) {

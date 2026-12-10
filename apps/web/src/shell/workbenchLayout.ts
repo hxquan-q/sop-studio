@@ -1,17 +1,20 @@
-export type PaneMode = "canvas" | "split" | "agent";
+/** 宽屏始终并排；窄屏一次只显示一栏。 */
+export type PaneMode = "split" | "agent" | "canvas";
+export type CompactPane = Exclude<PaneMode, "split">;
 
 const MODE_KEY = "sop-studio.workbench-mode";
 const SPLIT_KEY = "sop-studio.workbench-split";
 const LEGACY_CANVAS_KEY = "sop-studio.canvas-open";
+const DEFAULT_SPLIT = 35;
 
-export function preferredMode(storage: Storage): PaneMode | null {
+export function preferredPane(storage: Storage): CompactPane {
   const mode = storage.getItem(MODE_KEY);
-  if (mode === "canvas" || mode === "split" || mode === "agent") return mode;
-  return storage.getItem(LEGACY_CANVAS_KEY) === "0" ? "agent" : null;
+  if (mode === "agent" || mode === "canvas") return mode;
+  return !mode && storage.getItem(LEGACY_CANVAS_KEY) === "0" ? "agent" : "canvas";
 }
 
-export function saveMode(storage: Storage, mode: PaneMode) {
-  storage.setItem(MODE_KEY, mode);
+export function savePane(storage: Storage, pane: CompactPane) {
+  storage.setItem(MODE_KEY, pane);
 }
 
 export function prepareProjectWorkspace(storage: Storage) {
@@ -21,7 +24,7 @@ export function prepareProjectWorkspace(storage: Storage) {
 
 export function savedSplit(storage: Storage) {
   const percentage = Number(storage.getItem(SPLIT_KEY));
-  return Number.isFinite(percentage) && percentage > 0 && percentage < 100 ? percentage : 31;
+  return Number.isFinite(percentage) && percentage > 0 && percentage < 100 ? percentage : DEFAULT_SPLIT;
 }
 
 export function saveSplit(storage: Storage, percentage: number) {

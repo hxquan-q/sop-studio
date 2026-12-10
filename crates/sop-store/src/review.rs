@@ -833,6 +833,27 @@ impl Store {
     fn book_input(&self, id: &str) -> Result<WorkbookInput> {
         let project = self.project(id)?;
         let pages = order_workbook_pages(&project, self.pages(id)?)?;
+        self.input_for_pages(&project, pages)
+    }
+
+    /// 画布从与导出相同的写入结果读取单元格与合并区，不登记修订。
+    pub fn page_worksheet(&self, id: &str, page_id: &str) -> Result<sop_model::SheetPreview> {
+        let project = self.project(id)?;
+        let page = self.page(id, page_id)?;
+        let sheet = page.sheet_name.clone();
+        let mut input = self.input_for_pages(&project, vec![page])?;
+        input.hidden.clear();
+        let book = sop_writer::SourceBook::open(&input.bytes()?)?;
+        Ok(sop_writer::sheet_preview(
+            &book,
+            &sheet,
+            Some(input.layout.map.grid.max_digit_width_px),
+            Some(&input.layout.map.print_area),
+        )?)
+    }
+
+    fn input_for_pages(&self, project: &Project, pages: Vec<Page>) -> Result<WorkbookInput> {
+        let id = &project.id;
         let Some(first) = pages.first() else {
             return Err(StoreError::Invalid("项目还没有工序页，无法生成".into()));
         };
@@ -889,7 +910,7 @@ impl Store {
         }
         let ingest = self.review_ingest(id)?;
         let draft_findings = ingest.as_ref().map_or_else(Vec::new, |ingest| {
-            sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
+            sop_audit::recipe_draft_findings(project, &pages, &ingest.findings)
         });
         let agent_drafts = crate::chat::draft_findings(&self.db, id)?;
         let mut drafts: BTreeSet<String> = draft_findings

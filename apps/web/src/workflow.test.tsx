@@ -56,6 +56,8 @@ function serve({ initiallyImported = true, revisions = [], comments = [], draft,
   initiallyImported?: boolean; revisions?: Revision[]; comments?: Comment[]; draft?: PageWrite; generationError?: string;
   scanError?: string; uploadError?: string;
 } = {}) {
+  // 这些流程从项目设置里的资料页开始；需要别的落点的用例随后自行改地址。
+  window.history.replaceState(null, "", "/#/project");
   let imported = initiallyImported;
   const renderedPage: Page = draft && draft.target.kind === "panel" ? {
     ...second, panels: [{ id: draft.target.id, viewId: "detail", image: draft.after, rect: { x: 0, y: 0, cx: 100, cy: 100 } }],
@@ -108,6 +110,9 @@ function serve({ initiallyImported = true, revisions = [], comments = [], draft,
     if (url === "/api/projects/project/comments") return Response.json(comments);
     if (url === "/api/projects/project/proposals" || url.endsWith("/drafts")) return Response.json(url.includes("/second/") && draft ? [draft] : []);
     if (url === "/api/render?projectId=project") return Response.json({ available: false });
+    const sheetPage = [first, renderedPage].find((page) => url === `/api/projects/project/pages/${page.id}/worksheet`);
+    if (sheetPage) return Response.json({ sheet: sheetPage.sheetName, area: "A1:A1", orientation: "landscape", merges: [], shapes: [],
+      grid: { columnsEmu: [900000], rowsEmu: [300000], maxDigitWidthPx: 7 }, cells: [{ cell: "A1", text: sheetPage.steps[0] }] });
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal("fetch", mock);
@@ -121,7 +126,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("从默认资料画布补齐原件，导入成功后直接进入工序编制", async () => {
+it("从资料页补齐原件，导入成功后直接进入工序编制", async () => {
   const fetch = serve({ initiallyImported: false });
   render(<App />);
   const sources = await screen.findByRole("region", { name: "受控原件" });
@@ -139,7 +144,7 @@ it("从默认资料画布补齐原件，导入成功后直接进入工序编制"
   fireEvent.click(await screen.findByRole("link", { name: "进入工序" }));
   expect(await screen.findByRole("button", { name: "编制工序" })).toBeEnabled();
   expect(screen.getByText("工序图不可用")).toBeVisible();
-  expect(await screen.findByText("准备部件")).toBeVisible();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("准备部件"));
 });
 
 it("扫描失败可以重读；批次移除、切画布和重试不产生额外上传", async () => {
@@ -163,9 +168,9 @@ it("扫描失败可以重读；批次移除、切画布和重试不产生额外�
   expect(within(sources).getByRole("button", { name: "移除待上传文件 2：路线.xlsx" })).toHaveFocus();
   expect(send).toHaveAttribute("aria-disabled", "false");
 
-  fireEvent.keyDown(screen.getByRole("tab", { name: "生成与复审" }), { key: "Enter" });
+  fireEvent.click(screen.getByRole("link", { name: "生成与复审" }));
   await screen.findByRole("button", { name: "生成 SOP" });
-  fireEvent.keyDown(screen.getByRole("tab", { name: "资料" }), { key: "Enter" });
+  fireEvent.click(screen.getByRole("link", { name: /^资料/ }));
   const restored = await screen.findByRole("region", { name: "受控原件" });
   expect(within(restored).getByRole("list", { name: "待上传文件" })).toHaveTextContent("bom.xlsx");
   const firstSend = within(restored).getByRole("button", { name: "上传这批原件" });
@@ -246,7 +251,7 @@ it("重新定位后立即读取新目录，忽略仍在路上的旧扫描", asyn
 it("在工作簿页面处理生成失败、定位新修订，并回传 Excel 为另一修订", async () => {
   const fetch = serve({ generationError: "找不到受控版式" });
   render(<App />);
-  fireEvent.keyDown(await screen.findByRole("tab", { name: "生成与复审" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("link", { name: "生成与复审" }));
   fireEvent.click(await screen.findByRole("button", { name: "生成 SOP" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("生成 SOP 失败：找不到受控版式");
   await waitFor(() => expect(screen.getByRole("button", { name: "生成 SOP" })).toBeEnabled());
@@ -289,12 +294,12 @@ it("从复审评论打开精确的工序续页，切页后后退回到续页", a
   window.history.replaceState(null, "", "/?project=project#/review");
   render(<App />);
   fireEvent.click(await screen.findByRole("link", { name: "续页" }));
-  expect(await screen.findByText("复核外观")).toBeVisible();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("复核外观"));
   expect(screen.getByRole("link", { name: /续页/ })).toHaveAttribute("aria-current", "page");
   fireEvent.click(screen.getByRole("link", { name: "首页" }));
-  expect(await screen.findByText("准备部件")).toBeVisible();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("准备部件"));
   window.history.back();
-  await waitFor(() => expect(screen.getByText("复核外观")).toBeVisible());
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("复核外观"));
 });
 
 it("把 Agent 新图标成草稿，能直接查看改前改后的图以及确认和撤回入口", async () => {
@@ -309,7 +314,7 @@ it("把 Agent 新图标成草稿，能直接查看改前改后的图以及确认
   render(<App />);
   expect(await screen.findByRole("button", { name: "确认草稿" })).toBeEnabled();
   expect(screen.getByRole("button", { name: "撤回本页" })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "草稿图 · Panel_second_0" }));
+  fireEvent.click(await screen.findByRole("button", { name: "草稿图 · Panel_second_0" }));
   expect(screen.getByRole("img", { name: "原图" })).toHaveAttribute("src", "/api/projects/project/files/images/old.png");
   expect(screen.getByRole("img", { name: "草稿图" })).toHaveAttribute("src", "/api/projects/project/files/images/new.png");
 });
@@ -321,7 +326,7 @@ it("失效工作表链接不降级到其他页", async () => {
   expect(await screen.findByText("找不到这张工序页")).toBeVisible();
   expect(screen.queryByText("准备部件")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("link", { name: "查看工序" }));
-  expect(await screen.findByText("准备部件")).toBeVisible();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("准备部件"));
 });
 
 it("上传放入文件不算归档：查询丢失、导入失败、工程师重试并成功后才进入工序", async () => {
@@ -369,7 +374,7 @@ it("上传放入文件不算归档：查询丢失、导入失败、工程师重�
   window.dispatchEvent(new Event("focus"));
   expect(await source.findByRole("alert")).toHaveTextContent("读取暂时中断");
   expect(source.getByText("导入状态待核验")).toBeVisible();
-  expect(screen.getByRole("button", { name: "项目资料 状态未核验" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "资料 状态未核验" })).toBeVisible();
   const cached = within(source.getByRole("region", { name: "应用观察到的导入状态" }));
   expect(cached.getByText("上次读取的阶段")).toBeVisible();
   expect(cached.getByText("解析 STEP")).toBeVisible();

@@ -25,6 +25,7 @@ import { ApiError } from "../lib/api";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
 import { projectRouteHref, routeHref, selectedProjectId, type Route } from "../lib/route";
+import { mappedCell } from "../lib/worksheetCell";
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
@@ -226,13 +227,15 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
 
   return groups.map((group) => {
     if (group.kind === "process") {
+      const settled = turn.outcome?.kind === "completed" && group.blocks.every((block) =>
+        block.kind === "thought" || (block.kind === "tools" && block.calls.every((call) => call.outcome?.kind === "ok")));
       return (
-        <section key={group.key} aria-label="执行记录" className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-muted/30 px-3 py-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+        <details key={group.key} aria-label="执行记录" open={!settled} className="min-w-0 rounded-md bg-muted/30 px-2 py-1">
+          <summary className="flex min-w-0 cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
             <Activity aria-hidden="true" className="size-3.5 shrink-0" />执行记录
-          </div>
-          {group.blocks.map(renderBlock)}
-        </section>
+          </summary>
+          <div className="mt-1.5 flex flex-col gap-1.5">{group.blocks.map(renderBlock)}</div>
+        </details>
       );
     }
     if (group.kind === "outputs") {
@@ -781,10 +784,13 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
           const op = pageOperation(workspace, row.pageId);
           const operation = workspace?.project.route.find(({ id }) => id === op.operationId);
           const operationLabel = operation && [operation.code, operation.name].filter(Boolean).join(" ");
-          const sheet = workspace?.pages.find(({ id }) => id === row.pageId)?.sheetName;
+          const page = workspace?.pages.find(({ id }) => id === row.pageId);
+          const sheet = page?.sheetName;
+          const layout = workspace?.layouts?.find(({ id }) => id === page?.layoutId);
+          const written = turn.writes.filter((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId && write.turnId === turn.id);
+          const addresses = turn.reverted ? [] : [...new Set(written.map((write) => mappedCell(write.target, layout)).filter((cell): cell is string => cell !== undefined))];
           const images = artifacts.filter(({ entry }) => entry.pageId === row.pageId);
-          const target = turn.writes.some((write) => write.pageId === row.pageId && write.projectId === workspace?.projectId &&
-            write.turnId === turn.id) ? exactPage(row.pageId) : undefined;
+          const target = written.length ? exactPage(row.pageId) : undefined;
           const href = target && routeHref(target);
           const details = (
             <>
@@ -805,6 +811,14 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
                   {details}<ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                 </a>
               ) : <div className="flex items-center gap-2 px-2 py-1.5">{details}</div>}
+              {target && workspace && addresses.length > 0 && <div className="flex flex-wrap gap-x-3 px-2 pb-1.5">
+                {addresses.map((cell) => {
+                  const destination = { ...target, cell };
+                  return <a key={cell} href={projectRouteHref(workspace.projectId, destination)}
+                    onClick={(event) => openChangePage(event, destination)}
+                    className="text-xs font-medium text-primary underline underline-offset-2">{sheet}!{cell}</a>;
+                })}
+              </div>}
               {images.length > 0 && (
                 <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
                   {images.map((image) => {

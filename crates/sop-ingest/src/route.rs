@@ -182,6 +182,15 @@ fn read_csv<R: std::io::Read>(
 
 /// 读取 xls、xlsx 或 UTF-8 CSV，按列名查找路线表。格式按文件头判断，不看扩展名。
 pub fn read_route(path: &Path) -> Result<RouteDraft, IngestError> {
+    read_route_file(path, true)
+}
+
+/// 文件夹自动识别成品 SOP 时，它的「目录」表不能直接充当独立路线。
+pub fn recognize_route(path: &Path) -> bool {
+    read_route_file(path, false).is_ok()
+}
+
+fn read_route_file(path: &Path, include_directory: bool) -> Result<RouteDraft, IngestError> {
     let draft = if !is_workbook(path)? {
         let label = path.display().to_string();
         let reader = csv_reader()
@@ -195,6 +204,9 @@ pub fn read_route(path: &Path) -> Result<RouteDraft, IngestError> {
         let mut book = workbook(path)?;
         let mut draft = None;
         for sheet in book.sheet_names() {
+            if !include_directory && crate::reference_directory::directory_sheet(&sheet) {
+                continue;
+            }
             let range = book
                 .worksheet_range(&sheet)
                 .map_err(|source| workbook_error(path, source))?;

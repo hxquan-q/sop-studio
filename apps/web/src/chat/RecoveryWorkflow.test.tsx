@@ -341,6 +341,10 @@ it("旧回执不从正文猜作业，不借用另一轮同 ID，也不显示无�
     otherTurn("t2", { ...runningJob, done: 8, total: 2 }), otherTurn("t2", renderCall),
     otherTurn("t2", { kind: "toolCall", callId: "reader", tool: "bom", title: "读取用料", input: "" }), otherTurn("t2", renderReceipt)]);
   const [oldTrace, newTrace] = await screen.findAllByRole("group", { name: "工具调用" });
+  const settled = oldTrace!.closest("details")!;
+  expect(settled).not.toHaveAttribute("open");
+  expect(newTrace!.closest("details")).toHaveAttribute("open");
+  fireEvent.click(within(settled).getByText("执行记录"));
   expect(within(oldTrace!).getByText("调用完成")).toBeVisible();
   expect(within(oldTrace!).queryByText("出图完成")).toBeNull();
   expect(within(oldTrace!).queryByText("提交出图请求")).toBeNull();

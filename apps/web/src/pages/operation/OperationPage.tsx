@@ -35,10 +35,15 @@ import { ModelViewer, WorkbenchModelDialog } from "./ModelViewer";
 import type { Vec3 } from "./modelFrame";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { RenderStatus } from "./RenderStatus";
+import { parseRange } from "../layout/sheet";
+import { parseRoute } from "../../lib/route";
+import { LiveWorksheet, Worksheet } from "./Worksheet";
 import { SheetPreview } from "./SheetPreview";
 import { usePageDrafts, type DraftSource } from "./usePageDrafts";
 
 type OperationPageProps = {
+  liveWorksheet?: boolean;
+  cell?: string;
   project: Project;
   library: CompanyLibrary | null;
   review: ReviewHistory | null;
@@ -123,13 +128,14 @@ type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field" | "artif
 
 function PageWorkspace({
   operation, page, pages, project, library, review, assetUrl, authoring, render, drafts,
-  cells, compare, comments, sheetNavigation, draftActions, draftError, draftLoading, retryDrafts, panelFocus,
+  cells, compare, comments, draftActions, draftError, draftLoading, retryDrafts, panelFocus, liveWorksheet, cell, setCompare,
 }: {
+  liveWorksheet?: boolean; cell?: string; setCompare: (on: boolean) => void;
   operation: Operation; page: Page; pages: Page[]; project: Project; library: CompanyLibrary | null; review: ReviewHistory | null;
   assetUrl?: (path: string) => string;
   authoring?: OperationPageProps["authoring"]; render?: OperationPageProps["render"]; drafts?: DraftSource;
   panelFocus?: PanelFocus;
-  cells: DraftCell[]; compare: boolean; comments: Comment[]; sheetNavigation: ReactNode; draftActions?: ReactNode; draftError: string;
+  cells: DraftCell[]; compare: boolean; comments: Comment[]; draftActions?: ReactNode; draftError: string;
   draftLoading: boolean; retryDrafts: () => void;
 }) {
   const [dock, setDock] = useState<Dock | null>(null);
@@ -145,7 +151,30 @@ function PageWorkspace({
   const paperScroll = useRef<{ top: number; left: number } | null>(null);
   const selected = dock?.kind === "field" || dock?.kind === "artifact" ? dock.target : null;
   const editing = dock?.kind === "recipe" || dock?.kind === "render";
-  const slots = library?.layouts.find((layout) => layout.id === page.layoutId)?.map.panelSlots ?? [];
+  const map = library?.layouts.find((layout) => layout.id === page.layoutId)?.map;
+  const slots = map?.panelSlots ?? [];
+  const area = map?.printArea ? parseRange(map.printArea) : undefined;
+  const [paperMode, setPaperMode] = useState(false);
+  const [visit, setVisit] = useState(0);
+  useEffect(() => {
+    if (!liveWorksheet) return;
+    // 再次点击当前地址时浏览器不会发出 hashchange。
+    const revisit = (event: MouseEvent) => {
+      if (!cell || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target instanceof Element && event.target.closest("a");
+      if (!link || !event.defaultPrevented || link.hash !== window.location.hash) return;
+      const route = parseRoute(link.hash);
+      if (route.page === "operation" && route.operationId === operation.id && route.pageId === page.id && route.cell === cell)
+        setVisit(n => n + 1);
+    };
+    window.addEventListener("click", revisit);
+    return () => window.removeEventListener("click", revisit);
+  }, [liveWorksheet, operation.id, page.id, cell]);
+  useEffect(() => {
+    // 编辑表单里可能有没保存的改动，打开单元格不关它们。
+    if (cell) { setPaperMode(false); setDock((current) => current?.kind === "recipe" || current?.kind === "render" ? current : null); setCompare(false); }
+  }, [cell, visit, setCompare]);
+  const gridMode = (liveWorksheet || (area && map)) && !paperMode && !compare && dock?.kind !== "render" && !panelFocus;
   const findings = useMemo(() => pageFindings(operation, page, review), [operation, page, review]);
   const flagged = useMemo(() => findings.map((finding) => finding.target), [findings]);
   const proposals = usePageProposals(drafts, page.id);
@@ -228,7 +257,8 @@ function PageWorkspace({
   return <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
     <div className="flex min-w-0 shrink-0 flex-col border-b bg-card">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-1.5 @min-[42rem]/opmain:px-4">
-        {sheetNavigation}
+        {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing} aria-pressed={paperMode}
+          onClick={() => setPaperMode(value => !value)}>{paperMode ? "工作表视图" : "纸面预览"}</Button>}
         <div role="group" aria-label="工序操作" className="flex min-w-0 flex-wrap items-center gap-1.5">
           {authoring && <>
             <Button type="button" size="sm" variant={cells.length ? "outline" : "default"} disabled={authoring.locked || editing}
@@ -266,14 +296,16 @@ function PageWorkspace({
     <div className={cn("grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)]", dock && "@min-[54rem]/opmain:grid-cols-[minmax(0,1fr)_minmax(18rem,22rem)]")}>
       <div ref={paper} role="region" aria-label="作业指导书纸面" tabIndex={0}
         className={cn("min-w-0 overflow-auto overscroll-contain bg-canvas p-2 pb-6 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring @min-[32rem]/opmain:p-4 @min-[56rem]/opmain:p-6",
-          dock && "@max-[54rem]/opmain:hidden")}>
+          gridMode && "overflow-hidden p-0 pb-0 @min-[32rem]/opmain:p-0 @min-[56rem]/opmain:p-0", dock && "@max-[54rem]/opmain:hidden")}>
         {dock?.kind === "render" && authoring && render && (
           <ModelViewer projectId={project.id}
             focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
             onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
             onView={onView} />
         )}
-        <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />
+        {gridMode && liveWorksheet ? <LiveWorksheet projectId={project.id} page={page} assetUrl={assetUrl} cell={cell} visit={visit} /> :
+          gridMode && map && area ? <Worksheet page={page} map={map} area={area} assetUrl={assetUrl} /> :
+          <SheetPreview page={page} assetUrl={assetUrl} isIngested={Boolean(authoring)} />}
       </div>
       {dock && <aside id={dockId} ref={aside} tabIndex={-1} aria-label={editing ? "工序编辑" : "工序检查器"}
         onKeyDown={(event) => {
@@ -314,7 +346,7 @@ export function shownOperation(project: Project, pages: readonly Page[], operati
 }
 
 export function OperationPage({ project, library, review, pages, operationId, pageId, panelFocus, assetUrl, authoring, render, drafts, comments = [],
-  hideList }: OperationPageProps) {
+  hideList, liveWorksheet, cell }: OperationPageProps) {
   const pagesByOperation = useMemo(() => {
     const map = new Map<string, Page[]>();
     for (const page of pages) {
@@ -357,11 +389,11 @@ export function OperationPage({ project, library, review, pages, operationId, pa
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />
-      {page ? <PageWorkspace key={page.id} panelFocus={panelFocus} operation={operation} page={page} pages={pages} project={project} library={library} review={review}
+      {page ? <PageWorkspace key={JSON.stringify([project.id, page.id])} liveWorksheet={liveWorksheet} cell={cell} setCompare={setCompare} panelFocus={panelFocus} operation={operation} page={page} pages={pages} project={project} library={library} review={review}
         assetUrl={assetUrl} authoring={authoring} render={render} drafts={drafts} draftError={pageDrafts.error}
         draftLoading={pageDrafts.loading} retryDrafts={pageDrafts.reload}
         cells={pageDrafts.cells} compare={compare && pageDrafts.cells.length > 0}
-        sheetNavigation={<SheetNavigation pages={operationPages} page={page} comments={comments} />}
+
         draftActions={drafts && pageDrafts.cells.length > 0 && <DraftActions key={JSON.stringify([drafts.projectId, page.id])}
           projectId={drafts.projectId} pageId={page.id} operationCode={operation.code} sheetName={page.sheetName} count={pageDrafts.cells.length}
           compare={compare} setCompare={setCompare} done={() => { pageDrafts.reload(); drafts.refresh(); }} />}
@@ -379,6 +411,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
             </Section>
           </div>
         </div>}
+      <SheetNavigation pages={project.route.flatMap(item => pagesByOperation.get(item.id) ?? [])} page={page} comments={comments} />
     </div>
   </div>;
 }

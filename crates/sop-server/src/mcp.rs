@@ -43,6 +43,7 @@ use crate::renders::{self, AgentView, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
 pub(crate) mod cad_choice;
+mod reference_route;
 
 /// Agent 每次请求都要带的令牌头。
 pub const TOKEN_HEADER: &str = sop_agent::TOKEN_HEADER;
@@ -176,6 +177,16 @@ const TOOLS: &[ToolDef] = &[
         name: "files",
         access: Access::All,
         description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
+    },
+    ToolDef {
+        name: "inspect_reference_route",
+        access: Access::Main,
+        description: "按 files 的项目相对路径预览成品 SOP 参考工作簿「目录」中的工序顺序、工序数（count）、原件摘要及行号。只读；Studio 生成的路线草稿不是参考原件。",
+    },
+    ToolDef {
+        name: "start_reference_route",
+        access: Access::Main,
+        description: "工程师要求按参考目录起草路线时，传入预览的路径和摘要。第一次调用由 Studio 在对话里发确认卡（返回 questionId），随即结束这一轮；工程师选了确认后再用同样参数调用，Studio 写入工序号和名称的待核路线并导入，返回草稿文件名、工序数和导入状态。导入完成后用 project 读实际工序。",
     },
     ToolDef {
         name: "update_project",
@@ -344,6 +355,13 @@ fn input_schema(name: &str) -> Value {
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
         "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
+        "inspect_reference_route" => {
+            object(json!({"path":text("files 列出的参考文件")}), &["path"])
+        }
+        "start_reference_route" => object(
+            json!({"path":text("预览的参考文件"),"sha256":text("预览返回的原件摘要")}),
+            &["path", "sha256"],
+        ),
         "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
         "open_folder" => object(
             json!({
@@ -543,6 +561,8 @@ pub(crate) fn title(name: &str) -> &'static str {
         "open_project" => "打开项目",
         "open_folder" => "打开文件夹",
         "files" => "查看项目文件夹",
+        "inspect_reference_route" => "查看参考目录",
+        "start_reference_route" => "按参考目录起草路线",
         "update_project" => "改项目信息",
         "project" => "读取项目和路线",
         "bom" => "查 BOM",
@@ -1345,6 +1365,9 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
         "render" => render(state, ctx, args).await,
         "open_folder" => open_folder(state, ctx, args).await,
         "files" => files(state, ctx, args).await,
+        "inspect_reference_route" | "start_reference_route" => {
+            reference_route::handle(state, ctx, args, name == "start_reference_route").await
+        }
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;

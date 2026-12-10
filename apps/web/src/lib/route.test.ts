@@ -2,6 +2,17 @@ import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { navigateProjectRoute, parseRoute, projectRouteHref, routeHref, selectedProjectId, useRoute, type Route } from "./route";
 
+it("默认打开工作簿，旧的资料、复审、设置和版式链接仍落到原页面", () => {
+  expect(parseRoute("")).toEqual({ page: "operation" });
+  expect(parseRoute("#/")).toEqual({ page: "operation" });
+  expect(parseRoute("#/unknown")).toEqual({ page: "operation" });
+  expect(parseRoute("#/project")).toEqual({ page: "project" });
+  expect(parseRoute("#project")).toEqual({ page: "project" });
+  expect(parseRoute("#/review/3")).toEqual({ page: "review", revision: 3 });
+  expect(parseRoute("#/settings")).toEqual({ page: "settings" });
+  expect(parseRoute("#/layout/d-1")).toEqual({ page: "layout", draftId: "d-1" });
+});
+
 describe("工序页路由", () => {
   it("保留旧工序链接，也能准确定位含特殊字符的续页编号", () => {
     expect(routeHref({ page: "operation", operationId: "op" })).toBe("#/operation/op");
@@ -16,9 +27,9 @@ describe("版式路由", () => {
     expect(parseRoute("#/layout/d-1")).toEqual({ page: "layout", draftId: "d-1" });
   });
 
-  it("没有草稿编号时回到项目页", () => {
-    expect(parseRoute("#/layout")).toEqual({ page: "project" });
-    expect(parseRoute("#/layout/")).toEqual({ page: "project" });
+  it("没有草稿编号时回到工作簿", () => {
+    expect(parseRoute("#/layout")).toEqual({ page: "operation" });
+    expect(parseRoute("#/layout/")).toEqual({ page: "operation" });
   });
 
   it("编号编码后写进哈希，能原样解析回来", () => {

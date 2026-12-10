@@ -165,6 +165,7 @@ impl AppState {
             .route("/projects/{id}/ingest", get(imports::ingest_record))
             .route("/projects/{id}/pages", get(pages))
             .route("/projects/{id}/pages/{page}", get(page))
+            .route("/projects/{id}/pages/{page}/worksheet", get(page_worksheet))
             .route("/projects/{id}/pages/{page}/recipe", post(save_recipe))
             .route("/projects/{id}/review", get(review))
             .route("/projects/{id}/files/{*path}", get(project_file))
@@ -295,6 +296,15 @@ async fn page(
     Path((id, page)): Path<(String, String)>,
 ) -> ApiResult<Json<Page>> {
     with_store(&state, move |s| s.page(&id, &page))
+        .await
+        .map(Json)
+}
+
+async fn page_worksheet(
+    State(state): State<AppState>,
+    Path((id, page)): Path<(String, String)>,
+) -> ApiResult<Json<sop_model::SheetPreview>> {
+    with_store(&state, move |s| s.page_worksheet(&id, &page))
         .await
         .map(Json)
 }

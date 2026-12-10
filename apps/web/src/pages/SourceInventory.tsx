@@ -94,6 +94,7 @@ const referenceDecisionLabels: Record<ReferenceImportDecision, string> = {
   layoutOnly: "仅用于匹配版式",
   notUsed: "未使用参考",
   omittedByEngineer: "工程师已排除参考",
+  routeDirectory: "工艺路线取自参考目录",
 };
 
 function ReferenceScope({ count, decision, unverified, onBrowse, expanded, controls }: {
@@ -110,7 +111,9 @@ function ReferenceScope({ count, decision, unverified, onBrowse, expanded, contr
             {unverified ? `上次读取 ${count} 份` : count > 0 ? `已识别 ${count} 份` : "未识别到参考版式文件"}
           </WorkbenchStatus>
         </div>
-        <p className="text-xs text-muted-foreground">只用于匹配版式，不沿用参考工艺，也不是本项目生成的 SOP。</p>
+        <p className="text-xs text-muted-foreground">{decision === "routeDirectory"
+          ? "工艺路线的工序号、名称和顺序取自它的目录；参数、步骤和署名不沿用，它也不是本项目生成的 SOP。"
+          : "只用于匹配版式，不沿用参考工艺，也不是本项目生成的 SOP。"}</p>
         {decision && <p className="text-xs text-muted-foreground">上次导入 · {referenceDecisionLabels[decision]}</p>}
       </div>
       {count > 0 && <Button type="button" size="sm" variant="outline" aria-expanded={expanded} aria-controls={controls}

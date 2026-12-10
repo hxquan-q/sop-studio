@@ -1143,6 +1143,18 @@ async fn exporting_again_recognizes_an_identical_output_but_preserves_excel_edit
 #[tokio::test]
 async fn generate_return_and_sign() -> TestResult {
     let (dir, app) = app()?;
+    let page = recipe()?;
+    let preview = send(
+        &app,
+        get(&format!("/api/projects/{ID}/pages/{}/worksheet", page.id))?,
+    )
+    .await?;
+    assert_eq!(preview.status, StatusCode::OK);
+    let preview: sop_model::SheetPreview = serde_json::from_slice(&preview.body)?;
+    let review = send(&app, get(&format!("/api/projects/{ID}/review"))?)
+        .await?
+        .json()?;
+    assert_eq!(review["history"]["revisions"], json!([]));
     let reply = send(
         &app,
         post_json(&format!("/api/projects/{ID}/generate"), &json!({}))?,
@@ -1161,6 +1173,15 @@ async fn generate_return_and_sign() -> TestResult {
         .to_str()?;
     assert!(disposition.contains("filename*=UTF-8''demo_V1.00_%E4%BF%AE%E8%AE%A21.xlsx"));
     assert_eq!(file.body.len() as u32, rev1.file.size);
+    let exported = sop_writer::SourceBook::open(&file.body)?;
+    let layout = layout()?;
+    let sheet = sop_writer::sheet_preview(
+        &exported,
+        &page.sheet_name,
+        Some(layout.map.grid.max_digit_width_px),
+        Some(&layout.map.print_area),
+    )?;
+    assert_eq!(serde_json::to_value(preview)?, serde_json::to_value(sheet)?);
 
     let image = send(&app, get(&format!("/api/projects/{ID}/files/media/a.png"))?).await?;
     assert_eq!(image.status, StatusCode::OK);

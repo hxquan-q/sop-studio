@@ -19,6 +19,13 @@ function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined,
   if (folder.missing) return [{ label: "查看资料并重新定位", route: SOURCES }];
   if (folder.import.kind === "running") return [{ label: "查看导入进度", route: SOURCES }];
   if (folder.import.kind === "failed") return [{ label: "查看导入错误", route: SOURCES }];
+  if (folder.import.kind === "waiting" && folder.import.missing.includes("route") &&
+      folder.files.some((file) => file.assigned === "finishedSop" || (!file.assigned && file.recognized.includes("finishedSop")))) {
+    return [
+      { label: "按参考 SOP 的目录起草", prompt: "用项目文件夹中参考 SOP 的目录作为工序顺序，起草本项目的作业指导书。先读取目录里的工序号、名称和出处。遇到多个可能的来源，在这里让我选；只保留有依据的草稿，不继承历史签署或工艺参数。" },
+      { label: "查看受控原件", route: SOURCES },
+    ];
+  }
   if (folder.import.kind === "waiting" || folder.truncated || folder.import.changed.length > 0) {
     return [
       { label: "查看受控原件", route: SOURCES },
@@ -62,7 +69,7 @@ export function ChatStarters({ workspace, folder, focus, draft, opened, canEdit,
   const steps = nextSteps(workspace, folder, focus).filter((step) => canEdit || "route" in step);
   return (
     <Empty role="region" aria-label="对话起点"
-      className="w-[calc(100%_-_1.5rem)] max-w-md flex-none items-stretch gap-3 rounded-lg border border-solid bg-card p-3 text-left text-wrap @min-[28rem]/agent:w-[calc(100%_-_2rem)] @min-[28rem]/agent:p-4">
+      className="w-full max-w-md flex-none items-stretch gap-3 border-0 bg-transparent px-5 py-4 text-left text-wrap">
       <EmptyHeader className="max-w-none min-w-0 flex-row items-start gap-2.5">
         <EmptyMedia variant="icon" className="mb-0 text-muted-foreground"><MessageSquare aria-hidden="true" /></EmptyMedia>
         <div className="min-w-0">

@@ -4,8 +4,8 @@ use std::{error::Error, fs, io::Write, path::Path};
 
 use serde_json::json;
 use sop_ingest::{
-    Alias, MatchBasis, ProjectMeta, import_project, read_occurrences, read_route,
-    read_workbook_declarations,
+    Alias, MatchBasis, ProjectMeta, import_project, read_bom, read_occurrences, read_route,
+    read_workbook_declarations, reference_directory,
 };
 use sop_model::{
     DeclaredVariantComparison, FieldRef, OperationKind, Quantity, Source, SourceKind, WorkState,
@@ -233,6 +233,7 @@ fn bom_fixture(path: &Path) -> TestResult {
                     text("F13", "PC"),
                 ],
             ),
+            row(15, &[text("C15", "注：结构件须填写图纸号")]),
         ]
         .concat(),
     )
@@ -386,6 +387,137 @@ fn preserves_bom_quantities_and_does_not_allocate_candidates() -> TestResult {
         .any(|item| item.id == "bom:8:ambiguous")
     {
         problems.push("未报告实物数量差异，或把 2 实例、4 几何体当作相同口径");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
+}
+
+fn directory_book(path: &Path, tail: &[String]) -> TestResult {
+    let head = [
+        row(
+            2,
+            &[
+                text("B2", "工序号"),
+                text("C2", "工序名称"),
+                text("D2", "工序号"),
+                text("E2", "工序名称"),
+            ],
+        ),
+        row(
+            3,
+            &[
+                text("B3", "A01"),
+                text("C3", "装配"),
+                text("D3", "A03"),
+                text("E3", "检验"),
+            ],
+        ),
+        row(4, &[text("B4", "A02"), text("C4", "紧固")]),
+    ];
+    workbook(path, "目录", &[head.concat(), tail.concat()].concat())
+}
+
+fn small_bom(path: &Path, tail: &[String]) -> TestResult {
+    let head = [
+        row(
+            1,
+            &[
+                text("A1", "序号"),
+                text("B1", "SAP新物料编码"),
+                text("C1", "物料描述（名称＋规格）"),
+                text("D1", "数量"),
+                text("E1", "单位"),
+            ],
+        ),
+        row(
+            2,
+            &[
+                number("A2", "1"),
+                text("B2", "P1"),
+                text("C2", "外壳"),
+                number("D2", "1"),
+                text("E2", "PC"),
+            ],
+        ),
+    ];
+    workbook(
+        path,
+        "生产物料清单",
+        &[head.concat(), tail.concat()].concat(),
+    )
+}
+
+#[test]
+fn table_notes_end_directory_and_bom_but_bad_rows_still_fail() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let sop = dir.path().join("sop.xlsx");
+    let bom = dir.path().join("bom.xlsx");
+    let note = || row(6, &[text("B6", "注：关键工位加粗")]);
+    let mut problems = Vec::new();
+    directory_book(
+        &sop,
+        &[
+            note(),
+            row(8, &[text("A8", "V1.00"), text("C8", "初始版本")]),
+        ],
+    )?;
+    let codes: Vec<_> = reference_directory(&sop)?
+        .operations
+        .into_iter()
+        .map(|op| op.code)
+        .collect();
+    if codes != ["A01", "A02", "A03"] {
+        problems.push("备注和版本记录之前的工序没有按列组读出");
+    }
+    for (case, tail) in [
+        ("目录末行缺名称却被丢弃", vec![row(5, &[text("B5", "A04")])]),
+        (
+            "目录末行工序号非法却被丢弃",
+            vec![row(5, &[text("B5", "10#"), text("C5", "清洁")])],
+        ),
+        (
+            "目录备注之后的工序被丢弃",
+            vec![note(), row(7, &[text("B7", "A04"), text("C7", "包装")])],
+        ),
+    ] {
+        directory_book(&sop, &tail)?;
+        if reference_directory(&sop).is_ok() {
+            problems.push(case);
+        }
+    }
+    small_bom(&bom, &[row(3, &[text("A3", "注：结构件须填写图纸号")])])?;
+    if read_bom(&bom)?.len() != 1 {
+        problems.push("BOM 表尾备注没有结束物料表");
+    }
+    for (case, tail) in [
+        (
+            "BOM 末行缺料号和描述却被丢弃",
+            vec![row(
+                3,
+                &[number("A3", "2"), number("D3", "1"), text("E3", "PC")],
+            )],
+        ),
+        (
+            "BOM 备注之后的物料被丢弃",
+            vec![
+                row(3, &[text("A3", "注：结构件须填写图纸号")]),
+                row(
+                    4,
+                    &[
+                        number("A4", "2"),
+                        text("B4", "P2"),
+                        text("C4", "盖板"),
+                        number("D4", "1"),
+                        text("E4", "PC"),
+                    ],
+                ),
+            ],
+        ),
+    ] {
+        small_bom(&bom, &tail)?;
+        if read_bom(&bom).is_ok() {
+            problems.push(case);
+        }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     Ok(())

@@ -2,14 +2,14 @@ import { FileSearch, FileSpreadsheet, FolderOpen, Upload } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { onWrites } from "./lib/chat";
-import { navigate, parseRoute, routeHref, type Route, selectedProjectId } from "./lib/route";
+import { navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -24,7 +24,6 @@ import { RevisionDecision, type RevisionAction } from "./pages/RevisionDecision"
 import { WorkbookReturnFeedback, returnFailure, type WorkbookReturnState } from "./pages/review/WorkbookReturnFeedback";
 import { FolderDialog } from "./shell/FolderDialog";
 import { ProjectInfoDialog } from "./shell/ProjectInfoDialog";
-import { CanvasFrame, isCanvasRoute, useCanvasNav } from "./shell/CanvasFrame";
 import { WorkbenchShell, type WorkbenchProject } from "./shell/WorkbenchShell";
 import { prepareProjectWorkspace } from "./shell/workbenchLayout";
 import { useFolder } from "./shell/useFolder";
@@ -32,31 +31,6 @@ import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
 type ProjectEntry = { id: string; waitForDialog: boolean };
-
-type ShellProps = {
-  project?: Project;
-  actions?: ReactNode;
-  chat?: WorkbenchProject;
-  children: (route: Route) => ReactNode;
-};
-
-function Shell({ project, actions, chat, children }: ShellProps) {
-  return chat
-    ? <WorkbenchShell project={project} chat={chat}>{children}</WorkbenchShell>
-    : <DemoShell project={project} actions={actions}>{children}</DemoShell>;
-}
-
-function DemoShell({ project, actions, children }: Omit<ShellProps, "chat">) {
-  const { route, visit } = useCanvasNav();
-  return (
-    <div className="h-svh min-h-0 overflow-hidden">
-      <CanvasFrame route={route} tabbed={Boolean(project) && isCanvasRoute(route)}
-        onView={visit} title={project?.name ?? "SOP Studio"} accessory={actions}>
-        {children(route)}
-      </CanvasFrame>
-    </div>
-  );
-}
 
 function Loading() {
   return (
@@ -89,17 +63,46 @@ function LoadError({ error, retry }: { error: string; retry: () => void }) {
   );
 }
 
+/** 空文件夹或尚未导入的项目：工作簿还没有工序，入口指向资料。 */
+function ProjectEntryCanvas({ project, importStage }: { project: Project; importStage?: string }) {
+  return (
+    <div className="flex h-full items-center justify-center p-6">
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon"><FolderOpen /></EmptyMedia>
+          <h1 id="project-overview-title" className="text-lg font-semibold wrap-anywhere">{project.name}</h1>
+          {importStage
+            ? <p role="status" className="flex items-center gap-2 text-sm text-primary"><Spinner aria-hidden="true" />{importStage}</p>
+            : <EmptyDescription>还没有工序</EmptyDescription>}
+        </EmptyHeader>
+        <EmptyContent>
+          <Button asChild><a href={routeHref({ page: "project" })}><Upload data-icon="inline-start" />导入资料</a></Button>
+        </EmptyContent>
+      </Empty>
+    </div>
+  );
+}
+
+const noop = () => {};
+
 function Demo() {
   const fixtures = useFixtures();
   const project = fixtures?.project ?? undefined;
+  const revisions = fixtures?.review?.history.revisions;
   return (
-    <Shell project={project} actions={<Badge variant="secondary">演示</Badge>}>
+    <WorkbenchShell project={project} badge={<Badge variant="secondary">演示</Badge>} chat={{
+      workspace: fixtures && project ? { projectId: project.id, project, pages: fixtures.pages, revisions, layouts: fixtures.library?.layouts } : undefined,
+      projects: project && [project],
+      revisions,
+      currentProjectId: project?.id,
+      onOpenProject: noop,
+    }}>
       {(route) => {
         if (!fixtures) return <Loading />;
         if (!project) return <EmptyCanvas title="未读取到项目数据" />;
-        if (route.page === "operation") return <OperationPage
+        if (route.page === "operation") return !route.operationId && !project.route.length ? <ProjectEntryCanvas project={project} /> : <OperationPage
           project={project} library={fixtures.library} review={fixtures.review?.history ?? null} pages={fixtures.pages}
-          operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} assetUrl={fixtureUrl}
+          operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} cell={route.cell} assetUrl={fixtureUrl} hideList
         />;
         if (route.page === "review") {
           return fixtures.review
@@ -108,7 +111,7 @@ function Demo() {
         }
         return <ProjectPage project={project} pages={fixtures.pages} assetUrl={fixtureUrl} />;
       }}
-    </Shell>
+    </WorkbenchShell>
   );
 }
 
@@ -267,10 +270,10 @@ function LiveProject({
 
   return (
     <>
-      <Shell
+      <WorkbenchShell
         project={data?.project}
         chat={{
-          workspace: data && { projectId, project: data.project, pages: data.pages, revisions: data.review.history.revisions },
+          workspace: data && { projectId, project: data.project, pages: data.pages, revisions: data.review.history.revisions, layouts: library?.layouts },
           projectLanding: entry && {
             focusReady: result.status !== "loading" && !entry.waitForDialog,
             finish: finishEntry,
@@ -306,9 +309,12 @@ function LiveProject({
             ? decision : undefined;
           return (
             <>
-              {route.page === "operation" ? (
+              {route.page === "operation" && !route.operationId && !project.route.length ? (
+                <ProjectEntryCanvas project={project}
+                  importStage={folder.state?.import.kind === "running" ? folder.state.import.stage : undefined} />
+              ) : route.page === "operation" ? (
                 <OperationPage project={project} library={library} review={review.history} pages={pages}
-                  operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} assetUrl={assetUrl} render={canRender ? render : undefined}
+                  operationId={route.operationId} pageId={route.pageId} panelFocus={route.panelFocus} liveWorksheet cell={route.cell} assetUrl={assetUrl} render={canRender ? render : undefined}
                   authoring={ingest ? { ingest, save: updateRecipe, locked: authoringLocked } : undefined}
                   drafts={{ projectId, refresh }} comments={comments} hideList
                 />
@@ -376,7 +382,7 @@ function LiveProject({
             </>
           );
         }}
-      </Shell>
+      </WorkbenchShell>
       {loaded && (
         <>
           <FolderDialog open={dialog === "relocate"} onOpenChange={(open) => setDialog(open ? "relocate" : undefined)}
@@ -436,7 +442,7 @@ function Live() {
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
-    url.hash = routeHref({ page: "project" });
+    url.hash = routeHref({ page: "operation" });
     prepareProjectWorkspace(localStorage);
     if (url.href !== previous) {
       window.history.pushState(null, "", url);
@@ -484,9 +490,9 @@ function Live() {
   };
   let body: ReactNode;
   if (result.status === "loading") {
-    body = <Shell chat={chat}>{() => <Loading />}</Shell>;
+    body = <WorkbenchShell chat={chat}>{() => <Loading />}</WorkbenchShell>;
   } else if (result.status === "error") {
-    body = <Shell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</Shell>;
+    body = <WorkbenchShell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</WorkbenchShell>;
   } else {
     const { projects, library } = result.data;
     const firstProject = projects[0];
@@ -496,14 +502,14 @@ function Live() {
         selectProject={selectFromMenu} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
         refreshCatalog={refresh} entry={entry?.id === projectId ? entry : undefined} finishEntry={finishEntry} />
     ) : (
-      <Shell chat={chat}>
+      <WorkbenchShell chat={chat}>
         {() => (
           <EmptyCanvas title={selected === null ? "还没有项目" : "找不到指定项目"}>
             {firstProject && <Button onClick={() => selectProject(firstProject.id)}>打开{firstProject.name}</Button>}
             <Button variant={projects.length ? "outline" : "default"} onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
           </EmptyCanvas>
         )}
-      </Shell>
+      </WorkbenchShell>
     );
   }
   return <>{body}{dialog}</>;

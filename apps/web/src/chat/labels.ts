@@ -6,7 +6,7 @@ import type { Revision } from "../model/Revision";
 import type { SubAgentInfo } from "../model/SubAgentInfo";
 
 /** 对话面板看得到的项目：给引用、焦点和改动卡片起名字。 */
-export type Workspace = { projectId: string; project: Project; pages: Page[]; revisions?: readonly Revision[] };
+export type Workspace = { projectId: string; project: Project; pages: Page[]; revisions?: readonly Revision[]; layouts?: readonly import("../model/Layout").Layout[] };
 
 export const modeLabels: Record<ChatMode, string> = { dispatch: "派活", plan: "计划", ask: "问答" };
 

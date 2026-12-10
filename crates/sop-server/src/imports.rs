@@ -502,6 +502,24 @@ fn run(
     if is_cancelled() {
         return Err("已手动取消".into());
     }
+    if form.route.name == sop_ingest::REFERENCE_ROUTE_DRAFT {
+        let reference = form
+            .sop
+            .as_ref()
+            .filter(|_| !omit_reference)
+            .ok_or_else(|| "目录路线草稿依赖参考原件；若要排除原件，请另提供独立路线".to_owned())?;
+        let assessment = source_assessment
+            .as_ref()
+            .ok_or_else(|| "缺少参考原件摘要".to_owned())?;
+        let expected = sop_ingest::reference_directory(&reference.path)
+            .and_then(|directory| {
+                directory.draft_csv(&reference.name, &assessment.reference.sha256)
+            })
+            .map_err(|e| reason(&e))?;
+        if std::fs::read(&form.route.path).map_err(|e| reason(&e))? != expected {
+            return Err("目录路线草稿与当前参考原件不一致，请工程师核对原件和草稿".into());
+        }
+    }
     let assembly = match &geometry {
         Geometry::Step(step, solidcraft) => {
             stage(ImportPhase::ReadStepAssembly);
@@ -536,6 +554,8 @@ fn run(
     if let Some(assessment) = &mut source_assessment {
         assessment.decision = if omit_reference {
             ReferenceImportDecision::OmittedByEngineer
+        } else if form.route.name == sop_ingest::REFERENCE_ROUTE_DRAFT {
+            ReferenceImportDecision::RouteDirectory
         } else if layout_id.is_some() {
             ReferenceImportDecision::LayoutOnly
         } else {

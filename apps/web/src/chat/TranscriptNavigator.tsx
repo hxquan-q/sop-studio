@@ -35,6 +35,8 @@ export function TranscriptNavigator({ ctx, jumpRef, openQuestionsRef }: {
   function jump({ messageId, focusId }: TranscriptDestination) {
     const target = document.getElementById(focusId);
     if (!target?.isConnected || !scrollToMessage(messageId, { align: "start", behavior: "instant" })) return false;
+    const trace = target.closest("details");
+    if (trace) trace.open = true;
     if (target.getAttribute("data-message-id") !== messageId) target.scrollIntoView?.({ block: "nearest", behavior: "instant" });
     target.focus({ preventScroll: true });
     return document.activeElement === target;

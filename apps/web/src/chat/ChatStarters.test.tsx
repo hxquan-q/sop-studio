@@ -90,6 +90,17 @@ it("原件未齐时只提供资料入口和只读核对请求，不给生成动�
   expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
 });
 
+it("只缺路线时可直接在对话里选用现有参考目录", async () => {
+  const snapshot: FolderState = { ...existingSources,
+    files: [{ path: "reference.xlsx", recognized: ["finishedSop"], size: 1, modified: "2026-01-01T00:00:00Z" }],
+    import: { kind: "waiting", missing: ["route"], duplicated: [], ambiguous: [] } };
+  const { navigate, fetch } = renderChat(snapshot);
+  fireEvent.click(await screen.findByRole("button", { name: "按参考 SOP 的目录起草" }));
+  expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toContain("用项目文件夹中参考 SOP 的目录");
+  expect(navigate).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+});
+
 it("项目没绑定文件夹时打开资料，不把旧工序页当作导入就绪", async () => {
   const unbound = { ...ws, project: { ...ws.project, folder: undefined } };
   const { navigate } = renderChat(undefined, unbound);

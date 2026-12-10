@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { IngestRecord } from "../../model/IngestRecord";
 import type { Page } from "../../model/Page";
 import type { Project } from "../../model/Project";
@@ -188,4 +189,133 @@ it("本页配图与另页作业分别显示，生成途径和查询失败不会�
   expect(screen.queryByText("本页出图完成")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "继续查询" }));
   expect(resume).toHaveBeenCalledOnce();
+});
+
+it("按版式地址选择单格和区域，读取当前值，并通过工作表标签定位跨工序页和续页", () => {
+  const table = { firstRow: 2, rows: 2, bottomUp: true, groups: [] };
+  const library: CompanyLibrary = {
+    standards: [], tools: [], consumables: [], stepPhrases: [], standardParts: [],
+    layouts: [{ id: page.layoutId, name: "试验版式", templateFile: "", templateNo: "", orientation: "landscape", paper: "a3",
+      map: { grid: { columnsEmu: [400000, 600000, 300000], rowsEmu: [300000, 300000, 300000], maxDigitWidthPx: 7 },
+        printArea: "A1:C3", fields: [{ cell: "B1", field: "steps" }], panelSlots: [], checkboxes: [],
+        materials: { ...table, groups: [[{ column: "C", attr: "name" }]] }, tools: table, history: table,
+        formats: { item: "{n}、{text}", parameter: "", standard: "", templateNo: "", pageOf: "", restatedPartNo: "", asNeeded: "" },
+        calloutStyle: { fill: "", line: "", lineWidth: 0, textColor: "", fontSize: 900, bold: false, eastAsianFont: "", latinFont: "" } } }],
+  };
+  const first = { ...page, id: "sheet-1", sheetName: "装配首页" };
+  const other = { ...page, id: "other", sheetName: "准备页", operationId: "prepare" };
+  const show = (current: Page) => <TooltipProvider><OperationPage project={project} library={library} review={null}
+    pages={[other, first, current]} operationId={page.operationId} pageId={page.id} assetUrl={url} hideList /></TooltipProvider>;
+  const view = render(show(page));
+  const address = screen.getByLabelText("名称框");
+  const value = screen.getByLabelText("编辑栏");
+  expect(address).toHaveTextContent("A1");
+  fireEvent.click(screen.getByRole("button", { name: "B1" }));
+  expect(value).toHaveTextContent("1、对正盖板");
+  view.rerender(show({ ...page, steps: ["核对盖板"] }));
+  expect(value).toHaveTextContent("1、核对盖板");
+  fireEvent.keyDown(screen.getByRole("button", { name: "B1" }), { key: "ArrowDown", shiftKey: true });
+  expect(address).toHaveTextContent("B1:B2");
+  fireEvent.click(screen.getByRole("button", { name: "C3" }));
+  expect(value).toHaveTextContent("盖板");
+  expect(screen.getByRole("button", { name: page.panels[0]!.id }).querySelector("img")).toHaveAttribute("src", url("new.png"));
+  const tabs = within(screen.getByRole("navigation", { name: "工作表" }));
+  expect(tabs.getByRole("link", { name: "准备页" })).toHaveAttribute("href", "#/operation/prepare/other");
+  expect(tabs.getByRole("link", { name: "装配首页" })).toHaveAttribute("href", "#/operation/fit%2Ffinish/sheet-1");
+  expect(tabs.getByRole("link", { name: page.sheetName })).toHaveAttribute("data-canvas-focus", "sheet:" + page.id);
+  fireEvent.click(screen.getByRole("button", { name: "纸面预览" }));
+  fireEvent.click(screen.getByRole("button", { name: /核对盖板/ }));
+  expect(screen.getByRole("complementary", { name: "工序检查器" })).toBeVisible();
+});
+it("点击聊天中的续页地址，定位当前真实工作表的合并格，重复点击也恢复焦点", async () => {
+  const { App } = await import("../../App");
+  const at = "2026-01-01T00:00:00Z";
+  const model = { providerId: "p", model: "local" };
+  const actor = { kind: "agent", model };
+  const conversation = { id: "con", projectId: project.id, title: "装配", mode: "dispatch", model, createdAt: at, updatedAt: at };
+  const bodies = [
+    { kind: "turnStarted", mode: "dispatch", model, message: { text: "编辑步骤", mentions: [], attachments: [] } },
+    { kind: "write", write: { id: "w", projectId: project.id, pageId: page.id, turnId: "con-t1", actor,
+      target: { kind: "text", section: "steps", index: 0 }, before: "", after: "就位", rationale: "", sources: [], baseVersion: 1, at, state: { kind: "draft" } } },
+    { kind: "turnFinished", outcome: { kind: "completed" }, pages: [page.id], cells: 1 },
+  ];
+  const responses: Record<string, unknown> = {
+    "/api/projects": [project], "/api/projects/sample": project, "/api/projects/sample/pages": [page],
+    "/api/projects/sample/review": { history: { subject: project.id, revisions: [], audits: [], diffs: [], confirmations: [], signatures: [] }, gates: [] },
+    "/api/render?projectId=sample": { available: false },
+    "/api/library": { layouts: [{ id: page.layoutId, map: { fields: [{ field: "steps", cell: "C2" }], panelSlots: [] } }] },
+    "/api/conversations": [conversation], "/api/conversations/con": { conversation, tasks: [],
+      turns: [{ id: "con-t1", conversationId: "con", seq: 1, startedAt: at, finishedAt: at, mode: "dispatch", model }] },
+    "/api/chat/settings": { providers: [{ id: "p", name: "本地", baseUrl: "", keySet: true,
+      models: [{ id: "local", vision: false, contextWindow: 8192, maxOutputTokens: 1024 }] }], subAgents: 1,
+      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1, maxRework: 1 } },
+    "/api/projects/sample/pages/sheet-2/worksheet": {
+      sheet: page.sheetName, area: "A1:D2", orientation: "landscape", merges: ["B2:C2"], shapes: [],
+      grid: { columnsEmu: Array(4).fill(400000), rowsEmu: [250000, 300000], maxDigitWidthPx: 7 },
+      cells: [{ cell: "A1", text: "模板固定标签" }, { cell: "B2", text: "【草稿】就位" }],
+    },
+  };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const data = responses[String(input)] ?? (/\/(drafts|proposals|comments)$/.test(String(input)) ? [] : undefined);
+    return data ? Response.json(data) : new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("EventSource", class {
+    onmessage?: (event: { data: string }) => void;
+    constructor() { queueMicrotask(() => bodies.forEach((body, i) => this.onmessage?.({ data: JSON.stringify({
+      body, at, actor, seq: i + 1, conversationId: "con", turnId: "con-t1",
+    }) }))); }
+    close() {}
+  });
+  try {
+    localStorage.setItem("sop-studio.conversation", "con");
+    localStorage.setItem("sop-studio.workbench-mode", "split");
+    window.history.replaceState(null, "", "/?project=sample" + routeHref({ page: "operation", operationId: page.operationId, pageId: page.id }));
+    render(<App />);
+    const link = await screen.findByRole("link", { name: "装配续页!C2" }, { timeout: 6000 });
+    const first = await screen.findByRole("button", { name: "A1" });
+    expect(first).toHaveTextContent("模板固定标签");
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(link);
+      const merged = screen.getByRole("button", { name: "B2" });
+      await waitFor(() => expect(merged).toHaveFocus());
+      expect(screen.getByLabelText("名称框")).toHaveTextContent("B2");
+      expect(screen.getByLabelText("编辑栏")).toHaveTextContent("【草稿】就位");
+      fireEvent.keyDown(merged, { key: "ArrowRight" });
+      expect(screen.getByRole("button", { name: "D2" })).toHaveFocus();
+    }
+    expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  }
+});
+
+it("Agent 写入后重读真实工作表时保留旧表和选区，不再抢走焦点", async () => {
+  const sheet = (text: string) => ({
+    sheet: page.sheetName, area: "A1:B1", orientation: "landscape", merges: [], shapes: [],
+    grid: { columnsEmu: [400000, 400000], rowsEmu: [250000], maxDigitWidthPx: 7 },
+    cells: [{ cell: "A1", text: "标签" }, { cell: "B1", text }],
+  });
+  let text = "旧值";
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(sheet(text)));
+  const show = (current: Page) => <TooltipProvider><OperationPage project={project} library={null} review={null}
+    pages={[current]} operationId={page.operationId} pageId={page.id} liveWorksheet cell="B1" assetUrl={url} hideList /></TooltipProvider>;
+  try {
+    const view = render(<><input aria-label="对话输入" />{show(page)}</>);
+    const cell = await screen.findByRole("button", { name: "B1" });
+    await waitFor(() => expect(cell).toHaveFocus());
+    const input = screen.getByLabelText("对话输入");
+    input.focus();
+    text = "新值";
+    view.rerender(<><input aria-label="对话输入" />{show({ ...page, steps: ["新步骤"] })}</>);
+    expect(screen.queryByText("正在读取工作表…")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "B1" })).toHaveTextContent("新值"));
+    expect(screen.getByRole("button", { name: "B1" })).toBe(cell);
+    expect(screen.getByLabelText("名称框")).toHaveTextContent("B1");
+    expect(input).toHaveFocus();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally {
+    fetcher.mockRestore();
+  }
 });

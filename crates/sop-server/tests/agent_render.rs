@@ -2649,3 +2649,172 @@ async fn check_current_workbook_archive(studio: Studio, focus: &str) -> Result {
     assert_workbook(&retry_bytes, &image, &rect, draft)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn reference_directory_chat_starts_only_a_sourced_draft() -> Result {
+    let dir = TempDir::new()?;
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("bom.xlsx"), sample::bom_xlsx()?)?;
+    fs::write(
+        folder.join("assembly.json"),
+        serde_json::to_vec(&sample::assembly())?,
+    )?;
+    let source = folder.join("reference.xlsx");
+    let mut pkg = Package::from_bytes(&sample::bom_xlsx()?)?;
+    let book = "xl/workbook.xml";
+    pkg.set(
+        book,
+        pkg.text(book)?
+            .replace("生产物料清单", "工序目录")
+            .into_bytes(),
+    );
+    let part = "xl/worksheets/sheet1.xml";
+    let mut sheet = SheetXml::parse(&pkg.text(part)?)?;
+    for (row, values) in [
+        ["工序号", "工序名称", "工序号", "工序名称", "历史参数"],
+        ["A01", "装配", "A03", "包装", "旧扭矩"],
+        ["A02", "检验", "A03", "包装续页", "旧署名"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (col, value) in ["B", "C", "D", "E", "F"].iter().zip(values) {
+            sheet.set_text(CellRef::parse(&format!("{col}{}", row + 1))?, None, value);
+        }
+    }
+    for (at, value) in [("B5", "注：关键工位字体加粗"), ("C7", "更改说明")] {
+        sheet.set_text(CellRef::parse(at)?, None, value);
+    }
+    pkg.set(part, sheet.to_xml().into_bytes());
+    fs::write(&source, pkg.to_bytes()?)?;
+    let data = dir.path().join("studio");
+    let mut store = Store::open(&data)?;
+    let project = store.open_folder(folder.to_str().ok_or("path")?)?;
+    let cid = store
+        .create_conversation(
+            "参考目录",
+            Some(&project.id),
+            ChatMode::Dispatch,
+            ModelRef {
+                provider_id: "test".into(),
+                model: "test-agent".into(),
+            },
+        )?
+        .id;
+    let studio = Studio::open(dir, PathBuf::new(), Some(cid.clone()))?;
+    let inspect = "inspect_reference_route";
+    let start = "start_reference_route";
+    let path = "reference.xlsx";
+    studio
+        .tool(inspect, json!({"path":"../reference.xlsx"}), false)
+        .await?;
+    studio
+        .tool(inspect, json!({"path":"bom.xlsx"}), false)
+        .await?;
+    let preview = studio.tool(inspect, json!({"path":path}), true).await?;
+    assert_eq!(
+        preview["operations"].as_array().ok_or("operations")?.len(),
+        3
+    );
+    assert_eq!(preview["count"], 3);
+    assert_eq!(
+        preview["operations"][2],
+        json!({"code":"A03","name":"包装","row":2,"block":2})
+    );
+    studio
+        .tool(start, json!({"path":path,"sha256":"stale"}), false)
+        .await?;
+    let dest = folder.join("参考目录路线草稿.csv");
+    assert!(!dest.exists());
+    let args = json!({"path":path,"sha256":preview["sha256"]});
+    let answer = |question: &Value, index: u32| -> Result {
+        let id = question["questionId"].as_str().ok_or("确认卡")?;
+        store.append_event(
+            &cid,
+            None,
+            &Actor::Engineer { name: None },
+            EventBody::Answer {
+                question_id: id.to_owned(),
+                answer: AnswerChoice::Choice { index },
+            },
+        )?;
+        Ok(())
+    };
+    // Agent 自己发的问题不算：第一次调用只由 Studio 发确认卡，不写草稿。
+    let asked = studio.tool(start, args.clone(), true).await?;
+    assert_eq!(asked["count"], 3);
+    assert!(!dest.exists());
+    let mut forged = store
+        .events(&cid, 0)?
+        .into_iter()
+        .rev()
+        .find(|event| matches!(event.body, EventBody::Ask { .. }))
+        .ok_or("确认卡")?
+        .body;
+    if let EventBody::Ask { question_id, .. } = &mut forged {
+        *question_id = "forged".into();
+    }
+    store.append_event(
+        &cid,
+        None,
+        &Actor::Agent {
+            model: ModelRef {
+                provider_id: "test".into(),
+                model: "test-agent".into(),
+            },
+        },
+        forged,
+    )?;
+    answer(&json!({"questionId":"forged"}), 0)?;
+    assert_eq!(
+        studio.tool(start, args.clone(), true).await?["questionId"],
+        asked["questionId"]
+    );
+    assert!(!dest.exists());
+    assert_eq!(
+        studio.tool(start, args.clone(), true).await?["questionId"],
+        asked["questionId"]
+    );
+    answer(&asked, 1)?;
+    let again = studio.tool(start, args.clone(), true).await?;
+    assert_ne!(again["questionId"], asked["questionId"]);
+    assert!(!dest.exists());
+    answer(&again, 0)?;
+    let started = studio.tool(start, args.clone(), true).await?;
+    assert_eq!(started["count"], 3);
+    assert!(started.get("questionId").is_none());
+    let draft = fs::read_to_string(&dest)?;
+    assert!(draft.contains(&sha256_hex(&fs::read(source)?)));
+    assert!(!draft.contains("旧扭矩") && !draft.contains("旧署名"));
+    studio
+        .tool(inspect, json!({"path":"参考目录路线草稿.csv"}), false)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.project(&project.id)?.route.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Result::Ok(())
+    })
+    .await??;
+    studio.tool(start, args, true).await?;
+    assert_eq!(draft, fs::read_to_string(&dest)?);
+    let route = store.project(&project.id)?.route;
+    assert_eq!(
+        route.iter().map(|o| o.code.as_str()).collect::<Vec<_>>(),
+        ["A01", "A02", "A03"]
+    );
+    assert_eq!(
+        store
+            .ingest_record(&project.id)?
+            .reference_assessment
+            .ok_or("参考原件核对记录")?
+            .decision,
+        sop_model::ReferenceImportDecision::RouteDirectory
+    );
+    for page in store.pages(&project.id)? {
+        assert!(page.steps.is_empty() && page.parameters.is_empty());
+        assert_eq!(page.signoff, Default::default());
+    }
+    Ok(())
+}

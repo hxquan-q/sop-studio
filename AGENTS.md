@@ -22,7 +22,7 @@ SOP Studio 是通用的工业作业指导书（SOP）编制应用：导入受控
 | 路径 | 内容 |
 |---|---|
 | `crates/sop-model` | 数据契约：公司库、产品项目、页面、视图、状态、修订与署名 |
-| `apps/web` | 界面：Agent 主工作台（项目文件夹 + 对话 + 产物画布），画布内是项目、工序编审、签审和设置四项；组件用 shadcn/ui，规范见 `DESIGN.md` |
+| `apps/web` | 界面：左侧 Agent 对话，右侧画布分「工作簿」（工序页按真实工作表显示）和「项目设置」（资料、生成与复审、模型与设置；版式草稿也在这里打开）；组件用 shadcn/ui，规范见 `DESIGN.md` |
 | `apps/desktop-tauri` | Tauri v2 桌面外壳，承载 `apps/web` |
 | `scripts/` | 机型字面量扫描、引擎二进制打包 |
 | `docs/verification/` | 引擎实测与验收记录 |

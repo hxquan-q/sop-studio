@@ -155,6 +155,10 @@ export function importFolder(projectId: string) {
   return request<FolderState>(`${projectPath(projectId)}/folder/import`, { method: "POST" });
 }
 
+export function getPageWorksheet(projectId: string, pageId: string, signal?: AbortSignal) {
+  return request<SheetPreview>(`${projectPath(projectId)}/pages/${encodeURIComponent(pageId)}/worksheet`, { signal });
+}
+
 export function saveRecipe(projectId: string, pageId: string, recipe: RecipeUpdate) {
   return request<Page>(`${projectPath(projectId)}/pages/${encodeURIComponent(pageId)}/recipe`, {
     method: "POST",

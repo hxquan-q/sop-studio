@@ -28,6 +28,11 @@ const comment: Comment = {
   thread: [{ actor: { kind: "engineer" }, at: "2026-01-01T00:00:00Z", body: { kind: "note", text: "请复核此页", pages: [] } }],
 };
 
+function worksheet(page: Page) {
+  return { sheet: page.sheetName, area: "A1:A1", orientation: "landscape", merges: [], shapes: [],
+    grid: { columnsEmu: [900000], rowsEmu: [300000], maxDigitWidthPx: 7 }, cells: [{ cell: "A1", text: page.steps[0] }] };
+}
+
 function serveProject() {
   const responses: Record<string, unknown> = {
     "/api/projects": [project],
@@ -47,6 +52,8 @@ function serveProject() {
     "/api/projects/project/proposals": [],
     "/api/projects/project/pages/first/drafts": [],
     "/api/projects/project/pages/second/drafts": [],
+    "/api/projects/project/pages/first/worksheet": worksheet(pages[0]!),
+    "/api/projects/project/pages/second/worksheet": worksheet(pages[1]!),
     "/api/render?projectId=project": { available: false },
   };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => url in responses
@@ -68,20 +75,20 @@ it("从签审评论打开同一工序的续页，切换工作表后可用后退�
   render(<App />);
 
   fireEvent.click(await screen.findByRole("link", { name: "续页" }));
-  expect(await screen.findByText("复核外观")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("复核外观"));
   const sheets = screen.getByRole("navigation", { name: "工作表" });
   expect(within(sheets).getByRole("link", { name: /续页/ })).toHaveAttribute("aria-current", "page");
   fireEvent.click(within(sheets).getByRole("link", { name: "首页" }));
-  expect(await screen.findByText("准备部件")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("准备部件"));
   window.history.back();
-  await waitFor(() => expect(screen.getByText("复核外观")).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("复核外观"));
 });
 
 it("直接打开续页地址会展开画布，不依赖之前的展开状态", async () => {
   serveProject();
   window.history.replaceState(null, "", "/?project=project#/operation/op/second");
   render(<App />);
-  expect(await screen.findByText("复核外观")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("复核外观"));
 });
 
 it("失效的页地址不静默显示另一张页；仍可主动打开工序首页", async () => {
@@ -89,6 +96,6 @@ it("失效的页地址不静默显示另一张页；仍可主动打开工序首�
   window.history.replaceState(null, "", "/?project=project#/operation/op/deleted");
   render(<App />);
   fireEvent.click(await screen.findByRole("link", { name: "查看工序" }));
-  expect(await screen.findByText("准备部件")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByLabelText("编辑栏")).toHaveTextContent("准备部件"));
   expect(window.location.hash).toBe("#/operation/op");
 });
