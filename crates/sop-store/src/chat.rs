@@ -9,10 +9,10 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
     Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, JobState, LedgerTask, MaterialAttr, MaterialRole, ModelRef,
-    Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision, Severity,
-    Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn, TurnOutcome,
-    UserMessage, WriteState,
+    FieldRef, Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr, MaterialRole,
+    ModelRef, Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision,
+    Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn,
+    TurnOutcome, UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -83,6 +83,9 @@ pub struct DraftCell {
     pub after: String,
     pub rationale: String,
     pub sources: Vec<Source>,
+    /// 这格照工程师在本对话里对哪个问题的答复写；只用于 HSF 要求和静电防护要求，
+    /// 写入时同时记为工程师裁定。
+    pub answer: Option<String>,
 }
 
 /// 对话设置的改动，没给的项不变。
@@ -1106,6 +1109,7 @@ impl Store {
         let mut page = current.page;
         let f = self.formats(&page)?;
         let at = now()?;
+        let next = self.latest_revision(id)?.map_or(1, |r| r.number + 1);
         let mut writes = Vec::new();
         for cell in cells {
             // 按逐格写过的页判断，同一段可以连续追加几条。
@@ -1122,11 +1126,25 @@ impl Store {
             let Some(before) = field_value(&page, &cell.target, &f) else {
                 return Err(StoreError::Invalid("这个位置不能用文字修改".into()));
             };
+            let ruling = match &cell.answer {
+                Some(question) => Some(self.answer_basis(&cid, &cell.target, question)?),
+                None => None,
+            };
             apply_value(&mut page, &cell.target, &cell.after, &f)
                 .map_err(|e| StoreError::Invalid(format!("无法写入：{e}")))?;
             let after = field_value(&page, &cell.target, &f).unwrap_or_default();
-            if after == before {
+            // 照答复写的格值没变也记下：「无」与默认值相同，也要留下这条裁定。
+            if after == before && ruling.is_none() {
                 continue;
+            }
+            if let Some(basis) = ruling {
+                page.overrides.push(FieldOverride {
+                    field: cell.target.clone(),
+                    before: before.clone(),
+                    after: after.clone(),
+                    basis,
+                    revision: next,
+                });
             }
             writes.push(PageWrite {
                 id: String::new(),
@@ -1174,6 +1192,52 @@ impl Store {
         }
         tx.commit()?;
         Ok(writes)
+    }
+
+    /// 一格所照的工程师答复，作为工程师裁定的依据。只有 HSF 要求和静电防护要求能这样裁定；
+    /// 问题须在本对话里由工程师答复过，选了选项或另填都算，跳过不算。
+    fn answer_basis(&self, cid: &str, target: &FieldRef, question_id: &str) -> Result<Source> {
+        if !matches!(
+            target,
+            FieldRef::Header {
+                field: HeaderField::Hsf | HeaderField::Esd
+            }
+        ) {
+            return Err(StoreError::Invalid(
+                "只有 HSF 要求和静电防护要求可以按工程师答复裁定".into(),
+            ));
+        }
+        let events: Vec<ChatEvent> = list(
+            &self.db,
+            "SELECT body FROM events WHERE conversation_id = ?1
+             AND json_extract(body, '$.body.questionId') = ?2 ORDER BY seq",
+            params![cid, question_id],
+        )?;
+        let options = events.iter().find_map(|e| match &e.body {
+            EventBody::Ask { options, .. } => Some(options),
+            _ => None,
+        });
+        let answer = events.iter().rev().find_map(|e| match (&e.actor, &e.body) {
+            (Actor::Engineer { .. }, EventBody::Answer { answer, .. }) => Some(answer),
+            _ => None,
+        });
+        let text = match (options, answer) {
+            (Some(options), Some(AnswerChoice::Choice { index })) => {
+                options.get(*index as usize).map(|o| o.label.clone())
+            }
+            (Some(_), Some(AnswerChoice::Other { text })) => Some(text.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "本对话里没有工程师对 {question_id} 的答复（跳过的不算）"
+            ))
+        })?;
+        Ok(Source {
+            kind: SourceKind::Engineer,
+            reference: format!("{question_id} 答复"),
+            note: Some(text),
+        })
     }
 
     /// Agent 在运行中的一轮里为工序起草类别与分料，写入为待工程师确认的草稿。

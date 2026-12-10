@@ -261,7 +261,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "write_page",
         access: Access::Drafter,
-        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。",
+        description: "把一张工序页的若干格写成草稿，由工程师在编审页确认或撤回。baseVersion 填 page 读到的版本号，target 原样抄 page 返回的。文字段按条分 index 写（0, 1, 2...，不要自带「1、」序号，系统自动编号）；工具按件分 seq 写（1, 2, 3...，每行一件「名称 × 数量」）。每格都要写理由；改数量或工艺参数必须附出处，没有出处就别写，改用 ask 问工程师。HSF 要求、静电防护要求按工程师在本对话里的答复写时，填 answer（问题的 questionId），记为工程师裁定；答复说「无」的也要写「未勾选」，否则仍算未裁定。",
     },
     ToolDef {
         name: "draft_operation",
@@ -452,6 +452,7 @@ fn input_schema(name: &str) -> Value {
                         "value": text("写入后的文字；文字段只写单条正文不带序号，工具写成「名称 × 数量」"),
                         "rationale": text("为什么这样写"),
                         "sources": sources,
+                        "answer": text("照工程师答复写 HSF 要求或静电防护要求时，填那个问题的 questionId；这格同时记为工程师裁定。其他格不填"),
                     }), &["target", "value", "rationale"]),
                 },
             }),
@@ -1050,6 +1051,8 @@ struct CellArgs {
     rationale: String,
     #[serde(default)]
     sources: Vec<Source>,
+    #[serde(default)]
+    answer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2584,6 +2587,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     after: c.value,
                     rationale: c.rationale,
                     sources: c.sources,
+                    answer: c.answer,
                 })
                 .collect();
             let writes = store.write_drafts(

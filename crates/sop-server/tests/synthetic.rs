@@ -915,6 +915,7 @@ async fn deleting_a_conversation_requires_resolving_its_own_drafts() -> TestResu
                 after: text.into(),
                 rationale: "合成步骤检查".into(),
                 sources: vec![],
+                answer: None,
             }],
         )?;
         Ok((c.id, turn.id))

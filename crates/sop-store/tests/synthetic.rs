@@ -16,10 +16,10 @@ use sop_audit::{Workbook, read};
 use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatMode, CommentBody, CommentState, CommentTarget,
-    CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, Finding, FlowStep, MaterialAttr,
-    ModelRef, NewComment, OperationKind, Page, Project, ProposalState, Quantity, Severity,
-    SignGate, SignRole, Source, SourceKind, TaskState, TextSection, TurnOutcome, UserMessage,
-    Verdict, View, WorkState, WriteState,
+    CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, Finding, FlowStep, HeaderField,
+    HeaderFlag, MaterialAttr, ModelRef, NewComment, OperationKind, Page, Project, ProposalState,
+    Quantity, Severity, SignGate, SignRole, Source, SourceKind, TaskState, TextSection,
+    TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
     DraftCell, NewTask, OperationDraft, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft,
@@ -1703,6 +1703,7 @@ fn qty(after: &str) -> DraftCell {
             reference: "BOM 第 3 行".into(),
             note: None,
         }],
+        answer: None,
     }
 }
 
@@ -1715,6 +1716,7 @@ fn step(after: &str) -> DraftCell {
         after: after.into(),
         rationale: "补充检查动作".into(),
         sources: Vec::new(),
+        answer: None,
     }
 }
 
@@ -1814,6 +1816,7 @@ fn agent_writes_need_a_running_turn_in_the_project_and_sources_for_quantities() 
             after: "示例签署人".into(),
             rationale: "代签".into(),
             sources: Vec::new(),
+            answer: None,
         };
         assert!(matches!(
             store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![cell]),
@@ -2106,6 +2109,88 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
     )?;
     store.generate(ID)?;
     assert!(unnamed(&store)?.is_empty());
+    Ok(())
+}
+
+/// 照工程师答复写的防护要求记为工程师裁定；值和原来一样也记，跳过的答复和其他格不行。
+#[test]
+fn protection_written_from_an_engineer_answer_is_an_engineer_ruling() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    for (question, answer) in [
+        ("q1", AnswerChoice::Skipped),
+        (
+            "q2",
+            AnswerChoice::Other {
+                text: "静电防护要求全书都填无".into(),
+            },
+        ),
+    ] {
+        store.append_event(
+            &cid,
+            Some(&turn),
+            &agent(),
+            EventBody::Ask {
+                question_id: question.into(),
+                prompt: "静电防护要求怎么填？".into(),
+                options: vec![AskOption {
+                    label: "有".into(),
+                    sources: Vec::new(),
+                }],
+                findings: Vec::new(),
+                cad_selection: None,
+            },
+        )?;
+        store.append_event(
+            &cid,
+            None,
+            &Actor::Engineer { name: None },
+            EventBody::Answer {
+                question_id: question.into(),
+                answer,
+            },
+        )?;
+    }
+    let esd = |question: &str| DraftCell {
+        target: FieldRef::Header {
+            field: HeaderField::Esd,
+        },
+        after: "未勾选".into(),
+        rationale: "工程师答复本工序不做静电防护".into(),
+        sources: Vec::new(),
+        answer: Some(question.into()),
+    };
+    let mut quantity = qty("5");
+    quantity.answer = Some("q2".into());
+    for cells in [vec![esd("q1")], vec![esd("q9")], vec![quantity]] {
+        assert!(matches!(
+            store.write_drafts(ID, "OP2", &turn, &agent(), 1, cells),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    assert!(!store.page(ID, "OP2")?.protection_decided(HeaderFlag::Esd));
+
+    let writes = store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![esd("q2")])?;
+    let written: Vec<_> = writes
+        .iter()
+        .map(|w| (w.before.as_str(), w.after.as_str()))
+        .collect();
+    assert_eq!(written, [("未勾选", "未勾选")]);
+    let page = store.page(ID, "OP2")?;
+    assert!(page.protection_decided(HeaderFlag::Esd));
+    let ruling = page.overrides.last().ok_or("没有裁定记录")?;
+    assert_eq!(
+        (
+            ruling.basis.kind,
+            ruling.basis.reference.as_str(),
+            ruling.basis.note.as_deref()
+        ),
+        (
+            SourceKind::Engineer,
+            "q2 答复",
+            Some("静电防护要求全书都填无")
+        )
+    );
     Ok(())
 }
 
