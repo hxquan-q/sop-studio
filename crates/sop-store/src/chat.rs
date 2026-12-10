@@ -282,15 +282,29 @@ pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> 
     Ok(out)
 }
 
-/// 有未确认草稿的页上，物料表里有、作业步骤里认不出的物料，每件一条阻断项。
-/// 认得出指步骤写了它的料号，或写了它的物料描述里本页其他物料没有的一段。
+/// 未确认的草稿改过物料表、工序或作业步骤的页上，物料表里有、作业步骤里认不出的物料，
+/// 每件一条阻断项。认得出指步骤写了它的料号，或写了它的物料描述里本页其他物料没有的一个词。
 /// 预制件不查；工程师确认草稿后也不再查。
-pub(crate) fn unnamed_materials(pages: &[Page], drafts: &[Finding]) -> Vec<Finding> {
+pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Result<Vec<Finding>> {
+    let writes: Vec<PageWrite> = list(
+        db,
+        "SELECT body FROM page_writes WHERE project_id = ?1 AND state = 'draft' ORDER BY rowid",
+        [id],
+    )?;
     let mut out = Vec::new();
     for page in pages {
-        let drafted = drafts
-            .iter()
-            .any(|f| f.page_id.as_deref() == Some(page.id.as_str()));
+        let drafted = writes.iter().any(|w| {
+            w.page_id == page.id
+                && matches!(
+                    w.target,
+                    FieldRef::Material { .. }
+                        | FieldRef::Operation { .. }
+                        | FieldRef::Text {
+                            section: TextSection::Steps,
+                            ..
+                        }
+                )
+        });
         if !drafted || page.steps.iter().all(|s| s.trim().is_empty()) {
             continue;
         }
@@ -333,7 +347,7 @@ pub(crate) fn unnamed_materials(pages: &[Page], drafts: &[Finding]) -> Vec<Findi
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// 比对用：去掉空白，统一大小写、乘号和全角括号。
@@ -350,17 +364,12 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-/// 物料描述按反斜杠分段，去掉环保标记「Ro」，只留两个字以上的段。
+/// 物料描述按反斜杠和空白切成词，去掉环保标记「Ro」和纯数字，只留两个字以上的词。
 fn name_segments(name: &str) -> Vec<String> {
-    name.split('\\')
-        .map(|segment| {
-            let words: Vec<&str> = segment
-                .split_whitespace()
-                .filter(|w| !w.eq_ignore_ascii_case("ro") && !w.eq_ignore_ascii_case("rohs"))
-                .collect();
-            plain(&words.concat())
-        })
-        .filter(|s| s.chars().count() >= 2)
+    name.split(|c: char| c == '\\' || c.is_whitespace())
+        .filter(|w| !w.eq_ignore_ascii_case("ro") && !w.eq_ignore_ascii_case("rohs"))
+        .map(plain)
+        .filter(|w| w.chars().count() >= 2 && w.chars().any(char::is_alphabetic))
         .collect()
 }
 
@@ -1137,14 +1146,17 @@ impl Store {
             if after == before && ruling.is_none() {
                 continue;
             }
+            // 裁定依据也记进这条写入的出处，撤回时据此删掉这条裁定。
+            let mut sources = cell.sources;
             if let Some(basis) = ruling {
                 page.overrides.push(FieldOverride {
                     field: cell.target.clone(),
                     before: before.clone(),
                     after: after.clone(),
-                    basis,
+                    basis: basis.clone(),
                     revision: next,
                 });
+                sources.push(basis);
             }
             writes.push(PageWrite {
                 id: String::new(),
@@ -1156,7 +1168,7 @@ impl Store {
                 before,
                 after,
                 rationale: cell.rationale.trim().to_owned(),
-                sources: cell.sources,
+                sources,
                 base_version,
                 at: at.clone(),
                 state: WriteState::Draft,
@@ -1195,18 +1207,21 @@ impl Store {
     }
 
     /// 一格所照的工程师答复，作为工程师裁定的依据。只有 HSF 要求和静电防护要求能这样裁定；
-    /// 问题须在本对话里由工程师答复过，选了选项或另填都算，跳过不算。
+    /// 问题须在本对话里问的就是这一项，并由工程师答复过，选了选项或另填都算，跳过不算。
     fn answer_basis(&self, cid: &str, target: &FieldRef, question_id: &str) -> Result<Source> {
-        if !matches!(
-            target,
+        let (topic, words): (&str, &[&str]) = match target {
             FieldRef::Header {
-                field: HeaderField::Hsf | HeaderField::Esd
+                field: HeaderField::Hsf,
+            } => ("HSF 要求", &["HSF", "有害物质"]),
+            FieldRef::Header {
+                field: HeaderField::Esd,
+            } => ("静电防护要求", &["ESD", "静电"]),
+            _ => {
+                return Err(StoreError::Invalid(
+                    "只有 HSF 要求和静电防护要求可以按工程师答复裁定".into(),
+                ));
             }
-        ) {
-            return Err(StoreError::Invalid(
-                "只有 HSF 要求和静电防护要求可以按工程师答复裁定".into(),
-            ));
-        }
+        };
         let events: Vec<ChatEvent> = list(
             &self.db,
             "SELECT body FROM events WHERE conversation_id = ?1
@@ -1214,9 +1229,19 @@ impl Store {
             params![cid, question_id],
         )?;
         let options = events.iter().find_map(|e| match &e.body {
-            EventBody::Ask { options, .. } => Some(options),
+            EventBody::Ask {
+                prompt, options, ..
+            } => Some((prompt.to_uppercase(), options)),
             _ => None,
         });
+        if let Some((prompt, _)) = &options
+            && !words.iter().any(|w| prompt.contains(w))
+        {
+            return Err(StoreError::Invalid(format!(
+                "{question_id} 问的不是{topic}，不能按它的答复裁定"
+            )));
+        }
+        let options = options.map(|(_, options)| options);
         let answer = events.iter().rev().find_map(|e| match (&e.actor, &e.body) {
             (Actor::Engineer { .. }, EventBody::Answer { answer, .. }) => Some(answer),
             _ => None,
@@ -1721,6 +1746,16 @@ impl Store {
                         if field_value(&page, &w.target, &f).as_deref() == Some(w.after.as_str()) {
                             let origin = self.revert_origin(w)?;
                             apply_value(&mut page, &w.target, &origin.before, &f)?;
+                            changed = true;
+                        }
+                        // 照工程师答复写下的裁定随草稿一起撤掉。
+                        if let Some(at) = page.overrides.iter().rposition(|o| {
+                            o.field == w.target
+                                && o.after == w.after
+                                && o.basis.kind == SourceKind::Engineer
+                                && w.sources.contains(&o.basis)
+                        }) {
+                            page.overrides.remove(at);
                             changed = true;
                         }
                     }

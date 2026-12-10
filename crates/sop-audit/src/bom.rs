@@ -95,6 +95,15 @@ fn cell_amount(text: &str) -> Option<(f64, Option<String>)> {
     Some((value, (!unit.is_empty()).then(|| unit.to_owned())))
 }
 
+/// 计量单位不分大小写，「KG」与「kg」相同。
+fn same_unit(a: Option<&String>, b: Option<&String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
 /// 浮点累计的用量按相对误差比较，分摊量如 1/52 加回去不必逐位相等。
 fn same(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
@@ -115,7 +124,12 @@ impl<'a> Allocation<'a> {
                 });
                 parts.len() - 1
             });
-            if parts[i].unit != unit {
+            let agrees = parts[i]
+                .unit
+                .as_ref()
+                .zip(unit.as_ref())
+                .is_some_and(|(a, b)| same_unit(a.as_ref(), b.as_ref()));
+            if !agrees {
                 parts[i].unit = None;
             }
             part_of.push(i);
@@ -136,7 +150,10 @@ impl<'a> Allocation<'a> {
             };
             let part = &mut self.parts[i];
             if let Some((value, unit)) = cell_amount(row.text(TableColumn::Qty))
-                && part.unit.as_ref() == Some(&unit)
+                && part
+                    .unit
+                    .as_ref()
+                    .is_some_and(|u| same_unit(u.as_ref(), unit.as_ref()))
             {
                 part.used += value;
             }

@@ -526,7 +526,7 @@ impl Store {
             audit.verdict = Verdict::Draft;
             audit
                 .findings
-                .extend(unnamed_materials(&self.pages(id)?, &agent_drafts));
+                .extend(unnamed_materials(&self.db, id, &self.pages(id)?)?);
             audit.findings.extend(agent_drafts);
             return Ok(());
         }

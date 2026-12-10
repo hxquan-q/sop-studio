@@ -2075,8 +2075,8 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
     Ok(())
 }
 
-/// 有 Agent 草稿的页，物料表里有而作业步骤没写到的物料逐件报出；步骤补上后不再报，
-/// 工程师确认草稿后也不再查。
+/// 草稿改过物料表或作业步骤的页，物料表里有而作业步骤没写到的物料逐件报出；
+/// 步骤补上后不再报。只改了页头的页不查。
 #[test]
 fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
     let (_dir, mut store) = store()?;
@@ -2095,7 +2095,20 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
             .collect())
     };
 
-    store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![step("核对间隙")])?;
+    let esd = DraftCell {
+        target: FieldRef::Header {
+            field: HeaderField::Esd,
+        },
+        after: "勾选".into(),
+        rationale: "本工序装静电敏感件".into(),
+        sources: Vec::new(),
+        answer: None,
+    };
+    store.write_drafts(ID, "OP2", &turn, &agent(), 1, vec![esd])?;
+    store.generate(ID)?;
+    assert!(unnamed(&store)?.is_empty());
+
+    store.write_drafts(ID, "OP2", &turn, &agent(), 2, vec![step("核对间隙")])?;
     store.generate(ID)?;
     assert_eq!(unnamed(&store)?, ["agent-steps:OP2:C-003"]);
 
@@ -2104,7 +2117,7 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
         "OP2",
         &turn,
         &agent(),
-        2,
+        3,
         vec![step("涂胶水后核对间隙")],
     )?;
     store.generate(ID)?;
@@ -2112,18 +2125,25 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
     Ok(())
 }
 
-/// 照工程师答复写的防护要求记为工程师裁定；值和原来一样也记，跳过的答复和其他格不行。
+/// 照工程师答复写的防护要求记为工程师裁定；值和原来一样也记，撤回草稿后不再算。
+/// 跳过的答复、问别的事的答复和其他格不行。
 #[test]
 fn protection_written_from_an_engineer_answer_is_an_engineer_ruling() -> TestResult {
     let (_dir, mut store) = store()?;
     let (cid, turn) = running_turn(&mut store)?;
-    for (question, answer) in [
-        ("q1", AnswerChoice::Skipped),
+    for (question, prompt, answer) in [
+        ("q1", "静电防护要求怎么填？", AnswerChoice::Skipped),
         (
             "q2",
+            "静电防护要求怎么填？",
             AnswerChoice::Other {
                 text: "静电防护要求全书都填无".into(),
             },
+        ),
+        (
+            "q3",
+            "OP2 的支架用哪个 STEP 实例？",
+            AnswerChoice::Choice { index: 0 },
         ),
     ] {
         store.append_event(
@@ -2132,7 +2152,7 @@ fn protection_written_from_an_engineer_answer_is_an_engineer_ruling() -> TestRes
             &agent(),
             EventBody::Ask {
                 question_id: question.into(),
-                prompt: "静电防护要求怎么填？".into(),
+                prompt: prompt.into(),
                 options: vec![AskOption {
                     label: "有".into(),
                     sources: Vec::new(),
@@ -2162,7 +2182,12 @@ fn protection_written_from_an_engineer_answer_is_an_engineer_ruling() -> TestRes
     };
     let mut quantity = qty("5");
     quantity.answer = Some("q2".into());
-    for cells in [vec![esd("q1")], vec![esd("q9")], vec![quantity]] {
+    for cells in [
+        vec![esd("q1")],
+        vec![esd("q3")],
+        vec![esd("q9")],
+        vec![quantity],
+    ] {
         assert!(matches!(
             store.write_drafts(ID, "OP2", &turn, &agent(), 1, cells),
             Err(StoreError::Invalid(_))
@@ -2190,6 +2215,17 @@ fn protection_written_from_an_engineer_answer_is_an_engineer_ruling() -> TestRes
             "q2 答复",
             Some("静电防护要求全书都填无")
         )
+    );
+
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+    store.revert_turn(&turn, "工程师")?;
+    let page = store.page(ID, "OP2")?;
+    assert!(!page.protection_decided(HeaderFlag::Esd));
+    assert!(
+        !page
+            .overrides
+            .iter()
+            .any(|o| o.basis.reference == "q2 答复")
     );
     Ok(())
 }
