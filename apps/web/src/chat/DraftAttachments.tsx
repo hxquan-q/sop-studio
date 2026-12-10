@@ -49,10 +49,11 @@ function WorkbookCheckActions({ entry, action, locked, check, replace }: {
   );
 }
 
-export function DraftAttachments({ files, active, locked, localLocked, canReturn, check, replace, useAsAttachment, workbook, remove }: {
+export function DraftAttachments({ files, active, locked, workbookLocked, localLocked, canReturn, check, replace, useAsAttachment, workbook, remove }: {
   files: readonly DraftFile[];
   active?: { id: number; action: FileAction };
   locked: boolean;
+  workbookLocked: boolean;
   localLocked: boolean;
   canReturn: boolean;
   check: (entry: DraftFile) => void;
@@ -93,9 +94,9 @@ export function DraftAttachments({ files, active, locked, localLocked, canReturn
               {kind !== "attachment" && (
                 <div className="flex w-full min-w-0 flex-wrap gap-1 px-1 pb-1">
                   {kind === "unchecked" ? (
-                    <WorkbookCheckActions entry={entry} action={action} locked={locked} check={check} replace={replace} />
+                    <WorkbookCheckActions entry={entry} action={action} locked={workbookLocked} check={check} replace={replace} />
                   ) : <>
-                    <Button size="xs" variant="outline" disabled={locked} onClick={() => workbook(entry, "layout")}>抽取版式</Button>
+                    <Button size="xs" variant="outline" disabled={workbookLocked} onClick={() => workbook(entry, "layout")}>抽取版式</Button>
                     {canReturn && <Button size="xs" variant="outline" disabled={locked} onClick={() => workbook(entry, "return")}>回传复审</Button>}
                     <Button size="xs" variant="outline" disabled={locked} onClick={() => useAsAttachment(entry)}>作为附件</Button>
                   </>}

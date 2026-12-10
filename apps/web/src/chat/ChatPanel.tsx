@@ -227,6 +227,7 @@ export function ChatPanel({
   const headerWorkspace = ws && ws.project.id === ws.projectId && (selectedProjectId() ?? ws.projectId) === ws.projectId
     ? ws.project : undefined;
   const feedAvailable = !error && transport === "connected";
+  const inputAvailable = feedAvailable && (!cid || Boolean(view));
   useLayoutEffect(() => {
     const visit = modelSettingsVisit.current;
     if (!visit) return;
@@ -485,7 +486,7 @@ export function ChatPanel({
           <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !feedAvailable || Boolean(cid && !view)} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+            running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />

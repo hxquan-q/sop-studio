@@ -48,7 +48,7 @@ const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity
 export function Composer({
   draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
-  attachmentsDisabled = false, modelUnavailable = false, stillActive = () => true,
+  attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true,
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -81,6 +81,8 @@ export function Composer({
   stopPhase?: ControlPhase;
   restoreRef?: RefObject<((text: string) => boolean) | null>;
   attachmentsDisabled?: boolean;
+  /** 模型未配置时，工程师仍可从本地 XLSX 抽取版式。 */
+  workbookOnly?: boolean;
   /** 当前选择无法投递；文字、文件草稿和模型切换仍可编辑。 */
   modelUnavailable?: boolean;
   stillActive?: () => boolean;
@@ -111,7 +113,7 @@ export function Composer({
   const attachmentsBlocked = useRef(attachmentsDisabled);
   attachmentsBlocked.current = attachmentsDisabled;
   const canPick = useRef(false);
-  canPick.current = !disabled && !attachmentsDisabled;
+  canPick.current = (!disabled || workbookOnly) && !attachmentsDisabled;
   const dragDepth = useRef(0);
   const sendingNow = useRef(false);
   const latestValue = useRef(value);
@@ -164,7 +166,8 @@ export function Composer({
   const focusKey = focus ? JSON.stringify([mentionProject, focus]) : "";
   const empty = !value.trim();
   const preparing = Boolean(fileAction);
-  const filesLocked = disabled || attachmentsDisabled || preparing || sending;
+  const workbookLocked = (disabled && !workbookOnly) || attachmentsDisabled || preparing || sending;
+  const filesLocked = disabled || workbookLocked;
   const unchecked = files.some(({ kind }) => kind === "unchecked");
   const undecided = files.some(({ kind }) => kind === "finished");
   const fileBlocker = preparing || unchecked || undecided ? statusId : undefined;
@@ -287,7 +290,9 @@ export function Composer({
   }
 
   function receive(selection: File[]) {
-    if (disabled || !selection.length || !ownsFiles() || sendingNow.current || fileBusy.current) return;
+    const [first] = selection;
+    if (workbookLocked || !first || !ownsFiles() || sendingNow.current || fileBusy.current) return;
+    if (workbookOnly && (selection.length !== 1 || !WORKBOOK.test(first.name))) return;
     const added = selection.map((file): DraftFile => ({
       id: draftFiles.nextId(), file, kind: WORKBOOK.test(file.name) ? "unchecked" : "attachment",
     }));
@@ -301,7 +306,7 @@ export function Composer({
   }
 
   function replaceRejectedWorkbook(id: number, file: File) {
-    if (filesLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return false;
+    if (workbookLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return false;
     const entry = draftFiles.getSnapshot().find((item) => item.id === id);
     if (entry?.kind !== "unchecked" || !entry.error?.replaceable) return false;
     if (!WORKBOOK.test(file.name)) {
@@ -313,7 +318,8 @@ export function Composer({
   }
 
   async function act(entry: DraftFile, action: "check" | "layout" | "return") {
-    if (filesLocked || fileBusy.current || sendingNow.current || !ownsFiles()) return;
+    const locked = action === "return" ? filesLocked : workbookLocked;
+    if (locked || fileBusy.current || sendingNow.current || !ownsFiles()) return;
     if (action === "return" && !projectId) return;
     const previous = document.activeElement;
     fileBusy.current = true;
@@ -358,7 +364,7 @@ export function Composer({
       if (!e.dataTransfer.types.includes("Files")) return;
       e.preventDefault();
       dragDepth.current += 1;
-      if (!filesLocked) setDragging(true);
+      if (!workbookLocked) setDragging(true);
     },
     onDragOver: (e: DragEvent) => {
       if (e.dataTransfer.types.includes("Files")) e.preventDefault();
@@ -372,7 +378,7 @@ export function Composer({
       e.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
-      if (!filesLocked) receive([...e.dataTransfer.files]);
+      receive([...e.dataTransfer.files]);
     },
   };
 
@@ -436,7 +442,7 @@ export function Composer({
             <DraftReferences focus={focusOn && focusLabel(ws, focusOn)} references={references}
               removeFocus={() => { setDismissed(focusKey); inputRef.current?.focus(); }}
               remove={(value) => { setMentions(mentions.filter((item) => item !== value)); inputRef.current?.focus(); }} />
-            <DraftAttachments files={files} active={fileAction} locked={filesLocked} localLocked={preparing || sending} canReturn={Boolean(projectId)}
+            <DraftAttachments files={files} active={fileAction} locked={filesLocked} workbookLocked={workbookLocked} localLocked={preparing || sending} canReturn={Boolean(projectId)}
               check={(file) => { void act(file, "check"); }} replace={replaceRejectedWorkbook}
               workbook={(file, action) => { void act(file, action); }}
               useAsAttachment={(entry) => {
@@ -450,14 +456,14 @@ export function Composer({
           <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
-                <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={filesLocked}
+                <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={workbookLocked}
                   onClick={() => fileInput.current?.click()}>
                   <Paperclip />
                 </InputGroupButton>
               </TooltipTrigger>
               <TooltipContent>加入附件草稿</TooltipContent>
             </Tooltip>
-            <input ref={fileInput} type="file" multiple hidden aria-label="添加文件" onChange={(e) => {
+            <input ref={fileInput} type="file" multiple={!workbookOnly} accept={workbookOnly ? ".xlsx" : undefined} hidden aria-label="添加文件" onChange={(e) => {
               const files = [...(e.currentTarget.files ?? [])];
               e.currentTarget.value = "";
               receive(files);
