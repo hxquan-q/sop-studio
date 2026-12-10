@@ -73,7 +73,8 @@ pub struct BomBook {
     pub lines: Vec<BomLine>,
     /// 生产物料清单表头上方的标注。
     pub fields: Vec<BomField>,
-    /// 其余带物料表头的可见工作表，按工作簿顺序；不并入生产物料清单，也不参与实例匹配和分料对账。
+    /// 其余带物料表头的可见工作表，按工作簿顺序；不并入生产物料清单，也不参与实例匹配。
+    /// 复审对账时表内顶层的行挂在 `parent_row` 那一行之下。
     pub sheets: Vec<BomSheet>,
 }
 

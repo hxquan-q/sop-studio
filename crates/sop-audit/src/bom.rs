@@ -1,9 +1,9 @@
 //! 跨工序 BOM 用量对账：各工序页物料表读到的本工序用量按料号加总，对照受控 BOM 的应分用量。
 //!
-//! 只对整机用量是件数的料号对账。前道预制件在料号栏写的是工序号，与 BOM 料号不同，不会重复计数。
+//! 同料号各行的整机用量都是件数，或都是同一计量单位（如 0.5 PC、0.04 卷）时对账；未定额或单位
+//! 不一的不对账。前道预制件在料号栏写的是工序号，与 BOM 料号不同，不会重复计数。
 //! 已分足的组件整件装入时，它下面的各行不再单独分料，不计入应分用量。
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use sop_model::{
@@ -15,7 +15,9 @@ use crate::read::Row;
 /// 导入时保存的受控 BOM 的一行，对账只用这几项。
 #[derive(Debug, Clone, Copy)]
 pub struct BomRow<'a> {
-    /// BOM 原件的行号。
+    /// 生产物料清单之外的物料表的表名；生产物料清单为空。
+    pub sheet: Option<&'a str>,
+    /// BOM 原件的行号，在各自的表里计。
     pub row: u32,
     /// 层级序号。
     pub sequence: &'a str,
@@ -29,11 +31,26 @@ pub struct BomRow<'a> {
 
 /// 一个料号在文件里读到的用量。
 struct Part {
-    /// 同料号有非件数的整机用量时，文件里的用量分不到行上，不对账。
-    countable: bool,
-    used: u64,
+    /// 同料号各行整机用量的单位，件数为 `Some(None)`；有行未定额或单位不一时为 `None`，
+    /// 文件里的用量分不到行上，不对账。
+    unit: Option<Option<String>>,
+    used: f64,
     /// 文件里该料号所在的数量格。
     cells: Vec<Source>,
+}
+
+impl Part {
+    fn reconciled(&self) -> bool {
+        self.unit.is_some()
+    }
+
+    /// 用量写成文件里数量格的样子：件数只写数，计量单位跟在数后。
+    fn show(&self, value: f64) -> String {
+        match &self.unit {
+            Some(Some(unit)) => format!("{value}{unit}"),
+            _ => value.to_string(),
+        }
+    }
 }
 
 pub(crate) struct Allocation<'a> {
@@ -50,11 +67,37 @@ struct Tree {
     children: Vec<Vec<usize>>,
 }
 
-fn count(line: &BomRow<'_>) -> u64 {
+/// 整机用量的单位，件数为 `Some(None)`；未定额或适量为 `None`。
+fn unit_of(line: &BomRow<'_>) -> Option<Option<String>> {
     match line.qty_product {
-        Some(Quantity::Count { value }) => u64::from(*value),
-        _ => 0,
+        Some(Quantity::Count { .. }) => Some(None),
+        Some(Quantity::Measured { unit, .. }) => Some(Some(unit.trim().to_owned())),
+        _ => None,
     }
+}
+
+fn amount(line: &BomRow<'_>) -> f64 {
+    match line.qty_product {
+        Some(Quantity::Count { value }) => f64::from(*value),
+        Some(Quantity::Measured { value, .. }) => *value,
+        _ => 0.0,
+    }
+}
+
+/// 数量格的文字拆成数值和单位，如「0.5PC」得 (0.5, Some("PC"))，「4」得 (4, None)。
+fn cell_amount(text: &str) -> Option<(f64, Option<String>)> {
+    let text = text.trim();
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let value = text[..end].parse::<f64>().ok()?;
+    let unit = text[end..].trim();
+    Some((value, (!unit.is_empty()).then(|| unit.to_owned())))
+}
+
+/// 浮点累计的用量按相对误差比较，分摊量如 1/52 加回去不必逐位相等。
+fn same(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
 impl<'a> Allocation<'a> {
@@ -63,15 +106,18 @@ impl<'a> Allocation<'a> {
         let mut index = HashMap::new();
         let mut part_of = Vec::with_capacity(bom.len());
         for line in bom {
+            let unit = unit_of(line);
             let i = *index.entry(line.part_no).or_insert_with(|| {
                 parts.push(Part {
-                    countable: true,
-                    used: 0,
+                    unit: unit.clone(),
+                    used: 0.0,
                     cells: Vec::new(),
                 });
                 parts.len() - 1
             });
-            parts[i].countable &= matches!(line.qty_product, Some(Quantity::Count { .. }));
+            if parts[i].unit != unit {
+                parts[i].unit = None;
+            }
             part_of.push(i);
         }
         Self {
@@ -82,15 +128,17 @@ impl<'a> Allocation<'a> {
         }
     }
 
-    /// 记下一张工序页物料表里各行的用量；数量栏不是整数的行只记位置，不计入。
+    /// 记下一张工序页物料表里各行的用量；数量栏的单位与 BOM 整机用量不同的行只记位置，不计入。
     pub(crate) fn add(&mut self, sheet: &str, rows: &[Row]) {
         for row in rows {
             let Some(&i) = self.index.get(row.text(TableColumn::PartNo).trim()) else {
                 continue;
             };
             let part = &mut self.parts[i];
-            if let Ok(n) = row.text(TableColumn::Qty).trim().parse::<u32>() {
-                part.used += u64::from(n);
+            if let Some((value, unit)) = cell_amount(row.text(TableColumn::Qty))
+                && part.unit.as_ref() == Some(&unit)
+            {
+                part.used += value;
             }
             if let Some(at) = row.cell(TableColumn::Qty) {
                 part.cells.push(Source {
@@ -117,26 +165,29 @@ impl<'a> Allocation<'a> {
         }
         let mut out = Vec::new();
         for (part, own) in self.parts.iter().zip(&own) {
-            if !part.countable {
+            if !part.reconciled() {
                 continue;
             }
-            let demand: u64 = own
+            let demand: f64 = own
                 .iter()
                 .filter(|&&i| absorbed[i].is_none())
-                .map(|&i| count(&self.rows[i]))
+                .map(|&i| amount(&self.rows[i]))
                 .sum();
-            let (severity, message, at) = match part.used.cmp(&demand) {
-                Ordering::Equal => continue,
-                Ordering::Greater => (
+            if same(part.used, demand) {
+                continue;
+            }
+            let (severity, message, at) = if part.used > demand {
+                (
                     Severity::Blocking,
                     "各工序累计用量超过 BOM 应分用量",
                     own.iter().find(|&&i| absorbed[i].is_none()).or(own.first()),
-                ),
-                Ordering::Less => (
+                )
+            } else {
+                (
                     Severity::Review,
                     "各工序累计用量少于 BOM 应分用量",
                     own.iter().find(|&&i| !covered[i]),
-                ),
+                )
             };
             let Some(&at) = at else { continue };
             let mut sources: Vec<Source> = own
@@ -145,8 +196,8 @@ impl<'a> Allocation<'a> {
                     let mut source = self.rows[i].source.clone();
                     if let Some(a) = absorbed[i] {
                         source.note = Some(format!(
-                            "随第{}行整件装入，不计入应分用量",
-                            self.rows[a].row
+                            "随{}整件装入，不计入应分用量",
+                            self.rows[a].source.reference
                         ));
                     }
                     source
@@ -155,7 +206,10 @@ impl<'a> Allocation<'a> {
             sources.extend(part.cells.iter().cloned());
             let line = &self.rows[at];
             out.push(Finding {
-                id: format!("bom:{}:allocation", line.row),
+                id: match line.sheet {
+                    Some(sheet) => format!("bom:{sheet}:{}:allocation", line.row),
+                    None => format!("bom:{}:allocation", line.row),
+                },
                 severity,
                 page_id: None,
                 target: FieldRef::Material {
@@ -163,8 +217,8 @@ impl<'a> Allocation<'a> {
                     attr: MaterialAttr::QtyProduct,
                 },
                 message: message.to_owned(),
-                expected: Some(demand.to_string()),
-                actual: Some(part.used.to_string()),
+                expected: Some(part.show(demand)),
+                actual: Some(part.show(part.used)),
                 sources,
             });
         }
@@ -215,17 +269,17 @@ impl<'a> Allocation<'a> {
 
     /// 同料号未被装入的行按 BOM 行序累计应分用量，加总够到本行为止的累计即本行分足。
     fn filled(&self, absorbed: &[Option<usize>]) -> Vec<bool> {
-        let mut total = vec![0u64; self.parts.len()];
+        let mut total = vec![0.0; self.parts.len()];
         self.rows
             .iter()
             .enumerate()
             .map(|(i, line)| {
                 let p = self.part_of[i];
-                if !self.parts[p].countable || absorbed[i].is_some() {
+                if !self.parts[p].reconciled() || absorbed[i].is_some() {
                     return false;
                 }
-                total[p] += count(line);
-                self.parts[p].used >= total[p]
+                total[p] += amount(line);
+                self.parts[p].used >= total[p] || same(self.parts[p].used, total[p])
             })
             .collect()
     }
@@ -243,7 +297,7 @@ impl<'a> Allocation<'a> {
         let mut all = true;
         for &c in &tree.children[i] {
             let ok = self.cover(c, tree, filled, absorbed, covered);
-            if self.parts[self.part_of[c]].countable {
+            if self.parts[self.part_of[c]].reconciled() {
                 counted = true;
                 all &= ok;
             }

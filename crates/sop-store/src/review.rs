@@ -228,16 +228,56 @@ fn trim_problems(mut problems: Vec<String>) -> Vec<String> {
     problems
 }
 
-/// 导入记录里的受控 BOM，交复审做跨工序用量对账。
-fn audit_bom(bom: &[BomLine]) -> Vec<sop_audit::BomRow<'_>> {
-    bom.iter()
-        .map(|l| sop_audit::BomRow {
-            row: l.row,
-            sequence: &l.sequence,
-            parent_sequence: l.parent_sequence.as_deref(),
-            part_no: &l.part_no,
-            qty_product: l.qty_product.as_ref(),
-            source: &l.source,
+/// 对账用的一行 BOM 及其在整份 BOM 里的层级。
+struct BomKey<'a> {
+    sheet: Option<&'a str>,
+    line: &'a BomLine,
+    sequence: String,
+    parent: Option<String>,
+}
+
+/// 导入记录里的受控 BOM 各行：其他物料表的层级序号前加表名，免得和生产物料清单相撞；
+/// 表内顶层的行挂在这张表展开的那一行之下，那一行整件装入时表内各行不再单独分料。
+fn bom_keys(ingest: &IngestRecord) -> Vec<BomKey<'_>> {
+    let mut keys: Vec<BomKey<'_>> = ingest
+        .bom
+        .iter()
+        .map(|line| BomKey {
+            sheet: None,
+            line,
+            sequence: line.sequence.clone(),
+            parent: line.parent_sequence.clone(),
+        })
+        .collect();
+    for sheet in &ingest.bom_sheets {
+        let expanded = sheet
+            .parent_row
+            .and_then(|row| ingest.bom.iter().find(|l| l.row == row))
+            .map(|l| l.sequence.clone());
+        keys.extend(sheet.lines.iter().map(|line| BomKey {
+            sheet: Some(&sheet.name),
+            line,
+            sequence: format!("{}/{}", sheet.name, line.sequence),
+            parent: match &line.parent_sequence {
+                Some(p) => Some(format!("{}/{p}", sheet.name)),
+                None => expanded.clone(),
+            },
+        }));
+    }
+    keys
+}
+
+/// 交复审做跨工序用量对账。
+fn audit_bom<'a>(keys: &'a [BomKey<'a>]) -> Vec<sop_audit::BomRow<'a>> {
+    keys.iter()
+        .map(|k| sop_audit::BomRow {
+            sheet: k.sheet,
+            row: k.line.row,
+            sequence: &k.sequence,
+            parent_sequence: k.parent.as_deref(),
+            part_no: &k.line.part_no,
+            qty_product: k.line.qty_product.as_ref(),
+            source: &k.line.source,
         })
         .collect()
 }
@@ -512,12 +552,13 @@ impl Store {
             // 而工程师后来裁定为“有”。
             let path = self.project_file(id, &latest.file.path)?;
             let bytes = fs::read(&path).map_err(io_at(&path))?;
+            let keys = bom_keys(&ingest);
             let fresh = sop_audit::audit_ingested(
                 &self.library()?,
                 &project,
                 &pages,
                 &ingest.findings,
-                &audit_bom(&ingest.bom),
+                &audit_bom(&keys),
                 latest.number,
                 &bytes,
             )?;
@@ -578,10 +619,8 @@ impl Store {
         let number = latest.as_ref().map_or(1, |l| l.number + 1);
         let ingested = self.review_ingest(id)?;
         let imported = ingested.as_ref().map(|record| record.findings.as_slice());
-        let bom = ingested
-            .as_ref()
-            .map(|record| audit_bom(&record.bom))
-            .unwrap_or_default();
+        let keys = ingested.as_ref().map(bom_keys).unwrap_or_default();
+        let bom = audit_bom(&keys);
         let mut audit = match (return_book, imported) {
             (Some(book), imported) => {
                 book.audit(&library, &project, &pages, imported, &bom, number)?

@@ -189,6 +189,7 @@ fn audit(pages: &[Page], bom: &[Line]) -> Result<AuditResult, Box<dyn Error>> {
     let rows: Vec<BomRow<'_>> = bom
         .iter()
         .map(|l| BomRow {
+            sheet: None,
             row: l.row,
             sequence: l.sequence,
             parent_sequence: l.parent,
@@ -284,6 +285,41 @@ fn usage_short_of_bom_total_needs_review() -> TestResult {
         ]
     );
     assert_eq!(result.verdict, Verdict::NeedsReview);
+    Ok(())
+}
+
+/// 包材按 1/52 台分摊：单位与 BOM 相同的用量计入，漏分时按原单位报缺。
+#[test]
+fn measured_usage_is_reconciled_in_its_own_unit() -> TestResult {
+    let share = 1.0 / 52.0;
+    let mut bom = bom();
+    bom.push(Line {
+        qty: Some(Quantity::Measured {
+            value: share,
+            unit: "PC".into(),
+        }),
+        ..line(12, "6", None, "B-005", None)
+    });
+    let mut packed = pages(Some(4))?;
+    packed[1].materials.push(serde_json::from_value(material(
+        4,
+        "B-005",
+        json!({"kind": "measured", "value": share, "unit": "PC"}),
+        direct(),
+    ))?);
+    let result = audit(&packed, &bom)?;
+    assert!(result.findings.is_empty(), "{:#?}", result.findings);
+
+    let result = audit(&pages(Some(4))?, &bom)?;
+    assert_eq!(
+        summary(&result),
+        [(
+            "bom:12:allocation",
+            Severity::Review,
+            Some("0.019230769230769232PC"),
+            Some("0PC")
+        )]
+    );
     Ok(())
 }
 

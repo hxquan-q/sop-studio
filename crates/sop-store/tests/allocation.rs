@@ -146,7 +146,8 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
     Ok(())
 }
 
-/// 调试物料单与生产物料清单的行号会重复，按表名和行号分料，来源各自回到原表。
+/// 调试物料单与生产物料清单的行号和层级序号会重复，按表名和行号分料，来源各自回到原表；
+/// 复审对账也把调试物料单的行算进去，缺料记在带表名的编号上。
 #[test]
 fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
     let (_dir, mut store) = store()?;
@@ -219,7 +220,7 @@ fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
         "OP2",
         recipe(vec![
             material(None, 2, 2),
-            material(Some("调试物料单"), 2, 3),
+            material(Some("调试物料单"), 2, 2),
         ]),
     )?;
     let lines: Vec<_> = page
@@ -239,6 +240,24 @@ fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
             ("PART-1", "支架\\M3 螺母", "第2行"),
             ("TUNE-1", "调谐螺杆", "调试物料单第2行"),
         ]
+    );
+
+    let rev = store.generate(ID)?;
+    let review = store.review(ID)?;
+    let audit = review
+        .audits
+        .iter()
+        .find(|a| a.revision == rev.number)
+        .ok_or("没有复审")?;
+    let allocation: Vec<_> = audit
+        .findings
+        .iter()
+        .filter(|f| f.id.ends_with(":allocation"))
+        .map(|f| (f.id.as_str(), f.expected.as_deref(), f.actual.as_deref()))
+        .collect();
+    assert_eq!(
+        allocation,
+        [("bom:调试物料单:2:allocation", Some("3"), Some("2"))]
     );
     Ok(())
 }
