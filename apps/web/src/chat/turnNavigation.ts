@@ -3,8 +3,8 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { describeArtifact } from "./ArtifactCard";
 import type { Workspace } from "./labels";
-import type { Block, Part, Replay, TurnView } from "./replay";
-import { questionCanBeAnswered, waitingQuestionIds } from "./replay";
+import type { Block, Part, Replay, ToolCall, TurnView } from "./replay";
+import { matchesCadQuestion, questionCanBeAnswered, waitingQuestionIds } from "./replay";
 
 type Group = { kind: "agent"; key: string; blocks: Block[] } | Extract<Part, { kind: "steer" | "compacted" }>;
 
@@ -41,6 +41,7 @@ type DirectoryContext = {
   feedAvailable: boolean;
   stopping: boolean;
   unavailableQuestion?: (questionId: string) => boolean;
+  cadReplyPending?: (questionId: string) => boolean;
   turns?: readonly Turn[];
   cid?: string;
   conversationProject?: string;
@@ -80,6 +81,16 @@ export function questionDestination(state: Replay, questionId: string, recordedT
     }
   }
   return undefined;
+}
+
+export function blockedCadQuestionDestination(ctx: DirectoryContext, call: ToolCall): TranscriptDestination | undefined {
+  const target = call.cadQuestion;
+  if (call.tool !== "render" || call.outcome?.kind !== "blocked" || call.outcome.code !== "cadSelectionRequired"
+    || !target || !ctx.cid || call.conversationId !== ctx.cid || !ctx.conversationLoaded || !ctx.feedAvailable || ctx.stopping
+    || target.projectId !== ctx.activeProjectId || target.projectId !== ctx.conversationProject
+    || ctx.cadReplyPending?.(target.questionId)
+    || !matchesCadQuestion(ctx.state.asks[target.questionId], call, target)) return undefined;
+  return questionDestination(ctx.state, target.questionId, ctx.turns, ctx.unavailableQuestion);
 }
 
 export function readDirectory({ state, feedAvailable, stopping, cid, conversationProject, conversationLoaded, activeProjectId, ws, turns: recordedTurns, unavailableQuestion }: DirectoryContext) {

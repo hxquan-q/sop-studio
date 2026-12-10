@@ -1302,6 +1302,7 @@ async fn replay_keeps_order_but_never_exposes_legacy_trace_contents() -> TestRes
             pages: vec![],
             workbook: None,
             render_job_id: None,
+            cad_question: None,
         },
     )?;
     h.side.finish_turn(

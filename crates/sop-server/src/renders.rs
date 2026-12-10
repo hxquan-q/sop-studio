@@ -434,7 +434,11 @@ pub(crate) async fn queue(
                 &hidden,
             )? {
                 RenderCheck::Ready(proof) => proof,
-                RenderCheck::NeedsConfirmation { material_seq } => return Ok(Err(material_seq)),
+                RenderCheck::NeedsConfirmation(scope) => {
+                    let question =
+                        cad_choice::render_question_candidate(store, &cid, &turn_id, &scope);
+                    return Ok(Err((scope.material_seq, question)));
+                }
             };
             Some(AgentSelection {
                 cid,
@@ -468,7 +472,9 @@ pub(crate) async fn queue(
     })
     .await?;
     let (step, file, rects, work_dir, agent_selection) =
-        checked.map_err(ApiError::cad_selection_required)?;
+        checked.map_err(|(material_seq, question)| {
+            ApiError::cad_selection_required(material_seq, question)
+        })?;
     let draft = agent.as_ref().map(|agent| {
         let mut sources = vec![Source {
             kind: SourceKind::Cad,

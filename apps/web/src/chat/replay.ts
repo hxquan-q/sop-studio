@@ -1,6 +1,7 @@
 import type { Actor } from "../model/Actor";
 import type { AnswerChoice } from "../model/AnswerChoice";
 import type { AskOption } from "../model/AskOption";
+import type { CadRenderQuestion } from "../model/CadRenderQuestion";
 import type { CadSelectionQuestion } from "../model/CadSelectionQuestion";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { ChatMode } from "../model/ChatMode";
@@ -21,6 +22,7 @@ export type ToolCall = {
   conversationId: string;
   turnId?: string;
   renderJobId?: string;
+  cadQuestion?: CadRenderQuestion;
   tool: string;
   title: string;
   startedAt: string;
@@ -71,9 +73,16 @@ export type TurnView = {
 export type AgentView = { info: SubAgentInfo; blocks: Block[] };
 export type JobView = { id: string; conversationId: string; turnId?: string; title: string; done: number; total: number; state: JobState };
 export type AskView = {
-  prompt: string; options: AskOption[]; turnId?: string; answer?: AnswerChoice;
+  prompt: string; options: AskOption[]; conversationId: string; seq: number; turnId?: string; answer?: AnswerChoice;
   cadSelection?: CadSelectionQuestion; superseded?: boolean;
 };
+
+export function matchesCadQuestion(ask: AskView | undefined, call: ToolCall, target: CadRenderQuestion) {
+  const scope = ask?.cadSelection;
+  return call.turnId !== undefined && ask?.conversationId === call.conversationId && ask.turnId === call.turnId &&
+    scope?.projectId === target.projectId && scope.operationId === target.operationId &&
+    scope.pageId === target.pageId && scope.materialSeq === target.materialSeq;
+}
 
 /** 不属于哪一轮的事件，如应用重启后补记的错误。 */
 export type Item = { kind: "turn"; turn: TurnView } | { kind: "loose"; block: Block };
@@ -181,6 +190,13 @@ export function replay(events: readonly ChatEvent[]): Replay {
           if (turn && body.outcome.kind === "ok") turn.executionObserved = true;
           call.finishedAt = event.at;
           call.pages = body.pages;
+          const target = body.cadQuestion;
+          if (call.tool === "render" && body.outcome.kind === "blocked" && body.outcome.code === "cadSelectionRequired" && target) {
+            const ask = asks[target.questionId];
+            if (ask && ask.seq < event.seq && !ask.answer && !ask.superseded && matchesCadQuestion(ask, call, target)) {
+              call.cadQuestion = target;
+            }
+          }
           // 旧服务没有结构化出图回执；不读取 output 来猜作业身份。
           if (call.tool === "render" && body.outcome.kind === "ok" && "renderJobId" in body &&
               typeof body.renderJobId === "string" && /^render-[a-zA-Z0-9_-]{1,100}$/.test(body.renderJobId)) {
@@ -215,7 +231,8 @@ export function replay(events: readonly ChatEvent[]): Replay {
         break;
       case "ask": {
         const cad = event.actor.kind === "studio" ? body.cadSelection : undefined;
-        const ask: AskView = { prompt: body.prompt, options: body.options, turnId: event.turnId, cadSelection: cad };
+        const ask: AskView = { prompt: body.prompt, options: body.options, conversationId: event.conversationId, seq: event.seq,
+          turnId: event.turnId, cadSelection: cad };
         if (cad) {
           // 更换了 STEP 或 BOM 依据，仍是这页同一项物料的后续提问。
           const scope = JSON.stringify([cad.projectId, cad.operationId, cad.pageId, cad.materialSeq]);

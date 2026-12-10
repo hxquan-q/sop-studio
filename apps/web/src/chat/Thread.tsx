@@ -34,13 +34,13 @@ import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePrevie
 import { measuredProgress, renderEvidence, renderJobEvidence, type ToolPhase } from "./executionStatus";
 import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
-import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type TurnView } from "./replay";
+import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { PanelPreview, panelArtifacts } from "./PanelPreview";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
 import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
-import { blockAnchorId, turnGroups, userMessageId } from "./turnNavigation";
+import { blockAnchorId, blockedCadQuestionDestination, turnGroups, userMessageId, type TranscriptDestination } from "./turnNavigation";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -66,6 +66,9 @@ export type ThreadContext = {
   unavailableQuestion?: (questionId: string) => boolean;
   hasCadConflict?: (questionId: string) => boolean;
   onCadConflict?: (questionId: string) => void;
+  onLocateQuestion?: (target: TranscriptDestination, projectId?: string) => void;
+  cadReplyPending?: (questionId: string) => boolean;
+  onCadReplyPending?: (questionId: string, pending: boolean) => void;
 };
 
 export function Thread({ ctx }: { ctx: ThreadContext }) {
@@ -184,6 +187,14 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
   );
 }
 
+function locateCadQuestion(ctx: ThreadContext, call: ToolCall) {
+  if (!ctx.onLocateQuestion || !blockedCadQuestionDestination(ctx, call)) return undefined;
+  return () => {
+    const destination = blockedCadQuestionDestination(ctx, call);
+    if (destination) ctx.onLocateQuestion?.(destination, call.cadQuestion?.projectId);
+  };
+}
+
 function isProcess(block: Block) {
   return block.kind === "thought" || block.kind === "permissionDenied" || block.kind === "tools" || block.kind === "job" || block.kind === "agents";
 }
@@ -204,7 +215,8 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
     const last = isTail && blocks.at(-1) === block;
     const anchor = blockAnchorId(turn.id, block.key);
     if (block.kind === "ask") return <BlockView key={block.key} block={block} ctx={ctx} live={live} last={last} turn={turn} />;
-    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} phase={phase} jobs={ctx.state.jobs} connected={ctx.feedAvailable} anchor={anchor} />;
+    if (block.kind === "tools") return <ToolTrace key={block.key} calls={block.calls} phase={phase} jobs={ctx.state.jobs} connected={ctx.feedAvailable}
+      anchor={anchor} questionAction={(call) => locateCadQuestion(ctx, call)} />;
     return (
       <div key={block.key} id={anchor} tabIndex={-1} className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
         <BlockView block={block} ctx={ctx} live={live} last={last} turn={turn} />
@@ -275,7 +287,8 @@ function BlockView({ block, ctx, live, last, turn, toolPhase }: {
     case "reply":
       return <Markdown streaming={live && last}>{block.text}</Markdown>;
     case "tools":
-      return <ToolTrace calls={block.calls} phase={toolPhase ?? (live ? "live" : "settled")} jobs={ctx.state.jobs} connected={ctx.feedAvailable} />;
+      return <ToolTrace calls={block.calls} phase={toolPhase ?? (live ? "live" : "settled")} jobs={ctx.state.jobs}
+        connected={ctx.feedAvailable} questionAction={(call) => locateCadQuestion(ctx, call)} />;
     case "agents":
       return <Agents ids={block.ids} ctx={ctx} />;
     case "job":
@@ -432,6 +445,14 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   const replyKey = cid && ask?.turnId && questionCanBeAnswered(ctx.state, questionId, ctx.turns)
     ? JSON.stringify([cid, ask.turnId, questionId]) : undefined;
   const { phase, request } = useControlRequest(replyKey);
+  const pending = controlPending(phase);
+  const typed = Boolean(ask?.cadSelection);
+  const trackReply = ctx.onCadReplyPending;
+  useLayoutEffect(() => {
+    if (!typed || !pending) return;
+    trackReply?.(questionId, true);
+    return () => trackReply?.(questionId, false);
+  }, [trackReply, typed, pending, questionId]);
   useLayoutEffect(() => {
     if (cadRejected && keepFocus.current) {
       keepFocus.current = false;
@@ -450,7 +471,6 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
   const rejected = (cadRejected || ctx.hasCadConflict?.(questionId)) && localCad && !done;
   const waiting = Boolean(replyKey) && ctx.conversationLoaded !== false && ctx.feedAvailable && !ctx.stopping
     && (!cad || (localCad && !rejected));
-  const pending = controlPending(phase);
   const chosen = answer?.kind === "choice" ? answer.index : !done && (!cad || waiting) ? picked : undefined;
 
   const reply = (choice: AnswerChoice) => {

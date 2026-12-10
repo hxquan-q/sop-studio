@@ -3,6 +3,7 @@ import { useId } from "react";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
 } from "@/components/ui/trace";
+import { Button } from "@/components/ui/button";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { cn } from "@/lib/utils";
 import { renderEvidence, toolState, type ToolPhase, type ToolState } from "./executionStatus";
@@ -35,8 +36,9 @@ const TOOL_ICONS: Record<string, LucideIcon> = {
   render_status: FileImage, view_image: FileImage, tasks: ListChecks, start_task: ListChecks, submit_task: ListChecks,
 };
 
-export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
+export function ToolTrace({ calls, phase, jobs, connected, anchor, questionAction }: {
   calls: ToolCall[]; phase: ToolPhase; jobs?: Record<string, JobView>; connected: boolean; anchor?: string;
+  questionAction?: (call: ToolCall) => (() => void) | undefined;
 }) {
   if (!calls.length) return null;
   const rows = calls.map((call) => {
@@ -55,14 +57,14 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor }: {
           <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
       </div>}
       {rows.map((row, index) => <Tool key={`${row.call.callId}:${index}`} {...row}
-        id={anchor ? toolAnchorId(anchor, index) : undefined} />)}
+        id={anchor ? toolAnchorId(anchor, index) : undefined} onLocate={questionAction?.(row.call)} />)}
     </Trace>
   );
 }
 
-function Tool({ call, state, render, hint, label, id }: {
+function Tool({ call, state, render, hint, label, id, onLocate }: {
   call: ToolCall; state: ToolState; render: ReturnType<typeof renderEvidence>;
-  hint: ReturnType<typeof blockHint>; label: string; id?: string;
+  hint: ReturnType<typeof blockHint>; label: string; id?: string; onLocate?: () => void;
 }) {
   const { tone, icon: StatusIcon } = STATES[state];
   const Icon = hint?.icon ?? (render?.kind === "pending" || render?.kind === "missing" ? Clock3
@@ -97,9 +99,12 @@ function Tool({ call, state, render, hint, label, id }: {
           </span>
         </TraceLine>
       </TraceCollapsibleTrigger>
-      {nextStep && <p id={nextStepId} className={cn("mx-2.5 mb-1.5 ml-[2.125rem] min-w-0 rounded-sm border-l-2 px-2 py-1 text-xs wrap-anywhere",
+      {nextStep && <div className={cn("mx-2.5 mb-1.5 ml-[2.125rem] flex min-w-0 flex-wrap items-center justify-between gap-1.5 rounded-sm border-l-2 px-2 py-1 text-xs",
         important ? "border-destructive/45 bg-destructive-soft/40 text-destructive"
-          : "border-warning/45 bg-warning-soft/40 text-foreground")}>{nextStep}</p>}
+          : "border-warning/45 bg-warning-soft/40 text-foreground")}>
+        <p id={nextStepId} className="min-w-0 wrap-anywhere">{nextStep}</p>
+        {onLocate && <Button type="button" size="xs" variant="outline" onClick={onLocate}>定位选件提问</Button>}
+      </div>}
       <TraceCollapsibleContent className="mx-2.5! ml-[2.125rem]! mt-0! pb-1">
         {state === "unknown" && <p className="mb-1 text-xs wrap-anywhere">这一轮已结束，没有收到此调用的结果。</p>}
         {render?.kind === "failed" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}

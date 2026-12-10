@@ -3,6 +3,7 @@ import type { ActivityStage } from "./ActivityStage";
 import type { Actor } from "./Actor";
 import type { AnswerChoice } from "./AnswerChoice";
 import type { AskOption } from "./AskOption";
+import type { CadRenderQuestion } from "./CadRenderQuestion";
 import type { CadSelectionQuestion } from "./CadSelectionQuestion";
 import type { ChatMode } from "./ChatMode";
 import type { JobState } from "./JobState";
@@ -36,7 +37,11 @@ output: string,
 /**
  * 这次调用写过的页面。
  */
-pages: Array<string>, workbook?: WorkbookArtifact, renderJobId?: string, } | { "kind": "job", jobId: string, title: string, done: number, total: number, state: JobState, } | { "kind": "task", task: LedgerTask, } | { "kind": "plan", taskIds: Array<string>, } | { "kind": "planApproved" } | { "kind": "ask", questionId: string, prompt: string, 
+pages: Array<string>, workbook?: WorkbookArtifact, renderJobId?: string, 
+/**
+ * 仅此出图拒绝发生前，确已存在且仍可回答的同轮 Studio 选件题。
+ */
+cadQuestion?: CadRenderQuestion, } | { "kind": "job", jobId: string, title: string, done: number, total: number, state: JobState, } | { "kind": "task", task: LedgerTask, } | { "kind": "plan", taskIds: Array<string>, } | { "kind": "planApproved" } | { "kind": "ask", questionId: string, prompt: string, 
 /**
  * 界面另给“其他”和“先跳过”。
  */

@@ -5,8 +5,8 @@ use sop_ingest::BomLine;
 
 use super::{archived_material, ingest, ranked_candidates};
 use sop_model::{
-    Actor, AnswerChoice, AskOption, CadSelectionQuestion, ChatEvent, EventBody, MaterialLine, Page,
-    Quantity, TurnOutcome,
+    Actor, AnswerChoice, AskOption, CadRenderQuestion, CadSelectionQuestion, ChatEvent, EventBody,
+    MaterialLine, Page, Quantity, TurnOutcome,
 };
 use sop_store::{IngestRecord, Result, Store, StoreError};
 
@@ -228,6 +228,50 @@ pub(crate) fn pending_question(
     Ok(scope.clone())
 }
 
+pub(crate) fn render_question_candidate(
+    store: &Store,
+    cid: &str,
+    turn_id: &str,
+    expected: &CadSelectionQuestion,
+) -> Option<CadRenderQuestion> {
+    let events = store.events(cid, 0).ok()?;
+    let (qid, scope, asked_at) = latest_question(&events, expected)?;
+    if scope != expected
+        || !events
+            .iter()
+            .any(|event| event.seq == asked_at && event.turn_id.as_deref() == Some(turn_id))
+    {
+        return None;
+    }
+    Some(CadRenderQuestion {
+        question_id: qid.to_owned(),
+        project_id: scope.project_id.clone(),
+        operation_id: scope.operation_id.clone(),
+        page_id: scope.page_id.clone(),
+        material_seq: scope.material_seq,
+    })
+}
+
+pub(crate) fn render_question_available(
+    store: &Store,
+    cid: &str,
+    turn_id: &str,
+    target: &CadRenderQuestion,
+) -> bool {
+    if !store
+        .turns(cid)
+        .is_ok_and(|turns| turns.last().is_some_and(|turn| turn.id == turn_id))
+    {
+        return false;
+    }
+    pending_question(store, cid, &target.question_id).is_ok_and(|scope| {
+        scope.project_id == target.project_id
+            && scope.operation_id == target.operation_id
+            && scope.page_id == target.page_id
+            && scope.material_seq == target.material_seq
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ConfirmedOccurrence {
@@ -300,7 +344,7 @@ impl RenderSelectionProof {
 /// 只专门分类可由现有结构化问答解决的单焦点阻塞。
 pub(crate) enum RenderCheck {
     Ready(RenderSelectionProof),
-    NeedsConfirmation { material_seq: u32 },
+    NeedsConfirmation(CadSelectionQuestion),
 }
 
 pub(crate) fn check_render(
@@ -408,9 +452,7 @@ pub(crate) fn check_render(
             .and_then(|events| recorded_choice(events, &row.scope))
             .filter(|choice| choice.occurrence.as_str() == selected[0].as_str());
         if choice.is_none() {
-            return Ok(RenderCheck::NeedsConfirmation {
-                material_seq: row.scope.material_seq,
-            });
+            return Ok(RenderCheck::NeedsConfirmation(row.scope.clone()));
         }
         row.confirmed = choice;
     }
