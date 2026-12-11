@@ -148,6 +148,71 @@ fn ingested_bom_is_reconciled_when_a_revision_is_audited() -> TestResult {
     Ok(())
 }
 
+/// 分料超过整机用量时，拒绝原因写出已分到哪些工序，Agent 能据此改成引用前道组件。
+#[test]
+fn over_allocation_names_the_operations_holding_the_quantity() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let project: Project = serde_json::from_value(json!({
+        "id": ID, "name": "示例产品", "model": "M-1", "revision": "V1.00",
+        "route": [
+            {"id": "OP1", "code": "OP1", "name": "预制支架", "kind": "prefabrication",
+             "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}},
+            {"id": "OP2", "code": "OP2", "name": "装配支架", "kind": "assembly",
+             "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}}
+        ],
+        "book": [], "views": [], "datums": [], "substitutions": []
+    }))?;
+    store.create_project(
+        ProductDraft {
+            project,
+            bom: vec![bom_line(2, "PART-1", 2)],
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: Vec::new(),
+        },
+        &[],
+        None,
+        None,
+    )?;
+    let recipe = |count| RecipeUpdate {
+        by: "工程师".into(),
+        base_version: None,
+        basis: "按工艺要求裁定".into(),
+        kind: OperationKind::Assembly,
+        hsf: false,
+        esd: false,
+        no_new_material: false,
+        steps: vec!["装入支架".into()],
+        materials: vec![RecipeMaterial::Bom {
+            bom_row: 2,
+            sheet: None,
+            name: None,
+            quantity: Quantity::Count { value: count },
+            basis: Source {
+                kind: SourceKind::Engineer,
+                reference: "工艺卡".into(),
+                note: None,
+            },
+        }],
+        parameters: Vec::new(),
+    };
+    store.save_recipe(ID, "OP1", recipe(2))?;
+    let Err(err) = store.save_recipe(ID, "OP2", recipe(1)) else {
+        return Err("超过整机用量的分料不应保存".into());
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("整机用量 2：已分给 OP1 2，本页要分 1") && message.contains("restated"),
+        "{message}"
+    );
+    Ok(())
+}
+
 /// 调试物料单与生产物料清单的行号和层级序号会重复，按表名和行号分料，来源各自回到原表；
 /// 复审对账也把调试物料单的行算进去，缺料记在带表名的编号上。
 #[test]

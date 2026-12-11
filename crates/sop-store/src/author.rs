@@ -302,20 +302,34 @@ pub(crate) fn build_materials(
                             bom.part_no
                         ))
                     })?;
-                    let already = other_pages
+                    let held: Vec<(&str, f64)> = other_pages
                         .iter()
                         .filter(|other| other.id != page_id)
-                        .flat_map(|other| &other.materials)
-                        .filter(|m| {
-                            m.part_no == bom.part_no
-                                && m.sources.contains(&bom.source)
-                                && !matches!(m.role, MaterialRole::Restated { .. })
+                        .flat_map(|other| {
+                            other
+                                .materials
+                                .iter()
+                                .filter(|m| {
+                                    m.part_no == bom.part_no
+                                        && m.sources.contains(&bom.source)
+                                        && !matches!(m.role, MaterialRole::Restated { .. })
+                                })
+                                .filter_map(|line| numeric(&line.qty_page))
+                                .map(|q| (other.operation_id.as_str(), q))
                         })
-                        .filter_map(|line| numeric(&line.qty_page))
-                        .sum::<f64>();
+                        .collect();
+                    let already: f64 = held.iter().map(|(_, q)| q).sum();
                     if already + qty - whole > f64::EPSILON * (already + qty).max(1.0) {
+                        let held = if held.is_empty() {
+                            "其他工序未分".to_owned()
+                        } else {
+                            let ops: Vec<String> =
+                                held.iter().map(|(op, q)| format!("{op} {q}")).collect();
+                            format!("已分给 {}", ops.join("、"))
+                        };
                         return Err(StoreError::Invalid(format!(
-                            "物料 {} 的累计分料超过 BOM 整机用量",
+                            "物料 {} 的累计分料超过 BOM 整机用量 {whole}：{held}，本页要分 {qty}。\
+                             本工序装的是前道工序做好的组件时，用 restated 引用那道工序，不再分 BOM 用量",
                             bom.part_no
                         )));
                     }
