@@ -40,6 +40,8 @@ const DEFAULT_PITCH: f64 = 0.78;
 const FILL_LOCAL: f64 = 0.76;
 /// 放大细节白模填充比例：单个零件/组件/预制件放大特写。
 const FILL_DETAIL: f64 = 0.84;
+/// 带参照件的局部图只取焦点件周围一块：至少外扩焦点件与参照件整体对角线的这个比例。
+const LOCAL_MARGIN: f64 = 0.08;
 
 /// 96 dpi 下一个像素对应的 EMU；出图按两倍分辨率。
 const EMU_PER_PIXEL: f64 = 9525.0;
@@ -440,6 +442,8 @@ impl Renderer {
         changes.colored.sort();
         changes.colored.dedup();
 
+        // 爆炸前的焦点件位置，局部图取景时要连同装入位置一起看到。
+        let seats = focus.iter().map(|part| part.bounds).reduce(Bounds::union);
         // 着色之后再移开焦点件；取景、拾取和标注都按移开后的位置。
         let explode = request
             .explode
@@ -464,22 +468,23 @@ impl Renderer {
         let aspect = f64::from(size[0]) / f64::from(size[1]);
         let fill = if is_detail { FILL_DETAIL } else { FILL_LOCAL };
         let isolated_bounds = if isolate {
-            let framing_parts: Vec<Bounds> = if is_detail {
+            let focused = focus
+                .iter()
+                .map(|part| part.bounds)
+                .reduce(Bounds::union)
+                .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?;
+            if is_detail {
                 // 细节放大图只按焦点件包围盒取景，直接拉近放大到安装局部/预制件。
-                focus.iter().map(|part| part.bounds).collect()
+                Some(focused)
             } else {
-                focus
+                // 参照件（常是整块腔体）只用来交代位置，取景只取焦点件及其装入位置周围一块。
+                let around = seats.map_or(focused, |seat| seat.union(focused));
+                let whole = context
                     .iter()
-                    .chain(context)
                     .map(|part| part.bounds)
-                    .collect()
-            };
-            Some(
-                framing_parts
-                    .into_iter()
-                    .reduce(Bounds::union)
-                    .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?,
-            )
+                    .fold(around, Bounds::union);
+                Some(around.neighborhood(whole, LOCAL_MARGIN))
+            }
         } else {
             None
         };

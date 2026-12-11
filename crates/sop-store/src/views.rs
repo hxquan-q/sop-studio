@@ -187,15 +187,37 @@ impl Store {
             image: image.clone(),
             rect,
         };
+        // 同一图位的整图（`Panel_{页}_{图位}`）和分格（其后接 `_{格}of{格数}`）互相覆盖时，新图撤下旧图。
+        let slot_id = view_id
+            .strip_prefix(&format!("{PANEL_PREFIX}{page_id}_"))
+            .and_then(|place| place.split('_').next())
+            .map(|slot| format!("{PANEL_PREFIX}{page_id}_{slot}"));
+        let same_slot = |panel_id: &str| {
+            slot_id.as_deref().is_some_and(|slot| {
+                panel_id
+                    .strip_prefix(slot)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+            })
+        };
+        let covered: Vec<String> = page
+            .panels
+            .iter()
+            .filter(|entry| {
+                entry.id != view_id && same_slot(&entry.id) && overlaps(entry.rect, rect)
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        let replaced =
+            |panel_id: &str| panel_id == view_id || covered.iter().any(|c| c == panel_id);
         let mut shape_ids: BTreeSet<_> = page
             .panels
             .iter()
-            .filter(|entry| entry.id != view_id)
+            .filter(|entry| !replaced(&entry.id))
             .map(|entry| entry.id.as_str())
             .chain(
                 page.callouts
                     .iter()
-                    .filter(|entry| entry.panel_id != view_id)
+                    .filter(|entry| !replaced(&entry.panel_id))
                     .map(|entry| entry.id.as_str()),
             )
             .collect();
@@ -222,7 +244,31 @@ impl Store {
         if existing_view != Some(&view)
             || existing_panel != Some(&panel)
             || !existing_callouts.eq(callouts.iter())
+            || !covered.is_empty()
         {
+            for other in &covered {
+                let change = PanelChange {
+                    before: PanelSnapshot::read(&project, &page, other),
+                    after: PanelSnapshot {
+                        panel: None,
+                        view: None,
+                        callouts: Vec::new(),
+                    },
+                };
+                change.after.clone().apply(&mut project, &mut page, other);
+                if let (Some(draft), Some(cid)) = (draft, &conversation) {
+                    record_panel_draft(
+                        &tx,
+                        id,
+                        page_id,
+                        other,
+                        cid,
+                        draft,
+                        current.version,
+                        &change,
+                    )?;
+                }
+            }
             let before = PanelSnapshot::read(&project, &page, &view_id);
             let after = PanelSnapshot {
                 panel: Some(panel),
@@ -371,6 +417,11 @@ impl Store {
             Err(e) => Err(io_at(&path)(e.error)),
         }
     }
+}
+
+/// 两个矩形有面积重叠；只是边挨着不算。
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.cx && b.x < a.x + a.cx && a.y < b.y + b.cy && b.y < a.y + a.cy
 }
 
 /// 图位草稿：页上记一条待确认的改动（前后是图片路径），另存挂图前后的整组图位内容供撤回。

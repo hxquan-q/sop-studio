@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sop_ingest::{SolidCraftStep, file_sha256};
 use sop_model::{
-    Actor, Explode, Finding, JobState, RENDER_RESTART_UNCONFIRMED, RenderStyle, SectionPlane, Side,
-    Source, SourceKind, ViewDirection, ViewPurpose,
+    Actor, Explode, Finding, JobState, RENDER_RESTART_UNCONFIRMED, Rect, RenderStyle, SectionPlane,
+    Side, Source, SourceKind, ViewDirection, ViewPurpose,
 };
 use sop_render::{FocusTarget, RenderError, Renderer, ViewRequest, canonical_occurrence_path};
 use sop_store::{RenderDraft, RenderedPanel, Store, StoreError};
@@ -44,6 +44,9 @@ pub struct ViewOrder {
     pub hidden: Option<Vec<String>>,
     /// 版式图位序号，从 0 起。双面出图时背面放在下一个图位。
     pub slot: usize,
+    /// 把图位分成几格，这张图只占其中一格；不填时占满整个图位。新图替换它覆盖到的旧图。
+    /// 不能与双面出图同用。
+    pub cell: Option<PanelCell>,
     /// 这张图要让操作员看清什么，记入视图配方。
     pub intent: String,
     pub side: Side,
@@ -55,6 +58,51 @@ pub struct ViewOrder {
     /// 取景距离和缩放仍自动决定，roll 为 0。`side` 只能为正面，不能与固定机位 `direction` 或剖视图 `section` 同用。
     /// 实际相机记在视图配方里，按配方可重出。
     pub view_direction: Option<[f64; 3]>,
+}
+
+/// 图位里的一格：两格左右并排；三格、四格按两列排，三格时第三格占满下一行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PanelCell {
+    /// 第几格，从 0 起，先左后右、先上后下。
+    pub index: u32,
+    /// 这个图位一共分几格，2 到 4。
+    pub count: u32,
+}
+
+/// 相邻两格之间留的空隙，1 毫米。
+const CELL_GAP: i32 = 36_000;
+
+impl PanelCell {
+    fn check(self) -> Result<(), String> {
+        if !(2..=4).contains(&self.count) || self.index >= self.count {
+            return Err(format!(
+                "图位分格须为 2 到 4 格，格号从 0 起且小于格数，收到第 {} 格共 {} 格",
+                self.index, self.count
+            ));
+        }
+        Ok(())
+    }
+
+    /// 这一格在图位里占的矩形。
+    fn area(self, slot: Rect) -> Rect {
+        let rows = self.count.div_ceil(2) as i32;
+        let (row, column) = ((self.index / 2) as i32, (self.index % 2) as i32);
+        let width = (slot.cx - CELL_GAP) / 2;
+        let height = (slot.cy - CELL_GAP * (rows - 1)) / rows;
+        let alone = self.count == 3 && self.index == 2;
+        Rect {
+            x: if alone {
+                slot.x
+            } else {
+                slot.x + column * (width + CELL_GAP)
+            },
+            y: slot.y + row * (height + CELL_GAP),
+            cx: if alone { slot.cx } else { width },
+            cy: height,
+        }
+    }
 }
 
 /// 一次出图作业。
@@ -371,6 +419,14 @@ pub(crate) async fn order(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
+/// 图在页上的位置编号：整个图位是 `0`，分格时如 `0_1of2`。面板和标注编号都带上它。
+pub(crate) fn place(slot: usize, cell: Option<PanelCell>) -> String {
+    match cell {
+        Some(cell) => format!("{slot}_{}of{}", cell.index, cell.count),
+        None => slot.to_string(),
+    }
+}
+
 /// 检查委托并排队出图。Agent 的出图须核对当前工序选件，挂图时记成草稿，完成后通知本轮。
 pub(crate) async fn queue(
     state: &AppState,
@@ -383,6 +439,14 @@ pub(crate) async fn queue(
         .solidcraft
         .clone()
         .ok_or_else(|| ApiError::bad_request("本机没有配置 SolidCraft，无法出图"))?;
+    if let Some(cell) = order.cell {
+        cell.check().map_err(ApiError::bad_request)?;
+        if order.side == Side::Both {
+            return Err(ApiError::bad_request(
+                "图位分格不能与双面出图同用，请分两格各出一面",
+            ));
+        }
+    }
     let sides = match order.side {
         Side::Both => vec![(Side::Front, order.slot), (Side::Back, order.slot + 1)],
         side => vec![(side, order.slot)],
@@ -465,7 +529,8 @@ pub(crate) async fn queue(
                         layout.map.panel_slots.len()
                     ))
                 })?;
-                Ok(grid.area(range)?)
+                let area = grid.area(range)?;
+                Ok(order.cell.map_or(area, |cell| cell.area(area)))
             })
             .collect::<sop_store::Result<Vec<_>>>()?;
         Ok(Ok((step, file, rects, work_dir(store), agent_selection)))
@@ -506,8 +571,11 @@ pub(crate) async fn queue(
         .into_iter()
         .zip(rects)
         .map(|((side, slot), rect)| ViewRequest {
-            view_id: format!("{PANEL_PREFIX}{page_id}_{slot}"),
-            callout_prefix: format!("{CALLOUT_PREFIX}{page_id}_{slot}_{step_tag}_"),
+            view_id: format!("{PANEL_PREFIX}{page_id}_{}", place(slot, order.cell)),
+            callout_prefix: format!(
+                "{CALLOUT_PREFIX}{page_id}_{}_{step_tag}_",
+                place(slot, order.cell)
+            ),
             purpose: order.purpose,
             style: order.style,
             direction: order.direction,
@@ -873,6 +941,59 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn panel_cells_tile_the_slot() {
+        let slot = Rect {
+            x: 100,
+            y: 200,
+            cx: 1_000_000 + CELL_GAP,
+            cy: 600_000 + CELL_GAP,
+        };
+        let cell = |index, count| PanelCell { index, count }.area(slot);
+        let half = 500_000;
+        let right = 100 + half + CELL_GAP;
+        assert_eq!(
+            cell(1, 2),
+            Rect {
+                x: right,
+                y: 200,
+                cx: half,
+                cy: slot.cy
+            }
+        );
+        assert_eq!(
+            cell(1, 3),
+            Rect {
+                x: right,
+                y: 200,
+                cx: half,
+                cy: 300_000
+            }
+        );
+        let below = 200 + 300_000 + CELL_GAP;
+        assert_eq!(
+            cell(2, 3),
+            Rect {
+                x: 100,
+                y: below,
+                cx: slot.cx,
+                cy: 300_000
+            }
+        );
+        assert_eq!(
+            cell(3, 4),
+            Rect {
+                x: right,
+                y: below,
+                cx: half,
+                cy: 300_000
+            }
+        );
+        assert!(PanelCell { index: 2, count: 2 }.check().is_err());
+        assert!(PanelCell { index: 0, count: 5 }.check().is_err());
+        assert_eq!(place(0, Some(PanelCell { index: 1, count: 3 })), "0_1of3");
+    }
 
     fn jobs(entries: &[(&str, &str, Option<&str>, RenderJobState)]) -> Jobs {
         let jobs = Jobs::default();

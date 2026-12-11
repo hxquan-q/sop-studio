@@ -27,8 +27,9 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
     const op = ws.project.route.find((o) => page && o.id === page.operationId);
     const panel = page?.panels.find((p) => p.id === id && p.image === write.after);
     const prefix = `Panel_${write.pageId}_`;
-    const slot = id.startsWith(prefix) ? id.slice(prefix.length) : "";
-    const position = /^(0|[1-9]\d{0,5})$/.test(slot) ? `图位 ${Number(slot) + 1}` : id;
+    const place = /^(0|[1-9]\d{0,5})(?:_(\d)of(\d))?$/.exec(id.startsWith(prefix) ? id.slice(prefix.length) : "");
+    const cell = place?.[2] === undefined ? "" : ` · 第 ${Number(place[2]) + 1}/${place[3]} 格`;
+    const position = place ? `图位 ${Number(place[1]) + 1}${cell}` : id;
     title = `工序配图 · ${position}`;
     if (write.state.kind === "reverted") detail = "这次配图已撤回";
     else if (page && op && panel) {

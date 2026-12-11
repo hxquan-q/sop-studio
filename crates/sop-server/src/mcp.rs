@@ -39,7 +39,7 @@ use sop_writer::template::PANEL_PREFIX;
 
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
-use crate::renders::{self, AgentView, ViewOrder};
+use crate::renders::{self, AgentView, PanelCell, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
 pub(crate) mod cad_choice;
@@ -406,6 +406,7 @@ fn input_schema(name: &str) -> Value {
                 "pageId": text("页编号"),
                 "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq，按候选实例翻页；不能与 slot 同填"},
                 "slot": {"type": "integer", "minimum": 0, "description": "本页图位序号，按已保存的 CAD 实例选择翻页；不能与 materialSeq 同填"},
+                "cell": cell_schema("读图位里这一格的 CAD 实例选择；须同时填 slot"),
                 "offset": offset,
             }),
             &["pageId"],
@@ -492,6 +493,7 @@ fn input_schema(name: &str) -> Value {
                     "context": ids("一起显示、帮助定位的实例路径"),
                     "hidden": ids("出图时隐藏的实例路径"),
                     "slot": {"type": "integer", "minimum": 0},
+                    "cell": cell_schema("可选：把图位分成 2 到 4 格，这张图只占其中一格，用于一页放几张局部图；不能与 side=both 同用。新图替换它覆盖到的旧图"),
                     "intent": text("这张图要让操作员看清什么"),
                     "side": {"type": "string", "enum": ["front", "back", "both"]},
                     "explode": object(json!({
@@ -965,12 +967,26 @@ struct PageArgs {
     offset: usize,
 }
 
+fn cell_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": format!("{description}。两格左右并排；三格、四格按两列排，三格时第三格占满下一行"),
+        "properties": {
+            "index": {"type": "integer", "minimum": 0, "description": "第几格，从 0 起，先左后右、先上后下"},
+            "count": {"type": "integer", "minimum": 2, "maximum": 4, "description": "这个图位一共分几格"},
+        },
+        "required": ["index", "count"],
+        "additionalProperties": false,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RenderTargetsArgs {
     page_id: String,
     material_seq: Option<u32>,
     slot: Option<usize>,
+    cell: Option<PanelCell>,
     #[serde(default)]
     offset: usize,
 }
@@ -1888,11 +1904,11 @@ fn saved_slot_cad(
     store: &Store,
     pid: &str,
     page: &Page,
-    slot: usize,
+    place: &str,
     record: Option<&IngestRecord>,
     offset: usize,
 ) -> sop_store::Result<Value> {
-    let panel_id = format!("{PANEL_PREFIX}{}_{slot}", page.id);
+    let panel_id = format!("{PANEL_PREFIX}{}_{place}", page.id);
     let Some(panel) = page.panels.iter().find(|p| p.id == panel_id) else {
         return Ok(Value::Null);
     };
@@ -2344,17 +2360,40 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .iter()
                 .find(|l| l.id == page.layout_id)
                 .map_or(&[][..], |l| l.map.panel_slots.as_slice());
-            let describe = |(n, range): (usize, &String)| {
-                let id = format!("{PANEL_PREFIX}{}_{n}", page.id);
+            let shown = |id: &str| {
                 let image = page.panels.iter().find(|p| p.id == id).map(|p| &p.image);
                 // 之后又出过图时，旧草稿挂的图已不在位上。
                 let draft = drafts.iter().any(|w| {
                     matches!(&w.target, FieldRef::Panel { id: p } if *p == id)
                         && image == Some(&w.after)
                 });
-                json!({"slot": n, "range": range, "image": image, "draft": draft})
+                (image, draft)
+            };
+            let describe = |(n, range): (usize, &String)| {
+                let whole = format!("{PANEL_PREFIX}{}_{n}", page.id);
+                let (image, draft) = shown(&whole);
+                let cells: Vec<Value> = page
+                    .panels
+                    .iter()
+                    .filter_map(|panel| {
+                        let (index, count) = panel
+                            .id
+                            .strip_prefix(&format!("{whole}_"))?
+                            .split_once("of")?;
+                        let cell = PanelCell {
+                            index: index.parse().ok()?,
+                            count: count.parse().ok()?,
+                        };
+                        let (image, draft) = shown(&panel.id);
+                        Some(json!({"cell": cell, "image": image, "draft": draft}))
+                    })
+                    .collect();
+                json!({"slot": n, "range": range, "image": image, "draft": draft, "cells": cells})
             };
             let record = ingest(store, pid)?;
+            if a.cell.is_some() && a.slot.is_none() {
+                return Err(StoreError::Invalid("读某一格要同时填 slot".into()));
+            }
             if let Some(slot) = a.slot {
                 let range = ranges.get(slot).ok_or_else(|| {
                     StoreError::NotFound(format!("工序页 {} 的图位 {slot}", page.id))
@@ -2365,7 +2404,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "version": current.version,
                     "stepAvailable": step_available,
                     "slot": describe((slot, range)),
-                    "cad": saved_slot_cad(store, pid, page, slot, record.as_ref().filter(|_| step_available), a.offset)?,
+                    "cad": saved_slot_cad(store, pid, page, &renders::place(slot, a.cell), record.as_ref().filter(|_| step_available), a.offset)?,
                 })));
             }
             let slots: Vec<Value> = ranges.iter().enumerate().map(describe).collect();

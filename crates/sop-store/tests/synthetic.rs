@@ -18,7 +18,7 @@ use sop_model::{
     Actor, AnswerChoice, AskOption, ChatMode, CommentBody, CommentState, CommentTarget,
     CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, Finding, FlowStep, HeaderField,
     HeaderFlag, MaterialAttr, ModelRef, NewComment, OperationKind, Page, Project, ProposalState,
-    Quantity, Severity, SignGate, SignRole, Source, SourceKind, TaskState, TextSection,
+    Quantity, Rect, Severity, SignGate, SignRole, Source, SourceKind, TaskState, TextSection,
     TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
@@ -766,6 +766,75 @@ fn opaque_legacy_image_changes_need_review_even_when_sheet_parts_are_identical()
     assert_eq!(store.revision_bytes(ID, r3.number)?.1, changed);
     assert_eq!(store.review(ID)?.signatures, [signature]);
     assert_eq!(fs::read(source)?, original_image, "不能覆盖原有图片来源");
+    Ok(())
+}
+
+fn attach_blank(store: &mut Store, view_id: &str, rect: Rect) -> Result<Page, Box<dyn Error>> {
+    let view: View = serde_json::from_value(json!({
+        "id": view_id, "purpose": "localAssembly",
+        "source": { "kind": "cad", "recipe": {
+            "selectors": [], "camera": {
+                "eye": [1.0, 1.0, 1.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0],
+                "projection": "orthographic", "scale": 1.0
+            },
+            "resolution": [1, 1], "units": "millimeter", "intent": "装配位置",
+            "side": "front", "verified": []
+        }},
+        "anchors": []
+    }))?;
+    Ok(store.attach_view(
+        ID,
+        "OP2",
+        RenderedPanel {
+            view,
+            rect,
+            callouts: Vec::new(),
+            png: pixel(false),
+        },
+    )?)
+}
+
+fn panel_ids(page: &Page) -> Vec<String> {
+    page.panels.iter().map(|panel| panel.id.clone()).collect()
+}
+
+#[test]
+fn panel_cells_replace_what_they_cover_in_their_own_slot() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let original = panel_ids(&store.page(ID, "OP2")?);
+    let whole = store.page(ID, "OP2")?.panels[0].rect;
+    let half = |index: i32| Rect {
+        x: whole.x + index * whole.cx / 2,
+        cx: whole.cx / 2,
+        ..whole
+    };
+    let with = |extra: &[&str]| {
+        let mut ids = original.clone();
+        ids.extend(extra.iter().map(|id| (*id).to_owned()));
+        ids
+    };
+
+    attach_blank(&mut store, "Panel_OP2_5", whole)?;
+    let left = attach_blank(&mut store, "Panel_OP2_5_0of2", half(0))?;
+    assert_eq!(
+        panel_ids(&left),
+        with(&["Panel_OP2_5_0of2"]),
+        "分格撤下整图，别的图位不动"
+    );
+    let both = attach_blank(&mut store, "Panel_OP2_5_1of2", half(1))?;
+    assert_eq!(
+        panel_ids(&both),
+        with(&["Panel_OP2_5_0of2", "Panel_OP2_5_1of2"])
+    );
+    let back = attach_blank(&mut store, "Panel_OP2_5", whole)?;
+    assert_eq!(panel_ids(&back), with(&["Panel_OP2_5"]), "整图撤下两格");
+    let views: Vec<String> = store
+        .project(ID)?
+        .views
+        .into_iter()
+        .map(|view| view.id)
+        .collect();
+    assert_eq!(views, ["Panel_OP2_5"]);
     Ok(())
 }
 

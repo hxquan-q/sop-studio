@@ -80,7 +80,8 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
     }
   }
   const slotOptions = side === "both" ? slots.slice(0, -1) : slots;
-  const occupied = (slot: number) => page.panels.some((panel) => panel.id === `Panel_${page.id}_${slot}`);
+  const occupied = (slot: number) => page.panels.some((panel) =>
+    panel.id === `Panel_${page.id}_${slot}` || panel.id.startsWith(`Panel_${page.id}_${slot}_`));
   const freeSlot = slotOptions.findIndex((_, slot) => !occupied(slot) && (side !== "both" || !occupied(slot + 1)));
   const slotLabel = (slot: number) => {
     return `图位 ${slot + 1} · ${slots[slot]}${occupied(slot) ? "（替换）" : ""}`;

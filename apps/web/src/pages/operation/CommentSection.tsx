@@ -61,12 +61,12 @@ function targetLabel(target: CommentTarget) {
   }
 }
 
-/** 预览里点中的配图若是按图位出的图（`Panel_{页}_{图位}`），对应到那个图位。 */
+/** 预览里点中的配图若是按图位出的图（`Panel_{页}_{图位}`，分格时后接 `_{格}of{格数}`），对应到那个图位。 */
 function panelSlot(selected: FieldRef | null, pageId: string, slots: readonly string[]) {
   if (selected?.kind !== "panel") return undefined;
   const prefix = `Panel_${pageId}_`;
   if (!selected.id.startsWith(prefix)) return undefined;
-  const slot = Number(selected.id.slice(prefix.length));
+  const slot = Number(selected.id.slice(prefix.length).split("_")[0]);
   return Number.isInteger(slot) && slot >= 0 && slot < slots.length ? slot : undefined;
 }
 
