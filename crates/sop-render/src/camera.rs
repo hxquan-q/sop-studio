@@ -242,10 +242,10 @@ impl Bounds {
         }
     }
 
-    /// 自身周围的一块：每个方向外扩 `whole` 对角线的 `margin` 倍，不超出 `whole`。
-    /// `whole` 须包含自身。
+    /// 自身周围的一块：每个方向外扩 `whole` 对角线的 `margin` 倍，但不超过自身对角线，
+    /// 不超出 `whole`。`whole` 须包含自身。
     pub fn neighborhood(self, whole: Self, margin: f64) -> Self {
-        let pad = margin * whole.diag();
+        let pad = (margin * whole.diag()).min(self.diag());
         Self {
             min: std::array::from_fn(|i| (self.min[i] - pad).max(whole.min[i])),
             max: std::array::from_fn(|i| (self.max[i] + pad).min(whole.max[i])),
@@ -409,6 +409,30 @@ mod tests {
         let (w, h) = (span(0), span(1));
         assert!(w <= 0.6 * 1600.0 + 1e-6 && h <= 0.6 * 900.0 + 1e-6);
         assert!(close(w, 0.6 * 1600.0) || close(h, 0.6 * 900.0));
+    }
+
+    #[test]
+    fn neighborhood_pads_by_the_whole_but_not_past_itself_or_the_whole() {
+        let whole = Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [300.0, 400.0, 0.0],
+        };
+        let board = Bounds {
+            min: [10.0, 100.0, 0.0],
+            max: [130.0, 150.0, 0.0],
+        };
+        // 外扩 0.04 × 500 = 20，左侧只剩 10 就停在整体边上。
+        let around = board.neighborhood(whole, 0.04);
+        assert_eq!(around.min, [0.0, 80.0, 0.0]);
+        assert_eq!(around.max, [150.0, 170.0, 0.0]);
+        let screw = Bounds {
+            min: [200.0, 200.0, 0.0],
+            max: [203.0, 204.0, 0.0],
+        };
+        // 螺钉对角线 5，外扩不超过 5。
+        let close = screw.neighborhood(whole, 0.04);
+        assert_eq!(close.min, [195.0, 195.0, 0.0]);
+        assert_eq!(close.max, [208.0, 209.0, 0.0]);
     }
 
     #[test]
