@@ -3848,8 +3848,8 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
     assert_eq!(rest["files"]["items"][0]["path"], "说明-0120.txt");
 
     // Agent 读原件表格、指认用处；工程师指认过的不能改。GBK 编码的 CSV 也能读。
-    // 「料号,名称 / P-1,支架」的 GBK 字节。
-    let gbk = b"\xc1\xcf\xba\xc5,\xc3\xfb\xb3\xc6\nP-1,\xd6\xa7\xbc\xdc\n";
+    // 「料号,名称 / 空行 / P-1,支架」的 GBK 字节；行号按物理行算，空行也占一行。
+    let gbk = b"\xc1\xcf\xba\xc5,\xc3\xfb\xb3\xc6\n\nP-1,\xd6\xa7\xbc\xdc\n";
     fs::write(folder.join("物料.csv"), gbk)?;
     let sheet = chat
         .main
@@ -3860,10 +3860,15 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
         .await?;
     assert_eq!(
         sheet["rows"][1],
-        json!({"row": 2, "cells": [["A", "P-1"], ["B", "支架"]]})
+        json!({"row": 3, "cells": [["A", "P-1"], ["B", "支架"]]})
     );
     assert_eq!(sheet["total"], 2);
     assert!(sheet["sha256"].is_string(), "{sheet}");
+    let not_table = chat
+        .main
+        .blocked("read_sheet", json!({"path": "说明-0001.txt"}))
+        .await?;
+    assert!(not_table.contains("不是工作簿或 CSV"), "{not_table}");
     let assigned = chat
         .main
         .ok("set_file_role", json!({"path": "物料.csv", "role": "bom"}))
@@ -3890,6 +3895,20 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
         )
         .await?;
     assert!(refused.contains("工程师指认过"), "{refused}");
+    // 文件改过后工程师的指认失效，Agent 可以重新指认。
+    fs::write(folder.join("说明-0000.txt"), "改过的说明")?;
+    let reassigned = chat
+        .main
+        .ok(
+            "set_file_role",
+            json!({"path": "说明-0000.txt", "role": "bom"}),
+        )
+        .await?;
+    let file = reassigned["files"]["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|f| f["path"] == "说明-0000.txt"))
+        .ok_or("没列出说明-0000.txt")?;
+    assert_eq!(file["assigned"], "bom");
 
     let updated = chat
         .main

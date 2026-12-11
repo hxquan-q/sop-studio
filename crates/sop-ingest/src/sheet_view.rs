@@ -34,7 +34,16 @@ pub struct SheetPage {
     pub total: usize,
 }
 
+/// 工作簿按文件头认，CSV 按扩展名认；其余文件不当表格读。
+pub fn is_table(path: &Path) -> Result<bool, IngestError> {
+    Ok(is_workbook(path)?
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("csv")))
+}
+
 /// 读 `path` 的工作表清单；给了 `sheet` 时再读这张表第 `offset` 个非空行起的 `limit` 行。
+/// `path` 须是 [`is_table`] 认可的文件。
 pub fn read_sheet(
     path: &Path,
     sheet: Option<&str>,
@@ -112,13 +121,25 @@ fn csv_rows(path: &Path) -> Result<Vec<(u32, Vec<String>)>, IngestError> {
         .has_headers(false)
         .flexible(true)
         .from_reader(text.as_bytes());
+    // csv 给的记录位置落在被跳过的空行之前，行号也不数空行：越过空行后按前面的换行数算物理行。
+    let bytes = text.as_bytes();
+    let (mut seen, mut line) = (0usize, 1usize);
     let mut rows = Vec::new();
-    for (i, record) in reader.records().enumerate() {
+    for record in reader.records() {
         let record = record.map_err(|source| IngestError::Csv {
             path: shown.clone(),
             source,
         })?;
-        let row = u32::try_from(i + 1)
+        let mut start = record
+            .position()
+            .and_then(|p| usize::try_from(p.byte()).ok())
+            .ok_or_else(|| IngestError::Invalid(format!("{shown} 读不出行号")))?;
+        while bytes.get(start).is_some_and(|b| matches!(b, b'\r' | b'\n')) {
+            start += 1;
+        }
+        line += bytes[seen..start].iter().filter(|&&b| b == b'\n').count();
+        seen = start;
+        let row = u32::try_from(line)
             .map_err(|_| IngestError::Invalid(format!("{shown} 行数超出范围")))?;
         rows.push((row, record.iter().map(str::to_owned).collect()));
     }
@@ -140,6 +161,16 @@ fn column_name(mut index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_rows_keep_physical_line_numbers() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.csv");
+        std::fs::write(&path, "a,b\n\n\"x\ny\",c\r\n\r\nd,e\n")?;
+        let rows: Vec<u32> = csv_rows(&path)?.into_iter().map(|(row, _)| row).collect();
+        assert_eq!(rows, [1, 3, 6]);
+        Ok(())
+    }
 
     #[test]
     fn column_names_follow_excel() {

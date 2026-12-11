@@ -24,7 +24,7 @@ pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom}
 pub use office_format::{CompoundExcelFormat, classify_compound_excel};
 pub use reference_directory::{REFERENCE_ROUTE_DRAFT, ReferenceDirectory, reference_directory};
 pub use route::{RouteDraft, read_route, read_route_csv, recognize_route};
-pub use sheet_view::{CSV_SHEET, SheetPage, SheetRow, SheetSize, read_sheet};
+pub use sheet_view::{CSV_SHEET, SheetPage, SheetRow, SheetSize, is_table, read_sheet};
 pub use solidcraft::{CancelToken, SolidCraft, SolidCraftStep, file_sha256};
 pub use table::is_workbook;
 pub use workbook_declarations::read_workbook_declarations;

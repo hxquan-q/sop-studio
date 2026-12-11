@@ -22,11 +22,7 @@ pub(super) async fn read_sheet(state: &AppState, ctx: &Ctx, args: Value) -> ApiR
         offset,
     } = parse(args)?;
     let pid = ctx.project()?.to_owned();
-    let root = PathBuf::from(
-        folders::folder_state(state, &pid, Trigger::Never)
-            .await?
-            .folder,
-    );
+    let root = with_store(state, move |s| s.project_folder(&pid)).await?;
     let shown = path.clone();
     let (digest, page) =
         tokio::task::spawn_blocking(move || snapshot(&root, &path, sheet.as_deref(), offset))
@@ -61,6 +57,13 @@ fn snapshot(
         path: path.into(),
         source,
     };
+    let table = sop_ingest::is_table(&root.join(path))
+        .map_err(|e| StoreError::Invalid(format!("「{path}」：{e}")))?;
+    if !table {
+        return Err(StoreError::Invalid(format!(
+            "「{path}」不是工作簿或 CSV，read_sheet 只读表格"
+        )));
+    }
     let suffix = FsPath::new(path)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))

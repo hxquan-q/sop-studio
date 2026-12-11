@@ -223,28 +223,35 @@ impl Store {
             ));
         }
         let rel = folder_rel(path)?;
+        // 工程师对这份文件当前内容的指认，Agent 不能改；文件改过、指认已失效时可以重新指认。
         if !matches!(by, Actor::Engineer { .. }) {
-            let previous: Option<(String, String)> = self
+            let previous: Option<(String, String, Option<String>)> = self
                 .db
                 .query_row(
-                    "SELECT role, assigned_by FROM folder_roles WHERE project_id = ?1 AND path = ?2",
+                    "SELECT role, assigned_by, file_sha256 FROM folder_roles
+                     WHERE project_id = ?1 AND path = ?2",
                     params![id, path],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((previous_role, previous_by)) = previous
+            if let Some((previous_role, previous_by, previous_sha)) = previous
                 && matches!(from_json::<Actor>(&previous_by)?, Actor::Engineer { .. })
             {
-                let unchanged = match &role {
-                    Some((role, _)) => from_json::<FileRole>(&previous_role)? == *role,
-                    None => false,
+                let refused = || {
+                    StoreError::Conflict(format!(
+                        "{path} 的用处由工程师指认过，只能由工程师在资料页改"
+                    ))
                 };
-                if unchanged {
-                    return Ok(());
+                let Some((role, sha256)) = &role else {
+                    return Err(refused());
+                };
+                if previous_sha.as_ref().is_none_or(|p| p == sha256) {
+                    return if from_json::<FileRole>(&previous_role)? == *role {
+                        Ok(())
+                    } else {
+                        Err(refused())
+                    };
                 }
-                return Err(StoreError::Conflict(format!(
-                    "{path} 的用处由工程师指认过，只能由工程师在资料页改"
-                )));
             }
         }
         match role {
