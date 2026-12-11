@@ -48,7 +48,8 @@ const MIN_SIDE: f64 = 16.0;
 
 /// 每个焦点件发出的拾取射线数：中心加八个方向各三圈。
 const RAYS_PER_FOCUS: usize = 25;
-const MAX_RAYS: usize = 1024;
+/// 一次 `view.pick` 最多 1024 条射线；焦点件多时按整件分批，同一件的射线不拆开。
+const FOCUS_PER_PICK: usize = 1024 / RAYS_PER_FOCUS;
 const RING: [f64; 3] = [0.35, 0.7, 0.92];
 const DIRECTIONS: [[f64; 2]; 8] = [
     [1.0, 0.0],
@@ -750,18 +751,22 @@ impl Renderer {
                 json!({ "origin": origin, "dir": forward })
             }));
         }
-        let value = self.session.command(
-            "view.pick",
-            json!({ "rays": rays, "all": true }),
-            STEP_TIMEOUT,
-        )?;
-        let entries = value
-            .get("hits")
-            .and_then(Value::as_array)
-            .filter(|entries| entries.len() == rays.len())
-            .ok_or_else(|| {
-                RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned())
-            })?;
+        let mut entries = Vec::with_capacity(rays.len());
+        for batch in rays.chunks(FOCUS_PER_PICK * RAYS_PER_FOCUS) {
+            let mut value = self.session.command(
+                "view.pick",
+                json!({ "rays": batch, "all": true }),
+                STEP_TIMEOUT,
+            )?;
+            match value.get_mut("hits").map(Value::take) {
+                Some(Value::Array(hits)) if hits.len() == batch.len() => entries.extend(hits),
+                _ => {
+                    return Err(RenderError::Protocol(
+                        "view.pick 返回的命中数与射线数不符".to_owned(),
+                    ));
+                }
+            }
+        }
 
         let mut sights = Vec::with_capacity(focus.len());
         for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
@@ -1030,12 +1035,6 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
         return Err(RenderError::Invalid(
             "图位太矮，无法放下标注框，请选择更高的图位".to_owned(),
         ));
-    }
-    if request.focus.len() * RAYS_PER_FOCUS > MAX_RAYS {
-        return Err(RenderError::Invalid(format!(
-            "一张图最多标注 {} 个焦点件",
-            MAX_RAYS / RAYS_PER_FOCUS
-        )));
     }
     if let Some(explode) = &request.explode {
         if request.focus.is_empty() {
