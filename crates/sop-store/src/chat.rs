@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::de::DeserializeOwned;
 use sop_model::{
-    Actor, AnswerChoice, CHAT_LIMITS, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride,
-    FieldRef, Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr, MaterialRole,
-    ModelRef, Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Revision,
-    Severity, Source, SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn,
-    TurnOutcome, UserMessage, WriteState,
+    Actor, AnswerChoice, ChatEvent, ChatMode, Conversation, EventBody, FieldOverride, FieldRef,
+    Finding, FlowStep, HeaderField, JobState, LedgerTask, MaterialAttr, MaterialRole, ModelRef,
+    Operation, OperationKind, Page, PageWrite, RENDER_RESTART_UNCONFIRMED, Severity, Source,
+    SourceKind, SubAgentInfo, SubAgentState, TaskState, TextSection, Turn, TurnOutcome,
+    UserMessage, WriteState,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -35,26 +35,12 @@ pub struct NewTask {
     pub operation_ids: Vec<String>,
 }
 
-/// 交任务后的核验结果，`problems` 是没做到的地方，通过时为空。
-#[derive(Debug, Clone)]
-pub struct Verification {
-    pub task: LedgerTask,
-    pub problems: Vec<String>,
-}
-
 /// 账本项的状态变化。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskChange {
-    /// 开始做，依赖须都已完成。
     Start,
-    /// 做完，交给核验。
-    Submit,
-    /// 核验通过，只由应用判定。
-    Pass,
-    /// 核验不过，返工；返工满上限仍不过就卡住。
-    Fail {
-        reason: String,
-    },
+    /// 做完，直接记完成。
+    Complete,
     /// 停下来等工程师回答。
     Await {
         question_id: String,
@@ -62,8 +48,6 @@ pub enum TaskChange {
     /// 拿到回答，接着做。
     Resume,
     Cancel,
-    /// 重新打开已完成、卡住或取消的项，返工轮数清零。
-    Reopen,
 }
 
 /// Agent 对工序类别与分料的草稿设定。
@@ -242,13 +226,10 @@ fn refuse(task: &LedgerTask, change: &TaskChange) -> StoreError {
     };
     let action = match change {
         TaskChange::Start => "开始",
-        TaskChange::Submit => "提交核验",
-        TaskChange::Pass => "判为通过",
-        TaskChange::Fail { .. } => "判为返工",
+        TaskChange::Complete => "标记完成",
         TaskChange::Await { .. } => "转为等回答",
         TaskChange::Resume => "继续",
         TaskChange::Cancel => "取消",
-        TaskChange::Reopen => "重新打开",
     };
     StoreError::Conflict(format!("任务 {} 当前为「{state}」，不能{action}", task.id))
 }
@@ -844,7 +825,6 @@ impl Store {
             step: task.step,
             depends_on: task.depends_on,
             state: TaskState::Todo,
-            rework: 0,
             operation_ids: task.operation_ids,
             job_id: None,
         };
@@ -866,7 +846,7 @@ impl Store {
         Ok(entry)
     }
 
-    /// 推进账本项的状态。核验不过时返工，返工满上限仍不过就卡住。
+    /// 推进账本项的状态。Studio 不核验完成，也不按依赖挡开始。
     pub fn update_task(
         &mut self,
         cid: &str,
@@ -877,39 +857,12 @@ impl Store {
     ) -> Result<LedgerTask> {
         let tasks = self.tasks(cid)?;
         check_turn(&self.db, cid, turn_id)?;
-        let Some(mut task) = tasks.iter().find(|t| t.id == task_id).cloned() else {
+        let Some(mut task) = tasks.into_iter().find(|t| t.id == task_id) else {
             return Err(StoreError::NotFound(format!("任务 {task_id}")));
         };
-        let mut rework = task.rework;
         let next = match (&task.state, &change) {
-            (TaskState::Todo, TaskChange::Start) => {
-                if let Some(wait) = task.depends_on.iter().find(|d| {
-                    !tasks
-                        .iter()
-                        .any(|t| t.id == **d && t.state == TaskState::Done)
-                }) {
-                    return Err(StoreError::Conflict(format!("要等任务 {wait} 完成")));
-                }
-                TaskState::InProgress
-            }
-            (TaskState::InProgress, TaskChange::Submit) => TaskState::Verifying,
-            (TaskState::Verifying, TaskChange::Pass) => {
-                if !matches!(actor, Actor::Studio) {
-                    return Err(StoreError::Invalid("核验通过只能由应用判定".into()));
-                }
-                TaskState::Done
-            }
-            (TaskState::Verifying, TaskChange::Fail { reason }) => {
-                let reason = required(reason, "返工原因")?;
-                if rework >= CHAT_LIMITS.max_rework {
-                    TaskState::Blocked {
-                        reason: format!("返工 {} 轮仍未通过：{reason}", CHAT_LIMITS.max_rework),
-                    }
-                } else {
-                    rework += 1;
-                    TaskState::InProgress
-                }
-            }
+            (TaskState::Todo, TaskChange::Start) => TaskState::InProgress,
+            (TaskState::InProgress, TaskChange::Complete) => TaskState::Done,
             (TaskState::InProgress, TaskChange::Await { question_id }) => {
                 TaskState::AwaitingAnswer {
                     question_id: required(question_id, "问题编号")?,
@@ -920,17 +873,9 @@ impl Store {
                 return Err(refuse(&task, &change));
             }
             (_, TaskChange::Cancel) => TaskState::Cancelled,
-            (
-                TaskState::Done | TaskState::Blocked { .. } | TaskState::Cancelled,
-                TaskChange::Reopen,
-            ) => {
-                rework = 0;
-                TaskState::Todo
-            }
             _ => return Err(refuse(&task, &change)),
         };
         task.state = next;
-        task.rework = rework;
         let tx = self.db.savepoint()?;
         tx.execute(
             "UPDATE ledger_tasks SET body = ?3 WHERE conversation_id = ?1 AND id = ?2",
@@ -945,83 +890,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(task)
-    }
-
-    /// 交上一项任务：Studio 按任务所属的一步从项目数据核验，通过记完成，
-    /// 不通过退回返工并写明原因。起草和复审要对照当前页面的修订，修订落后时
-    /// 任务停在核验中，等 [`Store::verify_waiting`] 在生成修订后核验。
-    pub fn submit_task(
-        &mut self,
-        cid: &str,
-        task_id: &str,
-        turn_id: Option<&str>,
-        actor: &Actor,
-    ) -> Result<Verification> {
-        let Some(pid) = self.conversation(cid)?.project_id else {
-            return Err(StoreError::Conflict(
-                "对话还没归到项目，没有可核验的数据".into(),
-            ));
-        };
-        let Some(task) = self.tasks(cid)?.into_iter().find(|t| t.id == task_id) else {
-            return Err(StoreError::NotFound(format!("任务 {task_id}")));
-        };
-        if task.state != TaskState::InProgress {
-            return Err(refuse(&task, &TaskChange::Submit));
-        }
-        let problems = self.step_problems(&pid, task.step, &task.operation_ids)?;
-        let task = self.update_task(cid, task_id, turn_id, actor, TaskChange::Submit)?;
-        match problems {
-            Some(problems) => self.judge(cid, task_id, turn_id, problems),
-            None => Ok(Verification {
-                task,
-                problems: Vec::new(),
-            }),
-        }
-    }
-
-    /// 刚生成修订 `rev` 后，核验项目各对话里停在核验中、等修订的起草和复审任务。
-    /// `rev` 须是当前页面的修订，如 [`Store::generate`] 的返回值。
-    pub fn verify_waiting(&mut self, pid: &str, rev: &Revision) -> Result<Vec<Verification>> {
-        let cids: Vec<String> = {
-            let mut stmt = self
-                .db
-                .prepare("SELECT id FROM conversations WHERE project_id = ?1 ORDER BY id")?;
-            let rows = stmt.query_map([pid], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut out = Vec::new();
-        for cid in cids {
-            for task in self.tasks(&cid)? {
-                // 其余各步交上来当场核验，不会停在核验中。
-                if task.state != TaskState::Verifying
-                    || !matches!(task.step, FlowStep::Draft | FlowStep::Review)
-                {
-                    continue;
-                }
-                let problems = self.revision_problems(pid, task.step, &task.operation_ids, rev)?;
-                out.push(self.judge(&cid, &task.id, None, problems)?);
-            }
-        }
-        Ok(out)
-    }
-
-    /// 按核验发现的问题判定：没有问题记完成，否则退回返工。
-    fn judge(
-        &mut self,
-        cid: &str,
-        task_id: &str,
-        turn_id: Option<&str>,
-        problems: Vec<String>,
-    ) -> Result<Verification> {
-        let verdict = if problems.is_empty() {
-            TaskChange::Pass
-        } else {
-            TaskChange::Fail {
-                reason: problems.join("；"),
-            }
-        };
-        let task = self.update_task(cid, task_id, turn_id, &Actor::Studio, verdict)?;
-        Ok(Verification { task, problems })
     }
 
     /// 工程师已答复（选了选项或另填）的问题所裁定的导入待核项，跨项目里的全部对话。

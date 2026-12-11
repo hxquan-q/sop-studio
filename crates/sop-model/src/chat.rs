@@ -8,8 +8,6 @@ use crate::{FieldRef, Page, Source};
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ChatLimits {
-    /// 同一项任务最多返工几轮，仍不过就标为卡住。
-    pub max_rework: u32,
     /// 子 Agent 同时运行上限的最小可调值。
     pub sub_agents_min: u32,
     /// 子 Agent 同时运行上限的最大可调值。
@@ -19,7 +17,6 @@ pub struct ChatLimits {
 }
 
 pub const CHAT_LIMITS: ChatLimits = ChatLimits {
-    max_rework: 3,
     sub_agents_min: 1,
     sub_agents_max: 8,
     sub_agents_default: 3,
@@ -453,7 +450,7 @@ pub enum AnswerChoice {
     Skipped,
 }
 
-/// 任务账本的一项。
+/// 任务账本的一项。账本是 Agent 自己的计划清单，完成由 Agent 标记，Studio 不核验。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
@@ -461,15 +458,13 @@ pub struct LedgerTask {
     pub id: String,
     pub conversation_id: String,
     pub title: String,
-    /// 完成标准，核验时对照。
+    /// 完成标准。
     pub done_when: String,
-    /// 属于主流程的哪一步，Studio 按它核验。
+    /// 属于主流程的哪一步。
     pub step: FlowStep,
-    /// 要先完成的任务。
+    /// 要先完成的任务，只作说明，开始时不检查。
     pub depends_on: Vec<String>,
     pub state: TaskState,
-    /// 已返工的轮数，上限见 [`ChatLimits::max_rework`]。
-    pub rework: u32,
     /// 涉及的工序。
     pub operation_ids: Vec<String>,
     /// 正在等的长任务，账本借它显示进度。
@@ -477,20 +472,20 @@ pub struct LedgerTask {
     pub job_id: Option<String>,
 }
 
-/// 主流程的一步。任务提交后，Studio 按这一步从项目数据核验。
+/// 主流程的一步。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum FlowStep {
-    /// 建项目并导入资料，有导入记录即完成。
+    /// 建项目并导入资料。
     Import,
-    /// BOM 待核项清零即完成。
+    /// 请工程师裁定 BOM 待核项。
     BomMatch,
-    /// 起草或返工这些工序，最新修订里它们没有拦截项即完成。
+    /// 起草或返工这些工序。
     Draft,
-    /// 最新修订与当前页面一致即完成。
+    /// 生成修订。
     Generate,
-    /// 最新修订复审没有拦截项即完成。
+    /// 复审最新修订。
     Review,
 }
 
@@ -504,9 +499,10 @@ pub enum FlowStep {
 pub enum TaskState {
     Todo,
     InProgress,
+    /// 旧版的核验中，只为读旧数据保留，不再产生。
     Verifying,
     Done,
-    /// 卡住，原因写给工程师看。
+    /// 旧版的返工满上限卡住，只为读旧数据保留，不再产生。
     Blocked {
         reason: String,
     },

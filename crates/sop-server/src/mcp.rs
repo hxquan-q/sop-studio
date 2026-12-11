@@ -255,6 +255,11 @@ const TOOLS: &[ToolDef] = &[
         description: "读取本对话的任务账本。",
     },
     ToolDef {
+        name: "check",
+        access: Access::All,
+        description: "检查项目还剩哪些问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、起草缺项，以及页上有确定 STEP 实例的物料而图位全空的页。只报问题，不挡任何操作，随时可跑。operationIds 只看这些工序。revision 为空表示页面改过还没生成修订，复审发现要 generate 后才更新。",
+    },
+    ToolDef {
         name: "render_targets",
         access: Access::All,
         description: "读取工序页版本、图位和分料。用 slot（从 0 起）读取指定图位已保存的 CAD 实例选择；用 materialSeq 查看本页某物料的归档 BOM 候选。两参数不同时使用，均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
@@ -297,17 +302,17 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "add_task",
         access: Access::Main,
-        description: "往任务账本加一项：目标、完成标准、属于主流程哪一步（import、bomMatch、draft、generate、review）、依赖和涉及的工序。起草任务必须指定工序。",
+        description: "往任务账本加一项：目标、完成标准、属于主流程哪一步（import、bomMatch、draft、generate、review）、依赖和涉及的工序。依赖只作说明。起草任务必须指定工序。",
     },
     ToolDef {
         name: "start_task",
         access: Access::Drafter,
-        description: "开始做账本里的一项，它依赖的任务须都已完成。",
+        description: "开始做账本里待做的一项。",
     },
     ToolDef {
-        name: "submit_task",
+        name: "complete_task",
         access: Access::Drafter,
-        description: "做完一项后交给 Studio 核验。Studio 按这一步从项目数据判定：通过记为完成，不过就退回返工并给出原因，返工 3 轮仍不过记为卡住。起草和复审对照当前页面的修订，修订落后时停在核验中，等 generate 后自动核验。",
+        description: "把进行中的一项标记完成，Studio 不核验。要看还有什么问题用 check。",
     },
     ToolDef {
         name: "cancel_task",
@@ -327,7 +332,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "ask",
         access: Access::Main,
-        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填正在做、因此卡住的任务。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），BOM 匹配一步按此核验。问完就结束这一轮，回答会作为下一条消息发来。",
+        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填正在做、因此卡住的任务。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），check 不再报它们。问完就结束这一轮，回答会作为下一条消息发来。",
     },
 ];
 
@@ -546,9 +551,13 @@ fn input_schema(name: &str) -> Value {
             }),
             &["title", "doneWhen", "step"],
         ),
-        "start_task" | "submit_task" | "cancel_task" => {
+        "start_task" | "complete_task" | "cancel_task" => {
             object(json!({"taskId": text("任务编号")}), &["taskId"])
         }
+        "check" => object(
+            json!({"operationIds": ids("只看这些工序；不填查整个项目")}),
+            &[],
+        ),
         "propose_plan" => object(json!({"taskIds": ids("按执行顺序")}), &["taskIds"]),
         "dispatch" => object(
             json!({
@@ -606,6 +615,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "comments" => "查评论",
         "reply_comment" => "回复评论",
         "tasks" => "读取任务账本",
+        "check" => "检查剩余问题",
         "render_targets" => "检查图位与出图依据",
         "render_status" => "查出图作业",
         "view_image" => "查看工序图片",
@@ -615,7 +625,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "generate" => "生成 XLSX 修订",
         "add_task" => "记录任务",
         "start_task" => "开始任务",
-        "submit_task" => "提交任务核验",
+        "complete_task" => "完成任务",
         "cancel_task" => "取消任务",
         "propose_plan" => "提交计划待确认",
         "dispatch" => "派发子 Agent 任务",
@@ -1126,6 +1136,13 @@ struct TaskIdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CheckArgs {
+    #[serde(default)]
+    operation_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PlanArgs {
     task_ids: Vec<String>,
 }
@@ -1438,46 +1455,12 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             with_store(state, move |store| {
                 ctx.still_open(store)?;
                 if name == "generate" {
-                    renders::check_idle(&jobs, ctx.project()?, None)?;
-                }
-                if name == "submit_task" {
-                    submit_waits_for_renders(store, &ctx, &jobs, &args)?;
+                    renders::check_idle(&jobs, ctx.project()?)?;
                 }
                 run(store, &ctx, &name, args)
             })
             .await
         }
-    }
-}
-
-/// 排队中的图挂上前页面不变，这时交任务必判不过，白白耗掉一轮返工。起草任务只等本任务工序页上的图，
-/// 生成和复审等全书的图，导入和 BOM 匹配不等。找不到任务时交给 submit_task 报错。
-fn submit_waits_for_renders(
-    store: &Store,
-    ctx: &Ctx,
-    jobs: &renders::Jobs,
-    args: &Value,
-) -> sop_store::Result<()> {
-    let task_id = args
-        .get("taskId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let Some(task) = store.tasks(&ctx.cid)?.into_iter().find(|t| t.id == task_id) else {
-        return Ok(());
-    };
-    let pid = ctx.project()?;
-    match task.step {
-        FlowStep::Draft => {
-            let pages: Vec<String> = store
-                .pages(pid)?
-                .into_iter()
-                .filter(|p| task.operation_ids.contains(&p.operation_id))
-                .map(|p| p.id)
-                .collect();
-            renders::check_idle(jobs, pid, Some(&pages))
-        }
-        FlowStep::Generate | FlowStep::Review => renders::check_idle(jobs, pid, None),
-        FlowStep::Import | FlowStep::BomMatch => Ok(()),
     }
 }
 
@@ -2753,11 +2736,6 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             ctx.may_write()?;
             let pid = ctx.project()?;
             let rev = store.generate(pid)?;
-            let verified: Vec<Value> = store
-                .verify_waiting(pid, &rev)?
-                .into_iter()
-                .map(|v| json!({"task": v.task.id, "state": v.task.state, "problems": v.problems}))
-                .collect();
             let review = store.review_state(pid)?;
             let audit = review
                 .history
@@ -2774,8 +2752,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
                 "blocking": count(Severity::Blocking),
                 "review": count(Severity::Review),
-                "verified": verified,
-                "note": "用 review 看复审发现；verified 是等这次修订核验的任务",
+                "note": "用 review 看复审发现，用 check 看还剩哪些问题",
             });
             if rev.output_skipped.is_some() {
                 out["outputSkipped"] =
@@ -2807,41 +2784,41 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             )?;
             Ok(Output::json(serde_json::to_value(task)?))
         }
-        "start_task" | "cancel_task" => {
+        "start_task" | "complete_task" | "cancel_task" => {
             let a: TaskIdArgs = parse(args)?;
-            let change = if name == "start_task" {
-                ctx.may_start(&a.task_id)?;
-                ctx.own_task(&a.task_id)?;
-                TaskChange::Start
-            } else {
-                ctx.may_plan()?;
-                TaskChange::Cancel
+            let change = match name {
+                "start_task" => {
+                    ctx.may_start(&a.task_id)?;
+                    ctx.own_task(&a.task_id)?;
+                    TaskChange::Start
+                }
+                "complete_task" => {
+                    ctx.may_write()?;
+                    ctx.own_task(&a.task_id)?;
+                    TaskChange::Complete
+                }
+                _ => {
+                    ctx.may_plan()?;
+                    TaskChange::Cancel
+                }
             };
             let task =
                 store.update_task(&ctx.cid, &a.task_id, Some(&ctx.turn_id), &ctx.actor, change)?;
             Ok(Output::json(serde_json::to_value(task)?))
         }
-        "submit_task" => {
-            let a: TaskIdArgs = parse(args)?;
-            ctx.may_write()?;
-            ctx.own_task(&a.task_id)?;
-            let checked =
-                store.submit_task(&ctx.cid, &a.task_id, Some(&ctx.turn_id), &ctx.actor)?;
-            let note = match &checked.task.state {
-                TaskState::Done => "核验通过",
-                TaskState::Blocked { .. } => {
-                    "返工满上限仍未通过，已交给工程师；用 ask 说明卡在哪里"
-                }
-                TaskState::Verifying => {
-                    "修订落后于当前页面，任务停在核验中；主 Agent 用 generate 生成修订后 Studio 自动核验"
-                }
-                _ => "核验不过，按 problems 返工后再交",
-            };
-            Ok(Output::json(json!({
-                "task": checked.task,
-                "problems": checked.problems,
-                "note": note,
-            })))
+        "check" => {
+            let a: CheckArgs = parse(args)?;
+            let scope = (!a.operation_ids.is_empty()).then_some(a.operation_ids.as_slice());
+            let report = store.check_problems(ctx.project()?, scope)?;
+            let mut out = json!({
+                "revision": report.revision,
+                "total": report.total,
+                "problems": report.problems,
+            });
+            if report.revision.is_none() {
+                out["note"] = json!("当前页面还没有对应的修订，复审发现要 generate 后才更新");
+            }
+            Ok(Output::json(out))
         }
         "propose_plan" => {
             let a: PlanArgs = parse(args)?;
@@ -3493,16 +3470,16 @@ mod tests {
         let reviewer = names(&sub(SubAgentScope::Review {
             operation_ids: vec!["OP2".into()],
         }));
-        assert!(drafter.contains(&"write_page") && drafter.contains(&"submit_task"));
+        assert!(drafter.contains(&"write_page") && drafter.contains(&"complete_task"));
         assert!(drafter.contains(&"draft_operation") && drafter.contains(&"start_task"));
         assert!(drafter.contains(&"comments") && drafter.contains(&"reply_comment"));
-        assert!(reviewer.contains(&"comments"));
+        assert!(reviewer.contains(&"comments") && reviewer.contains(&"check"));
         for forbidden_for_reviewer in [
             "write_page",
             "draft_operation",
             "render",
             "start_task",
-            "submit_task",
+            "complete_task",
             "reply_comment",
         ] {
             assert!(

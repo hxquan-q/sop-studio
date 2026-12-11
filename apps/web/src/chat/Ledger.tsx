@@ -51,7 +51,6 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
           {tasks.map((task) => {
             const { icon: C, label, tone } = STATES[task.state.kind];
             const live = LIVE.has(task.state.kind);
-            const meta = task.rework > 0 ? `返工 ${task.rework}` : undefined;
             const operationId = task.operationIds[0];
             return (
               <li key={task.id} className="group/task rounded-md px-1.5 py-1 hover:bg-muted/50">
@@ -64,7 +63,7 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
                     task.state.kind === "done" && "text-muted-foreground")}>
                     {task.title}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">{label}{meta ? ` · ${meta}` : ""}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
                   {live && cid && connected && (
                     <Button size="icon-xs" variant="ghost" aria-label={`取消 ${task.title}`}
                       className="shrink-0"

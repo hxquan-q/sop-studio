@@ -44,7 +44,7 @@ function write(pageId: string, partNo: string): PageWrite {
 }
 
 function task(id: string, state: LedgerTask["state"]): LedgerTask {
-  return { id, conversationId: "c1", title: id, doneWhen: "", step: "draft", dependsOn: [], state, rework: 0, operationIds: [] };
+  return { id, conversationId: "c1", title: id, doneWhen: "", step: "draft", dependsOn: [], state, operationIds: [] };
 }
 
 it("连续回复拼接，旧 thought 事件只保留阶段和用时，不保留私有正文", () => {

@@ -9,7 +9,7 @@ const config: ChatSettings = {
     { id: "unconfigured", name: "合成未配置服务", baseUrl: "", keySet: false, models: [spec] },
     { id: "primary", name: "合成服务", baseUrl: "", keySet: true, models: [spec] },
   ],
-  subAgents: 1, limits: { maxRework: 1, subAgentsMin: 1, subAgentsDefault: 1, subAgentsMax: 2 },
+  subAgents: 1, limits: { subAgentsMin: 1, subAgentsDefault: 1, subAgentsMax: 2 },
 };
 
 it("可配置选择必须是同服务同模型且已经存有密钥", () => {

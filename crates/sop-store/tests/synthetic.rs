@@ -2058,54 +2058,40 @@ fn events_resume_after_a_sequence_and_reserved_kinds_are_refused() -> TestResult
     Ok(())
 }
 
+/// 账本归 Agent：依赖只作说明，开始不等前一项；进行中的项直接标记完成。
 #[test]
-fn ledger_task_blocks_on_fourth_failure_and_reopen_resets_rework() -> TestResult {
+fn ledger_task_ignores_dependencies_and_completes_without_verification() -> TestResult {
     let (_dir, mut store) = store()?;
     let (cid, turn) = running_turn(&mut store)?;
     let turn = Some(turn.as_str());
     let first = store.add_task(&cid, turn, &agent(), task("核对 OP2 用量", Vec::new()))?;
     let second = store.add_task(&cid, turn, &agent(), task("出图", vec![first.id.clone()]))?;
-    assert!(is_conflict(store.update_task(
-        &cid,
-        &second.id,
-        turn,
-        &agent(),
-        TaskChange::Start
-    )));
-
-    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
-    let fail = || TaskChange::Fail {
-        reason: "用量仍是 4".into(),
-    };
-    for round in 1..=3 {
-        store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
-        let t = store.update_task(&cid, &first.id, turn, &Actor::Studio, fail())?;
-        assert_eq!(t.state, TaskState::InProgress);
-        assert_eq!(t.rework, round);
-    }
-    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
-    let blocked = store.update_task(&cid, &first.id, turn, &Actor::Studio, fail())?;
-    assert!(matches!(blocked.state, TaskState::Blocked { .. }));
-    assert_eq!(blocked.rework, 3);
-
-    let reopened = store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Reopen)?;
-    assert_eq!(reopened.state, TaskState::Todo);
-    assert_eq!(reopened.rework, 0);
-    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
-    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Submit)?;
-    assert!(matches!(
-        store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Pass),
-        Err(StoreError::Invalid(_))
-    ));
-    let done = store.update_task(&cid, &first.id, turn, &Actor::Studio, TaskChange::Pass)?;
-    assert_eq!(done.state, TaskState::Done);
     let started = store.update_task(&cid, &second.id, turn, &agent(), TaskChange::Start)?;
     assert_eq!(started.state, TaskState::InProgress);
+
+    assert!(is_conflict(store.update_task(
+        &cid,
+        &first.id,
+        turn,
+        &agent(),
+        TaskChange::Complete
+    )));
+    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
+    let done = store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Complete)?;
+    assert_eq!(done.state, TaskState::Done);
+    assert!(is_conflict(store.update_task(
+        &cid,
+        &first.id,
+        turn,
+        &agent(),
+        TaskChange::Complete
+    )));
     Ok(())
 }
 
+/// check 一直列出 BOM 待核项，直到工程师答复（跳过不算）；它不挡 Agent 把任务标记完成。
 #[test]
-fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestResult {
+fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
     let (_dir, mut store) = store()?;
     let mut project = project()?;
     project.id = IMPORTED.into();
@@ -2148,14 +2134,30 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
     };
     let task = store.add_task(&cid, turn, &agent(), new_task)?;
     store.update_task(&cid, &task.id, turn, &agent(), TaskChange::Start)?;
-    let submit = |store: &mut Store| store.submit_task(&cid, &task.id, turn, &agent());
+    let done = store.update_task(&cid, &task.id, turn, &agent(), TaskChange::Complete)?;
+    assert_eq!(done.state, TaskState::Done);
 
-    let open = submit(&mut store)?;
-    assert_eq!(open.task.state, TaskState::InProgress);
+    let bom_open = |store: &Store| -> Result<bool, StoreError> {
+        let report = store.check_problems(IMPORTED, None)?;
+        Ok(report.problems.iter().any(|p| p.contains("bom:3:count")))
+    };
+    let open = store.check_problems(IMPORTED, None)?;
     assert!(
         open.problems.iter().any(|p| p.contains("bom:3:count")),
-        "{:?}",
-        open.problems
+        "{open:?}"
+    );
+    // 起草缺项同样列出；还没有修订，复审发现不计入。
+    assert!(
+        open.problems.iter().any(|p| p.contains(":draft:steps")),
+        "{open:?}"
+    );
+    assert_eq!(open.revision, None);
+    assert_eq!(open.total, open.problems.len());
+    // 只看工序时不列不属于任何工序的 BOM 待核项。
+    let scoped = store.check_problems(IMPORTED, Some(&["OP2".to_owned()]))?;
+    assert!(
+        !scoped.problems.iter().any(|p| p.contains("bom:3:count")),
+        "{scoped:?}"
     );
 
     let ask_and_answer = |store: &mut Store, question: &str, answer: AnswerChoice| {
@@ -2186,12 +2188,10 @@ fn bom_match_passes_only_after_the_engineer_settles_each_bom_finding() -> TestRe
     };
     // “先跳过”不算处理过。
     ask_and_answer(&mut store, "q1", AnswerChoice::Skipped)?;
-    assert_eq!(submit(&mut store)?.task.state, TaskState::InProgress);
+    assert!(bom_open(&store)?);
 
     ask_and_answer(&mut store, "q2", AnswerChoice::Choice { index: 0 })?;
-    let settled = submit(&mut store)?;
-    assert!(settled.problems.is_empty(), "{:?}", settled.problems);
-    assert_eq!(settled.task.state, TaskState::Done);
+    assert!(!bom_open(&store)?);
     Ok(())
 }
 
@@ -2244,8 +2244,23 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
 
     let version = store.versioned_page(ID, "OP2")?.version;
     store.write_drafts(ID, "OP2", &turn, &agent(), version, vec![step("核对间隙")])?;
-    store.generate(ID)?;
+    let rev = store.generate(ID)?;
     assert_eq!(unnamed(&store)?, ["agent-steps:OP2:C-003"]);
+    // check 报出当前修订复审拦下的发现，草稿未确认的那条留给工程师，不报。
+    let ops = ["OP2".to_owned()];
+    let checked = store.check_problems(ID, Some(&ops))?;
+    assert_eq!(checked.revision, Some(rev.number));
+    assert!(
+        checked
+            .problems
+            .iter()
+            .any(|p| p.contains("agent-steps:OP2:C-003")),
+        "{checked:?}"
+    );
+    assert!(
+        !checked.problems.iter().any(|p| p.contains("agent-draft:")),
+        "{checked:?}"
+    );
 
     store.write_drafts(
         ID,
@@ -2255,6 +2270,13 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
         version + 1,
         vec![step("涂胶水后核对间隙")],
     )?;
+    // 页面改过还没生成，旧修订的复审发现不算数。
+    let stale = store.check_problems(ID, Some(&ops))?;
+    assert_eq!(stale.revision, None);
+    assert!(
+        !stale.problems.iter().any(|p| p.contains("agent-steps:")),
+        "{stale:?}"
+    );
     store.generate(ID)?;
     assert!(unnamed(&store)?.is_empty());
     Ok(())

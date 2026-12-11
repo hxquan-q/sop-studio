@@ -4,7 +4,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ChatSettings } from "../model/ChatSettings";
 import { ChatPanel } from "./ChatPanel";
 
-const limits = { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 };
+const limits = { subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 };
 const empty: ChatSettings = { providers: [], limits, subAgents: 1 };
 const ready: ChatSettings = { ...empty, providers: [
   { id: "p", name: "合成模型服务", baseUrl: "", keySet: true,

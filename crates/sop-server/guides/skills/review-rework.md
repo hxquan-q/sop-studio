@@ -1,6 +1,6 @@
 # 技能：独立复审与返工（review-rework）
 
-主 Agent 待本轮所需出图作业结束、起草任务交核验后再 `generate`。将其返回的 `revision` 传给 `review`，核对同一归档的 `sha256`、`verdict`、发现和差异；不传才读取最新。若 `historical: true`，代表已有更新的修订，只能读档，不能当成当前交付。最新修订的 `current: false` 表示文件未能确认与当前页面一致，不能凭旧结论交差。若有 `archiveWarning`，让工程师从备份恢复该修订原件，再复审；不要反复生成或替换历史修订。`workbookFreshness` 只比较生成输入，不说明归档文件是否可读。复核子 Agent 只读，不写、不生成、不签署。
+主 Agent 待本轮所需出图作业结束后再 `generate`（项目里还有出图没完成时会被拒绝）。将其返回的 `revision` 传给 `review`，核对同一归档的 `sha256`、`verdict`、发现和差异；不传才读取最新。若 `historical: true`，代表已有更新的修订，只能读档，不能当成当前交付。最新修订的 `current: false` 表示文件未能确认与当前页面一致，不能凭旧结论交差。若有 `archiveWarning`，让工程师从备份恢复该修订原件，再复审；不要反复生成或替换历史修订。`workbookFreshness` 只比较生成输入，不说明归档文件是否可读。复核子 Agent 只读，不写、不生成、不签署。`check` 随时汇总项目还剩的问题，只报不挡。
 
 逐页核对，不用生成器自己的说明证明它做对了：
 

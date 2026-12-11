@@ -57,7 +57,7 @@ function serve({ owner = pid, version = image, book = wb }: { owner?: string; ve
     if (url === "/api/conversations") return Response.json([convo]);
     if (url === "/api/chat/settings") return Response.json({ providers: [{ id: "p", name: "本地", baseUrl: "", keySet: true,
       models: [{ id: "local", vision: false, contextWindow: 8192, maxOutputTokens: 1024 }] }], subAgents: 1,
-      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1, maxRework: 1 } });
+      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1 } });
     if (url.endsWith("/drafts") || url.endsWith("/comments") || url.endsWith("/proposals")) return Response.json([]);
     return new Response(null, { status: 404 });
   });

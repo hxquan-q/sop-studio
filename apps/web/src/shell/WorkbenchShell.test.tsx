@@ -17,7 +17,7 @@ const project: Project = {
 const settings: ChatSettings = {
   providers: [{ id: "provider", name: "本地服务", baseUrl: "http://127.0.0.1:9000/v1", keySet: true,
     models: [{ id: "model", contextWindow: 8192, maxOutputTokens: 1024, vision: false }] }],
-  subAgents: 2, limits: { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
+  subAgents: 2, limits: { subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
 };
 const revision = (number: number): Revision => ({ number, origin: { kind: "generated" }, createdAt: "2026-01-01T00:00:00Z",
   file: { path: `r/${number}.xlsx`, size: 65536, sha256: String(number).repeat(64) } });

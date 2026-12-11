@@ -11,7 +11,7 @@ const west = { ...east, id: "west", name: "华西服务", models: [{ ...spec, vi
 const off = { ...east, id: "off", name: "未配置服务", keySet: false };
 const settings: ChatSettings = {
   providers: [east, west, off], subAgents: 2,
-  limits: { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
+  limits: { subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
 };
 
 afterEach(cleanup);

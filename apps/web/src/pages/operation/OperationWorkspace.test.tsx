@@ -248,7 +248,7 @@ it("点击聊天中的续页地址，定位当前真实工作表的合并格，�
       turns: [{ id: "con-t1", conversationId: "con", seq: 1, startedAt: at, finishedAt: at, mode: "dispatch", model }] },
     "/api/chat/settings": { providers: [{ id: "p", name: "本地", baseUrl: "", keySet: true,
       models: [{ id: "local", vision: false, contextWindow: 8192, maxOutputTokens: 1024 }] }], subAgents: 1,
-      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1, maxRework: 1 } },
+      limits: { subAgentsDefault: 1, subAgentsMax: 2, subAgentsMin: 1 } },
     "/api/projects/sample/pages/sheet-2/worksheet": {
       sheet: page.sheetName, area: "A1:D2", orientation: "landscape", merges: ["B2:C2"], shapes: [],
       grid: { columnsEmu: Array(4).fill(400000), rowsEmu: [250000, 300000], maxDigitWidthPx: 7 },

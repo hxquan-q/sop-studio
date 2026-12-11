@@ -522,7 +522,6 @@ fn chat_events_round_trip() -> TestResult {
                     state: TaskState::AwaitingAnswer {
                         question_id: "q1".into(),
                     },
-                    rework: 0,
                     operation_ids: vec!["OP-20".into()],
                     job_id: None,
                 },
@@ -583,6 +582,14 @@ fn chat_events_round_trip() -> TestResult {
     );
     assert_eq!(written["baseVersion"], 3);
     assert_eq!(written["state"], json!({ "kind": "draft" }));
+
+    // 旧账本项带返工轮数、停在核验中，照样能读。
+    let legacy: LedgerTask = serde_json::from_value(json!({
+        "id": "k1", "conversationId": "c1", "title": "补齐 OP-20 物料", "doneWhen": "",
+        "step": "draft", "dependsOn": [], "state": {"kind": "verifying"}, "rework": 2,
+        "operationIds": ["OP-20"]
+    }))?;
+    assert_eq!(legacy.state, TaskState::Verifying);
     Ok(())
 }
 

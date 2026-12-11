@@ -39,7 +39,7 @@ const settings: SettingsState = {
   settings: {
     providers: [{ id: "local", name: "本地模型", baseUrl: "http://127.0.0.1:9000/v1", keySet: true,
       models: [{ id: "model", contextWindow: 8192, maxOutputTokens: 1024, vision: false }] }],
-    subAgents: 2, limits: { maxRework: 2, subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
+    subAgents: 2, limits: { subAgentsMin: 1, subAgentsMax: 4, subAgentsDefault: 2 },
   },
 };
 

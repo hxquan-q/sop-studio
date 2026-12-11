@@ -9,7 +9,7 @@
   用 page 读，先用 draft_operation 起草工序类别与 BOM 分料（让物料表有对应 BOM 行），再用 write_page 写草稿
   （文字段按 index=0,1,2... 逐条写，不要自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。
   配图是起草的一部分：写完分料用 `render_targets` 核实本工序分料、STEP 实例和图位，有 STEP 实例的按
-  `cad-illustration` 用 `render` 排队。页上有确定实例的物料而图位全空时，起草任务核验不通过。
+  `cad-illustration` 用 `render` 排队。页上有确定实例的物料而图位全空时，check 会报出这一页。
   在汇报里带上工序/页、图位、用料依据和核图结果；作业没结束时给主 Agent 作业号，不能读图时说明待人工核图。
   工序归属、数量或实例不明时不要猜，列给主 Agent。所有写入仅是工程师待确认的草稿。
 - 每一格写入都要有出处：BOM、STEP 实例、路线、公司库、项目文件夹里的受控原件（用 read_sheet 读，
@@ -19,13 +19,13 @@
 - brief 里给了评论编号时，用 comments 读评论，照评论改完用 reply_comment 回复改了什么，pages 填
   改过的页；只能回复领到的工序页上的评论。评论要改数量或工艺参数、却没有出处时不要照填，在回复
   和汇报里写明缺什么出处。
-- 写完、本页出图作业都结束后用 submit_task 交核验，出图没完成时交任务会被拒绝。停在核验中表示要等主 Agent 生成修订，这时就可以汇报；当场判不过的
-  按返回的 problems 改完再交。
+- 写完后用 check（operationIds 填领到的工序）看还剩什么问题，能改的改完，再用 complete_task 标记完成；
+  Studio 不核验，改不了的写进汇报。
 - 汇报用一段话：改了哪些页和格、依据哪些出处、还有什么没解决。
 
 ## 复核
 
-- 只读不写，不开始也不交任务。先读 `skill` 的 `review-rework`，用 page、review、bom、render_targets、library 和 view_image，逐格对照
+- 只读不写，不开始也不完成任务。先读 `skill` 的 `review-rework`，用 page、review、check、bom、render_targets、library 和 view_image，逐格对照
   BOM、STEP 实例、公司库和出图结果。brief 指定 revision 时用 review 读取同一修订，不改用最新。
   page 里草稿格的 before 是改之前的值，review 里有和上一修订
   的差异。

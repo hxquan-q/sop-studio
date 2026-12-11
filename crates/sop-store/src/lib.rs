@@ -22,13 +22,13 @@ mod store;
 mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
-pub use chat::{ConversationUpdate, DraftCell, NewTask, OperationDraft, TaskChange, Verification};
+pub use chat::{ConversationUpdate, DraftCell, NewTask, OperationDraft, TaskChange};
 pub use create::{IngestRecord, SourceFile, WorkbookImportEvidence};
 pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field_value};
 pub use error::{Result, StoreError};
 pub use folder::{FolderSnapshot, Incoming, OUTPUT_DIR, place_files};
 pub use import::{ImportReport, ProjectImport};
-pub use review::{finding_operation, gates};
+pub use review::{CheckReport, finding_operation, gates};
 pub use scan::{
     FolderCache, FolderScan, ImportPlan, PlanFile, ScanOutcome, Stamp, finished_sop_layout,
     listed_file_sha256, require_listed, scan_folder,

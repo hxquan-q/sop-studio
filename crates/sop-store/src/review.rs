@@ -6,10 +6,10 @@ use std::fs;
 use rusqlite::{OptionalExtension, params};
 use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
-    Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, MaterialLine, MaterialRole,
-    Operation, Page, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate,
-    RevisionOrigin, Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind,
-    Verdict, WorkState, WorkbookFreshness,
+    Confirmation, FieldRef, FileChange, Finding, Layout, MaterialLine, MaterialRole, Operation,
+    Page, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin,
+    Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState,
+    WorkbookFreshness,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -226,8 +226,19 @@ fn has_pages(pages: &[Page], operation_id: &str) -> bool {
     pages.iter().any(|p| p.operation_id == operation_id)
 }
 
-/// 核验不过时最多列出的原因条数。
-const MAX_STEP_PROBLEMS: usize = 10;
+/// 检查结果里最多列出的问题条数。
+const MAX_CHECK_PROBLEMS: usize = 10;
+
+/// [`Store::check_problems`] 的结果。只报问题，不挡任何操作。
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// 前 [`MAX_CHECK_PROBLEMS`] 条问题，每条写明哪页哪格。
+    pub problems: Vec<String>,
+    /// 问题总数，可能多于 `problems`。
+    pub total: usize,
+    /// 与当前页面一致的修订号，复审发现取自它；没有时复审发现不计入，要生成修订后才更新。
+    pub revision: Option<u32>,
+}
 
 /// 发现所属的工序：整道工序的发现直接给出，其余按所在页。
 pub fn finding_operation<'a>(f: &'a Finding, pages: &'a [Page]) -> Option<&'a str> {
@@ -250,15 +261,6 @@ fn describe(f: &Finding) -> String {
 
 fn is_agent_draft(f: &Finding) -> bool {
     f.id.starts_with("agent-draft:")
-}
-
-fn trim_problems(mut problems: Vec<String>) -> Vec<String> {
-    if problems.len() > MAX_STEP_PROBLEMS {
-        let rest = problems.len() - MAX_STEP_PROBLEMS;
-        problems.truncate(MAX_STEP_PROBLEMS);
-        problems.push(format!("另有 {rest} 项"));
-    }
-    problems
 }
 
 /// 对账用的一行 BOM 及其在整份 BOM 里的层级。
@@ -313,10 +315,6 @@ fn audit_bom<'a>(keys: &'a [BomKey<'a>]) -> Vec<sop_audit::BomRow<'a>> {
             source: &k.line.source,
         })
         .collect()
-}
-
-fn no_ingest() -> Vec<String> {
-    vec!["项目还没有导入记录".to_owned()]
 }
 
 pub(crate) fn required(value: &str, what: &str) -> Result<String> {
@@ -800,98 +798,89 @@ impl Store {
         }
     }
 
-    /// 按主流程的一步从项目数据核验，返回没做到的地方，空表示通过。起草和复审要对照
-    /// 当前页面的修订，修订落后于页面时返回 `None`，等下次生成修订后再核验。
-    pub(crate) fn step_problems(
+    /// 查项目里还剩的问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、
+    /// 起草的缺项，以及页上有确定 STEP 实例的物料而图位全空的页。给了 `operation_ids`
+    /// 只报这些工序。复审发现只取与当前页面一致的修订，页面改过后要重新生成才更新。
+    pub fn check_problems(
         &self,
         id: &str,
-        step: FlowStep,
-        operation_ids: &[String],
-    ) -> Result<Option<Vec<String>>> {
-        let problems = match step {
-            FlowStep::Import => match self.review_ingest(id)? {
-                Some(_) => Vec::new(),
-                None => no_ingest(),
-            },
-            FlowStep::BomMatch => match self.review_ingest(id)? {
-                Some(ingest) => {
-                    let settled = self.settled_findings(id)?;
-                    ingest
-                        .findings
-                        .iter()
-                        .filter(|f| f.id.starts_with("bom:") && !settled.contains(&f.id))
-                        .map(describe)
-                        .collect()
-                }
-                None => no_ingest(),
-            },
-            FlowStep::Generate => match self.revision_currency(id)? {
-                RevisionCurrency::Current(_) => Vec::new(),
-                RevisionCurrency::Stale => {
-                    vec!["最新修订与当前页面不一致，或还没有修订".to_owned()]
-                }
-                RevisionCurrency::UnwritableDraft(err) => vec![err.to_string()],
-            },
-            FlowStep::Draft | FlowStep::Review => match self.current_revision(id)? {
-                Some(rev) => {
-                    return self
-                        .revision_problems(id, step, operation_ids, &rev)
-                        .map(Some);
-                }
-                None => return Ok(None),
-            },
-        };
-        Ok(Some(trim_problems(problems)))
-    }
-
-    /// 起草和复审两步按修订 `rev` 的复审结论核验；`rev` 须是当前页面的修订。
-    pub(crate) fn revision_problems(
-        &self,
-        id: &str,
-        step: FlowStep,
-        operation_ids: &[String],
-        rev: &Revision,
-    ) -> Result<Vec<String>> {
+        operation_ids: Option<&[String]>,
+    ) -> Result<CheckReport> {
         let pages = self.pages(id)?;
-        let in_scope = |f: &&Finding| {
-            step != FlowStep::Draft
-                || finding_operation(f, &pages)
-                    .is_some_and(|op| operation_ids.iter().any(|o| o == op))
+        let in_scope = |operation: Option<&str>| {
+            operation_ids.is_none_or(|ids| operation.is_some_and(|op| ids.iter().any(|o| o == op)))
         };
-        let mut problems: Vec<String> = self
-            .review_with_gates(id)?
-            .history
-            .audits
-            .iter()
-            .filter(|a| a.revision == rev.number)
-            .flat_map(|a| a.findings.iter())
-            .filter(|f| f.severity == Severity::Blocking && !is_agent_draft(f))
-            .filter(in_scope)
-            .map(describe)
-            .collect();
-        if step == FlowStep::Draft
-            && let Some(ingest) = self.review_ingest(id)?
-        {
+        let finding_in_scope = |f: &&Finding| in_scope(finding_operation(f, &pages));
+        let mut problems = Vec::new();
+        let revision = match self.revision_currency(id)? {
+            RevisionCurrency::Current(rev) => {
+                problems.extend(
+                    self.review_with_gates(id)?
+                        .history
+                        .audits
+                        .iter()
+                        .filter(|a| a.revision == rev.number)
+                        .flat_map(|a| a.findings.iter())
+                        .filter(|f| f.severity == Severity::Blocking && !is_agent_draft(f))
+                        .filter(finding_in_scope)
+                        .map(describe),
+                );
+                Some(rev.number)
+            }
+            RevisionCurrency::Stale => None,
+            RevisionCurrency::UnwritableDraft(err) => {
+                let operation = match &err {
+                    WriteError::CellTextLimit { page, .. } => pages
+                        .iter()
+                        .find(|p| p.id == *page)
+                        .map(|p| p.operation_id.as_str()),
+                    _ => None,
+                };
+                if in_scope(operation) {
+                    problems.push(err.to_string());
+                }
+                None
+            }
+        };
+        if let Some(ingest) = self.review_ingest(id)? {
+            let settled = self.settled_findings(id)?;
+            problems.extend(
+                ingest
+                    .findings
+                    .iter()
+                    .filter(|f| f.id.starts_with("bom:") && !settled.contains(&f.id))
+                    .filter(finding_in_scope)
+                    .map(describe),
+            );
             let project = self.project(id)?;
             problems.extend(
                 sop_audit::recipe_draft_findings(&project, &pages, &ingest.findings)
                     .iter()
-                    .filter(in_scope)
+                    .filter(finding_in_scope)
                     .filter(|f| !self.covered_by_agent_draft(id, f))
                     .map(describe),
             );
-            problems.extend(self.unillustrated_pages(id, &pages, &ingest, operation_ids)?);
+            let scoped: Vec<&Page> = pages
+                .iter()
+                .filter(|p| in_scope(Some(&p.operation_id)))
+                .collect();
+            problems.extend(self.unillustrated_pages(id, &scoped, &ingest)?);
         }
-        Ok(trim_problems(problems))
+        let total = problems.len();
+        problems.truncate(MAX_CHECK_PROBLEMS);
+        Ok(CheckReport {
+            problems,
+            total,
+            revision,
+        })
     }
 
-    /// 起草核验：页上有在 STEP 里能确定找到实例的物料，图位却都空着，这道工序还没起草完。
+    /// 页上有在 STEP 里能确定找到实例的物料，图位却都空着，这道工序还没起草完。
     fn unillustrated_pages(
         &self,
         id: &str,
-        pages: &[Page],
+        pages: &[&Page],
         ingest: &IngestRecord,
-        operation_ids: &[String],
     ) -> Result<Vec<String>> {
         match self.step_source(id) {
             Ok(_) => {}
@@ -900,10 +889,7 @@ impl Store {
         }
         let library = self.library()?;
         let mut out = Vec::new();
-        for page in pages
-            .iter()
-            .filter(|p| operation_ids.contains(&p.operation_id))
-        {
+        for page in pages {
             let has_slot = library
                 .layouts
                 .iter()
@@ -913,7 +899,7 @@ impl Store {
             }
             if let Some(m) = page.materials.iter().find(|m| has_sure_instance(ingest, m)) {
                 out.push(format!(
-                    "工序页 {} 的图位都空着，物料「{}」在 STEP 里有确定实例：按 cad-illustration 出图，出图作业完成后再交",
+                    "工序页 {} 的图位都空着，物料「{}」在 STEP 里有确定实例：按 cad-illustration 出图",
                     page.id, m.name
                 ));
             }
@@ -921,7 +907,7 @@ impl Store {
         Ok(out)
     }
 
-    /// 起草核验时，HSF/ESD 与工序类别只要 Agent 已写入草稿即不再打回任务（签署门禁仍由工程师确认把关）。
+    /// HSF/ESD 与工序类别只要 Agent 已写入草稿，检查就不再报（签署门禁仍由工程师确认把关）。
     fn covered_by_agent_draft(&self, id: &str, finding: &Finding) -> bool {
         let Some(page_id) = finding.page_id.as_deref() else {
             return false;

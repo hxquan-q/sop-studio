@@ -329,10 +329,10 @@ fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
     Ok(())
 }
 
-/// 带 STEP 的导入项目里，页上物料有图号完全一致的实例而图位全空，起草任务核验不通过；
-/// 挂上图后通过。
+/// 带 STEP 的导入项目里，页上物料有图号完全一致的实例而图位全空，check 报出这一页，
+/// 起草任务照样能标记完成；挂上图后不再报。
 #[test]
-fn draft_task_needs_a_panel_when_its_material_has_a_step_instance() -> TestResult {
+fn check_reports_an_empty_panel_when_a_material_has_a_step_instance() -> TestResult {
     let (dir, mut store) = store()?;
     let project: Project = serde_json::from_value(json!({
         "id": ID, "name": "示例产品", "model": "M-1", "revision": "V1.00",
@@ -420,41 +420,30 @@ fn draft_task_needs_a_panel_when_its_material_has_a_step_instance() -> TestResul
     let turn = store
         .start_turn(&cid, message, ChatMode::Dispatch, model)?
         .id;
-    let draft = |store: &mut Store| -> Result<String, Box<dyn Error>> {
-        let task = store.add_task(
-            &cid,
-            Some(&turn),
-            &agent,
-            NewTask {
-                title: "起草 OP2".into(),
-                done_when: "分料、正文和配图齐全".into(),
-                step: FlowStep::Draft,
-                depends_on: Vec::new(),
-                operation_ids: vec!["OP2".into()],
-            },
-        )?;
-        store.update_task(&cid, &task.id, Some(&turn), &agent, TaskChange::Start)?;
-        store.submit_task(&cid, &task.id, Some(&turn), &agent)?;
-        Ok(task.id)
-    };
-
-    let first = draft(&mut store)?;
-    let rev = store.generate(ID)?;
-    let verdicts = store.verify_waiting(ID, &rev)?;
-    let unillustrated = verdicts
-        .iter()
-        .find(|v| v.task.id == first)
-        .ok_or("任务没有被核验")?;
-    assert_eq!(unillustrated.task.state, TaskState::InProgress);
+    let task = store.add_task(
+        &cid,
+        Some(&turn),
+        &agent,
+        NewTask {
+            title: "起草 OP2".into(),
+            done_when: "分料、正文和配图齐全".into(),
+            step: FlowStep::Draft,
+            depends_on: Vec::new(),
+            operation_ids: vec!["OP2".into()],
+        },
+    )?;
+    store.update_task(&cid, &task.id, Some(&turn), &agent, TaskChange::Start)?;
+    let ops = ["OP2".to_owned()];
+    let unillustrated = store.check_problems(ID, Some(&ops))?;
     assert!(
         unillustrated
             .problems
             .iter()
             .any(|p| p.contains("图位都空着")),
-        "{:?}",
-        unillustrated.problems
+        "{unillustrated:?}"
     );
-    store.update_task(&cid, &first, Some(&turn), &agent, TaskChange::Cancel)?;
+    let done = store.update_task(&cid, &task.id, Some(&turn), &agent, TaskChange::Complete)?;
+    assert_eq!(done.state, TaskState::Done);
 
     let mut page = store.page(ID, "OP2")?;
     let media = store.project_file(ID, "media")?;
@@ -474,20 +463,13 @@ fn draft_task_needs_a_panel_when_its_material_has_a_step_instance() -> TestResul
     let project = store.project(ID)?;
     store.put_project(&project, &[page])?;
 
-    let second = draft(&mut store)?;
-    let rev = store.generate(ID)?;
-    let illustrated = store
-        .verify_waiting(ID, &rev)?
-        .into_iter()
-        .find(|v| v.task.id == second)
-        .ok_or("任务没有被核验")?;
+    let illustrated = store.check_problems(ID, Some(&ops))?;
     assert!(
         !illustrated
             .problems
             .iter()
             .any(|p| p.contains("图位都空着")),
-        "{:?}",
-        illustrated.problems
+        "{illustrated:?}"
     );
     Ok(())
 }

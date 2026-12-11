@@ -3515,7 +3515,7 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         "draft_operation",
         "render",
         "start_task",
-        "submit_task",
+        "complete_task",
         "dispatch",
         "generate",
         "ask",
@@ -3659,7 +3659,7 @@ async fn mcp_plan_mode_waits_for_approval() -> TestResult {
 }
 
 #[tokio::test]
-async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> TestResult {
+async fn mcp_generate_and_check_work_when_the_output_copy_fails() -> TestResult {
     let mut chat = chat(ChatMode::Dispatch, Some(ID))?;
     let folder = chat._dir.path().join("示例产品");
     fs::create_dir_all(&folder)?;
@@ -3674,13 +3674,6 @@ async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> Tes
             ..ProjectPatch::default()
         },
     )?;
-    let task = json!({"title": "补齐用量", "doneWhen": "用量与 BOM 一致", "step": "draft", "operationIds": ["OP2"]});
-    let task = chat.main.ok("add_task", task).await?;
-    let task = task["id"].as_str().ok_or("任务没有编号")?.to_owned();
-    chat.main.ok("start_task", json!({"taskId": task})).await?;
-    let early = chat.main.ok("submit_task", json!({"taskId": task})).await?;
-    assert_eq!(early["task"]["state"], json!({"kind": "verifying"}));
-
     let generated = chat.main.ok("generate", json!({})).await?;
     assert_eq!(generated["revision"], 1);
     assert!(
@@ -3694,15 +3687,11 @@ async fn mcp_generate_verifies_waiting_tasks_when_the_output_copy_fails() -> Tes
             .to_string()
             .contains(folder.to_string_lossy().as_ref())
     );
-    assert_eq!(generated["verified"][0]["task"], task.as_str());
-    let state = chat
-        .side
-        .tasks(&chat.cid)?
-        .into_iter()
-        .find(|t| t.id == task)
-        .map(|t| t.state)
-        .ok_or("账本里没有这一项")?;
-    assert!(!matches!(state, TaskState::Verifying), "{state:?}");
+    let checked = chat
+        .main
+        .ok("check", json!({"operationIds": ["OP2"]}))
+        .await?;
+    assert_eq!(checked["revision"], 1, "{checked}");
     Ok(())
 }
 
@@ -3713,25 +3702,19 @@ async fn mcp_ledger_and_questions() -> TestResult {
     let first = chat.main.ok("add_task", add("补齐用量")).await?;
     let first = first["id"].as_str().ok_or("任务没有编号")?.to_owned();
     chat.main.ok("start_task", json!({"taskId": first})).await?;
-    // 还没有修订：停在核验中，生成修订后 Studio 核验。
-    let early = chat
+    // 还没有修订也直接完成，Studio 不核验。
+    let done = chat
         .main
-        .ok("submit_task", json!({"taskId": first}))
+        .ok("complete_task", json!({"taskId": first}))
         .await?;
-    assert_eq!(early["task"]["state"], json!({"kind": "verifying"}));
-    let generated = chat.main.ok("generate", json!({})).await?;
-    assert_eq!(generated["revision"], 1);
-    assert_eq!(generated["verified"][0]["task"], first.as_str());
-    let verdict = chat
-        .side
-        .tasks(&chat.cid)?
-        .into_iter()
-        .find(|t| t.id == first)
-        .map(|t| t.state)
-        .ok_or("账本里没有第一项")?;
+    assert_eq!(done["state"], json!({"kind": "done"}));
+    let checked = chat.main.ok("check", json!({})).await?;
+    assert_eq!(checked["revision"], Value::Null, "{checked}");
     assert!(
-        matches!(verdict, TaskState::Done | TaskState::InProgress),
-        "{verdict:?}"
+        checked["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("generate")),
+        "{checked}"
     );
 
     let second = chat.main.ok("add_task", add("核对间隙")).await?;

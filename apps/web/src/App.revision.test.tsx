@@ -56,7 +56,7 @@ function fixture(start: number | null = 2) {
     if (pathname.endsWith("/comments") || pathname.endsWith("/conversations")) return Response.json([]);
     if (pathname === "/api/render") return Response.json({ available: false });
     if (pathname === "/api/chat/settings") return Response.json({
-      providers: [], subAgents: 1, limits: { maxRework: 1, subAgentsMin: 1, subAgentsMax: 2, subAgentsDefault: 1 },
+      providers: [], subAgents: 1, limits: { subAgentsMin: 1, subAgentsMax: 2, subAgentsDefault: 1 },
     });
     if (init?.method === "POST" && ["/api/projects/demo/generate", "/api/projects/demo/revisions"].includes(pathname)) return result;
     return new Response("", { status: 404 });

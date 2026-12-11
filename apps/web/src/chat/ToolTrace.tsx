@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, Pause, PenLine, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, Pause, PenLine, ScanSearch, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
 import { useId } from "react";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
@@ -33,7 +33,8 @@ function blockHint({ tool, outcome }: ToolCall) {
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
   bom: FileSpreadsheet, generate: FileSpreadsheet, write_page: PenLine, render: FileImage,
-  render_status: FileImage, view_image: FileImage, tasks: ListChecks, start_task: ListChecks, submit_task: ListChecks,
+  render_status: FileImage, view_image: FileImage, tasks: ListChecks, start_task: ListChecks, complete_task: ListChecks,
+  check: ScanSearch,
 };
 
 export function ToolTrace({ calls, phase, jobs, connected, anchor, questionAction }: {

@@ -13,7 +13,7 @@ const chatSettings = {
     models: [{ id: "m", contextWindow: 8192, maxOutputTokens: 1024, vision: false }],
   }],
   subAgents: 3,
-  limits: { maxRework: 3, subAgentsMin: 1, subAgentsMax: 8, subAgentsDefault: 3 },
+  limits: { subAgentsMin: 1, subAgentsMax: 8, subAgentsDefault: 3 },
 };
 const conversation = {
   id: "c1", title: "对话", mode: "dispatch", model, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",

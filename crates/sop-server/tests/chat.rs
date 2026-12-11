@@ -27,8 +27,8 @@ use sop_agent::fake::FakeLauncher;
 use sop_ingest::ProductDraft;
 use sop_model::{
     ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FlowStep,
-    JobState, ModelRef, Page, Project, Revision, SubAgentState, TaskState, ToolOutcome, Turn,
-    TurnOutcome, UserMessage,
+    JobState, ModelRef, Page, Project, Revision, SubAgentState, ToolOutcome, Turn, TurnOutcome,
+    UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{NewTask, Store, StoreError, sha256_hex};
@@ -177,7 +177,7 @@ async fn scripted_tool(h: &Harness, text: &str) -> Result<(Turn, Value), Box<dyn
 }
 
 #[tokio::test]
-async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> TestResult {
+async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     let mut lib = library()?;
     lib.layouts.clear(); // Use the same built-in workbook choice as a new project.
@@ -301,44 +301,32 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
     assert_eq!(h.side.latest_revision(id)?, Some(r1.clone()));
 
-    let mut tasks = Vec::new();
-    for step in [FlowStep::Generate, FlowStep::Review] {
-        let task = h.side.add_task(
-            &h.cid,
-            None,
-            &Actor::Engineer { name: None },
-            NewTask {
-                title: format!("核验 {step:?}"),
-                done_when: "有当前有效工作簿".into(),
-                step,
-                depends_on: Vec::new(),
-                operation_ids: vec![page.operation_id.clone()],
-            },
-        )?;
-        h.mcp(&token, "start_task", json!({"taskId": task.id}))
-            .await?;
-        let submitted = h
-            .mcp(&token, "submit_task", json!({"taskId": task.id}))
-            .await?;
-        if step == FlowStep::Generate {
-            assert_eq!(
-                submitted["task"]["state"]["kind"], "inProgress",
-                "{submitted}"
-            );
-            assert!(
-                submitted["problems"][0]
-                    .as_str()
-                    .is_some_and(|problem| problem.contains("A5") && problem.contains("32767")),
-                "{submitted}"
-            );
-        } else {
-            assert_eq!(
-                submitted["task"]["state"]["kind"], "verifying",
-                "{submitted}"
-            );
-        }
-        tasks.push(task.id);
-    }
+    let task = h.side.add_task(
+        &h.cid,
+        None,
+        &Actor::Engineer { name: None },
+        NewTask {
+            title: "生成有效工作簿".into(),
+            done_when: "有当前有效工作簿".into(),
+            step: FlowStep::Generate,
+            depends_on: Vec::new(),
+            operation_ids: vec![page.operation_id.clone()],
+        },
+    )?;
+    h.mcp(&token, "start_task", json!({"taskId": task.id}))
+        .await?;
+    let checked = h.mcp(&token, "check", json!({})).await?;
+    assert_eq!(checked["revision"], Value::Null, "{checked}");
+    assert!(
+        checked["problems"][0]
+            .as_str()
+            .is_some_and(|problem| problem.contains("A5") && problem.contains("32767")),
+        "{checked}"
+    );
+    let completed = h
+        .mcp(&token, "complete_task", json!({"taskId": task.id}))
+        .await?;
+    assert_eq!(completed["state"]["kind"], "done", "{completed}");
     let (status, saved) = h
         .http(
             Method::POST,
@@ -355,21 +343,9 @@ async fn overlong_recipe_preserves_saved_review_and_allows_task_recovery() -> Te
     let review = h.mcp(&token, "review", json!({})).await?;
     assert_eq!(review["revision"], 2, "{review}");
     assert_eq!(review["current"], true, "{review}");
-    let submitted = h
-        .mcp(&token, "submit_task", json!({"taskId": tasks[0]}))
-        .await?;
-    assert_eq!(submitted["task"]["state"]["kind"], "done", "{submitted}");
-    let review_task = h
-        .side
-        .tasks(&h.cid)?
-        .into_iter()
-        .find(|task| task.id == tasks[1])
-        .ok_or("没有复审任务")?;
-    assert_eq!(
-        review_task.state,
-        TaskState::Done,
-        "无拦截的 R2 应完成等待中的复审任务"
-    );
+    let checked = h.mcp(&token, "check", json!({})).await?;
+    assert_eq!(checked["revision"], 2, "{checked}");
+    assert_eq!(checked["total"], 0, "无拦截的 R2 没有剩余问题：{checked}");
 
     let layout = h
         .side
