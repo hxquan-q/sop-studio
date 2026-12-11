@@ -17,9 +17,9 @@ use sop_ingest::{MatchReport, ProductDraft, read_route};
 use sop_model::{
     Actor, AnswerChoice, AskOption, ChatMode, CommentBody, CommentState, CommentTarget,
     CompanyLibrary, DRAFT_LABEL, EventBody, FieldRef, FileChange, Finding, FlowStep, HeaderField,
-    HeaderFlag, MaterialAttr, ModelRef, NewComment, OperationKind, Page, Project, ProposalState,
-    Quantity, Rect, Severity, SignGate, SignRole, Source, SourceKind, TaskState, TextSection,
-    TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
+    HeaderFlag, MaterialAttr, ModelRef, NewComment, OperationKind, Page, Project, ProjectPatch,
+    ProposalState, Quantity, Rect, Severity, SignGate, SignRole, Source, SourceKind, TaskState,
+    TextSection, TurnOutcome, UserMessage, Verdict, View, WorkState, WriteState,
 };
 use sop_store::{
     DraftCell, NewTask, OperationDraft, ProjectImport, ProposalDraft, RecipeUpdate, RenderDraft,
@@ -2152,7 +2152,6 @@ fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
         "{open:?}"
     );
     assert_eq!(open.revision, None);
-    assert_eq!(open.total, open.problems.len());
     // 只看工序时不列不属于任何工序的 BOM 待核项。
     let scoped = store.check_problems(IMPORTED, Some(&["OP2".to_owned()]))?;
     assert!(
@@ -2192,6 +2191,99 @@ fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
 
     ask_and_answer(&mut store, "q2", AnswerChoice::Choice { index: 0 })?;
     assert!(!bom_open(&store)?);
+    Ok(())
+}
+
+/// 已有工序页时，Agent 改名称和型号要照工程师的答复，所填的值在答复里单独写出，页眉跟着改。
+#[test]
+fn agent_renames_a_project_with_pages_as_the_engineer_answered() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (cid, turn) = running_turn(&mut store)?;
+    let rename = |name: &str| ProjectPatch {
+        name: Some(name.into()),
+        model: Some("M-2 甲".into()),
+        ..ProjectPatch::default()
+    };
+    let unasked = store.update_project_meta(ID, Some(&turn), &agent(), rename("新名称"));
+    assert!(
+        matches!(&unasked, Err(StoreError::Conflict(m)) if m.contains("answer")),
+        "{unasked:?}"
+    );
+    let unanswered =
+        store.update_project_meta_as_answered(ID, &turn, &agent(), rename("新名称"), "q1");
+    assert!(
+        matches!(unanswered, Err(StoreError::Invalid(_))),
+        "{unanswered:?}"
+    );
+    store.append_event(
+        &cid,
+        Some(&turn),
+        &agent(),
+        EventBody::Ask {
+            question_id: "q1".into(),
+            prompt: "项目名称和型号填什么？".into(),
+            options: vec![AskOption {
+                label: "名称「新名称」、型号「M-2 甲」".into(),
+                sources: Vec::new(),
+            }],
+            findings: Vec::new(),
+            cad_selection: None,
+        },
+    )?;
+    store.append_event(
+        &cid,
+        None,
+        &Actor::Engineer { name: None },
+        EventBody::Answer {
+            question_id: "q1".into(),
+            answer: AnswerChoice::Choice { index: 0 },
+        },
+    )?;
+    // 答复里没有的值、从答复里截出的一段、整段选项文字都不算。
+    for name in ["别的名称", "新名", "名称「新名称」、型号「M-2 甲」"] {
+        let refused =
+            store.update_project_meta_as_answered(ID, &turn, &agent(), rename(name), "q1");
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(m)) if m.contains(name)),
+            "{refused:?}"
+        );
+    }
+    // 引号里的一段只取前几个词也不算。
+    let partial = ProjectPatch {
+        model: Some("M-2".into()),
+        ..ProjectPatch::default()
+    };
+    let partial = store.update_project_meta_as_answered(ID, &turn, &agent(), partial, "q1");
+    assert!(
+        matches!(&partial, Err(StoreError::Invalid(m)) if m.contains("「M-2」")),
+        "{partial:?}"
+    );
+    // 问题没问到的项不按它的答复改。
+    let revision = ProjectPatch {
+        revision: Some("M-2".into()),
+        ..ProjectPatch::default()
+    };
+    let unasked = store.update_project_meta_as_answered(ID, &turn, &agent(), revision, "q1");
+    assert!(
+        matches!(&unasked, Err(StoreError::Invalid(m)) if m.contains("没有问版本")),
+        "{unasked:?}"
+    );
+    assert_eq!(store.project(ID)?.name, "示例产品");
+
+    let before = store.pages(ID)?;
+    assert!(!before.is_empty());
+    let updated =
+        store.update_project_meta_as_answered(ID, &turn, &agent(), rename("新名称"), "q1")?;
+    assert_eq!(
+        (updated.name.as_str(), updated.model.as_str()),
+        ("新名称", "M-2 甲")
+    );
+    for page in &before {
+        assert_eq!(
+            store.versioned_page(ID, &page.id)?.page.header.product,
+            "新名称 M-2 甲"
+        );
+    }
     Ok(())
 }
 

@@ -32,6 +32,8 @@ pub struct SheetPage {
     pub rows: Vec<SheetRow>,
     /// 这张表的非空行数。
     pub total: usize,
+    /// 下一段第一行的行号；这一段已到表尾时为空。
+    pub next_row: Option<u32>,
 }
 
 /// 工作簿按文件头认，CSV 按扩展名认；其余文件不当表格读。
@@ -78,6 +80,7 @@ pub fn read_sheet(
             sheet: None,
             rows: Vec::new(),
             total: 0,
+            next_row: None,
         });
     };
     let (name, rows) = tables
@@ -87,6 +90,7 @@ pub fn read_sheet(
     Ok(SheetPage {
         sheets,
         total: rows.len(),
+        next_row: rows.get(offset.saturating_add(limit)).map(|r| r.row),
         rows: rows.into_iter().skip(offset).take(limit).collect(),
         sheet: Some(name),
     })

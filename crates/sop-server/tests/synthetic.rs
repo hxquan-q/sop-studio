@@ -3773,13 +3773,15 @@ async fn mcp_ledger_and_questions() -> TestResult {
             question_id: "q2".into()
         })
     );
-    // 没有导入记录的项目里没有可裁定的待核项。
-    chat.main
+    // 没有导入记录的项目里没有可裁定的待核项，拒绝时说明 findings 该怎么填。
+    let unknown = chat
+        .main
         .blocked(
             "ask",
             json!({"question": "第 3 行按哪个实例？", "findings": ["bom:3:count"]}),
         )
         .await?;
+    assert!(unknown.contains("findings 留空"), "{unknown}");
     Ok(())
 }
 
@@ -3807,6 +3809,174 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
         .blocked("view_image", json!({"path":"media/a.png"}))
         .await?;
     assert!(reason.contains("人工核图"), "{reason}");
+    Ok(())
+}
+
+/// 最小的 XLSX：「页」表第 3～82、85～94 行 A 列有字，读第一段到第 82 行、下一段从第 85 行起。
+/// 绘图层：第 1 行（首个非空行之前）一个按样式着色的框；第 2 行三个选项形状（RGB 实心、空心、
+/// 主题色实心）和一个隐藏的兼容形状；第 83 行（两段之间的空行）一个带字的框；第 96 行
+/// （表尾之后）一张图。旧式绘图在第 2 行有一勾一空两个表单勾选框。
+fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rows: String = (3..=82)
+        .chain(85..=94)
+        .map(|r| {
+            format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>第{r}行</t></is></c></row>"#)
+        })
+        .collect();
+    let anchor = |col: u32, row: u32, body: &str| {
+        format!(
+            "<xdr:twoCellAnchor><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff>\
+             <xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to>\
+             <xdr:col>{col}</xdr:col><xdr:colOff>9525</xdr:colOff><xdr:row>{row}</xdr:row>\
+             <xdr:rowOff>9525</xdr:rowOff></xdr:to>{body}<xdr:clientData/></xdr:twoCellAnchor>"
+        )
+    };
+    // 形状：cNvPr 的属性、spPr 里的填充、spPr 之后的样式和文字。
+    let sp = |props: &str, fill: &str, tail: &str| {
+        format!(
+            r#"<xdr:sp><xdr:nvSpPr><xdr:cNvPr {props}/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>{fill}</xdr:spPr>{tail}</xdr:sp>"#
+        )
+    };
+    let solid = |color: &str| format!("<a:solidFill>{color}</a:solidFill>");
+    let drawing = [
+        anchor(
+            1,
+            0,
+            &sp(
+                r#"id="1" name="框 1""#,
+                "",
+                r#"<xdr:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></xdr:style>"#,
+            ),
+        ),
+        anchor(
+            1,
+            1,
+            &sp(
+                r#"id="2" name="选项 2""#,
+                &solid(r#"<a:srgbClr val="000000"/>"#),
+                "",
+            ),
+        ),
+        anchor(2, 1, &sp(r#"id="3" name="选项 3""#, "<a:noFill/>", "")),
+        anchor(
+            5,
+            1,
+            &sp(
+                r#"id="4" name="选项 4""#,
+                &solid(r#"<a:schemeClr val="tx1"/>"#),
+                "",
+            ),
+        ),
+        anchor(6, 1, &sp(r#"id="5" name="Check Box 1" hidden="1""#, "<a:noFill/>", "")),
+        anchor(
+            1,
+            82,
+            &sp(
+                r#"id="6" name="框 6""#,
+                "<a:noFill/>",
+                "<xdr:txBody><a:p><a:r><a:t>间隙</a:t></a:r></a:p></xdr:txBody>",
+            ),
+        ),
+        anchor(
+            1,
+            95,
+            r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="9" name="图片 9"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill><xdr:spPr/></xdr:pic>"#,
+        ),
+    ]
+    .concat();
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{REL}">{drawing}</xdr:wsDr>"#
+    );
+    let checkbox = |col: u32, text: &str, checked: &str| {
+        format!(
+            r#"<v:shape><v:textbox><div><font>{text}</font></div></v:textbox><x:ClientData ObjectType="Checkbox"><x:Anchor>{col}, 0, 1, 0, {}, 0, 2, 0</x:Anchor>{checked}</x:ClientData></v:shape>"#,
+            col + 1
+        )
+    };
+    let vml = format!(
+        r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel">{}{}</xml>"#,
+        checkbox(3, "是", "<x:Checked>1</x:Checked>"),
+        checkbox(4, "否", ""),
+    );
+    let parts = [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#.to_owned(),
+        ),
+        (
+            "_rels/.rels",
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+        ),
+        (
+            "xl/workbook.xml",
+            format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheets><sheet name="页" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheetData>{rows}</sheetData><drawing r:id="rId1"/><legacyDrawing r:id="rId2"/></worksheet>"#),
+        ),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId2" Type="{REL}/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/></Relationships>"#),
+        ),
+        ("xl/drawings/drawing1.xml", drawing),
+        ("xl/drawings/vmlDrawing1.vml", vml),
+    ];
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in parts {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(body.as_bytes())?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+/// 原件表格里的形状、图片和表单勾选框按锚点行归到各段，首行之前、两段之间和表尾之后的
+/// 对象都不漏；选项的着色与勾选状态都读得出，隐藏的兼容形状不列。
+#[tokio::test]
+async fn mcp_read_sheet_lists_drawn_options_and_checkboxes_by_row() -> TestResult {
+    let mut chat = chat(ChatMode::Dispatch, None)?;
+    let folder = stocked(chat._dir.path(), "新产品")?;
+    fs::write(folder.join("成品.xlsx"), drawn_workbook()?)?;
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let read = |offset: u32| json!({"path": "成品.xlsx", "sheet": "页", "offset": offset});
+    let first = chat.main.ok("read_sheet", read(0)).await?;
+    assert_eq!(first["next"], 80, "{first}");
+    let shape = |cell: &str, name: &str, filled: Value, fill: Value| json!({"cell": cell, "to": cell, "name": name, "kind": "shape", "preset": "roundRect", "filled": filled, "fill": fill});
+    let mut gap = shape("B83", "框 6", json!(false), Value::Null);
+    gap["text"] = json!("间隙");
+    assert_eq!(
+        first["shapes"],
+        json!([
+            shape("B1", "框 1", json!(true), Value::Null),
+            shape("B2", "选项 2", json!(true), json!("000000")),
+            shape("C2", "选项 3", json!(false), Value::Null),
+            {"cell": "D2", "kind": "checkbox", "checked": true, "text": "是"},
+            {"cell": "E2", "kind": "checkbox", "checked": false, "text": "否"},
+            shape("F2", "选项 4", json!(true), Value::Null),
+            gap,
+        ])
+    );
+    assert!(first.get("shapesError").is_none(), "{first}");
+    let rest = chat.main.ok("read_sheet", read(80)).await?;
+    assert_eq!(rest["rows"][0]["row"], 85, "{rest}");
+    assert_eq!(
+        rest["shapes"],
+        json!([{"cell": "B96", "to": "B96", "name": "图片 9", "kind": "picture"}])
+    );
     Ok(())
 }
 
@@ -3982,6 +4152,26 @@ async fn mcp_files_imports_only_for_a_main_agent_that_may_write() -> TestResult 
         approved = chat.main.ok("files", json!({})).await?;
     }
     assert_eq!(approved["import"]["kind"], "imported", "{approved}");
+
+    // 刚导入的项目起草缺项很多：check 每次列 10 条，next 和 offset 接着列。
+    let checked = chat.main.ok("check", json!({})).await?;
+    let total = usize::try_from(checked["total"].as_u64().ok_or("没有总数")?)?;
+    assert!(total > 10, "{checked}");
+    let listed = |v: &Value| v["problems"].as_array().map_or(0, Vec::len);
+    assert_eq!(listed(&checked), 10, "{checked}");
+    assert_eq!(checked["next"], 10, "{checked}");
+    let rest = chat.main.ok("check", json!({"offset": 10})).await?;
+    assert_eq!(listed(&rest), (total - 10).min(10), "{rest}");
+    assert_eq!(rest["offset"], 10);
+    let first = checked["problems"].as_array().ok_or("没有问题列表")?;
+    assert!(
+        rest["problems"]
+            .as_array()
+            .ok_or("没有问题列表")?
+            .iter()
+            .all(|p| !first.contains(p)),
+        "{rest}"
+    );
     Ok(())
 }
 

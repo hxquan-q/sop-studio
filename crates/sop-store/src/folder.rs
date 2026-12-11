@@ -118,7 +118,7 @@ impl Store {
 
     /// 改项目的名称、型号、版本或文件夹。名称或型号变了时，各工序页页眉的产品栏跟着改，
     /// 按普通保存页面写入，页面版本加一，写入者记为 `by`（对话里的改动带上轮次 `turn`）；
-    /// 已有工序页时这种改动只接受工程师。
+    /// 已有工序页时这种改动只接受工程师，或照工程师答复改（见 [`Self::update_project_meta_as_answered`]）。
     /// 新文件夹要存在，且不能是别的项目的文件夹，也不能是盘符根目录或 Studio 的数据目录。
     pub fn update_project_meta(
         &mut self,
@@ -126,6 +126,60 @@ impl Store {
         turn: Option<&str>,
         by: &Actor,
         patch: ProjectPatch,
+    ) -> Result<Project> {
+        self.patch_project(id, turn, by, patch, false)
+    }
+
+    /// Agent 照工程师在本轮对话里对 `question_id` 的答复改名称、型号或版本：给出的每个值都要
+    /// 逐字出现在答复里。值出自工程师，已有工序页时也照改页眉。
+    pub fn update_project_meta_as_answered(
+        &mut self,
+        id: &str,
+        turn: &str,
+        by: &Actor,
+        patch: ProjectPatch,
+        question_id: &str,
+    ) -> Result<Project> {
+        let cid = self.turn(turn)?.conversation_id;
+        if self.conversation(&cid)?.project_id.as_deref() != Some(id) {
+            return Err(StoreError::Invalid(format!("对话 {cid} 没有归到项目 {id}")));
+        }
+        let (prompt, answer) = self.question_answer(&cid, question_id)?;
+        let answer = answer.ok_or_else(|| crate::chat::no_answer(question_id))?;
+        let prompt = prompt.unwrap_or_default();
+        if patch.folder.is_some() {
+            return Err(StoreError::Invalid("项目文件夹不按答复改".into()));
+        }
+        for (what, words, value) in [
+            ("名称", &["名称", "项目名", "名字"][..], &patch.name),
+            ("型号", &["型号"][..], &patch.model),
+            ("版本", &["版本"][..], &patch.revision),
+        ] {
+            let Some(value) = value.as_deref().map(str::trim) else {
+                continue;
+            };
+            if !words.iter().any(|w| prompt.contains(w)) {
+                return Err(StoreError::Invalid(format!(
+                    "{question_id} 没有问{what}，不能按它的答复改{what}"
+                )));
+            }
+            if !states_value(&answer, value) {
+                return Err(StoreError::Invalid(format!(
+                    "{what}「{value}」不是工程师对 {question_id} 的答复「{answer}」里单独写出的值：\
+                     照抄答复里用引号括起或用标点隔开的那一段"
+                )));
+            }
+        }
+        self.patch_project(id, Some(turn), by, patch, true)
+    }
+
+    fn patch_project(
+        &mut self,
+        id: &str,
+        turn: Option<&str>,
+        by: &Actor,
+        patch: ProjectPatch,
+        answered: bool,
     ) -> Result<Project> {
         let mut project = self.project(id)?;
         let before = product_label(&project);
@@ -156,14 +210,17 @@ impl Store {
             }
             project.folder = Some(folder);
         }
-        // 改页眉不是 Agent 草稿，署名前查不出来：有工序页以后，名称和型号只由工程师改。
+        // 改页眉不是 Agent 草稿，署名前查不出来：有工序页以后，名称和型号只用工程师给的值。
         // 按字段比，拼成的页眉碰巧不变的改法也拦下。
         if (project.name != named.0 || project.model != named.1)
+            && !answered
             && !matches!(by, Actor::Engineer { .. })
             && !self.pages(id)?.is_empty()
         {
             return Err(StoreError::Conflict(
-                "项目已有工序页，名称和型号会改到每页页眉，请工程师在项目信息里改".into(),
+                "项目已有工序页，名称和型号会改到每页页眉：先用 ask 问工程师，答复后带 answer \
+                 （问题的 questionId）照答复改"
+                    .into(),
             ));
         }
         let product = product_label(&project);
@@ -475,6 +532,35 @@ fn folder_rel(rel: &str) -> Result<&Path> {
         return Err(StoreError::Invalid(format!("文件路径「{rel}」要以 / 分隔")));
     }
     safe_rel(rel)
+}
+
+/// `text` 里单独写出了 `value`：前后各是开头结尾、空白、引号或标点；紧跟在开引号后的要一直到
+/// 对应的闭引号，引号里的一段不能只取几个词。值本身不跨引号和列举的分隔符（整段
+/// 「名称「甲」、型号「乙」」不算一个值）。句点不算分隔，免得「V1」从「V1.01」里截出来。
+fn states_value(text: &str, value: &str) -> bool {
+    const QUOTES: [(char, char); 7] = [
+        ('「', '」'),
+        ('『', '』'),
+        ('“', '”'),
+        ('‘', '’'),
+        ('《', '》'),
+        ('【', '】'),
+        ('"', '"'),
+    ];
+    const BETWEEN: &str = "「」『』“”‘’\"'《》【】[]、，,；;";
+    let apart = |c: Option<char>| {
+        c.is_none_or(|c| c.is_whitespace() || BETWEEN.contains(c) || "：:。（）()".contains(c))
+    };
+    !value.is_empty()
+        && !value.contains(|c| BETWEEN.contains(c))
+        && text.match_indices(value).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + value.len()..].chars().next();
+            match QUOTES.iter().find(|(open, _)| before == Some(*open)) {
+                Some((_, close)) => after == Some(*close),
+                None => apart(before) && apart(after),
+            }
+        })
 }
 
 /// 文件名里不能用的字符换成下划线。

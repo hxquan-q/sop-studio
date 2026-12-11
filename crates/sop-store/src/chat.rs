@@ -234,6 +234,12 @@ fn refuse(task: &LedgerTask, change: &TaskChange) -> StoreError {
     StoreError::Conflict(format!("任务 {} 当前为「{state}」，不能{action}", task.id))
 }
 
+pub(crate) fn no_answer(question_id: &str) -> StoreError {
+    StoreError::Invalid(format!(
+        "本对话里没有工程师对 {question_id} 的答复（跳过的不算）"
+    ))
+}
+
 /// 每张有未确认草稿的页给一条阻断项，署名门禁用它挡住。
 pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> {
     let writes: Vec<PageWrite> = list(
@@ -1088,47 +1094,56 @@ impl Store {
                 ));
             }
         };
-        let events: Vec<ChatEvent> = list(
-            &self.db,
-            "SELECT body FROM events WHERE conversation_id = ?1
-             AND json_extract(body, '$.body.questionId') = ?2 ORDER BY seq",
-            params![cid, question_id],
-        )?;
-        let options = events.iter().find_map(|e| match &e.body {
-            EventBody::Ask {
-                prompt, options, ..
-            } => Some((prompt.to_uppercase(), options)),
-            _ => None,
-        });
-        if let Some((prompt, _)) = &options
+        let (prompt, text) = self.question_answer(cid, question_id)?;
+        if let Some(prompt) = prompt.map(|p| p.to_uppercase())
             && !words.iter().any(|w| prompt.contains(w))
         {
             return Err(StoreError::Invalid(format!(
                 "{question_id} 问的不是{topic}，不能按它的答复裁定"
             )));
         }
-        let options = options.map(|(_, options)| options);
-        let answer = events.iter().rev().find_map(|e| match (&e.actor, &e.body) {
-            (Actor::Engineer { .. }, EventBody::Answer { answer, .. }) => Some(answer),
-            _ => None,
-        });
-        let text = match (options, answer) {
-            (Some(options), Some(AnswerChoice::Choice { index })) => {
-                options.get(*index as usize).map(|o| o.label.clone())
-            }
-            (Some(_), Some(AnswerChoice::Other { text })) => Some(text.clone()),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            StoreError::Invalid(format!(
-                "本对话里没有工程师对 {question_id} 的答复（跳过的不算）"
-            ))
-        })?;
+        let text = text.ok_or_else(|| no_answer(question_id))?;
         Ok(Source {
             kind: SourceKind::Engineer,
             reference: format!("{question_id} 答复"),
             note: Some(text),
         })
+    }
+
+    /// 本对话里的问题原文，和工程师对它最后一次答复的文字（选中的选项或另填的话）。
+    /// 没问过时两者都为空；没答复或跳过时答复为空。
+    pub(crate) fn question_answer(
+        &self,
+        cid: &str,
+        question_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let events: Vec<ChatEvent> = list(
+            &self.db,
+            "SELECT body FROM events WHERE conversation_id = ?1
+             AND json_extract(body, '$.body.questionId') = ?2 ORDER BY seq",
+            params![cid, question_id],
+        )?;
+        let Some((prompt, options)) = events.iter().find_map(|e| match &e.body {
+            EventBody::Ask {
+                prompt, options, ..
+            } => Some((prompt, options)),
+            _ => None,
+        }) else {
+            return Ok((None, None));
+        };
+        let answer = events.iter().rev().find_map(|e| match (&e.actor, &e.body) {
+            (Actor::Engineer { .. }, EventBody::Answer { answer, .. }) => Some(answer),
+            _ => None,
+        });
+        let text = match answer {
+            Some(AnswerChoice::Choice { index }) => usize::try_from(*index)
+                .ok()
+                .and_then(|i| options.get(i))
+                .map(|o| o.label.clone()),
+            Some(AnswerChoice::Other { text }) => Some(text.clone()),
+            Some(AnswerChoice::Skipped) | None => None,
+        };
+        Ok((Some(prompt.clone()), text))
     }
 
     /// Agent 在运行中的一轮里为工序起草类别与分料，写入为待工程师确认的草稿。

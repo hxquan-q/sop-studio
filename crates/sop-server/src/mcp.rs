@@ -182,7 +182,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "read_sheet",
         access: Access::All,
-        description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
+        description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。XLSX 还给出这一段行里锚定的 shapes：形状（preset；filled 为是否着色，文件没写时为 null；fill 是 RGB 纯色值；文字）、图片和表单勾选框（checked），cell 是左上角所在单元格，隐藏的不列。页头的「有」「无」等选项常用实心与空心的形状或勾选框表示，按 cell 对照同一行的字样读。shapesError 说明哪部分读不出。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
     },
     ToolDef {
         name: "set_file_role",
@@ -202,7 +202,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "update_project",
         access: Access::Main,
-        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问（可把 bom 返回的 fields 里的料号、描述、版本列作选项），不要从文件名或表格标题推断。已有工序页时名称和型号会改到每页页眉，只能由工程师在项目信息里改，这里会被拒绝。",
+        description: "改项目的名称、型号或版本。这些值必须由工程师给出：不知道就先用 ask 问（可把 bom 返回的 fields 里的料号、描述、版本列作选项），不要从文件名或表格标题推断。照答复写时填 answer（问题的 questionId），问题要问到所改的名称、型号或版本，每个值照抄答复里用引号括起或标点隔开的那一段。已有工序页时名称和型号会改到每页页眉，不填 answer 会被拒绝。",
     },
     ToolDef {
         name: "project",
@@ -257,7 +257,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "check",
         access: Access::All,
-        description: "检查项目还剩哪些问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、起草缺项，以及页上有确定 STEP 实例的物料而图位全空的页。只报问题，不挡任何操作，随时可跑。operationIds 只看这些工序。revision 为空表示页面改过还没生成修订，复审发现要 generate 后才更新。",
+        description: "检查项目还剩哪些问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、起草缺项，以及页上有确定 STEP 实例的物料而图位全空的页。只报问题，不挡任何操作，随时可跑。operationIds 只看这些工序；每次列 10 条，next 是下一批的 offset。revision 为空表示页面改过还没生成修订，复审发现要 generate 后才更新。",
     },
     ToolDef {
         name: "render_targets",
@@ -406,6 +406,7 @@ fn input_schema(name: &str) -> Value {
                 "name": text("项目名称，由工程师给出"),
                 "model": text("型号，由工程师给出"),
                 "revision": text("版本，由工程师给出"),
+                "answer": text("照工程师对某个问题的答复改时填那个问题的 questionId，每个值要在答复里单独写出；已有工序页时改名称或型号必须填"),
             }),
             &[],
         ),
@@ -555,7 +556,7 @@ fn input_schema(name: &str) -> Value {
             object(json!({"taskId": text("任务编号")}), &["taskId"])
         }
         "check" => object(
-            json!({"operationIds": ids("只看这些工序；不填查整个项目")}),
+            json!({"operationIds": ids("只看这些工序；不填查整个项目"), "offset": offset}),
             &[],
         ),
         "propose_plan" => object(json!({"taskIds": ids("按执行顺序")}), &["taskIds"]),
@@ -583,7 +584,7 @@ fn input_schema(name: &str) -> Value {
                 "findings": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "这个问题要工程师裁定的导入待核项编号，照抄 bom 返回的 findings[].id",
+                    "description": "这个问题要工程师裁定的导入待核项编号，照抄 bom 或 import_findings 返回的 findings[].id；复审发现不填",
                 },
             }),
             &[],
@@ -995,6 +996,7 @@ struct ProjectInfoArgs {
     name: Option<String>,
     model: Option<String>,
     revision: Option<String>,
+    answer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1153,7 +1155,12 @@ fn optional_task_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
 struct CheckArgs {
     #[serde(default)]
     operation_ids: Vec<String>,
+    #[serde(default)]
+    offset: usize,
 }
+
+/// check 每次列出的问题条数。
+const CHECK_PROBLEMS: usize = 10;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2097,17 +2104,23 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "update_project" => {
             let a: ProjectInfoArgs = parse(args)?;
             ctx.may_write()?;
-            let project = store.update_project_meta(
-                ctx.project()?,
-                Some(&ctx.turn_id),
-                &ctx.actor,
-                ProjectPatch {
-                    name: a.name,
-                    model: a.model,
-                    revision: a.revision,
-                    folder: None,
-                },
-            )?;
+            let patch = ProjectPatch {
+                name: a.name,
+                model: a.model,
+                revision: a.revision,
+                folder: None,
+            };
+            let pid = ctx.project()?;
+            let project = match a.answer {
+                Some(question) => store.update_project_meta_as_answered(
+                    pid,
+                    &ctx.turn_id,
+                    &ctx.actor,
+                    patch,
+                    &question,
+                )?,
+                None => store.update_project_meta(pid, Some(&ctx.turn_id), &ctx.actor, patch)?,
+            };
             Ok(Output::json(json!({
                 "id": project.id,
                 "name": project.name,
@@ -2827,10 +2840,20 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let a: CheckArgs = parse(args)?;
             let scope = (!a.operation_ids.is_empty()).then_some(a.operation_ids.as_slice());
             let report = store.check_problems(ctx.project()?, scope)?;
+            let total = report.problems.len();
+            let shown: Vec<String> = report
+                .problems
+                .into_iter()
+                .skip(a.offset)
+                .take(CHECK_PROBLEMS)
+                .collect();
+            let next = a.offset.saturating_add(shown.len());
             let mut out = json!({
                 "revision": report.revision,
-                "total": report.total,
-                "problems": report.problems,
+                "total": total,
+                "offset": a.offset,
+                "next": (next < total).then_some(next),
+                "problems": shown,
             });
             if report.revision.is_none() {
                 out["note"] = json!("当前页面还没有对应的修订，复审发现要 generate 后才更新");
@@ -2944,14 +2967,15 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 }
             }
             if !a.findings.is_empty() {
-                let known = require_ingest(store, ctx.project()?)?.findings;
+                let known = ingest(store, ctx.project()?)?.map_or_else(Vec::new, |r| r.findings);
                 if let Some(unknown) = a
                     .findings
                     .iter()
                     .find(|id| !known.iter().any(|f| f.id == **id))
                 {
                     return Err(StoreError::Invalid(format!(
-                        "导入待核项里没有 {unknown}，编号照抄 bom 返回的"
+                        "导入待核项里没有 {unknown}：findings 只填 bom 或 import_findings 返回的编号；\
+                         复审或 check 报的其他发现不靠答复结案，写在问题正文里，findings 留空"
                     )));
                 }
             }

@@ -12,6 +12,7 @@ sop-model.workspace = true
 sop-store.workspace = true
 sop-agent.workspace = true
 sop-ingest.workspace = true
+sop-audit.workspace = true
 sop-render.workspace = true
 sop-writer.workspace = true
 axum = { workspace = true, features = ["multipart"] }

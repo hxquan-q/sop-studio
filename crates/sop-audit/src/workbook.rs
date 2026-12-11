@@ -87,6 +87,8 @@ pub enum Anchor {
 pub struct Shape {
     pub name: String,
     pub id: Option<String>,
+    /// `cNvPr` 标了隐藏，例如 Excel 给表单控件另存的兼容形状。
+    pub hidden: bool,
     pub anchor: Anchor,
     pub kind: ShapeKind,
 }
@@ -100,6 +102,9 @@ pub enum ShapeKind {
         preset: Option<String>,
         /// `spPr` 下直接的纯色填充。
         fill: Option<String>,
+        /// 内部有没有着色：`spPr` 写了不填充为否，写了纯色、渐变、图案或图片填充为是；
+        /// 没写时按 `style` 的 fillRef，序号 0 为否；两处都没有为空。
+        filled: Option<bool>,
         adj1: Option<i64>,
         adj2: Option<i64>,
         /// 每段一行，段内换行也写成 `\n`。
@@ -118,6 +123,15 @@ pub struct Bounds {
     pub cy: i64,
 }
 
+/// 旧式绘图（VML）里的表单勾选框，锚点左上角的列、行从 0 起。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormCheckbox {
+    pub col: u32,
+    pub row: u32,
+    pub checked: bool,
+    pub text: String,
+}
+
 pub struct ReceiptPicture<'a> {
     pub sheet: &'a str,
     pub name: String,
@@ -130,15 +144,20 @@ pub struct ReceiptPicture<'a> {
 impl Workbook {
     /// 解压并读出工作表目录和共享字符串。
     pub fn open(bytes: &[u8]) -> Result<Self> {
-        Self::open_with_limit(bytes, None)
+        Self::open_with_limit(bytes, None, false)
     }
 
     /// 只供归档凭证使用，不能为读凭证无界解包历史文件。
     pub fn open_for_receipt(bytes: &[u8]) -> Result<Self> {
-        Self::open_with_limit(bytes, Some(RECEIPT_UNPACKED_BYTES))
+        Self::open_with_limit(bytes, Some(RECEIPT_UNPACKED_BYTES), false)
     }
 
-    fn open_with_limit(bytes: &[u8], mut remaining: Option<u64>) -> Result<Self> {
+    /// 只看单元格和绘图层时用：不解包 `xl/media/` 下的图片，图片形状的 `media` 为空。
+    pub fn open_without_media(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_limit(bytes, None, true)
+    }
+
+    fn open_with_limit(bytes: &[u8], mut remaining: Option<u64>, skip_media: bool) -> Result<Self> {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         if remaining.is_some() && archive.len() > RECEIPT_PARTS {
             return Err(AuditError::ReceiptLimit);
@@ -150,6 +169,9 @@ impl Workbook {
                 continue;
             }
             let name = file.name()?.trim_start_matches('/').to_owned();
+            if skip_media && name.starts_with("xl/media/") {
+                continue;
+            }
             let mut buf = Vec::new();
             if let Some(left) = &mut remaining {
                 let size = file.take(*left + 1).read_to_end(&mut buf)?;
@@ -415,6 +437,62 @@ impl Workbook {
         })
     }
 
+    /// 工作表旧式绘图里的表单勾选框。`x:Checked` 为 1 时算勾选，2（半选）和缺省都不算。
+    pub fn form_checkboxes(&self, name: &str) -> Result<Vec<FormCheckbox>> {
+        let entry = self
+            .sheets
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| AuditError::MissingSheet(name.to_owned()))?;
+        let root = Element::parse(self.require(&entry.path)?)?;
+        let Some(rid) = root.child("legacyDrawing").and_then(|d| d.attr("id")) else {
+            return Ok(Vec::new());
+        };
+        let rels = self.rels(&entry.path)?;
+        let vml = rels
+            .iter()
+            .find(|r| r.id == rid)
+            .ok_or_else(|| AuditError::MissingPart(format!("{name} 的旧式绘图关系 {rid}")))?;
+        let root = Element::parse(self.require(&vml.target)?)?;
+        let mut shapes = Vec::new();
+        root.descendants("shape", &mut shapes);
+        let mut out = Vec::new();
+        for shape in shapes {
+            let Some(data) = shape
+                .child("ClientData")
+                .filter(|d| d.attr("ObjectType") == Some("Checkbox"))
+            else {
+                continue;
+            };
+            let anchor: Vec<u32> = data
+                .child("Anchor")
+                .map(Element::text)
+                .unwrap_or_default()
+                .split(',')
+                .map(|v| parse_num(v, "勾选框锚点"))
+                .collect::<Result<_>>()?;
+            let [col, _, row, ..] = anchor[..] else {
+                return Err(AuditError::Xml(format!("{name} 的勾选框锚点不完整")));
+            };
+            let mut text = String::new();
+            if let Some(textbox) = shape.child("textbox") {
+                deep_text(textbox, &mut text);
+            }
+            out.push(FormCheckbox {
+                col,
+                row,
+                checked: data
+                    .child("Checked")
+                    .map(Element::text)
+                    .as_deref()
+                    .map(str::trim)
+                    == Some("1"),
+                text: text.trim().to_owned(),
+            });
+        }
+        Ok(out)
+    }
+
     fn require(&self, path: &str) -> Result<&[u8]> {
         self.part(path)
             .ok_or_else(|| AuditError::MissingPart(path.to_owned()))
@@ -638,6 +716,15 @@ fn rich_text(el: &Element) -> String {
     out
 }
 
+fn deep_text(el: &Element, out: &mut String) {
+    for node in &el.children {
+        match node {
+            crate::dom::Node::Text(t) => out.push_str(t),
+            crate::dom::Node::Element(e) => deep_text(e, out),
+        }
+    }
+}
+
 /// 数字单元格：整数写成不带小数点的形式，其余保留原文。
 fn number_text(raw: &str) -> String {
     match raw.trim().parse::<f64>() {
@@ -802,6 +889,19 @@ fn read_anchor(el: &Element, rels: &[Rel]) -> Result<Option<Shape>> {
                     .and_then(|s| s.path(&["solidFill", "srgbClr"]))
                     .and_then(|c| c.attr("val"))
                     .map(str::to_owned),
+                filled: sp_pr
+                    .into_iter()
+                    .flat_map(Element::children)
+                    .find_map(|c| match c.name.as_str() {
+                        "noFill" => Some(false),
+                        "solidFill" | "gradFill" | "pattFill" | "blipFill" => Some(true),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        body.path(&["style", "fillRef"])
+                            .and_then(|r| r.attr("idx"))
+                            .map(|idx| idx.trim() != "0")
+                    }),
                 adj1: adj("adj1"),
                 adj2: adj("adj2"),
                 text: body.child("txBody").map(shape_text).unwrap_or_default(),
@@ -812,6 +912,9 @@ fn read_anchor(el: &Element, rels: &[Rel]) -> Result<Option<Shape>> {
     Ok(Some(Shape {
         name,
         id,
+        hidden: nv
+            .and_then(|n| n.attr("hidden"))
+            .is_some_and(|h| h == "1" || h == "true"),
         anchor,
         kind,
     }))

@@ -24,7 +24,7 @@ pub(super) async fn read_sheet(state: &AppState, ctx: &Ctx, args: Value) -> ApiR
     let pid = ctx.project()?.to_owned();
     let root = with_store(state, move |s| s.project_folder(&pid)).await?;
     let shown = path.clone();
-    let (digest, page) =
+    let (digest, page, shapes) =
         tokio::task::spawn_blocking(move || snapshot(&root, &path, sheet.as_deref(), offset))
             .await
             .map_err(|e| ApiError::internal(e.to_string()))??;
@@ -39,19 +39,117 @@ pub(super) async fn read_sheet(state: &AppState, ctx: &Ctx, args: Value) -> ApiR
         .iter()
         .map(|s| json!({"name": s.name, "rows": s.rows}))
         .collect();
-    Ok(Output::json(json!({
+    let mut out = json!({
         "path": shown, "sha256": digest, "sheets": sheets, "sheet": page.sheet,
         "offset": offset, "total": page.total, "next": next, "rows": rows,
-    })))
+    });
+    if let Some((shapes, errors)) = shapes {
+        out["shapes"] = json!(shapes);
+        if !errors.is_empty() {
+            out["shapesError"] = json!(errors.join("；"));
+        }
+    }
+    Ok(Output::json(out))
 }
 
+/// 这一段行里锚定的形状、图片和表单勾选框，按位置排序，隐藏的不列；另给读不出的原因。
+/// 第一段从第 1 行算起，每段到下一段第一行之前为止，空行上的对象也归到某一段。
+fn shapes(bytes: &[u8], page: &sop_ingest::SheetPage, offset: usize) -> (Vec<Value>, Vec<String>) {
+    use sop_audit::workbook::{Anchor, ShapeKind};
+    let mut found: Vec<(u32, u32, Value)> = Vec::new();
+    let mut errors = Vec::new();
+    let Some(name) = page.sheet.as_deref() else {
+        return (Vec::new(), errors);
+    };
+    let first = match page.rows.first() {
+        _ if offset == 0 => 1,
+        Some(r) => r.row,
+        None => return (Vec::new(), errors),
+    };
+    let within = |row: u32| row >= first && page.next_row.is_none_or(|next| row < next);
+    let cell = |col: u32, row: u32| {
+        sop_audit::cellref::CellRef {
+            row: row.saturating_add(1),
+            col,
+        }
+        .to_string()
+    };
+    let book = match sop_audit::Workbook::open_without_media(bytes) {
+        Ok(book) => book,
+        Err(e) => return (Vec::new(), vec![e.to_string()]),
+    };
+    let drawn = book.sheet(name).map(|s| s.shapes).unwrap_or_else(|e| {
+        errors.push(format!("绘图层：{e}"));
+        Vec::new()
+    });
+    for s in drawn.iter().filter(|s| !s.hidden) {
+        let (from, to) = match s.anchor {
+            Anchor::TwoCell { from, to } => (Some(from), Some(to)),
+            Anchor::OneCell { from, .. } => (Some(from), None),
+            Anchor::Absolute { .. } => (None, None),
+        };
+        let (row, col) = from.map_or((0, 0), |m| (m.row, m.col));
+        if !within(row.saturating_add(1)) {
+            continue;
+        }
+        let mut item = json!({"cell": from.map(|m| cell(m.col, m.row)), "name": s.name});
+        if let Some(to) = to {
+            item["to"] = json!(cell(to.col, to.row));
+        }
+        match &s.kind {
+            ShapeKind::Pic { .. } => item["kind"] = json!("picture"),
+            ShapeKind::Sp {
+                preset,
+                fill,
+                filled,
+                text,
+                ..
+            } => {
+                item["kind"] = json!("shape");
+                item["preset"] = json!(preset);
+                item["filled"] = json!(filled);
+                item["fill"] = json!(fill);
+                if !text.is_empty() {
+                    item["text"] = json!(text);
+                }
+            }
+            ShapeKind::Other => item["kind"] = json!("other"),
+        }
+        found.push((row, col, item));
+    }
+    match book.form_checkboxes(name) {
+        Ok(boxes) => {
+            for cb in boxes
+                .into_iter()
+                .filter(|cb| within(cb.row.saturating_add(1)))
+            {
+                let item = json!({
+                    "cell": cell(cb.col, cb.row), "kind": "checkbox",
+                    "checked": cb.checked, "text": cb.text,
+                });
+                found.push((cb.row, cb.col, item));
+            }
+        }
+        Err(e) => errors.push(format!("表单控件：{e}")),
+    }
+    found.sort_by_key(|(row, col, _)| (*row, *col));
+    (found.into_iter().map(|(_, _, item)| item).collect(), errors)
+}
+
+type Snapshot = (
+    String,
+    sop_ingest::SheetPage,
+    Option<(Vec<Value>, Vec<String>)>,
+);
+
 /// 先复制一份再读，摘要和内容出自同一份字节；保留扩展名，读表按扩展名选格式。
+/// 形状只从 XLSX（ZIP 包）读，读不出时单元格照给，另报原因。
 fn snapshot(
     root: &FsPath,
     path: &str,
     sheet: Option<&str>,
     offset: usize,
-) -> sop_store::Result<(String, sop_ingest::SheetPage)> {
+) -> sop_store::Result<Snapshot> {
     sop_store::require_listed(root, path)?;
     let io = |source| StoreError::Io {
         path: path.into(),
@@ -82,7 +180,16 @@ fn snapshot(
     };
     let digest = sop_ingest::file_sha256(copy.path()).map_err(invalid)?;
     let page = sop_ingest::read_sheet(copy.path(), sheet, offset, ROWS).map_err(invalid)?;
-    Ok((digest, page))
+    let drawn = match page.sheet {
+        Some(_) => {
+            let bytes = std::fs::read(copy.path()).map_err(io)?;
+            bytes
+                .starts_with(b"PK\x03\x04")
+                .then(|| shapes(&bytes, &page, offset))
+        }
+        None => None,
+    };
+    Ok((digest, page, drawn))
 }
 
 #[derive(Deserialize)]

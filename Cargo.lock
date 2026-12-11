@@ -1492,6 +1492,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sop-agent",
+ "sop-audit",
  "sop-ingest",
  "sop-model",
  "sop-render",

@@ -226,16 +226,11 @@ fn has_pages(pages: &[Page], operation_id: &str) -> bool {
     pages.iter().any(|p| p.operation_id == operation_id)
 }
 
-/// 检查结果里最多列出的问题条数。
-const MAX_CHECK_PROBLEMS: usize = 10;
-
 /// [`Store::check_problems`] 的结果。只报问题，不挡任何操作。
 #[derive(Debug, Clone)]
 pub struct CheckReport {
-    /// 前 [`MAX_CHECK_PROBLEMS`] 条问题，每条写明哪页哪格。
+    /// 全部问题，每条写明哪页哪格。
     pub problems: Vec<String>,
-    /// 问题总数，可能多于 `problems`。
-    pub total: usize,
     /// 与当前页面一致的修订号，复审发现取自它；没有时复审发现不计入，要生成修订后才更新。
     pub revision: Option<u32>,
 }
@@ -866,13 +861,7 @@ impl Store {
                 .collect();
             problems.extend(self.unillustrated_pages(id, &scoped, &ingest)?);
         }
-        let total = problems.len();
-        problems.truncate(MAX_CHECK_PROBLEMS);
-        Ok(CheckReport {
-            problems,
-            total,
-            revision,
-        })
+        Ok(CheckReport { problems, revision })
     }
 
     /// 页上有在 STEP 里能确定找到实例的物料，图位却都空着，这道工序还没起草完。
