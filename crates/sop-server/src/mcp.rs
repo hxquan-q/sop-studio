@@ -1391,14 +1391,47 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
-                // 排队中的图挂上前页面不变，这时交任务必判不过，白白耗掉一轮返工。
-                if name == "generate" || name == "submit_task" {
-                    renders::check_idle(&jobs, ctx.project()?)?;
+                if name == "generate" {
+                    renders::check_idle(&jobs, ctx.project()?, None)?;
+                }
+                if name == "submit_task" {
+                    submit_waits_for_renders(store, &ctx, &jobs, &args)?;
                 }
                 run(store, &ctx, &name, args)
             })
             .await
         }
+    }
+}
+
+/// 排队中的图挂上前页面不变，这时交任务必判不过，白白耗掉一轮返工。起草任务只等本任务工序页上的图，
+/// 生成和复审等全书的图，导入和 BOM 匹配不等。找不到任务时交给 submit_task 报错。
+fn submit_waits_for_renders(
+    store: &Store,
+    ctx: &Ctx,
+    jobs: &renders::Jobs,
+    args: &Value,
+) -> sop_store::Result<()> {
+    let task_id = args
+        .get("taskId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(task) = store.tasks(&ctx.cid)?.into_iter().find(|t| t.id == task_id) else {
+        return Ok(());
+    };
+    let pid = ctx.project()?;
+    match task.step {
+        FlowStep::Draft => {
+            let pages: Vec<String> = store
+                .pages(pid)?
+                .into_iter()
+                .filter(|p| task.operation_ids.contains(&p.operation_id))
+                .map(|p| p.id)
+                .collect();
+            renders::check_idle(jobs, pid, Some(&pages))
+        }
+        FlowStep::Generate | FlowStep::Review => renders::check_idle(jobs, pid, None),
+        FlowStep::Import | FlowStep::BomMatch => Ok(()),
     }
 }
 

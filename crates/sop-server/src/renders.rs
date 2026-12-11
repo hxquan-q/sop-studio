@@ -811,14 +811,20 @@ pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
     }
 }
 
-/// 生成或交任务前确认项目没有没出完的图，否则修订会漏掉它们。在存储锁内调用：挂图也要这把锁。
-pub(crate) fn check_idle(jobs: &Jobs, project_id: &str) -> sop_store::Result<()> {
+/// 生成或交任务前确认没有没出完的图，否则修订会漏掉它们。`pages` 给出时只看这几页，
+/// 不给看全项目。在存储锁内调用：挂图也要这把锁。
+pub(crate) fn check_idle(
+    jobs: &Jobs,
+    project_id: &str,
+    pages: Option<&[String]>,
+) -> sop_store::Result<()> {
     let busy = jobs
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
         .any(|entry| {
             entry.job.project_id == project_id
+                && pages.is_none_or(|pages| pages.contains(&entry.job.page_id))
                 && matches!(entry.job.state, RenderJobState::Running { .. })
         });
     if busy {
@@ -940,11 +946,17 @@ mod tests {
             ("render-2", "p2", None, RenderFailureCode::Cancelled.state()),
         ]);
         assert!(matches!(
-            check_idle(&jobs, "p1"),
+            check_idle(&jobs, "p1", None),
             Err(StoreError::Conflict(_))
         ));
-        assert!(check_idle(&jobs, "p2").is_ok());
-        assert!(check_idle(&jobs, "p3").is_ok());
+        assert!(check_idle(&jobs, "p2", None).is_ok());
+        assert!(check_idle(&jobs, "p3", None).is_ok());
+        // 交起草任务只等本任务工序页上的图。
+        assert!(matches!(
+            check_idle(&jobs, "p1", Some(&["OP2".to_owned()])),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(check_idle(&jobs, "p1", Some(&["OP3".to_owned()])).is_ok());
     }
 
     #[tokio::test]
