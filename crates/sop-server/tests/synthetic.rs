@@ -3749,6 +3749,30 @@ async fn mcp_ledger_and_questions() -> TestResult {
     assert!(chat.events()?.iter().any(|b| matches!(b,
         EventBody::Ask { question_id, prompt, options, .. } if question_id == "q1"
             && prompt == "M-002 每台用几件？" && options.len() == 2)));
+    // 编号不分大小写，账本里存小写；待做的任务也能挂到提问上，先开始再等回答。
+    let mut third = add("核对扭矩");
+    third["dependsOn"] = json!([first.to_uppercase()]);
+    let third = chat.main.ok("add_task", third).await?;
+    assert_eq!(third["dependsOn"], json!([first]));
+    let third = third["id"].as_str().ok_or("任务没有编号")?.to_owned();
+    chat.main
+        .ok(
+            "ask",
+            json!({"question": "扭矩按哪份标准？", "taskId": third.to_uppercase()}),
+        )
+        .await?;
+    let waiting = chat
+        .side
+        .tasks(&chat.cid)?
+        .into_iter()
+        .find(|t| t.id == third)
+        .map(|t| t.state);
+    assert_eq!(
+        waiting,
+        Some(TaskState::AwaitingAnswer {
+            question_id: "q2".into()
+        })
+    );
     // 没有导入记录的项目里没有可裁定的待核项。
     chat.main
         .blocked(

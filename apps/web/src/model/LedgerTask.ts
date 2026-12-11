@@ -3,25 +3,21 @@ import type { FlowStep } from "./FlowStep";
 import type { TaskState } from "./TaskState";
 
 /**
- * 任务账本的一项。
+ * 任务账本的一项。账本是 Agent 自己的计划清单，完成由 Agent 标记，Studio 不核验。
  */
 export type LedgerTask = { id: string, conversationId: string, title: string, 
 /**
- * 完成标准，核验时对照。
+ * 完成标准。
  */
 doneWhen: string, 
 /**
- * 属于主流程的哪一步，Studio 按它核验。
+ * 属于主流程的哪一步。
  */
 step: FlowStep, 
 /**
- * 要先完成的任务。
+ * 要先完成的任务，只作说明，开始时不检查。
  */
 dependsOn: Array<string>, state: TaskState, 
-/**
- * 已返工的轮数，上限见 [`ChatLimits::max_rework`]。
- */
-rework: number, 
 /**
  * 涉及的工序。
  */

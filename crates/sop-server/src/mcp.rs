@@ -20,8 +20,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sop_ingest::{BomLine, MatchBasis, MatchCandidate};
 use sop_model::{
@@ -332,7 +332,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "ask",
         access: Access::Main,
-        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填正在做、因此卡住的任务。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），check 不再报它们。问完就结束这一轮，回答会作为下一条消息发来。",
+        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填因此卡住的待做或进行中的任务，它转为等回答。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），check 不再报它们。问完就结束这一轮，回答会作为下一条消息发来。",
     },
 ];
 
@@ -1122,7 +1122,7 @@ struct TaskArgs {
     title: String,
     done_when: String,
     step: FlowStep,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "task_ids")]
     depends_on: Vec<String>,
     #[serde(default)]
     operation_ids: Vec<String>,
@@ -1131,7 +1131,21 @@ struct TaskArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskIdArgs {
+    #[serde(deserialize_with = "task_id")]
     task_id: String,
+}
+
+/// 账本编号存成小写（t1、t2…），Agent 写成大写也认。
+fn task_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    String::deserialize(d).map(|id| id.to_ascii_lowercase())
+}
+
+fn task_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Vec::<String>::deserialize(d).map(|ids| ids.iter().map(|id| id.to_ascii_lowercase()).collect())
+}
+
+fn optional_task_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d).map(|id| id.map(|id| id.to_ascii_lowercase()))
 }
 
 #[derive(Deserialize)]
@@ -1144,6 +1158,7 @@ struct CheckArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanArgs {
+    #[serde(deserialize_with = "task_ids")]
     task_ids: Vec<String>,
 }
 
@@ -1155,6 +1170,7 @@ struct AskArgs {
     cad_selection: Option<CadSelectionArgs>,
     #[serde(default)]
     options: Vec<OptionArgs>,
+    #[serde(default, deserialize_with = "optional_task_id")]
     task_id: Option<String>,
     #[serde(default)]
     findings: Vec<String>,
@@ -1752,6 +1768,7 @@ async fn attachment(attachments: &FsPath, id: &str) -> ApiResult<(String, PathBu
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DispatchArgs {
+    #[serde(deserialize_with = "task_id")]
     task_id: String,
     scope: DispatchScope,
     operation_ids: Vec<String>,
@@ -2904,14 +2921,26 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     .collect();
                 (prompt.to_owned(), options, None, ctx.actor.clone())
             };
+            // 待做的任务先开始再等回答。
+            let mut start_first = false;
             if let Some(task_id) = &a.task_id {
                 ctx.may_plan()?;
-                if !store
+                let state = store
                     .tasks(&ctx.cid)?
-                    .iter()
-                    .any(|t| t.id == *task_id && t.state == TaskState::InProgress)
-                {
-                    return Err(StoreError::Invalid(format!("任务 {task_id} 不在进行中")));
+                    .into_iter()
+                    .find(|t| t.id == *task_id)
+                    .map(|t| t.state);
+                match state {
+                    Some(TaskState::InProgress) => {}
+                    Some(TaskState::Todo) => {
+                        ctx.may_start(task_id)?;
+                        start_first = true;
+                    }
+                    _ => {
+                        return Err(StoreError::Invalid(format!(
+                            "任务 {task_id} 不在待做或进行中"
+                        )));
+                    }
                 }
             }
             if !a.findings.is_empty() {
@@ -2932,6 +2961,15 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 .filter(|e| matches!(e.body, EventBody::Ask { .. }))
                 .count();
             let question_id = format!("q{}", asked + 1);
+            if start_first && let Some(task_id) = &a.task_id {
+                store.update_task(
+                    &ctx.cid,
+                    task_id,
+                    Some(&ctx.turn_id),
+                    &ctx.actor,
+                    TaskChange::Start,
+                )?;
+            }
             store.append_event(
                 &ctx.cid,
                 Some(&ctx.turn_id),

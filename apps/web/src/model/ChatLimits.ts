@@ -5,10 +5,6 @@
  */
 export type ChatLimits = { 
 /**
- * 同一项任务最多返工几轮，仍不过就标为卡住。
- */
-maxRework: number, 
-/**
  * 子 Agent 同时运行上限的最小可调值。
  */
 subAgentsMin: number, 
