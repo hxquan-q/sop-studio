@@ -242,14 +242,13 @@ impl Bounds {
         }
     }
 
-    /// 自身周围的一块：每个方向外扩自身尺寸的一半，且至少外扩 `whole` 对角线的 `margin` 倍，
-    /// 不超出 `whole`。`whole` 须包含自身。
+    /// 自身周围的一块：每个方向外扩 `whole` 对角线的 `margin` 倍，不超出 `whole`。
+    /// `whole` 须包含自身。
     pub fn neighborhood(self, whole: Self, margin: f64) -> Self {
         let pad = margin * whole.diag();
-        let grow = |i: usize| ((self.max[i] - self.min[i]) / 2.0).max(pad);
         Self {
-            min: std::array::from_fn(|i| (self.min[i] - grow(i)).max(whole.min[i])),
-            max: std::array::from_fn(|i| (self.max[i] + grow(i)).min(whole.max[i])),
+            min: std::array::from_fn(|i| (self.min[i] - pad).max(whole.min[i])),
+            max: std::array::from_fn(|i| (self.max[i] + pad).min(whole.max[i])),
         }
     }
 

@@ -40,8 +40,8 @@ const DEFAULT_PITCH: f64 = 0.78;
 const FILL_LOCAL: f64 = 0.76;
 /// 放大细节白模填充比例：单个零件/组件/预制件放大特写。
 const FILL_DETAIL: f64 = 0.84;
-/// 带参照件的局部图只取焦点件周围一块：至少外扩焦点件与参照件整体对角线的这个比例。
-const LOCAL_MARGIN: f64 = 0.08;
+/// 带参照件的局部图只取焦点件周围一块：各方向外扩焦点件与参照件整体对角线的这个比例。
+const LOCAL_MARGIN: f64 = 0.04;
 
 /// 96 dpi 下一个像素对应的 EMU；出图按两倍分辨率。
 const EMU_PER_PIXEL: f64 = 9525.0;
