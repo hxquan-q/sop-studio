@@ -75,6 +75,16 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
             ));
         }
     }
+    let covered = callouts
+        .iter()
+        .any(|lead| callouts.iter().any(|c| contains(c.rect, lead.tip)));
+    if covered {
+        findings.push(panel_finding(
+            view_id,
+            "covered-tip",
+            "标注框盖住了引线所指的位置，请手动调整",
+        ));
+    }
     Layout {
         callouts,
         findings,
@@ -112,6 +122,11 @@ fn line_count(line: &str, room: i32) -> i32 {
             used = 0;
         }
         used += width;
+        // 比一整行还长的一段，WPS 逐字断开。
+        if !hangs && used > room {
+            lines += (used - 1) / room;
+            used = (used - 1) % room + 1;
+        }
     };
     let mut word = 0;
     for c in line.chars() {
@@ -191,9 +206,11 @@ fn untangle(callouts: &mut [Callout], column: &[usize]) -> bool {
         let Some((a, b)) = first_crossing(callouts, column) else {
             return false;
         };
-        let (ya, yb) = (callouts[a].rect.y, callouts[b].rect.y);
-        callouts[a].rect.y = yb;
-        callouts[b].rect.y = ya;
+        // 交换中心而非顶边：框高不一时，交换顶边会让高框伸进下一格。
+        let middle = |c: &Callout| c.rect.y + c.rect.cy / 2;
+        let (ma, mb) = (middle(&callouts[a]), middle(&callouts[b]));
+        callouts[a].rect.y = mb - callouts[a].rect.cy / 2;
+        callouts[b].rect.y = ma - callouts[b].rect.cy / 2;
     }
     first_crossing(callouts, column).is_some()
 }
@@ -210,6 +227,10 @@ fn first_crossing(callouts: &[Callout], column: &[usize]) -> Option<(usize, usiz
         }
     }
     None
+}
+
+fn contains(r: Rect, p: Point) -> bool {
+    (r.x..=r.x + r.cx).contains(&p.x) && (r.y..=r.y + r.cy).contains(&p.y)
 }
 
 /// 与审计判定引线交叉的规则一致：从标注框中心到指针尖端。
@@ -320,6 +341,10 @@ mod tests {
         let (part_number, wrapped) = box_size("低通 SGR8.610.3411", mm(107));
         assert!(part_number > mm(107) / 5);
         assert_eq!(wrapped, BOX_HEIGHT + LINE_HEIGHT);
+        // 比上限还宽的一段逐字断开，仍要算成多行。
+        let (capped, broken) = box_size("SGR8.610.3411/SGR8.610.3412", mm(107));
+        assert_eq!(capped, mm(107) * 2 / 5);
+        assert_eq!(broken, BOX_HEIGHT + LINE_HEIGHT);
     }
 
     #[test]
