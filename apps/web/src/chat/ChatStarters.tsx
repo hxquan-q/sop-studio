@@ -2,6 +2,7 @@ import { ArrowRight, FileSpreadsheet, FolderKanban, MessageSquare, PencilLine } 
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia } from "@/components/ui/empty";
 import type { Route } from "../lib/route";
+import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
 import type { Reference } from "../model/Reference";
 import type { Workspace } from "./labels";
@@ -13,11 +14,11 @@ const SOURCES: Route = { page: "project" };
 const ENGINEER = "不要代替工程师确认草稿、署名或放行。";
 
 /** 按项目资料和当前工序给出的下一步；空对话的起点和输入框的 / 快捷指令共用。 */
-export function starterPrompts(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined) {
-  return nextSteps(ws, snapshot, focus).filter((step): step is PromptStarter => "prompt" in step);
+export function starterPrompts(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined, mode: ChatMode) {
+  return nextSteps(ws, snapshot, focus, mode).filter((step): step is PromptStarter => "prompt" in step);
 }
 
-function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined): Starter[] {
+function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined, mode: ChatMode): Starter[] {
   if (!ws) return [];
   if (!ws.project.folder) return [{ label: "查看资料并绑定文件夹", route: SOURCES }];
   const folder = snapshot?.projectId === ws.projectId ? snapshot : undefined;
@@ -25,7 +26,7 @@ function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined,
   if (folder.missing) return [{ label: "查看资料并重新定位", route: SOURCES }];
   if (folder.import.kind === "running") return [{ label: "查看导入进度", route: SOURCES }];
   if (folder.import.kind === "failed") return [{ label: "查看导入错误", route: SOURCES }];
-  if (folder.import.kind === "waiting" && folder.import.missing.includes("route") &&
+  if (mode !== "ask" && folder.import.kind === "waiting" && folder.import.missing.includes("route") &&
       folder.files.some((file) => file.assigned === "finishedSop" || (!file.assigned && file.recognized.includes("finishedSop")))) {
     return [
       { label: "按参考 SOP 的目录起草", prompt: "用项目文件夹中参考 SOP 的目录作为工序顺序，起草本项目的作业指导书。先读取目录里的工序号、名称和出处。遇到多个可能的来源，在这里让我选；只保留有依据的草稿，不继承历史签署或工艺参数。" },
@@ -33,10 +34,11 @@ function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined,
     ];
   }
   if (folder.import.kind === "waiting" || folder.truncated || folder.import.changed.length > 0) {
+    const switchToAsk = mode === "ask" ? "" : "如果当前模式读取文件夹可能触发自动导入，先让我切换到问答模式，再核对。";
     return [
       { label: "查看受控原件", route: SOURCES },
       { label: "核对 STEP、BOM 和工艺路线",
-        prompt: "只检查当前项目的受控 STEP、生产 BOM 和工艺路线，列出缺失、重复、用途不明或归档后改动的原件。如果当前模式读取文件夹可能触发自动导入，先让我切换到问答模式，再核对。不指认用途，不更改或导入文件。" },
+        prompt: `只检查当前项目的受控 STEP、生产 BOM 和工艺路线，列出缺失、重复、用途不明或归档后改动的原件。${switchToAsk}不指认用途，不更改或导入文件。` },
     ];
   }
   if (ws.project.route.length === 0 || ws.pages.length === 0) {
@@ -48,6 +50,12 @@ function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined,
     return [{ label: "查看该工序", route: { page: "operation", operationId: operation.id } }];
   }
   const scope = operation ? `工序编号 ${JSON.stringify(operation.code)}` : "本项目的工艺路线";
+  if (mode === "ask") {
+    return [{
+      label: operation ? `核对工序 ${operation.code}` : "核对现有工序",
+      prompt: `按${scope}只读核对已记录的步骤、用料和配图出处，列出缺少或待人工核对的项目。不要改草稿、出图或生成修订。`,
+    }];
+  }
   return [
     {
       label: operation ? `起草工序 ${operation.code}` : "按工序编制 SOP 草稿",
@@ -60,10 +68,11 @@ function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined,
   ];
 }
 
-export function ChatStarters({ workspace, folder, focus, draft, opened, canEdit, onCompose, onFill, onNavigate, onPickWorkbook }: {
+export function ChatStarters({ workspace, folder, focus, mode, draft, opened, canEdit, onCompose, onFill, onNavigate, onPickWorkbook }: {
   workspace?: Workspace;
   folder?: FolderState;
   focus?: Reference;
+  mode: ChatMode;
   draft: string;
   opened: boolean;
   canEdit: boolean;
@@ -72,7 +81,7 @@ export function ChatStarters({ workspace, folder, focus, draft, opened, canEdit,
   onNavigate: (route: Route) => void;
   onPickWorkbook?: () => void;
 }) {
-  const steps = nextSteps(workspace, folder, focus).filter((step) => canEdit || "route" in step);
+  const steps = nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
   return (
     <Empty role="region" aria-label="对话起点"
       className="w-full max-w-md flex-none items-stretch gap-3 border-0 bg-transparent px-5 py-4 text-left text-wrap">

@@ -1,7 +1,10 @@
 //! 读取 BOM 工作簿：生产物料清单的主体列，以及调试物料单、PCBA 等其他物料表，保留层级、
 //! 数量语义、原始行号和表头上方的料号、描述、版本标注。
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use calamine::{Data, Range, Reader, SheetType, SheetVisible};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,13 @@ use crate::{
 };
 
 const SHEET: &str = "生产物料清单";
+const PART_LABELS: &[&str] = &[
+    "SAP新物料编码",
+    "SAP物料编码",
+    "物料编码",
+    "物料编号",
+    "料号",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -94,16 +104,7 @@ impl Columns {
     fn read(row: &[String]) -> Option<Self> {
         Some(Self {
             sequence: column(row, &["序号", "层级序号"])?,
-            part: column(
-                row,
-                &[
-                    "SAP新物料编码",
-                    "SAP物料编码",
-                    "物料编码",
-                    "物料编号",
-                    "料号",
-                ],
-            )?,
+            part: column(row, PART_LABELS)?,
             description: column(
                 row,
                 &["物料描述(名称+规格)", "物料描述", "名称规格", "物料名称"],
@@ -272,37 +273,85 @@ fn linked_totals(sheet: &str, lines: &mut [BomLine]) -> Result<(), IngestError> 
     Ok(())
 }
 
-/// 表头上方各行的标注：「标签：值」写在一格里，或标签后接右侧下一格的值；没有标签的文字单列。
+/// 表头上方各行的标注：标签和值可同格或分格。暂留空声明，以免把未填写的料号当无标签旧表。
 fn header_fields(rows: &[Row], first_col: u32) -> Vec<BomField> {
     let mut fields = Vec::new();
     for (number, row) in rows {
-        let mut pending: Option<String> = None;
+        let mut pending: Option<BomField> = None;
         for (index, raw) in row.iter().enumerate() {
             let text = raw.trim();
             if text.is_empty() {
                 continue;
             }
             let at = format!("{}{number}", col_letters(first_col + index as u32));
-            let labelled = text.split_once(['：', ':']).map(|(label, value)| {
-                let label: String = label.chars().filter(|c| !c.is_whitespace()).collect();
-                (label, value.trim())
-            });
-            match (labelled, pending.take()) {
-                (Some((label, "")), _) => pending = Some(label),
-                (Some((label, value)), _) => fields.push(BomField {
+            let normalize =
+                |label: &str| -> String { label.chars().filter(|c| !c.is_whitespace()).collect() };
+            let labelled = text
+                .split_once(['：', ':'])
+                .map(|(label, value)| (normalize(label), value.trim()))
+                .or_else(|| {
+                    let label = normalize(text);
+                    PART_LABELS.contains(&label.as_str()).then_some((label, ""))
+                });
+            if let Some((label, value)) = labelled {
+                fields.extend(pending.take());
+                let field = BomField {
                     label: Some(label),
                     value: value.to_owned(),
                     cell: at,
-                }),
-                (None, label) => fields.push(BomField {
-                    label,
+                };
+                if value.is_empty() {
+                    pending = Some(field);
+                } else {
+                    fields.push(field);
+                }
+            } else if let Some(mut field) = pending.take() {
+                field.value = text.to_owned();
+                field.cell = at;
+                fields.push(field);
+            } else {
+                fields.push(BomField {
+                    label: None,
                     value: text.to_owned(),
                     cell: at,
-                }),
+                });
             }
         }
+        fields.extend(pending);
     }
     fields
+}
+
+/// 明示料号优先；只有无此字段的旧表可用未标注的唯一匹配。无法唯一绑定时，副表仍导入并独立对账。
+fn secondary_parent(fields: &[BomField], main: &[BomLine]) -> Option<u32> {
+    let mut explicit = fields
+        .iter()
+        .filter(|field| {
+            field
+                .label
+                .as_deref()
+                .is_some_and(|label| PART_LABELS.contains(&label))
+        })
+        .peekable();
+    let parts = if explicit.peek().is_some() {
+        let mut values = explicit
+            .filter(|field| !field.value.is_empty())
+            .map(|field| part_no(&field.value));
+        let part = values.next()?;
+        if values.any(|other| other != part) {
+            return None;
+        }
+        HashSet::from([part])
+    } else {
+        fields
+            .iter()
+            .filter(|field| field.label.is_none())
+            .map(|field| part_no(&field.value))
+            .collect()
+    };
+    let mut matches = main.iter().filter(|line| parts.contains(&line.part_no));
+    let one = matches.next()?;
+    matches.next().is_none().then_some(one.row)
 }
 
 /// 序号转列字母：0 → A，29 → AD。
@@ -317,12 +366,13 @@ fn col_letters(index: u32) -> String {
     out.iter().rev().collect()
 }
 
-/// 一张工作表里的物料表：表头上方的标注和物料行，`parent_row` 由调用方补。没有物料表头时为 `None`。
+/// 一张工作表里的物料表：表头上方的标注和物料行。没有物料表头时为 `None`。
 /// `prefix` 写在行来源前，生产物料清单为空。
 fn parse_sheet(
     sheet: &str,
     prefix: &str,
     range: &Range<Data>,
+    main: Option<&[BomLine]>,
 ) -> Result<Option<BomSheet>, IngestError> {
     let rows = sheet_rows(range);
     let Some((header, cols)) = rows
@@ -333,7 +383,9 @@ fn parse_sheet(
         return Ok(None);
     };
     let first_col = range.start().map_or(0, |(_, col)| col);
-    let fields = header_fields(&rows[..header], first_col);
+    let mut fields = header_fields(&rows[..header], first_col);
+    let parent_row = main.and_then(|main| secondary_parent(&fields, main));
+    fields.retain(|field| !field.value.is_empty());
     let mut lines = Vec::new();
     // 表尾备注写在序号列、料号描述数量单位都空，第一条这样的行是表尾，之后不能再有物料。
     let mut table_end = None;
@@ -396,7 +448,7 @@ fn parse_sheet(
     Ok(Some(BomSheet {
         name: sheet.to_owned(),
         fields,
-        parent_row: None,
+        parent_row,
         lines,
         error: None,
     }))
@@ -409,7 +461,7 @@ pub fn read_bom(path: &Path) -> Result<BomBook, IngestError> {
     let main = book
         .worksheet_range(SHEET)
         .map_err(|source| workbook_error(path, source))?;
-    let BomSheet { fields, lines, .. } = parse_sheet(SHEET, "", &main)?.ok_or_else(|| {
+    let BomSheet { fields, lines, .. } = parse_sheet(SHEET, "", &main, None)?.ok_or_else(|| {
         IngestError::Invalid(format!("{SHEET}找不到序号、料号、物料描述、数量和单位表头"))
     })?;
     if lines.is_empty() {
@@ -430,20 +482,11 @@ pub fn read_bom(path: &Path) -> Result<BomBook, IngestError> {
         let parsed = book
             .worksheet_range(&name)
             .map_err(|source| workbook_error(path, source))
-            .and_then(|range| parse_sheet(&name, &name, &range));
+            .and_then(|range| parse_sheet(&name, &name, &range, Some(&lines)));
         let sheet = match parsed {
             Ok(None) => continue,
             Ok(Some(sheet)) if sheet.lines.is_empty() => continue,
-            Ok(Some(sheet)) => BomSheet {
-                parent_row: sheet.fields.iter().find_map(|field| {
-                    let part = part_no(&field.value);
-                    lines
-                        .iter()
-                        .find(|line| line.part_no == part)
-                        .map(|line| line.row)
-                }),
-                ..sheet
-            },
+            Ok(Some(sheet)) => sheet,
             Err(error) => BomSheet {
                 name,
                 fields: Vec::new(),

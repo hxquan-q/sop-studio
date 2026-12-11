@@ -15,25 +15,55 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn workbook(path: &Path, sheet: &str, sheet_data: &str) -> TestResult {
-    let manifest = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
-    let root = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
-    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
-    let book = format!(
-        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{sheet}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    workbook_sheets(path, &[(sheet, sheet_data)])
+}
+
+fn workbook_sheets(path: &Path, sheets: &[(&str, &str)]) -> TestResult {
+    const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
+    const DOCUMENT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const WORKBOOK: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut sheet_parts = String::new();
+    let mut sheet_tags = String::new();
+    let mut relationships = String::new();
+    for (i, (sheet, _)) in sheets.iter().enumerate() {
+        let n = i + 1;
+        sheet_parts.push_str(&format!(r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#));
+        sheet_tags.push_str(&format!(
+            r#"<sheet name="{sheet}" sheetId="{n}" r:id="rId{n}"/>"#
+        ));
+        relationships.push_str(&format!(r#"<Relationship Id="rId{n}" Type="{DOCUMENT}/worksheet" Target="worksheets/sheet{n}.xml"/>"#));
+    }
+    let parts = format!(
+        r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>{sheet_parts}</Types>"#
     );
-    let data = format!(
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_data}</sheetData></worksheet>"#
+    let root = format!(
+        r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{DOCUMENT}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+    );
+    let book = format!(
+        r#"<workbook xmlns="{WORKBOOK}" xmlns:r="{DOCUMENT}"><sheets>{sheet_tags}</sheets></workbook>"#
+    );
+    let relationships = format!(
+        r#"<Relationships xmlns="{PACKAGE}/relationships">{relationships}</Relationships>"#
     );
     let mut zip = ZipWriter::new(fs::File::create(path)?);
     for (name, content) in [
-        ("[Content_Types].xml", manifest),
+        ("[Content_Types].xml", parts),
         ("_rels/.rels", root),
-        ("xl/workbook.xml", &book),
-        ("xl/_rels/workbook.xml.rels", rels),
-        ("xl/worksheets/sheet1.xml", &data),
+        ("xl/workbook.xml", book),
+        ("xl/_rels/workbook.xml.rels", relationships),
     ] {
         zip.start_file(name, SimpleFileOptions::default())?;
         zip.write_all(content.as_bytes())?;
+    }
+    for (i, (_, data)) in sheets.iter().enumerate() {
+        zip.start_file(
+            format!("xl/worksheets/sheet{}.xml", i + 1),
+            SimpleFileOptions::default(),
+        )?;
+        write!(
+            zip,
+            r#"<worksheet xmlns="{WORKBOOK}"><sheetData>{data}</sheetData></worksheet>"#
+        )?;
     }
     zip.finish()?;
     Ok(())
@@ -49,6 +79,154 @@ fn number(cell: &str, value: &str) -> String {
 
 fn row(n: u32, values: &[String]) -> String {
     format!("<row r=\"{n}\">{}</row>", values.concat())
+}
+
+#[test]
+fn secondary_bom_parent_comes_from_the_explicit_part_not_revision_metadata() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("secondary-bom.xlsx");
+    let header = |n| {
+        row(
+            n,
+            &[
+                text(&format!("A{n}"), "序号"),
+                text(&format!("B{n}"), "料号"),
+                text(&format!("C{n}"), "物料描述"),
+                text(&format!("D{n}"), "数量"),
+                text(&format!("E{n}"), "单位"),
+            ],
+        )
+    };
+    let material = |n, seq, part, qty| {
+        row(
+            n,
+            &[
+                text(&format!("A{n}"), seq),
+                text(&format!("B{n}"), part),
+                text(&format!("C{n}"), "合成物料"),
+                number(&format!("D{n}"), qty),
+                text(&format!("E{n}"), "件"),
+            ],
+        )
+    };
+    let main = [
+        header(1),
+        material(2, "1", "PART-A", "1"),
+        material(3, "2", "PART-B", "1"),
+    ]
+    .concat();
+    let version = || row(1, &[text("A1", "版本: PART-B")]);
+    let cases = [
+        (
+            "同格料号",
+            [version(), row(2, &[text("A2", "料号：PART-A")])].concat(),
+            Some(2),
+        ),
+        (
+            "分格料号",
+            [
+                version(),
+                row(2, &[text("A2", "料 号:"), text("C2", "part-a")]),
+            ]
+            .concat(),
+            Some(2),
+        ),
+        (
+            "无冒号标签",
+            [
+                version(),
+                row(2, &[text("A2", "SAP 物料编码"), text("B2", "PART-A")]),
+            ]
+            .concat(),
+            Some(2),
+        ),
+        (
+            "空料号",
+            [
+                version(),
+                row(2, &[text("A2", "料号：")]),
+                row(3, &[text("A3", "PART-B")]),
+            ]
+            .concat(),
+            None,
+        ),
+        (
+            "找不到明示料号",
+            [version(), row(2, &[text("A2", "料号：MISSING")])].concat(),
+            None,
+        ),
+        (
+            "冲突料号",
+            [
+                row(1, &[text("A1", "料号:PART-A")]),
+                row(2, &[text("A2", "物料编号:PART-B")]),
+            ]
+            .concat(),
+            None,
+        ),
+        (
+            "无标签旧表",
+            [version(), row(2, &[text("A2", "PART-A")])].concat(),
+            Some(2),
+        ),
+        (
+            "旧表多候选",
+            row(1, &[text("A1", "PART-A"), text("B1", "PART-B")]),
+            None,
+        ),
+        ("只有版本", version(), None),
+        (
+            "空模板键与真实声明",
+            [
+                row(1, &[text("A1", "料号:")]),
+                row(2, &[text("A2", "物料编号:PART-A")]),
+                row(3, &[text("A3", "物料编码:part-a")]),
+            ]
+            .concat(),
+            Some(2),
+        ),
+    ];
+    for (name, metadata, expected) in cases {
+        let secondary = metadata + &header(4) + &material(5, "1", "SCREW-C", "2");
+        workbook_sheets(&path, &[("生产物料清单", &main), (name, &secondary)])?;
+        let book = read_bom(&path)?;
+        assert_eq!(book.lines.len(), 2);
+        let [sheet] = &book.sheets[..] else {
+            return Err("应保留一张副表".into());
+        };
+        assert_eq!(sheet.parent_row, expected, "{name}: {:?}", sheet.fields);
+        assert_eq!(sheet.error, None);
+        assert!(sheet.fields.iter().all(|field| !field.value.is_empty()));
+        if name == "分格料号" {
+            assert!(
+                sheet
+                    .fields
+                    .iter()
+                    .any(|field| field.label.as_deref() == Some("料号")
+                        && field.value == "part-a"
+                        && field.cell == "C2")
+            );
+        }
+        assert_eq!(sheet.lines.len(), 1);
+        assert_eq!(sheet.lines[0].part_no, "SCREW-C");
+        assert_eq!(
+            sheet.lines[0].qty_product,
+            Some(Quantity::Count { value: 2 })
+        );
+        assert_eq!(sheet.lines[0].source.reference, format!("{name}第5行"));
+    }
+
+    let repeated = main + &material(4, "3", "PART-A", "1");
+    let secondary =
+        row(1, &[text("A1", "料号:PART-A")]) + &header(4) + &material(5, "1", "SCREW-C", "2");
+    workbook_sheets(
+        &path,
+        &[("生产物料清单", &repeated), ("同料号不同主行", &secondary)],
+    )?;
+    let book = read_bom(&path)?;
+    assert_eq!(book.sheets[0].parent_row, None, "重复主行不可随意选择其一");
+    assert_eq!(book.sheets[0].lines.len(), 1);
+    Ok(())
 }
 
 #[test]

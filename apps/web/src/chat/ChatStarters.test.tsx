@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { FolderState } from "../model/FolderState";
@@ -165,7 +165,7 @@ it("未发送的新对话与已保存的空对话有不同标题，保留明确�
 
   cleanup();
   const onNavigate = vi.fn();
-  render(<ChatStarters workspace={ws} opened canEdit draft="" onCompose={vi.fn()} onFill={vi.fn()} onNavigate={onNavigate} />);
+  render(<ChatStarters workspace={ws} mode="dispatch" opened canEdit draft="" onCompose={vi.fn()} onFill={vi.fn()} onNavigate={onNavigate} />);
   expect(screen.getByRole("heading", { name: "还没有消息" })).toBeVisible();
   expect(screen.queryByRole("heading", { name: "开始新对话" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "查看受控原件" }));
@@ -174,7 +174,7 @@ it("未发送的新对话与已保存的空对话有不同标题，保留明确�
 
 it("无归属时只聚焦可用的输入框；离线不画不可用的起点动作", () => {
   const compose = vi.fn();
-  const args = { opened: true, draft: "", onCompose: compose, onFill: vi.fn(), onNavigate: vi.fn() };
+  const args = { mode: "dispatch" as const, opened: true, draft: "", onCompose: compose, onFill: vi.fn(), onNavigate: vi.fn() };
   const mounted = render(<ChatStarters {...args} canEdit />);
   expect(screen.getByText("未归项目")).toBeVisible();
   expect(screen.queryByRole("button", { name: /查看项目资料|抽取版式/ })).not.toBeInTheDocument();
@@ -182,4 +182,60 @@ it("无归属时只聚焦可用的输入框；离线不画不可用的起点动�
   expect(compose).toHaveBeenCalledTimes(1);
   mounted.rerender(<ChatStarters {...args} canEdit={false} />);
   expect(screen.queryByRole("button", { name: "撰写消息" })).not.toBeInTheDocument();
+});
+
+
+it("问答模式的空对话和 / 菜单只推荐只读操作，切回计划恢复生成建议且不发送", async () => {
+  const { fetch } = renderChat(existingSources);
+  const input = screen.getByRole("combobox", { name: "消息" }) as HTMLTextAreaElement;
+  async function changeMode(current: string, next: string) {
+    fireEvent.keyDown(screen.getByRole("button", { name: `模式：${current}` }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: next }));
+    await screen.findByRole("button", { name: `模式：${next}` });
+  }
+  const openCommands = () => {
+    fireEvent.keyDown(input, { key: "/" });
+    return screen.findByRole("menu");
+  };
+
+  await changeMode("派活", "问答");
+  const starters = within(screen.getByRole("region", { name: "对话起点" }));
+  expect(starters.queryByRole("button", { name: "生成 XLSX 与独立复审" })).not.toBeInTheDocument();
+  expect(starters.queryByRole("button", { name: "起草工序 010" })).not.toBeInTheDocument();
+  expect(starters.getByRole("button", { name: "核对工序 010" })).toBeEnabled();
+  let menu = await openCommands();
+  expect(within(menu).queryByRole("menuitem", { name: "生成 XLSX 与独立复审" })).not.toBeInTheDocument();
+  expect(within(menu).queryByRole("menuitem", { name: "起草工序 010" })).not.toBeInTheDocument();
+
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await waitFor(() => expect(input).toHaveFocus());
+  expect(input).toHaveValue("");
+
+  menu = await openCommands();
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "核对工序 010" }));
+  await waitFor(() => expect(input).toHaveFocus());
+  expect(input.value).toContain('工序编号 "010"');
+  expect(input.value).toContain("不要改草稿、出图或生成修订");
+  const query = input.value;
+
+  await changeMode("问答", "计划");
+  expect(input).toHaveValue(query);
+  fireEvent.change(input, { target: { value: "" } });
+  menu = await openCommands();
+  expect(within(menu).getByRole("menuitem", { name: "生成 XLSX 与独立复审" })).not.toHaveAttribute("aria-disabled", "true");
+  expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
+});
+
+it("只缺路线且有参考表时，问答保留查原件而不建议按参考目录起草", () => {
+  const snapshot: FolderState = { ...existingSources,
+    files: [{ path: "reference.xlsx", recognized: ["finishedSop"], size: 1, modified: "2026-01-01T00:00:00Z" }],
+    import: { kind: "waiting", missing: ["route"], duplicated: [], ambiguous: [] } };
+  const onFill = vi.fn();
+  render(<ChatStarters workspace={ws} folder={snapshot} mode="ask" opened canEdit draft=""
+    onCompose={vi.fn()} onFill={onFill} onNavigate={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: "按参考 SOP 的目录起草" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "查看受控原件" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "核对 STEP、BOM 和工艺路线" }));
+  expect(onFill).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("不指认用途，不更改或导入文件"));
+  expect(onFill).not.toHaveBeenCalledWith(expect.stringContaining("切换到问答模式"));
 });
