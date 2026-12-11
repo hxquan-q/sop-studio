@@ -82,23 +82,62 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
     }
 }
 
-/// 标注框宽高：宽度按字宽估算，不超过面板宽度的五分之一；一行放不下就折成多行、加高框。
-/// 分格后的面板窄，标签常要折成两行。
+/// 标注框宽高：宽度按字宽估算，一般不超过面板宽度的五分之一，但要放得下最长的一段料号或型号，
+/// 免得拦腰折断（最宽到面板的五分之二）；一行放不下就折成多行、加高框。分格后的面板窄，标签常要折行。
 fn box_size(text: &str, panel_width: i32) -> (i32, i32) {
-    let widths: Vec<i32> = text
-        .split('\n')
-        .map(|line| line.chars().map(char_width).sum())
-        .collect();
-    let widest = widths.iter().copied().max().unwrap_or(0);
-    let width = (widest + TEXT_PADDING)
+    let widest_line = text.split('\n').map(text_width).max().unwrap_or(0);
+    let longest_word = text
+        .split(|c: char| c.is_whitespace() || is_wide(c))
+        .map(text_width)
+        .max()
+        .unwrap_or(0);
+    let width = (widest_line + TEXT_PADDING)
         .max(MIN_BOX_WIDTH)
-        .min(panel_width / 5);
+        .min(panel_width / 5)
+        .max(longest_word + TEXT_PADDING)
+        .min(panel_width * 2 / 5);
     let room = (width - TEXT_PADDING).max(EMU_PER_MM);
-    let lines: i32 = widths
-        .iter()
-        .map(|line| ((line + room - 1) / room).max(1))
-        .sum();
+    let lines: i32 = text.split('\n').map(|line| line_count(line, room)).sum();
     (width, BOX_HEIGHT + (lines - 1) * LINE_HEIGHT)
+}
+
+/// 按 WPS 的折行方式数一行字折成几行：汉字逐字可断，连续的字母、数字和半角符号整段挪到下一行，
+/// 行尾的空格可以出界。
+fn line_count(line: &str, room: i32) -> i32 {
+    let mut lines = 1;
+    let mut used = 0;
+    let mut place = |width: i32, hangs: bool| {
+        if used > 0 && used + width > room && !hangs {
+            lines += 1;
+            used = 0;
+        }
+        used += width;
+    };
+    let mut word = 0;
+    for c in line.chars() {
+        if c.is_whitespace() || is_wide(c) {
+            if word > 0 {
+                place(word, false);
+                word = 0;
+            }
+            place(char_width(c), c.is_whitespace());
+        } else {
+            word += char_width(c);
+        }
+    }
+    if word > 0 {
+        place(word, false);
+    }
+    lines
+}
+
+fn text_width(text: &str) -> i32 {
+    text.chars().map(char_width).sum()
+}
+
+/// 汉字和全角符号。
+fn is_wide(c: char) -> bool {
+    c > '\u{2E7F}'
 }
 
 /// 9 磅字的大致字宽：汉字和全角符号约一个字高，大写拉丁字母次之，数字、小写和半角符号更窄。
@@ -106,7 +145,7 @@ fn char_width(c: char) -> i32 {
     let tenths_of_mm = match c {
         ' ' => 10,
         'A'..='Z' => 23,
-        c if c > '\u{2E7F}' => 33,
+        c if is_wide(c) => 33,
         _ => 18,
     };
     tenths_of_mm * EMU_PER_MM / 10
@@ -277,6 +316,10 @@ mod tests {
         assert_eq!(narrow, mm(107) / 5);
         assert_eq!(two_lines, BOX_HEIGHT + LINE_HEIGHT);
         assert_eq!(box_size("4310 连接器", mm(107)).1, BOX_HEIGHT);
+        // 料号整段换到第二行，框加宽到放得下整段料号。
+        let (part_number, wrapped) = box_size("低通 SGR8.610.3411", mm(107));
+        assert!(part_number > mm(107) / 5);
+        assert_eq!(wrapped, BOX_HEIGHT + LINE_HEIGHT);
     }
 
     #[test]
