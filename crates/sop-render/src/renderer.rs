@@ -896,7 +896,7 @@ impl Renderer {
                 tip: shot.orbit.project(point, size[0], size[1]),
                 anchored: hit.is_some(),
             };
-            instances.push((name, mark));
+            instances.push((name, join(&part.path), mark));
         }
         let (mut marks, mut missed) = callout_marks(&instances, false);
         let mut layout = plan::layout(request.rect, size, &request.view_id, &marks);
@@ -1170,16 +1170,16 @@ fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String>
 
 /// 每个焦点件一个标注；`merge` 时同名焦点件合成一个标注，指向其中拾取命中、标注 ID 最小的
 /// 一件，与焦点顺序无关。另返回未命中焦点件的待核项。
-fn callout_marks(instances: &[(String, Mark)], merge: bool) -> (Vec<Mark>, Vec<Finding>) {
-    // (件名, 指向的那一件, 件数, 未命中件数)
-    let mut groups: Vec<(&str, &Mark, usize, usize)> = Vec::new();
-    for (name, mark) in instances {
-        let missed = usize::from(!mark.anchored);
+fn callout_marks(instances: &[(String, String, Mark)], merge: bool) -> (Vec<Mark>, Vec<Finding>) {
+    // (件名, 指向的那一件, 件数, 未命中的实例路径)
+    let mut groups: Vec<(&str, &Mark, usize, Vec<&str>)> = Vec::new();
+    for (name, path, mark) in instances {
+        let missed: Vec<&str> = if mark.anchored { vec![] } else { vec![path] };
         match groups.iter().position(|group| merge && group.0 == name) {
             Some(index) => {
                 let (_, kept, count, missing) = &mut groups[index];
                 *count += 1;
-                *missing += missed;
+                missing.extend(missed);
                 if (mark.anchored, Reverse(&mark.id)) > (kept.anchored, Reverse(&kept.id)) {
                     *kept = mark;
                 }
@@ -1191,11 +1191,17 @@ fn callout_marks(instances: &[(String, Mark)], merge: bool) -> (Vec<Mark>, Vec<F
     let marks = groups
         .into_iter()
         .map(|(name, kept, count, missed)| {
-            if missed > 0 {
-                let message = if count == 1 {
-                    "焦点件被遮挡或未命中，请核对标注位置".to_owned()
+            if !missed.is_empty() {
+                let (message, actual) = if count == 1 {
+                    ("焦点件被遮挡或未命中，请核对标注位置".to_owned(), None)
                 } else {
-                    format!("同名焦点件 {count} 件中有 {missed} 件被遮挡或未命中，请核对标注位置")
+                    (
+                        format!(
+                            "同名焦点件 {count} 件中有 {} 件被遮挡或未命中，请核对标注位置",
+                            missed.len()
+                        ),
+                        Some(missed.join("、")),
+                    )
                 };
                 findings.push(Finding {
                     id: format!("render:{}", kept.id),
@@ -1206,7 +1212,7 @@ fn callout_marks(instances: &[(String, Mark)], merge: bool) -> (Vec<Mark>, Vec<F
                     },
                     message,
                     expected: None,
-                    actual: None,
+                    actual,
                     sources: Vec::new(),
                 });
             }
@@ -2059,24 +2065,34 @@ mod tests {
                 label: Some("谐振柱".to_owned()),
             })
             .collect();
-        let dir = tempfile::tempdir()?;
-        let world = World::locked();
-        let mut renderer = Fake::new(&world, png(true)?, nearest_spread).renderer(dir.path());
-        let view = renderer.render(&many)?;
-        let picks = see(&world).picks.clone();
-        assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
-        assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
-        assert_eq!(view.view.anchors.len(), 44);
-        let [callout] = &view.callouts[..] else {
-            return Err(format!("应合成一个标注：{:?}", view.callouts).into());
-        };
-        assert_eq!(callout.text, "谐振柱 ×44");
-        assert!(callout.anchor_id.is_some());
-        assert!(
-            !view.findings.iter().any(|f| f.message.contains("未命中")),
-            "{:?}",
-            view.findings
-        );
+        let mut chosen = None;
+        for reversed in [false, true] {
+            if reversed {
+                many.focus.reverse();
+            }
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, nearest_spread).renderer(dir.path());
+            let view = renderer.render(&many)?;
+            let picks = see(&world).picks.clone();
+            assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
+            assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
+            assert_eq!(view.view.anchors.len(), 44);
+            let [callout] = &view.callouts[..] else {
+                return Err(format!("应合成一个标注：{:?}", view.callouts).into());
+            };
+            assert_eq!(callout.text, "谐振柱 ×44");
+            let smallest = view.view.anchors.iter().map(|anchor| &anchor.id).min();
+            assert_eq!(callout.anchor_id.as_ref(), smallest, "指向 ID 最小的命中件");
+            assert_eq!(Some(&callout.id), smallest);
+            assert!(
+                !view.findings.iter().any(|f| f.message.contains("未命中")),
+                "{:?}",
+                view.findings
+            );
+            let point = chosen.get_or_insert(callout.tip);
+            assert_eq!(*point, callout.tip, "焦点顺序不改变标注指向");
+        }
         Ok(())
     }
 
