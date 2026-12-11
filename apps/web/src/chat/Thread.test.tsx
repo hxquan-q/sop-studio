@@ -326,7 +326,7 @@ it("执行记录摘要按出图作业结论计失败，按回执计未获准，�
   expect(done).not.toHaveClass("text-success");
 });
 
-it("复制回复只复制本轮公开回复，成功和失败都播报", async () => {
+function copyReplyFixture() {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "合成请求", mentions: [], attachments: [] }, mode: "ask", model: agent.model }),
     event(2, { kind: "reply", text: "合成第一段" }),
@@ -335,13 +335,58 @@ it("复制回复只复制本轮公开回复，成功和失败都播报", async (
     event(5, { kind: "reply", text: "合成第二段" }),
     event(6, { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 }),
   ]);
-  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
-  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  const view = within(render(<TooltipProvider><MessageScrollerProvider><Thread ctx={context(state)} /></MessageScrollerProvider></TooltipProvider>).container);
-  fireEvent.click(view.getByRole("button", { name: "复制回复" }));
-  expect(writeText).toHaveBeenCalledWith("合成第一段\n\n合成第二段");
-  expect(await view.findByRole("button", { name: "已复制回复" })).toBeVisible();
-  fireEvent.click(view.getByRole("button", { name: "已复制回复" }));
-  expect(await view.findByRole("button", { name: "复制失败" })).toBeVisible();
-  expect(view.getByText("复制失败", { selector: "[aria-live]" })).toBeInTheDocument();
+  return within(render(<TooltipProvider><MessageScrollerProvider><Thread ctx={context(state)} /></MessageScrollerProvider></TooltipProvider>).container);
+}
+
+function stubClipboard(clipboard?: Pick<Clipboard, "writeText">) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+  return () => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  };
+}
+
+const copyFailure = "无法自动复制，请选中回复文字手动复制。";
+
+it("复制回复只复制本轮公开回复，异步拒绝后仍允许重试", async () => {
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("synthetic denial detail")).mockResolvedValueOnce(undefined);
+  const restore = stubClipboard({ writeText });
+  try {
+    const view = copyReplyFixture();
+    fireEvent.click(view.getByRole("button", { name: "复制回复" }));
+    expect(writeText).toHaveBeenCalledWith("合成第一段\n\n合成第二段");
+    const copied = await view.findByRole("button", { name: "已复制回复" });
+    expect(view.getByText("已复制回复", { selector: "[aria-live]" })).toBeInTheDocument();
+    fireEvent.click(copied);
+    expect(await view.findByText(copyFailure, { selector: "[aria-live]" })).toBeVisible();
+    expect(view.queryByText("synthetic denial detail")).not.toBeInTheDocument();
+    fireEvent.click(view.getByRole("button", { name: "复制失败" }));
+    expect(await view.findByRole("button", { name: "已复制回复" })).toBeVisible();
+    expect(view.queryByText(copyFailure)).not.toBeInTheDocument();
+  } finally {
+    restore();
+  }
+});
+
+it.each([
+  ["剪贴板接口缺失", undefined],
+  ["剪贴板同步抛错", { writeText: () => { throw new Error("synthetic clipboard detail"); } }],
+] as const)("%s时，点击复制说明如何手动复制且保留焦点", async (_name, clipboard) => {
+  const restore = stubClipboard(clipboard);
+  const reportBrowserError = vi.fn((e: ErrorEvent) => e.preventDefault());
+  window.addEventListener("error", reportBrowserError);
+  try {
+    const view = copyReplyFixture();
+    const button = view.getByRole("button", { name: "复制回复" });
+    button.focus();
+    fireEvent.click(button);
+    expect(reportBrowserError).not.toHaveBeenCalled();
+    expect(await view.findByText(copyFailure, { selector: "[aria-live]" })).toBeVisible();
+    expect(button).toHaveFocus();
+    expect(view.queryByText("synthetic clipboard detail")).not.toBeInTheDocument();
+  } finally {
+    window.removeEventListener("error", reportBrowserError);
+    restore();
+  }
 });

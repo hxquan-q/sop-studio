@@ -167,7 +167,7 @@ function replyText(turn: TurnView) {
 function CopyReply({ text }: { text: string }) {
   const [result, setResult] = useState<"copied" | "failed">();
   useEffect(() => {
-    if (!result) return;
+    if (result !== "copied") return;
     const timer = setTimeout(() => setResult(undefined), 2000);
     return () => clearTimeout(timer);
   }, [result]);
@@ -175,13 +175,21 @@ function CopyReply({ text }: { text: string }) {
   const label = result === "copied" ? "已复制回复" : result === "failed" ? "复制失败" : "复制回复";
   return (
     <>
-      <span aria-live="polite" className="sr-only">{result ? label : ""}</span>
+      <span aria-live="polite" aria-atomic="true"
+        className={result === "failed" ? "order-last basis-full text-destructive" : "sr-only"}>
+        {result === "failed" ? "无法自动复制，请选中回复文字手动复制。" : result === "copied" ? label : ""}
+      </span>
       <Tooltip>
         <TooltipTrigger asChild>
           <Button type="button" size="icon-xs" variant="ghost" aria-label={label}
             className={cn("-ml-1 text-muted-foreground", result === "failed" && "text-destructive hover:text-destructive")}
-            onClick={() => {
-              navigator.clipboard.writeText(text).then(() => setResult("copied"), () => setResult("failed"));
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(text);
+                setResult("copied");
+              } catch {
+                setResult("failed");
+              }
             }}>
             {result === "copied" ? <Check /> : result === "failed" ? <CircleAlert /> : <Copy />}
           </Button>

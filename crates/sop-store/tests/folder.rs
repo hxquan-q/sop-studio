@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use sop_ingest::{ProductDraft, ProjectMeta, import_project};
-use sop_model::{Actor, FileRole, FolderImport, ProjectPatch, SourceState};
+use sop_model::{
+    Actor, FileRole, FolderImport, OperationKind, ProjectPatch, Quantity, Severity, SignGate,
+    Source, SourceKind, SourceState, Verdict,
+};
 use sop_store::{
-    FolderCache, FolderScan, ImportPlan, ScanOutcome, SourceFile, Store, StoreError,
-    require_listed, scan_folder,
+    FolderCache, FolderScan, ImportPlan, RecipeMaterial, RecipeUpdate, ScanOutcome, SourceFile,
+    Store, StoreError, require_listed, scan_folder,
 };
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -957,4 +960,175 @@ fn legacy_roles_remain_in_their_original_binding_until_reconfirmed() -> TestResu
         Some(FileRole::Bom)
     );
     Ok(())
+}
+
+// 走真实的文件夹输入和工序配方，不预填子物料表的 parent_row 或 BOM 审计输入。
+fn audit_secondary_bom_allocation(allocated: &str, child_required: bool) -> TestResult {
+    const SHEET: &str = "子装配清单";
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("合成装配");
+    fs::create_dir(&folder)?;
+    fs::write(
+        folder.join("路线.csv"),
+        "工序路线表\n工序号,工序名称,关键工序\nA01,配件装配,否\n",
+    )?;
+
+    let cells = |n: u32, values: [&str; 5]| {
+        row(
+            n,
+            &values
+                .into_iter()
+                .zip(["A", "B", "C", "D", "E"])
+                .map(|(value, col)| text(&format!("{col}{n}"), value))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let header = [
+        "序号",
+        "SAP新物料编码",
+        "物料描述（名称＋规格）",
+        "数量",
+        "单位",
+    ];
+    let main = [
+        cells(1, header),
+        cells(2, ["1", "PART-A", "组件", "1", "PC"]),
+        cells(3, ["2", "PART-B", "无关配件", "1", "PC"]),
+    ]
+    .concat();
+    let secondary = [
+        row(1, &[text("A1", "版本: PART-B")]),
+        row(2, &[text("A2", "料号: PART-A")]),
+        cells(3, header),
+        cells(4, ["1", "SCREW-C", "螺钉", "2", "PC"]),
+    ]
+    .concat();
+    fs::write(
+        folder.join("清单.xlsx"),
+        workbook(&[("生产物料清单", main), (SHEET, secondary)])?,
+    )?;
+    fs::write(
+        folder.join("实例.json"),
+        serde_json::to_vec(&json!({"components":[
+            {"id":0,"parent":null,"name":"Root","bodies":[],"children":[
+                {"id":2,"component":90,"name":"PART-A:1"},
+                {"id":3,"component":91,"name":"PART-B:1"}
+            ]},
+            {"id":90,"parent":0,"name":"PART-A","bodies":["solid"],"children":[]},
+            {"id":91,"parent":0,"name":"PART-B","bodies":["solid"],"children":[]}
+        ]}))?,
+    )?;
+
+    let project = store.open_folder(path_str(&folder)?)?;
+    let id = &project.id;
+    let plan = ready(scan(&store, &FolderCache::default(), id)?)?;
+    import(&mut store, id, &plan)?;
+    let record = store.ingest_record(id)?;
+    let selected = record
+        .bom
+        .iter()
+        .find(|line| line.part_no == allocated)
+        .ok_or("缺少主料")?;
+    let [secondary] = record.bom_sheets.as_slice() else {
+        return Err("应只有一张子装配表".into());
+    };
+    let [child] = secondary.lines.as_slice() else {
+        return Err("子装配表应只有一行".into());
+    };
+    assert_eq!(child.part_no, "SCREW-C");
+    assert_eq!(child.qty_product, Some(Quantity::Count { value: 2 }));
+    let parent = record
+        .bom
+        .iter()
+        .find(|line| Some(line.row) == secondary.parent_row)
+        .map(|line| line.part_no.as_str());
+    assert_eq!(
+        secondary
+            .fields
+            .iter()
+            .map(|field| (field.label.as_deref(), field.value.as_str()))
+            .collect::<Vec<_>>(),
+        [(Some("版本"), "PART-B"), (Some("料号"), "PART-A")]
+    );
+
+    let page = store.save_recipe(
+        id,
+        "A01",
+        RecipeUpdate {
+            by: "工程师".into(),
+            base_version: None,
+            basis: "合成工艺卡".into(),
+            kind: OperationKind::Assembly,
+            hsf: false,
+            esd: false,
+            no_new_material: false,
+            steps: vec!["按工艺卡装入配件".into()],
+            materials: vec![RecipeMaterial::Bom {
+                bom_row: selected.row,
+                sheet: None,
+                name: None,
+                quantity: Quantity::Count { value: 1 },
+                basis: Source {
+                    kind: SourceKind::Engineer,
+                    reference: "合成工艺卡".into(),
+                    note: None,
+                },
+            }],
+            parameters: Vec::new(),
+        },
+    )?;
+    assert_eq!(
+        page.materials
+            .iter()
+            .map(|m| m.part_no.as_str())
+            .collect::<Vec<_>>(),
+        [allocated]
+    );
+
+    let revision = store.generate(id)?;
+    let (_, bytes) = store.revision_bytes(id, revision.number)?;
+    let book = sop_writer::BookView::open(&bytes)?;
+    assert_eq!(book.sheet("A01")?.text("B28")?.as_deref(), Some(allocated));
+    let review = store.review(id)?;
+    let audit = review
+        .audits
+        .iter()
+        .find(|audit| audit.revision == revision.number)
+        .ok_or("缺少归档工序的复审")?;
+    let child_id = format!("bom:{SHEET}:{}:allocation", child.row);
+    let result = audit.findings.iter().find(|finding| finding.id == child_id);
+    let child_amount = result.map(|finding| {
+        (
+            finding.severity,
+            finding.expected.as_deref(),
+            finding.actual.as_deref(),
+        )
+    });
+    let gate = store.gate(id, revision.number)?.gate;
+    assert_eq!(
+        child_amount,
+        child_required.then_some((Severity::Review, Some("2"), Some("0"))),
+        "整件分料 {allocated}；子表父料 {parent:?}；复审 {:?}；门禁 {gate:?}；发现 {:#?}",
+        audit.verdict,
+        audit.findings
+    );
+    assert_eq!(parent, Some("PART-A"));
+    if let Some(finding) = result {
+        assert!(finding.sources.contains(&child.source));
+    }
+    // 两个控制都仅分一件主料，另外一件主料本身仍需人工核对。
+    assert_eq!(audit.verdict, Verdict::NeedsReview);
+    assert_eq!(gate, SignGate::NeedsConfirmation);
+    Ok(())
+}
+
+#[test]
+fn secondary_bom_keeps_child_shortage_when_only_unrelated_part_is_allocated() -> TestResult {
+    audit_secondary_bom_allocation("PART-B", true)
+}
+
+#[test]
+fn secondary_bom_accepts_child_as_covered_when_its_parent_is_allocated_whole() -> TestResult {
+    audit_secondary_bom_allocation("PART-A", false)
 }

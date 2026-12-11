@@ -429,7 +429,7 @@ export function ChatPanel({
   } else if (!state.items.length) {
     body = (
       <Centered>
-        <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} draft={draft}
+        <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} mode={mode} draft={draft}
           opened={Boolean(cid)} canEdit={feedAvailable} onCompose={() => input.current?.focus()}
           onNavigate={onNavigate} onPickWorkbook={feedAvailable ? () => pick.current?.() : undefined} onFill={(prompt) => {
             setDraft((previous) => previous || prompt);
@@ -506,7 +506,7 @@ export function ChatPanel({
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
             running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
             stopPhase={stop.phase} restoreRef={restore}
-            commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus) : undefined}
+            commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
           </div>
