@@ -267,10 +267,10 @@ pub struct RenderStatus {
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, Queued>>>;
 
-/// 一件出图作业和它占的图位；Agent 安排的还记着所在的轮次，这一轮停止时随之取消。
+/// 一件出图作业和它占的图位（分格时带格号，见 [`place`]）；Agent 安排的还记着所在的轮次，这一轮停止时随之取消。
 pub(crate) struct Queued {
     pub(crate) job: RenderJob,
-    slots: Vec<usize>,
+    places: Vec<String>,
     turn_id: Option<String>,
 }
 /// 常驻的模型会话，以及排在它上面的作业。
@@ -451,8 +451,12 @@ pub(crate) async fn queue(
         Side::Both => vec![(Side::Front, order.slot), (Side::Back, order.slot + 1)],
         side => vec![(side, order.slot)],
     };
-    let slots: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
-    let (id, page, wanted) = (project_id.clone(), page_id.clone(), slots.clone());
+    let places: Vec<String> = sides
+        .iter()
+        .map(|&(_, slot)| place(slot, order.cell))
+        .collect();
+    let wanted: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
+    let (id, page) = (project_id.clone(), page_id.clone());
     let selection = if let Some(agent) = &agent {
         let parse = |path: &str| {
             canonical_occurrence_path(path).map_err(|e| ApiError::bad_request(e.to_string()))
@@ -608,11 +612,11 @@ pub(crate) async fn queue(
     // 登记作业和启动后台任务之间不等待：请求中途断开也不会留下永远在等的作业。
     let job = {
         let mut jobs = state.renders.lock().unwrap_or_else(PoisonError::into_inner);
-        // 同一页同一图位若已有排队中的旧作业，直接标为被替代，避免串行队列重复空跑。
+        // 同一页同一位置（图位及格号）若已有排队中的旧作业，直接标为被替代，避免串行队列重复空跑。
         for existing in jobs.values_mut() {
             if existing.job.project_id == project_id
                 && existing.job.page_id == page_id
-                && existing.slots.iter().any(|slot| slots.contains(slot))
+                && existing.places.iter().any(|place| places.contains(place))
                 && matches!(&existing.job.state, RenderJobState::Running { stage } if stage == WAITING)
             {
                 existing.job.state = RenderFailureCode::Superseded.state();
@@ -630,7 +634,7 @@ pub(crate) async fn queue(
             job.id.clone(),
             Queued {
                 job: job.clone(),
-                slots,
+                places,
                 turn_id: draft.as_ref().map(|d| d.turn_id.clone()),
             },
         );
@@ -1009,7 +1013,7 @@ mod tests {
                             page_id: "OP2".into(),
                             state: state.clone(),
                         },
-                        slots: vec![0],
+                        places: vec!["0".into()],
                         turn_id: turn.map(str::to_owned),
                     },
                 );
@@ -1100,7 +1104,7 @@ mod tests {
                     job.id.clone(),
                     Queued {
                         job,
-                        slots: vec![0],
+                        places: vec!["0".into()],
                         turn_id: None,
                     },
                 );
