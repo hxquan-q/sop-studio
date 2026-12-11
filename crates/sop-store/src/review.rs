@@ -494,7 +494,6 @@ fn save_workbook_input(
 enum RevisionCurrency {
     Current(Revision),
     Stale,
-    UnwritableDraft(WriteError),
 }
 
 impl Store {
@@ -771,7 +770,7 @@ impl Store {
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
         match self.revision_currency(id)? {
             RevisionCurrency::Current(rev) => Ok(Some(rev)),
-            RevisionCurrency::Stale | RevisionCurrency::UnwritableDraft(_) => Ok(None),
+            RevisionCurrency::Stale => Ok(None),
         }
     }
 
@@ -785,15 +784,15 @@ impl Store {
                 Ok(RevisionCurrency::Current(latest))
             }
             Ok(_) => Ok(RevisionCurrency::Stale),
-            // 可编辑但尚不能出表的草稿不影响已登记修订的读取。
-            Err(StoreError::Write(err @ WriteError::CellTextLimit { .. })) => {
-                Ok(RevisionCurrency::UnwritableDraft(err))
-            }
+            // 可编辑但尚不能出表的草稿不影响已登记修订的读取；check 逐页报出写不进的地方。
+            Err(StoreError::Write(
+                WriteError::CellTextLimit { .. } | WriteError::TableOverflow { .. },
+            )) => Ok(RevisionCurrency::Stale),
             Err(err) => Err(err),
         }
     }
 
-    /// 查项目里还剩的问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、
+    /// 查项目里还剩的问题：写不进版式的格和表格行（逐页查，不必先生成）、当前修订复审拦下的发现、未裁定的 BOM 待核项、
     /// 起草的缺项，以及页上有确定 STEP 实例的物料而图位全空的页。给了 `operation_ids`
     /// 只报这些工序。复审发现只取与当前页面一致的修订，页面改过后要重新生成才更新。
     pub fn check_problems(
@@ -823,20 +822,21 @@ impl Store {
                 Some(rev.number)
             }
             RevisionCurrency::Stale => None,
-            RevisionCurrency::UnwritableDraft(err) => {
-                let operation = match &err {
-                    WriteError::CellTextLimit { page, .. } => pages
-                        .iter()
-                        .find(|p| p.id == *page)
-                        .map(|p| p.operation_id.as_str()),
-                    _ => None,
-                };
-                if in_scope(operation) {
-                    problems.push(err.to_string());
-                }
-                None
-            }
         };
+        let library = self.library_or_empty()?;
+        for page in pages.iter().filter(|p| in_scope(Some(&p.operation_id))) {
+            match library.layouts.iter().find(|l| l.id == page.layout_id) {
+                Some(layout) => {
+                    if let Err(err) = sop_writer::book::check_page(page, layout) {
+                        problems.push(err.to_string());
+                    }
+                }
+                None => problems.push(format!(
+                    "工序页 {} 用的版式 {} 不在本机，生成会失败",
+                    page.id, page.layout_id
+                )),
+            }
+        }
         if let Some(ingest) = self.review_ingest(id)? {
             let settled = self.settled_findings(id)?;
             problems.extend(

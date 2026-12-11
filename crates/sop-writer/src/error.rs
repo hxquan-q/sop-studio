@@ -17,8 +17,9 @@ pub enum WriteError {
     Template(String),
     #[error("单元格引用无效：{0}")]
     CellRef(String),
-    #[error("{table}第 {seq} 行超出模板容量 {capacity} 行")]
+    #[error("工序页 {page} 的{table}第 {seq} 行超出模板容量 {capacity} 行，请合并或删减后重新生成")]
     TableOverflow {
+        page: String,
         table: &'static str,
         seq: u32,
         capacity: u32,

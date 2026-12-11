@@ -52,7 +52,7 @@ pub fn read_sheet(
     offset: usize,
     limit: usize,
 ) -> Result<SheetPage, IngestError> {
-    let tables: Vec<(String, Vec<SheetRow>)> = if is_workbook(path)? {
+    let mut tables: Vec<(String, Vec<SheetRow>)> = if is_workbook(path)? {
         let mut book = workbook(path)?;
         book.sheet_names()
             .into_iter()
@@ -83,16 +83,27 @@ pub fn read_sheet(
             next_row: None,
         });
     };
-    let (name, rows) = tables
-        .into_iter()
-        .find(|(name, _)| name == wanted)
+    let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+    let index = pick_sheet(&names, wanted)
         .ok_or_else(|| IngestError::Invalid(format!("没有工作表「{wanted}」")))?;
+    let (name, rows) = tables.swap_remove(index);
     Ok(SheetPage {
         sheets,
         total: rows.len(),
         next_row: rows.get(offset.saturating_add(limit)).map(|r| r.row),
         rows: rows.into_iter().skip(offset).take(limit).collect(),
         sheet: Some(name),
+    })
+}
+
+/// 先按原名找；表名首尾常带空格，照抄时容易丢，去掉首尾空格后只对上一张表时也算。
+fn pick_sheet(names: &[&str], wanted: &str) -> Option<usize> {
+    names.iter().position(|name| *name == wanted).or_else(|| {
+        let mut loose = (0..names.len()).filter(|&i| names[i].trim() == wanted.trim());
+        match (loose.next(), loose.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
     })
 }
 
@@ -174,6 +185,15 @@ mod tests {
         let rows: Vec<u32> = csv_rows(&path)?.into_iter().map(|(row, _)| row).collect();
         assert_eq!(rows, [1, 3, 6]);
         Ok(())
+    }
+
+    #[test]
+    fn sheet_names_match_exactly_first_then_by_a_unique_trimmed_name() {
+        assert_eq!(pick_sheet(&["页 ", "页"], "页"), Some(1));
+        assert_eq!(pick_sheet(&["页 ", "页"], "页 "), Some(0));
+        assert_eq!(pick_sheet(&["表", "页 "], "页"), Some(1));
+        assert_eq!(pick_sheet(&[" 页", "页 "], "页"), None);
+        assert_eq!(pick_sheet(&["页 "], "表"), None);
     }
 
     #[test]

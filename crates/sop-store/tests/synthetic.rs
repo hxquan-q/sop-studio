@@ -2058,7 +2058,8 @@ fn events_resume_after_a_sequence_and_reserved_kinds_are_refused() -> TestResult
     Ok(())
 }
 
-/// 账本归 Agent：依赖只作说明，开始不等前一项；进行中的项直接标记完成。
+/// 账本归 Agent：依赖只作说明，开始不等前一项；没开始、进行中或等回答的项都能直接标记完成，
+/// 等回答的项可以改等新问题。
 #[test]
 fn ledger_task_ignores_dependencies_and_completes_without_verification() -> TestResult {
     let (_dir, mut store) = store()?;
@@ -2068,15 +2069,20 @@ fn ledger_task_ignores_dependencies_and_completes_without_verification() -> Test
     let second = store.add_task(&cid, turn, &agent(), task("出图", vec![first.id.clone()]))?;
     let started = store.update_task(&cid, &second.id, turn, &agent(), TaskChange::Start)?;
     assert_eq!(started.state, TaskState::InProgress);
+    let wait = |question_id: &str| TaskChange::Await {
+        question_id: question_id.into(),
+    };
+    store.update_task(&cid, &second.id, turn, &agent(), wait("q1"))?;
+    let repointed = store.update_task(&cid, &second.id, turn, &agent(), wait("q2"))?;
+    assert_eq!(
+        repointed.state,
+        TaskState::AwaitingAnswer {
+            question_id: "q2".into()
+        }
+    );
+    let answered = store.update_task(&cid, &second.id, turn, &agent(), TaskChange::Complete)?;
+    assert_eq!(answered.state, TaskState::Done);
 
-    assert!(is_conflict(store.update_task(
-        &cid,
-        &first.id,
-        turn,
-        &agent(),
-        TaskChange::Complete
-    )));
-    store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Start)?;
     let done = store.update_task(&cid, &first.id, turn, &agent(), TaskChange::Complete)?;
     assert_eq!(done.state, TaskState::Done);
     assert!(is_conflict(store.update_task(
@@ -2191,6 +2197,30 @@ fn check_reports_bom_findings_until_the_engineer_settles_them() -> TestResult {
 
     ask_and_answer(&mut store, "q2", AnswerChoice::Choice { index: 0 })?;
     assert!(!bom_open(&store)?);
+    Ok(())
+}
+
+/// 表格行超出版式容量的页，还没生成过修订时 check 也报出是哪一页，生成时同样指出这一页。
+#[test]
+fn check_reports_a_page_whose_tools_overflow_before_any_revision() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let tools: Vec<serde_json::Value> = (1..=3)
+        .map(|seq| json!({"seq": seq, "name": format!("工具{seq}"), "qty": {"kind": "count", "value": 1}}))
+        .collect();
+    store.put_project(&project()?, &[page("OP2", "工序二", 1, json!(tools))?])?;
+    let report = store.check_problems(ID, None)?;
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("OP2") && p.contains("工具第 3 行超出模板容量 2 行")),
+        "{report:?}"
+    );
+    let refused = store.generate(ID);
+    assert!(
+        matches!(&refused, Err(StoreError::Write(e)) if e.to_string().contains("OP2")),
+        "{refused:?}"
+    );
     Ok(())
 }
 

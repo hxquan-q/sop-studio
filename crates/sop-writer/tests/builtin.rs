@@ -180,5 +180,9 @@ fn builtin_material_table_holds_twenty_four_rows() -> TestResult {
         ),
         "{err}"
     );
+    assert!(
+        err.to_string().contains(&page.id),
+        "报错要指出是哪一页：{err}"
+    );
     Ok(())
 }

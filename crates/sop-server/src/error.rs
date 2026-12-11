@@ -74,9 +74,10 @@ impl From<StoreError> for ApiError {
             StoreError::Conflict(_) | StoreError::PageConflict(_) => StatusCode::CONFLICT,
             StoreError::Invalid(_)
             | StoreError::Audit(_)
-            | StoreError::Write(sop_writer::WriteError::CellTextLimit { .. }) => {
-                StatusCode::BAD_REQUEST
-            }
+            | StoreError::Write(
+                sop_writer::WriteError::CellTextLimit { .. }
+                | sop_writer::WriteError::TableOverflow { .. },
+            ) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut error = Self::new(status, e.to_string());

@@ -182,7 +182,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "read_sheet",
         access: Access::All,
-        description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。XLSX 还给出这一段行里锚定的 shapes：形状（preset；filled 为是否着色，文件没写时为 null；fill 是 RGB 纯色值；文字）、图片和表单勾选框（checked），cell 是左上角所在单元格，隐藏的不列。页头的「有」「无」等选项常用实心与空心的形状或勾选框表示，按 cell 对照同一行的字样读。shapesError 说明哪部分读不出。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
+        description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。XLSX 还给出这一段行里锚定的 shapes：形状（preset；filled 为是否着色，文件没写时为 null；fill 是 RGB 纯色值；文字）、图片和表单勾选框（checked），cell 是左上角所在单元格，cellText 是这格的字（落在合并区时取合并区左上格），隐藏的不列。页头的「有」「无」等选项常用实心与空心的形状或勾选框压在字上表示，filled 或 checked 为真的那个对象的 cellText 一般就是选中的值；cellText 为空或不像选项时按 cell 对照同一行的字样。shapesError 说明哪部分读不出。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
     },
     ToolDef {
         name: "set_file_role",
@@ -257,7 +257,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "check",
         access: Access::All,
-        description: "检查项目还剩哪些问题：写不进 Excel 的格、当前修订复审拦下的发现、未裁定的 BOM 待核项、起草缺项，以及页上有确定 STEP 实例的物料而图位全空的页。只报问题，不挡任何操作，随时可跑。operationIds 只看这些工序；每次列 10 条，next 是下一批的 offset。revision 为空表示页面改过还没生成修订，复审发现要 generate 后才更新。",
+        description: "检查项目还剩哪些问题：写不进版式的格和超出模板行数的表格（不必先生成）、当前修订复审拦下的发现、未裁定的 BOM 待核项、起草缺项，以及页上有确定 STEP 实例的物料而图位全空的页。只报问题，不挡任何操作，随时可跑。operationIds 只看这些工序；每次列 10 条，next 是下一批的 offset。revision 为空表示页面改过还没生成修订，复审发现要 generate 后才更新。",
     },
     ToolDef {
         name: "render_targets",
@@ -312,7 +312,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "complete_task",
         access: Access::Drafter,
-        description: "把进行中的一项标记完成，Studio 不核验。要看还有什么问题用 check。",
+        description: "把一项标记完成（待做、进行中或等回答的都行），Studio 不核验。要看还有什么问题用 check。",
     },
     ToolDef {
         name: "cancel_task",
@@ -332,7 +332,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "ask",
         access: Access::Main,
-        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填因此卡住的待做或进行中的任务，它转为等回答。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），check 不再报它们。问完就结束这一轮，回答会作为下一条消息发来。",
+        description: "向工程师提一个带选项的问题，每个选项可附出处；界面另给“其他”和“先跳过”。taskId 填因此卡住的任务（待做、进行中或已在等别的回答），它转为等这个回答。问的是 BOM 待核项时把编号填进 findings，工程师答复后这几项算已处理（跳过不算），check 不再报它们。问完就结束这一轮，回答会作为下一条消息发来。",
     },
 ];
 
@@ -2954,14 +2954,15 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     .find(|t| t.id == *task_id)
                     .map(|t| t.state);
                 match state {
-                    Some(TaskState::InProgress) => {}
+                    // 已在等回答的任务改等这个新问题。
+                    Some(TaskState::InProgress | TaskState::AwaitingAnswer { .. }) => {}
                     Some(TaskState::Todo) => {
                         ctx.may_start(task_id)?;
                         start_first = true;
                     }
                     _ => {
                         return Err(StoreError::Invalid(format!(
-                            "任务 {task_id} 不在待做或进行中"
+                            "任务 {task_id} 已完成、取消或不存在：不填 taskId 直接问，或另记一项任务"
                         )));
                     }
                 }

@@ -70,7 +70,7 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    generate、复审。
 6. 待签署：check 没有问题、复审通过就停下，交给工程师。
 
-- 任务在待做时用 start_task 开始，做完用 complete_task 标记完成，Studio 不核验。用 check 看项目
+- 任务在待做时用 start_task 开始，做完用 complete_task 标记完成（没开始或在等回答的也能直接标），Studio 不核验。用 check 看项目
   还剩什么问题（operationIds 只看几道工序），随时可跑，只报不挡；问题没清零前该返工就返工。
 - 被 Studio 挡下的调用会说明原因和缺什么：先补齐缺的数据或提问，不要换个写法绕过。页面已被
   别人改过时重新用 page 读，在最新内容上再写。
@@ -96,7 +96,9 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
   BOM 和公司库互相矛盾；工艺上要工程师拍板。能从出处查到的不要问，问之前先用 read_sheet 查过原件。
 - 页头的 HSF 要求和静电防护要求要工程师裁定，单独问一次，问题里写明问的是 HSF 要求或静电防护要求。
   先用 read_sheet 读成品 SOP 各工序页的页头：选项常画成实心或空心的形状，或是表单勾选框，
-  shapes 里按 cell 对照同一行的「有」「无」字样，filled 或 checked 为真的那项是选中的。把读到的
+  shapes 里 cellText 是对象左上角所在格的字，页头选项框一般就压在「有」「无」上，filled 或 checked
+  为真的那个对象的 cellText 就是选中的值；cellText 为空或不是选项字样时，再按 cell 和同一行的字样核对，
+  不要只凭列的先后推。把读到的
   各工序取值连同表名和单元格作为选项出处，读不出的工序在问题里写明。
   工程师答复后，按答复逐页用 write_page 写，
   每格填 answer（那个问题的 questionId），Studio 把它记为工程师裁定；答复里是「无」的页也要写

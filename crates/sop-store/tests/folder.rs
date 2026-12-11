@@ -708,6 +708,17 @@ fn imports_into_the_empty_project_and_marks_changed_sources() -> TestResult {
     Ok(())
 }
 
+/// 刚打开的文件夹还没导入、也没有公司库，check 照常返回。
+#[test]
+fn check_runs_before_the_first_import() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = stocked(dir.path())?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    assert!(store.check_problems(&id, None)?.problems.is_empty());
+    Ok(())
+}
+
 #[test]
 fn project_info_reaches_page_headers_and_revisions_land_in_the_folder() -> TestResult {
     let dir = TempDir::new()?;

@@ -868,13 +868,17 @@ impl Store {
         };
         let next = match (&task.state, &change) {
             (TaskState::Todo, TaskChange::Start) => TaskState::InProgress,
-            // 旧版本留下停在核验中的任务，Agent 也能直接标完成。
-            (TaskState::InProgress | TaskState::Verifying, TaskChange::Complete) => TaskState::Done,
-            (TaskState::InProgress, TaskChange::Await { question_id }) => {
-                TaskState::AwaitingAnswer {
-                    question_id: required(question_id, "问题编号")?,
-                }
+            // 账本是 Agent 自己的待办：没开始、等回答中，或旧版本留下停在核验中的任务都能直接标完成。
+            (TaskState::Done | TaskState::Cancelled, TaskChange::Complete) => {
+                return Err(refuse(&task, &change));
             }
+            (_, TaskChange::Complete) => TaskState::Done,
+            (
+                TaskState::InProgress | TaskState::AwaitingAnswer { .. },
+                TaskChange::Await { question_id },
+            ) => TaskState::AwaitingAnswer {
+                question_id: required(question_id, "问题编号")?,
+            },
             (TaskState::AwaitingAnswer { .. }, TaskChange::Resume) => TaskState::InProgress,
             (TaskState::Done | TaskState::Cancelled, TaskChange::Cancel) => {
                 return Err(refuse(&task, &change));

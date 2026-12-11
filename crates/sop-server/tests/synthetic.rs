@@ -3812,19 +3812,30 @@ async fn mcp_unbound_conversation_opens_a_project() -> TestResult {
     Ok(())
 }
 
-/// 最小的 XLSX：「页」表第 3～82、85～94 行 A 列有字，读第一段到第 82 行、下一段从第 85 行起。
+/// 最小的 XLSX：表名「页 」末尾带空格；第 2 行是页头字样（B2「有」、C2「无」、F2:G2 合并写「有」），
+/// 第 3～81、85～94 行 A 列有字，读第一段到第 81 行、下一段从第 85 行起。
 /// 绘图层：第 1 行（首个非空行之前）一个按样式着色的框；第 2 行三个选项形状（RGB 实心、空心、
-/// 主题色实心）和一个隐藏的兼容形状；第 83 行（两段之间的空行）一个带字的框；第 96 行
+/// 主题色实心，锚在合并区右半格）和一个隐藏的兼容形状；第 83 行（两段之间的空行）一个带字的框；第 96 行
 /// （表尾之后）一张图。旧式绘图在第 2 行有一勾一空两个表单勾选框。
 fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let rows: String = (3..=82)
-        .chain(85..=94)
-        .map(|r| {
-            format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>第{r}行</t></is></c></row>"#)
-        })
+    let text = |at: &str, t: &str| format!(r#"<c r="{at}" t="inlineStr"><is><t>{t}</t></is></c>"#);
+    let header = format!(
+        r#"<row r="2">{}{}{}{}</row>"#,
+        text("A2", "页头"),
+        text("B2", " 有"),
+        text("C2", " 无"),
+        text("F2", "有")
+    );
+    let rows: String = std::iter::once(header)
+        .chain((3..=81).chain(85..=94).map(|r| {
+            format!(
+                r#"<row r="{r}">{}</row>"#,
+                text(&format!("A{r}"), &format!("第{r}行"))
+            )
+        }))
         .collect();
     let anchor = |col: u32, row: u32, body: &str| {
         format!(
@@ -3862,7 +3873,7 @@ fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
         ),
         anchor(2, 1, &sp(r#"id="3" name="选项 3""#, "<a:noFill/>", "")),
         anchor(
-            5,
+            6,
             1,
             &sp(
                 r#"id="4" name="选项 4""#,
@@ -3912,7 +3923,7 @@ fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
         ),
         (
             "xl/workbook.xml",
-            format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheets><sheet name="页" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheets><sheet name="页 " sheetId="1" r:id="rId1"/></sheets></workbook>"#),
         ),
         (
             "xl/_rels/workbook.xml.rels",
@@ -3920,7 +3931,7 @@ fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
         ),
         (
             "xl/worksheets/sheet1.xml",
-            format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheetData>{rows}</sheetData><drawing r:id="rId1"/><legacyDrawing r:id="rId2"/></worksheet>"#),
+            format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}"><sheetData>{rows}</sheetData><mergeCells count="1"><mergeCell ref="F2:G2"/></mergeCells><drawing r:id="rId1"/><legacyDrawing r:id="rId2"/></worksheet>"#),
         ),
         (
             "xl/worksheets/_rels/sheet1.xml.rels",
@@ -3953,20 +3964,26 @@ async fn mcp_read_sheet_lists_drawn_options_and_checkboxes_by_row() -> TestResul
         },
     )?;
     let read = |offset: u32| json!({"path": "成品.xlsx", "sheet": "页", "offset": offset});
+    // 表名末尾的空格丢了也能读到这张表。
     let first = chat.main.ok("read_sheet", read(0)).await?;
+    assert_eq!(first["sheet"], "页 ", "{first}");
     assert_eq!(first["next"], 80, "{first}");
     let shape = |cell: &str, name: &str, filled: Value, fill: Value| json!({"cell": cell, "to": cell, "name": name, "kind": "shape", "preset": "roundRect", "filled": filled, "fill": fill});
+    let with_text = |mut item: Value, text: &str| {
+        item["cellText"] = json!(text);
+        item
+    };
     let mut gap = shape("B83", "框 6", json!(false), Value::Null);
     gap["text"] = json!("间隙");
     assert_eq!(
         first["shapes"],
         json!([
             shape("B1", "框 1", json!(true), Value::Null),
-            shape("B2", "选项 2", json!(true), json!("000000")),
-            shape("C2", "选项 3", json!(false), Value::Null),
+            with_text(shape("B2", "选项 2", json!(true), json!("000000")), "有"),
+            with_text(shape("C2", "选项 3", json!(false), Value::Null), "无"),
             {"cell": "D2", "kind": "checkbox", "checked": true, "text": "是"},
             {"cell": "E2", "kind": "checkbox", "checked": false, "text": "否"},
-            shape("F2", "选项 4", json!(true), Value::Null),
+            with_text(shape("G2", "选项 4", json!(true), Value::Null), "有"),
             gap,
         ])
     );

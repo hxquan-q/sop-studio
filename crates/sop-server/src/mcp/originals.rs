@@ -78,10 +78,32 @@ fn shapes(bytes: &[u8], page: &sop_ingest::SheetPage, offset: usize) -> (Vec<Val
         Ok(book) => book,
         Err(e) => return (Vec::new(), vec![e.to_string()]),
     };
-    let drawn = book.sheet(name).map(|s| s.shapes).unwrap_or_else(|e| {
-        errors.push(format!("绘图层：{e}"));
-        Vec::new()
-    });
+    let (drawn, cells, merges) = match book.sheet(name) {
+        Ok(sheet) => (sheet.shapes, sheet.cells, sheet.merges),
+        Err(e) => {
+            errors.push(format!("绘图层：{e}"));
+            Default::default()
+        }
+    };
+    let merged: Vec<_> = merges
+        .iter()
+        .filter_map(|m| sop_audit::cellref::parse_range(m).ok())
+        .collect();
+    // 对象左上角所在格的字，落在合并区里取合并区左上格，例如页头选项框压着的「有」「无」。
+    let with_text = |mut item: Value, col: u32, row: u32| {
+        let at = sop_audit::cellref::CellRef {
+            row: row.saturating_add(1),
+            col,
+        };
+        let at = merged
+            .iter()
+            .find(|(a, b)| (a.row..=b.row).contains(&at.row) && (a.col..=b.col).contains(&at.col))
+            .map_or(at, |(a, _)| *a);
+        if let Some(text) = cells.get(&at).map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            item["cellText"] = json!(text);
+        }
+        item
+    };
     for s in drawn.iter().filter(|s| !s.hidden) {
         let (from, to) = match s.anchor {
             Anchor::TwoCell { from, to } => (Some(from), Some(to)),
@@ -115,6 +137,9 @@ fn shapes(bytes: &[u8], page: &sop_ingest::SheetPage, offset: usize) -> (Vec<Val
             }
             ShapeKind::Other => item["kind"] = json!("other"),
         }
+        if from.is_some() {
+            item = with_text(item, col, row);
+        }
         found.push((row, col, item));
     }
     match book.form_checkboxes(name) {
@@ -127,7 +152,7 @@ fn shapes(bytes: &[u8], page: &sop_ingest::SheetPage, offset: usize) -> (Vec<Val
                     "cell": cell(cb.col, cb.row), "kind": "checkbox",
                     "checked": cb.checked, "text": cb.text,
                 });
-                found.push((cb.row, cb.col, item));
+                found.push((cb.row, cb.col, with_text(item, cb.col, cb.row)));
             }
         }
         Err(e) => errors.push(format!("表单控件：{e}")),

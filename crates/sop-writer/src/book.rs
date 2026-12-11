@@ -74,6 +74,18 @@ fn check_cell_text(page: &Page, cell: CellRef, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// 不写文件，只核对一页能不能写进版式：表格行数、序号和单元格字数。按草稿页算，工序名称格
+/// 带上草稿标识。
+pub fn check_page(page: &Page, layout: &Layout) -> Result<()> {
+    let values = page_values(page, layout, true)?;
+    for cell in template::managed_cells(&layout.map)? {
+        if let Some(Value::Text(t)) = values.get(&cell) {
+            check_cell_text(page, cell, t)?;
+        }
+    }
+    Ok(())
+}
+
 /// 用模板写出一本工作簿：每页一张表，表名取 `page.sheet_name`。
 pub fn write_book(
     template: &Template,
@@ -398,22 +410,17 @@ fn fill_table(
             )));
         }
         let slot = seq - 1;
+        let overflow = || WriteError::TableOverflow {
+            page: page_id.to_owned(),
+            table,
+            seq,
+            capacity,
+        };
         if map.rows == 0 || slot >= capacity {
-            return Err(WriteError::TableOverflow {
-                table,
-                seq,
-                capacity,
-            });
+            return Err(overflow());
         }
         let group_index = (slot / map.rows) as usize;
-        let group = map
-            .groups
-            .get(group_index)
-            .ok_or(WriteError::TableOverflow {
-                table,
-                seq,
-                capacity,
-            })?;
+        let group = map.groups.get(group_index).ok_or_else(overflow)?;
         if let Some((required, label)) = required_column
             && !group.iter().any(|column| column.attr == required)
         {
