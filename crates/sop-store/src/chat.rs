@@ -862,7 +862,8 @@ impl Store {
         };
         let next = match (&task.state, &change) {
             (TaskState::Todo, TaskChange::Start) => TaskState::InProgress,
-            (TaskState::InProgress, TaskChange::Complete) => TaskState::Done,
+            // 旧版本留下停在核验中的任务，Agent 也能直接标完成。
+            (TaskState::InProgress | TaskState::Verifying, TaskChange::Complete) => TaskState::Done,
             (TaskState::InProgress, TaskChange::Await { question_id }) => {
                 TaskState::AwaitingAnswer {
                     question_id: required(question_id, "问题编号")?,
