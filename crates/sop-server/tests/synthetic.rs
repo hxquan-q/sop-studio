@@ -3847,15 +3847,49 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
     let rest = chat.main.ok("files", json!({"offset": 120})).await?;
     assert_eq!(rest["files"]["items"][0]["path"], "说明-0120.txt");
 
-    // 文件用处只由工程师指认。
+    // Agent 读原件表格、指认用处；工程师指认过的不能改。GBK 编码的 CSV 也能读。
+    // 「料号,名称 / P-1,支架」的 GBK 字节。
+    let gbk = b"\xc1\xcf\xba\xc5,\xc3\xfb\xb3\xc6\nP-1,\xd6\xa7\xbc\xdc\n";
+    fs::write(folder.join("物料.csv"), gbk)?;
+    let sheet = chat
+        .main
+        .ok(
+            "read_sheet",
+            json!({"path": "物料.csv", "sheet": "（内容）"}),
+        )
+        .await?;
+    assert_eq!(
+        sheet["rows"][1],
+        json!({"row": 2, "cells": [["A", "P-1"], ["B", "支架"]]})
+    );
+    assert_eq!(sheet["total"], 2);
+    assert!(sheet["sha256"].is_string(), "{sheet}");
+    let assigned = chat
+        .main
+        .ok("set_file_role", json!({"path": "物料.csv", "role": "bom"}))
+        .await?;
+    let file = assigned["files"]["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|f| f["path"] == "物料.csv"))
+        .ok_or("没列出物料.csv")?;
+    assert_eq!(file["assigned"], "bom");
+    let engineer = format!("/api/projects/{pid}/folder/roles");
+    send(
+        &chat.main.app,
+        put_json(
+            &engineer,
+            &json!({"path": "说明-0000.txt", "role": "route"}),
+        )?,
+    )
+    .await?;
     let refused = chat
         .main
         .blocked(
             "set_file_role",
-            json!({"path": "说明-0000.txt", "role": "route"}),
+            json!({"path": "说明-0000.txt", "role": null}),
         )
         .await?;
-    assert!(refused.contains("没有工具"), "{refused}");
+    assert!(refused.contains("工程师指认过"), "{refused}");
 
     let updated = chat
         .main

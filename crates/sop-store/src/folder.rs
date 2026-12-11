@@ -223,6 +223,30 @@ impl Store {
             ));
         }
         let rel = folder_rel(path)?;
+        if !matches!(by, Actor::Engineer { .. }) {
+            let previous: Option<(String, String)> = self
+                .db
+                .query_row(
+                    "SELECT role, assigned_by FROM folder_roles WHERE project_id = ?1 AND path = ?2",
+                    params![id, path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((previous_role, previous_by)) = previous
+                && matches!(from_json::<Actor>(&previous_by)?, Actor::Engineer { .. })
+            {
+                let unchanged = match &role {
+                    Some((role, _)) => from_json::<FileRole>(&previous_role)? == *role,
+                    None => false,
+                };
+                if unchanged {
+                    return Ok(());
+                }
+                return Err(StoreError::Conflict(format!(
+                    "{path} 的用处由工程师指认过，只能由工程师在资料页改"
+                )));
+            }
+        }
         match role {
             Some((role, sha256)) => {
                 if !folder.join(rel).is_file() {

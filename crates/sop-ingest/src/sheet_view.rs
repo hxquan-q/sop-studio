@@ -1,0 +1,149 @@
+//! 按工作表和行号读工作簿或 CSV 的原文，给 Agent 引用原件单元格。
+
+use std::path::Path;
+
+use calamine::Reader;
+
+use crate::IngestError;
+use crate::table::{is_workbook, sheet_rows, workbook, workbook_error};
+
+/// CSV 没有工作表，用这个名字当唯一的一张表。
+pub const CSV_SHEET: &str = "（内容）";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetSize {
+    pub name: String,
+    pub rows: usize,
+}
+
+/// 一行里的非空单元格：列字母和显示文字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetRow {
+    pub row: u32,
+    pub cells: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetPage {
+    pub sheets: Vec<SheetSize>,
+    /// 读了哪张表；没给表名时为空，只列表名。
+    pub sheet: Option<String>,
+    /// 这张表从 `offset` 起的非空行。
+    pub rows: Vec<SheetRow>,
+    /// 这张表的非空行数。
+    pub total: usize,
+}
+
+/// 读 `path` 的工作表清单；给了 `sheet` 时再读这张表第 `offset` 个非空行起的 `limit` 行。
+pub fn read_sheet(
+    path: &Path,
+    sheet: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<SheetPage, IngestError> {
+    let tables: Vec<(String, Vec<SheetRow>)> = if is_workbook(path)? {
+        let mut book = workbook(path)?;
+        book.sheet_names()
+            .into_iter()
+            .map(|name| {
+                let range = book
+                    .worksheet_range(&name)
+                    .map_err(|source| workbook_error(path, source))?;
+                let first = range.start().map_or(0, |(_, col)| col as usize);
+                Ok((name, non_empty(sheet_rows(&range), first)))
+            })
+            .collect::<Result<_, IngestError>>()?
+    } else {
+        vec![(CSV_SHEET.to_owned(), non_empty(csv_rows(path)?, 0))]
+    };
+    let sheets = tables
+        .iter()
+        .map(|(name, rows)| SheetSize {
+            name: name.clone(),
+            rows: rows.len(),
+        })
+        .collect();
+    let Some(wanted) = sheet else {
+        return Ok(SheetPage {
+            sheets,
+            sheet: None,
+            rows: Vec::new(),
+            total: 0,
+        });
+    };
+    let (name, rows) = tables
+        .into_iter()
+        .find(|(name, _)| name == wanted)
+        .ok_or_else(|| IngestError::Invalid(format!("没有工作表「{wanted}」")))?;
+    Ok(SheetPage {
+        sheets,
+        total: rows.len(),
+        rows: rows.into_iter().skip(offset).take(limit).collect(),
+        sheet: Some(name),
+    })
+}
+
+fn non_empty(rows: Vec<(u32, Vec<String>)>, first_column: usize) -> Vec<SheetRow> {
+    rows.into_iter()
+        .filter_map(|(row, values)| {
+            let cells: Vec<(String, String)> = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| (column_name(first_column + i), text.trim().to_owned()))
+                .filter(|(_, text)| !text.is_empty())
+                .collect();
+            (!cells.is_empty()).then_some(SheetRow { row, cells })
+        })
+        .collect()
+}
+
+/// UTF-8 读不通时按 GB18030 解码，本地导出的中文 CSV 常是这种编码。
+fn csv_rows(path: &Path) -> Result<Vec<(u32, Vec<String>)>, IngestError> {
+    let shown = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|source| IngestError::Io {
+        path: shown.clone(),
+        source,
+    })?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
+        Err(_) => encoding_rs::GB18030.decode(&bytes).0.into_owned(),
+    };
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let mut rows = Vec::new();
+    for (i, record) in reader.records().enumerate() {
+        let record = record.map_err(|source| IngestError::Csv {
+            path: shown.clone(),
+            source,
+        })?;
+        let row = u32::try_from(i + 1)
+            .map_err(|_| IngestError::Invalid(format!("{shown} 行数超出范围")))?;
+        rows.push((row, record.iter().map(str::to_owned).collect()));
+    }
+    Ok(rows)
+}
+
+fn column_name(mut index: usize) -> String {
+    let mut name = Vec::new();
+    loop {
+        name.push(char::from(b'A' + (index % 26) as u8));
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    name.iter().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_names_follow_excel() {
+        let names: Vec<String> = [0, 25, 26, 27, 701, 702].map(column_name).into();
+        assert_eq!(names, ["A", "Z", "AA", "AB", "ZZ", "AAA"]);
+    }
+}

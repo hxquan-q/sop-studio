@@ -43,6 +43,7 @@ use crate::renders::{self, AgentView, PanelCell, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
 pub(crate) mod cad_choice;
+mod originals;
 mod reference_route;
 
 /// Agent 每次请求都要带的令牌头。
@@ -171,12 +172,22 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "open_folder",
         access: Access::Main,
-        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能照抄工程师写出的完整路径（引号括起或写在一行末尾的、问题的答复或选中的选项），只在句中提到或没给时先用 ask 把路径列成选项请工程师选，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；缺的、有好几份的和认不准的文件要问工程师。",
+        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能照抄工程师写出的完整路径（引号括起或写在一行末尾的、问题的答复或选中的选项），只在句中提到或没给时先用 ask 把路径列成选项请工程师选，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；有好几份的和认不准的文件先用 read_sheet 看内容、用 set_file_role 指认，缺的文件和读完仍分不清的再问工程师。",
     },
     ToolDef {
         name: "files",
         access: Access::All,
         description: "读取项目文件夹的状态：每份文件按内容认出的用处（route、bom、step、assembly、finishedSop、revision）、指认的用处（assigned）、是不是当前导入用的原件（source），以及导入到了哪一步（import.kind 为 imported、waiting、running 或 failed）。资料齐了还没导入时，派活模式或计划已确认的主 Agent 读取会触发自动导入。",
+    },
+    ToolDef {
+        name: "read_sheet",
+        access: Access::All,
+        description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
+    },
+    ToolDef {
+        name: "set_file_role",
+        access: Access::Main,
+        description: "指认项目文件夹里一份文件的用处，记为 Agent 指认，优先于 Studio 的识别；role 为 null 撤销 Agent 的指认。工程师已指认的文件不能改。用于识别不出、认出几种用处或同一用处有好几份时，先用 read_sheet 看过内容再指认；指认后资料齐了会自动导入。",
     },
     ToolDef {
         name: "inspect_reference_route",
@@ -358,6 +369,21 @@ fn input_schema(name: &str) -> Value {
         "inspect_reference_route" => {
             object(json!({"path":text("files 列出的参考文件")}), &["path"])
         }
+        "read_sheet" => object(
+            json!({
+                "path": text("files 列出的项目相对路径"),
+                "sheet": text("工作表名；不填只列出各表名和非空行数，CSV 的表名是「（内容）」"),
+                "offset": offset,
+            }),
+            &["path"],
+        ),
+        "set_file_role" => object(
+            json!({
+                "path": text("files 列出的项目相对路径"),
+                "role": {"type": ["string", "null"], "enum": ["route", "bom", "step", "assembly", "finishedSop", "revision", null], "description": "这份文件的用处；null 撤销 Agent 的指认"},
+            }),
+            &["path", "role"],
+        ),
         "start_reference_route" => object(
             json!({"path":text("预览的参考文件"),"sha256":text("预览返回的原件摘要")}),
             &["path", "sha256"],
@@ -564,6 +590,8 @@ pub(crate) fn title(name: &str) -> &'static str {
         "open_project" => "打开项目",
         "open_folder" => "打开文件夹",
         "files" => "查看项目文件夹",
+        "read_sheet" => "读原件表格",
+        "set_file_role" => "指认文件用处",
         "inspect_reference_route" => "查看参考目录",
         "start_reference_route" => "按参考目录起草路线",
         "update_project" => "改项目信息",
@@ -1387,6 +1415,8 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
         "inspect_reference_route" | "start_reference_route" => {
             reference_route::handle(state, ctx, args, name == "start_reference_route").await
         }
+        "read_sheet" => originals::read_sheet(state, ctx, args).await,
+        "set_file_role" => originals::set_file_role(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
         "render_status" => {
             let a: JobArgs = parse(args)?;
