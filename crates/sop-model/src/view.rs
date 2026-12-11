@@ -131,7 +131,8 @@ pub struct CadRecipe {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum RenderStyle {
-    /// 焦点件和参照件统一为浅灰白，只适用于隔离的局部图。
+    /// 浅灰白的工程白模，只适用于隔离的局部图。参照件总是浅灰白；没有参照件时焦点件也是，
+    /// 带参照件时焦点件仍按组件着色以便辨认。
     WhiteModel,
 }
 

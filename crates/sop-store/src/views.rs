@@ -187,24 +187,11 @@ impl Store {
             image: image.clone(),
             rect,
         };
-        // 同一图位的整图（`Panel_{页}_{图位}`）和分格（其后接 `_{格}of{格数}`）互相覆盖时，新图撤下旧图。
-        let slot_id = view_id
-            .strip_prefix(&format!("{PANEL_PREFIX}{page_id}_"))
-            .and_then(|place| place.split('_').next())
-            .map(|slot| format!("{PANEL_PREFIX}{page_id}_{slot}"));
-        let same_slot = |panel_id: &str| {
-            slot_id.as_deref().is_some_and(|slot| {
-                panel_id
-                    .strip_prefix(slot)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-            })
-        };
+        // 新图撤下同一图位里被它覆盖的旧图（整图与分格）。
         let covered: Vec<String> = page
             .panels
             .iter()
-            .filter(|entry| {
-                entry.id != view_id && same_slot(&entry.id) && overlaps(entry.rect, rect)
-            })
+            .filter(|entry| entry.id != view_id && covers(page_id, entry, &panel))
             .map(|entry| entry.id.clone())
             .collect();
         let replaced =
@@ -394,7 +381,17 @@ impl Store {
         {
             return Ok(false);
         }
-        self.panel_change(origin)?.before.apply(project, page, id);
+        let before = self.panel_change(origin)?.before;
+        // 被新图撤下的图，这块地方已有别的图（例如后一轮出的另一格）时不再挂回来，免得叠在一起。
+        if let Some(panel) = &before.panel
+            && page
+                .panels
+                .iter()
+                .any(|other| other.id != *id && covers(&page.id, other, panel))
+        {
+            return Ok(false);
+        }
+        before.apply(project, page, id);
         Ok(true)
     }
 
@@ -419,7 +416,17 @@ impl Store {
     }
 }
 
-/// 两个矩形有面积重叠；只是边挨着不算。
+/// 两张图在同一图位且有面积重叠：同一图位的整图是 `Panel_{页}_{图位}`，分格在其后接
+/// `_{格}of{格数}`。只是边挨着不算重叠。
+fn covers(page_id: &str, a: &Panel, b: &Panel) -> bool {
+    let prefix = format!("{PANEL_PREFIX}{page_id}_");
+    let slot = |panel: &Panel| {
+        let place = panel.id.strip_prefix(&prefix)?;
+        Some(place.split('_').next()?.to_owned())
+    };
+    slot(a).is_some_and(|s| slot(b) == Some(s)) && overlaps(a.rect, b.rect)
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.cx && b.x < a.x + a.cx && a.y < b.y + b.cy && b.y < a.y + a.cy
 }

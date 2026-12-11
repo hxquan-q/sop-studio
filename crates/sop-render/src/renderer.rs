@@ -368,8 +368,9 @@ impl Renderer {
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
         // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
-        // 显式白模或无参照的单组件细节用浅灰白；其余焦点件按组件组着色。
-        let white = request.style == Some(RenderStyle::WhiteModel);
+        // 无参照的白模图或单组件细节，焦点件也用浅灰白；其余焦点件按组件组着色，
+        // 带参照件时焦点件不涂白，否则和腔体混成一片。
+        let white = request.style == Some(RenderStyle::WhiteModel) && context.is_empty();
         let reference_definitions = definitions_by_id(context, &paths.hidden);
         // 颜色写到组件定义。只对有不同实例共用定义的焦点停用高亮。
         let neutral_focus: BTreeSet<&str> = focus
@@ -473,17 +474,20 @@ impl Renderer {
                 .map(|part| part.bounds)
                 .reduce(Bounds::union)
                 .ok_or_else(|| RenderError::Invalid("局部视图至少需要一个焦点件".to_owned()))?;
+            let whole = context
+                .iter()
+                .map(|part| part.bounds)
+                .fold(focused, Bounds::union);
             if is_detail {
                 // 细节放大图只按焦点件包围盒取景，直接拉近放大到安装局部/预制件。
                 Some(focused)
-            } else {
+            } else if request.purpose == ViewPurpose::LocalAssembly {
                 // 参照件（常是整块腔体）只用来交代位置，取景只取焦点件及其装入位置周围一块。
                 let around = seats.map_or(focused, |seat| seat.union(focused));
-                let whole = context
-                    .iter()
-                    .map(|part| part.bounds)
-                    .fold(around, Bounds::union);
-                Some(around.neighborhood(whole, LOCAL_MARGIN))
+                Some(around.neighborhood(whole.union(around), LOCAL_MARGIN))
+            } else {
+                // 逐孔位、接线图要连同周围的孔位和端子一起看，按焦点件和参照件整体取景。
+                Some(whole)
             }
         } else {
             None

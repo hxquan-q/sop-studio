@@ -769,7 +769,7 @@ fn opaque_legacy_image_changes_need_review_even_when_sheet_parts_are_identical()
     Ok(())
 }
 
-fn attach_blank(store: &mut Store, view_id: &str, rect: Rect) -> Result<Page, Box<dyn Error>> {
+fn blank_panel(view_id: &str, rect: Rect, warm: bool) -> Result<RenderedPanel, Box<dyn Error>> {
     let view: View = serde_json::from_value(json!({
         "id": view_id, "purpose": "localAssembly",
         "source": { "kind": "cad", "recipe": {
@@ -782,16 +782,16 @@ fn attach_blank(store: &mut Store, view_id: &str, rect: Rect) -> Result<Page, Bo
         }},
         "anchors": []
     }))?;
-    Ok(store.attach_view(
-        ID,
-        "OP2",
-        RenderedPanel {
-            view,
-            rect,
-            callouts: Vec::new(),
-            png: pixel(false),
-        },
-    )?)
+    Ok(RenderedPanel {
+        view,
+        rect,
+        callouts: Vec::new(),
+        png: pixel(warm),
+    })
+}
+
+fn attach_blank(store: &mut Store, view_id: &str, rect: Rect) -> Result<Page, Box<dyn Error>> {
+    Ok(store.attach_view(ID, "OP2", blank_panel(view_id, rect, false)?)?)
 }
 
 fn panel_ids(page: &Page) -> Vec<String> {
@@ -835,6 +835,37 @@ fn panel_cells_replace_what_they_cover_in_their_own_slot() -> TestResult {
         .map(|view| view.id)
         .collect();
     assert_eq!(views, ["Panel_OP2_5"]);
+
+    // 第一轮出左格撤下整图，第二轮出右格；只撤回第一轮时，整图不能挂回来压在右格上。
+    let (cid, first) = running_turn(&mut store)?;
+    store.attach_view_draft(
+        ID,
+        "OP2",
+        blank_panel("Panel_OP2_5_0of2", half(0), true)?,
+        &render_draft(&first),
+    )?;
+    store.finish_turn(&first, TurnOutcome::Completed)?;
+    let second = store
+        .start_turn(&cid, message("再出右格"), ChatMode::Dispatch, model())?
+        .id;
+    store.attach_view_draft(
+        ID,
+        "OP2",
+        blank_panel("Panel_OP2_5_1of2", half(1), true)?,
+        &render_draft(&second),
+    )?;
+    store.finish_turn(&second, TurnOutcome::Completed)?;
+    store.revert_turn(&first, "工程师")?;
+    assert_eq!(
+        panel_ids(&store.page(ID, "OP2")?),
+        with(&["Panel_OP2_5_1of2"])
+    );
+    store.revert_turn(&second, "工程师")?;
+    assert_eq!(
+        panel_ids(&store.page(ID, "OP2")?),
+        with(&[]),
+        "整图由第一轮撤下，撤回时那块地方还被右格占着，就不再挂回"
+    );
     Ok(())
 }
 

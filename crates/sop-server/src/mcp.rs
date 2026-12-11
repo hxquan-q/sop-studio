@@ -488,7 +488,7 @@ fn input_schema(name: &str) -> Value {
                         "occurrence": text("STEP 实例路径"),
                         "label": text("标注文字"),
                     }), &["occurrence"])},
-                    "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图的焦点与参照件统一为工程浅灰白"},
+                    "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图用工程浅灰白；带 context 时焦点件仍着色"},
                     "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "可选：局部图的固定正交机位；side=back 取相反方向。不填则自动避挡"},
                     "context": ids("一起显示、帮助定位的实例路径"),
                     "hidden": ids("出图时隐藏的实例路径"),
