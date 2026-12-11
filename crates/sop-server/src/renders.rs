@@ -811,7 +811,7 @@ pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
     }
 }
 
-/// 生成前确认项目没有没出完的图，否则修订会漏掉它们。在存储锁内调用：挂图也要这把锁。
+/// 生成或交任务前确认项目没有没出完的图，否则修订会漏掉它们。在存储锁内调用：挂图也要这把锁。
 pub(crate) fn check_idle(jobs: &Jobs, project_id: &str) -> sop_store::Result<()> {
     let busy = jobs
         .lock()
@@ -823,7 +823,7 @@ pub(crate) fn check_idle(jobs: &Jobs, project_id: &str) -> sop_store::Result<()>
         });
     if busy {
         return Err(StoreError::Conflict(
-            "还有出图没完成，等它出完或取消后再生成".into(),
+            "还有出图没完成，等它出完或取消后再生成或交任务".into(),
         ));
     }
     Ok(())

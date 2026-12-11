@@ -1391,7 +1391,8 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             let (ctx, name) = (ctx.clone(), name.to_owned());
             with_store(state, move |store| {
                 ctx.still_open(store)?;
-                if name == "generate" {
+                // 排队中的图挂上前页面不变，这时交任务必判不过，白白耗掉一轮返工。
+                if name == "generate" || name == "submit_task" {
                     renders::check_idle(&jobs, ctx.project()?)?;
                 }
                 run(store, &ctx, &name, args)
