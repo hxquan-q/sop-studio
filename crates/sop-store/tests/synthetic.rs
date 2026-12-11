@@ -858,7 +858,7 @@ fn panel_cells_replace_what_they_cover_in_their_own_slot() -> TestResult {
     let both = with(&["Panel_OP2_5_0of2", "Panel_OP2_5_1of2"]);
     assert!(matches!(
         store.revert_turn(&first, "工程师"),
-        Err(StoreError::Conflict(reason)) if reason.contains("先撤回第 2 轮")
+        Err(StoreError::Conflict(reason)) if reason.contains("第 2 轮的草稿图 Panel_OP2_5_1of2")
     ));
     assert_eq!(panel_ids(&store.page(ID, "OP2")?), both, "拒绝时页上不动");
     store.revert_turn(&second, "工程师")?;

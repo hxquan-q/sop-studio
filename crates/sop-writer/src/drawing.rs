@@ -330,7 +330,13 @@ impl Drawing {
         let (x, a) = (&self.xdr, &self.a);
         let (adj1, adj2) = callout_adjust(&callout.rect, &callout.tip);
         let lines: Vec<&str> = callout.text.split('\n').collect();
-        let wrap = if lines.len() > 1 { "square" } else { "none" };
+        // 框高够放两行字（行高按字号的 1.2 倍）时按框宽折行；单行高的框不折行，估宽偏窄时文字向两侧溢出。
+        let line_height = i64::from(style.font_size) * 127 * 6 / 5;
+        let wrap = if lines.len() > 1 || i64::from(callout.rect.cy) >= 2 * line_height {
+            "square"
+        } else {
+            "none"
+        };
         let bold = if style.bold { " b=\"1\"" } else { "" };
         let mut paras = String::new();
         for line in &lines {

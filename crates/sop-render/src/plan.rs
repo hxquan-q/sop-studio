@@ -4,8 +4,11 @@ use sop_model::{Callout, FieldRef, Finding, Point, Rect, Severity};
 
 const EMU_PER_MM: i32 = 36_000;
 pub(crate) const BOX_HEIGHT: i32 = 7 * EMU_PER_MM;
+/// 折行后每多一行加的高度：9 磅字行高约 3.8 mm。
+const LINE_HEIGHT: i32 = 4 * EMU_PER_MM + EMU_PER_MM / 2;
 const MIN_BOX_WIDTH: i32 = 18 * EMU_PER_MM;
-const WIDTH_PER_CHAR: i32 = 3 * EMU_PER_MM + EMU_PER_MM / 2;
+/// 框内文字左右留白之和。
+const TEXT_PADDING: i32 = 2 * EMU_PER_MM;
 const MARGIN: i32 = EMU_PER_MM;
 
 /// 一个待标注的焦点。
@@ -31,18 +34,16 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
     let middle = panel.x + panel.cx / 2;
     let mut callouts: Vec<Callout> = marks
         .iter()
-        .map(|mark| Callout {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                cx: box_width(&mark.text, panel.cx),
-                cy: BOX_HEIGHT,
-            },
-            tip: to_sheet(mark.tip, image, panel),
-            anchor_id: mark.anchored.then(|| mark.id.clone()),
-            panel_id: view_id.to_owned(),
-            text: mark.text.clone(),
-            id: mark.id.clone(),
+        .map(|mark| {
+            let (cx, cy) = box_size(&mark.text, panel.cx);
+            Callout {
+                rect: Rect { x: 0, y: 0, cx, cy },
+                tip: to_sheet(mark.tip, image, panel),
+                anchor_id: mark.anchored.then(|| mark.id.clone()),
+                panel_id: view_id.to_owned(),
+                text: mark.text.clone(),
+                id: mark.id.clone(),
+            }
         })
         .collect();
 
@@ -81,13 +82,34 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
     }
 }
 
-/// 标注框宽度：按字数估算，不超过面板宽度的五分之一。
-fn box_width(text: &str, panel_width: i32) -> i32 {
-    let chars = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
-    chars
-        .saturating_mul(WIDTH_PER_CHAR)
+/// 标注框宽高：宽度按字宽估算，不超过面板宽度的五分之一；一行放不下就折成多行、加高框。
+/// 分格后的面板窄，标签常要折成两行。
+fn box_size(text: &str, panel_width: i32) -> (i32, i32) {
+    let widths: Vec<i32> = text
+        .split('\n')
+        .map(|line| line.chars().map(char_width).sum())
+        .collect();
+    let widest = widths.iter().copied().max().unwrap_or(0);
+    let width = (widest + TEXT_PADDING)
         .max(MIN_BOX_WIDTH)
-        .min(panel_width / 5)
+        .min(panel_width / 5);
+    let room = (width - TEXT_PADDING).max(EMU_PER_MM);
+    let lines: i32 = widths
+        .iter()
+        .map(|line| ((line + room - 1) / room).max(1))
+        .sum();
+    (width, BOX_HEIGHT + (lines - 1) * LINE_HEIGHT)
+}
+
+/// 9 磅字的大致字宽：汉字和全角符号约一个字高，大写拉丁字母次之，数字、小写和半角符号更窄。
+fn char_width(c: char) -> i32 {
+    let tenths_of_mm = match c {
+        ' ' => 10,
+        'A'..='Z' => 23,
+        c if c > '\u{2E7F}' => 33,
+        _ => 18,
+    };
+    tenths_of_mm * EMU_PER_MM / 10
 }
 
 fn to_sheet(pixel: [f64; 2], image: [u32; 2], panel: Rect) -> Point {
@@ -105,6 +127,11 @@ fn to_sheet(pixel: [f64; 2], image: [u32; 2], panel: Rect) -> Point {
 fn stack(callouts: &mut [Callout], column: &[usize], panel: Rect, on_left: bool) -> bool {
     let count = i32::try_from(column.len()).unwrap_or(i32::MAX);
     let slot = (panel.cy - 2 * MARGIN) / count;
+    let tallest = column
+        .iter()
+        .map(|&i| callouts[i].rect.cy)
+        .max()
+        .unwrap_or(BOX_HEIGHT);
     for (row, &i) in (0..).zip(column) {
         let rect = &mut callouts[i].rect;
         rect.x = if on_left {
@@ -113,9 +140,9 @@ fn stack(callouts: &mut [Callout], column: &[usize], panel: Rect, on_left: bool)
             panel.x + panel.cx - MARGIN - rect.cx
         };
         let top = panel.y + MARGIN + row * slot + (slot - rect.cy) / 2;
-        rect.y = top.clamp(panel.y, panel.y + panel.cy - rect.cy);
+        rect.y = top.min(panel.y + panel.cy - rect.cy).max(panel.y);
     }
-    slot < BOX_HEIGHT
+    slot < tallest
 }
 
 /// 同一列里引线交叉就交换两个标注框的上下位置，返回调整后是否仍有交叉。
@@ -237,6 +264,19 @@ mod tests {
                 assert!(!crosses(center(a.rect), tip(a), center(b.rect), tip(b)));
             }
         }
+    }
+
+    #[test]
+    fn long_labels_wrap_inside_narrow_cells() {
+        let mm = |v: i32| v * EMU_PER_MM;
+        let label = "镀银耦合杆 OUHEGAN";
+        let (wide, one_line) = box_size(label, mm(216));
+        assert_eq!(one_line, BOX_HEIGHT);
+        assert!(wide <= mm(216) / 5);
+        let (narrow, two_lines) = box_size(label, mm(107));
+        assert_eq!(narrow, mm(107) / 5);
+        assert_eq!(two_lines, BOX_HEIGHT + LINE_HEIGHT);
+        assert_eq!(box_size("4310 连接器", mm(107)).1, BOX_HEIGHT);
     }
 
     #[test]

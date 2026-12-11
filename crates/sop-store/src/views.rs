@@ -397,10 +397,11 @@ impl Store {
                 if blocking.iter().any(|other| other.id == *target)
                     && self.panel_draft_holds(&draft, project, page)?
                 {
-                    let seq = self.turn(&draft.turn_id)?.seq;
+                    let turn = self.turn(&draft.turn_id)?;
+                    let title = self.conversation(&turn.conversation_id)?.title;
                     return Err(StoreError::Conflict(format!(
-                        "工序页 {} 的图 {id} 要挂回的位置被第 {seq} 轮的草稿图 {target} 占着，请先撤回第 {seq} 轮，或撤回整页草稿",
-                        page.id
+                        "工序页 {} 的图 {id} 要挂回的位置被对话「{title}」第 {} 轮的草稿图 {target} 占着，请先撤回那一轮，或撤回整页草稿",
+                        page.id, turn.seq
                     )));
                 }
             }
