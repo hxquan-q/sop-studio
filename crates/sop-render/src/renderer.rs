@@ -2,6 +2,7 @@
 
 pub(crate) mod viewer;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Cursor, ErrorKind};
@@ -853,14 +854,20 @@ impl Renderer {
                 sources: Vec::new(),
             });
         }
-        let mut marks = Vec::with_capacity(shot.focus.len());
         let picked = if shot.explode.is_some() {
             "爆炸位移后视线拾取命中可见表面"
         } else {
             "视线拾取命中可见表面"
         };
         let labels = callout_labels(&shot.focus, &request.focus);
-        for (index, (part, text)) in shot.focus.iter().zip(labels).enumerate() {
+        let mut instances = Vec::with_capacity(shot.focus.len());
+        for (index, ((part, text), target)) in shot
+            .focus
+            .iter()
+            .zip(labels)
+            .zip(&request.focus)
+            .enumerate()
+        {
             let id = callout_id(&request.callout_prefix, &part.path);
             let hit = shot.sights.get(index).and_then(|sight| sight.hit.clone());
             let point = hit
@@ -878,26 +885,26 @@ impl Renderer {
                     reference: path,
                     note: Some(format!("SolidCraft {} {picked}", self.version)),
                 });
-            } else {
-                findings.push(Finding {
-                    id: format!("render:{id}"),
-                    severity: Severity::Review,
-                    page_id: None,
-                    target: FieldRef::Callout { id: id.clone() },
-                    message: "焦点件被遮挡或未命中，请核对标注位置".to_owned(),
-                    expected: None,
-                    actual: None,
-                    sources: Vec::new(),
-                });
             }
-            marks.push(Mark {
+            let name = target
+                .label
+                .clone()
+                .unwrap_or_else(|| display_name(&part.name).to_owned());
+            let mark = Mark {
                 id,
                 text,
                 tip: shot.orbit.project(point, size[0], size[1]),
                 anchored: hit.is_some(),
-            });
+            };
+            instances.push((name, mark));
         }
-        let layout = plan::layout(request.rect, size, &request.view_id, &marks);
+        let (mut marks, mut missed) = callout_marks(&instances, false);
+        let mut layout = plan::layout(request.rect, size, &request.view_id, &marks);
+        if layout.crowded {
+            (marks, missed) = callout_marks(&instances, true);
+            layout = plan::layout(request.rect, size, &request.view_id, &marks);
+        }
+        findings.extend(missed);
         findings.extend(layout.findings);
         findings.extend(self_check(request, &shot, size));
 
@@ -1159,6 +1166,58 @@ fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String>
             }
         })
         .collect()
+}
+
+/// 每个焦点件一个标注；`merge` 时同名焦点件合成一个标注，指向其中拾取命中、标注 ID 最小的
+/// 一件，与焦点顺序无关。另返回未命中焦点件的待核项。
+fn callout_marks(instances: &[(String, Mark)], merge: bool) -> (Vec<Mark>, Vec<Finding>) {
+    // (件名, 指向的那一件, 件数, 未命中件数)
+    let mut groups: Vec<(&str, &Mark, usize, usize)> = Vec::new();
+    for (name, mark) in instances {
+        let missed = usize::from(!mark.anchored);
+        match groups.iter().position(|group| merge && group.0 == name) {
+            Some(index) => {
+                let (_, kept, count, missing) = &mut groups[index];
+                *count += 1;
+                *missing += missed;
+                if (mark.anchored, Reverse(&mark.id)) > (kept.anchored, Reverse(&kept.id)) {
+                    *kept = mark;
+                }
+            }
+            None => groups.push((name, mark, 1, missed)),
+        }
+    }
+    let mut findings = Vec::new();
+    let marks = groups
+        .into_iter()
+        .map(|(name, kept, count, missed)| {
+            if missed > 0 {
+                let message = if count == 1 {
+                    "焦点件被遮挡或未命中，请核对标注位置".to_owned()
+                } else {
+                    format!("同名焦点件 {count} 件中有 {missed} 件被遮挡或未命中，请核对标注位置")
+                };
+                findings.push(Finding {
+                    id: format!("render:{}", kept.id),
+                    severity: Severity::Review,
+                    page_id: None,
+                    target: FieldRef::Callout {
+                        id: kept.id.clone(),
+                    },
+                    message,
+                    expected: None,
+                    actual: None,
+                    sources: Vec::new(),
+                });
+            }
+            let mut mark = kept.clone();
+            if count > 1 {
+                mark.text = format!("{name} ×{count}");
+            }
+            mark
+        })
+        .collect();
+    (marks, findings)
 }
 
 /// 去掉组件名末尾的实例序号，如「密封圈:1」显示为「密封圈」。
@@ -1619,6 +1678,9 @@ mod tests {
         pub const CONTEXT: [u64; 2] = [1, 3];
         /// 焦点件下面的子实例。
         pub const CHILD: [u64; 3] = [1, 2, 5];
+        /// 一排相隔很远的同名件 `1/100` 起，件数超过一次拾取的上限。
+        pub const SPREAD_FROM: u64 = 100;
+        pub const SPREAD_COUNT: u64 = 44;
         /// 整机图取景给出的目标和距离。
         pub const FIT_TARGET: Vec3 = [0.0, 0.0, -10.0];
         pub const FIT_DISTANCE: f64 = 400.0;
@@ -1632,6 +1694,8 @@ mod tests {
             pub saved: Option<(HashMap<Vec<u64>, Vec3>, bool)>,
             pub sectioned: bool,
             pub rays: Vec<Value>,
+            /// 每次 `view.pick` 的射线条数。
+            pub picks: Vec<usize>,
         }
 
         impl World {
@@ -1705,8 +1769,20 @@ mod tests {
             }
         }
 
+        fn spread_center(index: u64) -> Vec3 {
+            [1000.0 * index as f64, 0.0, 5.0]
+        }
+
         fn base(path: &[u64]) -> Bounds {
-            if path == FOCUS {
+            if let &[1, index] = path
+                && index >= SPREAD_FROM
+            {
+                let [x, y, _] = spread_center(index - SPREAD_FROM);
+                Bounds {
+                    min: [x - 5.0, y - 5.0, 0.0],
+                    max: [x + 5.0, y + 5.0, 10.0],
+                }
+            } else if path == FOCUS {
                 Bounds {
                     min: [-5.0, -5.0, 0.0],
                     max: [5.0, 5.0, 10.0],
@@ -1824,6 +1900,7 @@ mod tests {
                     "view.pick" => {
                         let rays = params["rays"].as_array().cloned().unwrap_or_default();
                         let hits: Vec<Value> = rays.iter().map(self.pick).collect();
+                        world.picks.push(rays.len());
                         world.rays = rays;
                         json!({ "frame": "rays", "hits": hits })
                     }
@@ -1856,6 +1933,19 @@ mod tests {
         /// 每条射线都先碰到焦点件下面的子实例，算作上下两级各自的命中。
         pub fn child_first(_ray: &Value) -> Value {
             json!([{ "point": [0.0, 0.0, 4.0], "occurrence": CHILD }])
+        }
+
+        /// 每条射线命中离它最近的那一件排开的同名件。
+        pub fn nearest_spread(ray: &Value) -> Value {
+            let (origin, dir) = (vec3(&ray["origin"]), vec3(&ray["dir"]));
+            let miss = |index: &u64| {
+                let to = sub(spread_center(*index), origin);
+                norm(sub(to, scale(dir, dot(to, dir))))
+            };
+            let index = (0..SPREAD_COUNT)
+                .min_by(|a, b| miss(a).total_cmp(&miss(b)))
+                .unwrap_or_default();
+            json!([{ "point": spread_center(index), "occurrence": [1, SPREAD_FROM + index] }])
         }
 
         /// 参照件在 z 为 8 处挡在焦点件前面，焦点件在 z 为 2 处。
@@ -1920,8 +2010,9 @@ mod tests {
     }
 
     use fake::{
-        CHILD, CONTEXT, FIT_DISTANCE, FIT_TARGET, FOCUS, Fake, Quirks, TestResult, World,
-        child_first, context_in_front, focus_first, png, request, see,
+        CHILD, CONTEXT, FIT_DISTANCE, FIT_TARGET, FOCUS, Fake, Quirks, SPREAD_COUNT, SPREAD_FROM,
+        TestResult, World, child_first, context_in_front, focus_first, nearest_spread, png,
+        request, see,
     };
 
     const AUTO: Explode = Explode {
@@ -1956,6 +2047,37 @@ mod tests {
         let view = renderer.render(request)?;
         let world = see(&world);
         Ok((view, world.calls.clone(), world.rays.clone()))
+    }
+
+    #[test]
+    fn many_focus_parts_pick_in_batches_and_share_one_callout() -> TestResult {
+        let mut many = request(None, None);
+        many.context.clear();
+        many.focus = (0..SPREAD_COUNT)
+            .map(|index| crate::FocusTarget {
+                occurrence: format!("1/{}", SPREAD_FROM + index),
+                label: Some("谐振柱".to_owned()),
+            })
+            .collect();
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, nearest_spread).renderer(dir.path());
+        let view = renderer.render(&many)?;
+        let picks = see(&world).picks.clone();
+        assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
+        assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
+        assert_eq!(view.view.anchors.len(), 44);
+        let [callout] = &view.callouts[..] else {
+            return Err(format!("应合成一个标注：{:?}", view.callouts).into());
+        };
+        assert_eq!(callout.text, "谐振柱 ×44");
+        assert!(callout.anchor_id.is_some());
+        assert!(
+            !view.findings.iter().any(|f| f.message.contains("未命中")),
+            "{:?}",
+            view.findings
+        );
+        Ok(())
     }
 
     #[test]
@@ -2135,7 +2257,14 @@ mod tests {
             let world = World::locked();
             let mut renderer = Fake::new(&world, png(true)?, child_first).renderer(dir.path());
             let mut request = request(Some(AUTO), None);
-            request.focus = focus.iter().map(|path| focus_target(path)).collect();
+            // 面板只放得下一个标注框，件名不同才不会合成一个标注。
+            request.focus = focus
+                .iter()
+                .map(|path| crate::FocusTarget {
+                    label: Some(join(path)),
+                    ..focus_target(path)
+                })
+                .collect();
             let view = renderer.render(&request)?;
 
             let world = see(&world);

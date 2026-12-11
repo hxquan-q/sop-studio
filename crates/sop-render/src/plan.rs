@@ -22,6 +22,8 @@ pub(crate) struct Mark {
 pub(crate) struct Layout {
     pub callouts: Vec<Callout>,
     pub findings: Vec<Finding>,
+    /// 有一列标注框放不下、互相重叠。
+    pub crowded: bool,
 }
 
 /// 把图片像素上的指针换算到工作表，并在面板两侧排好标注框。
@@ -45,6 +47,7 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
         .collect();
 
     let mut findings = Vec::new();
+    let mut any_crowded = false;
     let (mut left, mut right): (Vec<usize>, Vec<usize>) =
         (0..callouts.len()).partition(|&i| callouts[i].tip.x < middle);
     for (column, on_left) in [(&mut left, true), (&mut right, false)] {
@@ -53,13 +56,14 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
         }
         column.sort_by_key(|&i| callouts[i].tip.y);
         let crowded = stack(&mut callouts, column, panel, on_left);
+        any_crowded |= crowded;
         let crossing = untangle(&mut callouts, column);
         let side = if on_left { "left" } else { "right" };
         if crowded {
             findings.push(panel_finding(
                 view_id,
                 &format!("crowded-{side}"),
-                "标注过多，标注框互相重叠，请减少焦点件或手动调整",
+                "标注过多，标注框互相重叠，请手动调整",
             ));
         }
         if crossing {
@@ -70,7 +74,11 @@ pub(crate) fn layout(panel: Rect, image: [u32; 2], view_id: &str, marks: &[Mark]
             ));
         }
     }
-    Layout { callouts, findings }
+    Layout {
+        callouts,
+        findings,
+        crowded: any_crowded,
+    }
 }
 
 /// 标注框宽度：按字数估算，不超过面板宽度的五分之一。
