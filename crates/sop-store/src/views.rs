@@ -382,14 +382,31 @@ impl Store {
             return Ok(false);
         }
         let before = self.panel_change(origin)?.before;
-        // 被新图撤下的图，这块地方已有别的图（例如后一轮出的另一格）时不再挂回来，免得叠在一起。
-        if let Some(panel) = &before.panel
-            && page
+        // 被新图撤下的图要挂回的地方已有别的图时不挂回，免得叠在一起。挡着的是还没确认的草稿图时，
+        // 先撤那张草稿，原图才放得回来，这里拒绝；挡着的是工程师出的或已确认的图，原图就不再挂回。
+        if let Some(panel) = &before.panel {
+            let blocking: Vec<&Panel> = page
                 .panels
                 .iter()
-                .any(|other| other.id != *id && covers(&page.id, other, panel))
-        {
-            return Ok(false);
+                .filter(|other| other.id != *id && covers(&page.id, other, panel))
+                .collect();
+            for draft in self.page_drafts(&write.project_id, &write.page_id)? {
+                let FieldRef::Panel { id: target } = &draft.target else {
+                    continue;
+                };
+                if blocking.iter().any(|other| other.id == *target)
+                    && self.panel_draft_holds(&draft, project, page)?
+                {
+                    let seq = self.turn(&draft.turn_id)?.seq;
+                    return Err(StoreError::Conflict(format!(
+                        "工序页 {} 的图 {id} 要挂回的位置被第 {seq} 轮的草稿图 {target} 占着，请先撤回第 {seq} 轮，或撤回整页草稿",
+                        page.id
+                    )));
+                }
+            }
+            if !blocking.is_empty() {
+                return Ok(false);
+            }
         }
         before.apply(project, page, id);
         Ok(true)

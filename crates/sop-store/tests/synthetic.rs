@@ -836,7 +836,7 @@ fn panel_cells_replace_what_they_cover_in_their_own_slot() -> TestResult {
         .collect();
     assert_eq!(views, ["Panel_OP2_5"]);
 
-    // 第一轮出左格撤下整图，第二轮出右格；只撤回第一轮时，整图不能挂回来压在右格上。
+    // 第一轮出左格撤下整图，第二轮出右格。先撤第一轮会让整图挂不回去，要先撤第二轮。
     let (cid, first) = running_turn(&mut store)?;
     store.attach_view_draft(
         ID,
@@ -855,16 +855,36 @@ fn panel_cells_replace_what_they_cover_in_their_own_slot() -> TestResult {
         &render_draft(&second),
     )?;
     store.finish_turn(&second, TurnOutcome::Completed)?;
+    let both = with(&["Panel_OP2_5_0of2", "Panel_OP2_5_1of2"]);
+    assert!(matches!(
+        store.revert_turn(&first, "工程师"),
+        Err(StoreError::Conflict(reason)) if reason.contains("先撤回第 2 轮")
+    ));
+    assert_eq!(panel_ids(&store.page(ID, "OP2")?), both, "拒绝时页上不动");
+    store.revert_turn(&second, "工程师")?;
     store.revert_turn(&first, "工程师")?;
     assert_eq!(
         panel_ids(&store.page(ID, "OP2")?),
-        with(&["Panel_OP2_5_1of2"])
+        with(&["Panel_OP2_5"]),
+        "两轮都撤回后，工程师原来的整图回到图位上"
     );
-    store.revert_turn(&second, "工程师")?;
+
+    // 右格是工程师自己出的：撤回这一轮时整图不挂回，右格留着。
+    let third = store
+        .start_turn(&cid, message("再出左格"), ChatMode::Dispatch, model())?
+        .id;
+    store.attach_view_draft(
+        ID,
+        "OP2",
+        blank_panel("Panel_OP2_5_0of2", half(0), false)?,
+        &render_draft(&third),
+    )?;
+    store.finish_turn(&third, TurnOutcome::Completed)?;
+    attach_blank(&mut store, "Panel_OP2_5_1of2", half(1))?;
+    store.revert_turn(&third, "工程师")?;
     assert_eq!(
         panel_ids(&store.page(ID, "OP2")?),
-        with(&[]),
-        "整图由第一轮撤下，撤回时那块地方还被右格占着，就不再挂回"
+        with(&["Panel_OP2_5_1of2"])
     );
     Ok(())
 }
