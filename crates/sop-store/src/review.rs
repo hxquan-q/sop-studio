@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use rusqlite::{OptionalExtension, params};
-use sop_ingest::BomLine;
+use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
-    Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, Operation, Page, Project,
-    ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField,
-    SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness,
+    Confirmation, FieldRef, FileChange, Finding, FlowStep, Layout, MaterialLine, MaterialRole,
+    Operation, Page, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate,
+    RevisionOrigin, Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind,
+    Verdict, WorkState, WorkbookFreshness,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -18,6 +19,38 @@ use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
 use crate::store::{Store, now, save_project, sha256_hex, to_json};
+
+/// 本工序直接装入的物料已登记实例，或它的 BOM 行有图号完全一致或受控别名的 STEP 实例。
+fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
+    if !matches!(m.role, MaterialRole::Direct) {
+        return false;
+    }
+    if !m.occurrences.is_empty() {
+        return true;
+    }
+    let mut lines = ingest
+        .bom
+        .iter()
+        .filter(|l| l.part_no == m.part_no && m.sources.contains(&l.source));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    ingest
+        .matches
+        .lines
+        .iter()
+        .filter(|entry| entry.row == line.row)
+        .flat_map(|entry| &entry.candidates)
+        .any(|c| {
+            matches!(
+                c.basis,
+                MatchBasis::Drawing {
+                    needs_confirmation: false,
+                    ..
+                } | MatchBasis::ControlledAlias { .. }
+            )
+        })
+}
 
 /// 每个修订能否署名，顺序与修订一致。
 ///
@@ -847,8 +880,45 @@ impl Store {
                     .filter(|f| !self.covered_by_agent_draft(id, f))
                     .map(describe),
             );
+            problems.extend(self.unillustrated_pages(id, &pages, &ingest, operation_ids)?);
         }
         Ok(trim_problems(problems))
+    }
+
+    /// 起草核验：页上有在 STEP 里能确定找到实例的物料，图位却都空着，这道工序还没起草完。
+    fn unillustrated_pages(
+        &self,
+        id: &str,
+        pages: &[Page],
+        ingest: &IngestRecord,
+        operation_ids: &[String],
+    ) -> Result<Vec<String>> {
+        match self.step_source(id) {
+            Ok(_) => {}
+            Err(StoreError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+        let library = self.library()?;
+        let mut out = Vec::new();
+        for page in pages
+            .iter()
+            .filter(|p| operation_ids.contains(&p.operation_id))
+        {
+            let has_slot = library
+                .layouts
+                .iter()
+                .any(|l| l.id == page.layout_id && !l.map.panel_slots.is_empty());
+            if !has_slot || page.panels.iter().any(|p| !p.image.trim().is_empty()) {
+                continue;
+            }
+            if let Some(m) = page.materials.iter().find(|m| has_sure_instance(ingest, m)) {
+                out.push(format!(
+                    "工序页 {} 的图位都空着，物料「{}」在 STEP 里有确定实例：按 cad-illustration 出图，出图作业完成后再交",
+                    page.id, m.name
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// 起草核验时，HSF/ESD 与工序类别只要 Agent 已写入草稿即不再打回任务（签署门禁仍由工程师确认把关）。

@@ -8,7 +8,8 @@
 - 任务在待做时用 start_task 开始。动手前按环节调 `skill` 读取 `bom-allocation`、`sop-writing`、`cad-illustration`。
   用 page 读，先用 draft_operation 起草工序类别与 BOM 分料（让物料表有对应 BOM 行），再用 write_page 写草稿
   （文字段按 index=0,1,2... 逐条写，不要自带「1、」序号；工具按 seq=1,2,3... 逐行写，每行一件「名称 × 数量」）。
-  需要配图先用 `render_targets` 核实本工序分料、STEP 实例和图位，再按 `cad-illustration` 用 `render` 排队。
+  配图是起草的一部分：写完分料用 `render_targets` 核实本工序分料、STEP 实例和图位，有 STEP 实例的按
+  `cad-illustration` 用 `render` 排队。页上有确定实例的物料而图位全空时，起草任务核验不通过。
   在汇报里带上工序/页、图位、用料依据和核图结果；作业没结束时给主 Agent 作业号，不能读图时说明待人工核图。
   工序归属、数量或实例不明时不要猜，列给主 Agent。所有写入仅是工程师待确认的草稿。
 - 每一格写入都要有出处：BOM、STEP 实例、路线、公司库，或主 Agent 在 brief 里转述的工程师说法。

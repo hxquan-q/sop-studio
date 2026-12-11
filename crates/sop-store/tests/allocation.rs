@@ -10,12 +10,14 @@ use std::error::Error;
 use std::fs;
 
 use serde_json::json;
-use sop_ingest::{BomLine, BomSheet, MatchReport, ProductDraft};
-use sop_model::{
-    CompanyLibrary, OperationKind, Project, Quantity, Severity, SignGate, Source, SourceKind,
-    Verdict,
+use sop_ingest::{
+    BomLine, BomMatch, BomSheet, MatchBasis, MatchCandidate, MatchReport, ProductDraft,
 };
-use sop_store::{RecipeMaterial, RecipeUpdate, Store};
+use sop_model::{
+    Actor, ChatMode, CompanyLibrary, FlowStep, ModelRef, OperationKind, Panel, Project, Quantity,
+    Rect, Severity, SignGate, Source, SourceKind, TaskState, UserMessage, Verdict,
+};
+use sop_store::{NewTask, RecipeMaterial, RecipeUpdate, SourceFile, Store, TaskChange};
 use support::{layout, template};
 use tempfile::TempDir;
 
@@ -258,6 +260,169 @@ fn other_bom_sheet_rows_are_allocated_by_sheet_and_row() -> TestResult {
     assert_eq!(
         allocation,
         [("bom:调试物料单:2:allocation", Some("3"), Some("2"))]
+    );
+    Ok(())
+}
+
+/// 带 STEP 的导入项目里，页上物料有图号完全一致的实例而图位全空，起草任务核验不通过；
+/// 挂上图后通过。
+#[test]
+fn draft_task_needs_a_panel_when_its_material_has_a_step_instance() -> TestResult {
+    let (dir, mut store) = store()?;
+    let project: Project = serde_json::from_value(json!({
+        "id": ID, "name": "示例产品", "model": "M-1", "revision": "V1.00",
+        "route": [{"id": "OP2", "code": "OP2", "name": "装配支架", "kind": "assembly",
+                   "keyStation": false, "noNewMaterial": false, "state": {"kind": "draft"}}],
+        "book": [], "views": [], "datums": [], "substitutions": []
+    }))?;
+    let step = dir.path().join("assembly.stp");
+    fs::write(&step, "ISO-10303-21;\nEND-ISO-10303-21;")?;
+    store.create_project(
+        ProductDraft {
+            project,
+            bom: vec![bom_line(2, "PART-1", 1)],
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
+            matches: MatchReport {
+                lines: vec![BomMatch {
+                    row: 2,
+                    candidates: vec![MatchCandidate {
+                        occurrence_id: "1/1".into(),
+                        path: vec!["整机:1".into(), "支架:1".into()],
+                        body_count: 1,
+                        basis: MatchBasis::Drawing {
+                            drawing_no: "DWG-1".into(),
+                            needs_confirmation: false,
+                        },
+                        rank: 1,
+                    }],
+                }],
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: Vec::new(),
+        },
+        &[SourceFile {
+            name: "assembly.stp",
+            path: &step,
+        }],
+        Some(0),
+        None,
+    )?;
+    store.save_recipe(
+        ID,
+        "OP2",
+        RecipeUpdate {
+            by: "工程师".into(),
+            base_version: None,
+            basis: "按工艺要求裁定".into(),
+            kind: OperationKind::Assembly,
+            hsf: false,
+            esd: false,
+            no_new_material: false,
+            steps: vec!["装入支架 PART-1".into()],
+            materials: vec![RecipeMaterial::Bom {
+                bom_row: 2,
+                sheet: None,
+                name: None,
+                quantity: Quantity::Count { value: 1 },
+                basis: Source {
+                    kind: SourceKind::Engineer,
+                    reference: "工艺卡".into(),
+                    note: None,
+                },
+            }],
+            parameters: Vec::new(),
+        },
+    )?;
+
+    let model = ModelRef {
+        provider_id: "local".into(),
+        model: "test-model".into(),
+    };
+    let agent = Actor::Agent {
+        model: model.clone(),
+    };
+    let cid = store
+        .create_conversation("起草", Some(ID), ChatMode::Dispatch, model.clone())?
+        .id;
+    let message = UserMessage {
+        text: "起草".into(),
+        mentions: Vec::new(),
+        focus: None,
+        attachments: Vec::new(),
+    };
+    let turn = store
+        .start_turn(&cid, message, ChatMode::Dispatch, model)?
+        .id;
+    let draft = |store: &mut Store| -> Result<String, Box<dyn Error>> {
+        let task = store.add_task(
+            &cid,
+            Some(&turn),
+            &agent,
+            NewTask {
+                title: "起草 OP2".into(),
+                done_when: "分料、正文和配图齐全".into(),
+                step: FlowStep::Draft,
+                depends_on: Vec::new(),
+                operation_ids: vec!["OP2".into()],
+            },
+        )?;
+        store.update_task(&cid, &task.id, Some(&turn), &agent, TaskChange::Start)?;
+        store.submit_task(&cid, &task.id, Some(&turn), &agent)?;
+        Ok(task.id)
+    };
+
+    let first = draft(&mut store)?;
+    let rev = store.generate(ID)?;
+    let verdicts = store.verify_waiting(ID, &rev)?;
+    let unillustrated = verdicts
+        .iter()
+        .find(|v| v.task.id == first)
+        .ok_or("任务没有被核验")?;
+    assert_eq!(unillustrated.task.state, TaskState::InProgress);
+    assert!(
+        unillustrated
+            .problems
+            .iter()
+            .any(|p| p.contains("图位都空着")),
+        "{:?}",
+        unillustrated.problems
+    );
+    store.update_task(&cid, &first, Some(&turn), &agent, TaskChange::Cancel)?;
+
+    let mut page = store.page(ID, "OP2")?;
+    let media = store.project_file(ID, "media")?;
+    fs::create_dir_all(&media)?;
+    fs::write(media.join("op2.png"), b"panel-image")?;
+    page.panels.push(Panel {
+        id: "Panel_OP2_0".into(),
+        view_id: "Panel_OP2_0".into(),
+        image: "media/op2.png".into(),
+        rect: Rect {
+            x: 0,
+            y: 0,
+            cx: 1,
+            cy: 1,
+        },
+    });
+    let project = store.project(ID)?;
+    store.put_project(&project, &[page])?;
+
+    let second = draft(&mut store)?;
+    let rev = store.generate(ID)?;
+    let illustrated = store
+        .verify_waiting(ID, &rev)?
+        .into_iter()
+        .find(|v| v.task.id == second)
+        .ok_or("任务没有被核验")?;
+    assert!(
+        !illustrated
+            .problems
+            .iter()
+            .any(|p| p.contains("图位都空着")),
+        "{:?}",
+        illustrated.problems
     );
     Ok(())
 }
