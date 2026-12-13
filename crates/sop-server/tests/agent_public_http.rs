@@ -5,6 +5,8 @@ mod sample;
 
 #[path = "sample/model_acceptance.rs"]
 mod model_acceptance;
+#[path = "sample/model_capture.rs"]
+mod model_capture;
 
 use model_acceptance::STEP_SHA;
 
@@ -1011,6 +1013,31 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         &xlsx,
         &png,
     )?;
+    let proof = temp.path().join("model-proof");
+    let port = studio.origin.port().ok_or("缺少本机服务端口")?;
+    model_capture::collect(port, &pid, &proof).await?;
+    assert_eq!(fs::read_dir(&proof)?.count(), 6);
+    let snapshot: Project = serde_json::from_slice(&fs::read(proof.join("project.json"))?)?;
+    assert_eq!(snapshot.id, pid);
+    assert!(snapshot.folder.is_none());
+    assert_eq!(fs::read(proof.join("r1.xlsx"))?, xlsx);
+    assert_eq!(fs::read(proof.join("figure.png"))?, png);
+    assert!(model_capture::collect(port, &pid, &proof).await.is_err());
+    let mut stale = review.clone();
+    stale.workbook_freshness.as_mut().ok_or("缺少修订核验")?[0].state =
+        sop_model::WorkbookFreshness::Stale;
+    assert!(
+        model_acceptance::check(
+            &product,
+            [&output, &neighbor_after],
+            &stale,
+            &receipt,
+            &xlsx,
+            &png
+        )
+        .is_err(),
+        "旧版文件不能证明当前项目输出"
+    );
     if restart {
         let end = generated.last().ok_or("没有生成轮结束事件")?.seq;
         let replay = studio

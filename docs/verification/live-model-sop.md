@@ -31,7 +31,15 @@ cargo test --locked --offline -p sop-server --test agent_model_acceptance prepar
 
 ## 4. 当场核对，不分享原始日志
 
-用同一台本机 Studio 的只读 API，把下列验收样本保存在一个新本机目录。`P` 为本次建立的项目 ID；图稿路径取 A01 唯一面板的 `image` 字段，不以预览截图代替。下载必须成功；不要带出任何原始提供方响应、对话档案或浏览器网络日志。
+生成 R1 后，保持本次专用 Studio 运行，等派活结束，不再编辑。在**签审前**设置环境变量 `SOP_MODEL_ACCEPTANCE_PORT`（本次 Studio 本机端口，纯数字）、`SOP_MODEL_ACCEPTANCE_PROJECT`（本次项目 ID，例如 `p1`）、`SOP_MODEL_ACCEPTANCE_PROOF`（尚不存在的私有目录，父目录已存在，放在项目和仓库之外），从仓库根目录执行：
+
+```sh
+cargo test --locked --offline -p sop-server --test agent_model_acceptance collect_public_proof -- --ignored --exact --nocapture
+```
+
+此命令只 GET `127.0.0.1` 的指定端口，禁用代理和重定向；不读取模型设置或聊天内容，不触发模型、工具、出图、生成或签署。先对照 `/ingest` 确认只有第 1 节的三份原件（按字节摘要，勿另存 BOM），再核对同次服务的 A01 唯一已完成作业、Agent 步骤和配图草稿及其 STEP 依据、采集前后的复审状态。通过后保存下表六件（项目 JSON 省略绝对文件夹），回读校验并打印 PNG/XLSX 摘要，不覆盖已有目录。**这只验交付物，不判定模型来源**，不产生 `run-summary.json`；第 3 节选前观察和第 5 节独立运行证据仍不可省略。
+
+也可手动用同一台本机 Studio 的只读 API，把下列验收样本保存在一个新本机目录。`P` 为本次建立的项目 ID；图稿路径取 A01 唯一面板的 `image` 字段，不以预览截图代替。下载必须成功；不要带出任何原始提供方响应、对话档案或浏览器网络日志。
 
 | 保存名 | 本机 GET |
 | --- | --- |
@@ -48,11 +56,11 @@ cargo test --locked --offline -p sop-server --test agent_model_acceptance prepar
 cargo test --locked --offline -p sop-server --test agent_model_acceptance check_exported_proof -- --ignored --exact --nocapture
 ```
 
-校验器离线检查 A01 的 `S1`、`B28`、`A5`，从 OOXML 工作表与绘图关系读出 `O4` 内嵌图，并比对实际下载和 R1 凭证的 PNG 摘要；A02 不含图。当前归档凭证不冻结 CAD 绑定，需另核对项目实际图稿中的 `2/5` 和图稿草稿出处中的公开 STEP 摘要；不要把凭证误当来源签名。
+校验器要求内置 A3 横版、A01 用量一件、实例 `2/5` 局部装配白模和当前输入生成的唯一未署名草稿 R1（`workbookFreshness` 必须为 `current`，缺失、未知或已过期均不通过）。离线检查 A01 的 `S1`、`B28`、`A5`，从 OOXML 工作表与绘图关系读出 `O4` 内嵌图，并比对实际下载和 R1 凭证的 PNG 摘要；A02 不含图。当前归档凭证不冻结 CAD 绑定，需另核对项目实际图稿中的 `2/5` 和图稿草稿出处中的公开 STEP 摘要；不要把凭证误当来源签名。
 
 ## 5. 运行阶段报告：只收计数和白名单标签
 
-在同一次操作的专用证据目录写入 `run-summary.json`。输入只来自该次获准运行的传输计数和本机 Studio 的事件、写入、作业及修订计数；不从提示词、上游响应正文或错误字符串猜测。仓库不提供联网采集器，也不运行额外探针。若失败没有直接分层证据，用 `unknownTransport`；另一个进程获得的无密钥 DNS 结果、连接测试或 /models 响应，不能填进本次模型调用记录。样例仅演示**本机替身**的分类，不是运行结果：
+在同一次操作的专用证据目录写入 `run-summary.json`。输入只来自该次获准运行的传输计数和本机 Studio 的事件、写入、作业及修订计数；不从提示词、上游响应正文或错误字符串猜测。仓库不采集模型端流量，也不运行额外探针。若失败没有直接分层证据，用 `unknownTransport`；另一个进程获得的无密钥 DNS 结果、连接测试或 /models 响应，不能填进本次模型调用记录。样例仅演示**本机替身**的分类，不是运行结果：
 
 ```json
 {
