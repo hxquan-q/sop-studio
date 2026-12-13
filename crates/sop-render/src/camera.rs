@@ -22,6 +22,46 @@ pub(crate) struct Orbit {
     pub distance: f64,
 }
 
+fn project(
+    offset: Vec3,
+    right: Vec3,
+    up: Vec3,
+    [width, height]: [u32; 2],
+    density: f64,
+) -> [f64; 2] {
+    [
+        f64::from(width) / 2.0 + dot(offset, right) * density,
+        f64::from(height) / 2.0 - dot(offset, up) * density,
+    ]
+}
+
+/// 按保存的实际正交相机把三维点投回未裁切的 PNG。左上角为 [0, 0]，画外不吸附到边缘。
+pub fn projected_pixel(camera: &Camera, size: [u32; 2], point: [f64; 3]) -> Option<[u32; 2]> {
+    if camera.projection != Projection::Orthographic
+        || !camera.scale.is_finite()
+        || camera.scale <= 0.0
+    {
+        return None;
+    }
+    let unit = |vector| {
+        let length = norm(vector);
+        (length.is_finite() && length > 0.0).then(|| scale(vector, 1.0 / length))
+    };
+    let forward = unit(sub(camera.target, camera.eye))?;
+    let right = unit(cross(forward, camera.up))?;
+    let up = cross(right, forward);
+    let [w, h] = size;
+    let [x, y] = project(
+        sub(point, camera.target),
+        right,
+        up,
+        size,
+        f64::from(h) / camera.scale,
+    );
+    ((0.0..f64::from(w)).contains(&x) && (0.0..f64::from(h)).contains(&y))
+        .then_some([x as u32, y as u32])
+}
+
 impl Orbit {
     pub fn angles(direction: ViewDirection) -> (f64, f64) {
         match direction {
@@ -67,12 +107,13 @@ impl Orbit {
 
     /// 世界坐标投影到图片像素，原点在左上角。
     pub fn project(&self, point: Vec3, width: u32, height: u32) -> [f64; 2] {
-        let offset = sub(point, self.target);
-        let s = self.pixels_per_unit(height);
-        [
-            f64::from(width) / 2.0 + dot(offset, self.right()) * s,
-            f64::from(height) / 2.0 - dot(offset, self.up()) * s,
-        ]
+        project(
+            sub(point, self.target),
+            self.right(),
+            self.up(),
+            [width, height],
+            self.pixels_per_unit(height),
+        )
     }
 
     /// 从对面观察：视线反向，画面上下不变、左右镜像。
@@ -341,12 +382,20 @@ mod tests {
         ];
         for (point, pixel) in cases {
             let [x, y] = PROBE.project(point, 1200, 900);
+            assert_eq!(
+                projected_pixel(&PROBE.to_model(), [1200, 900], point),
+                Some([pixel[0] as u32, pixel[1] as u32])
+            );
             assert!(
                 close(x, pixel[0]) && close(y, pixel[1]),
                 "{point:?} -> {x},{y}"
             );
         }
         assert!((PROBE.pixels_per_unit(900) - 7.9759).abs() < 1e-4);
+        assert_eq!(
+            projected_pixel(&PROBE.to_model(), [1200, 900], [1000.0, 0.0, 0.0]),
+            None
+        );
     }
 
     #[test]

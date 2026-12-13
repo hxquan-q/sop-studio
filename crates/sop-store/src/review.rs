@@ -958,7 +958,16 @@ impl Store {
                 );
                 Some(rev.number)
             }
-            RevisionCurrency::Stale => None,
+            RevisionCurrency::Stale => {
+                // 草稿步骤是否漏料只依赖当前工作页。返工后不必等到重新生成才发现新遗漏。
+                problems.extend(
+                    unnamed_materials(&self.db, id, &pages)?
+                        .iter()
+                        .filter(finding_in_scope)
+                        .map(describe),
+                );
+                None
+            }
         };
         let library = self.library_or_empty()?;
         for page in pages.iter().filter(|p| in_scope(Some(&p.operation_id))) {

@@ -214,13 +214,16 @@ impl Store {
     /// 应用的普通文件链接也不能绕过工作簿归档校验。
     pub fn project_download_bytes(&self, id: &str, rel: &str) -> Result<Vec<u8>> {
         let rel = safe_rel(rel)?;
-        let is_archive = rel.iter().next().is_some_and(|segment| {
-            segment.to_str().is_some_and(|dir| {
-                dir.trim_end_matches(['.', ' '])
-                    .eq_ignore_ascii_case("revisions")
-            })
-        });
-        if is_archive {
+        let folder = rel
+            .iter()
+            .next()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .trim_end_matches(['.', ' ']);
+        if folder.eq_ignore_ascii_case("agent-notes") {
+            return self.note_bytes(id, rel);
+        }
+        if folder.eq_ignore_ascii_case("revisions") {
             let revision = self
                 .revisions(id)?
                 .into_iter()

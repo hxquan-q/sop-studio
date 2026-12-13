@@ -14,6 +14,7 @@ mod error;
 mod folder;
 mod import;
 mod layout_draft;
+mod notes;
 mod reference_roles;
 mod review;
 mod scan;
@@ -28,6 +29,7 @@ pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field
 pub use error::{Result, StoreError};
 pub use folder::{FolderSnapshot, Incoming, OUTPUT_DIR, place_files};
 pub use import::{ImportReport, ProjectImport};
+pub use notes::ProjectNote;
 pub use review::{CheckReport, finding_operation, gates};
 pub use scan::{
     FolderCache, FolderScan, ImportPlan, PlanFile, ScanOutcome, Stamp, finished_sop_layout,

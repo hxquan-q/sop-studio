@@ -20,6 +20,7 @@ use sop_model::{
 use thiserror::Error;
 use ts_rs::TS;
 
+pub use camera::projected_pixel;
 pub use renderer::viewer::PickHit;
 pub use renderer::{Renderer, canonical_occurrence_path};
 

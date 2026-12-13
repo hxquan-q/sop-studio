@@ -1369,6 +1369,10 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
         let cad = &saved["cad"];
         assert_eq!(cad["image"], page["panels"][0]["image"]);
         assert_eq!(cad["direction"], "top");
+        let recipe = &project["views"][0]["source"]["recipe"];
+        assert_eq!(cad["resolution"], recipe["resolution"]);
+        let camera = serde_json::from_value(recipe["camera"].clone())?;
+        let size = serde_json::from_value(recipe["resolution"].clone())?;
         let items = cad["selectors"]["items"].as_array().ok_or("selectors")?;
         assert_eq!(items.len(), focus.len());
         for path in focus {
@@ -1381,9 +1385,15 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
                 .iter()
                 .find(|s| s["occurrence"] == *path)
                 .ok_or("missing selector")?;
+            let anchor = anchors
+                .iter()
+                .find(|a| a["id"] == id.as_str())
+                .ok_or("missing anchor")?;
+            let point = serde_json::from_value(anchor["point"].clone())?;
+            let pixel = sop_render::projected_pixel(&camera, size, point);
             assert_eq!(
                 item["surfaceHit"],
-                json!({"anchorId":id, "label":label["text"]})
+                json!({"anchorId":id, "label":label["text"], "pixel":pixel})
             );
         }
         Ok(got)
@@ -1879,6 +1889,7 @@ async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -
             .await?;
         let cad = &saved["cad"];
         assert_eq!(cad["image"], panel["image"]);
+        assert_eq!(cad["resolution"], recipe["resolution"]);
         assert_eq!(cad["style"], "whiteModel");
         assert_eq!(cad["direction"], direction);
         assert_eq!(cad["side"], opposite);
