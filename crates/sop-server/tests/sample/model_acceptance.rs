@@ -1,8 +1,8 @@
 //! 对公开同名零件样件的 SOP 草稿执行只读校验。
 
 use sop_model::{
-    Page, Project, ReceiptWorkbook, ReviewState, RevisionReceipt, SelectorRole, ShapeKind,
-    SignGate, ViewSource,
+    Page, Project, Quantity, ReceiptWorkbook, RenderStyle, ReviewState, RevisionOrigin,
+    RevisionReceipt, SelectorRole, ShapeKind, SignGate, ViewPurpose, ViewSource, WorkbookFreshness,
 };
 use sop_store::sha256_hex;
 use sop_writer::{
@@ -37,6 +37,13 @@ pub(super) fn check<'a>(
             .ok_or("缺少工序")
     };
     let (target, other) = (input("A01")?, input("A02")?);
+    require(
+        target.layout_id == "a3-landscape"
+            && other.layout_id == target.layout_id
+            && matches!(target.materials.as_slice(), [m]
+                if m.part_no == "PART-1" && m.qty_page == Quantity::Count { value: 1 }),
+        "须为内置 A3 横版，A01 分配一件 PART-1",
+    )?;
     let [panel] = target.panels.as_slice() else {
         return Err("A01 必须恰有一张图".into());
     };
@@ -49,6 +56,13 @@ pub(super) fn check<'a>(
     let ViewSource::Cad { recipe } = &view.source else {
         return Err("A01 图稿不是 CAD 原件生成".into());
     };
+    // 保存的是请求外观；只有一个焦点且无参照的局部装配，渲染器默认也画白模。
+    let default_white = recipe.style.is_none() && recipe.selectors.len() == 1;
+    require(
+        view.purpose == ViewPurpose::LocalAssembly
+            && (recipe.style == Some(RenderStyle::WhiteModel) || default_white),
+        "A01 须为局部装配白模",
+    )?;
     let focus: Vec<_> = recipe
         .selectors
         .iter()
@@ -59,6 +73,12 @@ pub(super) fn check<'a>(
     let [revision] = review.history.revisions.as_slice() else {
         return Err("必须仅有一份修订".into());
     };
+    require(
+        revision.origin == RevisionOrigin::Generated
+            && matches!(review.workbook_freshness.as_deref(), Some([item])
+                if item.revision == 1 && item.state == WorkbookFreshness::Current),
+        "R1 不是当前输入生成的工作簿",
+    )?;
     require(
         revision.number == 1 && review.history.signatures.is_empty(),
         "必须是未署名 R1",

@@ -1,7 +1,9 @@
-//! 离线准备公开夹具，核对模型验收的运行摘要和导出。不启动应用或连接模型。
+//! 准备公开夹具，可选采集本机导出，离线核对验收证据。不启动应用或连接模型。
 
 #[path = "sample/model_acceptance.rs"]
 mod model_acceptance;
+#[path = "sample/model_capture.rs"]
+mod model_capture;
 #[path = "sample/model_diagnostics.rs"]
 mod model_diagnostics;
 #[allow(dead_code, reason = "这里只复用合成 BOM")]
@@ -37,6 +39,17 @@ fn prepare_public_inputs() -> Result {
     fs::write(dir.join("bom.xlsx"), bom)?;
     fs::write(dir.join("route.csv"), sample::ROUTE)?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "只读采集专用本机 Studio 的公开样件；需要端口、项目 ID 和新的证据目录"]
+async fn collect_public_proof() -> Result {
+    let port = env::var("SOP_MODEL_ACCEPTANCE_PORT")?.parse()?;
+    let project = env::var("SOP_MODEL_ACCEPTANCE_PROJECT")?;
+    let dir = path("SOP_MODEL_ACCEPTANCE_PROOF")?;
+    model_capture::collect(port, &project, &dir).await?;
+    println!("仅采集本机公开样件，未验证模型来源或真实推理。");
+    check_exported_proof()
 }
 
 fn check_files(dir: &Path) -> Result<(String, String)> {

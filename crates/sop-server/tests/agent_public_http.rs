@@ -5,6 +5,8 @@ mod sample;
 
 #[path = "sample/model_acceptance.rs"]
 mod model_acceptance;
+#[path = "sample/model_capture.rs"]
+mod model_capture;
 
 use model_acceptance::STEP_SHA;
 
@@ -891,10 +893,17 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
             && write.sources.iter().any(|s| s.reference == answer_citation)
     }));
 
-    let (render_turn, trace) = studio.tool("render", json!({"pageId":page.id,"order":{
-        "purpose":"localAssembly", "style":"whiteModel","direction":"top","side":"front","slot":0,
+    // 同一条验收链覆盖显式白模和无参照单件的默认白模。
+    let mut order = json!({
+        "purpose":"localAssembly","direction":"top","side":"front","slot":0,
         "intent":"只核对工程师指认的装配位","focus":[{"occurrence":selected}]
-    }})).await?;
+    });
+    if !restart {
+        order["style"] = json!("whiteModel");
+    }
+    let (render_turn, trace) = studio
+        .tool("render", json!({"pageId":page.id,"order":order}))
+        .await?;
     let EventBody::ToolResult {
         render_job_id: Some(job),
         ..
@@ -935,6 +944,7 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
     let ViewSource::Cad { recipe } = &view.source else {
         return Err("图不是实际 CAD 配方".into());
     };
+    assert_eq!(recipe.style.is_none(), restart);
     assert_eq!(
         recipe
             .selectors
@@ -1011,6 +1021,31 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         &xlsx,
         &png,
     )?;
+    let proof = temp.path().join("model-proof");
+    let port = studio.origin.port().ok_or("缺少本机服务端口")?;
+    model_capture::collect(port, &pid, &proof).await?;
+    assert_eq!(fs::read_dir(&proof)?.count(), 6);
+    let snapshot: Project = serde_json::from_slice(&fs::read(proof.join("project.json"))?)?;
+    assert_eq!(snapshot.id, pid);
+    assert!(snapshot.folder.is_none());
+    assert_eq!(fs::read(proof.join("r1.xlsx"))?, xlsx);
+    assert_eq!(fs::read(proof.join("figure.png"))?, png);
+    assert!(model_capture::collect(port, &pid, &proof).await.is_err());
+    let mut stale = review.clone();
+    stale.workbook_freshness.as_mut().ok_or("缺少修订核验")?[0].state =
+        sop_model::WorkbookFreshness::Stale;
+    assert!(
+        model_acceptance::check(
+            &product,
+            [&output, &neighbor_after],
+            &stale,
+            &receipt,
+            &xlsx,
+            &png
+        )
+        .is_err(),
+        "旧版文件不能证明当前项目输出"
+    );
     if restart {
         let end = generated.last().ok_or("没有生成轮结束事件")?.seq;
         let replay = studio
