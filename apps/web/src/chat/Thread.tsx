@@ -42,7 +42,7 @@ import { PanelPreview, panelArtifacts } from "./PanelPreview";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
 import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
-import { blockAnchorId, blockedCadQuestionDestination, turnGroups, userMessageId, type TranscriptDestination } from "./turnNavigation";
+import { blockAnchorId, blockedCadQuestionDestination, handoffWorkbook, turnGroups, userMessageId, type TranscriptDestination } from "./turnNavigation";
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
@@ -90,21 +90,10 @@ export function Thread({ ctx }: { ctx: ThreadContext }) {
   );
 }
 
-/** 只提升本段最后一次生成的确切归档；后续生成失败或项目已另有新修订时，不拿旧文件顶替。 */
-function handoffWorkbook(blocks: Block[], ctx: ThreadContext) {
-  const { ws, cid } = ctx;
-  if (!ws || !cid || ctx.conversationProject !== ws.projectId) return;
-  const last = blocks.findLast((block) => (block.kind === "artifact" && block.artifact.kind === "workbook") ||
-    (block.kind === "tools" && block.calls.some((call) => call.tool === "generate")));
-  if (last?.kind !== "artifact" || last.conversationId !== cid) return;
-  const revision = describeArtifact(last.artifact, ws)?.revisionEvidence;
-  if (!revision || revision.origin.kind === "excelReturn" || ws.revisions?.some((item) => item.number > revision.number)) return;
-  return last;
-}
-
 function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext; current: boolean }) {
   const live = ctx.feedAvailable && ctx.state.running?.id === turn.id && !ctx.state.stalled;
   const groups = turnGroups(turn);
+  const handoff = current ? handoffWorkbook(turn, ctx) : undefined;
   const recoverTool = turn.outcome?.kind === "completed" && ctx.canRecover && turn.message.text.trim() && turn.parts.some((block) =>
     block.kind === "tools" && block.calls.some((call) => !call.outcome || call.outcome.kind !== "ok" ||
       renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.needsReview));
@@ -126,8 +115,6 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
           );
         }
         const isTail = i === tail;
-        const handoff = isTail && current && turn.reverted === undefined && turn.outcome?.kind === "completed"
-          ? handoffWorkbook(group.blocks, ctx) : undefined;
         return (
           <MessageScrollerItem key={group.key} messageId={group.key}>
             <Message>
@@ -153,7 +140,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                   <span className="text-xs text-muted-foreground">有工具未完成或结果未确认</span>
                   <Button type="button" size="xs" variant="outline" onClick={() => ctx.restoreRequest(turn.message)}>编辑此轮请求</Button>
                 </div>}
-                {handoff && ctx.ws && (
+                {isTail && handoff && ctx.ws && (
                   <section aria-label="本轮产物" id={blockAnchorId(turn.id, handoff.key)} tabIndex={-1}
                     className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
                     <ArtifactCard artifact={handoff.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} primaryDownload />

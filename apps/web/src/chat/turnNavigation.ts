@@ -50,6 +50,18 @@ type DirectoryContext = {
   ws?: Workspace;
 };
 
+/** 整理上下文不改变交付；工程师插话或后续生成失败时，不拿旧文件顶替。 */
+export function handoffWorkbook(turn: TurnView, { ws, cid, conversationProject }: Pick<DirectoryContext, "ws" | "cid" | "conversationProject">) {
+  if (!ws || !cid || conversationProject !== ws.projectId || turn.reverted !== undefined || turn.outcome?.kind !== "completed") return;
+  const last = turn.parts.findLast((block) => block.kind === "steer" ||
+    (block.kind === "artifact" && block.artifact.kind === "workbook") ||
+    (block.kind === "tools" && block.calls.some((call) => call.tool === "generate")));
+  if (last?.kind !== "artifact" || last.conversationId !== cid) return;
+  const revision = describeArtifact(last.artifact, ws)?.revisionEvidence;
+  if (!revision || revision.origin.kind === "excelReturn" || ws.revisions?.some((item) => item.number > revision.number)) return;
+  return last;
+}
+
 function sentAttachmentNames(message: UserMessage) {
   return message.attachments.flatMap(({ name }) => {
     const file = name.trim();
@@ -110,7 +122,9 @@ export function readDirectory({ state, feedAvailable, stopping, cid, conversatio
     const active = available && state.running?.id === turn.id && !state.stalled;
     const detail = `第 ${index + 1} 轮`;
     results.push(requestEntry(turn.message, userId, detail, includeAttachments ? sentAttachmentNames(turn.message) : []));
-    for (const group of turnGroups(turn).reverse()) {
+    const groups = turnGroups(turn).reverse();
+    const handoff = index === turns.length - 1 ? handoffWorkbook(turn, { ws, cid, conversationProject }) : undefined;
+    for (const group of groups) {
       if (group.kind === "steer" && includeAttachments) {
         const names = sentAttachmentNames(group.message);
         if (names.length) results.push(requestEntry(group.message, group.key, detail, names, "follow-up"));
@@ -119,7 +133,7 @@ export function readDirectory({ state, feedAvailable, stopping, cid, conversatio
       for (let i = group.blocks.length - 1; i >= 0; i--) {
         const block = group.blocks[i]!;
         const id = blockAnchorId(turn.id, block.key);
-        const location = { id, messageId: group.key, focusId: id };
+        const location = { id, messageId: block === handoff ? groups[0]!.key : group.key, focusId: id };
         if (block.kind === "ask" && openQuestions.delete(block.questionId)) {
           const question = state.asks[block.questionId];
           const cad = question?.cadSelection;

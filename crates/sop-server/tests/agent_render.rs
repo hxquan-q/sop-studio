@@ -1359,12 +1359,31 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
         let page = studio.api(&format!("pages/{TARGET}"), None).await?;
         let callouts = page["callouts"].as_array().ok_or("callouts")?;
         assert_eq!(callouts.len(), focus.len());
+        let saved = studio
+            .tool(
+                "render_targets",
+                json!({"pageId": TARGET, "slot": SLOT}),
+                true,
+            )
+            .await?;
+        let cad = &saved["cad"];
+        assert_eq!(cad["image"], page["panels"][0]["image"]);
+        assert_eq!(cad["direction"], "top");
+        let items = cad["selectors"]["items"].as_array().ok_or("selectors")?;
+        assert_eq!(items.len(), focus.len());
         for path in focus {
             let id = got.get(*path).ok_or("missing exact occurrence")?;
-            assert!(
-                callouts
-                    .iter()
-                    .any(|c| c["id"] == id.as_str() && c["anchorId"] == id.as_str())
+            let label = callouts
+                .iter()
+                .find(|c| c["id"] == id.as_str() && c["anchorId"] == id.as_str())
+                .ok_or("missing anchored callout")?;
+            let item = items
+                .iter()
+                .find(|s| s["occurrence"] == *path)
+                .ok_or("missing selector")?;
+            assert_eq!(
+                item["surfaceHit"],
+                json!({"anchorId":id, "label":label["text"]})
             );
         }
         Ok(got)
@@ -1851,6 +1870,22 @@ async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -
             "{job}"
         );
         assert_eq!(view["anchors"][0]["occurrencePath"], "2/5");
+        let saved = studio
+            .tool(
+                "render_targets",
+                json!({"pageId": TARGET, "slot": SLOT}),
+                true,
+            )
+            .await?;
+        let cad = &saved["cad"];
+        assert_eq!(cad["image"], panel["image"]);
+        assert_eq!(cad["style"], "whiteModel");
+        assert_eq!(cad["direction"], direction);
+        assert_eq!(cad["side"], opposite);
+        let selected = &cad["selectors"]["items"][0];
+        assert_eq!(selected["occurrence"], "2/5");
+        assert_eq!(selected["surfaceHit"]["anchorId"], view["anchors"][0]["id"]);
+        assert_eq!(selected["surfaceHit"]["label"], "cylinder_twice (2)");
         let camera = &recipe["camera"];
         assert_eq!(camera["projection"], "orthographic");
         for (i, axis) in eye_delta.into_iter().enumerate() {
