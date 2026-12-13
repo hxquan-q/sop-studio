@@ -38,10 +38,12 @@ import { configuredModelSpec, defaultModel, usableModels, type SettingsState } f
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
-  ws, folder, focus, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, visible, settingsActive = false,
+  ws, draftProjectId = ws?.projectId, folder, focus, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, visible, settingsActive = false,
   onNavigate, onNavigateReference,
 }: {
   ws?: Workspace;
+  /** 项目明细尚在加载时，也按已经选定的项目隔离未发输入。 */
+  draftProjectId?: string;
   folder?: FolderState;
   /** 当前打开的工序，发消息时作为 Agent 的焦点。 */
   focus?: Reference;
@@ -67,7 +69,7 @@ export function ChatPanel({
   }, []);
   const { view, state, error, transport, missing, reload } = useConversation(cid);
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
-  const [draft, setDraft] = useState(() => readDraft(cid).text);
+  const [draft, setDraft] = useState(() => readDraft(cid, draftProjectId).text);
   const [actionError, setActionError] = useState("");
   const [cadConflicts, setCadConflicts] = useState<ReadonlySet<string>>(() => new Set());
   const [cadReplies, setCadReplies] = useState<ReadonlySet<string>>(() => new Set());
@@ -92,7 +94,7 @@ export function ChatPanel({
 
   useEffect(() => rememberConversation(cid), [cid]);
 
-  useEffect(() => saveDraft(cid, { text: draft }), [cid, draft]);
+  useEffect(() => saveDraft(cid, { text: draft }, draftProjectId), [cid, draft, draftProjectId]);
 
   const enabled = settings.status === "ready";
   const updatedAt = view?.conversation.updatedAt;
@@ -139,10 +141,10 @@ export function ChatPanel({
     sessionRef.current += 1;
     setSession(sessionRef.current);
     selectCid(id);
-    setDraft(readDraft(id).text);
+    setDraft(readDraft(id, draftProjectId).text);
     setActionError("");
     setRecoveryNotice("");
-  }, [selectCid]);
+  }, [selectCid, draftProjectId]);
 
   const newChat = useCallback(() => open(undefined), [open]);
 
@@ -176,7 +178,7 @@ export function ChatPanel({
     creating.current ??= createConversation({ projectId: ws?.projectId, mode, model }).then(
       (c) => {
         if (sessionRef.current === at) {
-          adoptDraft(c.id);
+          adoptDraft(c.id, draftProjectId);
           selectCid(c.id);
           setPicked({ ...carried, cid: c.id });
         }
@@ -312,6 +314,14 @@ export function ChatPanel({
     canRecover,
     stopping,
     onStop,
+    onReviseDraft: canRecover && mode === "dispatch" && !selectionUnavailable && !draft && !questionIds.length
+      ? (revision) => {
+          if (!stillActive()) return;
+          if (!restore.current?.(`请对照已归档的 R${revision} 继续修改当前 SOP 草稿：`)) {
+            setRecoveryNotice("输入框有待发内容或正在处理附件。保留现有内容，请先处理后再续改。");
+            input.current?.focus();
+          }
+        } : undefined,
     restoreRequest: (message) => {
       if (!canRecover || !message.text.trim()) return;
       const ready = restore.current?.(message.text);
@@ -320,8 +330,18 @@ export function ChatPanel({
     editPlan: () => input.current?.focus(),
   };
 
+  const unassigned = !cid && !draft && draftProjectId && scopedWorkspace && inputAvailable && usable
+    ? readDraft(undefined).text : "";
   const alert = (
     <>
+      {unassigned.trim() && (
+        <Button type="button" size="xs" variant="outline" onClick={() => {
+          if (!stillActive()) return;
+          if (!restore.current?.(unassigned)) {
+            setRecoveryNotice("输入框有待发内容，已保留。请先处理后再复制。");
+          }
+        }}>复制未选项目时的输入</Button>
+      )}
       {(selectionUnavailable || (ready && !usable && state.items.length > 0)) && (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-2">
           <p role="status" className="text-xs font-medium text-warning">{selectionUnavailable ? "当前模型不可用" : setupTitle}</p>
@@ -506,7 +526,7 @@ export function ChatPanel({
       </MessageScrollerProvider>
       {enabled && (
         <div className="mx-auto w-full max-w-[52rem] shrink-0 px-2 pt-1.5 pb-2 @min-[28rem]/agent:px-5 @min-[28rem]/agent:pb-4 @min-[44rem]/agent:px-8">
-          <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
+          <Composer key={session} draftKey={cid} draftProjectId={draftProjectId} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
             running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}

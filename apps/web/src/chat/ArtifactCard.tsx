@@ -12,6 +12,7 @@ import { projectRouteHref, selectedProjectId, type Route } from "../lib/route";
 import { formatBytes, formatDateTime } from "../lib/labels";
 import type { Revision } from "../model/Revision";
 import { ArtifactPreview } from "./ArtifactPreview";
+import { panelPosition, previewCad } from "./CadPanelImage";
 import type { Workspace } from "./labels";
 import type { ChatArtifact } from "./replay";
 
@@ -27,10 +28,8 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
     const page = ws.pages.find((p) => p.id === write.pageId);
     const op = ws.project.route.find((o) => page && o.id === page.operationId);
     const panel = page?.panels.find((p) => p.id === id && p.image === write.after);
-    const prefix = `Panel_${write.pageId}_`;
-    const place = /^(0|[1-9]\d{0,5})(?:_(\d)of(\d))?$/.exec(id.startsWith(prefix) ? id.slice(prefix.length) : "");
-    const cell = place?.[2] === undefined ? "" : ` · 第 ${Number(place[2]) + 1}/${place[3]} 格`;
-    const position = place ? `图位 ${Number(place[1]) + 1}${cell}` : id;
+    const place = panelPosition(write.pageId, id);
+    const position = place ? [`图位 ${place.slot}`, place.cell].filter(Boolean).join(" · ") : id;
     title = `工序配图 · ${position}`;
     if (write.state.kind === "reverted") detail = "这次配图已撤回";
     else if (page && op && panel) {
@@ -128,6 +127,7 @@ export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false
         </AttachmentContent>
         {target && action && <AttachmentActions className="col-span-full min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-span-1 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
           {preview && <ArtifactPreview key={preview} title={title} location={location} fileUrl={preview}
+            cad={artifact.kind === "panel" ? previewCad(ws, artifact.write) : undefined}
             draft={artifact.kind === "panel" && artifact.write.state.kind === "draft"}
             locate={(close) => (
               <ArtifactLink projectId={ws.projectId} route={target} label={`在工序定位图位 · ${title} · ${location}`} size="sm" variant="default"

@@ -8,9 +8,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { projectFileUrl } from "../lib/api";
 import type { PageWrite } from "../model/PageWrite";
 import type { Workspace } from "./labels";
+import { CadPanelImage, panelPosition, previewCad, type PreviewCad } from "./CadPanelImage";
 
-type PreviewLocation = { id: string; pageId: string; projectId: string; sheet: string; slot: number };
-type Preview = PreviewLocation & { image: string };
+type PreviewLocation = { id: string; pageId: string; projectId: string; sheet: string; slot: number; cell?: string };
+type Preview = PreviewLocation & { image: string; cad?: PreviewCad };
 export type PanelArtifact =
   | { kind: "current"; entry: Preview }
   | { kind: "historical"; entry: PreviewLocation };
@@ -29,8 +30,8 @@ export function panelArtifacts(ws: Workspace | undefined, conversationProject: s
     const current = page?.panels[index]?.image;
     if (!page || !current) continue;
     const key = JSON.stringify([page.id, target]);
-    const entry = { id: target, pageId: page.id, projectId: ws.projectId, sheet: page.sheetName, slot: index + 1 };
-    if (current === write.after) bySlot.set(key, { kind: "current", entry: { ...entry, image: current } });
+    const entry = { id: target, pageId: page.id, projectId: ws.projectId, sheet: page.sheetName, ...(panelPosition(page.id, target) ?? { slot: index + 1 }) };
+    if (current === write.after) bySlot.set(key, { kind: "current", entry: { ...entry, image: current, cad: previewCad(ws, write) } });
     // 同一轮先后写过多张时，仍使用当前匹配的图片。历史标记不携带可下载的旧路径。
     else if (!bySlot.has(key)) bySlot.set(key, { kind: "historical", entry });
   }
@@ -43,7 +44,7 @@ export function panelPreviews(ws: Workspace | undefined, conversationProject: st
     .flatMap((artifact) => artifact.kind === "current" ? [artifact.entry] : []);
 }
 
-function PanelPreviewContent({ url, label, panelId }: { url: string; label: string; panelId: string }) {
+function PanelPreviewContent({ url, label, panelId, cad }: { url: string; label: string; panelId: string; cad?: PreviewCad }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const filename = /^[a-z0-9_-]{1,64}$/i.test(panelId) ? panelId + ".png" : undefined;
@@ -101,8 +102,7 @@ function PanelPreviewContent({ url, label, panelId }: { url: string; label: stri
         {failed ? <p role="status" className="px-3 py-5 text-xs text-muted-foreground">图片暂不可用</p> : (
           <>
             {!loaded && <Spinner aria-label="读取工序配图" className="col-start-1 row-start-1" />}
-            <img src={url} alt={label} onLoad={() => setLoaded(true)} onError={() => setFailed(true)}
-              className={`col-start-1 row-start-1 max-h-[min(54dvh,36rem)] w-full object-contain ${loaded ? "" : "invisible"}`} />
+            <CadPanelImage key={url} src={url} alt={label} cad={cad} onLoad={() => setLoaded(true)} onError={() => setFailed(true)} />
           </>
         )}
       </div>
@@ -124,9 +124,10 @@ function PanelPreviewContent({ url, label, panelId }: { url: string; label: stri
 
 export function PanelPreview({ entry, project, operation }: { entry: Preview; project?: string; operation?: string }) {
   const context = [project, operation, entry.sheet].filter(Boolean);
-  const action = "预览当前图位 " + entry.slot;
+  const position = ["图位 " + entry.slot, entry.cell].filter(Boolean).join(" · ");
+  const action = "预览当前" + position;
   const title = [action, ...context, entry.id].join(" · ");
-  const description = [...context, "图位 " + entry.slot, entry.id].join(" · ");
+  const description = [...context, position, entry.id].join(" · ");
   return (
     <Dialog>
       <DialogTrigger asChild>
@@ -137,7 +138,7 @@ export function PanelPreview({ entry, project, operation }: { entry: Preview; pr
           <DialogTitle>预览工序配图</DialogTitle>
           <DialogDescription className="wrap-anywhere">当前配图 · {description}</DialogDescription>
         </DialogHeader>
-        <PanelPreviewContent url={projectFileUrl(entry.projectId, entry.image)} label={`${description} 的配图`} panelId={entry.id} />
+        <PanelPreviewContent url={projectFileUrl(entry.projectId, entry.image)} label={`${description} 的配图`} panelId={entry.id} cad={entry.cad} />
       </DialogContent>
     </Dialog>
   );

@@ -31,7 +31,7 @@ import { useFolder } from "./shell/useFolder";
 import { useRenderJob } from "./lib/useRenderJob";
 import { useResource } from "./lib/useResource";
 
-type ProjectEntry = { id: string; waitForDialog: boolean };
+type ProjectEntry = { id: string; waitForDialog: boolean; freshFolder?: boolean };
 
 function Loading() {
   return (
@@ -281,6 +281,7 @@ function LiveProject({
           workspace: data && { projectId, project: data.project, pages: data.pages, revisions: data.review.history.revisions, layouts: library?.layouts },
           projectLanding: entry && {
             focusReady: result.status !== "loading" && !entry.waitForDialog,
+            preferAgent: entry.freshFolder && Boolean(data?.project.folder),
             finish: finishEntry,
           },
           projects,
@@ -455,19 +456,19 @@ function Live() {
     button.focus({ preventScroll: true });
   }, []);
 
-  const selectProject = useCallback((id: string, restoreSwitcherFocus = false) => {
+  const selectProject = useCallback((id: string, destination: "workbook" | "switcher" | "newFolder" = "workbook") => {
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
-    url.hash = routeHref({ page: "operation" });
-    prepareProjectWorkspace(localStorage);
+    url.hash = destination === "newFolder" ? "" : routeHref({ page: "operation" });
+    if (destination !== "newFolder") prepareProjectWorkspace(localStorage);
     if (url.href !== previous) {
       window.history.pushState(null, "", url);
       // pushState 不触发 hashchange；重新选择当前项目也要同步画布位置。
       window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: url.href }));
     }
     // 这次地址变更已同步；只把焦点交接给随后挂载的目标工程。
-    pendingSwitcherFocus.current = restoreSwitcherFocus ? id : undefined;
+    pendingSwitcherFocus.current = destination === "switcher" ? id : undefined;
     setSelected(id);
   }, []);
 
@@ -476,17 +477,20 @@ function Live() {
   function selectFromMenu(id: string, enterCanvas: boolean) {
     const switching = id !== active;
     setEntry(switching && enterCanvas ? { id, waitForDialog: false } : undefined);
-    selectProject(id, switching && !enterCanvas);
+    selectProject(id, switching && !enterCanvas ? "switcher" : "workbook");
   }
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
-  const opened = useCallback((id: string, origin?: "folder") => {
+  const opened = useCallback((target: string | Project) => {
+    const fromFolder = typeof target !== "string";
+    const id = fromFolder ? target.id : target;
     // 为新文件夹挂载工作台时不要恢复旧项目的会话，历史和未发草稿仍归原会话。
     const listedProject = listed?.some((project) => project.id === id);
-    if (origin === "folder" && !listedProject) rememberConversation(undefined);
-    setEntry(origin === "folder" && id !== active ? { id, waitForDialog: true } : undefined);
-    selectProject(id);
+    const freshFolder = fromFolder && Boolean(target.folder) && !listedProject;
+    if (fromFolder && !listedProject) rememberConversation(undefined);
+    setEntry(fromFolder && id !== active ? { id, waitForDialog: true, freshFolder } : undefined);
+    selectProject(id, freshFolder ? "newFolder" : "workbook");
     setOpening(false);
     if (listedProject) refresh();
     else retry();
@@ -495,9 +499,9 @@ function Live() {
   const dialog = (
     <FolderDialog open={opening} onOpenChange={setOpening} title="打开项目文件夹" action="打开"
       onDismissed={() => setEntry((current) =>
-        current?.waitForDialog ? { id: current.id, waitForDialog: false } : current,
+        current?.waitForDialog ? { ...current, waitForDialog: false } : current,
       )}
-      onSubmit={async (path) => opened((await openFolder(path)).id, "folder")} />
+      onSubmit={async (path) => opened(await openFolder(path))} />
   );
   const chat = {
     projects: listed,

@@ -22,7 +22,7 @@ import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar, type ProjectSwitcherMounted } from "./WorkbenchToolbar";
 import { paneLayout, preferredPane, savedSplit, savePane, saveSplit, type CompactPane } from "./workbenchLayout";
 
-export type ProjectLanding = { focusReady: boolean; finish: () => void };
+export type ProjectLanding = { focusReady: boolean; preferAgent?: boolean; finish: () => void };
 
 export type WorkbenchProject = {
   workspace?: Workspace;
@@ -57,7 +57,8 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const [requestedPane, setRequestedPane] = useState(initialPane);
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
   const startInChat = activeProject || (chat.projects?.length === 0 && !selectedProjectId());
-  const agentFirst = startInChat && settings.status === "ready" && defaultModel(settings.settings) && chat.folder?.import.kind !== "running";
+  const configured = settings.status === "ready" && Boolean(defaultModel(settings.settings));
+  const agentFirst = startInChat && configured && chat.folder?.import.kind !== "running";
   const pane = requestedPane ?? (agentFirst ? "agent" : "canvas");
   const mode = compact || pane === "agent" ? pane : "split";
   const showAgent = mode !== "canvas";
@@ -95,24 +96,35 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const landing = chat.projectLanding;
   useLayoutEffect(() => {
     if (!landing) return;
+    if (landing.preferAgent && window.location.hash) {
+      landing.finish();
+      return;
+    }
     if (route.page !== "operation") {
       // hashchange 可晚于新项目的挂载；只有用户已经离开目标才取消。
       if (parseRoute(window.location.hash).page !== "operation") landing.finish();
       return;
     }
-    if (!showCanvas) {
+    if (!landing.focusReady || (landing.preferAgent && settings.status === "loading")) return;
+    // 新目录的整本派活不自动选中第一道工序；无模型时保留工作簿入口。
+    const toAgent = landing.preferAgent && configured;
+    if (toAgent && requestedPane !== "agent") {
+      setRequestedPane("agent");
+      return;
+    }
+    if (!toAgent && !showCanvas) {
       revealWorkspace();
       return;
     }
-    if (!landing.focusReady) return;
     const frame = requestAnimationFrame(() => {
       if (document.activeElement === document.body) {
-        canvas.current?.querySelector<HTMLElement>("#workbench-canvas")?.focus({ preventScroll: true });
+        const target = toAgent ? agentPane.current : canvas.current?.querySelector<HTMLElement>("#workbench-canvas");
+        target?.focus({ preventScroll: true });
       }
       landing.finish();
     });
     return () => cancelAnimationFrame(frame);
-  }, [landing, route.page, showCanvas, revealWorkspace]);
+  }, [landing, route.page, showCanvas, revealWorkspace, configured, settings.status, requestedPane]);
 
   useLayoutEffect(() => {
     if (pendingEntry.current && window.location.hash !== pendingEntry.current) {
@@ -143,8 +155,8 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   }
 
   function choosePane(next: CompactPane) {
+    if (next === "agent" || landing?.preferAgent) landing?.finish();
     if (next === "agent") {
-      landing?.finish();
       pendingEntry.current = null;
       pendingReturn.current = !returnToReference() && canvas.current?.contains(document.activeElement) ? chatOrigin.current ?? agentPane.current : null;
       chatOrigin.current = null;
@@ -215,7 +227,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           onLayoutChanged={layoutChanged}>
           <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
             <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showAgent}>
-              <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
+              <ChatPanel key={chat.currentProjectId} draftProjectId={chat.currentProjectId} ws={ws} folder={chat.folderStatusUnknown ? undefined : chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                 currentPage={currentPage} onOpenChangePage={openChangePage}
                 settings={settings} projectNames={names} visible={showAgent} settingsActive={settingsActive}
                 onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}

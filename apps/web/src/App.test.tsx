@@ -129,7 +129,9 @@ it("桌面选取新文件夹后，整本派活归到新项目，不沿用旧会�
   fireEvent.click(await screen.findByRole("button", { name: "浏览" }));
   expect(await screen.findByDisplayValue(folder)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "打开" }));
-  await screen.findByText("读取 STEP");
+  const status = within(await screen.findByRole("region", { name: "文件夹识别" }));
+  expect(status.getByText("读取 STEP")).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "产物画布" })).toBeNull());
   const start = await screen.findByRole("button", { name: "编制整本 SOP 草稿" });
   expect(screen.getByLabelText("消息")).toHaveValue("");
   fireEvent.click(start);
@@ -144,6 +146,68 @@ it("桌面选取新文件夹后，整本派活归到新项目，不沿用旧会�
   ]);
   expect(writes()[2]![1]!.body).not.toContain(folder);
   expect(sessionStorage.getItem("sop-studio.draft:old")).toContain("原对话草稿");
+});
+
+it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后再发整本指令", async () => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+  const folder = "/合成/装配";
+  const route = [{ id: "first", name: "装配", code: "010", kind: "assembly", state: { kind: "draft" } }];
+  const project = { id: "p1", name: "装配", folder, model: "", revision: "", route, book: [], views: [] };
+  const conversation = { id: "new", projectId: project.id, mode: "dispatch", model: { providerId: "p", model: "m" } };
+  const scan = {
+    projectId: project.id, folder, missing: false, truncated: false, outputDir: "输出",
+    files: [
+      { path: "几何/总装.step", recognized: ["step"], source: "current" },
+      { path: "受控清单.xlsx", recognized: ["route", "bom"], assigned: "bom", source: "current" },
+      { path: "流程.xlsx", recognized: ["route"], source: "current" },
+      { path: "版式.xlsx", recognized: ["finishedSop"] },
+      { path: "未确认.xlsx", recognized: ["finishedSop", "bom"] },
+      { path: "输出/上一份.xlsx", recognized: ["finishedSop"] },
+    ],
+    import: { kind: "imported", changed: [] },
+  };
+  let opened = false;
+  vi.stubGlobal("EventSource", class { close() {} });
+  const fetch = oneProject(project, {
+    "/api/projects": () => Response.json(opened ? [project] : []),
+    "/api/folders/open": () => { opened = true; return Response.json(project); },
+    "/api/projects/p1/folder": () => Response.json(scan),
+    "/api/conversations": (init) => Response.json(init?.method === "POST" ? conversation : []),
+    "/api/conversations/new": () => Response.json({ conversation, tasks: [], turns: [] }),
+    "/api/conversations/new/messages": () => Response.json({ id: "turn" }),
+  });
+  const writes = () => fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  render(<App />);
+  await screen.findByRole("button", { name: "添加项目资料" });
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "没有项目的未发草稿" } });
+  fireEvent.click(screen.getByRole("button", { name: "打开项目文件夹" }));
+  fireEvent.change(await screen.findByLabelText("文件夹"), { target: { value: folder } });
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
+
+  const sources = within(await screen.findByRole("region", { name: "文件夹识别" }));
+  expect(sources.getByText("几何/总装.step")).toBeVisible();
+  expect(sources.getByText("受控清单.xlsx")).toBeVisible();
+  expect(sources.getByText("流程.xlsx")).toBeVisible();
+  expect(sources.getByText("版式.xlsx")).toBeVisible();
+  expect(sources.queryByText(/未确认|上一份|合成/)).toBeNull();
+  expect(window.location.search + window.location.hash).toBe("?project=p1");
+  expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
+  expect(screen.queryByRole("button", { name: "去掉焦点" })).toBeNull();
+  expect(screen.getByLabelText("消息")).toHaveValue("");
+  fireEvent.click(screen.getByRole("button", { name: "编制整本 SOP 草稿" }));
+  expect(screen.getByLabelText("消息")).toHaveFocus();
+  expect(writes()).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(writes()).toHaveLength(3));
+  expect(JSON.parse(writes()[1]![1]!.body as string)).toMatchObject({ projectId: "p1", mode: "dispatch" });
+  const message = JSON.parse(writes()[2]![1]!.body as string).message;
+  expect(message).toEqual({ text: expect.stringContaining("整本 SOP"), mentions: [], attachments: [] });
+  expect(message.text).not.toContain(folder);
+  expect(sessionStorage.getItem("sop-studio.draft:")).toContain("没有项目的未发草稿");
+  fireEvent.click(screen.getByRole("button", { name: "新对话" }));
+  fireEvent.click(await screen.findByRole("button", { name: "复制未选项目时的输入" }));
+  expect(screen.getByLabelText("消息")).toHaveValue("没有项目的未发草稿");
+  expect(writes()).toHaveLength(3);
 });
 
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
@@ -171,7 +235,7 @@ it("文件夹首次导入完成时连同库一起重读", async () => {
     }),
   });
   render(<App />);
-  expect(await screen.findByText("读取 STEP")).toBeInTheDocument();
+  await waitFor(() => expect(within(screen.getByRole("region", { name: "产物画布" })).getByText("读取 STEP")).toBeVisible());
   const before = calls(fetch, "/api/library");
 
   done = true;

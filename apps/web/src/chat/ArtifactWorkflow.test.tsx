@@ -56,6 +56,7 @@ function serve({ owner = pid, version = image, book = wb, stream = events(book) 
     ]);
     if (url === "/api/projects/project/review") return Response.json({ history: {
       subject: pid, revisions: [record(1), record(2)], audits: [], diffs: [], confirmations: [], signatures: [] }, gates: [] });
+    if (url === "/api/conversations/con/messages" && _init?.method === "POST") return Response.json({ id: "next" });
     if (url === "/api/conversations/con") return Response.json({ conversation: convo, turns: [], tasks: [] });
     if (url === "/api/conversations") return Response.json([convo]);
     if (url === "/api/chat/settings") return Response.json({ providers: [{ id: "p", name: "本地", baseUrl: "", keySet: true,
@@ -84,6 +85,7 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   render(<App />);
   const output = await screen.findByRole("group", { name: "SOP 工作簿 · R1" }, hydrated);
   expect(within(output).getByRole("link", { name: "下载 XLSX · R1 · 装配项目" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(screen.queryByRole("button", { name: /继续修改/ })).toBeNull();
   const panel = await screen.findByRole("link", { name: /定位图位 · 20 定位盖板 · 装配续页 · 图位 2/ }, hydrated);
   const panelHref = panel.getAttribute("href")!;
   expect(panel).toHaveTextContent("定位图位");
@@ -142,6 +144,45 @@ it.each([false, true])("完成后只把本轮最后核验的 XLSX 放在回复�
   expect(review).toHaveAttribute("href", "/?project=project#/review/2");
   expect(within(prior).getByRole("link", { name: /下载 XLSX/ })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(fetcher.mock.calls.some(([url, init]) => url.endsWith("/file") || (init?.method && init.method !== "GET"))).toBe(false);
+});
+
+it("从本轮交付对照 R2 续改，摘要只用公开标题，编辑后仍发到原对话", async () => {
+  const current = { ...wb, revision: 2, sha256: record(2).file.sha256 };
+  const bodies: EventBody[] = [
+    start, tool(), result(current),
+    { ...tool("review"), callId: "check", title: "复审工作簿", input: "synthetic-private-input" },
+    { ...result(), callId: "check", output: "synthetic-private-result" }, finish,
+  ];
+  const fetcher = serve({ stream: bodies.map((body, index) => evt(body, index + 1)) });
+  render(<App />);
+  const revise = await screen.findByRole("button", { name: "对照 R2 继续修改" }, hydrated);
+  const trace = screen.getByRole("group", { name: "执行记录" });
+  expect(trace).not.toHaveAttribute("open");
+  expect(trace.querySelector("summary")).toHaveTextContent("复审工作簿");
+  expect(trace).not.toHaveTextContent("synthetic-private");
+  const input = screen.getByLabelText("消息") as HTMLTextAreaElement;
+  const file = new File(["sample"], "补充.txt", { type: "text/plain" });
+  fireEvent.change(document.querySelector('input[type="file"][multiple]')!, { target: { files: [file] } });
+  fireEvent.click(revise);
+  expect(input).toHaveValue("");
+  const remove = screen.getByRole("button", { name: "移除 补充.txt" });
+  expect(screen.getByText(/保留现有内容，请先处理后再续改/)).toBeVisible();
+  fireEvent.click(remove);
+  fireEvent.click(revise);
+  expect(input).toHaveFocus();
+  expect(input.value).toMatch(/对照.*R2.*草稿/);
+  const text = input.value + "把盖板装配拆成两步。";
+  fireEvent.change(input, { target: { value: text } });
+  expect(screen.queryByRole("button", { name: /继续修改/ })).toBeNull();
+  const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const [url, init] = writes()[0]!;
+  expect(url).toBe("/api/conversations/con/messages");
+  expect(JSON.parse(init!.body as string)).toEqual({
+    mode: "dispatch", model, interrupt: false, message: { text, mentions: [], attachments: [] },
+  });
 });
 
 it("历史图片或文件摘要不一致时不提供入口，旧图位链接也不打开替代图", async () => {

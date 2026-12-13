@@ -114,3 +114,64 @@ it("图位按钮的名称保留可见文案，预览继续标明真实项目和�
   expect(screen.getByRole("dialog", { name: "预览工序配图" }))
     .toHaveAccessibleDescription("当前配图 · 合成工程 · 010 装配 · 合成装配续页 · 图位 2 · panel-b");
 });
+
+function cadPanel(id = "Panel_page-b_1") {
+  const panel = { id, viewId: id, image, rect: { x: 100, y: 200, cx: 800, cy: 400 } };
+  const sheet = { ...page, panels: [panel], callouts: [
+    { id: "label", panelId: id, anchorId: "tip", text: "重复零件", tip: { x: 700, y: 300 }, rect: first.rect },
+  ] };
+  const current: Workspace = { ...ws, pages: [sheet], project: { ...ws.project, views: [{
+    id, purpose: "localAssembly", anchors: [{ id: "tip", occurrencePath: "2/5", point: [2, 4, 6] }],
+    source: { kind: "cad", recipe: {
+      selectors: [{ role: "focus", occurrencePath: "2/5" }, { role: "context", occurrencePath: "2/4" }],
+      camera: { eye: [0, -1, 0], target: [0, 0, 0], up: [0, 0, 1], projection: "orthographic", scale: 20 },
+      resolution: [800, 400], units: "millimeter", intent: "合成装配", side: "front",
+      verified: [{ kind: "cad", reference: "2/5" }],
+    } },
+  }] } };
+  const change: PageWrite = { ...write, target: { kind: "panel", id }, sources: [{ kind: "cad", reference: "2/5" }] };
+  return { current, sheet, change };
+}
+
+function loadImage(width = 800) {
+  const img = screen.getByRole("dialog").querySelector("img")!;
+  Object.defineProperties(img, { naturalWidth: { value: width }, naturalHeight: { value: 400 } });
+  fireEvent.load(img);
+  return img;
+}
+
+it("只有第二图位时仍按真实图位命名；显式定位焦点标注，不改下载内容或写入选件", () => {
+  const { current, change } = cadPanel();
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const entry = panelPreviews(current, "p", "turn", [change])[0]!;
+  render(<PanelPreview entry={entry} />);
+  fireEvent.click(screen.getByRole("button", { name: /预览当前图位 2 ·/ }));
+  const img = loadImage();
+  const locate = screen.getByRole("button", { name: /定位 STEP 实例 2\/5/ });
+  expect(locate).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByText("2/4")).toBeNull();
+  const marker = () => screen.queryByRole("img", { name: "STEP 实例 2/5 的标注位置" });
+  expect(marker()).toBeNull();
+  fireEvent.click(locate);
+  expect(marker()).toHaveStyle({ left: "75%", top: "25%" });
+  expect(screen.getByRole("link", { name: "下载 PNG" })).toHaveAttribute("href", img.getAttribute("src"));
+  fireEvent.click(locate);
+  expect(marker()).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(["同名异件", "跨图位", "不同分辨率", "无命中", "旧写入"])("证据不对应时不提供定位：%s", (scenario) => {
+  const { current, sheet, change } = cadPanel("Panel_page-b_1_2of3");
+  const view = current.project.views[0]!;
+  if (scenario === "同名异件") view.anchors[0]!.occurrencePath = "2/4";
+  if (scenario === "跨图位") sheet.callouts[0]!.panelId = "Panel_page-b_0";
+  if (scenario === "无命中" && view.source.kind === "cad") view.source.recipe.verified = [];
+  if (scenario === "旧写入") change.sources[0]!.reference = "2/4";
+  const entry = panelPreviews(current, "p", "turn", [change])[0]!;
+  render(<PanelPreview entry={entry} />);
+  fireEvent.click(screen.getByRole("button", { name: /预览当前图位 2 · 第 3\/3 格/ }));
+  loadImage(scenario === "不同分辨率" ? 801 : 800);
+  expect(screen.queryByRole("button", { name: /定位 STEP 实例/ })).toBeNull();
+  expect(screen.getByRole("link", { name: "下载 PNG" })).toBeVisible();
+});
