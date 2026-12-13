@@ -893,10 +893,17 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
             && write.sources.iter().any(|s| s.reference == answer_citation)
     }));
 
-    let (render_turn, trace) = studio.tool("render", json!({"pageId":page.id,"order":{
-        "purpose":"localAssembly", "style":"whiteModel","direction":"top","side":"front","slot":0,
+    // 同一条验收链覆盖显式白模和无参照单件的默认白模。
+    let mut order = json!({
+        "purpose":"localAssembly","direction":"top","side":"front","slot":0,
         "intent":"只核对工程师指认的装配位","focus":[{"occurrence":selected}]
-    }})).await?;
+    });
+    if !restart {
+        order["style"] = json!("whiteModel");
+    }
+    let (render_turn, trace) = studio
+        .tool("render", json!({"pageId":page.id,"order":order}))
+        .await?;
     let EventBody::ToolResult {
         render_job_id: Some(job),
         ..
@@ -937,6 +944,7 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
     let ViewSource::Cad { recipe } = &view.source else {
         return Err("图不是实际 CAD 配方".into());
     };
+    assert_eq!(recipe.style.is_none(), restart);
     assert_eq!(
         recipe
             .selectors

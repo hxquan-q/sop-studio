@@ -56,8 +56,11 @@ pub(super) fn check<'a>(
     let ViewSource::Cad { recipe } = &view.source else {
         return Err("A01 图稿不是 CAD 原件生成".into());
     };
+    // 保存的是请求外观；只有一个焦点且无参照的局部装配，渲染器默认也画白模。
+    let default_white = recipe.style.is_none() && recipe.selectors.len() == 1;
     require(
-        view.purpose == ViewPurpose::LocalAssembly && recipe.style == Some(RenderStyle::WhiteModel),
+        view.purpose == ViewPurpose::LocalAssembly
+            && (recipe.style == Some(RenderStyle::WhiteModel) || default_white),
         "A01 须为局部装配白模",
     )?;
     let focus: Vec<_> = recipe
