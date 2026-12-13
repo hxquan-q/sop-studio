@@ -9,7 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { rememberConversation } from "./chat/drafts";
-import { onWrites } from "./lib/chat";
+import { confirmRevisionDrafts, onWrites } from "./lib/chat";
 import { navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
@@ -211,8 +211,9 @@ function LiveProject({
     return { projectId, revision: latest };
   }
 
-  async function generateDraft() {
+  async function generateDraft(approval?: { revision: Revision; by: string }) {
     const scope = workbookOrigin();
+    if (approval && scope?.revision !== approval.revision.number) throw new Error("当前修订已变化，请重新核对");
     if (!scope) return;
     const startedAt = window.location.href;
     const startedVersion = navigationVersion.current;
@@ -220,7 +221,9 @@ function LiveProject({
     setWorkbookError(undefined);
     setReturnFeedback(undefined);
     try {
-      const revision = await generate(projectId);
+      const revision = approval
+        ? await confirmRevisionDrafts(projectId, approval.revision, approval.by)
+        : await generate(projectId);
       if (!ownsWorkspace()) return;
       setOutputWarning(revision.outputSkipped ? { revision: revision.number, reason: revision.outputSkipped } : undefined);
       // 回执会更新修订清单，但用户离开后不能替他再选页；走开再返回也算离开。
@@ -230,6 +233,7 @@ function LiveProject({
       refresh();
       if (loaded?.folder) folder.reload();
     } catch (error) {
+      if (approval) throw error;
       if (ownsWorkspace()) setWorkbookError({ scope, message: `生成 SOP 失败：${errorText(error)}` });
     } finally {
       setMutation(undefined);
@@ -304,6 +308,17 @@ function LiveProject({
           const viewedRevision = route.page === "review" ? route.revision ?? latest : undefined;
           const errorHere = matchesWorkbookOrigin(workbookError?.scope, projectId, viewedRevision) ? workbookError?.message : undefined;
           const returnHere = matchesWorkbookOrigin(returnFeedback?.scope, projectId, viewedRevision) ? returnFeedback?.state : undefined;
+          const candidate = route.page === "review" && viewedRevision === latest
+            ? review.history.revisions.find((item) => item.number === latest) : undefined;
+          const audit = candidate && review.history.audits.find((item) => item.revision === candidate.number);
+          const draftIds = new Set(audit?.findings.filter(isDraftFinding).map((item) => item.pageId));
+          const draftPages = pages.filter((page) => draftIds.has(page.id));
+          const canReviewDrafts = candidate && candidate.origin.kind !== "excelReturn" && /^[a-f0-9]{64}$/i.test(candidate.file.sha256)
+            && review.workbookFreshness?.some((item) => item.revision === latest && item.state === "current")
+            && review.gates.some((item) => item.revision === latest && item.gate === "draft")
+            && audit?.verdict === "draft" && draftIds.size > 0 && draftPages.length === draftIds.size
+            && !audit.findings.some((item) => item.severity === "blocking" && !isDraftFinding(item))
+            && !comments.some((comment) => comment.state === "open");
           const regeneratePrimary = latest === undefined ||
             review.workbookFreshness?.some((item) => item.revision === latest && item.state === "stale");
           const activeDecision = decision && decision.revision.number === latest && decision.revision.number === viewedRevision
@@ -328,9 +343,10 @@ function LiveProject({
                   }}
                   onConfirm={workLocked ? undefined : (revision, invoker) => setDecision({ kind: "confirm", revision, invoker })}
                   fileUrl={(item) => revisionUrl(projectId, item.number)}
-                  updateActions={viewedRevision === latest && review.history.audits.some((a) =>
-                    a.revision === latest && a.findings.some(isDraftFinding)) && (
-                    <BatchConfirmDrafts projectId={projectId} disabled={workLocked} done={refresh} />
+                  updateActions={canReviewDrafts && (
+                    <BatchConfirmDrafts key={JSON.stringify([projectId, candidate.number, candidate.file.sha256, ...draftIds])}
+                      projectId={projectId} projectName={project.name} revision={candidate} pages={draftPages} disabled={workLocked}
+                      onConfirm={(by) => generateDraft({ revision: candidate, by })} />
                   )}
                   notice={<>
                     {render.pollError ? <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-destructive-soft px-3 py-2">
@@ -354,7 +370,7 @@ function LiveProject({
                   emptyAction={pages.length === 0 && <Button asChild size="sm" variant="outline"><a href={routeHref({ page: "project" })}>查看资料</a></Button>}
                   actions={<>
                     <Button size="sm" variant={regeneratePrimary ? "default" : "outline"}
-                      onClick={generateDraft} disabled={workLocked || !pages.length}>
+                      onClick={() => void generateDraft()} disabled={workLocked || !pages.length}>
                       {mutation === "generate" ? <Spinner aria-hidden="true" /> : <FileSpreadsheet data-icon="inline-start" />}
                       {mutation === "generate" ? "正在生成与复审…" : latest === undefined ? "生成 SOP" : "重新生成 SOP"}
                     </Button>

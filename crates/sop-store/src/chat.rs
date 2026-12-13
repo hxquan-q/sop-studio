@@ -240,13 +240,17 @@ pub(crate) fn no_answer(question_id: &str) -> StoreError {
     ))
 }
 
-/// 每张有未确认草稿的页给一条阻断项，署名门禁用它挡住。
-pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> {
-    let writes: Vec<PageWrite> = list(
+pub(crate) fn project_drafts(db: &Connection, id: &str) -> Result<Vec<PageWrite>> {
+    list(
         db,
         "SELECT body FROM page_writes WHERE project_id = ?1 AND state = 'draft' ORDER BY rowid",
         [id],
-    )?;
+    )
+}
+
+/// 每张有未确认草稿的页给一条阻断项，署名门禁用它挡住。
+pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> {
+    let writes = project_drafts(db, id)?;
     let mut out: Vec<Finding> = Vec::new();
     for w in writes {
         if out
@@ -273,11 +277,7 @@ pub(crate) fn draft_findings(db: &Connection, id: &str) -> Result<Vec<Finding>> 
 /// 每件一条阻断项。认得出指步骤写了它的料号，或写了它的物料描述里本页其他物料没有的一个词。
 /// 预制件不查；工程师确认草稿后也不再查。
 pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Result<Vec<Finding>> {
-    let writes: Vec<PageWrite> = list(
-        db,
-        "SELECT body FROM page_writes WHERE project_id = ?1 AND state = 'draft' ORDER BY rowid",
-        [id],
-    )?;
+    let writes = project_drafts(db, id)?;
     let mut out = Vec::new();
     for page in pages {
         let drafted = writes.iter().any(|w| {

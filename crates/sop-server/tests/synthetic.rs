@@ -3575,6 +3575,169 @@ async fn mcp_agent_writes_drafts_through_the_gates() -> TestResult {
     Ok(())
 }
 
+/// 两页草稿先由 Agent 自检返工；人只确认看到的那版，不能连带确认后来的写入或署名。
+#[tokio::test]
+async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult {
+    let mut chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let mut project = project()?;
+    let mut third = project.route[0].clone();
+    third.id = "OP3".into();
+    third.code = "OP3".into();
+    project.route.push(third);
+    let mut sheet = project.book[0].clone();
+    sheet.sheet_name = "工序三".into();
+    sheet.operation_id = Some("OP3".into());
+    project.book.push(sheet);
+    let mut pages = [recipe()?, page("OP3", "工序三", 2, tools())?];
+    for p in &mut pages {
+        p.overrides.push(sop_model::FieldOverride {
+            field: FieldRef::Header {
+                field: sop_model::HeaderField::Hsf,
+            },
+            before: String::new(),
+            after: "勾选".into(),
+            basis: sop_model::Source {
+                kind: sop_model::SourceKind::Engineer,
+                reference: "工艺要求".into(),
+                note: None,
+            },
+            revision: 1,
+        });
+    }
+    chat.side.put_project(&project, &pages)?;
+    let uri = |n| format!("/api/projects/{ID}/revisions/{n}/drafts/confirm");
+    let request = |r: &Value| {
+        post_json(
+            &uri(r["revision"].as_u64().ok_or("缺少修订")?),
+            &json!({"by":"工艺员", "sha256":r["sha256"]}),
+        )
+    };
+    // 整表清空只有工序写入，不产生被移除各行的 qtyPage 写入。
+    let third = chat.main.ok("page", json!({"pageId":"OP3"})).await?;
+    chat.main
+        .ok(
+            "draft_operation",
+            json!({
+                "pageId":"OP3", "baseVersion":third["version"], "noNewMaterial":true,
+                "rationale":"本站只检查前序紧固状态"
+            }),
+        )
+        .await?;
+    for (id, step) in [("OP2", "点胶水后拧紧螺钉"), ("OP3", "检查点胶和紧固状态")]
+    {
+        let p = chat.main.ok("page", json!({"pageId": id})).await?;
+        chat.main
+            .ok(
+                "write_page",
+                json!({
+                    "pageId": id, "baseVersion": p["version"],
+                    "cells": [{"target": {"kind":"text", "section":"steps", "index":0},
+                        "value":step, "rationale":"按装配工序核实耗材"}]
+                }),
+            )
+            .await?;
+    }
+    let r1 = chat.main.ok("generate", json!({})).await?;
+    let original = chat.side.revision_bytes(ID, 1)?.1;
+    // 工程师答复“无”与默认值相同。即使 XLSX 不变，旧版也不能一并确认新增的裁定。
+    let ask = chat
+        .main
+        .ok("ask", json!({"question":"OP2 的静电防护要求？"}))
+        .await?;
+    chat.side.append_event(
+        &chat.cid,
+        None,
+        &Actor::Engineer { name: None },
+        EventBody::Answer {
+            question_id: ask["questionId"].as_str().ok_or("缺少问题")?.into(),
+            answer: sop_model::AnswerChoice::Other { text: "无".into() },
+        },
+    )?;
+    let page = chat.main.ok("page", json!({"pageId":"OP2"})).await?;
+    chat.main
+        .ok(
+            "write_page",
+            json!({
+                "pageId":"OP2", "baseVersion": page["version"],
+                "cells": [{"target":{"kind":"header","field":"esd"},
+                           "value":"未勾选","rationale":"按工程师裁定","answer":ask["questionId"]}]
+            }),
+        )
+        .await?;
+    assert!(chat.side.current_revision(ID)?.is_none());
+    let r2 = chat.main.ok("generate", json!({})).await?;
+    assert_eq!(r2["revision"], 2);
+    assert_eq!(r2["sha256"], r1["sha256"]);
+    assert_eq!(chat.main.ok("generate", json!({})).await?["revision"], 2);
+    let checked = chat.main.ok("check", json!({})).await?;
+    assert_eq!(checked["revision"], 2, "{checked}");
+    assert_eq!(checked["total"], 0, "{checked}");
+    chat.side.finish_turn(&chat.turn, TurnOutcome::Completed)?;
+    let preview = send(
+        &chat.main.app,
+        get(&format!(
+            "/api/projects/{ID}/revisions/2/drafts?sha256={}",
+            r2["sha256"].as_str().ok_or("缺少摘要")?
+        ))?,
+    )
+    .await?;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.json()?);
+    let preview: sop_model::DraftWorkbookPreview = serde_json::from_value(preview.json()?)?;
+    assert_eq!(
+        preview
+            .writes
+            .iter()
+            .map(|d| d.page_id.as_str())
+            .collect::<Vec<_>>(),
+        ["OP2", "OP2", "OP3", "OP3"]
+    );
+    let [second, third] = preview.materials.as_slice() else {
+        return Err("预览必须包含两页完整物料表".into());
+    };
+    assert_eq!(second.page_id, "OP2");
+    assert_eq!(second.rows, pages[0].materials);
+    assert_eq!(third.page_id, "OP3");
+    assert!(!pages[1].materials.is_empty() && third.rows.is_empty());
+    let bad = json!({"by":"工艺员", "sha256":"旧摘要"});
+    for stale in [request(&r1)?, post_json(&uri(2), &bad)?] {
+        assert_eq!(
+            send(&chat.main.app, stale).await?.status,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(chat.side.page_drafts(ID, "OP2")?.len(), 2);
+    assert_eq!(chat.side.page_drafts(ID, "OP3")?.len(), 2);
+
+    let reply = send(&chat.main.app, request(&r2)?).await?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
+    let r3: Revision = serde_json::from_value(reply.json()?)?;
+    assert_eq!((r3.number, r3.parent), (3, Some(2)));
+    assert_ne!(r2["sha256"], r3.file.sha256);
+    for n in [1, 2] {
+        assert_eq!(chat.side.revision_bytes(ID, n)?.1, original);
+    }
+    assert_eq!(chat.side.gate(ID, 3)?.gate, sop_model::SignGate::Ready);
+    for snapshot in &preview.materials {
+        let id = &snapshot.page_id;
+        assert!(chat.side.page_drafts(ID, id)?.is_empty());
+        let p = chat.side.page(ID, id)?;
+        assert_eq!(snapshot.rows, p.materials);
+        assert!(
+            p.overrides
+                .iter()
+                .any(|o| o.revision == 3 && o.basis.reference == "工艺员")
+        );
+    }
+    assert_eq!(
+        send(&chat.main.app, request(&r2)?).await?.status,
+        StatusCode::CONFLICT
+    );
+    let history = chat.side.review(ID)?;
+    assert_eq!(history.revisions.len(), 3);
+    assert!(history.signatures.is_empty() && history.confirmations.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_ask_mode_reads_but_does_not_write() -> TestResult {
     let chat = chat(ChatMode::Ask, Some(ID))?;

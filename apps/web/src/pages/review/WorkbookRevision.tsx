@@ -74,11 +74,12 @@ function RevisionHistory({ revisions, current, verdicts }: {
 
 export function WorkbookRevision({
   verifiedSignatureCount,
-  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions, onViewChanges,
+  current, latest, revisions, verdicts, gate, diff, hasDrafts, freshness, subject, projectId, href, useDownloadAttribute, actions, updateActions, onViewChanges,
 }: {
   verifiedSignatureCount: number;
   current: Revision; latest: Revision; revisions: readonly Revision[]; verdicts: ReadonlyMap<number, Verdict>;
   gate?: RevisionGate; diff?: FileDiff; hasDrafts: boolean; freshness: Freshness; subject: string; projectId?: string; href: string; useDownloadAttribute: boolean; actions?: ReactNode;
+  updateActions?: ReactNode;
   onViewChanges?: () => void;
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -120,7 +121,8 @@ export function WorkbookRevision({
           </div>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2 @min-[37rem]/canvas:justify-end">
-          <Button asChild size="sm" variant={isLatest && freshness === "stale" ? "outline" : "default"}>
+          {isLatest && updateActions}
+          <Button asChild size="sm" variant={isLatest && (updateActions || freshness === "stale") ? "outline" : "default"}>
             <a href={href} download={useDownloadAttribute ? filename : undefined}>
               <Download data-icon="inline-start" />下载 XLSX
             </a>

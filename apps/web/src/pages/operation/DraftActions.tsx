@@ -1,13 +1,22 @@
 import { CircleCheck, Undo2 } from "lucide-react";
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { errorText } from "../../lib/api";
-import { confirmAllDrafts, confirmDrafts, engineerName, rememberEngineer, revertDrafts } from "../../lib/chat";
+import { errorText, projectFileUrl } from "../../lib/api";
+import { confirmDrafts, engineerName, rememberEngineer, revertDrafts, revisionDrafts } from "../../lib/chat";
+import { formatQuantity, materialAttrLabels, roleLabel } from "../../lib/labels";
+import { useResource } from "../../lib/useResource";
+import type { MaterialLine } from "../../model/MaterialLine";
+import type { Page } from "../../model/Page";
+import type { PageWrite } from "../../model/PageWrite";
+import type { Revision } from "../../model/Revision";
+import { draftCells } from "./drafts";
+import { ChangeList } from "./Inspector";
 import { alertClass } from "./form";
 
 type Action = "confirm" | "revert";
@@ -111,62 +120,141 @@ export function DraftActions({ projectId, pageId, operationCode, sheetName, coun
   );
 }
 
-/** 签审页批量确认本项目全部待确认草稿，需工程师显式触发并记下确认人姓名。 */
-export function BatchConfirmDrafts({ projectId, disabled, done }: {
+type BatchProps = {
   projectId: string;
-  disabled?: boolean;
-  done: () => void;
+  projectName: string;
+  revision: Revision;
+  pages: Page[];
+  disabled: boolean;
+  onConfirm: (by: string) => Promise<void>;
+};
+
+/** 只在工程师打开时读取整本差异。姓名、核对结果与提交只属于这一版。 */
+export function BatchConfirmDrafts(props: BatchProps) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!busy) setOpen(next); }}>
+      <DialogTrigger asChild>
+        <Button type="button" size="sm" disabled={props.disabled || busy}>
+          <CircleCheck data-icon="inline-start" />核对 R{props.revision.number} 草稿
+        </Button>
+      </DialogTrigger>
+      {open && <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>核对 R{props.revision.number} 草稿 · {props.pages.length} 页</DialogTitle>
+          <DialogDescription className="text-xs wrap-anywhere">{props.projectName}</DialogDescription>
+          <code className="text-xs break-all text-muted-foreground">SHA-256 · {props.revision.file.sha256}</code>
+        </DialogHeader>
+        <BatchForm {...props} busy={busy} setBusy={setBusy} close={() => setOpen(false)} />
+      </DialogContent>}
+    </Dialog>
+  );
+}
+
+/** 只显示此修订核验过的整页结果；逐格写入不足以还原原表或推断删除。 */
+function FinalMaterials({ sheetName, rows }: { sheetName: string; rows: MaterialLine[] }) {
+  return (
+    <div className="mb-2">
+      <p className="mb-1 text-xs font-medium">确认后物料表 · {rows.length} 行</p>
+      {rows.length > 0 && <Table aria-label={`${sheetName} · 确认后物料表`}
+        className="table-fixed text-xs tabular-nums [&_td]:p-1 [&_td]:whitespace-normal [&_th]:h-auto [&_th]:p-1 [&_th]:whitespace-normal">
+        <TableHeader className="bg-muted/50">
+          <TableRow>
+            <TableHead className="w-8">序号</TableHead>
+            <TableHead>{materialAttrLabels.partNo} / {materialAttrLabels.name}</TableHead>
+            <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyPage}</TableHead>
+            <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyProduct}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => <TableRow key={row.seq}>
+            <TableCell>{row.seq}</TableCell>
+            <TableCell>
+              <code className="block">{row.partNo}</code>{row.name}
+              <span className="ml-1.5 text-muted-foreground">{roleLabel(row.role) ?? "直接投料"}</span>
+            </TableCell>
+            <TableCell className="text-right">{formatQuantity(row.qtyPage)}</TableCell>
+            <TableCell className="text-right">{formatQuantity(row.qtyProduct) || "—"}</TableCell>
+          </TableRow>)}
+        </TableBody>
+      </Table>}
+    </div>
+  );
+}
+
+function BatchForm({ projectId, revision, pages, disabled, onConfirm, busy, setBusy, close }: BatchProps & {
+  busy: boolean; setBusy: (busy: boolean) => void; close: () => void;
 }) {
   const id = useId();
-  const [open, setOpen] = useState(false);
+  const submitting = useRef(false);
   const [name, setName] = useState(() => engineerName());
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const load = useCallback(async (signal: AbortSignal) => {
+    const { writes, materials } = await revisionDrafts(projectId, revision, signal);
+    if (!Array.isArray(writes) || !Array.isArray(materials)) throw new Error("未取得完整草稿和物料表，请重新核对");
+    const grouped = new Map<string, { rows: MaterialLine[]; writes: PageWrite[] }>();
+    for (const { pageId, rows } of materials) {
+      if (grouped.has(pageId) || !Array.isArray(rows)) throw new Error("草稿物料表不完整，请重新核对");
+      grouped.set(pageId, { rows, writes: [] });
+    }
+    for (const write of writes) {
+      const group = grouped.get(write.pageId);
+      if (!group || write.projectId !== projectId || write.state.kind !== "draft") throw new Error("草稿状态已变化，请重新核对");
+      group.writes.push(write);
+    }
+    return grouped;
+  }, [projectId, revision]);
+  const { result } = useResource(load);
+  const complete = result.status === "ready" && pages.length > 0 && result.data.size === pages.length
+    && pages.every((page) => result.data.get(page.id)?.writes.length);
+  const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const by = name.trim();
-    if (!by) return;
-    rememberEngineer(by);
+    if (!by || disabled || !complete || submitting.current || busy) return;
+    submitting.current = true;
     setBusy(true);
     setError("");
     try {
-      await confirmAllDrafts(projectId, by);
-      setOpen(false);
-      done();
+      await onConfirm(by);
+      try { rememberEngineer(by); } catch { /* 本地记名失败不影响已完成的确认。 */ }
+      close();
     } catch (failure) {
       setError(errorText(failure));
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }
 
   return (
-    <>
-      <Button type="button" size="sm" disabled={disabled || busy} onClick={() => { setError(""); setOpen(true); }}>
-        <CircleCheck data-icon="inline-start" />
-        {busy ? "正在确认…" : "确认全部草稿"}
-      </Button>
-      {open && (
-        <Dialog open onOpenChange={(next) => { if (!next && !busy) setOpen(false); }}>
-          <DialogContent showCloseButton={false} aria-describedby={undefined}>
-            <DialogHeader>
-              <DialogTitle>确认全部草稿</DialogTitle>
-            </DialogHeader>
-            <form onSubmit={submit} className="flex flex-col gap-4">
-              {error && <p className={alertClass} role="alert">{error}</p>}
-              <Field>
-                <FieldLabel htmlFor={id}>确认人姓名</FieldLabel>
-                <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required autoFocus />
-              </Field>
-              <DialogFooter>
-                <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
-                <Button type="submit" disabled={!name.trim() || busy}>确认全部草稿</Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
-      )}
-    </>
+    <form onSubmit={submit} className="flex min-h-0 flex-col gap-3">
+      {result.status === "loading" ? <p role="status">正在核对草稿…</p>
+        : result.status === "error" ? <p className={alertClass} role="alert">{result.error}</p>
+        : !complete ? <p className={alertClass} role="alert">草稿页已变化，请重新核对</p>
+        : <div role="region" aria-label="整本草稿差异" tabIndex={0}
+            className="min-h-24 divide-y overflow-y-auto rounded-md border px-3 wrap-anywhere">
+            {pages.map((page) => {
+              const group = result.data.get(page.id)!;
+              return <section key={page.id} className="py-2.5">
+                <h3 className="mb-2 text-sm font-semibold">{page.header.operationCode} · {page.sheetName}</h3>
+                <FinalMaterials sheetName={page.sheetName} rows={group.rows} />
+                <h4 className="mb-1 text-xs font-medium">草稿写入记录</h4>
+                <ChangeList cells={draftCells(group.writes)} assetUrl={assetUrl} />
+              </section>;
+            })}
+          </div>}
+      {error && <p className={alertClass} role="alert">{error}</p>}
+      <Field>
+        <FieldLabel htmlFor={id}>确认人姓名</FieldLabel>
+        <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required disabled={busy} />
+      </Field>
+      <DialogFooter>
+        <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
+        <Button type="submit" disabled={!name.trim() || !complete || disabled || busy}>{busy ? "正在生成…" : "确认并生成 SOP"}</Button>
+      </DialogFooter>
+    </form>
   );
 }

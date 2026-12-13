@@ -26,7 +26,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-function fixture(start: number | null = 2) {
+function fixture(start: number | null = 2, batch = false) {
   window.history.replaceState(null, "", `/?project=demo#/review${start === null ? "" : `/${start}`}`);
   localStorage.setItem("sop-studio.canvas-open", "1");
   let complete!: () => void;
@@ -40,7 +40,20 @@ function fixture(start: number | null = 2) {
     const { pathname } = new URL(url, window.location.origin);
     if (pathname === "/api/projects") return Response.json([p]);
     if (pathname === "/api/projects/demo") return Response.json(p);
-    if (pathname === "/api/projects/demo/pages") return Response.json([workInstruction]);
+    if (pathname === "/api/projects/demo/pages") return Response.json(batch
+      ? [workInstruction, { ...workInstruction, id: "sheet-b", sheetName: "合成续页" }] : [workInstruction]);
+    if (batch && url === `/api/projects/demo/revisions/2/drafts?sha256=${revision(2).file.sha256}`) {
+      const writes = [
+        { pageId: "sheet-a", target: { kind: "header", field: "esd" }, before: "", after: "是" },
+        { pageId: "sheet-b", target: { kind: "operation", operationId: "op" }, before: "其他", after: "装配" },
+      ].map((write) => ({ ...write, projectId: "demo", state: { kind: "draft" }, turnId: "c-t1", sources: [], rationale: "合成依据" }));
+      const rows: Page["materials"] = [{
+        seq: 1, partNo: "MAT-42", name: "合成胶带", role: { kind: "consumable" }, occurrences: [], sources: [],
+        qtyPage: { kind: "measured", value: 2.5, unit: "m" }, qtyProduct: { kind: "measured", value: 7.5, unit: "m" },
+      }];
+      return Response.json({ writes, materials: [{ pageId: "sheet-b", rows: [] }, { pageId: "sheet-a", rows }] });
+    }
+    if (batch && init?.method === "POST" && pathname === "/api/projects/demo/revisions/2/drafts/confirm") return result;
     if (pathname === "/api/projects/demo/review") {
       const state: ReviewState = {
         history: {
@@ -51,6 +64,15 @@ function fixture(start: number | null = 2) {
           ? [{ revision: 1, gate: "ready", unchecked: [] }, { revision: 2, gate: "ready", unchecked: [] }, { revision: 3, gate: "draft", unchecked: [] }]
           : [{ revision: 1, gate: "ready", unchecked: [] }, { revision: 2, gate: "ready", unchecked: [] }],
       };
+      if (batch) {
+        state.workbookFreshness = [{ revision: 2, state: "current" }];
+        state.gates = [{ revision: 2, gate: "draft", unchecked: [] }];
+        state.history.audits = [{ revision: 2, verdict: "draft", findings: ["sheet-a", "sheet-b"].map((pageId) => ({
+          id: `agent-draft:${pageId}`, pageId, severity: "blocking", target: { kind: "text", section: "steps" },
+          message: "有草稿未确认", sources: [],
+        })) }];
+        if (archived) state.gates.push({ revision: 3, gate: "needsConfirmation", unchecked: [] });
+      }
       return Response.json(state);
     }
     if (pathname.endsWith("/comments") || pathname.endsWith("/conversations")) return Response.json([]);
@@ -65,6 +87,46 @@ function fixture(start: number | null = 2) {
   render(<App />);
   return { complete, fail, archiveThird: () => { archived = true; announceWrites([]); }, writes: () => fetch.mock.calls.filter(([, options]) => options?.method === "POST") };
 }
+
+it("整本确认先核对本版草稿，只提交一次版本与摘要，跳转新修订但不代签或确认改动", async () => {
+  const { writes, complete } = fixture(2, true);
+  const workbook = await screen.findByRole("region", { name: "当前修订 R2" });
+  fireEvent.click(within(workbook).getByRole("button", { name: "核对 R2 草稿" }));
+  const dialog = screen.getByRole("dialog");
+  expect(await within(dialog).findByText("表头 · ESD")).toBeVisible();
+  expect(dialog).toHaveTextContent("合成装配");
+  expect(dialog).toHaveTextContent("合成续页");
+  expect(dialog).toHaveTextContent(p.name);
+  expect(within(dialog).getByText("是")).toBeVisible();
+  expect(within(dialog).getByText("装配")).toBeVisible();
+  // 这两页只有表头和类别写入，不能从逐格记录推断完整用料，空表也需明确。
+  const materials = within(dialog).getByRole("table", { name: "合成装配 · 确认后物料表" });
+  expect(materials).toHaveTextContent("MAT-42");
+  expect(materials).toHaveTextContent("合成胶带");
+  expect(materials).toHaveTextContent("耗材");
+  expect(within(materials).getByRole("cell", { name: "2.5 m" })).toBeVisible();
+  expect(within(materials).getByRole("cell", { name: "7.5 m" })).toBeVisible();
+  expect(within(dialog).getByText("确认后物料表 · 0 行")).toBeVisible();
+  expect(dialog).toHaveTextContent(revision(2).file.sha256);
+  const submit = within(dialog).getByRole("button", { name: "确认并生成 SOP" });
+  expect(submit).toBeDisabled();
+  fireEvent.change(within(dialog).getByLabelText("确认人姓名"), { target: { value: " 合成工程师 " } });
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0]?.[0]).toBe("/api/projects/demo/revisions/2/drafts/confirm");
+  expect(JSON.parse(String(writes()[0]?.[1]?.body))).toEqual({ by: "合成工程师", sha256: revision(2).file.sha256 });
+  await act(async () => { complete(); });
+  await screen.findByRole("region", { name: "当前修订 R3" });
+  expect(window.location.hash).toBe("#/review/3");
+  expect(screen.getByRole("button", { name: "确认改动" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^签署/ })).toBeDisabled();
+  await showRevision(2, false);
+  expect(screen.queryByRole("button", { name: "核对 R2 草稿" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/demo/revisions/2/file");
+  expect(writes()).toHaveLength(1);
+});
 
 async function showRevision(number: number, current: boolean) {
   await act(async () => { window.location.hash = `#/review/${number}`; });
