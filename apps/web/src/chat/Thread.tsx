@@ -62,6 +62,7 @@ export type ThreadContext = {
   stopping: boolean;
   onStop: () => void;
   restoreRequest: (message: UserMessage) => void;
+  onReviseDraft?: (revision: number) => void;
   editPlan: () => void;
   onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding) => void;
   onNavigateReference?: (request: SentReferenceVisit) => void;
@@ -94,6 +95,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
   const live = ctx.feedAvailable && ctx.state.running?.id === turn.id && !ctx.state.stalled;
   const groups = turnGroups(turn);
   const handoff = current ? handoffWorkbook(turn, ctx) : undefined;
+  const revision = handoff?.artifact.kind === "workbook" ? handoff.artifact.workbook.revision : undefined;
   const recoverTool = turn.outcome?.kind === "completed" && ctx.canRecover && turn.message.text.trim() && turn.parts.some((block) =>
     block.kind === "tools" && block.calls.some((call) => !call.outcome || call.outcome.kind !== "ok" ||
       renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.needsReview));
@@ -149,6 +151,12 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1.5 px-0 text-xs font-normal tabular-nums wrap-anywhere">
                   <CopyReply text={replyText(turn)} />
                   <span>{turnFooter(turn)}</span>
+                  {revision && ctx.onReviseDraft && (
+                    <Button type="button" size="xs" variant="ghost" className="ml-auto text-primary"
+                      onClick={() => ctx.onReviseDraft?.(revision)}>
+                      <PenLine data-icon="inline-start" />{`对照 R${revision} 继续修改`}
+                    </Button>
+                  )}
                 </MessageFooter>}
               </MessageContent>
             </Message>
@@ -220,7 +228,7 @@ function useNow(ticking: boolean) {
   return now;
 }
 
-/** 执行记录收起时的一行：工具次数、用时，只把失败和未获准单独标出来。 */
+/** 折叠后保留最后一个公开工具标题；不从调用参数或输出推断工作结果。 */
 function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: ToolPhase; ctx: ThreadContext; live: boolean }) {
   const now = useNow(live);
   const calls = blocks.flatMap((block) => block.kind === "tools" ? block.calls : []);
@@ -238,10 +246,11 @@ function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: T
     if (state === "failed" || renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.kind === "failed") failed += 1;
     else if (state === "blocked") blocked += 1;
   }
-  const current = live ? calls.findLast((call) => !call.outcome)?.title : undefined;
+  const current = live ? calls.findLast((call) => !call.outcome)?.title : calls.at(-1)?.title;
   return (
     <>
-      {current && <span className="min-w-0 max-w-full flex-1 truncate text-foreground" title={current}>{current}</span>}
+      {current && <span className={cn("min-w-0 max-w-full flex-1 truncate text-foreground", !live && "group-open/process:hidden")}
+        title={current}>{current}</span>}
       {calls.length > 0 && <span className="shrink-0 tabular-nums group-open/process:hidden">工具 {calls.length} 次</span>}
       {/* summary 是可聚焦控件，每秒改名会让读屏反复朗读；运行状态由标题栏的状态播报。 */}
       {elapsed !== undefined && <span aria-hidden={live || undefined} className="shrink-0 tabular-nums">{formatDuration(elapsed)}</span>}

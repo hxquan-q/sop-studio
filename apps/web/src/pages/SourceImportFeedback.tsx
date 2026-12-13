@@ -13,7 +13,7 @@ import type { FolderView } from "../shell/useFolder";
 import { ImportObservation } from "./ImportObservation";
 
 
-export function FolderStatus({ folder }: { folder: FolderView }) {
+export function FolderStatus({ folder }: { folder: Pick<FolderView, "state" | "error"> }) {
   const { state, error } = folder;
   if (error && state?.import.kind !== "running") return <WorkbenchStatus tone="warning">状态未核验</WorkbenchStatus>;
   if (!state) return;

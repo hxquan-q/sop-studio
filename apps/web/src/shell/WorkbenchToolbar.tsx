@@ -115,8 +115,11 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <div className="flex min-w-0 shrink-0 items-center gap-1.5">
           <Layers aria-hidden="true" className="size-4 shrink-0 text-primary" />
-          <span className={project ? "hidden whitespace-nowrap text-sm font-semibold sm:inline" : "truncate text-sm font-semibold"}>SOP Studio</span>
+          <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-sm font-semibold sm:inline" : "truncate text-sm font-semibold"}>SOP Studio</span>
         </div>
+        {!project && onOpenFolder && <Button size="sm" variant="outline" onClick={onOpenFolder} aria-label="打开项目文件夹">
+          <FolderOpen data-icon="inline-start" />打开文件夹
+        </Button>}
         {project && <>
           <Separator orientation="vertical" className="h-4!" />
           {switcher}

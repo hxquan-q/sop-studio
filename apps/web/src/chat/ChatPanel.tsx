@@ -312,6 +312,11 @@ export function ChatPanel({
     canRecover,
     stopping,
     onStop,
+    onReviseDraft: canRecover && mode === "dispatch" && !selectionUnavailable && !draft && !questionIds.length
+      ? (revision) => {
+          if (!stillActive()) return;
+          if (!restore.current?.(`请对照已归档的 R${revision} 继续修改当前 SOP 草稿：`)) input.current?.focus();
+        } : undefined,
     restoreRequest: (message) => {
       if (!canRecover || !message.text.trim()) return;
       const ready = restore.current?.(message.text);

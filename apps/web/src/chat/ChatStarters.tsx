@@ -5,6 +5,7 @@ import type { Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
 import type { Reference } from "../model/Reference";
+import { FolderRecognition } from "../shell/FolderRecognition";
 import type { Workspace } from "./labels";
 
 type Starter = { label: string; route: Route } | { label: string; prompt: string };
@@ -104,6 +105,7 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
           </p>
         </div>
       </EmptyHeader>
+      {workspace && folder && workspace.projectId === folder.projectId && <FolderRecognition project={workspace.project} state={folder} />}
       {(steps.length > 0 || canEdit || onPickWorkbook) && (
         <EmptyContent className="max-w-none items-stretch gap-2 border-t pt-3 text-left text-wrap">
           <div className="flex min-w-0 flex-wrap gap-2">

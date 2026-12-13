@@ -6,8 +6,10 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { WorkbenchState } from "@/components/workbench";
+import { CadPanelImage, type PreviewCad } from "./CadPanelImage";
 
-export function ArtifactPreview({ title, location, fileUrl, draft, locate }: {
+export function ArtifactPreview({ title, location, fileUrl, draft, locate, cad }: {
+  cad?: PreviewCad;
   title: string; location: string; fileUrl: string; draft: boolean; locate: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -48,8 +50,7 @@ export function ArtifactPreview({ title, location, fileUrl, draft, locate }: {
               setState("loading");
               setAttempt((value) => value + 1);
             }}><RotateCcw data-icon="inline-start" />重新读取预览</Button>} />}
-          {state !== "failed" && <img key={uri} src={uri} alt={`${title}，${location}`} hidden={state !== "ready"}
-            className="max-h-[min(58svh,34rem)] max-w-full object-contain"
+          {state !== "failed" && <CadPanelImage key={uri} src={uri} alt={`${title}，${location}`} cad={cad}
             onLoad={() => setState("ready")} onError={() => setState("failed")} />}
         </div>
         <DialogFooter>
