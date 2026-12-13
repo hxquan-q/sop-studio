@@ -8,6 +8,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
+import { rememberConversation } from "./chat/drafts";
 import { onWrites } from "./lib/chat";
 import { navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
@@ -465,10 +466,13 @@ function Live() {
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
   const opened = useCallback((id: string, origin?: "folder") => {
+    // 为新文件夹挂载工作台时不要恢复旧项目的会话，历史和未发草稿仍归原会话。
+    const listedProject = listed?.some((project) => project.id === id);
+    if (origin === "folder" && !listedProject) rememberConversation(undefined);
     setEntry(origin === "folder" && id !== active ? { id, waitForDialog: true } : undefined);
     selectProject(id);
     setOpening(false);
-    if (listed?.some((project) => project.id === id)) refresh();
+    if (listedProject) refresh();
     else retry();
   }, [active, selectProject, listed, refresh, retry]);
 

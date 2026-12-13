@@ -94,6 +94,58 @@ it("窄屏下切到画布再切回，输入框里的字还在", async () => {
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("先别发");
 });
 
+it("桌面选取新文件夹后，整本派活归到新项目，不沿用旧会话或抄送路径", async () => {
+  const folder = "D:/项目/新装配";
+  const next = { id: "p2", name: "新装配", folder, model: "", revision: "", route: [], book: [], views: [] };
+  const prior = { id: "old", projectId: "p1", title: "旧项目对话", mode: "dispatch", model: { providerId: "p", model: "m" } };
+  const fresh = { ...prior, id: "fresh", projectId: "p2", title: "" };
+  const pick = vi.fn(async () => folder);
+  vi.stubGlobal("isTauri", true);
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke: pick });
+  vi.stubGlobal("EventSource", class { close() {} });
+  localStorage.setItem("sop-studio.conversation", prior.id);
+  let opened = false;
+  const fetch = oneProject({}, {
+    "/api/projects": () => Response.json([{ id: "p1", name: "样品" }, ...(opened ? [next] : [])]),
+    "/api/folders/open": () => { opened = true; return Response.json(next); },
+    "/api/projects/p2": () => Response.json(next),
+    "/api/projects/p2/pages": () => Response.json([]),
+    "/api/projects/p2/comments": () => Response.json([]),
+    "/api/projects/p2/review": () => Response.json({ history: { revisions: [], audits: [], diffs: [], signatures: [], confirmations: [] }, gates: [] }),
+    "/api/render?projectId=p2": () => Response.json({ available: false }),
+    "/api/projects/p2/folder": () => Response.json({ projectId: "p2", folder, files: [], missing: false, truncated: false,
+      outputDir: "输出", import: { kind: "running", jobId: "j1", stage: "读取 STEP" } }),
+    "/api/conversations": (init) => Response.json(init?.method === "POST" ? fresh : [prior]),
+    "/api/conversations/old": () => Response.json({ conversation: prior, tasks: [], turns: [] }),
+    "/api/conversations/fresh": () => Response.json({ conversation: fresh, tasks: [], turns: [] }),
+    "/api/conversations/fresh/messages": () => Response.json({ id: "turn" }),
+  });
+  const writes = () => fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  render(<App />);
+  await screen.findByRole("heading", { name: prior.title });
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "原对话草稿" } });
+  fireEvent.keyDown(screen.getByRole("button", { name: "切换项目" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "打开文件夹" }));
+  fireEvent.click(await screen.findByRole("button", { name: "浏览" }));
+  expect(await screen.findByDisplayValue(folder)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
+  await screen.findByText("读取 STEP");
+  const start = await screen.findByRole("button", { name: "编制整本 SOP 草稿" });
+  expect(screen.getByLabelText("消息")).toHaveValue("");
+  fireEvent.click(start);
+  expect(pick).toHaveBeenCalledOnce();
+  expect(writes()).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(writes()).toHaveLength(3));
+  expect(writes().map(([url, init]) => [url, JSON.parse(init!.body as string)])).toMatchObject([
+    ["/api/folders/open", { path: folder }],
+    ["/api/conversations", { projectId: next.id, mode: "dispatch" }],
+    ["/api/conversations/fresh/messages", { message: { text: expect.stringContaining("整本 SOP") }, mode: "dispatch" }],
+  ]);
+  expect(writes()[2]![1]!.body).not.toContain(folder);
+  expect(sessionStorage.getItem("sop-studio.draft:old")).toContain("原对话草稿");
+});
+
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
   const fetch = oneProject({}, { "/api/folders/open": () => Response.json({ id: "p1" }) });
   render(<App />);

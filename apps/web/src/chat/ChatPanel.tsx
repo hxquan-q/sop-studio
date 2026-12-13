@@ -22,7 +22,7 @@ import { discardAttachmentDraft } from "./attachmentDraft";
 import { ChatProjectContext } from "./ChatProjectContext";
 import { ChatStarters, starterPrompts } from "./ChatStarters";
 import { Composer } from "./Composer";
-import { adoptDraft, readDraft, saveDraft } from "./drafts";
+import { adoptDraft, readDraft, rememberConversation, saveDraft, selectedConversationId } from "./drafts";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import { Ledger } from "./Ledger";
@@ -35,8 +35,6 @@ import type { SentReferenceVisit } from "./SentReferences";
 import type { WorkbookLanding } from "./ArtifactCard";
 import { useConversation } from "./useConversation";
 import { configuredModelSpec, defaultModel, usableModels, type SettingsState } from "./useChatSettings";
-
-const CONVERSATION_KEY = "sop-studio.conversation";
 
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
@@ -60,7 +58,7 @@ export function ChatPanel({
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const latestSettings = useRef(ready);
   latestSettings.current = ready;
-  const [cid, setCid] = useState<string | undefined>(() => localStorage.getItem(CONVERSATION_KEY) ?? undefined);
+  const [cid, setCid] = useState(selectedConversationId);
   // 请求回执以实时选择为准，不能用请求发出那一刻的会话。
   const activeCid = useRef(cid);
   const selectCid = useCallback((id: string | undefined) => {
@@ -92,10 +90,7 @@ export function ChatPanel({
   const [session, setSession] = useState(0);
   const sessionRef = useRef(0);
 
-  useEffect(() => {
-    if (cid) localStorage.setItem(CONVERSATION_KEY, cid);
-    else localStorage.removeItem(CONVERSATION_KEY);
-  }, [cid]);
+  useEffect(() => rememberConversation(cid), [cid]);
 
   useEffect(() => saveDraft(cid, { text: draft }), [cid, draft]);
 
