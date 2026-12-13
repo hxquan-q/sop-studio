@@ -403,21 +403,28 @@ impl Renderer {
         }
 
         let mut assigned = neutral_focus.clone();
-        let mut focus_groups = Vec::new();
+        let mut focus_groups: Vec<(&str, Vec<String>)> = Vec::new();
         for part in focus {
             let ids: Vec<String> = part
                 .visible_definitions(&paths.hidden)
                 .filter(|body| assigned.insert(body.id))
                 .map(|body| body.id.to_string())
                 .collect();
-            if !ids.is_empty() {
-                focus_groups.push(ids);
+            if ids.is_empty() {
+                continue;
+            }
+            // 同类件沿用同一配色，命令只传组件 ID，不用名称定位。
+            let key = display_name(&part.name);
+            if let Some((_, group)) = focus_groups.iter_mut().find(|(name, _)| *name == key) {
+                group.extend(ids);
+            } else {
+                focus_groups.push((key, ids));
             }
         }
         let is_detail = request.purpose == ViewPurpose::Foolproof
             || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
         let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
-        for (idx, components) in focus_groups.into_iter().enumerate() {
+        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
             changes.colored.extend(components.iter().cloned());
             let color = if white || pure_white_detail {
                 WHITE_MODEL
@@ -1701,6 +1708,7 @@ mod tests {
         #[derive(Default)]
         pub struct World {
             pub calls: Vec<String>,
+            pub colors: Vec<Value>,
             pub offsets: HashMap<Vec<u64>, Vec3>,
             pub moves: Vec<Vec3>,
             pub locked: bool,
@@ -1852,7 +1860,17 @@ mod tests {
                             .filter(|(moved, _)| path.starts_with(moved))
                             .fold([0.0; 3], |sum, (_, offset)| add(sum, *offset));
                         let bounds = base(&path).shifted(offset);
-                        json!({ "name": "件:1", "bodies": [{ "component": params["occurrence"], "path": path, "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                        let name = match path.as_slice() {
+                            [1, id] if *id >= SPREAD_FROM => format!("件:{id}"),
+                            _ => "件:1".to_owned(),
+                        };
+                        json!({ "name": name, "bodies": [{ "component": params["occurrence"], "path": path, "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                    }
+                    "appearance.assign" => {
+                        if !params["color"].is_null() {
+                            world.colors.push(params);
+                        }
+                        json!({})
                     }
                     "edit.checkpoint" => {
                         world.saved = Some((world.offsets.clone(), world.locked));
@@ -2081,7 +2099,14 @@ mod tests {
             let world = World::locked();
             let mut renderer = Fake::new(&world, png(true)?, nearest_spread).renderer(dir.path());
             let view = renderer.render(&many)?;
-            let picks = see(&world).picks.clone();
+            let state = see(&world);
+            let picks = &state.picks;
+            assert_eq!(state.colors.len(), 1, "同类零件应保持一组白模色");
+            assert_eq!(state.colors[0]["color"], WHITE_MODEL);
+            assert_eq!(
+                state.colors[0]["components"].as_array().map(Vec::len),
+                Some(many.focus.len())
+            );
             assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
             assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
             assert_eq!(view.view.anchors.len(), 44);
