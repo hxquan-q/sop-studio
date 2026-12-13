@@ -1,10 +1,12 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import { MessageScrollerProvider } from "@/components/ui/message-scroller";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ChatEvent } from "../model/ChatEvent";
 import { replay } from "./replay";
 import { Thread, type ThreadContext } from "./Thread";
+
+afterEach(cleanup);
 
 const agent = { kind: "agent", model: { providerId: "p", model: "m" } } as const;
 const at = "2026-01-01T00:00:00Z";
