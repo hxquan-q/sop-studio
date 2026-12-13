@@ -7,8 +7,10 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import type { Route } from "../lib/route";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
+import { ProjectRail } from "./ProjectRail";
 import { ProjectSearch } from "./ProjectSearch";
 import type { CompactPane } from "./workbenchLayout";
 
@@ -36,10 +38,10 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild ref={infoTrigger}>
-        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5">
+        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5 lg:h-9 lg:justify-start lg:border-border lg:bg-background">
           <FolderKanban data-icon="inline-start" className="text-muted-foreground" />
           <span className="min-w-0 truncate">{project.name}</span>
-          {version && <span className="hidden max-w-48 truncate font-mono text-xs text-muted-foreground lg:inline">{version}</span>}
+          {version && <span className="ml-auto hidden max-w-[35%] truncate font-mono text-xs text-muted-foreground lg:inline">{version}</span>}
           <ChevronsUpDown data-icon="inline-end" className="text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
@@ -80,7 +82,11 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
 }
 
 export function WorkbenchToolbar({ project, projects, revisions, pane, compact, setPane, settingsActive, onSettings, onOperation, onRevision,
-  onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, badge }: {
+  onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, badge, visible, operationId, onRoute, onWorkbook }: {
+  visible?: Route;
+  operationId?: string;
+  onRoute: (route: Route) => void;
+  onWorkbook: () => void;
   project?: Project;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
@@ -97,6 +103,13 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
   onEditProject?: (invoker: HTMLButtonElement) => void;
   badge?: ReactNode;
 }) {
+  const search = <ProjectSearch project={project} revisions={revisions} onOperation={onOperation} onRevision={onRevision} />;
+  const switcher = project && <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject} onMount={onProjectSwitcherMount}
+    onOpenFolder={onOpenFolder} onEditProject={onEditProject} />;
+  if (!compact) return <ProjectRail project={project} revisions={revisions} badge={badge} switcher={switcher} search={search}
+    visible={visible} operationId={operationId} onRoute={onRoute} onWorkbook={onWorkbook} onAgent={() => setPane("agent")}
+    onSettings={onSettings} onOpenFolder={onOpenFolder} />;
+
   return (
     <header className="flex h-12 min-w-0 shrink-0 items-center gap-1.5 border-b bg-background px-2 sm:gap-3 sm:px-3">
       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -106,13 +119,12 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
         </div>
         {project && <>
           <Separator orientation="vertical" className="h-4!" />
-          <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject} onMount={onProjectSwitcherMount}
-            onOpenFolder={onOpenFolder} onEditProject={onEditProject} />
+          {switcher}
         </>}
         {badge}
       </div>
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-        <ProjectSearch project={project} revisions={revisions} onOperation={onOperation} onRevision={onRevision} />
+        {search}
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon-sm" aria-label="模型与设置" aria-pressed={settingsActive} onClick={onSettings}
@@ -120,18 +132,16 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
           </TooltipTrigger>
           <TooltipContent>模型与设置</TooltipContent>
         </Tooltip>
-        {compact && (
-          <ToggleGroup type="single" variant="outline" size="sm" spacing={0}
-            value={pane} onValueChange={(value) => { if (value) setPane(value as CompactPane); }} aria-label="工作区布局">
-            {PANE_CHOICES.map(({ id, name, label, icon: Icon }) => (
-              <ToggleGroupItem key={id} value={id} aria-label={label} aria-controls={id === "agent" ? "agent-pane" : "workbench-canvas"}
-                className="data-[state=on]:bg-primary-soft data-[state=on]:text-primary">
-                <Icon aria-hidden="true" />
-                <span className="max-[380px]:sr-only">{name}</span>
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-        )}
+        <ToggleGroup type="single" variant="outline" size="sm" spacing={0}
+          value={pane} onValueChange={(value) => { if (value) setPane(value as CompactPane); }} aria-label="工作区布局">
+          {PANE_CHOICES.map(({ id, name, label, icon: Icon }) => (
+            <ToggleGroupItem key={id} value={id} aria-label={label} aria-controls={id === "agent" ? "agent-pane" : "workbench-canvas"}
+              className="data-[state=on]:bg-primary-soft data-[state=on]:text-primary">
+              <Icon aria-hidden="true" />
+              <span className="max-[380px]:sr-only">{name}</span>
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
       </div>
     </header>
   );

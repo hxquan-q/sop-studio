@@ -1,11 +1,14 @@
+import { PanelRightClose } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useGroupRef, type Layout, type LayoutChangedMeta } from "react-resizable-panels";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { ChatPanel } from "../chat/ChatPanel";
 import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
-import { useChatSettings } from "../chat/useChatSettings";
+import { defaultModel, useChatSettings } from "../chat/useChatSettings";
 import { navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
@@ -37,8 +40,8 @@ export type WorkbenchProject = {
   onOpenProject: (projectId: string) => void;
 };
 
-/** 地址没有指明页面时是默认落点，窄屏可沿用上次只看 Agent 的选择；深链总是先显示画布。 */
-function initialPane(): CompactPane {
+/** 明确的工作簿、工序和设置深链优先于上次的布局。 */
+function initialPane(): CompactPane | undefined {
   return window.location.hash.replace(/^#\/?/, "") === "" ? preferredPane(localStorage) : "canvas";
 }
 
@@ -51,8 +54,12 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const { route, visit } = useCanvasNav();
   const settings = useChatSettings();
   const compact = useIsNarrow(1024);
-  const [compactPane, setCompactPane] = useState(initialPane);
-  const mode = compact ? compactPane : "split";
+  const [requestedPane, setRequestedPane] = useState(initialPane);
+  const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
+  const startInChat = activeProject || (chat.projects?.length === 0 && !selectedProjectId());
+  const agentFirst = startInChat && settings.status === "ready" && defaultModel(settings.settings) && chat.folder?.import.kind !== "running";
+  const pane = requestedPane ?? (agentFirst ? "agent" : "canvas");
+  const mode = compact || pane === "agent" ? pane : "split";
   const showAgent = mode !== "canvas";
   const showCanvas = mode !== "agent";
   const group = useGroupRef();
@@ -60,23 +67,26 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const initialLayout = useRef(paneLayout(mode, split.current));
   const chatOrigin = useRef<HTMLAnchorElement | null>(null);
   const pendingEntry = useRef<string | null>(null);
-  const pendingReturn = useRef<HTMLAnchorElement | null>(null);
-  const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
+  const pendingReturn = useRef<HTMLElement | null>(null);
+  const agentPane = useRef<HTMLDivElement>(null);
   const ws = chat.workspace;
-  const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
+  // 空地址也会解析成工作簿；只看对话时，未打开的默认工序不应成为消息焦点。
+  const shown = ws && route.page === "operation" && (showCanvas || route.operationId)
+    ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
   const { canvas, requestReference, requestWorkbook, returnToReference } = useCanvasReference(route, ws?.projectId, showCanvas);
 
-  const revealWorkspace = useCallback(() => setCompactPane("canvas"), []);
+  const revealWorkspace = useCallback(() => setRequestedPane("canvas"), []);
 
   const href = routeHref(route);
-  const previousHref = useRef(href);
+  const previousHash = useRef(window.location.hash);
   useEffect(() => {
-    if (href !== previousHref.current) revealWorkspace();
-    previousHref.current = href;
-  }, [href, revealWorkspace]);
+    const hash = window.location.hash;
+    if (hash !== previousHash.current) setRequestedPane(initialPane());
+    previousHash.current = hash;
+  }, [route]);
 
   useLayoutEffect(() => {
     group.current?.setLayout(paneLayout(mode, split.current));
@@ -136,16 +146,16 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     if (next === "agent") {
       landing?.finish();
       pendingEntry.current = null;
-      pendingReturn.current = !returnToReference() && canvas.current?.contains(document.activeElement) ? chatOrigin.current : null;
+      pendingReturn.current = !returnToReference() && canvas.current?.contains(document.activeElement) ? chatOrigin.current ?? agentPane.current : null;
       chatOrigin.current = null;
     }
-    setCompactPane(next);
+    setRequestedPane(next);
     savePane(localStorage, next);
   }
 
   function layoutChanged(layout: Layout, { isUserInteraction, requestedLayout }: LayoutChangedMeta) {
     if (!isUserInteraction || mode !== "split") return;
-    // 宽屏两栏常驻：拖到折叠时弹回上次的宽度。
+    // 折叠走显式按钮，拖动只调整宽度。
     if (!layout.agent || !layout.canvas) {
       group.current?.setLayout(paneLayout("split", split.current));
       return;
@@ -183,15 +193,16 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     if (activeProject) result.set(activeProject.id, activeProject.name);
     return result;
   }, [activeProject, chat.projects]);
-  const settingsActive = route.page === "settings";
+  const settingsActive = showCanvas && route.page === "settings";
   // 资料页和空项目的入口页都以项目名为标题。
   const describedBy = project && (route.page === "project" || (route.page === "operation" && !route.operationId && !project.route.length))
     ? "project-overview-title" : undefined;
 
   return (
-    <div className="flex h-svh min-h-0 flex-col overflow-hidden bg-background">
+    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background lg:flex-row">
       <WorkbenchToolbar project={activeProject} projects={chat.projects} revisions={chat.revisions} badge={badge}
-        pane={compactPane} compact={compact} setPane={choosePane}
+        pane={pane} compact={compact} setPane={choosePane} visible={showCanvas ? route : undefined}
+        operationId={shown} onRoute={openRoute} onWorkbook={() => openArea("workbook")}
         settingsActive={settingsActive} onSettings={() => settingsActive ? openArea("workbook") : openRoute({ page: "settings" })}
         onOperation={(operationId) => openRoute({ page: "operation", operationId })}
         onRevision={(revision) => openRoute({ page: "review", revision })}
@@ -202,8 +213,8 @@ export function WorkbenchShell({ project, chat, badge, children }: {
       <div className="min-h-0 min-w-0 flex-1">
         <ResizablePanelGroup orientation="horizontal" groupRef={group} defaultLayout={initialLayout.current}
           onLayoutChanged={layoutChanged}>
-          <ResizablePanel id="agent" minSize={284} collapsible collapsedSize={0}>
-            <div className="h-full min-w-0" id="agent-pane" hidden={!showAgent}>
+          <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
+            <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showAgent}>
               <ChatPanel ws={ws} folder={chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                 currentPage={currentPage} onOpenChangePage={openChangePage}
                 settings={settings} projectNames={names} visible={showAgent} settingsActive={settingsActive}
@@ -217,10 +228,17 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           </ResizablePanel>
           <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
             className={mode === "split" ? "hover:bg-primary/60 active:bg-primary" : "hidden"} />
-          <ResizablePanel id="canvas" minSize={460} collapsible collapsedSize={0}>
+          <ResizablePanel id="canvas" minSize={420} collapsible collapsedSize={0}>
             <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
               <CanvasFrame route={route} settingsLabel={activeProject ? "项目设置" : "设置"} onView={openArea}
                 describedBy={describedBy}
+                accessory={!compact && <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button type="button" size="icon-sm" variant="ghost" aria-label="收起画布" aria-controls="workbench-canvas"
+                      onClick={() => choosePane("agent")}><PanelRightClose /></Button>
+                  </TooltipTrigger>
+                  <TooltipContent>收起画布</TooltipContent>
+                </Tooltip>}
                 nav={canvasArea(route) === "settings" && <SettingsNav route={route} project={activeProject} folder={chat.folder}
                   folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />}>
                 {route.page === "settings" ? <SettingsPage />

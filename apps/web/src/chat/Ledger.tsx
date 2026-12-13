@@ -37,8 +37,8 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
   const stuck = tasks.filter((t) => t.state.kind === "blocked").length;
   const asking = tasks.filter((t) => t.state.kind === "awaitingAnswer").length;
   return (
-    <Collapsible className="group/ledger rounded-xl border bg-card">
-      <CollapsibleTrigger className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50">
+    <Collapsible className="group/ledger rounded-lg bg-canvas">
+      <CollapsibleTrigger className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50">
         <ListChecks className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="font-medium">{`任务 ${done}/${counted.length}`}</span>
         {stuck > 0 && <WorkbenchStatus tone="danger">{`受阻 ${stuck}`}</WorkbenchStatus>}
@@ -47,7 +47,7 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
         <ChevronDown className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/ledger:rotate-180" aria-hidden="true" />
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <ol className="flex max-h-64 flex-col gap-0.5 overflow-y-auto border-t px-1.5 py-1.5">
+        <ol className="flex max-h-[min(14rem,25dvh)] flex-col gap-0.5 overflow-y-auto border-t px-1.5 py-1.5">
           {tasks.map((task) => {
             const { icon: C, label, tone } = STATES[task.state.kind];
             const live = LIVE.has(task.state.kind);

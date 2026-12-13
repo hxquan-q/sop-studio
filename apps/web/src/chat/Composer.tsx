@@ -38,7 +38,7 @@ const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
 ];
 
 const PLACEHOLDERS: Record<ChatMode, string> = {
-  dispatch: "派活，@ 引用工序、零件或页面",
+  dispatch: "描述编制要求，@ 引用工序、零件或页面",
   plan: "说要做什么，先出计划给你确认",
   ask: "问点什么，@ 引用工序、零件或页面",
 };
@@ -410,14 +410,16 @@ export function Composer({
       : running ? { label: "本轮进行中", tone: "info" } : undefined;
 
   return (
-    <div data-slot="composer" className="relative flex flex-col gap-2" {...dragHandlers}>
-      {ledger}
-      {alert}
+    <div data-slot="composer" className="relative flex min-w-0 flex-col gap-1.5" {...dragHandlers}>
+      <div className="flex max-h-[32dvh] min-w-0 flex-col gap-1.5 overflow-y-auto overscroll-contain empty:hidden [&>*]:shrink-0">
+        {ledger}
+        {alert}
+      </div>
       {deliveryNotice && <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/35 px-2.5 py-1.5">
         <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
         <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
       </div>}
-      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg bg-background">
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg border-input bg-card focus-within:border-primary/65">
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
@@ -428,7 +430,7 @@ export function Composer({
               return label !== undefined && words.every((word) => label.includes(word));
             });
           }}>
-          <MentionInput asChild className="max-h-60 min-h-11 rounded-none border-0 bg-transparent px-3 pt-3 pb-2 focus-visible:ring-0">
+          <MentionInput asChild className="max-h-[min(12rem,22dvh)] min-h-11 rounded-none border-0 bg-transparent px-3 pt-2.5 pb-2 text-sm/6 @min-[32rem]/agent:min-h-14 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
               aria-labelledby={undefined} aria-describedby={fileBlocker} onKeyDown={onKeyDown}
               onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
@@ -444,7 +446,7 @@ export function Composer({
           </MentionContent>
         </Mention>
         {header && (
-          <InputGroupAddon align="block-start" className="min-w-0 flex-col items-start gap-2">
+          <InputGroupAddon align="block-start" className="max-h-[min(12rem,24dvh)] min-w-0 flex-col items-start gap-2 overflow-y-auto overscroll-contain [&>*]:shrink-0">
             <DraftReferences focus={focusOn && focusLabel(ws, focusOn)} references={references}
               removeFocus={() => { setDismissed(focusKey); inputRef.current?.focus(); }}
               remove={(value) => { setMentions(mentions.filter((item) => item !== value)); inputRef.current?.focus(); }} />
@@ -458,11 +460,11 @@ export function Composer({
               }} remove={(id) => { remove(id); inputRef.current?.focus({ preventScroll: true }); }} />
           </InputGroupAddon>
         )}
-        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-2 gap-y-1.5 px-2 pt-1 pb-2">
-          <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-1">
+        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-1 gap-y-1 rounded-b-lg border-t border-border/70 bg-canvas/60 px-1.5 py-1.5 @min-[28rem]/agent:px-2.5">
+          <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-0.5 @min-[28rem]/agent:gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
-                <InputGroupButton size="icon-xs" aria-label="添加文件" disabled={workbookLocked}
+                <InputGroupButton size="icon-sm" className="rounded-md text-foreground" aria-label="添加文件" disabled={workbookLocked}
                   onClick={() => fileInput.current?.click()}>
                   <Paperclip />
                 </InputGroupButton>
@@ -476,8 +478,8 @@ export function Composer({
             }} />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <InputGroupButton aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
-                  <ModeIcon />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
+                <InputGroupButton className="h-8 gap-1 rounded-md px-1.5 text-xs text-foreground" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
+                  <ModeIcon className="hidden text-primary @min-[22rem]/agent:block" />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
                 </InputGroupButton>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="w-36">
@@ -496,7 +498,7 @@ export function Composer({
               <Tooltip>
                 <TooltipTrigger asChild>
                   <DropdownMenuTrigger asChild>
-                    <InputGroupButton size="icon-xs" aria-label="快捷指令"><SquareSlash /></InputGroupButton>
+                    <InputGroupButton size="icon-sm" aria-label="快捷指令"><SquareSlash /></InputGroupButton>
                   </DropdownMenuTrigger>
                 </TooltipTrigger>
                 <TooltipContent>快捷指令 <Kbd>/</Kbd></TooltipContent>
@@ -519,8 +521,8 @@ export function Composer({
               </DropdownMenuContent>
             </DropdownMenu>}
           </div>
-          <div role="group" aria-label="消息发送动作" className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-            <span id={statusId} role="status" className="min-w-0 empty:hidden">
+          <div role="group" aria-label="消息发送动作" className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+            <span id={statusId} role="status" className={status?.label === "本轮进行中" ? "sr-only" : "min-w-0 empty:hidden"}>
               {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
             </span>
             {running && <>

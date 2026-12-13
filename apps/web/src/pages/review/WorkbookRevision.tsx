@@ -91,6 +91,8 @@ export function WorkbookRevision({
   const archiveSigned = verifiedSignatureCount === signOrder.length;
   const filename = current.file.path.split(/[/\\]/).pop() || current.file.path;
 
+  const digestName = /^[a-f0-9]{64}\.xlsx$/i.test(filename) && filename.toLowerCase() === `${current.file.sha256}.xlsx`.toLowerCase();
+
   useLayoutEffect(() => {
     if (isLatest && focusAfterReturn.current) {
       focusAfterReturn.current = false;
@@ -109,13 +111,13 @@ export function WorkbookRevision({
           </span>
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <code className="text-xs font-semibold">R{current.number}</code>
+              {!digestName && <code className="text-xs font-semibold">R{current.number}</code>}
               <WorkbenchStatus>{isLatest ? "最新修订" : "历史修订 · 只读"}</WorkbenchStatus>
               {archiveSigned && <WorkbenchStatus tone="success">归档已签齐</WorkbenchStatus>}
             </div>
             <h2 ref={titleRef} tabIndex={-1}
               className="rounded-sm text-base leading-6 font-semibold wrap-anywhere focus:ring-2 focus:ring-ring">
-              {filename}
+              {digestName ? `SOP 工作簿 · R${current.number}` : filename}
             </h2>
             {subject && <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{subject}</span>}
           </div>

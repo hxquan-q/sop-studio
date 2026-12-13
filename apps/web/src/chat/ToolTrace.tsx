@@ -51,8 +51,8 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor, questionActio
   const counts = new Map<string, number>();
   for (const { label } of rows) counts.set(label, (counts.get(label) ?? 0) + 1);
   return (
-    <Trace className="gap-0 divide-y border-y bg-card" role="group" aria-label="工具调用">
-      {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+    <Trace className="gap-0 divide-y divide-border/70 rounded-md bg-card" role="group" aria-label="工具调用">
+      {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md px-2 py-1.5 text-xs text-muted-foreground tabular-nums">
         <span className="font-medium text-foreground">工具调用 {calls.length} 次</span>
         {[...counts].map(([label, count]) =>
           <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
@@ -79,14 +79,14 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
   const nextStepId = useId();
   return (
     <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 px-2.5 py-1.5 hover:bg-muted/45 focus-visible:ring-inset"
+      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 rounded-md px-2 py-1.5 hover:bg-muted/60 focus-visible:ring-inset"
         aria-describedby={nextStep ? nextStepId : undefined}>
         <TraceLine className="grid w-full flex-1 grid-cols-[1rem_minmax(0,1fr)] items-start gap-2">
           <TraceIcon className="mt-0.5"><Icon className={cn((render?.kind === "running" || state === "running") && "text-primary motion-safe:animate-spin",
             important && "text-destructive", state === "blocked" && "text-warning")} /></TraceIcon>
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
-              <TraceTitle className="flex-[1_1_9rem] text-xs/5 font-semibold whitespace-normal text-foreground wrap-anywhere">
+              <TraceTitle className="flex-[1_1_7rem] text-xs/5 font-medium whitespace-normal text-foreground wrap-anywhere">
                 {call.title}
               </TraceTitle>
               <TraceDescription className="flex min-w-0 max-w-full">

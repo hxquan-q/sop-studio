@@ -6,6 +6,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
+import { cn } from "@/lib/utils";
 import { projectFileUrl, revisionUrl } from "../lib/api";
 import { projectRouteHref, selectedProjectId, type Route } from "../lib/route";
 import { formatBytes, formatDateTime } from "../lib/labels";
@@ -95,7 +96,7 @@ export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false
   const thumbnailFailed = Boolean(preview && preview === failedSource);
   const status = cardStatus(artifact, Boolean(target), thumbnailFailed);
   const locate = target && action && (
-    <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview || primaryDownload ? "ghost" : "outline"}
+    <ArtifactLink projectId={ws.projectId} route={target} label={action} size={primaryDownload ? "sm" : "xs"} variant={preview ? "ghost" : "outline"}
       workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
       {revisionEvidence ? `查看修订 R${revisionEvidence.number}` : "定位图位"}
     </ArtifactLink>
@@ -103,17 +104,20 @@ export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false
 
   return (
     <Attachment size="sm" state={thumbnailFailed ? "error" : "done"} role="group" aria-label={title}
-      className="@container/artifact block w-full min-w-0 rounded-lg">
-      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-2 p-2.5 @min-[29rem]/artifact:grid-cols-[auto_minmax(0,1fr)_auto] @min-[29rem]/artifact:items-center">
+      className={cn("@container/artifact block w-full min-w-0 rounded-lg p-0!",
+        primaryDownload && "border-primary/35 bg-primary-soft/40")}>
+      <div className={cn("grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-2 p-2.5 @min-[29rem]/artifact:grid-cols-[auto_minmax(0,1fr)_auto] @min-[29rem]/artifact:items-center",
+          primaryDownload && "gap-3 p-3 @min-[29rem]/artifact:p-4")}>
         <AttachmentMedia variant={preview && !thumbnailFailed ? "image" : "icon"}
-          className="size-11! self-start rounded-md border border-border/80 bg-muted/45">
+          className={cn("size-11! self-start rounded-md border border-border/80 bg-muted/45",
+            primaryDownload && "self-center rounded-lg border-primary/20 bg-background text-primary [&_svg]:size-6!")}>
           {preview && !thumbnailFailed
             ? <img key={preview} src={preview} alt="" loading="lazy" className="size-full object-contain!" onError={() => setFailedSource(preview)} />
             : artifact.kind === "panel" ? <FileImage aria-hidden="true" /> : <FileSpreadsheet aria-hidden="true" />}
         </AttachmentMedia>
         <AttachmentContent className="min-w-0 px-0! py-0!">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <AttachmentTitle className="text-xs/5 font-semibold whitespace-normal wrap-anywhere">{title}</AttachmentTitle>
+            <AttachmentTitle className={cn("text-xs/5 font-semibold whitespace-normal wrap-anywhere", primaryDownload && "text-base/6")}>{title}</AttachmentTitle>
             <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>
           </div>
           <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
@@ -122,7 +126,7 @@ export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false
             {artifact.kind === "panel" ? "在工序页核对当前图位" : "在生成与复审页核对已归档修订"}
           </AttachmentDescription>}
         </AttachmentContent>
-        {target && action && <AttachmentActions className="col-start-2 min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
+        {target && action && <AttachmentActions className="col-span-full min-w-0 flex-wrap gap-1.5 @min-[29rem]/artifact:col-span-1 @min-[29rem]/artifact:col-start-3 @min-[29rem]/artifact:row-start-1 @min-[29rem]/artifact:justify-end">
           {preview && <ArtifactPreview key={preview} title={title} location={location} fileUrl={preview}
             draft={artifact.kind === "panel" && artifact.write.state.kind === "draft"}
             locate={(close) => (
@@ -130,7 +134,7 @@ export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false
                 onNavigate={(route, id) => { close(); onNavigate(route, id); }}>在工序定位图位</ArtifactLink>
             )} />}
           {!primaryDownload && locate}
-          {download && revisionEvidence && <Button asChild size="xs" variant={primaryDownload ? "default" : "ghost"}>
+          {download && revisionEvidence && <Button asChild size={primaryDownload ? "sm" : "xs"} variant={primaryDownload ? "default" : "ghost"}>
             <a href={download} aria-label={`下载 XLSX · R${revisionEvidence.number} · ${ws.project.name}`}>
               <Download data-icon="inline-start" />下载 XLSX
             </a>
@@ -147,7 +151,7 @@ function WorkbookEvidence({ revision }: { revision: Revision }) {
   const origin = revision.origin.kind === "excelReturn" ? `Excel 回传 · ${revision.origin.fileName}`
     : revision.origin.kind === "regenerated" ? "Studio 重新生成" : "Studio 生成";
   return (
-    <Collapsible className="group/evidence min-w-0 border-t bg-muted/20 px-2.5 py-1">
+    <Collapsible className="group/evidence min-w-0 rounded-b-[inherit] border-t border-border/75 bg-background/60 px-2.5 py-1">
       <CollapsibleTrigger asChild>
         <Button type="button" size="xs" variant="ghost">
           归档凭证<ChevronDown data-icon="inline-end" className="group-data-[state=open]/evidence:rotate-180" />

@@ -1,16 +1,18 @@
-/** 宽屏始终并排；窄屏一次只显示一栏。 */
+/** 宽屏按需展开并排画布；窄屏一次只显示一栏。 */
 export type PaneMode = "split" | "agent" | "canvas";
 export type CompactPane = Exclude<PaneMode, "split">;
 
 const MODE_KEY = "sop-studio.workbench-mode";
 const SPLIT_KEY = "sop-studio.workbench-split";
 const LEGACY_CANVAS_KEY = "sop-studio.canvas-open";
-const DEFAULT_SPLIT = 35;
+const DEFAULT_SPLIT = 55;
 
-export function preferredPane(storage: Storage): CompactPane {
+export function preferredPane(storage: Storage): CompactPane | undefined {
   const mode = storage.getItem(MODE_KEY);
   if (mode === "agent" || mode === "canvas") return mode;
-  return !mode && storage.getItem(LEGACY_CANVAS_KEY) === "0" ? "agent" : "canvas";
+  if (mode === "split") return "canvas";
+  const legacy = storage.getItem(LEGACY_CANVAS_KEY);
+  return legacy === "0" ? "agent" : legacy === "1" ? "canvas" : undefined;
 }
 
 export function savePane(storage: Storage, pane: CompactPane) {

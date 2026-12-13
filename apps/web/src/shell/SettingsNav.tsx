@@ -41,10 +41,12 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function Row({ to, current, label, children }: { to: Route; current: boolean; label?: string; children: ReactNode }) {
+function Row({ to, current, label, children, containsCurrent }: {
+  to: Route; current: boolean; label?: string; children: ReactNode; containsCurrent?: boolean;
+}) {
   return (
-    <a href={routeHref(to)} aria-current={current ? "page" : undefined} aria-label={label}
-      className="flex h-8 min-w-0 shrink-0 items-center gap-2 rounded-md px-2 text-sm whitespace-nowrap outline-none hover:bg-sidebar-accent focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground">
+    <a href={routeHref(to)} aria-current={current ? "page" : containsCurrent ? "location" : undefined} aria-label={label}
+      className="flex h-8 min-w-0 shrink-0 items-center gap-2 rounded-md px-2 text-sm whitespace-nowrap outline-none hover:bg-sidebar-accent focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary @max-[44rem]/frame:aria-[current=location]:bg-primary-soft @max-[44rem]/frame:aria-[current=location]:text-primary [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground">
       {children}
     </a>
   );
@@ -73,7 +75,8 @@ export function SettingsNav({ route, project, folder, folderStatusUnknown, revis
           <FolderOpen /><span className="min-w-0 flex-1 truncate">资料</span>
           <SourceFlag folder={folder} statusUnknown={folderStatusUnknown} />
         </Row>
-        <Row to={{ page: "review" }} current={route.page === "review" && route.revision === undefined}>
+        <Row to={{ page: "review" }} current={route.page === "review" && route.revision === undefined}
+          containsCurrent={route.page === "review" && route.revision !== undefined}>
           <ClipboardCheck /><span className="min-w-0 truncate">生成与复审</span>
         </Row>
         {sorted.length > 0 && <ul aria-label="修订" className="hidden min-w-0 flex-col gap-px pl-4 @min-[44rem]/frame:flex">

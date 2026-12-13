@@ -1,6 +1,6 @@
 import {
   Activity, ArrowUpRight, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Copy, FileSpreadsheet, FileText, GitMerge, Hourglass, Image,
-  ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
+  Layers, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { Markdown } from "@/components/markdown";
@@ -118,13 +118,13 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
         return (
           <MessageScrollerItem key={group.key} messageId={group.key}>
             <Message>
-              <MessageContent className="gap-3">
+              <MessageContent className="gap-2.5 @min-[32rem]/agent:gap-3">
                 {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-1.5 px-0 text-xs font-normal">
-                  <span className="grid size-6 shrink-0 place-items-center rounded-md border bg-primary-soft text-primary">
-                    <Activity className="size-3.5" aria-hidden="true" />
+                  <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
+                    <Layers className="size-3.5" aria-hidden="true" />
                   </span>
-                  <span className="font-semibold text-foreground">Agent</span>
-                  <span className="text-muted-foreground">{modeLabels[turn.mode]}</span>
+                  <span className="text-sm font-semibold text-foreground">SOP Agent</span>
+                  <span className="border-l pl-2 text-muted-foreground">{modeLabels[turn.mode]}</span>
                 </MessageHeader>}
                 <TurnBlocks blocks={handoff ? group.blocks.filter((block) => block !== handoff) : group.blocks}
                   ctx={ctx} live={live} isTail={isTail} turn={turn} />
@@ -146,7 +146,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                     <ArtifactCard artifact={handoff.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} primaryDownload />
                   </section>
                 )}
-                {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1 px-0 font-normal wrap-anywhere">
+                {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1.5 px-0 text-xs font-normal tabular-nums wrap-anywhere">
                   <CopyReply text={replyText(turn)} />
                   <span>{turnFooter(turn)}</span>
                 </MessageFooter>}
@@ -241,10 +241,10 @@ function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: T
   const current = live ? calls.findLast((call) => !call.outcome)?.title : undefined;
   return (
     <>
-      {current && <span className="min-w-0 max-w-full truncate text-foreground" title={current}>{current}</span>}
-      {calls.length > 0 && <span className="shrink-0">工具 {calls.length} 次</span>}
+      {current && <span className="min-w-0 max-w-full flex-1 truncate text-foreground" title={current}>{current}</span>}
+      {calls.length > 0 && <span className="shrink-0 tabular-nums group-open/process:hidden">工具 {calls.length} 次</span>}
       {/* summary 是可聚焦控件，每秒改名会让读屏反复朗读；运行状态由标题栏的状态播报。 */}
-      {elapsed !== undefined && <span aria-hidden={live || undefined} className="shrink-0">{formatDuration(elapsed)}</span>}
+      {elapsed !== undefined && <span aria-hidden={live || undefined} className="shrink-0 tabular-nums">{formatDuration(elapsed)}</span>}
       {failed > 0 && <WorkbenchStatus tone="danger">{`失败 ${failed}`}</WorkbenchStatus>}
       {blocked > 0 && <WorkbenchStatus tone="warning">{`未获准 ${blocked}`}</WorkbenchStatus>}
     </>
@@ -273,8 +273,8 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
               </AttachmentContent>
             </Attachment>
           ))}
-          {message.text.trim() && <Bubble variant="muted" align="end">
-            <BubbleContent className="whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
+          {message.text.trim() && <Bubble variant="muted" align="end" className="max-w-[94%] @min-[32rem]/agent:max-w-[84%]">
+            <BubbleContent className="rounded-tr-sm border-border/60 bg-primary-soft! text-sm/6 whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>}
           <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
@@ -327,15 +327,19 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
         block.kind === "thought" || (block.kind === "tools" && block.calls.every((call) => call.outcome?.kind === "ok")));
       const running = live && isTail && index === groups.length - 1;
       return (
-        <details key={group.key} aria-label="执行记录" open={!settled} className="group/process min-w-0 rounded-md bg-muted/30 px-2 py-1">
-          <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground [&::-webkit-details-marker]:hidden">
+        <details key={group.key} aria-label="执行记录" open={!settled}
+          className="group/process min-w-0 rounded-lg border border-border/75 bg-canvas/70">
+          <summary className="flex min-h-9 min-w-0 cursor-pointer list-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             {running
               ? <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 text-primary motion-safe:animate-spin" />
-              : <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 transition-transform group-open/process:rotate-90" />}
+              : <Activity aria-hidden="true" className="size-3.5 shrink-0" />}
             <span className="shrink-0 font-medium text-foreground">执行记录</span>
-            <ProcessDigest blocks={group.blocks} phase={phase} ctx={ctx} live={running} />
+            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+              <ProcessDigest blocks={group.blocks} phase={phase} ctx={ctx} live={running} />
+            </span>
+            <ChevronRight aria-hidden="true" className="ml-auto size-3.5 shrink-0 transition-transform group-open/process:rotate-90" />
           </summary>
-          <div className="mt-1.5 flex flex-col gap-1.5">{group.blocks.map(renderBlock)}</div>
+          <div className="mx-2.5 mb-2 flex min-w-0 flex-col gap-1.5 border-l pl-2.5">{group.blocks.map(renderBlock)}</div>
         </details>
       );
     }
@@ -600,8 +604,8 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
 
   return (
     <div ref={card} role="group" aria-label={ask.prompt} id={`ask-${questionId}`} tabIndex={-1}
-      className={cn("flex min-w-0 flex-col gap-3 rounded-lg border p-3 text-sm focus:ring-2 focus:ring-ring",
-        waiting ? "border-warning/30 bg-warning-soft" : "bg-card")}>
+      className={cn("@container/ask flex min-w-0 flex-col gap-2.5 rounded-lg border bg-card p-3 text-sm focus:ring-2 focus:ring-ring @min-[32rem]/agent:p-4",
+        waiting ? "border-warning/40" : "bg-canvas/50")}>
       <div className="flex flex-wrap items-center gap-1.5">
         <MessageCircleQuestion className={cn("size-4 shrink-0", waiting ? "text-warning" : "text-muted-foreground")} aria-hidden="true" />
         <span role="status">
@@ -612,7 +616,7 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
           }</WorkbenchStatus>
         </span>
       </div>
-      <p className="font-medium wrap-anywhere">{ask.prompt}</p>
+      <p className="text-sm/6 font-semibold wrap-anywhere @min-[28rem]/ask:text-base/6">{ask.prompt}</p>
       {cad && sheet && operation && <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 border-y py-1.5">
         <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
           <code className="font-mono wrap-anywhere">{operation.code}</code>
@@ -629,17 +633,19 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
       {rejected && !ask.superseded && <p role="alert" className="text-xs text-destructive wrap-anywhere">
         此选件无法继续提交。请核对当前工序和后续提问。
       </p>}
-      <div className="flex min-w-0 flex-col gap-1.5">
+      <div className={cn("grid min-w-0 grid-cols-1 gap-1.5", ask.options.length > 1 && "@min-[28rem]/ask:grid-cols-2")}>
         {ask.options.map((option, i) => (
           <button type="button" key={i} aria-pressed={chosen === i} disabled={!waiting || pending}
             onClick={() => { setPicked(i); setOther(""); }}
-            className="flex flex-col items-start gap-0.5 rounded-md border bg-background px-3 py-2 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
+            className="relative flex min-h-10 min-w-0 flex-col items-start justify-center gap-0.5 rounded-lg border bg-background py-2 pr-3 pl-9 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:hover:bg-background aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary">
+            <span aria-hidden="true" className={cn("absolute top-3 left-3 size-3.5 rounded-full border",
+              chosen === i ? "border-4 border-primary bg-background" : "border-input")} />
             {cad?.occurrences[i] ? <span className="min-w-0 wrap-anywhere">
               <span className="font-medium">STEP 实例</span>{" "}
               <code className="font-mono text-xs">{cad.occurrences[i]}</code>
             </span> : <span className="font-medium wrap-anywhere">{option.label}</span>}
             {option.sources.length > 0 && (
-              <span className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+              <span className="flex min-w-0 max-w-full flex-wrap gap-x-3 text-xs text-muted-foreground wrap-anywhere">
                 {option.sources.map((s, j) => (
                   <span key={j}>{sourceKindLabels[s.kind]} <code className="font-mono">{s.reference}</code></span>
                 ))}
@@ -648,9 +654,9 @@ function Ask({ questionId, ctx }: { questionId: string; ctx: ThreadContext }) {
           </button>
         ))}
         {answer?.kind === "other"
-          ? <p className="text-muted-foreground">{`你的答复：${answer.text}`}</p>
+          ? <p className="col-span-full text-muted-foreground wrap-anywhere">{`你的答复：${answer.text}`}</p>
           : waiting && (
-            <Input placeholder="其他…" aria-label="其他答案" value={other} readOnly={pending} className="bg-background"
+            <Input placeholder="其他…" aria-label="其他答案" value={other} readOnly={pending} className="col-span-full bg-background"
               onChange={(e) => { setOther(e.target.value); setPicked(undefined); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) submit(); }} />
           )}

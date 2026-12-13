@@ -1,4 +1,4 @@
-import { ArrowDown, FolderOpen, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { ArrowDown, FolderOpen, MessageCircleQuestion, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -341,20 +341,6 @@ export function ChatPanel({
           <Button size="xs" variant="outline" onClick={reload}>重新连接</Button>
         </div>
       )}
-      {questionIds.length > 0 && (
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-1.5 text-xs">
-          <span className="font-medium text-warning">{questionIds.length > 1 ? `待回答 ${questionIds.length} 项` : "当前提问"}</span>
-          <Button type="button" size="xs" variant="outline" onClick={(event) => {
-            if (questionIds.length > 1) {
-              openQuestions.current?.(event.currentTarget);
-              return;
-            }
-            const id = questionIds[0];
-            const target = id && questionDestination(state, id, view?.turns, unavailableQuestion);
-            if (target) locateQuestion(target);
-          }}>{questionIds.length > 1 ? "查看待答提问" : "定位提问"}</Button>
-        </div>
-      )}
       {state.running && stop.phase !== "idle" && (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs">
           {stop.phase === "rejected" ? <>
@@ -435,15 +421,12 @@ export function ChatPanel({
   } else {
     body = (
       <MessageScroller className="min-h-0 flex-1">
-          <MessageScrollerViewport aria-label="对话记录">
-            <MessageScrollerContent className="mx-auto w-full max-w-3xl gap-4 px-3 pt-4 pb-7 @min-[28rem]/agent:px-4">
-              <Thread ctx={ctx} />
-            </MessageScrollerContent>
-          </MessageScrollerViewport>
-          <MessageScrollerButton aria-label="滚到最新" size="sm" variant="outline" behavior="instant" className="rounded-full shadow-sm">
-            <ArrowDown data-icon="inline-start" />回到最新
-          </MessageScrollerButton>
-        </MessageScroller>
+        <MessageScrollerViewport aria-label="对话记录">
+          <MessageScrollerContent className="mx-auto w-full max-w-[52rem] gap-5 px-3 pt-5 pb-7 @min-[28rem]/agent:px-5 @min-[44rem]/agent:gap-7 @min-[44rem]/agent:px-8">
+            <Thread ctx={ctx} />
+          </MessageScrollerContent>
+        </MessageScrollerViewport>
+      </MessageScroller>
     );
   }
 
@@ -451,9 +434,9 @@ export function ChatPanel({
     <section ref={chatRegion} tabIndex={-1} aria-label="对话"
       className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={cid} autoScroll>
-      <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3 py-1.5">
-        <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        <div className="min-w-0 flex-1">
+      <header className="flex min-h-11 shrink-0 items-center gap-2 border-b px-3 py-1.5 @min-[28rem]/agent:px-5">
+        <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
+        <div className="min-w-0 flex-1 @min-[34rem]/agent:flex @min-[34rem]/agent:items-center @min-[34rem]/agent:gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
               {cid ? view?.conversation.title ?? "Agent" : "Agent"}
@@ -462,16 +445,44 @@ export function ChatPanel({
               {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
                 : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
                 : stopping ? <WorkbenchStatus tone="info">等待停止</WorkbenchStatus>
-                : questionIds.length > 0 ? <WorkbenchStatus tone="warning">待处理提问</WorkbenchStatus>
+                : questionIds.length > 0 ? <span className="sr-only">待处理提问</span>
                 : state.stalled ? <WorkbenchStatus tone="warning">已暂停</WorkbenchStatus>
                 : activity === "working" ? <WorkbenchStatus tone="info">执行中</WorkbenchStatus>
                 : activity === "toolRequested" ? <WorkbenchStatus tone="info">工具已请求</WorkbenchStatus>
                 : activity === "accepted" && <WorkbenchStatus tone="neutral">已接收</WorkbenchStatus>}
             </div>
           </div>
-          <ChatProjectContext cid={cid} conversation={view?.conversation} workspace={headerWorkspace} projectNames={projectNames} />
+          <div className="min-w-0 empty:hidden @min-[34rem]/agent:max-w-[42%] @min-[34rem]/agent:border-l @min-[34rem]/agent:pl-2">
+            <ChatProjectContext cid={cid} conversation={view?.conversation} workspace={headerWorkspace} projectNames={projectNames} />
+          </div>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {questionIds.length > 0 && (
+            <Button type="button" size="sm" variant="ghost"
+              className="mr-0.5 gap-1 rounded-md bg-warning-soft px-2 text-xs text-warning hover:bg-warning-soft hover:text-foreground"
+              aria-label={questionIds.length > 1 ? "查看待答提问" : "定位提问"}
+              onClick={(event) => {
+                if (questionIds.length > 1) {
+                  openQuestions.current?.(event.currentTarget);
+                  return;
+                }
+                const id = questionIds[0];
+                const target = id && questionDestination(state, id, view?.turns, unavailableQuestion);
+                if (target) locateQuestion(target, state.asks[id]?.cadSelection?.projectId);
+              }}>
+              <MessageCircleQuestion aria-hidden="true" className="size-3.5" />
+              {questionIds.length > 1 ? `待回答 ${questionIds.length} 项` : "定位提问"}
+            </Button>
+          )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <MessageScrollerButton aria-label="滚到最新" size="icon-sm" variant="ghost" behavior="instant"
+                className="static translate-x-0 data-[active=false]:hidden">
+                <ArrowDown aria-hidden="true" />
+              </MessageScrollerButton>
+            </TooltipTrigger>
+            <TooltipContent>回到最新</TooltipContent>
+          </Tooltip>
           {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} openQuestionsRef={openQuestions} />}
           {enabled && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
@@ -494,8 +505,7 @@ export function ChatPanel({
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
       </MessageScrollerProvider>
       {enabled && (
-        <div className="shrink-0 border-t bg-card px-3 py-2.5 @min-[28rem]/agent:px-4">
-          <div className="mx-auto w-full max-w-3xl">
+        <div className="mx-auto w-full max-w-[52rem] shrink-0 px-2 pt-1.5 pb-2 @min-[28rem]/agent:px-5 @min-[28rem]/agent:pb-4 @min-[44rem]/agent:px-8">
           <Composer key={session} draftKey={cid} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
             attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
             focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
@@ -504,7 +514,6 @@ export function ChatPanel({
             commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
             ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
             ensureConversation={ensure} onSend={send} onStop={onStop} />
-          </div>
         </div>
       )}
     </section>
@@ -512,7 +521,7 @@ export function ChatPanel({
 }
 
 function Centered({ children }: { children: ReactNode }) {
-  return <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto py-8">{children}</div>;
+  return <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto py-3 [&>*]:my-auto [&>*]:shrink-0">{children}</div>;
 }
 
 function Notice({ icon, title, description, children }: {
