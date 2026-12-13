@@ -142,6 +142,7 @@ impl Store {
             }
             if let Some((note, old)) = current
                 && old == text
+                && note.rationale == rationale
             {
                 return Ok(note);
             }
@@ -171,6 +172,16 @@ impl Store {
                 // 只复用逐字节相同的快照；也能接续上次未提交的落盘。
                 if s.note_bytes(id, Path::new(&rel))? != text.as_bytes() {
                     return Err(invalid());
+                }
+            }
+            // 提交 SQLite 版本前先落盘快照文件名和可能新建的各级目录项。
+            #[cfg(unix)]
+            for folder in dir.ancestors() {
+                fs::File::open(folder.join("."))
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(io)?;
+                if folder == s.root() {
+                    break;
                 }
             }
             Ok(note)

@@ -4199,6 +4199,15 @@ async fn mcp_updates_one_project_note_without_touching_workbooks() -> TestResult
     )
     .await?;
     assert_eq!(main.ok("read_note", json!({})).await?["text"], changed);
+    let basis = "按工程师补充的 BOM 第三行纠正依据";
+    let mut correction = json!({"baseVersion":2, "text":changed, "rationale":basis});
+    let corrected = main.ok("write_note", correction.clone()).await?;
+    assert_eq!(corrected["version"], 3);
+    assert_eq!(corrected["path"], second["path"]);
+    assert_eq!(main.ok("read_note", json!({})).await?["rationale"], basis);
+    main.blocked("write_note", correction.clone()).await?;
+    correction["baseVersion"] = json!(3);
+    assert_eq!(main.ok("write_note", correction).await?, corrected);
     for (entry, bytes) in [(&first, initial.as_bytes()), (&second, changed.as_bytes())] {
         let sha = sha256_hex(bytes);
         assert_eq!(entry["sha256"], sha);
