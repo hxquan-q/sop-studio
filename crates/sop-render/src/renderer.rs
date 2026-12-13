@@ -342,8 +342,14 @@ impl Renderer {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(PlacedDefinition::from_body)
-                .collect(),
+                .map(PlacedDefinition::from_body)
+                .collect::<Option<Vec<_>>>()
+                .filter(|bodies| {
+                    !bodies.is_empty() && bodies.iter().all(|body| body.path.starts_with(path))
+                })
+                .ok_or_else(|| {
+                    RenderError::Protocol("实例实体缺少对应的组件编号或装配路径".into())
+                })?,
         })
     }
 
@@ -373,22 +379,16 @@ impl Renderer {
         // 带参照件时焦点件不涂白，否则和腔体混成一片。
         let white = request.style == Some(RenderStyle::WhiteModel) && context.is_empty();
         let reference_definitions = definitions_by_id(context, &paths.hidden);
-        // 颜色写到组件定义。只对有不同实例共用定义的焦点停用高亮。
-        let neutral_focus: BTreeSet<&str> = focus
+        // SolidCraft 0.63 的组件名可能与根装配同名。appearance 只接受组件级选择，
+        // 按实体所属的数字 ID（字符串）着色；不同实例共享定义时保留参照色。
+        let neutral_focus: BTreeSet<u64> = focus
             .iter()
-            .filter(|part| {
-                part.visible_definitions(&paths.hidden)
-                    .any(|body| different_placement_of(body, &reference_definitions))
-            })
-            .map(|part| part.name.as_str())
+            .flat_map(|part| part.visible_definitions(&paths.hidden))
+            .filter(|body| different_placement_of(body, &reference_definitions))
+            .map(|body| body.id)
             .collect();
-        let mut context_components: Vec<String> = context
-            .iter()
-            .map(|part| part.name.clone())
-            .chain(neutral_focus.iter().map(|name| (*name).to_owned()))
-            .collect();
-        context_components.sort();
-        context_components.dedup();
+        let context_components: Vec<String> =
+            reference_definitions.keys().map(u64::to_string).collect();
         if !context_components.is_empty() {
             changes.colored.extend(context_components.iter().cloned());
             self.session.command(
@@ -402,25 +402,29 @@ impl Renderer {
             )?;
         }
 
-        let mut focus_groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut assigned = neutral_focus.clone();
+        let mut focus_groups: Vec<(&str, Vec<String>)> = Vec::new();
         for part in focus {
-            let key = display_name(&part.name).to_owned();
-            if let Some((_, list)) = focus_groups.iter_mut().find(|(k, _)| k == &key) {
-                if !list.contains(&part.name) {
-                    list.push(part.name.clone());
-                }
+            let ids: Vec<String> = part
+                .visible_definitions(&paths.hidden)
+                .filter(|body| assigned.insert(body.id))
+                .map(|body| body.id.to_string())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            // 同类件沿用同一配色，命令只传组件 ID，不用名称定位。
+            let key = display_name(&part.name);
+            if let Some((_, group)) = focus_groups.iter_mut().find(|(name, _)| *name == key) {
+                group.extend(ids);
             } else {
-                focus_groups.push((key, vec![part.name.clone()]));
+                focus_groups.push((key, ids));
             }
         }
         let is_detail = request.purpose == ViewPurpose::Foolproof
             || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
         let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
-        for (idx, (_, mut components)) in focus_groups.into_iter().enumerate() {
-            components.retain(|name| !neutral_focus.contains(name.as_str()));
-            if components.is_empty() {
-                continue;
-            }
+        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
             changes.colored.extend(components.iter().cloned());
             let color = if white || pure_white_detail {
                 WHITE_MODEL
@@ -1704,6 +1708,7 @@ mod tests {
         #[derive(Default)]
         pub struct World {
             pub calls: Vec<String>,
+            pub colors: Vec<Value>,
             pub offsets: HashMap<Vec<u64>, Vec3>,
             pub moves: Vec<Vec3>,
             pub locked: bool,
@@ -1855,7 +1860,17 @@ mod tests {
                             .filter(|(moved, _)| path.starts_with(moved))
                             .fold([0.0; 3], |sum, (_, offset)| add(sum, *offset));
                         let bounds = base(&path).shifted(offset);
-                        json!({ "name": "件:1", "bodies": [{ "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                        let name = match path.as_slice() {
+                            [1, id] if *id >= SPREAD_FROM => format!("件:{id}"),
+                            _ => "件:1".to_owned(),
+                        };
+                        json!({ "name": name, "bodies": [{ "component": params["occurrence"], "path": path, "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                    }
+                    "appearance.assign" => {
+                        if !params["color"].is_null() {
+                            world.colors.push(params);
+                        }
+                        json!({})
                     }
                     "edit.checkpoint" => {
                         world.saved = Some((world.offsets.clone(), world.locked));
@@ -2084,7 +2099,14 @@ mod tests {
             let world = World::locked();
             let mut renderer = Fake::new(&world, png(true)?, nearest_spread).renderer(dir.path());
             let view = renderer.render(&many)?;
-            let picks = see(&world).picks.clone();
+            let state = see(&world);
+            let picks = &state.picks;
+            assert_eq!(state.colors.len(), 1, "同类零件应保持一组白模色");
+            assert_eq!(state.colors[0]["color"], WHITE_MODEL);
+            assert_eq!(
+                state.colors[0]["components"].as_array().map(Vec::len),
+                Some(many.focus.len())
+            );
             assert!(picks.iter().all(|&rays| rays <= 1024), "{picks:?}");
             assert!(picks.ends_with(&[1000, 100]), "{picks:?}");
             assert_eq!(view.view.anchors.len(), 44);

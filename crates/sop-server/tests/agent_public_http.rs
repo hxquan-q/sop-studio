@@ -549,14 +549,7 @@ async fn unanswered_agent_question_resumes_after_restart_and_replay_is_read_only
 async fn run(restart: bool) -> Result {
     let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
         .canonicalize()?;
-    let version = sop_ingest::SolidCraft::new(&solidcraft).version()?;
-    let manifest: Value = serde_json::from_str(include_str!("../../../scripts/sidecars.json"))?;
-    let pin = manifest["x86_64-pc-windows-msvc"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["name"] == "solidcraft-cli"))
-        .and_then(|item| item["version"].as_str())
-        .ok_or("缺少当前 SolidCraft 固定版本")?;
-    assert_eq!(version, pin);
+    sample::assert_solidcraft_pin(&solidcraft)?;
     let step = fs::read(env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
     assert_eq!(sha256_hex(&step), STEP_SHA);
     let temp = TempDir::new()?;
@@ -645,17 +638,7 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
     let [first, chosen] = candidates.as_slice() else {
         return Err("公开样件需要两个候选".into());
     };
-    assert_ne!(first.occurrence_id, chosen.occurrence_id);
-    let base_name = |name: &str| {
-        name.rsplit_once(':')
-            .map_or(name, |(name, _)| name)
-            .to_owned()
-    };
-    assert_eq!(
-        base_name(first.path.last().ok_or("没有首个候选名称")?),
-        base_name(chosen.path.last().ok_or("没有第二个候选名称")?),
-    );
-    assert!(first.body_count > 0 && chosen.body_count > 0);
+    sample::assert_public_cylinders(first, chosen);
 
     let pages: Vec<Page> = studio.read(&format!("{project}/pages")).await?;
     let page = pages

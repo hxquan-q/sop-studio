@@ -1,4 +1,6 @@
-//! 原生 SolidCraft 共享组件配图：SOP_SOLIDCRAFT 与 SOP_PUBLIC_STEP 指向 0.53.0 和 cylinder_twice.step。
+//! 原生 SolidCraft 共享组件配图：SOP_SOLIDCRAFT 与 SOP_PUBLIC_STEP 指向 仓库固定版本 和 cylinder_twice.step。
+
+mod common;
 
 use std::error::Error;
 use std::io::{Cursor, Write};
@@ -96,13 +98,11 @@ fn separate_definitions(exe: &Path, file: &Path) -> TestResult {
 }
 
 #[test]
-#[ignore = "需 SOP_SOLIDCRAFT 0.53.0 和公开 SOP_PUBLIC_STEP cylinder_twice.step"]
+#[ignore = "需 SOP_SOLIDCRAFT 仓库固定版本 和公开 SOP_PUBLIC_STEP cylinder_twice.step"]
 fn shared_definition_does_not_highlight_the_reference_occurrence() -> TestResult {
     let cli = PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
-    let step = PathBuf::from(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?);
     let scratch = tempfile::tempdir()?;
-    let mut native = Renderer::open(&cli, &step, scratch.path())?;
-    assert_eq!(native.version(), "0.53.0");
+    let mut native = common::open_cylinders(&cli, scratch.path())?;
     let a = request("A01", "2/4", "2/5");
     let b = request("A02", "2/5", "2/4");
     let first = native.render(&a)?;

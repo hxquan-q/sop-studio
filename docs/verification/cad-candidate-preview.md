@@ -6,7 +6,7 @@
 
 ## 公开夹具复验
 
-使用 [SolidCraft 0.58.1 官方发行件](https://github.com/tangency-labs/solidcraft/releases/tag/v0.58.1)和同一[公开双圆柱 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)，填入本机路径：
+使用 [SolidCraft 0.63.0 官方发行件](https://github.com/tangency-labs/solidcraft/releases/tag/v0.63.0)和同一[公开双圆柱 STEP](https://github.com/tangency-labs/solidcraft/blob/v0.53.0/tests/step-conformance/cylinder_twice.step)，填入本机路径：
 
 ```bash
 SOLIDCRAFT_EXE=/path/to/solidcraft-cli SOP_TEST_CYLINDER_TWICE=/path/to/cylinder_twice.step \

@@ -472,7 +472,7 @@ fn check_workbook(xlsx: &[u8], png: &[u8]) -> Result {
 }
 
 #[tokio::test]
-#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
 async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurrence() -> Result {
     use futures_util::StreamExt;
     use sop_model::ViewDirection;
@@ -481,7 +481,7 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    sample::assert_solidcraft_pin(&exe)?;
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
@@ -619,13 +619,13 @@ async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurr
 }
 
 #[tokio::test]
-#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
 async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    sample::assert_solidcraft_pin(&exe)?;
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
@@ -1045,14 +1045,14 @@ async fn native_cad_choice_records_only_a_current_engineer_selection() -> Result
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "需要 SolidCraft CLI 0.58.1、Node 与公开 cylinder_twice STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Node 与公开 cylinder_twice STEP"]
 async fn native_gate_does_not_publish_after_the_engineer_choice_changes_mid_render() -> Result {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
+    sample::assert_solidcraft_pin(&exe)?;
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
@@ -1116,12 +1116,13 @@ exec "$here/engine-real" "$@"
 }
 
 #[tokio::test]
-#[ignore = "需要官方 SolidCraft 0.58.1 和公开双实例 STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI 和公开双实例 STEP"]
 async fn preview_current_cad_question_from_existing_viewer_without_writes() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
+    sample::assert_solidcraft_pin(&exe)?;
     let mut studio = Studio::new(&exe, &step, "先看看两个实例的真实位置")?;
     studio.recipe(1).await?;
     let ask = json!({"cadSelection":{"pageId":TARGET,"materialSeq":1}});
