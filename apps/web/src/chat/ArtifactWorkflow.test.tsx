@@ -34,12 +34,14 @@ function evt(body: EventBody, seq: number, turnId = "turn"): ChatEvent {
   return { body, seq, turnId, at, conversationId: "con", actor: { kind: "agent", model } };
 }
 const start: EventBody = { kind: "turnStarted", mode: "dispatch", message: { text: "生成配图和工作簿", mentions: [], attachments: [] }, model };
-const tool = (tool = "generate"): EventBody => ({ kind: "toolCall", callId: "call", tool, title: "整理工作簿", input: "{}" });
+const tool = (tool = "generate"): Extract<EventBody, { kind: "toolCall" }> => ({ kind: "toolCall", callId: "call", tool, title: "整理工作簿", input: "{}" });
 const result = (workbook?: WorkbookArtifact): Extract<EventBody, {kind: "toolResult"}> => ({ kind: "toolResult", callId: "call", outcome: { kind: "ok" }, pages: [], output: JSON.stringify(wb), workbook });
 const finish: EventBody = { kind: "turnFinished", outcome: { kind: "completed" }, pages: [pageId], cells: 1 };
 const events = (book = wb) => [start, write, tool(), result(book), finish].map((body, i) => evt(body, i + 1));
 
-function serve({ owner = pid, version = image, book = wb }: { owner?: string; version?: string; book?: WorkbookArtifact } = {}) {
+function serve({ owner = pid, version = image, book = wb, stream = events(book) }: {
+  owner?: string; version?: string; book?: WorkbookArtifact; stream?: ChatEvent[];
+} = {}) {
   localStorage.setItem("sop-studio.conversation", "con");
   localStorage.setItem("sop-studio.workbench-mode", "agent");
   const convo = { id: "con", title: "盖板装配", projectId: owner, mode: "dispatch", model, createdAt: at, updatedAt: at };
@@ -65,7 +67,7 @@ function serve({ owner = pid, version = image, book = wb }: { owner?: string; ve
   vi.stubGlobal("EventSource", class {
     onmessage?: (msg: { data: string }) => void;
     closed = false;
-    constructor() { queueMicrotask(() => { if (!this.closed) events(book).forEach((e) => this.onmessage?.({ data: JSON.stringify(e) })); }); }
+    constructor() { queueMicrotask(() => { if (!this.closed) stream.forEach((e) => this.onmessage?.({ data: JSON.stringify(e) })); }); }
     close() { this.closed = true; }
   });
   return fetcher;
@@ -105,6 +107,34 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   expect(within(detail).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
   expect(window.location.hash).toBe("#/review/1");
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+it("完成后只把本轮最后核验的 XLSX 放在回复和改动之后，首个操作直接下载原修订", async () => {
+  const current = { ...wb, revision: 2, sha256: record(2).file.sha256 };
+  const stream: EventBody[] = [
+    start, write, tool(), result(wb),
+    { ...tool(), callId: "second" }, { ...result(current), callId: "second" },
+    { ...tool("review"), callId: "review" }, { ...result(), callId: "review" },
+    { kind: "reply", text: "已生成可编辑草稿。" }, finish,
+  ];
+  const fetcher = serve({ stream: stream.map((body, i) => evt(body, i + 1)) });
+  render(<App />);
+  const latest = await screen.findByRole("group", { name: "SOP 工作簿 · R2" }, hydrated);
+  const prior = screen.getByRole("group", { name: "SOP 工作簿 · R1" });
+  const reply = screen.getByText("已生成可编辑草稿。");
+  const changes = screen.getByRole("button", { name: "撤回本轮" });
+  const precedes = (a: HTMLElement, b: HTMLElement) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(precedes(prior, reply)).toBe(true);
+  expect(precedes(reply, latest)).toBe(true);
+  expect(precedes(changes, latest)).toBe(true);
+  expect(latest.parentElement).toHaveAttribute("id", "transcript:turn:6");
+  const [download, review] = within(latest).getAllByRole("link");
+  expect(download).toHaveAccessibleName("下载 XLSX · R2 · 装配项目");
+  expect(download).toHaveAttribute("href", "/api/projects/project/revisions/2/file");
+  expect(download).toHaveAttribute("data-variant", "default");
+  expect(review).toHaveAttribute("href", "/?project=project#/review/2");
+  expect(within(prior).getByRole("link", { name: /下载 XLSX/ })).toHaveAttribute("href", "/api/projects/project/revisions/1/file");
+  expect(fetcher.mock.calls.some(([url, init]) => url.endsWith("/file") || (init?.method && init.method !== "GET"))).toBe(false);
 });
 
 it("历史图片或文件摘要不一致时不提供入口，旧图位链接也不打开替代图", async () => {

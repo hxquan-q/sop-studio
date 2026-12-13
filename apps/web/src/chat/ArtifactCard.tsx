@@ -84,8 +84,8 @@ function cardStatus(artifact: ChatArtifact, matched: boolean, thumbnailFailed: b
     : { label: "图位已确认", tone: "success" };
 }
 
-export function ArtifactCard({ artifact, ws, onNavigate }: {
-  artifact: ChatArtifact; ws: Workspace; onNavigate: ArtifactNavigation;
+export function ArtifactCard({ artifact, ws, onNavigate, primaryDownload = false }: {
+  artifact: ChatArtifact; ws: Workspace; onNavigate: ArtifactNavigation; primaryDownload?: boolean;
 }) {
   const [failedSource, setFailedSource] = useState<string>();
   const item = describeArtifact(artifact, ws);
@@ -94,6 +94,12 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
   const location = `${detail} · ${ws.project.name}`;
   const thumbnailFailed = Boolean(preview && preview === failedSource);
   const status = cardStatus(artifact, Boolean(target), thumbnailFailed);
+  const locate = target && action && (
+    <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview || primaryDownload ? "ghost" : "outline"}
+      workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
+      {revisionEvidence ? `查看修订 R${revisionEvidence.number}` : "定位图位"}
+    </ArtifactLink>
+  );
 
   return (
     <Attachment size="sm" state={thumbnailFailed ? "error" : "done"} role="group" aria-label={title}
@@ -111,7 +117,7 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
             <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>
           </div>
           <AttachmentDescription className="whitespace-normal wrap-anywhere">{detail}</AttachmentDescription>
-          {revisionEvidence && <AttachmentDescription className="whitespace-normal">对话内不可预览 · 可下载或查看修订</AttachmentDescription>}
+          {revisionEvidence && !primaryDownload && <AttachmentDescription className="whitespace-normal">对话内不可预览 · 可下载或查看修订</AttachmentDescription>}
           {!target && <AttachmentDescription className="whitespace-normal">
             {artifact.kind === "panel" ? "在工序页核对当前图位" : "在生成与复审页核对已归档修订"}
           </AttachmentDescription>}
@@ -123,15 +129,13 @@ export function ArtifactCard({ artifact, ws, onNavigate }: {
               <ArtifactLink projectId={ws.projectId} route={target} label={`在工序定位图位 · ${title} · ${location}`} size="sm" variant="default"
                 onNavigate={(route, id) => { close(); onNavigate(route, id); }}>在工序定位图位</ArtifactLink>
             )} />}
-          <ArtifactLink projectId={ws.projectId} route={target} label={action} variant={preview ? "ghost" : "outline"}
-            workbookSha256={revisionEvidence?.file.sha256} onNavigate={onNavigate}>
-            {revisionEvidence ? `查看修订 R${revisionEvidence.number}` : "定位图位"}
-          </ArtifactLink>
-          {download && revisionEvidence && <Button asChild size="xs" variant="ghost">
+          {!primaryDownload && locate}
+          {download && revisionEvidence && <Button asChild size="xs" variant={primaryDownload ? "default" : "ghost"}>
             <a href={download} aria-label={`下载 XLSX · R${revisionEvidence.number} · ${ws.project.name}`}>
               <Download data-icon="inline-start" />下载 XLSX
             </a>
           </Button>}
+          {primaryDownload && locate}
         </AttachmentActions>}
       </div>
       {revisionEvidence && <WorkbookEvidence revision={revisionEvidence} />}

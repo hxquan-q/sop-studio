@@ -164,6 +164,13 @@ impl Chat {
         self.config.root.join("attachments").join(cid)
     }
 
+    /// 未指定路径的附件项目由 Studio 独立分配，不接受模型提供的目录名。
+    pub(crate) fn attachment_project(&self) -> std::io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix("SOP-")
+            .tempdir_in(std::path::absolute(&self.config.root)?)
+    }
+
     /// 模型服务设置。持有期间别的请求读不了设置，不要跨 `await` 持有。
     pub(crate) fn settings(&self) -> MutexGuard<'_, Settings> {
         lock(&self.settings)

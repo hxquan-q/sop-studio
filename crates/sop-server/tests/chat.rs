@@ -1862,6 +1862,50 @@ async fn attachment_is_stored_and_described() -> TestResult {
 }
 
 #[tokio::test]
+async fn open_folder_from_sent_attachments_imports_without_a_local_path() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    h.cid = h
+        .side
+        .create_conversation("编制作业指导书", None, ChatMode::Dispatch, model("m"))?
+        .id;
+    let mut input = message("用这些附件生成 SOP 草稿");
+    for (name, content) in [
+        ("路线.csv", ROUTE.as_bytes().to_vec()),
+        ("bom.xlsx", bom_xlsx()?),
+        ("实例.json", serde_json::to_vec(&assembly())?),
+    ] {
+        let (status, attached) = h.attach(&h.cid, name, content).await?;
+        assert_eq!(status, StatusCode::OK, "{attached}");
+        input.attachments.push(serde_json::from_value(attached)?);
+    }
+    let ids: Vec<_> = input.attachments.iter().map(|a| a.id.as_str()).collect();
+    let call = format!("!tool open_folder {}", json!({"attachments": ids}));
+    // 仅上传、还没发到对话的附件不能被代为建项目。
+    let unsent = h.send(&call).await?;
+    assert_eq!(h.outcome(&unsent).await?, TurnOutcome::Completed);
+    assert!(h.side.conversation(&h.cid)?.project_id.is_none());
+    input.text.push_str(&format!("\n{call}"));
+    let turn = api(h
+        .state
+        .send_message(&h.cid, input, ChatMode::Dispatch, model("m"), false)
+        .await)?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let pid = h
+        .side
+        .conversation(&h.cid)?
+        .project_id
+        .ok_or("没有绑定附件项目")?;
+    let folder = h.side.project_folder(&pid)?;
+    assert_eq!(folder.parent(), Some(h.dir.path().join("chat").as_path()));
+    assert_eq!(h.side.project(&pid)?.route.len(), 2);
+    for name in ["路线.csv", "bom.xlsx", "实例.json"] {
+        assert!(folder.join(name).is_file(), "{name}");
+    }
+    assert_eq!(replies(&h.events()?, agent), "好的。");
+    Ok(())
+}
+
+#[tokio::test]
 async fn open_folder_copies_attachments_imports_and_binds_the_conversation() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     h.cid = h

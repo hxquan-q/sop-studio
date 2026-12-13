@@ -61,6 +61,42 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("选中项目即可派活编制整本 SOP，编辑后只经会话接口发送一次", async () => {
+  const project: Workspace = { ...ws, project: { ...ws.project, folder: undefined, route: [] }, pages: [] };
+  const conversation = { id: "author", projectId: project.projectId, mode: "dispatch", model: { providerId: "local", model: "model" } };
+  vi.stubGlobal("EventSource", class { close() {} });
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations") return Response.json(init?.method === "POST" ? conversation : []);
+    if (url === "/api/conversations/author") return Response.json({ conversation, turns: [], tasks: [] });
+    if (url === "/api/conversations/author/messages") return Response.json({ id: "turn" });
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const writes = () => fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+  render(<TooltipProvider>
+    <ChatPanel ws={project} visible settings={settings} projectNames={new Map()} onNavigate={vi.fn()} />
+  </TooltipProvider>);
+  const start = await screen.findByRole("button", { name: "编制整本 SOP 草稿" });
+  expect(start).toHaveAttribute("data-variant", "default");
+  fireEvent.click(start);
+  const input = screen.getByLabelText("消息") as HTMLTextAreaElement;
+  expect(input).toHaveFocus();
+  for (const word of ["工艺路线", "产线", "BOM", "STEP", "局部图", "XLSX", "独立复审", "不要代替工程师"]) {
+    expect(input.value).toContain(word);
+  }
+  const text = input.value + " 注意区分左右支架。";
+  fireEvent.change(input, { target: { value: text } });
+  expect(start).toBeDisabled();
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(writes()).toHaveLength(2));
+  const dispatch = { mode: "dispatch", model: conversation.model };
+  expect(writes().map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual([
+    ["/api/conversations", { ...dispatch, projectId: project.projectId }],
+    ["/api/conversations/author/messages", { ...dispatch, interrupt: false, message: { text, attachments: [], mentions: [] } }],
+  ]);
+});
+
 it("有归档原件时把当前工序的编制指令填进可编辑草稿，不创建会话也不发送", async () => {
   const { fetch } = renderChat(existingSources);
   fireEvent.click(await screen.findByRole("button", { name: "起草工序 010" }));
@@ -76,7 +112,7 @@ it("有归档原件时把当前工序的编制指令填进可编辑草稿，不�
   expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
 });
 
-it("原件未齐时只提供资料入口和只读核对请求，不给生成动作", async () => {
+it("原件未齐时保留资料入口和只读核对请求，不给直接导出动作", async () => {
   const snapshot: FolderState = { ...existingSources, files: [],
     import: { kind: "waiting", missing: ["step"], duplicated: [], ambiguous: [] } };
   const { fetch, navigate } = renderChat(snapshot);
@@ -160,7 +196,8 @@ it("未发送的新对话与已保存的空对话有不同标题，保留明确�
   const { fetch } = renderChat();
   expect(await screen.findByRole("heading", { name: "开始新对话" })).toBeVisible();
   expect(within(screen.getByRole("region", { name: "对话起点" })).getByText(ws.project.name)).toBeVisible();
-  expect(screen.getByRole("button", { name: "查看受控原件" })).toHaveAttribute("data-variant", "default");
+  expect(screen.getByRole("button", { name: "编制整本 SOP 草稿" })).toHaveAttribute("data-variant", "default");
+  expect(screen.getByRole("button", { name: "查看受控原件" })).toBeVisible();
   expect(fetch.mock.calls.every(([, options]) => !options?.method || options.method === "GET")).toBe(true);
 
   cleanup();
@@ -200,11 +237,13 @@ it("问答模式的空对话和 / 菜单只推荐只读操作，切回计划恢�
 
   await changeMode("派活", "问答");
   const starters = within(screen.getByRole("region", { name: "对话起点" }));
+  expect(starters.queryByRole("button", { name: "编制整本 SOP 草稿" })).not.toBeInTheDocument();
   expect(starters.queryByRole("button", { name: "生成 XLSX 与独立复审" })).not.toBeInTheDocument();
   expect(starters.queryByRole("button", { name: "起草工序 010" })).not.toBeInTheDocument();
   expect(starters.getByRole("button", { name: "核对工序 010" })).toBeEnabled();
   let menu = await openCommands();
   expect(within(menu).queryByRole("menuitem", { name: "生成 XLSX 与独立复审" })).not.toBeInTheDocument();
+  expect(within(menu).queryByRole("menuitem", { name: "编制整本 SOP 草稿" })).not.toBeInTheDocument();
   expect(within(menu).queryByRole("menuitem", { name: "起草工序 010" })).not.toBeInTheDocument();
 
   fireEvent.keyDown(menu, { key: "Escape" });

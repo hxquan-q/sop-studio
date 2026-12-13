@@ -12,6 +12,10 @@ export type PromptStarter = Extract<Starter, { prompt: string }>;
 
 const SOURCES: Route = { page: "project" };
 const ENGINEER = "不要代替工程师确认草稿、署名或放行。";
+const WHOLE_BOOK: PromptStarter = {
+  label: "编制整本 SOP 草稿",
+  prompt: `请根据当前项目的受控资料和本次附件，按完整工艺路线为产线员工编制整本 SOP 草稿。逐道工序写清生产 BOM 分料与用量、操作步骤和自检要点，用核实过的 STEP 实例配局部图。保留出处，只有资料不足或需要我裁定时再问我。交付可编辑的 XLSX，独立复审这次修订并列出待核项。${ENGINEER}`,
+};
 
 /** 按项目资料和当前工序给出的下一步；空对话的起点和输入框的 / 快捷指令共用。 */
 export function starterPrompts(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined, mode: ChatMode) {
@@ -19,7 +23,12 @@ export function starterPrompts(ws: Workspace | undefined, snapshot: FolderState 
 }
 
 function nextSteps(ws: Workspace | undefined, snapshot: FolderState | undefined, focus: Reference | undefined, mode: ChatMode): Starter[] {
-  if (!ws) return [];
+  if (!ws || ws.project.id !== ws.projectId) return [];
+  const steps = contextSteps(ws, snapshot, focus, mode);
+  return mode === "dispatch" ? [WHOLE_BOOK, ...steps] : steps;
+}
+
+function contextSteps(ws: Workspace, snapshot: FolderState | undefined, focus: Reference | undefined, mode: ChatMode): Starter[] {
   if (!ws.project.folder) return [{ label: "查看资料并绑定文件夹", route: SOURCES }];
   const folder = snapshot?.projectId === ws.projectId ? snapshot : undefined;
   if (!folder) return [{ label: "查看受控原件", route: SOURCES }];
