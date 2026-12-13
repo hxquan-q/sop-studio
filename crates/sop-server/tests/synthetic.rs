@@ -3659,6 +3659,47 @@ async fn mcp_plan_mode_waits_for_approval() -> TestResult {
 }
 
 #[tokio::test]
+async fn mcp_generate_reports_step_omission_and_rechecks_the_corrected_draft() -> TestResult {
+    let chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let mut version = chat.main.ok("page", json!({"pageId":"OP2"})).await?["version"].clone();
+    for (revision, step) in [(1, "核对间隙"), (2, "涂胶水后核对间隙")] {
+        let written = chat
+            .main
+            .ok(
+                "write_page",
+                json!({
+                    "pageId":"OP2", "baseVersion":version,
+                    "cells":[{"target":{"kind":"text","section":"steps","index":1},
+                        "value":step, "rationale":"按本页物料表核对操作",
+                        "sources":[{"kind":"bom","reference":"工序二物料表第 3 行"}]}]
+                }),
+            )
+            .await?;
+        version = written["version"].clone();
+        let generated = chat.main.ok("generate", json!({})).await?;
+        assert_eq!(generated["revision"], revision);
+        let checked = chat.main.ok("check", json!({})).await?;
+        assert_eq!(checked["revision"], revision);
+        assert_eq!(generated["check"], checked);
+        assert_eq!(
+            checked["problems"]
+                .as_array()
+                .ok_or("没有检查结果")?
+                .iter()
+                .any(|p| p
+                    .as_str()
+                    .is_some_and(|s| s.contains("agent-steps:OP2:C-003"))),
+            revision == 1
+        );
+        let review = chat.main.ok("review", json!({"revision":revision})).await?;
+        assert_eq!(review["sha256"], generated["sha256"]);
+        assert_eq!(review["current"], true);
+        assert_eq!(review["gate"], "draft");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_generate_and_check_work_when_the_output_copy_fails() -> TestResult {
     let mut chat = chat(ChatMode::Dispatch, Some(ID))?;
     let folder = chat._dir.path().join("示例产品");

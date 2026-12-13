@@ -267,12 +267,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_targets",
         access: Access::All,
-        description: "读取工序页版本、图位和分料。用 slot（从 0 起）读取指定图位已保存的 CAD 实例选择；用 materialSeq 查看本页某物料的归档 BOM 候选。两参数不同时使用，均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
+        description: "读取工序页版本、图位和分料。用 slot（从 0 起）读取指定图位已保存的 CAD 实例、图片路径和机位。surfaceHit 是同一焦点路径的可见面拾取锚点与所连标注，null 表示无此证据，不代替人工核图。用 materialSeq 查看本页某物料的归档 BOM 候选。两参数不同时使用，均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
     },
     ToolDef {
         name: "render_status",
         access: Access::All,
-        description: "查出图作业的进度和结果。",
+        description: "查出图作业的进度和结果。完成后可用 render_targets 传 pageId、slot（分格时加 cell）核对当前图位的实例与标注。",
     },
     ToolDef {
         name: "view_image",
@@ -302,7 +302,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "generate",
         access: Access::Main,
-        description: "按当前页面生成修订并自动复审，返回准确的 revision、文件摘要、判定和发现数。用这个 revision 调用 review 查看同一修订的详情。",
+        description: "按当前页面生成修订并自动复审，返回 revision、文件摘要、判定、发现数和同版 check 首批问题。按 revision 调 review 核对；有依据的问题直接修草稿，改完重新生成核查。",
     },
     ToolDef {
         name: "add_task",
@@ -1172,6 +1172,28 @@ struct CheckArgs {
 /// check 每次列出的问题条数。
 const CHECK_PROBLEMS: usize = 10;
 
+fn check_page(report: sop_store::CheckReport, offset: usize) -> Value {
+    let total = report.problems.len();
+    let shown: Vec<String> = report
+        .problems
+        .into_iter()
+        .skip(offset)
+        .take(CHECK_PROBLEMS)
+        .collect();
+    let next = offset.saturating_add(shown.len());
+    let mut out = json!({
+        "revision": report.revision,
+        "total": total,
+        "offset": offset,
+        "next": (next < total).then_some(next),
+        "problems": shown,
+    });
+    if report.revision.is_none() {
+        out["note"] = json!("当前页面还没有对应的修订，复审发现要 generate 后才更新");
+    }
+    out
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanArgs {
@@ -2037,6 +2059,33 @@ fn saved_slot_cad(
     let ViewSource::Cad { recipe } = &view.source else {
         return Ok(Value::Null);
     };
+    // 只报告同一视图中有 CAD 依据的精确命中，不把子件的锚点或同名标签借给焦点件。
+    let surface_hit = |selector: &sop_model::Selector| -> Option<Value> {
+        if selector.role != SelectorRole::Focus
+            || !recipe.verified.iter().any(|source| {
+                source.kind == sop_model::SourceKind::Cad
+                    && source.reference == selector.occurrence_path
+            })
+        {
+            return None;
+        }
+        let mut hits = view.anchors.iter().filter(|anchor| {
+            anchor.occurrence_path.as_deref() == Some(selector.occurrence_path.as_str())
+        });
+        let anchor = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        let label = page
+            .callouts
+            .iter()
+            .find(|callout| {
+                callout.panel_id == panel.id
+                    && callout.anchor_id.as_deref() == Some(anchor.id.as_str())
+            })
+            .map(|callout| &callout.text);
+        Some(json!({"anchorId": anchor.id, "label": label}))
+    };
     let selectors = recipe
         .selectors
         .iter()
@@ -2044,6 +2093,7 @@ fn saved_slot_cad(
             json!({
                 "occurrence": selector.occurrence_path,
                 "role": selector.role,
+                "surfaceHit": surface_hit(selector),
                 "materialEvidence": (selector.role == SelectorRole::Focus)
                     .then(|| selection_material_evidence(record, page, &selector.occurrence_path)),
             })
@@ -2051,6 +2101,9 @@ fn saved_slot_cad(
         .collect();
     Ok(json!({
         "viewId": view.id,
+        "image": panel.image,
+        "style": recipe.style,
+        "direction": recipe.direction,
         "side": recipe.side,
         "purpose": view.purpose,
         "intent": recipe.intent,
@@ -2856,6 +2909,11 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let count = |s: Severity| {
                 audit.map_or(0, |x| x.findings.iter().filter(|f| f.severity == s).count())
             };
+            // 归档已成功。检查失败或页面已变时仍交回原修订，不把它误报成零问题。
+            let check = match store.check_problems(pid, None) {
+                Ok(report) if report.revision == Some(rev.number) => check_page(report, 0),
+                _ => Value::Null,
+            };
             let mut out = json!({
                 "revision": rev.number,
                 "sha256": rev.file.sha256,
@@ -2863,7 +2921,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "gate": review.gates.iter().find(|g| g.revision == rev.number).map(|g| g.gate),
                 "blocking": count(Severity::Blocking),
                 "review": count(Severity::Review),
-                "note": "用 review 看复审发现，用 check 看还剩哪些问题",
+                "check": check,
+                "note": "用本次 revision 调 review 核对。check 为 null 时另调 check，按 next 翻页并核对修订号。可据原件修复的直接改稿再生成；缺依据的列为待裁定。",
             });
             if rev.output_skipped.is_some() {
                 out["outputSkipped"] =
@@ -2921,25 +2980,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let a: CheckArgs = parse(args)?;
             let scope = (!a.operation_ids.is_empty()).then_some(a.operation_ids.as_slice());
             let report = store.check_problems(ctx.project()?, scope)?;
-            let total = report.problems.len();
-            let shown: Vec<String> = report
-                .problems
-                .into_iter()
-                .skip(a.offset)
-                .take(CHECK_PROBLEMS)
-                .collect();
-            let next = a.offset.saturating_add(shown.len());
-            let mut out = json!({
-                "revision": report.revision,
-                "total": total,
-                "offset": a.offset,
-                "next": (next < total).then_some(next),
-                "problems": shown,
-            });
-            if report.revision.is_none() {
-                out["note"] = json!("当前页面还没有对应的修订，复审发现要 generate 后才更新");
-            }
-            Ok(Output::json(out))
+            Ok(Output::json(check_page(report, a.offset)))
         }
         "propose_plan" => {
             let a: PlanArgs = parse(args)?;

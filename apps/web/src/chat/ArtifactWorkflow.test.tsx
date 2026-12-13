@@ -9,6 +9,7 @@ import type { Revision } from "../model/Revision";
 import type { WorkbookArtifact } from "../model/WorkbookArtifact";
 import { routeHref } from "../lib/route";
 import { replay } from "./replay";
+import { readDirectory } from "./turnNavigation";
 
 const model = { providerId: "p", model: "local" };
 const pid = "project", pageId = "second", panelId = "Panel_second_1", at = "2026-01-01T00:00:00Z";
@@ -109,15 +110,17 @@ it("工程师从对话定位续页第二图位并查看历史 XLSX，全程不�
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
 });
 
-it("完成后只把本轮最后核验的 XLSX 放在回复和改动之后，首个操作直接下载原修订", async () => {
+it.each([false, true])("完成后只把本轮最后核验的 XLSX 放在回复和改动之后，首个操作直接下载原修订（上下文整理：%s）", async (compact) => {
   const current = { ...wb, revision: 2, sha256: record(2).file.sha256 };
   const stream: EventBody[] = [
     start, write, tool(), result(wb),
     { ...tool(), callId: "second" }, { ...result(current), callId: "second" },
+    ...(compact ? [{ kind: "compacted" } as const] : []),
     { ...tool("review"), callId: "review" }, { ...result(), callId: "review" },
     { kind: "reply", text: "已生成可编辑草稿。" }, finish,
   ];
-  const fetcher = serve({ stream: stream.map((body, i) => evt(body, i + 1)) });
+  const timeline = stream.map((body, i) => evt(body, i + 1));
+  const fetcher = serve({ stream: timeline });
   render(<App />);
   const latest = await screen.findByRole("group", { name: "SOP 工作簿 · R2" }, hydrated);
   const prior = screen.getByRole("group", { name: "SOP 工作簿 · R1" });
@@ -128,6 +131,10 @@ it("完成后只把本轮最后核验的 XLSX 放在回复和改动之后，首�
   expect(precedes(reply, latest)).toBe(true);
   expect(precedes(changes, latest)).toBe(true);
   expect(latest.parentElement).toHaveAttribute("id", "transcript:turn:6");
+  const entry = readDirectory({ state: replay(timeline), feedAvailable: true, stopping: false, cid: "con", conversationProject: pid,
+    ws: { projectId: pid, project, pages: [sheet], revisions: [record(1), record(2)] } }).find((row) => row.title === "SOP 工作簿 · R2");
+  expect(entry?.focusId).toBe(latest.parentElement!.id);
+  expect(latest.closest("[data-message-id]")).toHaveAttribute("data-message-id", entry?.messageId);
   const [download, review] = within(latest).getAllByRole("link");
   expect(download).toHaveAccessibleName("下载 XLSX · R2 · 装配项目");
   expect(download).toHaveAttribute("href", "/api/projects/project/revisions/2/file");
