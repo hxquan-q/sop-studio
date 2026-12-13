@@ -3493,7 +3493,13 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = drafter.tool_names().await?;
     assert!(names.iter().any(|n| n == "write_page"));
     assert!(!names.iter().any(|n| n == "generate" || n == "ask"));
-    for main_only in ["generate", "open_folder", "update_project"] {
+    for main_only in [
+        "generate",
+        "open_folder",
+        "update_project",
+        "read_note",
+        "write_note",
+    ] {
         let refused = drafter.blocked(main_only, json!({})).await?;
         assert!(refused.contains("没有工具"), "{refused}");
     }
@@ -3741,6 +3747,15 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
 #[tokio::test]
 async fn mcp_ask_mode_reads_but_does_not_write() -> TestResult {
     let chat = chat(ChatMode::Ask, Some(ID))?;
+    chat.main.ok("read_note", json!({})).await?;
+    let denied = chat
+        .main
+        .blocked(
+            "write_note",
+            json!({"baseVersion": 0, "text": "草稿", "rationale": "只读模式"}),
+        )
+        .await?;
+    assert!(denied.contains("问答模式"));
     let base = chat.main.ok("page", json!({"pageId": "OP2"})).await?["version"].clone();
     let reason = chat
         .main
@@ -4150,6 +4165,64 @@ fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
         zip.write_all(body.as_bytes())?;
     }
     Ok(zip.finish()?.into_inner())
+}
+
+#[tokio::test]
+async fn mcp_updates_one_project_note_without_touching_workbooks() -> TestResult {
+    let chat = chat(ChatMode::Dispatch, Some(ID))?;
+    let main = &chat.main;
+    let empty = main.ok("read_note", json!({})).await?;
+    assert_eq!(empty["version"], 0);
+    let initial = "工序二：支架用量待核。\n";
+    let create = json!({"baseVersion":0, "text":initial, "rationale":"整理工序二交接项"});
+    let first = main.ok("write_note", create.clone()).await?;
+    assert_eq!(first["version"], 1);
+    let snapshot = main.ok("read_note", json!({})).await?;
+    assert_eq!(snapshot["text"], initial);
+    assert_eq!(snapshot["turnId"], chat.turn);
+    let changed = "工序二：支架用量见 BOM。\n后续：核对配图。\n";
+    let second = main
+        .ok(
+            "write_note",
+            json!({
+                "baseVersion":snapshot["version"], "text":changed, "rationale":"补充核图交接项"
+            }),
+        )
+        .await?;
+    assert_eq!(second["version"], 2);
+    main.blocked("write_note", create).await?;
+    main.blocked(
+        "write_note",
+        json!({
+            "baseVersion":2, "path":"media/a.png", "text":"替换", "rationale":"不应允许路径"
+        }),
+    )
+    .await?;
+    assert_eq!(main.ok("read_note", json!({})).await?["text"], changed);
+    let basis = "按工程师补充的 BOM 第三行纠正依据";
+    let mut correction = json!({"baseVersion":2, "text":changed, "rationale":basis});
+    let corrected = main.ok("write_note", correction.clone()).await?;
+    assert_eq!(corrected["version"], 3);
+    assert_eq!(corrected["path"], second["path"]);
+    assert_eq!(main.ok("read_note", json!({})).await?["rationale"], basis);
+    main.blocked("write_note", correction.clone()).await?;
+    correction["baseVersion"] = json!(3);
+    assert_eq!(main.ok("write_note", correction).await?, corrected);
+    for (entry, bytes) in [(&first, initial.as_bytes()), (&second, changed.as_bytes())] {
+        let sha = sha256_hex(bytes);
+        assert_eq!(entry["sha256"], sha);
+        let path = entry["path"].as_str().ok_or("缺少草稿路径")?;
+        assert_eq!(path, format!("agent-notes/{sha}.txt"));
+        let file = send(&main.app, get(&format!("/api/projects/{ID}/files/{path}"))?).await?;
+        assert_eq!(file.status, StatusCode::OK);
+        assert_eq!(file.body, bytes);
+    }
+    assert_eq!(
+        fs::read(chat.side.project_file(ID, "media/a.png")?)?,
+        b"panel-image"
+    );
+    assert!(chat.side.revisions(ID)?.is_empty());
+    Ok(())
 }
 
 /// 工程师选好文件夹，主 Agent 从清单发现工艺说明，不需要工程师再给路径。

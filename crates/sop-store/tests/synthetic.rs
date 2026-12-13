@@ -2366,6 +2366,15 @@ fn drafted_page_reports_materials_missing_from_its_steps() -> TestResult {
 
     let version = store.versioned_page(ID, "OP2")?.version;
     store.write_drafts(ID, "OP2", &turn, &agent(), version, vec![step("核对间隙")])?;
+    let pending = store.check_problems(ID, Some(&["OP2".to_owned()]))?;
+    assert_eq!(pending.revision, None);
+    assert!(
+        pending
+            .problems
+            .iter()
+            .any(|p| p.contains("agent-steps:OP2:C-003")),
+        "{pending:?}"
+    );
     let rev = store.generate(ID)?;
     assert_eq!(unnamed(&store)?, ["agent-steps:OP2:C-003"]);
     // check 报出当前修订复审拦下的发现，草稿未确认的那条留给工程师，不报。

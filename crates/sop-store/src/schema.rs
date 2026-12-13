@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS page_writes (
 );
 CREATE INDEX IF NOT EXISTS page_writes_turn ON page_writes (turn_id);
 CREATE INDEX IF NOT EXISTS page_writes_page ON page_writes (project_id, page_id);
+CREATE TABLE IF NOT EXISTS project_notes (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (project_id, version)
+);
 CREATE TABLE IF NOT EXISTS panel_writes (
     project_id TEXT NOT NULL,
     id TEXT NOT NULL,
