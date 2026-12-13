@@ -48,12 +48,13 @@ const NO_MENTIONS: string[] = [];
 const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity-50";
 
 export function Composer({
-  draftKey, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
+  draftKey, draftProjectId, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
   attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true, commands = [],
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
+  draftProjectId?: string;
   ws?: Workspace;
   /** 成品 SOP 可以回传复审到的项目：这段对话所属、且正打开着的项目。 */
   projectId?: string;
@@ -95,7 +96,7 @@ export function Composer({
   const statusId = useId();
   const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
   const [selection, setSelection] = useState<{ projectId?: string; ids: string[] }>(
-    () => ({ projectId: mentionProject, ids: readDraft(draftKey).mentions }));
+    () => ({ projectId: mentionProject, ids: readDraft(draftKey, draftProjectId).mentions }));
   const mentions = mentionProject && selection.projectId === mentionProject ? selection.ids : NO_MENTIONS;
   function setMentions(ids: string[]) {
     if (!mentionProject) return;
@@ -158,7 +159,7 @@ export function Composer({
     };
   }, []);
 
-  useEffect(() => saveDraft(draftKey, { mentions }), [draftKey, mentions]);
+  useEffect(() => saveDraft(draftKey, { mentions }, draftProjectId), [draftKey, mentions, draftProjectId]);
 
   useEffect(() => {
     if (!pickRef) return;

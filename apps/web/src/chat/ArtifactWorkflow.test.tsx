@@ -161,6 +161,13 @@ it("从本轮交付对照 R2 续改，摘要只用公开标题，编辑后仍发
   expect(trace.querySelector("summary")).toHaveTextContent("复审工作簿");
   expect(trace).not.toHaveTextContent("synthetic-private");
   const input = screen.getByLabelText("消息") as HTMLTextAreaElement;
+  const file = new File(["sample"], "补充.txt", { type: "text/plain" });
+  fireEvent.change(document.querySelector('input[type="file"][multiple]')!, { target: { files: [file] } });
+  fireEvent.click(revise);
+  expect(input).toHaveValue("");
+  const remove = screen.getByRole("button", { name: "移除 补充.txt" });
+  expect(screen.getByText(/保留现有内容，请先处理后再续改/)).toBeVisible();
+  fireEvent.click(remove);
   fireEvent.click(revise);
   expect(input).toHaveFocus();
   expect(input.value).toMatch(/对照.*R2.*草稿/);

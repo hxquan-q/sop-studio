@@ -179,6 +179,7 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   const writes = () => fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
   render(<App />);
   await screen.findByRole("button", { name: "添加项目资料" });
+  fireEvent.change(screen.getByLabelText("消息"), { target: { value: "没有项目的未发草稿" } });
   fireEvent.click(screen.getByRole("button", { name: "打开项目文件夹" }));
   fireEvent.change(await screen.findByLabelText("文件夹"), { target: { value: folder } });
   fireEvent.click(screen.getByRole("button", { name: "打开" }));
@@ -192,6 +193,7 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   expect(window.location.search + window.location.hash).toBe("?project=p1");
   expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
   expect(screen.queryByRole("button", { name: "去掉焦点" })).toBeNull();
+  expect(screen.getByLabelText("消息")).toHaveValue("");
   fireEvent.click(screen.getByRole("button", { name: "编制整本 SOP 草稿" }));
   expect(screen.getByLabelText("消息")).toHaveFocus();
   expect(writes()).toHaveLength(1);
@@ -201,6 +203,7 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   const message = JSON.parse(writes()[2]![1]!.body as string).message;
   expect(message).toEqual({ text: expect.stringContaining("整本 SOP"), mentions: [], attachments: [] });
   expect(message.text).not.toContain(folder);
+  expect(sessionStorage.getItem("sop-studio.draft:")).toContain("没有项目的未发草稿");
 });
 
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {

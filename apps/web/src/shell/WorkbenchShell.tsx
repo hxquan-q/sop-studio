@@ -227,7 +227,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           onLayoutChanged={layoutChanged}>
           <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
             <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showAgent}>
-              <ChatPanel ws={ws} folder={chat.folderStatusUnknown ? undefined : chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
+              <ChatPanel key={chat.currentProjectId} draftProjectId={chat.currentProjectId} ws={ws} folder={chat.folderStatusUnknown ? undefined : chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                 currentPage={currentPage} onOpenChangePage={openChangePage}
                 settings={settings} projectNames={names} visible={showAgent} settingsActive={settingsActive}
                 onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
