@@ -330,8 +330,18 @@ export function ChatPanel({
     editPlan: () => input.current?.focus(),
   };
 
+  const unassigned = !cid && !draft && draftProjectId && scopedWorkspace && inputAvailable && usable
+    ? readDraft(undefined).text : "";
   const alert = (
     <>
+      {unassigned.trim() && (
+        <Button type="button" size="xs" variant="outline" onClick={() => {
+          if (!stillActive()) return;
+          if (!restore.current?.(unassigned)) {
+            setRecoveryNotice("输入框有待发内容，已保留。请先处理后再复制。");
+          }
+        }}>复制未选项目时的输入</Button>
+      )}
       {(selectionUnavailable || (ready && !usable && state.items.length > 0)) && (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-warning/25 bg-warning-soft px-2.5 py-2">
           <p role="status" className="text-xs font-medium text-warning">{selectionUnavailable ? "当前模型不可用" : setupTitle}</p>

@@ -204,6 +204,10 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   expect(message).toEqual({ text: expect.stringContaining("整本 SOP"), mentions: [], attachments: [] });
   expect(message.text).not.toContain(folder);
   expect(sessionStorage.getItem("sop-studio.draft:")).toContain("没有项目的未发草稿");
+  fireEvent.click(screen.getByRole("button", { name: "新对话" }));
+  fireEvent.click(await screen.findByRole("button", { name: "复制未选项目时的输入" }));
+  expect(screen.getByLabelText("消息")).toHaveValue("没有项目的未发草稿");
+  expect(writes()).toHaveLength(3);
 });
 
 it("重新打开当前项目的文件夹后，输入框里的字还在", async () => {
