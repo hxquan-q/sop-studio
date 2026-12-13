@@ -16,8 +16,8 @@ use serde::Deserialize;
 use sop_agent::{AgentError, ProviderDraft, test_connection};
 use sop_model::{
     ActivityStage, Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings,
-    ConnectionTest, Conversation, EventBody, JobState, PageWrite, Revision, SubAgentState,
-    TaskState, Turn, TurnOutcome, UserMessage,
+    ConnectionTest, Conversation, DraftWorkbookPreview, EventBody, JobState, PageWrite, Revision,
+    SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
@@ -695,7 +695,7 @@ async fn revision_drafts(
     State(state): State<AppState>,
     Path((id, n)): Path<(String, u32)>,
     Query(request): Query<DraftRevisionQuery>,
-) -> ApiResult<Json<Vec<PageWrite>>> {
+) -> ApiResult<Json<DraftWorkbookPreview>> {
     let jobs = state.renders.clone();
     with_store(&state, move |s| {
         crate::renders::check_idle(&jobs, &id)?;

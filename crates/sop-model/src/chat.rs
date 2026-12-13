@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{FieldRef, Page, Source};
+use crate::{FieldRef, MaterialLine, Page, Source};
 
 /// 对话里的固定上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -599,6 +599,24 @@ pub enum WriteState {
     Draft,
     Confirmed { by: String, at: String },
     Reverted { by: String, at: String },
+}
+
+/// 人工确认前，来自同一修订生成输入的草稿写入与各页完整物料表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DraftWorkbookPreview {
+    pub writes: Vec<PageWrite>,
+    pub materials: Vec<DraftPageMaterials>,
+}
+
+/// 一张待确认页最终要使用的所有物料，按行排列；空表也明确返回。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DraftPageMaterials {
+    pub page_id: String,
+    pub rows: Vec<MaterialLine>,
 }
 
 /// 带版本号的页面。写入时带上读到的版本，别人先改过就会被拒绝。

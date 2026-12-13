@@ -43,10 +43,15 @@ function fixture(start: number | null = 2, batch = false) {
     if (pathname === "/api/projects/demo/pages") return Response.json(batch
       ? [workInstruction, { ...workInstruction, id: "sheet-b", sheetName: "合成续页" }] : [workInstruction]);
     if (batch && url === `/api/projects/demo/revisions/2/drafts?sha256=${revision(2).file.sha256}`) {
-      return Response.json([
+      const writes = [
         { pageId: "sheet-a", target: { kind: "header", field: "esd" }, before: "", after: "是" },
         { pageId: "sheet-b", target: { kind: "operation", operationId: "op" }, before: "其他", after: "装配" },
-      ].map((write) => ({ ...write, projectId: "demo", state: { kind: "draft" }, turnId: "c-t1", sources: [], rationale: "合成依据" })));
+      ].map((write) => ({ ...write, projectId: "demo", state: { kind: "draft" }, turnId: "c-t1", sources: [], rationale: "合成依据" }));
+      const rows: Page["materials"] = [{
+        seq: 1, partNo: "MAT-42", name: "合成胶带", role: { kind: "consumable" }, occurrences: [], sources: [],
+        qtyPage: { kind: "measured", value: 2.5, unit: "m" }, qtyProduct: { kind: "measured", value: 7.5, unit: "m" },
+      }];
+      return Response.json({ writes, materials: [{ pageId: "sheet-b", rows: [] }, { pageId: "sheet-a", rows }] });
     }
     if (batch && init?.method === "POST" && pathname === "/api/projects/demo/revisions/2/drafts/confirm") return result;
     if (pathname === "/api/projects/demo/review") {
@@ -94,6 +99,14 @@ it("整本确认先核对本版草稿，只提交一次版本与摘要，跳转�
   expect(dialog).toHaveTextContent(p.name);
   expect(within(dialog).getByText("是")).toBeVisible();
   expect(within(dialog).getByText("装配")).toBeVisible();
+  // 这两页只有表头和类别写入，不能从逐格记录推断完整用料，空表也需明确。
+  const materials = within(dialog).getByRole("table", { name: "合成装配 · 确认后物料表" });
+  expect(materials).toHaveTextContent("MAT-42");
+  expect(materials).toHaveTextContent("合成胶带");
+  expect(materials).toHaveTextContent("耗材");
+  expect(within(materials).getByRole("cell", { name: "2.5 m" })).toBeVisible();
+  expect(within(materials).getByRole("cell", { name: "7.5 m" })).toBeVisible();
+  expect(within(dialog).getByText("确认后物料表 · 0 行")).toBeVisible();
   expect(dialog).toHaveTextContent(revision(2).file.sha256);
   const submit = within(dialog).getByRole("button", { name: "确认并生成 SOP" });
   expect(submit).toBeDisabled();

@@ -5,10 +5,13 @@ import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescript
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { errorText, projectFileUrl } from "../../lib/api";
 import { confirmDrafts, engineerName, rememberEngineer, revertDrafts, revisionDrafts } from "../../lib/chat";
+import { formatQuantity, materialAttrLabels, roleLabel } from "../../lib/labels";
 import { useResource } from "../../lib/useResource";
+import type { MaterialLine } from "../../model/MaterialLine";
 import type { Page } from "../../model/Page";
 import type { PageWrite } from "../../model/PageWrite";
 import type { Revision } from "../../model/Revision";
@@ -140,12 +143,43 @@ export function BatchConfirmDrafts(props: BatchProps) {
       {open && <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>核对 R{props.revision.number} 草稿 · {props.pages.length} 页</DialogTitle>
-          <DialogDescription className="text-xs wrap-anywhere">{props.projectName} · 仅生成新修订，不签署或发布</DialogDescription>
+          <DialogDescription className="text-xs wrap-anywhere">{props.projectName}</DialogDescription>
           <code className="text-xs break-all text-muted-foreground">SHA-256 · {props.revision.file.sha256}</code>
         </DialogHeader>
         <BatchForm {...props} busy={busy} setBusy={setBusy} close={() => setOpen(false)} />
       </DialogContent>}
     </Dialog>
+  );
+}
+
+/** 只显示此修订核验过的整页结果；逐格写入不足以还原原表或推断删除。 */
+function FinalMaterials({ sheetName, rows }: { sheetName: string; rows: MaterialLine[] }) {
+  return (
+    <div className="mb-2">
+      <p className="mb-1 text-xs font-medium">确认后物料表 · {rows.length} 行</p>
+      {rows.length > 0 && <Table aria-label={`${sheetName} · 确认后物料表`}
+        className="table-fixed text-xs tabular-nums [&_td]:p-1 [&_td]:whitespace-normal [&_th]:h-auto [&_th]:p-1 [&_th]:whitespace-normal">
+        <TableHeader className="bg-muted/50">
+          <TableRow>
+            <TableHead className="w-8">序号</TableHead>
+            <TableHead>{materialAttrLabels.partNo} / {materialAttrLabels.name}</TableHead>
+            <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyPage}</TableHead>
+            <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyProduct}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => <TableRow key={row.seq}>
+            <TableCell>{row.seq}</TableCell>
+            <TableCell>
+              <code className="block">{row.partNo}</code>{row.name}
+              <span className="ml-1.5 text-muted-foreground">{roleLabel(row.role) ?? "直接投料"}</span>
+            </TableCell>
+            <TableCell className="text-right">{formatQuantity(row.qtyPage)}</TableCell>
+            <TableCell className="text-right">{formatQuantity(row.qtyProduct) || "—"}</TableCell>
+          </TableRow>)}
+        </TableBody>
+      </Table>}
+    </div>
   );
 }
 
@@ -157,19 +191,23 @@ function BatchForm({ projectId, revision, pages, disabled, onConfirm, busy, setB
   const [name, setName] = useState(() => engineerName());
   const [error, setError] = useState("");
   const load = useCallback(async (signal: AbortSignal) => {
-    const writes = await revisionDrafts(projectId, revision, signal);
-    const grouped = new Map<string, PageWrite[]>();
+    const { writes, materials } = await revisionDrafts(projectId, revision, signal);
+    if (!Array.isArray(writes) || !Array.isArray(materials)) throw new Error("未取得完整草稿和物料表，请重新核对");
+    const grouped = new Map<string, { rows: MaterialLine[]; writes: PageWrite[] }>();
+    for (const { pageId, rows } of materials) {
+      if (grouped.has(pageId) || !Array.isArray(rows)) throw new Error("草稿物料表不完整，请重新核对");
+      grouped.set(pageId, { rows, writes: [] });
+    }
     for (const write of writes) {
-      if (write.projectId !== projectId || write.state.kind !== "draft") throw new Error("草稿状态已变化，请重新核对");
-      const group = grouped.get(write.pageId) ?? [];
-      group.push(write);
-      grouped.set(write.pageId, group);
+      const group = grouped.get(write.pageId);
+      if (!group || write.projectId !== projectId || write.state.kind !== "draft") throw new Error("草稿状态已变化，请重新核对");
+      group.writes.push(write);
     }
     return grouped;
   }, [projectId, revision]);
   const { result } = useResource(load);
   const complete = result.status === "ready" && pages.length > 0 && result.data.size === pages.length
-    && pages.every((page) => result.data.has(page.id));
+    && pages.every((page) => result.data.get(page.id)?.writes.length);
   const assetUrl = (path: string) => projectFileUrl(projectId, path);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -198,10 +236,15 @@ function BatchForm({ projectId, revision, pages, disabled, onConfirm, busy, setB
         : !complete ? <p className={alertClass} role="alert">草稿页已变化，请重新核对</p>
         : <div role="region" aria-label="整本草稿差异" tabIndex={0}
             className="min-h-24 divide-y overflow-y-auto rounded-md border px-3 wrap-anywhere">
-            {pages.map((page) => <section key={page.id} className="py-2.5">
-              <h3 className="mb-2 text-sm font-semibold">{page.header.operationCode} · {page.sheetName}</h3>
-              <ChangeList cells={draftCells(result.data.get(page.id) ?? [])} assetUrl={assetUrl} />
-            </section>)}
+            {pages.map((page) => {
+              const group = result.data.get(page.id)!;
+              return <section key={page.id} className="py-2.5">
+                <h3 className="mb-2 text-sm font-semibold">{page.header.operationCode} · {page.sheetName}</h3>
+                <FinalMaterials sheetName={page.sheetName} rows={group.rows} />
+                <h4 className="mb-1 text-xs font-medium">草稿写入记录</h4>
+                <ChangeList cells={draftCells(group.writes)} assetUrl={assetUrl} />
+              </section>;
+            })}
           </div>}
       {error && <p className={alertClass} role="alert">{error}</p>}
       <Field>

@@ -8,6 +8,7 @@ import type { ConnectionTest } from "../model/ConnectionTest";
 import type { Conversation } from "../model/Conversation";
 import type { ConversationPatch } from "../model/ConversationPatch";
 import type { ConversationView } from "../model/ConversationView";
+import type { DraftWorkbookPreview } from "../model/DraftWorkbookPreview";
 import type { LedgerTask } from "../model/LedgerTask";
 import type { ModelRef } from "../model/ModelRef";
 import type { NewConversation } from "../model/NewConversation";
@@ -172,7 +173,7 @@ const revisionDraftPath = (projectId: string, revision: Revision) =>
   `${projectPath(projectId)}/revisions/${revision.number}/drafts`;
 
 export function revisionDrafts(projectId: string, revision: Revision, signal: AbortSignal) {
-  return request<PageWrite[]>(`${revisionDraftPath(projectId, revision)}?sha256=${id(revision.file.sha256)}`, { signal });
+  return request<DraftWorkbookPreview>(`${revisionDraftPath(projectId, revision)}?sha256=${id(revision.file.sha256)}`, { signal });
 }
 
 /** 核对过的整本草稿和重出修订是一项原子操作，不能降级到项目级确认。 */

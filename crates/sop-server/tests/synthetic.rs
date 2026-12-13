@@ -3612,7 +3612,19 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
             &json!({"by":"工艺员", "sha256":r["sha256"]}),
         )
     };
-    for id in ["OP2", "OP3"] {
+    // 整表清空只有工序写入，不产生被移除各行的 qtyPage 写入。
+    let third = chat.main.ok("page", json!({"pageId":"OP3"})).await?;
+    chat.main
+        .ok(
+            "draft_operation",
+            json!({
+                "pageId":"OP3", "baseVersion":third["version"], "noNewMaterial":true,
+                "rationale":"本站只检查前序紧固状态"
+            }),
+        )
+        .await?;
+    for (id, step) in [("OP2", "点胶水后拧紧螺钉"), ("OP3", "检查点胶和紧固状态")]
+    {
         let p = chat.main.ok("page", json!({"pageId": id})).await?;
         chat.main
             .ok(
@@ -3620,7 +3632,7 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
                 json!({
                     "pageId": id, "baseVersion": p["version"],
                     "cells": [{"target": {"kind":"text", "section":"steps", "index":0},
-                        "value":"点胶水后拧紧螺钉", "rationale":"按装配工序核实耗材"}]
+                        "value":step, "rationale":"按装配工序核实耗材"}]
                 }),
             )
             .await?;
@@ -3670,14 +3682,22 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
     )
     .await?;
     assert_eq!(preview.status, StatusCode::OK, "{}", preview.json()?);
-    let drafts: Vec<sop_model::PageWrite> = serde_json::from_value(preview.json()?)?;
+    let preview: sop_model::DraftWorkbookPreview = serde_json::from_value(preview.json()?)?;
     assert_eq!(
-        drafts
+        preview
+            .writes
             .iter()
             .map(|d| d.page_id.as_str())
             .collect::<Vec<_>>(),
-        ["OP2", "OP2", "OP3"]
+        ["OP2", "OP2", "OP3", "OP3"]
     );
+    let [second, third] = preview.materials.as_slice() else {
+        return Err("预览必须包含两页完整物料表".into());
+    };
+    assert_eq!(second.page_id, "OP2");
+    assert_eq!(second.rows, pages[0].materials);
+    assert_eq!(third.page_id, "OP3");
+    assert!(!pages[1].materials.is_empty() && third.rows.is_empty());
     let bad = json!({"by":"工艺员", "sha256":"旧摘要"});
     for stale in [request(&r1)?, post_json(&uri(2), &bad)?] {
         assert_eq!(
@@ -3686,7 +3706,7 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
         );
     }
     assert_eq!(chat.side.page_drafts(ID, "OP2")?.len(), 2);
-    assert_eq!(chat.side.page_drafts(ID, "OP3")?.len(), 1);
+    assert_eq!(chat.side.page_drafts(ID, "OP3")?.len(), 2);
 
     let reply = send(&chat.main.app, request(&r2)?).await?;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json()?);
@@ -3697,9 +3717,11 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
         assert_eq!(chat.side.revision_bytes(ID, n)?.1, original);
     }
     assert_eq!(chat.side.gate(ID, 3)?.gate, sop_model::SignGate::Ready);
-    for id in ["OP2", "OP3"] {
+    for snapshot in &preview.materials {
+        let id = &snapshot.page_id;
         assert!(chat.side.page_drafts(ID, id)?.is_empty());
         let p = chat.side.page(ID, id)?;
+        assert_eq!(snapshot.rows, p.materials);
         assert!(
             p.overrides
                 .iter()

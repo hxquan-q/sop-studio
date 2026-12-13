@@ -6,10 +6,10 @@ use std::fs;
 use rusqlite::{OptionalExtension, params};
 use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
-    Actor, Confirmation, FieldRef, FileChange, Finding, Layout, MaterialLine, MaterialRole,
-    Operation, Page, PageWrite, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate,
-    RevisionOrigin, Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind,
-    Verdict, WorkState, WorkbookFreshness, WriteState,
+    Actor, Confirmation, DraftPageMaterials, DraftWorkbookPreview, FieldRef, FileChange, Finding,
+    Layout, MaterialLine, MaterialRole, Operation, Page, PageWrite, Project, ReviewHistory,
+    Revision, RevisionFreshness, RevisionGate, RevisionOrigin, Severity, SheetField, SheetKind,
+    SignGate, SignRole, Signature, SourceKind, Verdict, WorkState, WorkbookFreshness, WriteState,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
@@ -794,7 +794,12 @@ impl Store {
     }
 
     /// 人工确认前预览同一候选的全部写入。确认时重新核验，不信任客户端的检查结果。
-    pub fn revision_drafts(&self, id: &str, number: u32, sha256: &str) -> Result<Vec<PageWrite>> {
+    pub fn revision_drafts(
+        &self,
+        id: &str,
+        number: u32,
+        sha256: &str,
+    ) -> Result<DraftWorkbookPreview> {
         let rev = self.current(id, number, sha256)?;
         self.no_open_comments(id)?;
         let input = self.book_input(id)?;
@@ -833,7 +838,27 @@ impl Store {
             )));
         }
         drafts.sort_by(|a, b| a.page_id.cmp(&b.page_id));
-        Ok(drafts)
+        // 整表分料的写入只记用量，不能从它还原名称、移除的行或整张空表。
+        // 直接取前面已核验指纹的同一份输入，不再重读可能变化的工作页。
+        let mut by_page: BTreeMap<_, _> = input
+            .pages
+            .into_iter()
+            .map(|page| (page.id, page.materials))
+            .collect();
+        let mut materials = Vec::new();
+        for page_id in drafts.iter().map(|w| &w.page_id).collect::<BTreeSet<_>>() {
+            let rows = by_page.remove(page_id).ok_or_else(|| {
+                StoreError::Conflict(format!("当前修订缺少草稿页 {page_id}，请重新生成并核对"))
+            })?;
+            materials.push(DraftPageMaterials {
+                page_id: page_id.clone(),
+                rows,
+            });
+        }
+        Ok(DraftWorkbookPreview {
+            writes: drafts,
+            materials,
+        })
     }
 
     /// 工程师仅确认草稿。保留逐格依据与事件，新修订照常复审，不替任何角色签名。
