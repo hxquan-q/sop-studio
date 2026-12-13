@@ -16,8 +16,8 @@ use serde::Deserialize;
 use sop_agent::{AgentError, ProviderDraft, test_connection};
 use sop_model::{
     ActivityStage, Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings,
-    ConnectionTest, Conversation, EventBody, JobState, PageWrite, SubAgentState, TaskState, Turn,
-    TurnOutcome, UserMessage,
+    ConnectionTest, Conversation, EventBody, JobState, PageWrite, Revision, SubAgentState,
+    TaskState, Turn, TurnOutcome, UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
@@ -65,7 +65,11 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/conversations/{cid}/tasks/{tid}/cancel", post(cancel_task))
         .route("/turns/{tid}/writes", get(turn_writes))
         .route("/turns/{tid}/revert", post(revert_turn))
-        .route("/projects/{id}/drafts/confirm", post(confirm_all_drafts))
+        .route("/projects/{id}/revisions/{n}/drafts", get(revision_drafts))
+        .route(
+            "/projects/{id}/revisions/{n}/drafts/confirm",
+            post(confirm_revision_drafts),
+        )
         .route("/projects/{id}/pages/{page}/drafts", get(page_drafts))
         .route(
             "/projects/{id}/pages/{page}/drafts/confirm",
@@ -682,14 +686,43 @@ async fn page_drafts(
     ))
 }
 
-async fn confirm_all_drafts(
+#[derive(Deserialize)]
+struct DraftRevisionQuery {
+    sha256: String,
+}
+
+async fn revision_drafts(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<ByRequest>,
+    Path((id, n)): Path<(String, u32)>,
+    Query(request): Query<DraftRevisionQuery>,
 ) -> ApiResult<Json<Vec<PageWrite>>> {
-    Ok(Json(
-        with_store(&state, move |s| s.confirm_all_drafts(&id, &request.by)).await?,
-    ))
+    let jobs = state.renders.clone();
+    with_store(&state, move |s| {
+        crate::renders::check_idle(&jobs, &id)?;
+        s.revision_drafts(&id, n, &request.sha256)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ConfirmRevisionDrafts {
+    by: String,
+    sha256: String,
+}
+
+async fn confirm_revision_drafts(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(request): Json<ConfirmRevisionDrafts>,
+) -> ApiResult<Json<Revision>> {
+    let jobs = state.renders.clone();
+    with_store(&state, move |s| {
+        crate::renders::check_idle(&jobs, &id)?;
+        s.confirm_revision_drafts(&id, n, &request.sha256, &request.by)
+    })
+    .await
+    .map(Json)
 }
 
 async fn confirm_drafts(

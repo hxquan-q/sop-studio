@@ -6,15 +6,15 @@ use std::fs;
 use rusqlite::{OptionalExtension, params};
 use sop_ingest::{BomLine, MatchBasis};
 use sop_model::{
-    Confirmation, FieldRef, FileChange, Finding, Layout, MaterialLine, MaterialRole, Operation,
-    Page, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate, RevisionOrigin,
-    Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind, Verdict, WorkState,
-    WorkbookFreshness,
+    Actor, Confirmation, FieldRef, FileChange, Finding, Layout, MaterialLine, MaterialRole,
+    Operation, Page, PageWrite, Project, ReviewHistory, Revision, RevisionFreshness, RevisionGate,
+    RevisionOrigin, Severity, SheetField, SheetKind, SignGate, SignRole, Signature, SourceKind,
+    Verdict, WorkState, WorkbookFreshness, WriteState,
 };
 use sop_writer::book::{MediaSource, write_book_with_drafts};
 use sop_writer::{BookSheetInput, Template, WriteError};
 
-use crate::chat::{draft_findings, unnamed_materials};
+use crate::chat::{draft_findings, project_drafts, unnamed_materials};
 use crate::create::IngestRecord;
 use crate::error::{Result, StoreError, io_at};
 use crate::folder::write_output;
@@ -421,6 +421,7 @@ struct WorkbookInput {
     pages: Vec<Page>,
     hidden: BTreeSet<String>,
     drafts: BTreeSet<String>,
+    agent_drafts: Vec<PageWrite>,
     media: WorkbookMedia,
 }
 
@@ -456,7 +457,15 @@ impl WorkbookInput {
             &self.drafts,
             media,
         ))?;
-        Ok(sha256_hex(json.as_bytes()))
+        let digest = sha256_hex(json.as_bytes());
+        // 未裁定的勾选和工序类别未必改变 XLSX 字节，确认还须绑定每条待确认写入。
+        // 没有 Agent 草稿时沿用旧指纹。
+        if self.agent_drafts.is_empty() {
+            return Ok(digest);
+        }
+        Ok(sha256_hex(
+            to_json(&(digest, &self.agent_drafts))?.as_bytes(),
+        ))
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
@@ -594,8 +603,17 @@ impl Store {
         Ok(())
     }
 
+    fn input_matches(&self, id: &str, number: u32, digest: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workbook_inputs WHERE project_id = ?1 AND revision = ?2
+             AND schema_version = ?3 AND digest = ?4)",
+            params![id, number, WORKBOOK_INPUT_VERSION, digest],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 登记一个新修订：先对文件复审、与上一修订比差异，都成功后才存文件和记录。
-    /// 与最新修订字节相同时不新建，直接返回最新修订。
+    /// 同字节通常复用最新修订；待确认的 Agent 写入已变时不能把新依据挂到旧编号。
     pub(crate) fn add_revision(
         &mut self,
         id: &str,
@@ -627,14 +645,17 @@ impl Store {
         let latest = self.latest_revision(id)?;
         let sha = sha256_hex(bytes);
         if let Some(l) = latest.as_ref().filter(|l| l.file.sha256 == sha) {
-            if let Some(digest) =
-                input_digest.filter(|_| !matches!(l.origin, RevisionOrigin::ExcelReturn { .. }))
+            let Some(digest) = input_digest else {
+                return Ok(l.clone());
+            };
+            self.revision_bytes(id, l.number)?;
+            if self.input_matches(id, l.number, digest)? || project_drafts(&self.db, id)?.is_empty()
             {
-                // 内容相同仍要核对真实归档字节，不能给外部改写的文件补凭证。
-                self.revision_bytes(id, l.number)?;
-                save_workbook_input(&self.db, id, l.number, digest)?;
+                if !matches!(l.origin, RevisionOrigin::ExcelReturn { .. }) {
+                    save_workbook_input(&self.db, id, l.number, digest)?;
+                }
+                return Ok(l.clone());
             }
-            return Ok(l.clone());
         }
         let library = self.library()?;
         let (pages, return_book) = match returned {
@@ -684,7 +705,8 @@ impl Store {
         };
         update_states(&mut project, &pages, &audit.findings);
 
-        let tx = self.db.transaction()?;
+        // 可以与整本确认共用外层事务。
+        let tx = self.db.savepoint()?;
         tx.execute(
             "INSERT INTO revisions (project_id, number, sha256, body) VALUES (?1, ?2, ?3, ?4)",
             params![id, number, rev.file.sha256, to_json(&rev)?],
@@ -752,6 +774,12 @@ impl Store {
     /// 按当前配方从受控模板写出整本工作簿，登记为新修订。文件夹项目另复制一份到项目文件夹，
     /// 复制不成不算生成失败，原因记在返回修订的 `output_skipped`。
     pub fn generate(&mut self, id: &str) -> Result<Revision> {
+        let (project, mut rev, bytes) = self.generate_archive(id)?;
+        rev.output_skipped = write_output(&project, &rev, &bytes);
+        Ok(rev)
+    }
+
+    fn generate_archive(&mut self, id: &str) -> Result<(Project, Revision, Vec<u8>)> {
         let input = self.book_input(id)?;
         let digest = input.digest()?;
         let bytes = input.bytes()?;
@@ -761,12 +789,90 @@ impl Store {
             RevisionOrigin::Generated
         };
         let project = self.project(id)?;
-        let mut rev = self.add_revision(id, origin, &bytes, Some(&digest))?;
+        let rev = self.add_revision(id, origin, &bytes, Some(&digest))?;
+        Ok((project, rev, bytes))
+    }
+
+    /// 人工确认前预览同一候选的全部写入。确认时重新核验，不信任客户端的检查结果。
+    pub fn revision_drafts(&self, id: &str, number: u32, sha256: &str) -> Result<Vec<PageWrite>> {
+        let rev = self.current(id, number, sha256)?;
+        self.no_open_comments(id)?;
+        let input = self.book_input(id)?;
+        if matches!(rev.origin, RevisionOrigin::ExcelReturn { .. })
+            || !self.input_matches(id, number, &input.digest()?)?
+        {
+            return Err(StoreError::Conflict(
+                "工作页或草稿与本修订不一致，请重新生成并核对".into(),
+            ));
+        }
+        let mut drafts = input.agent_drafts;
+        if drafts.is_empty()
+            || drafts
+                .iter()
+                .any(|w| !matches!(w.actor, Actor::Agent { .. } | Actor::SubAgent { .. }))
+        {
+            return Err(StoreError::Conflict("没有可整本确认的 Agent 草稿".into()));
+        }
+        for turn in drafts.iter().map(|w| &w.turn_id).collect::<BTreeSet<_>>() {
+            if self.turn(turn)?.outcome.is_none() {
+                return Err(StoreError::Conflict(
+                    "Agent 仍在起草，请在本轮结束后核对".into(),
+                ));
+            }
+        }
+        let check = self.check_problems(id, None)?;
+        if check.revision != Some(number) || self.gate(id, number)?.gate != SignGate::Draft {
+            return Err(StoreError::Conflict(
+                "修订不再是当前草稿，请刷新后核对".into(),
+            ));
+        }
+        if let Some(first) = check.problems.first() {
+            return Err(StoreError::Conflict(format!(
+                "还有 {} 个问题，请先处理：{first}",
+                check.problems.len()
+            )));
+        }
+        drafts.sort_by(|a, b| a.page_id.cmp(&b.page_id));
+        Ok(drafts)
+    }
+
+    /// 工程师仅确认草稿。保留逐格依据与事件，新修订照常复审，不替任何角色签名。
+    pub fn confirm_revision_drafts(
+        &mut self,
+        id: &str,
+        number: u32,
+        sha256: &str,
+        by: &str,
+    ) -> Result<Revision> {
+        let (project, mut rev, bytes) = self.atomic(|store| {
+            store.revision_drafts(id, number, sha256)?;
+            let writes = store.confirm_all_drafts(id, by)?;
+            if writes
+                .iter()
+                .any(|w| !matches!(w.state, WriteState::Confirmed { .. }))
+            {
+                return Err(StoreError::Conflict("有草稿已被改写，请核对后重试".into()));
+            }
+            let result = store.generate_archive(id)?;
+            let rev = &result.1;
+            if rev.parent != Some(number)
+                || !matches!(
+                    store.gate(id, rev.number)?.gate,
+                    SignGate::Ready | SignGate::NeedsConfirmation
+                )
+            {
+                return Err(StoreError::Conflict(
+                    "重出后仍有草稿或阻断项，本次确认已撤销".into(),
+                ));
+            }
+            Ok(result)
+        })?;
+        // 事务提交前不向项目文件夹写出副本。
         rev.output_skipped = write_output(&project, &rev, &bytes);
         Ok(rev)
     }
 
-    /// 最新修订的归档确实可用，且与按当前配方写出的工作簿字节相同时返回它。
+    /// 最新归档与当前工作簿字节和待确认的 Agent 草稿一致时才返回它。
     pub fn current_revision(&self, id: &str) -> Result<Option<Revision>> {
         match self.revision_currency(id)? {
             RevisionCurrency::Current(rev) => Ok(Some(rev)),
@@ -779,11 +885,17 @@ impl Store {
             return Ok(RevisionCurrency::Stale);
         };
         self.checked_revision_data(id, &latest)?;
-        match self.book_input(id).and_then(|input| input.bytes()) {
-            Ok(bytes) if sha256_hex(&bytes) == latest.file.sha256 => {
-                Ok(RevisionCurrency::Current(latest))
+        let matches = self.book_input(id).and_then(|input| {
+            if !input.agent_drafts.is_empty()
+                && !self.input_matches(id, latest.number, &input.digest()?)?
+            {
+                return Ok(false);
             }
-            Ok(_) => Ok(RevisionCurrency::Stale),
+            Ok(sha256_hex(&input.bytes()?) == latest.file.sha256)
+        });
+        match matches {
+            Ok(true) => Ok(RevisionCurrency::Current(latest)),
+            Ok(false) => Ok(RevisionCurrency::Stale),
             // 可编辑但尚不能出表的草稿不影响已登记修订的读取；check 逐页报出写不进的地方。
             Err(StoreError::Write(
                 WriteError::CellTextLimit { .. } | WriteError::TableOverflow { .. },
@@ -999,11 +1111,11 @@ impl Store {
         let draft_findings = ingest.as_ref().map_or_else(Vec::new, |ingest| {
             sop_audit::recipe_draft_findings(project, &pages, &ingest.findings)
         });
-        let agent_drafts = crate::chat::draft_findings(&self.db, id)?;
+        let agent_drafts = project_drafts(&self.db, id)?;
         let mut drafts: BTreeSet<String> = draft_findings
             .iter()
-            .chain(&agent_drafts)
             .filter_map(|f| f.page_id.clone())
+            .chain(agent_drafts.iter().map(|write| write.page_id.clone()))
             .collect();
         // 以前登记的版式可能没有步骤格。仍可导出，但整本不能当作可下发的工艺。
         if ingest.is_some()
@@ -1021,6 +1133,7 @@ impl Store {
             pages,
             hidden,
             drafts,
+            agent_drafts,
             media: WorkbookMedia(media),
         })
     }

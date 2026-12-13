@@ -182,7 +182,7 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
   }
 }
 
-function ChangeList({ cells, onPick, assetUrl }: {
+export function ChangeList({ cells, onPick, assetUrl }: {
   cells: DraftCell[]; onPick?: (target: FieldRef) => void; assetUrl?: (path: string) => string;
 }) {
   return (

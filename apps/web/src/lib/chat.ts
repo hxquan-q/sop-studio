@@ -13,6 +13,7 @@ import type { ModelRef } from "../model/ModelRef";
 import type { NewConversation } from "../model/NewConversation";
 import type { PageWrite } from "../model/PageWrite";
 import type { ProviderDraft } from "../model/ProviderDraft";
+import type { Revision } from "../model/Revision";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { projectPath, request, requestNoContent } from "./api";
@@ -167,8 +168,16 @@ export function pageDrafts(projectId: string, pageId: string, signal?: AbortSign
   return request<PageWrite[]>(`${pagePath(projectId, pageId)}/drafts`, { signal });
 }
 
-export function confirmAllDrafts(projectId: string, by: string) {
-  return send<PageWrite[]>("POST", `/projects/${id(projectId)}/drafts/confirm`, { by });
+const revisionDraftPath = (projectId: string, revision: Revision) =>
+  `${projectPath(projectId)}/revisions/${revision.number}/drafts`;
+
+export function revisionDrafts(projectId: string, revision: Revision, signal: AbortSignal) {
+  return request<PageWrite[]>(`${revisionDraftPath(projectId, revision)}?sha256=${id(revision.file.sha256)}`, { signal });
+}
+
+/** 核对过的整本草稿和重出修订是一项原子操作，不能降级到项目级确认。 */
+export function confirmRevisionDrafts(projectId: string, revision: Revision, by: string) {
+  return send<Revision>("POST", `${revisionDraftPath(projectId, revision)}/confirm`, { by, sha256: revision.file.sha256 });
 }
 
 export function confirmDrafts(projectId: string, pageId: string, by: string) {

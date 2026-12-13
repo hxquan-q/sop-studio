@@ -61,17 +61,17 @@ export function ReviewPage({
       {notice}
       {current && latest ? (
         <>
-          {isLatest && projectId && gate?.gate !== "ready" &&
-            <ReviewPendingFigures audit={audit} pages={pages} revision={current} projectId={projectId} />}
-          <WorkbookRevision current={current} latest={latest} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
+          <WorkbookRevision current={current} latest={latest} updateActions={updateActions} revisions={revisions} verdicts={verdicts} gate={gate} diff={diff}
             verifiedSignatureCount={countVerifiedArchiveSignatures(current, signatures)}
             hasDrafts={Boolean(audit?.findings.some(isDraftFinding))} freshness={freshness} subject={history.subject}
             projectId={projectId} href={fileUrl?.(current) ?? fixtureUrl(current.file.path)} useDownloadAttribute={!fileUrl} actions={actions}
             onViewChanges={diff?.changes.length ? () => filesEvidence.current?.focus() : undefined} />
+          {isLatest && projectId && gate?.gate !== "ready" &&
+            <ReviewPendingFigures audit={audit} pages={pages} revision={current} projectId={projectId} />}
           <ReviewDetails revision={current} diff={diff} changesRef={filesEvidence} audit={audit} gate={gate} pages={pages} isLatest={isLatest}
             signatures={signatures}
             confirmations={history.confirmations.filter((item) => item.revision === number)}
-            projectId={projectId} comments={comments} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />
+            projectId={projectId} comments={comments} onSign={onSign} onConfirm={onConfirm} />
         </>
       ) : (
         <>

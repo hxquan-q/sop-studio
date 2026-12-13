@@ -1,5 +1,5 @@
 import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
-import { useLayoutEffect, useRef, type MouseEvent, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, useRef, type MouseEvent, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
@@ -268,11 +268,10 @@ type SignoffProps = {
   isLatest: boolean;
   onSign?: SignHandler;
   onConfirm?: ConfirmHandler;
-  updateActions?: ReactNode;
 };
 
 function SigningLedger({
-  revision, gate, audit, signatures, confirmations, pages, comments, isLatest, onSign, onConfirm, updateActions,
+  revision, gate, audit, signatures, confirmations, pages, comments, isLatest, onSign, onConfirm,
 }: SignoffProps) {
   const signButton = useRef<HTMLButtonElement>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
@@ -306,9 +305,7 @@ function SigningLedger({
             </Button> : <span key={pageId} className={cn(muted, "wrap-anywhere")}>工序页不可用 · {pageId}</span>;
           })}
         </div>}
-        {updateActions && <div className="flex flex-wrap gap-2">{updateActions}</div>}
       </div>}
-      {isLatest && !nextRole && updateActions && <div className="mb-3 flex flex-wrap gap-2">{updateActions}</div>}
       {(needsConfirmation || confirmations.length > 0) && <div className="mb-3 flex min-w-0 flex-col gap-2">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold">改动确认</h3>
@@ -353,10 +350,10 @@ function SigningLedger({
   );
 }
 
-export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments, updateActions }: {
+export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, signatures, confirmations, isLatest, onSign, onConfirm, projectId, comments }: {
   revision: Revision; diff?: FileDiff; changesRef?: Ref<HTMLDivElement>; audit?: AuditResult; gate?: RevisionGate; pages: Page[];
   signatures: Signature[]; confirmations: Confirmation[]; isLatest: boolean; onSign?: SignHandler;
-  onConfirm?: ConfirmHandler; projectId?: string; comments: Comment[]; updateActions?: ReactNode;
+  onConfirm?: ConfirmHandler; projectId?: string; comments: Comment[];
 }) {
   const showEvidenceFirst = audit?.verdict !== "blocked" && gate?.gate === "needsConfirmation"
     && !!diff?.changes.some(isWorkbookChange);
@@ -369,7 +366,7 @@ export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, 
       </div>
       <div className="grid min-w-0 gap-4 [&>[data-slot=section]]:rounded-lg [&>[data-slot=section]]:border [&>[data-slot=section]]:bg-card [&>[data-slot=section]]:p-4">
         <SigningLedger revision={revision} gate={gate} audit={audit} signatures={signatures} confirmations={confirmations}
-          pages={pages} comments={comments} isLatest={isLatest} onSign={onSign} onConfirm={onConfirm} updateActions={updateActions} />
+          pages={pages} comments={comments} isLatest={isLatest} onSign={onSign} onConfirm={onConfirm} />
         {isLatest && projectId && <ProjectComments projectId={projectId} comments={comments} pages={pages} />}
       </div>
     </div>
