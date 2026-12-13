@@ -1,15 +1,16 @@
 # SolidCraft 几何引擎选版
 
-结论：应用固定使用 SolidCraft **v0.53.0 独立 CLI**，以常驻的无界面 MCP 会话出图。整机会话里的出图、遮挡下的拾取、重复实例和三层嵌套实例都已实测，整机局部图的正反两面已经挂进工作簿。还没测的是 GLB 实例名、roll 不为 0 的相机和深层生产装配的局部出图（见“未测”）。v0.44.1 留作兼容基线，v0.43.0 没有 `view.pick`，不再使用。
+应用按 [sidecars.json](../../scripts/sidecars.json) 固定 **SolidCraft v0.63.0 独立 CLI**，以常驻的无界面 MCP 会话出图。公开双圆柱样件中，实例 `2/4`、`2/5` 的名称分别为 `cylinder_twice`、`cylinder_twice (2)`，共用组件定义 `3`。选件、隔离与拾取仍按完整实例路径；着色和恢复按组件 ID，不再用可能重复的名称。下文旧版整机测量是历史记录，不代表新版整机复验。
 
 ## 固定的构件
 
 | 版本 | 用途 | 下载包 | 包 SHA-256 | `solidcraft-cli.exe` SHA-256 |
 |---|---|---|---|---|
-| 0.53.0 | 应用使用 | [solidcraft-cli-0.53.0-windows-x64.zip](https://github.com/bherbruck/solidcraft/releases/download/v0.53.0/solidcraft-cli-0.53.0-windows-x64.zip)，104,512,747 B | `52aa55c6ddb73165c4e73c90b24d15511aeacf904657d7cf9513572bade18efa` | `517fce8c7ee2daf2cac5f5ca44a251553f030282ef65e6fd843417e1ab968315`，326,466,048 B |
+| 0.63.0 | 应用使用 | [solidcraft-cli-0.63.0-windows-x64.zip](https://github.com/tangency-labs/solidcraft/releases/download/v0.63.0/solidcraft-cli-0.63.0-windows-x64.zip)，162,987,010 B | `0ecad9565a2a3657ffd69e42bbd298e16d33ccc1e83e64a04c0f049279d99f3e` | `b9786718070fda24c22312097d7d602f0fd846f8b18ae36e34cde2c31c352940`，469,937,152 B |
+| 0.53.0 | 历史基线 | [solidcraft-cli-0.53.0-windows-x64.zip](https://github.com/bherbruck/solidcraft/releases/download/v0.53.0/solidcraft-cli-0.53.0-windows-x64.zip)，104,512,747 B | `52aa55c6ddb73165c4e73c90b24d15511aeacf904657d7cf9513572bade18efa` | `517fce8c7ee2daf2cac5f5ca44a251553f030282ef65e6fd843417e1ab968315`，326,466,048 B |
 | 0.44.1 | 兼容基线 | portable 包，178,343,067 B | 与官方 SHA256SUMS 一致 | `1e364d12c66f21e3749e835507b08e9d6b62082e26575e9b9e3815f0d4d8b13a` |
 
-两个下载包都与官方 `SHA256SUMS` 核对一致。打包时校验 exe 的 SHA-256，不一致就中止。Studio 里旧的 vendor 副本和本机装的 0.43.0 都不作为来源。
+0.63.0 下载包已与[官方 SHA256SUMS.txt](https://github.com/tangency-labs/solidcraft/releases/download/v0.63.0/SHA256SUMS.txt) 核对。打包时分别校验压缩包和 exe 的 SHA-256，不一致就中止。Studio 里旧的 vendor 副本和本机装的 0.43.0 都不作为来源。
 
 ## 已实测的结果
 

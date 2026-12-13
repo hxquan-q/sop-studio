@@ -86,7 +86,7 @@ fn repeated_assembly() -> Value {
 
 /// 用真实 CAD 配图的已归档小工作簿复现误改标签，修正后原样收回。
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Result {
     async fn upload(studio: &Studio, bytes: Vec<u8>) -> Result<(StatusCode, Value)> {
         let req = Request::post(format!(
@@ -108,7 +108,6 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(sop_ingest::SolidCraft::new(&exe).version()?, "0.53.0");
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870"
@@ -200,13 +199,12 @@ async fn native_excel_return_preserves_archive_after_wrong_sheet_names() -> Resu
 /// The same engine fixture must render through ordinary Agent MCP seats. A
 /// single 15-pt row cannot hold the fixed 7-mm callout.
 #[tokio::test]
-#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
 async fn native_agent_rejects_short_annotated_slot_without_changing_previous_figure() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
@@ -373,7 +371,7 @@ fn solidcraft_stdio_peer() -> Result {
                         } else {
                             20
                         };
-                        json!({"name":"BR-1200","bodies":[{"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]})
+                        json!({"name":"BR-1200","bodies":[{"component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]})
                     }
                     Some("browser.visibility") => {
                         if params["isolate"] == true {
@@ -381,7 +379,10 @@ fn solidcraft_stdio_peer() -> Result {
                         }
                         json!({})
                     }
-                    Some("appearance.assign") => json!({}),
+                    Some("appearance.assign") => {
+                        assert_eq!(params["components"], json!(["90"]));
+                        json!({})
+                    }
                     Some("view.pick") => {
                         let count = params["rays"].as_array().ok_or("pick rays")?.len();
                         assert!(!isolated.is_empty() && count.is_multiple_of(isolated.len()));
@@ -550,6 +551,7 @@ impl Studio {
         let dir = TempDir::new()?;
         let step = dir.path().join("controlled.step");
         let (exe, drawing, tree) = if let Some((exe, source)) = native {
+            sample::assert_solidcraft_pin(exe)?;
             fs::copy(source, &step)?;
             let tree = SolidCraft::new(exe).assembly(&step, &dir.path().join("cad-cache"))?;
             (exe.to_owned(), "cylinder_twice", tree)
@@ -949,7 +951,7 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -1276,7 +1278,7 @@ async fn reordered_same_name_focus_keeps_callouts_on_each_occurrence() -> Result
 }
 
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_occurrences_keep_callouts_when_reordered_or_selected_alone() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -1406,7 +1408,7 @@ enum DraftEnd {
 
 /// v0.53.0 上游 tests/step-conformance/cylinder_twice.step；不读取任意生产模型。
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -1426,13 +1428,12 @@ async fn native_repeat_fixture_reaches_downloadable_workbook() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "需要 SolidCraft CLI 0.58.1 与公开 cylinder_twice STEP"]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
 async fn native_agent_auto_callouts_distinguish_reviewed_same_name_paths() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
     );
-    assert_eq!(SolidCraft::new(&exe).version()?, "0.58.1");
     assert_eq!(
         sop_ingest::file_sha256(&step)?,
         "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870",
@@ -1508,7 +1509,7 @@ async fn native_agent_auto_callouts_distinguish_reviewed_same_name_paths() -> Re
             .ok_or("工序视图")?;
         let callouts = page["callouts"].as_array().ok_or("工序标注")?;
         assert_eq!(callouts.len(), 2);
-        for (index, path) in paths.into_iter().enumerate() {
+        for path in paths {
             let anchor = view["anchors"]
                 .as_array()
                 .ok_or("原生锚点")?
@@ -1519,10 +1520,11 @@ async fn native_agent_auto_callouts_distinguish_reviewed_same_name_paths() -> Re
                 .iter()
                 .find(|callout| callout["anchorId"] == anchor["id"])
                 .ok_or("标注未连接到原生锚点")?;
-            let expected = if manual && index == 0 {
-                "cylinder_twice".to_owned()
-            } else {
-                format!("[{path}] cylinder_twice")
+            let expected = match (path, manual) {
+                ("2/4", false) | ("2/5", true) => "cylinder_twice",
+                ("2/5", false) => "cylinder_twice (2)",
+                ("2/4", true) => "[2/4] cylinder_twice",
+                _ => return Err("未预期的实例路径".into()),
             };
             assert_eq!(label["panelId"], PANEL);
             assert_eq!(label["text"], expected);
@@ -1598,6 +1600,7 @@ fn legacy_bom_reads_other_material_sheets_apart_from_the_production_sheet() -> R
 }
 
 fn studio_with_legacy_bom(exe: &Path, source: &Path) -> Result<Studio> {
+    sample::assert_solidcraft_pin(exe)?;
     let dir = TempDir::new()?;
     let step = dir.path().join("controlled.step");
     let route = dir.path().join("route.csv");
@@ -1791,7 +1794,7 @@ async fn white_model_fixed_view_isolates_the_chosen_occurrence() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_white_model_presets_isolate_one_repeat_and_export_exact_slot() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -1908,7 +1911,7 @@ async fn stopping_live_turn_unblocks_export_before_its_worker_returns() -> Resul
 }
 
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn stopping_live_turn_cancels_a_native_solidcraft_job() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
@@ -2589,7 +2592,7 @@ async fn review_does_not_call_an_unavailable_workbook_current() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "需要 v0.53.0 SolidCraft、Vulkan 和公开双圆柱测试原件"]
+#[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
 async fn native_workbook_review_recovers_after_restoring_the_archived_excel() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(

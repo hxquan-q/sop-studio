@@ -9,6 +9,34 @@ use serde_json::{Value, json};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+#[allow(dead_code, reason = "仅真实 CAD 验收需要仓库固定版本")]
+pub fn assert_solidcraft_pin(exe: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let version = sop_ingest::SolidCraft::new(exe).version()?;
+    let manifest: Value = serde_json::from_str(include_str!("../../../../scripts/sidecars.json"))?;
+    let pin = manifest["x86_64-pc-windows-msvc"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == "solidcraft-cli"))
+        .and_then(|item| item["version"].as_str())
+        .ok_or("缺少当前 SolidCraft 固定版本")?;
+    assert_eq!(version, pin);
+    Ok(())
+}
+
+#[allow(dead_code, reason = "仅公开双圆柱样件的 HTTP 验收需要")]
+pub fn assert_public_cylinders(
+    first: &sop_ingest::MatchCandidate,
+    second: &sop_ingest::MatchCandidate,
+) {
+    for (candidate, path, name) in [
+        (first, "2/4", "cylinder_twice"),
+        (second, "2/5", "cylinder_twice (2)"),
+    ] {
+        assert_eq!(candidate.occurrence_id, path);
+        assert_eq!(candidate.path.last().map(String::as_str), Some(name));
+        assert!(candidate.body_count > 0);
+    }
+}
+
 /// 两道工序的工艺路线。
 pub const ROUTE: &str = "工序路线表
 工序号,工序名称,关键工序

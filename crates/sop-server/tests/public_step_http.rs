@@ -105,14 +105,7 @@ async fn reissued_workbook_keeps_historical_images_and_approval_over_http() -> T
 async fn run(workflow: Workflow) -> TestResult {
     let solidcraft = PathBuf::from(env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?)
         .canonicalize()?;
-    let version = sop_ingest::SolidCraft::new(&solidcraft).version()?;
-    let manifest: Value = serde_json::from_str(include_str!("../../../scripts/sidecars.json"))?;
-    let pin = manifest["x86_64-pc-windows-msvc"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["name"] == "solidcraft-cli"))
-        .and_then(|item| item["version"].as_str())
-        .ok_or("缺少当前 SolidCraft 固定版本")?;
-    assert_eq!(version, pin);
+    sample::assert_solidcraft_pin(&solidcraft)?;
     let step = fs::read(env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
     assert_eq!(sha256_hex(&step), STEP_SHA, "不是上游钉定的公开 STEP");
 
@@ -163,7 +156,7 @@ async fn exercise(http: &Http, folder: PathBuf, workflow: Workflow) -> TestResul
     let report: IngestRecord = http.read(&format!("{project}/ingest")).await?;
     assert_eq!(report.matches.lines.len(), 2);
     assert!(report.sources.iter().any(|file| file.sha256 == STEP_SHA));
-    assert!(report.allocations.is_empty(), "同名实例不能自动分配到工序");
+    assert!(report.allocations.is_empty(), "重复实例不能自动分配到工序");
     assert!(
         report
             .matches
@@ -173,11 +166,7 @@ async fn exercise(http: &Http, folder: PathBuf, workflow: Workflow) -> TestResul
     );
     let a = &report.matches.lines[0].candidates[0];
     let b = &report.matches.lines[1].candidates[1];
-    assert_ne!(a.occurrence_id, b.occurrence_id);
-    let a_name = a.path.last().ok_or("第一候选缺少实例名称")?;
-    let b_name = b.path.last().ok_or("第二候选缺少实例名称")?;
-    assert_eq!(placement_name(a_name), placement_name(b_name));
-    assert!(a.body_count > 0 && b.body_count > 0);
+    sample::assert_public_cylinders(a, b);
     eprintln!("STEP/import: {:?}", started.elapsed());
 
     let pages: Vec<Page> = http.read(&format!("{project}/pages")).await?;
@@ -797,10 +786,6 @@ async fn upload_return(
         .body(bytes)
         .send()
         .await?)
-}
-
-fn placement_name(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(base, _)| base)
 }
 
 async fn wait_import(http: &Http, base: &str) -> Result<FolderState, Box<dyn Error>> {
