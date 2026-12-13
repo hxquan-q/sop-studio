@@ -172,7 +172,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "open_folder",
         access: Access::Main,
-        description: "打开工程师给的项目文件夹（绝对路径），文件夹不存在时 Studio 会建；路径只能照抄工程师写出的完整路径（引号括起或写在一行末尾的、问题的答复或选中的选项），只在句中提到或没给时先用 ask 把路径列成选项请工程师选，不要自己定。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；有好几份的和认不准的文件先用 read_sheet 看内容、用 set_file_role 指认，缺的文件和读完仍分不清的再问工程师。",
+        description: "用工程师发来的附件起草且未指定目录时，只传 attachments，不用再问路径。Studio 使用本对话已绑定的未导入项目文件夹；尚未绑定时分配独立项目。指定目录时，path 只能照抄工程师写出的完整绝对路径（引号括起、写在一行末尾、问题的答复或选中的选项）；只在句中提到时先用 ask 确认。文件夹不存在时 Studio 会建。盘符根目录和 Studio 的数据目录不能用。一个项目就是一个文件夹，工艺路线、BOM、STEP 等原件都放在里面。attachments 填本对话附件的编号，会复制进文件夹：同名同内容跳过，同名不同内容报错。本对话还没归到项目时归到这个项目，已归到别的项目时报错。返回文件夹状态：资料齐了 Studio 自动导入，完成后发通知；有好几份的和认不准的文件先用 read_sheet 看内容、用 set_file_role 指认，缺的文件和读完仍分不清的再问工程师。",
     },
     ToolDef {
         name: "files",
@@ -396,10 +396,10 @@ fn input_schema(name: &str) -> Value {
         "open_project" => object(json!({"projectId": text("项目编号")}), &["projectId"]),
         "open_folder" => object(
             json!({
-                "path": text("项目文件夹的绝对路径，由工程师给出"),
-                "attachments": ids("要复制进文件夹的本对话附件编号"),
+                "path": text("工程师指定的项目绝对路径；仅用对话附件起草时省略"),
+                "attachments": ids("要复制进文件夹的本对话附件编号；省略 path 时必填"),
             }),
-            &["path"],
+            &[],
         ),
         "update_project" => object(
             json!({
@@ -986,7 +986,7 @@ struct ProjectArgs {
 
 #[derive(Deserialize)]
 struct OpenFolderArgs {
-    path: String,
+    path: Option<String>,
     #[serde(default)]
     attachments: Vec<String>,
 }
@@ -1525,10 +1525,32 @@ async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
 async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: OpenFolderArgs = parse(args)?;
     ctx.may_write()?;
-    let (cid, path) = (ctx.cid.clone(), a.path.trim().to_owned());
+    let (cid, path, ids) = (ctx.cid.clone(), a.path.clone(), a.attachments.clone());
     let given = with_store(state, move |s| {
         let events = s.events(&cid, 0)?;
-        Ok(!path.is_empty() && engineer_texts(&events).any(|text| names_path(text, &path)))
+        if let Some(path) = path {
+            let path = path.trim();
+            return Ok(
+                !path.is_empty() && engineer_texts(&events).any(|text| names_path(text, path))
+            );
+        }
+        let sent: std::collections::HashSet<&str> = events
+            .iter()
+            .filter(|event| matches!(event.actor, Actor::Engineer { .. }))
+            .filter_map(|event| match &event.body {
+                EventBody::TurnStarted { message, .. } | EventBody::Steer { message } => {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .flat_map(|message| message.attachments.iter().map(|a| a.id.as_str()))
+            .collect();
+        if ids.is_empty() || ids.iter().any(|id| !sent.contains(id.as_str())) {
+            return Err(StoreError::Invalid(
+                "省略 path 时，attachments 必须是工程师在本对话已发送的附件编号".into(),
+            ));
+        }
+        Ok(true)
     })
     .await?;
     if !given {
@@ -1545,17 +1567,65 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
         }
     }
     let open = ctx.clone();
+    let chat = state.chat.clone();
     let project = with_store(state, move |s| {
         open.still_open(s)?;
-        if let Some(bound) = &open.project_id {
-            return match s.folder_project(&a.path)? {
-                Some(id) if id == *bound => s.project(&id),
-                _ => Err(StoreError::Invalid(format!(
-                    "本对话已归到项目 {bound}，不能换到别的文件夹；新文件夹请工程师另开对话"
-                ))),
-            };
+        if s.conversation(&open.cid)?.project_id != open.project_id {
+            return Err(StoreError::Conflict("对话归属已改变，请重读项目".into()));
         }
-        let project = s.open_folder(&a.path)?;
+        let project = if let Some(path) = a.path.as_deref() {
+            if let Some(bound) = &open.project_id {
+                return match s.folder_project(path)? {
+                    Some(id) if id == *bound => s.project(&id),
+                    _ => Err(StoreError::Invalid(format!(
+                        "本对话已归到项目 {bound}，不能换到别的文件夹；新文件夹请工程师另开对话"
+                    ))),
+                };
+            }
+            s.open_folder(path)?
+        } else {
+            if let Some(bound) = &open.project_id {
+                let project = s.project(bound)?;
+                if !project.route.is_empty()
+                    || !s.pages(bound)?.is_empty()
+                    || ingest(s, bound)?.is_some()
+                {
+                    return Err(StoreError::Invalid(
+                        "当前项目已有资料，不能用附件重新导入；请重读 project 或另开对话".into(),
+                    ));
+                }
+                if project.folder.is_some() {
+                    return Ok(project);
+                }
+            }
+            let chat = chat.ok_or_else(|| StoreError::Invalid("未启用对话附件".into()))?;
+            let dir = chat.attachment_project().map_err(|source| StoreError::Io {
+                path: "附件项目目录".into(),
+                source,
+            })?;
+            let path = dir
+                .path()
+                .to_str()
+                .ok_or_else(|| StoreError::Invalid("附件项目路径无效".into()))?;
+            let project = if let Some(bound) = &open.project_id {
+                s.update_project_meta(
+                    bound,
+                    Some(&open.turn_id),
+                    &open.actor,
+                    ProjectPatch {
+                        folder: Some(path.into()),
+                        ..ProjectPatch::default()
+                    },
+                )?
+            } else {
+                s.open_folder(path)?
+            };
+            let _ = dir.keep();
+            project
+        };
+        if open.project_id.is_some() {
+            return Ok(project);
+        }
         s.update_conversation(
             &open.cid,
             ConversationUpdate {
