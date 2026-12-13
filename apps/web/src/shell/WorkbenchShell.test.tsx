@@ -54,7 +54,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-it("桌面上对话常驻左侧、工作簿在右侧，未启用 Agent 时也默认打开工作簿", async () => {
+it("未启用 Agent 时仍可直接用工作簿和项目栏", async () => {
   width(1440);
   serve(false);
   render(<App />);
@@ -73,9 +73,10 @@ it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => 
   width(390);
   serve(true);
   render(<App />);
-  await screen.findByRole("heading", { name: "准备原件" }, { timeout: 4000 });
+  await screen.findByLabelText("消息", {}, { timeout: 4000 });
   expect(screen.queryByRole("radio", { name: "并排显示" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
+  expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
+  expect(screen.queryByRole("complementary", { name: "项目工作区" })).not.toBeInTheDocument();
   const agent = await screen.findByRole("region", { name: "对话" });
   const input = await within(agent).findByLabelText("消息");
   fireEvent.change(input, { target: { value: "核对待签工序" } });
@@ -86,11 +87,37 @@ it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => 
   expect(input).toHaveValue("核对待签工序");
 });
 
+it("桌面从对话按需展开工序和精确修订；收起不丢输入，重开保留工作表", async () => {
+  width(1440);
+  const archived = revision(1);
+  archived.file.path = `revisions/${archived.file.sha256}.xlsx`;
+  serve(true, [project], [archived, revision(2)]);
+  render(<App />);
+  const input = await screen.findByLabelText("消息", {}, { timeout: 4000 });
+  const rail = within(screen.getByRole("complementary", { name: "项目工作区" }));
+  expect(rail.getByRole("button", { name: "Agent 对话" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByRole("region", { name: "产物画布" })).not.toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "核对装配顺序" } });
+  fireEvent.click(rail.getByRole("button", { name: /020.*检查尺寸/ }));
+  expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
+  fireEvent.click(rail.getByRole("button", { name: /^R1/ }));
+  const archive = await screen.findByRole("region", { name: "当前修订 R1" });
+  expect(within(archive).getByRole("heading", { name: "SOP 工作簿 · R1" })).toBeVisible();
+  expect(within(archive).getByText(archived.file.sha256)).toBeVisible();
+  expect(within(archive).getByRole("link", { name: "下载 XLSX" })).toHaveAttribute("href", "/api/projects/work/revisions/1/file");
+  fireEvent.click(screen.getByRole("button", { name: "收起画布" }));
+  expect(screen.queryByRole("region", { name: "产物画布" })).not.toBeInTheDocument();
+  expect(screen.getByLabelText("消息")).toBe(input);
+  expect(input).toHaveValue("核对装配顺序");
+  fireEvent.click(rail.getByRole("button", { name: "工作簿" }));
+  expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
+});
+
 it("键盘搜索打开真实工序；全局模型设置在设置区打开，回到工作簿时保留该工序", async () => {
   width(1440);
   serve(true);
   render(<App />);
-  await screen.findByRole("heading", { name: "准备原件" }, { timeout: 4000 });
+  await screen.findByLabelText("消息", {}, { timeout: 4000 });
   fireEvent.keyDown(window, { key: "k", ctrlKey: true });
   const search = await screen.findByRole("dialog", { name: "查找工序或修订" });
   const query = within(search).getByRole("combobox");
@@ -137,6 +164,10 @@ it("没有项目时工作簿给出打开文件夹入口，设置区只保留全�
   width(1440);
   serve(true, []);
   render(<App />);
+  await screen.findByLabelText("消息", {}, { timeout: 4000 });
+  expect(screen.queryByRole("region", { name: "产物画布" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "打开项目文件夹" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "工作簿" }));
   expect(await screen.findByText("还没有项目", {}, { timeout: 4000 })).toBeVisible();
   expect(screen.getByRole("button", { name: "打开文件夹" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "切换项目" })).not.toBeInTheDocument();

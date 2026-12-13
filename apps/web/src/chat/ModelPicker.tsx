@@ -26,11 +26,11 @@ export function ModelPicker({ settings, model, disabled, onModel }: {
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <InputGroupButton aria-label={`模型：${label}${selectedVision ? "，能读图" : ""}`} disabled={disabled}
-          className="h-8 min-w-0 max-w-32 border border-border/70 bg-background px-2 @min-[34rem]/agent:max-w-52">
+          title={label} className="h-8 min-w-0 max-w-20 gap-1 px-1 text-xs @min-[21rem]/agent:max-w-28 @min-[34rem]/agent:max-w-48">
           {selectedVision && <Eye aria-hidden="true" />}
-          <span className="grid min-w-0 text-left leading-tight">
+          <span className="grid min-w-0 text-left leading-tight @min-[36rem]/agent:flex @min-[36rem]/agent:items-center @min-[36rem]/agent:gap-1.5">
             <span className="truncate font-medium">{model?.model ?? "未配置模型"}</span>
-            {selectedProvider && <span className="truncate text-xs font-normal text-muted-foreground">{selectedProvider.name}</span>}
+            {selectedProvider && <span className="truncate text-xs font-normal text-muted-foreground @min-[36rem]/agent:max-w-16">{selectedProvider.name}</span>}
           </span>
           <ChevronDown aria-hidden="true" className="text-muted-foreground" />
         </InputGroupButton>

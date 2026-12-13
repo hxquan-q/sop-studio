@@ -140,8 +140,8 @@ export function BatchConfirmDrafts(props: BatchProps) {
           <CircleCheck data-icon="inline-start" />核对 R{props.revision.number} 草稿
         </Button>
       </DialogTrigger>
-      {open && <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
+      {open && <DialogContent showCloseButton={false} className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-y-auto sm:max-w-xl">
+        <DialogHeader className="shrink-0">
           <DialogTitle>核对 R{props.revision.number} 草稿 · {props.pages.length} 页</DialogTitle>
           <DialogDescription className="text-xs wrap-anywhere">{props.projectName}</DialogDescription>
           <code className="text-xs break-all text-muted-foreground">SHA-256 · {props.revision.file.sha256}</code>
@@ -163,7 +163,7 @@ function FinalMaterials({ sheetName, rows }: { sheetName: string; rows: Material
           <TableRow>
             <TableHead className="w-8">序号</TableHead>
             <TableHead>{materialAttrLabels.partNo} / {materialAttrLabels.name}</TableHead>
-            <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyPage}</TableHead>
+            <TableHead className="w-[24%] text-right">{materialAttrLabels.qtyPage}</TableHead>
             <TableHead className="w-[22%] text-right">{materialAttrLabels.qtyProduct}</TableHead>
           </TableRow>
         </TableHeader>
@@ -235,7 +235,7 @@ function BatchForm({ projectId, revision, pages, disabled, onConfirm, busy, setB
         : result.status === "error" ? <p className={alertClass} role="alert">{result.error}</p>
         : !complete ? <p className={alertClass} role="alert">草稿页已变化，请重新核对</p>
         : <div role="region" aria-label="整本草稿差异" tabIndex={0}
-            className="min-h-24 divide-y overflow-y-auto rounded-md border px-3 wrap-anywhere">
+            className="min-h-24 flex-auto divide-y overflow-y-auto overscroll-contain rounded-md border px-3 wrap-anywhere">
             {pages.map((page) => {
               const group = result.data.get(page.id)!;
               return <section key={page.id} className="py-2.5">
@@ -247,11 +247,11 @@ function BatchForm({ projectId, revision, pages, disabled, onConfirm, busy, setB
             })}
           </div>}
       {error && <p className={alertClass} role="alert">{error}</p>}
-      <Field>
+      <Field className="shrink-0">
         <FieldLabel htmlFor={id}>确认人姓名</FieldLabel>
         <Input id={id} value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required disabled={busy} />
       </Field>
-      <DialogFooter>
+      <DialogFooter className="shrink-0 flex-row justify-end py-3">
         <Button type="button" variant="outline" disabled={busy} onClick={close}>取消</Button>
         <Button type="submit" disabled={!name.trim() || !complete || disabled || busy}>{busy ? "正在生成…" : "确认并生成 SOP"}</Button>
       </DialogFooter>

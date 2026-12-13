@@ -257,6 +257,11 @@ const candidateQuestion: EventBody = { kind: "ask", questionId: "q2", prompt: "�
 it("正常结束后仍可回答确切候选；HTTP 受理到公开回执之间禁止重复提交", async () => {
   const f = fixture([start, candidateQuestion, completedTurn]);
   const card = await screen.findByRole("group", { name: "选择本次出图位置" });
+  const jump = screen.getByRole("button", { name: "定位提问" });
+  expect(jump.closest("header")).not.toBeNull();
+  fireEvent.click(jump);
+  expect(card).toHaveFocus();
+  expect(f.writes()).toHaveLength(0);
   const submit = within(card).getByRole("button", { name: "回答" });
   expect(within(card).getByRole("status")).toHaveTextContent("等你回答");
   fireEvent.click(within(card).getByRole("button", { name: "右侧合成支架" }));
@@ -274,6 +279,7 @@ it("正常结束后仍可回答确切候选；HTTP 受理到公开回执之间�
   expect(f.writes(path)).toHaveLength(1);
   f.emit({ kind: "answer", questionId: "q2", answer: { kind: "choice", index: 1 } });
   expect(await within(card).findByText("已记录答复")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "定位提问" })).toBeNull();
   expect(within(card).queryByRole("button", { name: "回答" })).not.toBeInTheDocument();
 });
 
