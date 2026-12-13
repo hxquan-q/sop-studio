@@ -3948,6 +3948,43 @@ fn drawn_workbook() -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(zip.finish()?.into_inner())
 }
 
+/// 工程师选好文件夹，主 Agent 从清单发现工艺说明，不需要工程师再给路径。
+#[tokio::test]
+async fn mcp_reads_the_selected_folder_note_with_line_references() -> TestResult {
+    let mut chat = chat(ChatMode::Ask, None)?;
+    let folder = stocked(chat._dir.path(), "新产品")?;
+    fs::create_dir(folder.join("补充"))?;
+    let note = "\u{feff}# 装配要求\r\n\r\nA02：支架朝向以定位孔为准。\r\n";
+    fs::write(folder.join("补充/工艺说明.md"), note)?;
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let inventory = chat.main.ok("files", json!({})).await?;
+    let item = inventory["files"]["items"]
+        .as_array()
+        .ok_or("没有文件清单")?
+        .iter()
+        .find(|f| f["path"] == "补充/工艺说明.md")
+        .ok_or("没有工艺说明")?;
+    let read = chat
+        .main
+        .ok("read_text", json!({"path": item["path"]}))
+        .await?;
+    assert_eq!(read["path"], item["path"]);
+    assert_eq!(read["sha256"], sop_store::sha256_hex(note.as_bytes()));
+    assert_eq!(read["lines"][0]["text"], "# 装配要求");
+    assert_eq!(
+        read["lines"][2],
+        json!({"line": 3, "text": "A02：支架朝向以定位孔为准。"})
+    );
+    Ok(())
+}
+
 /// 原件表格里的形状、图片和表单勾选框按锚点行归到各段，首行之前、两段之间和表尾之后的
 /// 对象都不漏；选项的着色与勾选状态都读得出，隐藏的兼容形状不列。
 #[tokio::test]

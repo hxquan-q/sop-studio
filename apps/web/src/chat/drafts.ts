@@ -1,5 +1,16 @@
 import type { Attachment } from "../model/Attachment";
 
+const CONVERSATION_KEY = "sop-studio.conversation";
+
+export function selectedConversationId() {
+  return localStorage.getItem(CONVERSATION_KEY) ?? undefined;
+}
+
+export function rememberConversation(cid: string | undefined) {
+  if (cid) localStorage.setItem(CONVERSATION_KEY, cid);
+  else localStorage.removeItem(CONVERSATION_KEY);
+}
+
 /** 还没发出的输入。 */
 export type Draft = { text: string; mentions: string[]; attachments: Attachment[] };
 
