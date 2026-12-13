@@ -87,6 +87,25 @@ it("窄屏切换 Agent 和画布不卸载输入框或丢失草稿", async () => 
   expect(input).toHaveValue("核对待签工序");
 });
 
+it("空地址的整本对话不带默认工序，浏览器后退还原对话和草稿", async () => {
+  width(1440);
+  serve(true);
+  render(<App />);
+  const input = await screen.findByLabelText("消息", {}, { timeout: 4000 });
+  const rail = within(screen.getByRole("complementary", { name: "项目工作区" }));
+  await rail.findByRole("button", { name: /020.*检查尺寸/ });
+  expect(screen.queryByRole("button", { name: "去掉焦点" })).toBeNull();
+  fireEvent.change(input, { target: { value: "编制整本" } });
+  fireEvent.click(rail.getByRole("button", { name: "工作簿" }));
+  await waitFor(() => expect(window.location.hash).toBe("#/operation"));
+  expect(await screen.findByRole("heading", { name: "准备原件" })).toBeVisible();
+  window.history.back();
+  await waitFor(() => expect(window.location.hash).toBe(""));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "产物画布" })).toBeNull());
+  expect(screen.queryByRole("button", { name: "去掉焦点" })).toBeNull();
+  expect(input).toHaveValue("编制整本");
+});
+
 it("桌面从对话按需展开工序和精确修订；收起不丢输入，重开保留工作表", async () => {
   width(1440);
   const archived = revision(1);
@@ -100,6 +119,7 @@ it("桌面从对话按需展开工序和精确修订；收起不丢输入，重�
   fireEvent.change(input, { target: { value: "核对装配顺序" } });
   fireEvent.click(rail.getByRole("button", { name: /020.*检查尺寸/ }));
   expect(await screen.findByRole("heading", { name: "检查尺寸" })).toBeVisible();
+  expect(screen.getByText("当前：工序编审 · 020")).toBeVisible();
   fireEvent.click(rail.getByRole("button", { name: /^R1/ }));
   const archive = await screen.findByRole("region", { name: "当前修订 R1" });
   expect(within(archive).getByRole("heading", { name: "SOP 工作簿 · R1" })).toBeVisible();

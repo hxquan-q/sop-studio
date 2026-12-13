@@ -70,7 +70,9 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const pendingReturn = useRef<HTMLElement | null>(null);
   const agentPane = useRef<HTMLDivElement>(null);
   const ws = chat.workspace;
-  const shown = ws && route.page === "operation" ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
+  // 空地址也会解析成工作簿；只看对话时，未打开的默认工序不应成为消息焦点。
+  const shown = ws && route.page === "operation" && (showCanvas || route.operationId)
+    ? shownOperation(ws.project, ws.pages, route.operationId)?.id : undefined;
   const currentPage = route.page === "operation" && shown
     ? ws?.pages.find((page) => page.operationId === shown && (!route.pageId || page.id === route.pageId))?.id
     : undefined;
@@ -79,11 +81,12 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const revealWorkspace = useCallback(() => setRequestedPane("canvas"), []);
 
   const href = routeHref(route);
-  const previousHref = useRef(href);
+  const previousHash = useRef(window.location.hash);
   useEffect(() => {
-    if (href !== previousHref.current) revealWorkspace();
-    previousHref.current = href;
-  }, [href, revealWorkspace]);
+    const hash = window.location.hash;
+    if (hash !== previousHash.current) setRequestedPane(initialPane());
+    previousHash.current = hash;
+  }, [route]);
 
   useLayoutEffect(() => {
     group.current?.setLayout(paneLayout(mode, split.current));
