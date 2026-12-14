@@ -1225,6 +1225,7 @@ fn view_request(
         explode: None,
         section: None,
         view_direction: None,
+        framing: None,
     }
 }
 

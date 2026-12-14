@@ -17,9 +17,23 @@ cargo test --locked -p sop-server --test agent_public_http -- --ignored --test-t
 ## 验什么
 
 - 经对话附件上传三份原件，Agent 用实际 MCP 工具建项目并导入；读取归档 STEP 摘要，确认同一零件定义的两个候选没有被自动分配。
-- 对端通过 `ask.cadSelection` 请求选件，由 Studio 用归档 BOM、STEP 摘要与当前工序生成两个规范候选。普通问题即使带模型填写的 CAD 来源，答复也不会产生选件状态；给结构化提问自行塞入选项、答错对话或选不存在的索引也不能确认。两个实例都真实存在，测试主动请 Agent 在正式回答前出第一个实例，确认第二个后再尝试第一个；两次都收到可执行的指认提示，且没有作业、页面写入、图或修订。Agent 从真实 MCP 读回第二个实例后，才按该回执写步骤和建立唯一一个出图作业。
+- 对端通过 `ask.cadSelection` 请求选件，由 Studio 用归档 BOM、STEP 摘要与当前工序生成两个规范候选。普通问题即使带模型填写的 CAD 来源，答复也不会产生选件状态；给结构化提问自行塞入选项、答错对话或选不存在的索引也不能确认。两个实例都真实存在。正式回答前请求出第一个实例、试拍第二个实例后请求正式挂图、确认第二个后再尝试第一个，均收到可执行的指认提示，且没有作业、页面写入、图或修订。Agent 从真实 MCP 读回第二个实例后，才按该回执写步骤和建立唯一一个出图作业。
 - 原生作业经同一编号从运行到完成。A01 的草稿配图引用实际实例和原件摘要，A02 不变。Agent 自己调用生成，公开事件给出下载修订及摘要；未人工确认的文件仍是草稿。
 - 读取 XLSX 的正确工序、BOM 料号、步骤、O4 图位。独立沿工作表与绘图的 OOXML 关系读出 PNG，比对原生下载的字节及归档凭证；A02 不含该图。凭证只说明归档中观察到的内容，不冒充冻结了来源绑定。
+
+## 几何与试拍复验
+
+使用前述两个环境变量，针对同一公开 STEP 验证 Studio 工具返回的世界几何和最终工作簿：
+
+```sh
+SOLIDCRAFT_EXE="$SOP_SOLIDCRAFT" SOP_TEST_CYLINDER_TWICE="$SOP_PUBLIC_STEP" \
+  cargo test --locked -p sop-server --test native_source_recovery \
+  native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workbook -- --ignored --exact
+```
+
+- `cad_tree` 按父级分页区分 `2/4` 和 `2/5`。`cad_properties` 的质心 X 分别是 0 和 75 mm。用 `cad_pick` 命中的场景实体全名查询 `cad_topology`，圆柱轴分别沿 Z、X；`cad_measure` 的圆柱面最近距离为 50 mm，不是两轴线的距离。
+- `cad_preview` 不产生页面写入或修订。将 `reuse` 加图位交给 `render` 后，读回相机应一致，生成的 XLSX 应嵌入对应图位的 PNG。模拟归档 STEP 被替换后，已加载的会话也不得继续返回原有查询结果。
+- 对话测试还在工程师选件前查询位置和试拍，确认非视觉会话只收到几何信息，试拍不会代替指认、绕过正式出图门禁。
 
 ## 等候工程师期间重开
 

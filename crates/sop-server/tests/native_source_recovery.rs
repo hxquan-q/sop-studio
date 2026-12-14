@@ -473,6 +473,142 @@ fn check_workbook(xlsx: &[u8], png: &[u8]) -> Result {
 
 #[tokio::test]
 #[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
+async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workbook() -> Result {
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    sample::assert_solidcraft_pin(&exe)?;
+    let studio = Studio::new(
+        &exe,
+        &step,
+        "装配工序分配两件支架。比较两件的轴向，选择能同时看清两件的视角，再出图",
+    )?;
+    let source = Store::open(studio.dir.path().join("studio"))?;
+    let (archive, file) = source.step_source(PROJECT)?;
+    for (tool, invalid) in [
+        ("cad_tree", json!({"parent":"../x"})),
+        (
+            "cad_properties",
+            json!({"occurrence":"2/4","path":"outside.step"}),
+        ),
+        ("cad_pick", json!({"origin":[0,0,0],"direction":[0,0,0]})),
+        ("cad_topology", json!({"body":"","kind":"faces"})),
+        ("cad_measure", json!({"items":[]})),
+        (
+            "cad_preview",
+            json!({"purpose":"overview","slot":0,"intent":"试拍","focus":[]}),
+        ),
+    ] {
+        let reply = studio.tool_result(tool, invalid).await?;
+        assert_eq!(reply["isError"], true, "{tool}: {reply}");
+    }
+    assert_eq!(studio.api("viewer", None).await?["session"], "closed");
+    let tree = studio
+        .tool("cad_tree", json!({"parent":"2","limit":1}))
+        .await?;
+    assert_eq!(tree["stepSha256"], file.sha256);
+    assert_eq!(tree["total"], 2);
+    assert_eq!(tree["items"][0]["occurrence"], "2/4");
+    let second = studio
+        .tool("cad_tree", json!({"parent":"2","offset":tree["next"]}))
+        .await?;
+    assert_eq!(second["items"][0]["occurrence"], "2/5");
+    let mut selections = Vec::new();
+    for (path, x, axis) in [("2/4", 0., [0., 0., 1.]), ("2/5", 75., [1., 0., 0.])] {
+        let properties = studio
+            .tool("cad_properties", json!({"occurrence":path}))
+            .await?;
+        assert_eq!(properties["coordinateFrame"], "world");
+        let center = properties["centerOfMass"][0].as_f64().ok_or("实例质心")?;
+        assert!((center - x).abs() < 1e-6, "{properties}");
+        let ray = studio
+            .tool("cad_pick", json!({"origin":[x,0,200],"direction":[0,0,-1]}))
+            .await?;
+        assert_eq!(ray["hit"]["occurrence"], path);
+        let body = &ray["hit"]["body"];
+        let topology = studio
+            .tool("cad_topology", json!({"body":body,"kind":"faces"}))
+            .await?;
+        let cylinder = topology["items"]
+            .as_array()
+            .ok_or("实体面")?
+            .iter()
+            .find(|f| f["surface_type"] == "cylinder")
+            .ok_or("圆柱面")?;
+        assert_eq!(cylinder["cylinder"]["axis"], json!(axis));
+        selections.push(json!({"body":body,"type":"face","index":cylinder["index"]}));
+    }
+    let result = studio
+        .tool("cad_measure", json!({"items":selections}))
+        .await?;
+    let distance = result["measurement"]["distance_mm"]
+        .as_f64()
+        .ok_or("面间距")?;
+    assert!((distance - 50.0).abs() < 1e-6, "{result}");
+    let preview = studio.tool("cad_preview", json!({
+        "purpose":"localAssembly", "focus":[{"occurrence":"2/4"},{"occurrence":"2/5"}],
+        "direction":"top", "framing":{"target":[40,0,15],"distance":150},"intent":"两处位置对比"
+    })).await?;
+    assert_eq!(preview["manualImageReviewRequired"], true);
+    assert_eq!(
+        preview["anchors"].as_array().map(Vec::len),
+        Some(2),
+        "{preview}"
+    );
+    assert!(source.turn_writes(&studio.turn)?.is_empty());
+    assert!(source.latest_revision(PROJECT)?.is_none());
+    let page = studio.tool("page", json!({"pageId":TARGET})).await?;
+    let basis = json!({"kind":"engineer","reference":"公开验收：装配工序分配两件支架"});
+    let draft = studio.tool("draft_operation", json!({
+        "pageId":TARGET, "baseVersion":page["version"], "kind":"assembly", "noNewMaterial":false,
+        "materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":basis}],
+        "rationale":"本页使用两件，图中同时标出两处", "sources":[basis]
+    })).await?;
+    studio.tool("write_page", json!({
+        "pageId":TARGET,"baseVersion":draft["version"],
+        "cells":[{"target":{"kind":"text","section":"steps","index":0},
+            "value":"按图核对两件 PART-1 的装配位置与轴向。", "rationale":"区分两处装配方向",
+            "sources":[{"kind":"cad","reference":"2/4"},{"kind":"cad","reference":"2/5"}]}]
+    })).await?;
+    let mut order = preview["reuse"].clone();
+    order["slot"] = json!(SLOT);
+    let job = studio
+        .tool("render", json!({"pageId":TARGET,"order":order}))
+        .await?;
+    let done = studio.finish(&job["jobId"]).await?;
+    assert_eq!(done["state"]["kind"], "done", "{done}");
+    let slot = studio
+        .tool("render_targets", json!({"pageId":TARGET,"slot":SLOT}))
+        .await?;
+    assert_eq!(slot["cad"]["camera"], preview["camera"]);
+    let image = slot["cad"]["image"].as_str().ok_or("工序图")?;
+    let revision = studio.tool("generate", json!({})).await?;
+    let review = studio
+        .tool("review", json!({"revision":revision["revision"]}))
+        .await?;
+    assert_eq!(review["sha256"], revision["sha256"]);
+    assert_eq!(review["current"], true);
+    assert_eq!(review["gate"], "draft");
+    let workbook = studio.download(&revision["revision"]).await?;
+    let png = fs::read(source.project_file(PROJECT, image)?)?;
+    check_workbook(&workbook, &png)?;
+    assert!(
+        BookView::open(&workbook)?
+            .sheet(TARGET)?
+            .text("A5")?
+            .is_some_and(|text| text.contains("装配位置与轴向"))
+    );
+    fs::write(archive, b"changed")?;
+    let refused = studio
+        .tool_result("cad_properties", json!({"occurrence":"2/5"}))
+        .await?;
+    assert_eq!(refused["isError"], true, "热会话也必须重新核对来源");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
 async fn native_agent_keeps_prior_artifacts_when_a_restored_step_loses_an_occurrence() -> Result {
     use futures_util::StreamExt;
     use sop_model::ViewDirection;

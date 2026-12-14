@@ -42,6 +42,7 @@ fn repeated_definition_keeps_each_label_bound_to_its_own_occurrence() -> TestRes
         explode: None,
         section: None,
         view_direction: None,
+        framing: None,
     };
     let output = native.render(&request)?;
     assert_eq!(output.callouts.len(), 2);

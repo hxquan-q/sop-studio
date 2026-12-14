@@ -389,7 +389,9 @@ fn solidcraft_stdio_peer() -> Result {
                         let hits: Vec<_> = (0..count)
                             .map(|i| {
                                 let k = i / (count / isolated.len());
-                                json!([{"point":[20 * k,0,0],"occurrence":isolated[k]}])
+                                // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
+                                let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
+                                json!([{"point":[x,2,4],"occurrence":isolated[k]}])
                             })
                             .collect();
                         json!({"hits":hits})
@@ -1391,6 +1393,7 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
                 .ok_or("missing anchor")?;
             let point = serde_json::from_value(anchor["point"].clone())?;
             let pixel = sop_render::projected_pixel(&camera, size, point);
+            assert!(pixel.is_some(), "标注锚点必须在画面内：{path}");
             assert_eq!(
                 item["surfaceHit"],
                 json!({"anchorId":id, "label":label["text"], "pixel":pixel})

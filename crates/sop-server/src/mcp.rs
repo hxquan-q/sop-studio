@@ -42,7 +42,11 @@ use crate::folders::{self, Trigger};
 use crate::renders::{self, AgentView, PanelCell, ViewOrder};
 use crate::routes::{ApiResult, AppState, with_store};
 
+mod cad;
 pub(crate) mod cad_choice;
+mod cad_preview;
+mod cad_query;
+mod cad_tree;
 mod originals;
 mod reference_route;
 
@@ -235,6 +239,36 @@ const TOOLS: &[ToolDef] = &[
         description: "按关键词检索导入时没对上 BOM 的 STEP 装配实例。",
     },
     ToolDef {
+        name: "cad_tree",
+        access: Access::All,
+        description: "浏览当前受控 STEP 的装配树，包括已匹配和未匹配的实例。用完整实例路径继续查询，不能把名称或实体数当作分料依据。",
+    },
+    ToolDef {
+        name: "cad_properties",
+        access: Access::All,
+        description: "按完整实例路径查 SolidCraft 世界坐标、包围盒、位姿和质心。用于辨别重复实例、确定视图中心；位置不是工艺裁定。",
+    },
+    ToolDef {
+        name: "cad_pick",
+        access: Access::All,
+        description: "从世界坐标沿指定方向发射射线，通过 SolidCraft 精确拾取当前装配的表面；不会保留预览的临时剖切或显隐。",
+    },
+    ToolDef {
+        name: "cad_topology",
+        access: Access::All,
+        description: "查询实例下实体的 B-Rep 面和圆柱几何。区分面与孔，不从位图或显示网格反推孔轴。",
+    },
+    ToolDef {
+        name: "cad_measure",
+        access: Access::All,
+        description: "用 SolidCraft 测量当前 STEP 几何。测量结果不是公差、力矩或工艺要求。",
+    },
+    ToolDef {
+        name: "cad_preview",
+        access: Access::All,
+        description: "临时试拍一张 CAD 图，比较视角、检查可见面与标注依据；不挂图、不确认选件。可按 reuse 补 slot 调 render 正式提交，图位比例不同时需复核。",
+    },
+    ToolDef {
         name: "import_findings",
         access: Access::All,
         description: "列出导入待核项，可按工序过滤。",
@@ -370,11 +404,55 @@ fn object(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+fn ids(description: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": description})
+}
+
+fn text(description: &str) -> Value {
+    json!({"type": "string", "description": description})
+}
+
+fn view_schema() -> Value {
+    object(
+        json!({
+            "purpose": {
+                "type": "string",
+                "enum": ["overview", "localAssembly", "foolproof", "perHole", "wiring"],
+                "description": "整机概览、局部装配、防错对照、逐孔位或接线",
+            },
+            "focus": {"type": "array", "items": object(json!({
+                "occurrence": text("STEP 实例路径"),
+                "label": text("标注文字"),
+            }), &["occurrence"])},
+            "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图用工程浅灰白；带 context 时焦点件仍着色"},
+            "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "可选：局部图的固定正交机位；side=back 取相反方向。不填则自动避挡"},
+            "context": ids("一起显示、帮助定位的实例路径"),
+            "hidden": ids("出图时隐藏的实例路径"),
+            "slot": {"type": "integer", "minimum": 0},
+            "cell": cell_schema("可选：把图位分成 2 到 4 格，这张图只占其中一格，用于一页放几张局部图；不能与 side=both 同用。新图替换它覆盖到的旧图"),
+            "intent": text("这张图要让操作员看清什么"),
+            "side": {"type": "string", "enum": ["front", "back", "both"]},
+            "explode": object(json!({
+                "direction": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "世界坐标中的移动方向；不填时从 context 的中心指向 focus 的中心，此时必须给 context"},
+                "distance": {"type": "number", "exclusiveMinimum": 0, "description": "移开的距离，毫米；不填时取焦点件中最大的包围盒对角线长"},
+            }), &[]),
+            "section": object(json!({
+                "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米。剖视图的 side 只能为 front"},
+                "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面法向，指向要剖掉的一侧"},
+            }), &["origin", "normal"]),
+            "framing": object(json!({
+                "target": {"type":"array", "items":{"type":"number"},"minItems":3,"maxItems":3,"description":"画面中心，STEP 世界坐标，单位毫米。须同时指定 direction 或 viewDirection。"},
+                "distance": {"type":"number","exclusiveMinimum":0,"description":"相机到中心的距离，单位毫米。正交视口高度为距离的 0.8 倍。"},
+            }), &["target", "distance"]),
+            "viewDirection": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "观察方向：世界坐标（Z 轴朝上）中从相机指向目标的非零向量。side 只能为 front，不能与固定机位 direction 或剖切面 section 同用"},
+        }),
+        &["purpose", "focus", "slot", "intent", "side"],
+    )
+}
+
 fn input_schema(name: &str) -> Value {
     let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，默认 0"});
     let query = json!({"type": "string", "description": "空格分隔的关键词，全部出现才算命中"});
-    let text = |description: &str| json!({"type": "string", "description": description});
-    let ids = |description: &str| json!({"type": "array", "items": {"type": "string"}, "description": description});
     let source = object(
         json!({
             "kind": {"type": "string", "enum": ["controlledSop", "bom", "routing", "cad", "drawing", "engineer", "companyStandard"]},
@@ -385,6 +463,10 @@ fn input_schema(name: &str) -> Value {
     );
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
+        "cad_tree" => cad_tree::schema(),
+        "cad_properties" | "cad_pick" => cad::schema(name),
+        "cad_topology" | "cad_measure" => cad_query::schema(name),
+        "cad_preview" => cad_preview::schema(),
         "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
         "inspect_reference_route" => {
             object(json!({"path":text("files 列出的参考文件")}), &["path"])
@@ -537,34 +619,7 @@ fn input_schema(name: &str) -> Value {
         "render" => object(
             json!({
                 "pageId": text("页编号"),
-                "order": object(json!({
-                    "purpose": {
-                        "type": "string",
-                        "enum": ["overview", "localAssembly", "foolproof", "perHole", "wiring"],
-                        "description": "整机概览、局部装配、防错对照、逐孔位或接线",
-                    },
-                    "focus": {"type": "array", "items": object(json!({
-                        "occurrence": text("STEP 实例路径"),
-                        "label": text("标注文字"),
-                    }), &["occurrence"])},
-                    "style": {"type": "string", "enum": ["whiteModel"], "description": "可选：局部图用工程浅灰白；带 context 时焦点件仍着色"},
-                    "direction": {"type": "string", "enum": ["isometric", "front", "top", "right"], "description": "可选：局部图的固定正交机位；side=back 取相反方向。不填则自动避挡"},
-                    "context": ids("一起显示、帮助定位的实例路径"),
-                    "hidden": ids("出图时隐藏的实例路径"),
-                    "slot": {"type": "integer", "minimum": 0},
-                    "cell": cell_schema("可选：把图位分成 2 到 4 格，这张图只占其中一格，用于一页放几张局部图；不能与 side=both 同用。新图替换它覆盖到的旧图"),
-                    "intent": text("这张图要让操作员看清什么"),
-                    "side": {"type": "string", "enum": ["front", "back", "both"]},
-                    "explode": object(json!({
-                        "direction": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "世界坐标中的移动方向；不填时从 context 的中心指向 focus 的中心，此时必须给 context"},
-                        "distance": {"type": "number", "exclusiveMinimum": 0, "description": "移开的距离，毫米；不填时取焦点件中最大的包围盒对角线长"},
-                    }), &[]),
-                    "section": object(json!({
-                        "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面上的一点，世界坐标，毫米。剖视图的 side 只能为 front"},
-                        "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "剖切面法向，指向要剖掉的一侧"},
-                    }), &["origin", "normal"]),
-                    "viewDirection": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "观察方向：世界坐标（Z 轴朝上）中从相机指向目标的非零向量。side 只能为 front，不能与固定机位 direction 或剖切面 section 同用"},
-                }), &["purpose", "focus", "slot", "intent", "side"]),
+                "order": view_schema(),
             }),
             &["pageId", "order"],
         ),
@@ -638,6 +693,12 @@ pub(crate) fn title(name: &str) -> &'static str {
         "project" => "读取项目和路线",
         "bom" => "查 BOM",
         "occurrences" => "查 STEP 实例",
+        "cad_tree" => "浏览 STEP 装配树",
+        "cad_properties" => "定位装配实例",
+        "cad_pick" => "拾取装配表面",
+        "cad_topology" => "检查实体几何",
+        "cad_measure" => "测量 CAD 几何",
+        "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
         "skill" => "查看内置技能",
@@ -1274,10 +1335,10 @@ async fn call(
         return refused(&format!("没有工具 {name}"));
     };
 
-    let image_caller = (tool.name == "view_image").then(|| ImageCaller {
+    let caller = ToolCaller {
         agent: agent.clone(),
         token: token.clone(),
-    });
+    };
     let (cid_owned, card) = (cid.to_owned(), title(tool.name));
     let seats = Arc::clone(&state.seats);
     let opened = with_store(state, move |store| {
@@ -1316,10 +1377,11 @@ async fn call(
         Err(e) => return refused(&e.message),
     };
 
-    let result = if let Some(caller) = &image_caller {
-        execute_image(state, &ctx, caller, args).await
-    } else {
-        execute(state, &ctx, tool.name, args).await
+    let exploring = tool.name.starts_with("cad_");
+    let result = match tool.name {
+        "view_image" => execute_image(state, &ctx, &caller, args).await,
+        name if exploring => cad::execute(state, &ctx, name, args, &caller).await,
+        _ => execute(state, &ctx, tool.name, args).await,
     };
     let mut cad_question = None;
     let (mut outcome, mut output) = match result {
@@ -1358,19 +1420,25 @@ async fn call(
         }
     };
     let (pages, workbook, render_job_id) = (output.pages, output.workbook, output.render_job_id);
-    let image_tool = image_caller.is_some();
-    let preview_state = image_caller.as_ref().map(|_| state.clone());
+    let preview_state = state.clone();
     let recorded = with_store(state, move |store| {
-        if output.image.is_some()
-            && !image_caller
-                .zip(preview_state)
-                .is_some_and(|(caller, state)| caller.is_allowed(&state, store, &ctx))
+        if exploring
+            && outcome == ToolOutcome::Ok
+            && !caller.is_current(&preview_state, store, &ctx)
         {
+            output.image = None;
+            output.text = "会话已变更，请重新查询 CAD".into();
+            outcome = ToolOutcome::Blocked {
+                reason: output.text.clone(),
+                code: None,
+            };
+        }
+        if output.image.is_some() && !caller.is_allowed(&preview_state, store, &ctx) {
             output.image = None;
             output.text = IMAGE_REQUIRES_VISION.into();
             outcome = ToolOutcome::Blocked {
                 reason: output.text.clone(),
-                code: image_tool.then_some(ToolBlockCode::ManualImageReviewRequired),
+                code: Some(ToolBlockCode::ManualImageReviewRequired),
             };
         }
         let cad_question = cad_question.filter(|target| {
@@ -1411,12 +1479,25 @@ fn refused(message: &str) -> Value {
 }
 
 #[derive(Clone)]
-struct ImageCaller {
+struct ToolCaller {
     agent: String,
     token: String,
 }
 
-impl ImageCaller {
+impl ToolCaller {
+    fn is_current(&self, state: &AppState, store: &Store, ctx: &Ctx) -> bool {
+        ctx.still_open(store).is_ok()
+            && store
+                .conversation(&ctx.cid)
+                .is_ok_and(|c| c.project_id == ctx.project_id)
+            && state
+                .seats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(ctx.cid.clone(), self.agent.clone()))
+                .is_some_and(|seat| seat.token == self.token)
+    }
+
     fn is_allowed(&self, state: &AppState, store: &Store, ctx: &Ctx) -> bool {
         let expected = {
             let seats = state.seats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1452,7 +1533,7 @@ impl ImageCaller {
 async fn execute_image(
     state: &AppState,
     ctx: &Ctx,
-    caller: &ImageCaller,
+    caller: &ToolCaller,
     args: Value,
 ) -> ApiResult<Output> {
     let (snapshot, ctx, caller) = (state.clone(), ctx.clone(), caller.clone());
@@ -2128,6 +2209,7 @@ fn saved_slot_cad(
         "viewId": view.id,
         "image": panel.image,
         "resolution": recipe.resolution,
+        "camera": recipe.camera,
         "style": recipe.style,
         "direction": recipe.direction,
         "side": recipe.side,

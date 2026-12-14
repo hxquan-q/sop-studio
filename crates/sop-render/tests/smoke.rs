@@ -42,6 +42,7 @@ fn request(side: Side) -> ViewRequest {
         explode: None,
         section: None,
         view_direction: None,
+        framing: None,
     }
 }
 

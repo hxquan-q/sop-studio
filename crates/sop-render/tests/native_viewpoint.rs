@@ -1,4 +1,6 @@
-//! 真实 SolidCraft 视角与版式验收：SOP_SOLIDCRAFT 指向 0.53.0，SOP_PUBLIC_STEP 指向 cylinder_twice.step。
+//! 真实视角与版式验收：SOP_SOLIDCRAFT 指向清单固定的 CLI，SOP_PUBLIC_STEP 指向 cylinder_twice.step。
+
+mod common;
 
 use std::error::Error;
 use std::io::{Cursor, Write};
@@ -7,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 use sop_model::{CadRecipe, Rect, Side, ViewPurpose, ViewSource};
-use sop_render::{FocusTarget, RenderedView, Renderer, ViewRequest};
+use sop_render::{FocusTarget, RenderedView, ViewRequest};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -38,6 +40,7 @@ fn request(slot: usize, side: Side, paths: &[&str]) -> ViewRequest {
         explode: None,
         section: None,
         view_direction: None,
+        framing: None,
     }
 }
 
@@ -80,8 +83,7 @@ fn opposite_slots_do_not_silently_reuse_one_side() -> TestResult {
     let scratch = tempfile::tempdir()?;
     let step = scratch.path().join("occluded.step");
     occluded_fixture(&cli, &step)?;
-    let mut native = Renderer::open(&cli, &step, scratch.path())?;
-    assert_eq!(native.version(), "0.53.0");
+    let mut native = common::open_pinned(&cli, &step, scratch.path())?;
     let front_request = request(0, Side::Front, &["2/4", "2/6"]);
     let back_request = request(1, Side::Back, &["2/4", "2/6"]);
     let front = native.render_on_requested_side(&front_request)?;
@@ -166,9 +168,8 @@ fn silhouette_bounds(bytes: &[u8]) -> Result<[usize; 4], Box<dyn Error>> {
 #[ignore = "需要真实 SolidCraft 和公开 cylinder_twice STEP"]
 fn public_occurrence_stays_inside_portrait_and_landscape_after_reopen() -> TestResult {
     let cli = path("SOP_SOLIDCRAFT")?;
-    let step = path("SOP_PUBLIC_STEP")?;
     let scratch = tempfile::tempdir()?;
-    let mut native = Renderer::open(&cli, &step, scratch.path())?;
+    let mut native = common::open_cylinders(&cli, scratch.path())?;
     let mut landscape = request(0, Side::Front, &["2/4"]);
     landscape.rect.cy = landscape.rect.cx / 2;
     let mut portrait = landscape.clone();
@@ -198,7 +199,7 @@ fn public_occurrence_stays_inside_portrait_and_landscape_after_reopen() -> TestR
     }
 
     drop(native);
-    let mut reopened = Renderer::open(&cli, &step, scratch.path())?;
+    let mut reopened = common::open_cylinders(&cli, scratch.path())?;
     let replay = reopened.render_on_requested_side(&portrait)?;
     assert_eq!(replay.view, portrait_png.view);
     assert_eq!(
@@ -223,9 +224,8 @@ fn public_occurrence_stays_inside_portrait_and_landscape_after_reopen() -> TestR
 #[ignore = "需要真实 SolidCraft 和公开 cylinder_twice STEP"]
 fn too_short_annotated_slot_fails_without_replacing_the_render() -> TestResult {
     let cli = path("SOP_SOLIDCRAFT")?;
-    let step = path("SOP_PUBLIC_STEP")?;
     let scratch = tempfile::tempdir()?;
-    let mut native = Renderer::open(&cli, &step, scratch.path())?;
+    let mut native = common::open_cylinders(&cli, scratch.path())?;
     let valid = request(0, Side::Front, &["2/5"]);
     let original = native.render(&valid)?;
     let mut short_slot = valid.clone();
@@ -248,9 +248,8 @@ fn too_short_annotated_slot_fails_without_replacing_the_render() -> TestResult {
 #[ignore = "需要真实 SolidCraft 和公开 cylinder_twice STEP"]
 fn valid_narrow_and_wide_slots_keep_the_selected_surface_and_leader_inside() -> TestResult {
     let cli = path("SOP_SOLIDCRAFT")?;
-    let step = path("SOP_PUBLIC_STEP")?;
     let scratch = tempfile::tempdir()?;
-    let mut native = Renderer::open(&cli, &step, scratch.path())?;
+    let mut native = common::open_cylinders(&cli, scratch.path())?;
     for (cx, cy, size) in [
         (2_286_000, 571_500, [480, 120]),
         (571_500, 2_286_000, [120, 480]),

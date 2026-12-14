@@ -1,0 +1,284 @@
+//! Agent 在正式出图使用的同一份 STEP 快照上探索。等待引擎时不持有项目存储锁。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use sop_render::{RenderError, Renderer, ViewRequest};
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::renders::RenderFailureCode;
+
+pub(super) fn schema(name: &str) -> Value {
+    if name == "cad_properties" {
+        return object(
+            json!({"occurrence":text("从 cad_tree 或 render_targets 取得的完整实例路径")}),
+            &["occurrence"],
+        );
+    }
+    let xyz = json!({"type":"array", "minItems":3, "maxItems":3, "items":{"type":"number"}});
+    object(
+        json!({"origin":xyz,"direction":xyz}),
+        &["origin", "direction"],
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ray {
+    origin: [f64; 3],
+    direction: [f64; 3],
+}
+
+enum Request {
+    Tree(cad_tree::TreeArgs),
+    Properties(String),
+    Pick(Ray),
+    Geometry(cad_query::Query),
+    Preview(Box<ViewRequest>),
+}
+
+impl Request {
+    // 无效参数不能触发耗时的整机冷开，也不能挤掉已打开的其他项目。
+    fn parse(name: &str, args: Value) -> Result<Self, RenderError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Instance {
+            occurrence: String,
+        }
+        let invalid = |e: serde_json::Error| RenderError::Invalid(e.to_string());
+        match name {
+            "cad_tree" => cad_tree::parse(args).map(Self::Tree),
+            "cad_properties" => {
+                let instance: Instance = serde_json::from_value(args).map_err(invalid)?;
+                sop_render::canonical_occurrence_path(&instance.occurrence).map(Self::Properties)
+            }
+            "cad_pick" => {
+                let ray: Ray = serde_json::from_value(args).map_err(invalid)?;
+                let norm = ray.direction.iter().map(|n| n * n).sum::<f64>();
+                if !norm.is_finite() || norm == 0.0 {
+                    return Err(RenderError::Invalid("射线方向必须是非零向量".into()));
+                }
+                Ok(Self::Pick(ray))
+            }
+            "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
+            "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
+            _ => Err(RenderError::Invalid("未知的几何查询".into())),
+        }
+    }
+
+    fn run(self, renderer: &mut Renderer) -> Result<(Value, Option<Vec<u8>>), RenderError> {
+        let result = match self {
+            Self::Tree(tree) => cad_tree::run(renderer, tree)?,
+            Self::Pick(ray) => {
+                json!({"hit":renderer.pick_ray(ray.origin, ray.direction)?,"units":"mm","coordinateFrame":"world"})
+            }
+            Self::Properties(path) => {
+                let (bounds, props) = renderer.placed_occurrence(&path)?;
+                json!({"occurrence":path,"name":props["name"],"coordinateFrame":"world","units":"mm",
+                    "bounds":bounds,"placement":props["placement"],"bodyCount":props["body_count"],
+                    "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]})
+            }
+            Self::Geometry(query) => query.run(renderer)?,
+            Self::Preview(request) => {
+                let (meta, png) = cad_preview::run(renderer, &request)?;
+                return Ok((meta, Some(png)));
+            }
+        };
+        Ok((result, None))
+    }
+}
+
+fn source(state: &AppState, ctx: &Ctx) -> ApiResult<(PathBuf, String, PathBuf)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::internal("项目存储不可用"))?;
+    ctx.still_open(&store)?;
+    if store.conversation(&ctx.cid)?.project_id != ctx.project_id {
+        return Err(ApiError::bad_request("对话项目已变更，请重新查询"));
+    }
+    let (path, file) = store
+        .step_source(ctx.project()?)
+        .map_err(|_| ApiError::bad_request("项目没有可读的归档 STEP 原件，请检查资料并导入"))?;
+    Ok((path, file.sha256, renders::work_dir(&store)))
+}
+
+fn engine_error(error: RenderError) -> ApiError {
+    match error {
+        RenderError::Invalid(reason) => ApiError::bad_request(reason),
+        RenderError::Timeout { .. } => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "SolidCraft 超时，请缩小查询范围",
+        ),
+        RenderError::Command { .. } => {
+            ApiError::bad_request("SolidCraft 未能处理请求，请核对实例路径、实体和几何参数")
+        }
+        _ => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "SolidCraft 未能返回可靠的几何结果，请检查模型与引擎",
+        ),
+    }
+}
+
+fn explore(
+    app: AppState,
+    scope: Ctx,
+    seat: ToolCaller,
+    request: Request,
+    exe: PathBuf,
+    ready: oneshot::Sender<()>,
+    handed_off: Arc<AtomicBool>,
+) -> ApiResult<Output> {
+    let mut slot = app.render_session.session.try_lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "SolidCraft 正忙，先处理其他资料，等当前查询或出图结束后再试",
+        )
+    })?;
+    let (step, sha, work) = source(&app, &scope)?;
+    let pid = scope.project()?;
+    // 已打开时直接进入校验和查询。大文件的摘要计算不能导致每次重试都只得到预热通知。
+    let cold = !slot
+        .as_ref()
+        .is_some_and(|s| s.sha256 == sha && !s.renderer.is_broken());
+    let ready = if cold {
+        Some(ready)
+    } else {
+        let _ = ready.send(());
+        None
+    };
+    let cancelled = || {
+        if app
+            .renders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|entry| {
+                entry.job.project_id != pid
+                    && matches!(entry.job.state, renders::RenderJobState::Running { .. })
+            })
+        {
+            return Some(RenderFailureCode::Superseded);
+        }
+        let active = app.store.lock().is_ok_and(|store| {
+            // 延迟打开移交给对话，派出的子 Agent 自己交差不会取消主轮次的预热。
+            if handed_off.load(Ordering::Acquire) {
+                scope.still_open(&store).is_ok()
+                    && store
+                        .conversation(&scope.cid)
+                        .is_ok_and(|c| c.project_id == scope.project_id)
+            } else {
+                !ready.as_ref().is_some_and(oneshot::Sender::is_closed)
+                    && seat.is_current(&app, &store, &scope)
+            }
+        });
+        (!active).then_some(RenderFailureCode::TurnStopped)
+    };
+    let open = renders::acquire(&mut slot, &exe, &step, &sha, &work, &|_| {}, &cancelled).map_err(
+        |e| match e {
+            renders::OpenError::Engine(error) => engine_error(error),
+            renders::OpenError::Refused(RenderFailureCode::Superseded) => {
+                ApiError::bad_request("正在为其他项目出图，请稍后再试")
+            }
+            renders::OpenError::Refused(RenderFailureCode::TurnStopped) => {
+                ApiError::bad_request("本次 CAD 查询已停止")
+            }
+            renders::OpenError::Refused(_) => {
+                ApiError::bad_request("归档 STEP 不可读或摘要不符，请恢复原件")
+            }
+        },
+    )?;
+    let warming = ready.is_some_and(|sender| sender.send(()).is_err());
+    let result = if warming {
+        None
+    } else {
+        let (state, ctx, caller) = (app.clone(), scope.clone(), seat.clone());
+        Some(
+            open.renderer
+                .with_cancellation(
+                    move || {
+                        !state
+                            .store
+                            .lock()
+                            .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
+                    },
+                    |renderer| request.run(renderer),
+                )
+                .map_err(engine_error)?,
+        )
+    };
+    drop(slot);
+    if source(&app, &scope)?.1 != sha
+        || sop_ingest::file_sha256(&step).ok().as_deref() != Some(&sha)
+    {
+        return Err(ApiError::bad_request(
+            "查询期间 STEP 已变更，请重新核对原件",
+        ));
+    }
+    let Some((mut result, png)) = result else {
+        return Ok(Output::json(Value::Null));
+    };
+    result["stepSha256"] = json!(sha);
+    let image = if let Some(bytes) = png {
+        let allowed = app
+            .store
+            .lock()
+            .is_ok_and(|s| seat.is_allowed(&app, &s, &scope));
+        if !allowed {
+            result["manualImageReviewRequired"] = json!(true);
+            result["note"] = json!(IMAGE_REQUIRES_VISION);
+            None
+        } else if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(ApiError::bad_request("预览图超过 5 MB，请减小 size"));
+        } else {
+            Some(("image/png", STANDARD.encode(bytes)))
+        }
+    } else {
+        None
+    };
+    Ok(Output {
+        image,
+        ..Output::json(result)
+    })
+}
+
+pub(super) async fn execute(
+    state: &AppState,
+    ctx: &Ctx,
+    name: &'static str,
+    args: Value,
+    caller: &ToolCaller,
+) -> ApiResult<Output> {
+    let request = Request::parse(name, args).map_err(engine_error)?;
+    let exe = state
+        .solidcraft
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("本机未配置 SolidCraft"))?;
+    let (ready, mut opened) = oneshot::channel();
+    let handed_off = Arc::new(AtomicBool::new(false));
+    let owner = Arc::clone(&handed_off);
+    let (app, scope, seat) = (state.clone(), ctx.clone(), caller.clone());
+    let task =
+        tokio::task::spawn_blocking(move || explore(app, scope, seat, request, exe, ready, owner));
+    if let Some(chat) = &state.chat
+        && tokio::time::timeout(Duration::from_secs(15), &mut opened)
+            .await
+            .is_err()
+    {
+        let watch = chat.job_watch(state, &ctx.cid, &ctx.turn_id)?;
+        handed_off.store(true, Ordering::Release);
+        drop(opened);
+        tokio::spawn(async move {
+            let notice = match task.await {
+                Ok(Ok(_)) => format!("SolidCraft 模型已就绪，按需重新调用 {name} 获取结果。"),
+                _ => "SolidCraft 模型打开失败，请检查受控 STEP 和引擎。".into(),
+            };
+            watch.finish(notice);
+        });
+        return Ok(Output::json(
+            json!({"status":"preparing", "note":"正在打开模型，尚无几何结果。主 Agent 会收到通知，请勿轮询。"}),
+        ));
+    }
+    task.await.map_err(|_| ApiError::internal("CAD 查询中断"))?
+}

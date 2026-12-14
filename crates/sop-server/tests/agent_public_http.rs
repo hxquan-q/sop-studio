@@ -56,6 +56,8 @@ const STEP_TEXT: &str = "将支架放进工程师选定的安装位，并与本�
 struct CadEvidence {
     selections: Vec<Value>,
     guided_refusals: usize,
+    /// Agent 自主探索工具（查实例、试拍）的实际 MCP 回包。
+    probes: Vec<Value>,
 }
 
 type CadReadings = Arc<Mutex<CadEvidence>>;
@@ -63,6 +65,7 @@ type CadReadings = Arc<Mutex<CadEvidence>>;
 enum ObservedCall {
     Selection,
     Render,
+    Probe,
 }
 
 struct CadObserver {
@@ -94,6 +97,9 @@ impl CadObserver {
                 let call = match update["title"].as_str() {
                     Some("mcp__studio__render_targets") => ObservedCall::Selection,
                     Some("mcp__studio__render") => ObservedCall::Render,
+                    Some("mcp__studio__cad_properties" | "mcp__studio__cad_preview") => {
+                        ObservedCall::Probe
+                    }
                     _ => return,
                 };
                 self.calls.insert(id.to_owned(), call);
@@ -119,6 +125,11 @@ impl CadObserver {
                         readings.guided_refusals += 1;
                     }
                     ObservedCall::Render => {}
+                    ObservedCall::Probe => {
+                        if let Ok(reply) = serde_json::from_str::<Value>(text) {
+                            readings.probes.push(reply);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -500,6 +511,49 @@ impl Studio {
             .guided_refusals)
     }
 
+    /// 只读探索工具：成功、绑定归档 STEP，不排图、不写页、不生成。返回实际 MCP 回包。
+    async fn probe(&self, tool: &str, args: Value) -> Result<Value> {
+        let previous = self
+            .readings
+            .lock()
+            .map_err(|_| "CAD探索探针锁失败")?
+            .probes
+            .len();
+        let (_, events) = self.tool(tool, args).await?;
+        let EventBody::ToolResult {
+            render_job_id,
+            workbook,
+            pages,
+            ..
+        } = successful_tool(&events, tool)?
+        else {
+            return Err("错误的工具回执类型".into());
+        };
+        assert!(
+            render_job_id.is_none() && workbook.is_none() && pages.is_empty(),
+            "{tool} 只能探索，不能排图、生成或写页"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::Job { .. })),
+            "{tool} 不能产生后台作业"
+        );
+        let readings = self.readings.lock().map_err(|_| "CAD探索探针锁失败")?;
+        assert_eq!(
+            readings.probes.len(),
+            previous + 1,
+            "没有收到实际 MCP 的 {tool} 回包"
+        );
+        let reply = readings.probes[previous].clone();
+        assert_ne!(
+            reply["status"], "preparing",
+            "{tool} 没有返回几何结果：{reply}"
+        );
+        assert_eq!(reply["stepSha256"], STEP_SHA, "{tool} 必须绑定归档 STEP");
+        Ok(reply)
+    }
+
     async fn tool(&self, tool: &str, args: Value) -> Result<(Turn, Vec<ChatEvent>)> {
         let turn = self
             .send(format!("!tool {tool} {args}"), Vec::new())
@@ -725,6 +779,70 @@ async fn exercise(studio: &mut Studio, temp: &TempDir, step: Vec<u8>, restart: b
         &jobs_uri,
         &page.id,
         &canonical[0],
+    )
+    .await?;
+
+    // 选件确认前，Agent 可自主查实例、试拍视角来比较候选；这些都不挂图、不确认选件。
+    let page_before: Page = studio.read(&page_uri).await?;
+    studio
+        .probe("cad_properties", json!({"occurrence":canonical[1]}))
+        .await?;
+    let preview = studio
+        .probe(
+            "cad_preview",
+            json!({
+                "purpose":"localAssembly","direction":"top",
+                "intent":"比较候选装配位","focus":[{"occurrence":canonical[1]}]
+            }),
+        )
+        .await?;
+    // 夹具模型未启用读图：只给几何元数据，要求人工核图，不伪装看过图片。
+    assert_eq!(preview["manualImageReviewRequired"], true);
+    assert_eq!(preview["image"], json!({"width":1024,"height":768}));
+    assert_eq!(preview["camera"]["projection"], "orthographic");
+    for point in ["eye", "target", "up"] {
+        let xyz = preview["camera"][point]
+            .as_array()
+            .ok_or("试拍缺少实际相机")?;
+        assert!(xyz.len() == 3 && xyz.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)));
+    }
+    assert_eq!(preview["focus"][0]["occurrence"], canonical[1].as_str());
+    // 拾取锚点只能落在焦点件自身或其子件上；精确命中必须是其中一个锚点。
+    let anchors = preview["anchors"]
+        .as_array()
+        .ok_or("试拍缺少拾取锚点列表")?;
+    let under = format!("{}/", canonical[1]);
+    assert!(anchors.iter().all(|anchor| {
+        anchor["occurrence"]
+            .as_str()
+            .is_some_and(|path| path == canonical[1] || path.starts_with(&under))
+    }));
+    let hit = &preview["focus"][0]["surfaceHit"];
+    assert!(hit.is_null() || anchors.iter().any(|anchor| anchor["point"] == hit["point"]));
+    let reuse = &preview["reuse"];
+    assert_eq!(reuse["direction"], "top");
+    assert_eq!(reuse["focus"], json!([{"occurrence":canonical[1]}]));
+    assert_eq!(reuse["framing"]["target"], preview["camera"]["target"]);
+    assert!(reuse.get("slot").is_none() && reuse.get("pageId").is_none());
+    assert!(
+        studio.read::<Vec<RenderJob>>(&jobs_uri).await?.is_empty(),
+        "试拍不能留下出图作业"
+    );
+    assert_eq!(studio.read::<Page>(&page_uri).await?, page_before);
+    assert_waiting(studio, &page_uri, &review_uri).await?;
+    assert_eq!(
+        studio.cad_status(&scope).await?,
+        Value::Null,
+        "试拍过的实例不等于工程师已指认"
+    );
+    // 试拍过同一实例后，正式出图仍须先由工程师指认。
+    assert_agent_render_stays_blocked(
+        studio,
+        &page_uri,
+        &review_uri,
+        &jobs_uri,
+        &page.id,
+        &canonical[1],
     )
     .await?;
 

@@ -143,13 +143,21 @@ struct Shot {
     size: [u32; 2],
 }
 
-/// 一个焦点件的拾取结果。
+/// 一个焦点件的拾取结果，只算落在截图内的命中。
 #[derive(Clone, Default)]
 struct Sight {
     /// 第一条落在自身可见表面上的命中。
     hit: Option<Hit>,
     /// 第一个可见命中落在自身上的射线数。
     seen: usize,
+}
+
+/// 拾取时对照的截图。
+#[derive(Clone, Copy)]
+struct Lens {
+    size: [u32; 2],
+    /// 射线起点至少退到目标前方的距离，单位毫米；不指定取景时为 0。
+    clearance: f64,
 }
 
 #[derive(Clone)]
@@ -207,6 +215,16 @@ struct Paths {
 impl Renderer {
     /// 启动 SolidCraft 并打开模型。大装配首次打开可能需要几十分钟。
     pub fn open(exe: &Path, step: &Path, work_dir: &Path) -> Result<Self, RenderError> {
+        Self::open_cancellable(exe, step, work_dir, &|| false)
+    }
+
+    /// 冷开整机可能长时间占用唯一会话。取消时丢弃尚未交付的子进程。
+    pub fn open_cancellable(
+        exe: &Path,
+        step: &Path,
+        work_dir: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RenderError> {
         let step = std::path::absolute(step)?;
         let work_dir = std::path::absolute(work_dir)?;
         fs::create_dir_all(&work_dir)?;
@@ -225,13 +243,30 @@ impl Renderer {
             .and_then(Value::as_str)
             .ok_or_else(|| RenderError::Protocol("version 没有返回版本号".to_owned()))?
             .to_owned();
-        session.tool("open", json!({ "path": step_text }), OPEN_TIMEOUT)?;
+        session.tool_with_cancel(
+            "open",
+            json!({ "path": step_text }),
+            OPEN_TIMEOUT,
+            Some(cancelled),
+        )?;
         Ok(Self {
             session: Box::new(session),
             version,
             work_dir,
             shots: 0,
         })
+    }
+
+    /// 探索期间停止时，中断正在等待的原生命令；后续调用不继承本轮的取消条件。
+    pub fn with_cancellation<T>(
+        &mut self,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.session.set_cancel(Some(Box::new(cancelled)));
+        let result = run(self);
+        self.session.set_cancel(None);
+        result
     }
 
     pub fn version(&self) -> &str {
@@ -320,10 +355,18 @@ impl Renderer {
         &mut self,
         occurrence: &str,
     ) -> Result<CadCandidateBounds, RenderError> {
+        Ok(self.placed_occurrence(occurrence)?.0)
+    }
+
+    /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
+    pub fn placed_occurrence(
+        &mut self,
+        occurrence: &str,
+    ) -> Result<(CadCandidateBounds, Value), RenderError> {
         let path = parse_path(occurrence)?;
         let value = self.occurrence_properties(&path)?;
         let Bounds { min, max } = Bounds::from_placed_occurrence(&value, &path)?;
-        Ok(CadCandidateBounds { min, max })
+        Ok((CadCandidateBounds { min, max }, value))
     }
 
     fn part(&mut self, path: &[u64]) -> Result<Part, RenderError> {
@@ -501,19 +544,37 @@ impl Renderer {
             .view_direction
             .map(Orbit::angles_from_direction)
             .or_else(|| request.direction.map(Orbit::angles));
-        let mut orbit = if let Some(bounds) = isolated_bounds {
+        let mut orbit = if let (Some(frame), Some((yaw, pitch))) = (request.framing, chosen) {
+            Orbit {
+                target: frame.target,
+                distance: frame.distance,
+                yaw,
+                pitch,
+            }
+        } else if let Some(bounds) = isolated_bounds {
             let (yaw, pitch) = chosen.unwrap_or((DEFAULT_YAW, DEFAULT_PITCH));
             Orbit::framing(bounds, yaw, pitch, aspect, fill)
         } else {
-            let fit = self.session.command(
-                "render.camera.fit",
-                json!({ "aspect": aspect }),
-                STEP_TIMEOUT,
-            )?;
-            let fit = Orbit::from_fit(&fit)?;
+            let fit = self.fit(aspect)?;
             // 整机图沿用取景给出的目标和距离，只换方向。
             chosen.map_or(fit, |(yaw, pitch)| Orbit { yaw, pitch, ..fit })
         };
+        // 指定取景时眼点可能落进装配里；射线起点仍要退到所有显示件之前，不越过参照件。
+        // 射线目标都在焦点件附近，与任一显示件的距离不超过显示件并集对角线的两倍。
+        // 整机图没有现成的整体包围盒，不短于同方向自动取景时的射程。
+        let clearance = match request.framing {
+            None => 0.0,
+            Some(_) if isolate => {
+                2.0 * focus
+                    .iter()
+                    .chain(context)
+                    .map(|part| part.bounds)
+                    .reduce(Bounds::union)
+                    .map_or(0.0, |shown| shown.diag())
+            }
+            Some(_) => 10.0 * self.fit(aspect)?.distance,
+        };
+        let lens = Lens { size, clearance };
         if request.side == Side::Back {
             orbit = orbit.flipped();
         }
@@ -529,7 +590,8 @@ impl Renderer {
         } else {
             focus
         };
-        let initial_probe = self.pick(orbit, probe_slice, &paths.hidden, visible_scope, cut)?;
+        let initial_probe =
+            self.pick(orbit, lens, probe_slice, &paths.hidden, visible_scope, cut)?;
         let mut best_hits = initial_probe.iter().filter(|s| s.hit.is_some()).count();
         let mut winning_probe = Some(initial_probe);
         // 工程师指定的方向不换成备选视角，看不到的焦点件照常列为待核项。
@@ -542,8 +604,14 @@ impl Renderer {
                 {
                     continue;
                 }
-                let candidate_hits =
-                    self.pick(candidate, probe_slice, &paths.hidden, visible_scope, cut)?;
+                let candidate_hits = self.pick(
+                    candidate,
+                    lens,
+                    probe_slice,
+                    &paths.hidden,
+                    visible_scope,
+                    cut,
+                )?;
                 let count = candidate_hits.iter().filter(|s| s.hit.is_some()).count();
                 if count > best_hits {
                     orbit = candidate;
@@ -558,7 +626,7 @@ impl Renderer {
         let sights = if probe_slice.len() == focus.len() {
             winning_probe.unwrap_or_default()
         } else {
-            self.pick(orbit, focus, &paths.hidden, visible_scope, cut)?
+            self.pick(orbit, lens, focus, &paths.hidden, visible_scope, cut)?
         };
         let png = self.screenshot(orbit, size)?;
         Ok(Shot {
@@ -725,11 +793,22 @@ impl Renderer {
         Ok(png)
     }
 
+    /// SolidCraft 对整个装配的自动取景。
+    fn fit(&mut self, aspect: f64) -> Result<Orbit, RenderError> {
+        let fit = self.session.command(
+            "render.camera.fit",
+            json!({ "aspect": aspect }),
+            STEP_TIMEOUT,
+        )?;
+        Orbit::from_fit(&fit)
+    }
+
     /// 沿视线向每个焦点件发一束射线，记下第一条落在该零件可见表面上的命中，以及看到它的射线数。
     /// 有剖切时，射线从剖切面起算，被剖掉一侧的命中不算。
     fn pick(
         &mut self,
         orbit: Orbit,
+        lens: Lens,
         focus: &[Part],
         hidden: &[Vec<u64>],
         shown: Option<&[Vec<u64>]>,
@@ -740,7 +819,12 @@ impl Renderer {
         }
         let forward = orbit.forward();
         let (right, up) = (orbit.right(), orbit.up());
-        let reach = 10.0 * orbit.distance
+        let [width, height] = lens.size;
+        let in_frame = |point: Vec3| {
+            let [x, y] = orbit.project(point, width, height);
+            (0.0..f64::from(width)).contains(&x) && (0.0..f64::from(height)).contains(&y)
+        };
+        let reach = (10.0 * orbit.distance).max(lens.clearance)
             + focus
                 .iter()
                 .map(|part| part.bounds)
@@ -788,7 +872,10 @@ impl Renderer {
             let mut sight = Sight::default();
             for entry in chunk {
                 let first = first_visible(entry, hidden, shown, cut)?;
-                if let Some(hit) = first.filter(|hit| hit.path.starts_with(&part.path)) {
+                // 截图之外的命中不算看得见。
+                if let Some(hit) =
+                    first.filter(|hit| hit.path.starts_with(&part.path) && in_frame(hit.point))
+                {
                     sight.seen += 1;
                     sight.hit.get_or_insert(hit);
                 }
@@ -1013,6 +1100,21 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
         return Err(RenderError::Invalid(
             "剖视图从剖掉的一侧看，side 只能为 front".to_owned(),
         ));
+    }
+    if let Some(frame) = request.framing {
+        if request.direction.is_none() && request.view_direction.is_none() {
+            return Err(RenderError::Invalid(
+                "指定取景范围时请同时指定 direction 或 viewDirection".into(),
+            ));
+        }
+        if !frame.target.iter().all(|v| v.is_finite())
+            || !frame.distance.is_finite()
+            || frame.distance <= 0.0
+        {
+            return Err(RenderError::Invalid(
+                "取景中心须为有效世界坐标，距离须大于 0 毫米".into(),
+            ));
+        }
     }
     if let Some(direction) = request.view_direction {
         if request.direction.is_some() {
@@ -1698,6 +1800,8 @@ mod tests {
         pub const CONTEXT: [u64; 2] = [1, 3];
         /// 焦点件下面的子实例。
         pub const CHILD: [u64; 3] = [1, 2, 5];
+        /// 悬在焦点件正上方 z 为 100 到 102 处的盖板。
+        pub const COVER: [u64; 2] = [1, 4];
         /// 一排相隔很远的同名件 `1/100` 起，件数超过一次拾取的上限。
         pub const SPREAD_FROM: u64 = 100;
         pub const SPREAD_COUNT: u64 = 44;
@@ -1812,6 +1916,11 @@ mod tests {
                 Bounds {
                     min: [-1.0, -1.0, 2.0],
                     max: [1.0, 1.0, 4.0],
+                }
+            } else if path == COVER {
+                Bounds {
+                    min: [-20.0, -20.0, 100.0],
+                    max: [20.0, 20.0, 102.0],
                 }
             } else {
                 Bounds {
@@ -1987,6 +2096,27 @@ mod tests {
             ])
         }
 
+        /// 射线到达高度 `z` 处的点。
+        fn at_height(ray: &Value, z: f64) -> Vec3 {
+            let (origin, dir) = (vec3(&ray["origin"]), vec3(&ray["dir"]));
+            add(origin, scale(dir, (z - origin[2]) / dir[2]))
+        }
+
+        /// 俯视时射线落在焦点件顶面上它所在的位置。
+        pub fn focus_top(ray: &Value) -> Value {
+            json!([{ "point": at_height(ray, 10.0), "occurrence": FOCUS }])
+        }
+
+        /// 盖板挡在焦点件上方；射线起点低于盖板时碰不到它。
+        pub fn cover_above(ray: &Value) -> Value {
+            let focus = json!({ "point": at_height(ray, 10.0), "occurrence": FOCUS });
+            if vec3(&ray["origin"])[2] > 102.0 {
+                json!([{ "point": at_height(ray, 102.0), "occurrence": COVER }, focus])
+            } else {
+                json!([focus])
+            }
+        }
+
         /// 竖直渐变的背景，`model` 时中间画一块橙色。尺寸与 `request` 的面板出图尺寸一致。
         pub fn png(model: bool) -> Result<Vec<u8>, png::EncodingError> {
             let (width, height) = (128_u32, 96_u32);
@@ -2036,14 +2166,15 @@ mod tests {
                 explode,
                 section,
                 view_direction: None,
+                framing: None,
             }
         }
     }
 
     use fake::{
         CHILD, CONTEXT, FIT_DISTANCE, FIT_TARGET, FOCUS, Fake, Quirks, SPREAD_COUNT, SPREAD_FROM,
-        TestResult, World, child_first, context_in_front, focus_first, nearest_spread, png,
-        request, see,
+        TestResult, World, child_first, context_in_front, cover_above, focus_first, focus_top,
+        nearest_spread, png, request, see,
     };
 
     const AUTO: Explode = Explode {
@@ -2147,6 +2278,92 @@ mod tests {
         assert_eq!(camera.up, [0.0, 0.0, 1.0]);
         let ray = rays.first().ok_or("应发出拾取射线")?;
         assert!(norm(sub(vec3_of(&ray["dir"]), unit(LOOK))) < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_framing_rejects_invalid_requests_and_excludes_offscreen_hits() -> TestResult {
+        let mut chosen = request(None, None);
+        let frame = sop_model::Framing {
+            target: [1000.0, 2000.0, 0.0],
+            distance: 50.0,
+        };
+        chosen.framing = Some(frame);
+        assert!(chosen.check().is_err());
+        chosen.direction = Some(sop_model::ViewDirection::Top);
+        let (view, _, _) = render_with(focus_first, &chosen)?;
+        let camera = recipe_camera(&view)?;
+        assert_eq!(camera.target, frame.target);
+        assert_eq!(camera.scale, 40.0);
+        assert!(view.view.anchors.is_empty());
+        chosen.framing = Some(sop_model::Framing {
+            distance: 0.0,
+            ..frame
+        });
+        assert!(chosen.check().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn framing_anchors_the_first_hit_inside_the_picture() -> TestResult {
+        // 画面只取焦点件右侧 x 约 2.7 到 13.3 的一块：中心射线落在画外，环上射线落在画内。
+        let mut chosen = request(None, None);
+        chosen.context.clear();
+        chosen.direction = Some(sop_model::ViewDirection::Top);
+        chosen.framing = Some(sop_model::Framing {
+            target: [8.0, 0.0, 5.0],
+            distance: 10.0,
+        });
+        let (view, _, _) = render_with(focus_top, &chosen)?;
+        let [anchor] = &view.view.anchors[..] else {
+            return Err(format!("应有一个画内锚点：{:?}", view.view.anchors).into());
+        };
+        assert!(anchor.point[0] > 2.7, "{anchor:?}");
+        let camera = recipe_camera(&view)?;
+        assert!(crate::projected_pixel(&camera, [128, 96], anchor.point).is_some());
+        assert!(!view.findings.iter().any(|f| f.message.contains("未命中")));
+        Ok(())
+    }
+
+    #[test]
+    fn framing_rays_start_in_front_of_every_shown_part() -> TestResult {
+        // 只看 1.6 mm 高的一块时眼点离目标 2 mm；射线仍要从盖板之上发出。
+        let mut chosen = request(None, None);
+        chosen.context = vec!["1/4".to_owned()];
+        chosen.direction = Some(sop_model::ViewDirection::Top);
+        chosen.framing = Some(sop_model::Framing {
+            target: [0.0, 0.0, 5.0],
+            distance: 2.0,
+        });
+        let (view, _, rays) = render_with(cover_above, &chosen)?;
+        assert!(!rays.is_empty());
+        assert!(rays.iter().all(|ray| vec3_of(&ray["origin"])[2] > 102.0));
+        assert!(
+            view.view.anchors.is_empty(),
+            "盖板挡住的焦点件不能记为看得见"
+        );
+        assert!(view.findings.iter().any(|f| f.message.contains("未命中")));
+        Ok(())
+    }
+
+    #[test]
+    fn framed_overview_reaches_as_far_as_the_fitted_overview() -> TestResult {
+        let mut chosen = request(None, None);
+        chosen.purpose = ViewPurpose::Overview;
+        chosen.view_direction = Some(LOOK);
+        chosen.framing = Some(sop_model::Framing {
+            target: [0.0, 0.0, 5.0],
+            distance: 2.0,
+        });
+        let (view, calls, rays) = render_with(focus_first, &chosen)?;
+        assert_eq!(recipe_camera(&view)?.target, [0.0, 0.0, 5.0]);
+        assert!(calls.iter().any(|call| call == "render.camera.fit"));
+        let center = [0.0, 0.0, 5.0];
+        assert!(!rays.is_empty());
+        assert!(rays.iter().all(|ray| {
+            let origin = vec3_of(&ray["origin"]);
+            dot(sub(center, origin), vec3_of(&ray["dir"])) >= 10.0 * FIT_DISTANCE
+        }));
         Ok(())
     }
 

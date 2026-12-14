@@ -33,6 +33,8 @@ pub(crate) trait Link: Send {
 
     fn mark_broken(&mut self);
 
+    fn set_cancel(&mut self, _check: Option<Box<dyn Fn() -> bool + Send>>) {}
+
     /// 经 `call_command` 调用 SolidCraft 命令。
     fn command(
         &mut self,
@@ -62,6 +64,7 @@ pub(crate) struct Session {
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u64,
     broken: bool,
+    cancel: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl Session {
@@ -130,6 +133,7 @@ impl Session {
             stderr,
             next_id: 0,
             broken: false,
+            cancel: None,
         })
     }
 
@@ -143,12 +147,17 @@ impl Session {
                 "clientInfo": { "name": "sop-render", "version": env!("CARGO_PKG_VERSION") },
             }),
             timeout,
+            None,
         )?;
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }))
     }
 }
 
 impl Link for Session {
+    fn set_cancel(&mut self, check: Option<Box<dyn Fn() -> bool + Send>>) {
+        self.cancel = check;
+    }
+
     fn is_broken(&self) -> bool {
         self.broken
     }
@@ -163,10 +172,23 @@ impl Link for Session {
         arguments: Value,
         timeout: Duration,
     ) -> Result<Value, RenderError> {
+        self.tool_with_cancel(name, arguments, timeout, None)
+    }
+}
+
+impl Session {
+    pub(crate) fn tool_with_cancel(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value, RenderError> {
         let result = self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
             timeout,
+            cancelled,
         )?;
         let content = match result.get("structuredContent") {
             Some(v) if !v.is_null() => v.clone(),
@@ -196,25 +218,45 @@ impl Link for Session {
             other => Ok(other),
         }
     }
-}
 
-impl Session {
     fn request(
         &mut self,
         method: &str,
         params: Value,
         timeout: Duration,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Value, RenderError> {
-        if self.broken {
+        let should_stop = || {
+            cancelled.is_some_and(|check| check())
+                || self.cancel.as_ref().is_some_and(|check| check())
+        };
+        if self.broken || should_stop() {
             return Err(RenderError::Broken);
         }
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         let deadline = Instant::now() + timeout;
+        let mut check_at = if cancelled.is_some() || self.cancel.is_some() {
+            Instant::now() + Duration::from_secs(1)
+        } else {
+            deadline
+        };
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            if now >= check_at {
+                if cancelled.is_some_and(|check| check())
+                    || self.cancel.as_ref().is_some_and(|check| check())
+                {
+                    self.broken = true;
+                    let _ = self.child.kill();
+                    return Err(RenderError::Broken);
+                }
+                check_at = now + Duration::from_secs(1);
+            }
+            let left = deadline.min(check_at).saturating_duration_since(now);
             match self.lines.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 Ok(line) => {
                     let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                         continue;
@@ -312,6 +354,37 @@ fn brief(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_interrupts_a_silent_open_before_the_engine_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("silent-engine");
+        std::fs::write(&exe, "#!/bin/sh\nread -r request\nread -r next\n")?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+        let mut session = Session::spawn(&exe, &[])?;
+        session.set_cancel(Some(Box::new(|| true)));
+        assert!(
+            session
+                .tool("measure", json!({}), Duration::from_secs(5))
+                .is_err()
+        );
+        assert_eq!(session.next_id, 0, "取消后不应向现有进程发送命令");
+        assert!(!session.is_broken());
+        session.set_cancel(None);
+        let checked = std::cell::Cell::new(false);
+        let result = session.tool_with_cancel(
+            "open",
+            json!({}),
+            Duration::from_secs(5),
+            Some(&|| checked.replace(true)),
+        );
+        assert!(matches!(result, Err(RenderError::Broken)));
+        assert!(session.is_broken());
+        Ok(())
+    }
 
     #[test]
     fn directory_configuration_points_to_the_cli_executable()

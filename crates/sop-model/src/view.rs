@@ -168,6 +168,16 @@ pub enum SelectorRole {
     Hidden,
 }
 
+/// 搭配 direction 或 viewDirection 固定正交画幅。target 为 STEP 世界坐标中的画面中心，
+/// distance 为相机到中心的距离，单位均为毫米；可见高度是距离的 0.8 倍。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct Framing {
+    pub target: [f64; 3],
+    pub distance: f64,
+}
+
 /// 相机，坐标单位见配方的 `units`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

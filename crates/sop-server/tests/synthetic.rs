@@ -3516,7 +3516,33 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         }),
     )?;
     let names = reviewer.tool_names().await?;
+    for tool in [
+        "cad_tree",
+        "cad_properties",
+        "cad_pick",
+        "cad_topology",
+        "cad_measure",
+        "cad_preview",
+    ] {
+        assert!(
+            main.iter().any(|n| n == tool) && names.iter().any(|n| n == tool),
+            "缺少只读工具 {tool}"
+        );
+    }
+    let refused = reviewer
+        .blocked(
+            "cad_preview",
+            json!({
+                "purpose":"overview", "focus":[], "intent":"试拍", "slot":1
+            }),
+        )
+        .await?;
+    assert!(refused.contains("slot"), "{refused}");
     for forbidden in [
+        "execute",
+        "open",
+        "batch",
+        "screenshot",
         "write_page",
         "draft_operation",
         "render",

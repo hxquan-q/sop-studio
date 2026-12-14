@@ -55,9 +55,10 @@ pub struct ViewOrder {
     /// 剖视图：剖开后出图，出图后清除剖切。
     pub section: Option<SectionPlane>,
     /// 观察方向：世界坐标（毫米，Z 轴朝上）中从相机指向目标的非零向量，按单位向量使用，如工作台三维预览的当前视角。
-    /// 取景距离和缩放仍自动决定，roll 为 0。`side` 只能为正面，不能与固定机位 `direction` 或剖视图 `section` 同用。
-    /// 实际相机记在视图配方里，按配方可重出。
+    /// roll 为 0。`side` 只能为正面，不能与固定机位 `direction` 或剖视图 `section` 同用。
     pub view_direction: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<sop_model::Framing>,
 }
 
 /// 图位里的一格：两格左右并排；三格、四格按两列排，三格时第三格占满下一行。
@@ -323,7 +324,10 @@ pub(crate) fn acquire<'a>(
     }
     drop(slot.take());
     stage("打开三维模型（首次可能需要 20–40 分钟）");
-    let renderer = Renderer::open(exe, step.as_path(), work_dir).map_err(OpenError::Engine)?;
+    let renderer = Renderer::open_cancellable(exe, step.as_path(), work_dir, &|| {
+        cancelled_reason().is_some()
+    })
+    .map_err(|error| cancelled_reason().map_or(OpenError::Engine(error), OpenError::Refused))?;
     Ok(slot.insert(Session {
         renderer,
         sha256: sha256.to_owned(),
@@ -592,6 +596,7 @@ pub(crate) async fn queue(
             explode: order.explode,
             section: order.section,
             view_direction: order.view_direction,
+            framing: order.framing,
         })
         .collect();
     for request in &requests {

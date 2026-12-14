@@ -37,6 +37,7 @@ fn request(page: &str, focus: &str, context: &str) -> ViewRequest {
         explode: None,
         section: None,
         view_direction: None,
+        framing: None,
     }
 }
 
