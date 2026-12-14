@@ -35,6 +35,9 @@ fn has_sure_instance(ingest: &IngestRecord, m: &MaterialLine) -> bool {
     let (Some(line), None) = (lines.next(), lines.next()) else {
         return false;
     };
+    if m.sources.first() != Some(&line.source) {
+        return false;
+    }
     ingest
         .matches
         .lines

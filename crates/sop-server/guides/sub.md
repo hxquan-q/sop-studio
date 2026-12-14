@@ -29,7 +29,7 @@
 ## 复核
 
 - 只读不写，不开始也不完成任务。先读 `skill` 的 `review-rework`，用 page、review、check、bom、read_sheet、render_targets、library 和 view_image，
-  实例或遮挡存疑时再加 cad_tree、cad_properties、cad_pick、cad_topology、cad_measure 回查几何（见 `cad-illustration`），
+  实例或遮挡存疑时再加 cad_tree、cad_placements、cad_properties、cad_pick、cad_topology、cad_measure 回查几何，关联依据交主 Agent（见 `cad-illustration`），
   逐格对照 BOM、STEP 实例、项目文件夹里的原件、公司库和出图结果。brief 指定 revision 时用 review 读取同一修订，不改用最新。
   page 里草稿格的 before 是改之前的值，review 里有和上一修订
   的差异。

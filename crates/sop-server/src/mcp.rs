@@ -44,6 +44,7 @@ use crate::routes::{ApiResult, AppState, with_store};
 
 mod cad;
 pub(crate) mod cad_choice;
+mod cad_placements;
 mod cad_preview;
 mod cad_query;
 mod cad_tree;
@@ -241,7 +242,17 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_tree",
         access: Access::All,
-        description: "浏览当前受控 STEP 的装配树，包括已匹配和未匹配的实例。用完整实例路径继续查询，不能把名称或实体数当作分料依据。",
+        description: "浏览当前受控 STEP。groupByDefinition 按组件定义汇总，unmatchedOnly 限导入未匹配实例；用 definitionId 展开完整路径。名称、层级和实例数都不是工序用量。",
+    },
+    ToolDef {
+        name: "cad_placements",
+        access: Access::All,
+        description: "按 cad_tree 的 definitionId 核对整个定义各实例的世界位姿，定位完全同位的疑似重复放置。只读，不扣减用量。",
+    },
+    ToolDef {
+        name: "propose_material",
+        access: Access::Main,
+        description: "为主表 BOM 行提出未匹配 STEP 实例的关联草稿，附调查理由；同一行重提会替换旧草稿。不会确认身份、分料、改公司库或解除待核。用 bom 回读。",
     },
     ToolDef {
         name: "cad_properties",
@@ -464,6 +475,16 @@ fn input_schema(name: &str) -> Value {
     let sources = json!({"type": "array", "description": "出处", "items": source});
     match name {
         "cad_tree" => cad_tree::schema(),
+        "cad_placements" => cad_placements::schema(),
+        "propose_material" => object(
+            json!({
+                "bomRow": {"type":"integer","minimum":1},
+                "stepSha256": text("来自本次 cad_tree 的受控 STEP 摘要"),
+                "occurrences": {"type":"array","uniqueItems":true,"items":text("本行待核的完整实例路径"),"description":"空数组撤回该行现有草稿，须填写撤回理由"},
+                "reason": text("列出规格、几何测量或装配关系的依据及差异，注明仍待核实之处"),
+            }),
+            &["bomRow", "stepSha256", "occurrences", "reason"],
+        ),
         "cad_properties" | "cad_pick" => cad::schema(name),
         "cad_topology" | "cad_measure" => cad_query::schema(name),
         "cad_preview" => cad_preview::schema(),
@@ -694,6 +715,8 @@ pub(crate) fn title(name: &str) -> &'static str {
         "bom" => "查 BOM",
         "occurrences" => "查 STEP 实例",
         "cad_tree" => "浏览 STEP 装配树",
+        "cad_placements" => "核对重复放置",
+        "propose_material" => "起草物料与实例关联",
         "cad_properties" => "定位装配实例",
         "cad_pick" => "拾取装配表面",
         "cad_topology" => "检查实体几何",
@@ -2049,7 +2072,8 @@ fn archived_material<'a>(record: &'a IngestRecord, material: &MaterialLine) -> O
         .iter()
         .filter(|line| line.part_no == material.part_no && material.sources.contains(&line.source));
     let line = matches.next()?;
-    matches.next().is_none().then_some(line)
+    // build_materials 固定首项为实际物料行，后续的分料依据可由 Agent 填写。
+    (matches.next().is_none() && material.sources.first() == Some(&line.source)).then_some(line)
 }
 
 fn ranked_candidates(record: &IngestRecord, row: u32) -> Vec<(&MatchCandidate, bool)> {
@@ -2411,10 +2435,28 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "revision": project.revision,
             })))
         }
+        "propose_material" => {
+            ctx.may_write()?;
+            let proposal =
+                store.propose_material(ctx.project()?, &ctx.cid, &ctx.actor, parse(args)?)?;
+            let status = if proposal.occurrences.is_empty() {
+                "withdrawn"
+            } else {
+                "draft"
+            };
+            Ok(Output::json(
+                json!({"status":status, "materialProposal":proposal}),
+            ))
+        }
         "bom" => {
             let a: Listing = parse(args)?;
             let pid = ctx.project()?;
             let record = require_ingest(store, pid)?;
+            let (proposals, warning) = match store.material_proposals(pid) {
+                Ok(drafts) => (drafts, None),
+                Err(StoreError::Conflict(reason)) => (Vec::new(), Some(reason)),
+                Err(e) => return Err(e),
+            };
             let settled = store.settled_findings(pid)?;
             let terms = terms(a.query.as_deref());
             let line_item = |sheet: Option<&str>, line: &BomLine| {
@@ -2422,6 +2464,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "sheet": sheet,
                     "row": line.row,
                     "sequence": line.sequence,
+                    "parentSequence": line.parent_sequence,
                     "partNo": line.part_no,
                     "drawingNo": line.drawing_no,
                     "name": line.name,
@@ -2437,15 +2480,28 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             let mut items = Vec::new();
             for line in &record.bom {
                 let prefix = format!("bom:{}:", line.row);
-                let candidates: Vec<Value> = record
+                let row_candidates = record
                     .matches
                     .lines
                     .iter()
                     .filter(|m| m.row == line.row)
-                    .flat_map(|m| &m.candidates)
+                    .flat_map(|m| &m.candidates);
+                let paths: std::collections::HashSet<_> = row_candidates
+                    .clone()
+                    .map(|c| c.occurrence_id.as_str())
+                    .collect();
+                let candidates: Vec<Value> = row_candidates
                     .map(|c| {
+                        let ancestor = c
+                            .occurrence_id
+                            .match_indices('/')
+                            .rev()
+                            .map(|(i, _)| &c.occurrence_id[..i])
+                            .find(|p| paths.contains(p));
                         json!({
                             "occurrenceId": c.occurrence_id,
+                            "ancestorCandidate": ancestor,
+                            "bodyCount": c.body_count,
                             "path": c.path.join(" / "),
                             "basis": c.basis,
                             "rank": c.rank,
@@ -2466,6 +2522,9 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     })
                     .collect();
                 let mut item = line_item(None, line);
+                if let Some(proposal) = proposals.iter().find(|p| p.bom_row == line.row) {
+                    item["materialProposal"] = json!(proposal);
+                }
                 item["candidates"] = json!(candidates);
                 item["findings"] = json!(findings);
                 if hit(&terms, &item) {
@@ -2496,6 +2555,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             Ok(Output::json(json!({
                 "fields": record.bom_fields,
                 "sheets": sheets,
+                "materialProposalWarning": warning,
                 "bom": chunk(items, a.offset),
             })))
         }
@@ -2746,6 +2806,12 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "stepAvailable": step_available,
                 "slots": slots,
             });
+            let proposals = if step_available {
+                store.material_proposals(pid)?
+            } else {
+                Vec::new()
+            };
+            let proposal_for = |row: u32| proposals.iter().find(|p| p.bom_row == row);
             if let Some(seq) = a.material_seq {
                 let material = page
                     .materials
@@ -2775,10 +2841,12 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 if step_available
                     && can_read_choice
                     && let Some(record) = &record
-                    && let Some(scope) = cad_choice::scope(store, pid, page, record, seq)?
+                    && let Some(scope) =
+                        cad_choice::scope(store, pid, page, record, seq, &proposals)?
                 {
                     confirmed = cad_choice::confirmed(store, &ctx.cid, &scope)?;
                 }
+                out["materialProposal"] = json!(line.and_then(|l| proposal_for(l.row)));
                 out["cadSelection"] = json!(confirmed);
             } else {
                 let materials = page
@@ -2805,6 +2873,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                             "occurrences": m.occurrences,
                             "bomRow": line.map(|line| line.row),
                             "candidateCount": candidate_count,
+                            "proposedCount": line.and_then(|l| proposal_for(l.row)).map(|p|p.occurrences.len()),
                         })
                     })
                     .collect();
@@ -3176,30 +3245,47 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 let page = store.page(pid, &selection.page_id)?;
                 ctx.may_touch(&page.operation_id)?;
                 let record = require_ingest(store, pid)?;
-                let scope = cad_choice::scope(store, pid, &page, &record, selection.material_seq)?
-                    .ok_or_else(|| {
-                        StoreError::Invalid(
-                            "没有需工程师从多个可靠 STEP 实例中指认焦点的工序物料".into(),
-                        )
-                    })?;
+                let proposals = store.material_proposals(pid)?;
+                let scope = cad_choice::scope(
+                    store,
+                    pid,
+                    &page,
+                    &record,
+                    selection.material_seq,
+                    &proposals,
+                )?
+                .ok_or_else(|| {
+                    StoreError::Invalid("没有待指认的计件物料、多个可靠实例或关联草稿".into())
+                })?;
                 if !cad_choice::source_matches(store, &scope) {
                     return Err(StoreError::Conflict(
                         "归档 STEP 与导入记录不一致，请恢复原件后再指认".into(),
                     ));
                 }
+                let proposal = proposals
+                    .iter()
+                    .find(|p| Some(&p.id) == scope.proposal_id.as_ref());
                 if scope.occurrences.len() > 24 {
-                    return Err(StoreError::Invalid(
-                        "STEP 实例候选较多，请工程师在工序页直接指认".into(),
-                    ));
+                    return Err(StoreError::Invalid(if proposal.is_some() {
+                        "关联草稿超过 24 个实例，请核对工序位置，缩小待选范围后重提草稿".into()
+                    } else {
+                        "STEP 实例候选较多，请工程师在工序页直接指认".into()
+                    }));
                 }
                 let options = cad_choice::options(&scope);
-                let question = format!(
+                let mut question = format!(
                     "工序 {:?} 的物料第 {} 项（BOM 第 {} 行）分配 {} 件，请指认这张图要突出显示的 STEP 实例。",
                     page.header.operation_code,
                     scope.material_seq,
                     scope.bom_row,
                     scope.allocated_count.unwrap_or(1)
                 );
+                if let Some(p) = proposal {
+                    question.push_str(&format!(
+                        "候选来自 Agent 关联草稿，仅指认本图焦点。Agent 依据：{}",
+                        p.reason
+                    ));
+                }
                 (question, options, Some(scope), Actor::Studio)
             } else {
                 if prompt.is_empty() {
@@ -3710,7 +3796,14 @@ mod tests {
             "料号和名字都一样也不能认作同一来源"
         );
 
-        material.sources.push(source.clone());
+        let mut supplement = source.clone();
+        supplement.reference = "附表!B2".into();
+        material.sources = vec![supplement, source.clone()];
+        assert!(
+            archived_material(&record, &material).is_none(),
+            "用量依据不能把附表同料号伪装成主表物料"
+        );
+        material.sources = vec![source.clone()];
 
         assert_eq!(
             archived_material(&record, &material).map(|line| line.row),
@@ -3822,6 +3915,7 @@ mod tests {
             );
         }
         for main_only in [
+            "propose_material",
             "generate",
             "add_task",
             "ask",

@@ -38,7 +38,7 @@ impl ApiError {
         question: Option<CadRenderQuestion>,
     ) -> Self {
         let mut error = Self::bad_request(format!(
-            "工序物料第 {material_seq} 项有多个可靠实例；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
+            "工序物料第 {material_seq} 项的 STEP 焦点尚未指认；先用 ask({{cadSelection:{{pageId,materialSeq}}}}) 请工程师指认，答复后用 render_targets 读出同一实例路径再出图",
         ));
         error.tool_block = Some(ToolBlockCode::CadSelectionRequired);
         error.cad_question = question.map(Box::new);

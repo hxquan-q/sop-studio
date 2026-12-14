@@ -16,6 +16,7 @@ pub(super) fn scope(
     page: &Page,
     record: &IngestRecord,
     material_seq: u32,
+    proposals: &[sop_model::MaterialProposal],
 ) -> Result<Option<CadSelectionQuestion>> {
     let Some(material) = page.materials.iter().find(|m| m.seq == material_seq) else {
         return Ok(None);
@@ -29,8 +30,8 @@ pub(super) fn scope(
     let Some(bom_line) = archived_material(record, material) else {
         return Ok(None);
     };
-    let occurrences = credible_occurrences(record, bom_line.row);
-    if occurrences.len() < 2 {
+    let choices = choices(record, bom_line.row, proposals);
+    if choices.paths.len() < 2 && choices.proposal_id.is_none() {
         return Ok(None);
     }
     let sha = match store.step_source(project_id) {
@@ -39,17 +40,26 @@ pub(super) fn scope(
         Err(e) => return Err(e),
     };
     Ok(Some(selection_scope(
-        project_id,
-        page,
-        record,
-        material,
-        bom_line,
-        sha,
-        occurrences,
+        project_id, page, record, material, bom_line, sha, choices,
     )?))
 }
 
-fn credible_occurrences(record: &IngestRecord, bom_row: u32) -> Vec<String> {
+struct Choices {
+    paths: Vec<String>,
+    proposal_id: Option<String>,
+}
+
+fn choices(
+    record: &IngestRecord,
+    bom_row: u32,
+    proposals: &[sop_model::MaterialProposal],
+) -> Choices {
+    if let Some(draft) = proposals.iter().find(|draft| draft.bom_row == bom_row) {
+        return Choices {
+            paths: draft.occurrences.clone(),
+            proposal_id: Some(draft.id.clone()),
+        };
+    }
     let mut occurrences: Vec<_> = ranked_candidates(record, bom_row)
         .into_iter()
         .filter(|(c, contested)| {
@@ -67,7 +77,10 @@ fn credible_occurrences(record: &IngestRecord, bom_row: u32) -> Vec<String> {
         .collect();
     occurrences.sort_unstable();
     occurrences.dedup();
-    occurrences
+    Choices {
+        paths: occurrences,
+        proposal_id: None,
+    }
 }
 
 fn selection_scope(
@@ -77,7 +90,7 @@ fn selection_scope(
     material: &MaterialLine,
     bom_line: &BomLine,
     step_sha256: String,
-    occurrences: Vec<String>,
+    choices: Choices,
 ) -> Result<CadSelectionQuestion> {
     let allocated_count = match material.qty_page {
         Quantity::Count { value } if value > 1 => Some(value),
@@ -95,7 +108,8 @@ fn selection_scope(
             record.bom_source.as_ref().map(|source| &source.sha256),
         ))?),
         step_sha256,
-        occurrences,
+        proposal_id: choices.proposal_id,
+        occurrences: choices.paths,
     })
 }
 
@@ -145,6 +159,7 @@ pub(crate) fn validate_scope(
         &page,
         &record,
         expected.material_seq,
+        &store.material_proposals(&expected.project_id)?,
     )?
     .as_ref()
         != Some(expected)
@@ -368,6 +383,7 @@ pub(crate) fn check_render(
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     };
     let targets: HashSet<_> = focus.iter().map(|part| part.occurrence.as_str()).collect();
+    let proposals = store.material_proposals(project_id)?;
     let mut allowed = HashSet::new();
     let mut ambiguous = Vec::new();
     for material in &page.materials {
@@ -382,12 +398,17 @@ pub(crate) fn check_render(
         let Some(line) = archived_material(&record, material) else {
             continue;
         };
-        let occurrences = credible_occurrences(&record, line.row);
-        allowed.extend(occurrences.iter().cloned());
-        let Quantity::Count { value: count } = material.qty_page else {
-            continue;
+        let choices = choices(&record, line.row, &proposals);
+        let proposed = choices.proposal_id.is_some();
+        let count = match material.qty_page {
+            Quantity::Count { value } => value,
+            _ => 0,
         };
-        if count > 0 && occurrences.len() > 1 {
+        if proposed && (count == 0 || !registered.is_empty()) {
+            continue;
+        }
+        allowed.extend(choices.paths.iter().cloned());
+        if count > 0 && (proposed || choices.paths.len() > 1) {
             let scope = selection_scope(
                 project_id,
                 page,
@@ -395,7 +416,7 @@ pub(crate) fn check_render(
                 material,
                 line,
                 step_sha256.to_owned(),
-                occurrences,
+                choices,
             )?;
             ambiguous.push(RenderedMaterial {
                 scope,
@@ -404,7 +425,14 @@ pub(crate) fn check_render(
             });
         }
     }
-    if ambiguous.is_empty() {
+    // 未匹配路径的准入以导入快照为准。换提案、撤回或清空分料不能释放旧焦点的门禁。
+    if ambiguous.is_empty()
+        && !record
+            .matches
+            .unmatched_occurrences
+            .iter()
+            .any(|o| targets.contains(o.occurrence_id.as_str()))
+    {
         return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
     }
     if targets.iter().any(|&target| !allowed.contains(target)) {
@@ -436,7 +464,10 @@ pub(crate) fn check_render(
             ));
         }
         let count = row.scope.allocated_count.unwrap_or(1) as usize;
-        if resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count) {
+        // 关联草稿即使只有一个实例或全量分配，也不能当作工程师的指认。
+        if row.scope.proposal_id.is_none()
+            && resolved_without_choice(&row.scope.occurrences, &row.registered, &selected, count)
+        {
             continue;
         }
         if !row.registered.is_empty() || selected.len() != 1 {
@@ -514,6 +545,7 @@ mod tests {
             material_seq: 1,
             bom_row: 2,
             allocated_count: None,
+            proposal_id: None,
             bom_evidence_sha256: "original-bom".into(),
             step_sha256: "original-step".into(),
             occurrences: vec!["2/4".into(), "2/5".into()],

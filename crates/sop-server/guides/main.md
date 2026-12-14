@@ -65,7 +65,8 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
    请工程师选其他参考文件或提供路线；原件变化后重新预览。起草后按返回的 import 状态继续。
 2. BOM 匹配（bomMatch）：bom 除生产物料清单外还列出调试物料单、PCBA 等其他物料表的行（sheet 为表名），
    判断 BOM 里有没有某种料（胶、调谐件、标签、包材）要连同这些表一起查。
-   用 import_findings 和 bom 看待核项和每行的 STEP 实例候选，把 `bom:` 开头
+   用 import_findings 和 bom 看待核项和每行的 STEP 实例候选。对不上时按 bom-allocation 自主查定义、位姿、几何和投料层级；
+   有依据的未匹配实例可用 propose_material 提交关联草稿，不把候选数当用量。把 `bom:` 开头
    的待核项整理出候选和依据，合进一个 ask 交工程师裁定，待核项编号填进 findings。这些待核项都
    裁定过，这一步才算完成。
 3. 起草（draft）：逐道工序用 page 读，先用 draft_operation 起草工序类别和 BOM 分料（填进物料表，

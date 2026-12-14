@@ -44,6 +44,10 @@ struct Studio {
 
 impl Studio {
     fn new(exe: &Path, step: &Path, message: &str) -> Result<Self> {
+        Self::with_drawing(exe, step, message, Some("cylinder_twice"))
+    }
+
+    fn with_drawing(exe: &Path, step: &Path, message: &str, drawing: Option<&str>) -> Result<Self> {
         let dir = TempDir::new()?;
         let tree = SolidCraft::new(exe).assembly(step, &dir.path().join("cad"))?;
         let route = dir.path().join("route.csv");
@@ -52,7 +56,7 @@ impl Studio {
             &route,
             "工序路线表\n工序号,工序名称,关键工序\nA01,来料检验,否\nA02,装配支架,是\n",
         )?;
-        fs::write(&bom, sample::bom_xlsx_with_drawing(Some("cylinder_twice"))?)?;
+        fs::write(&bom, sample::bom_xlsx_with_drawing(drawing)?)?;
         let draft = import_project(
             ProjectMeta {
                 id: PROJECT.into(),
@@ -488,6 +492,7 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
     let (archive, file) = source.step_source(PROJECT)?;
     for (tool, invalid) in [
         ("cad_tree", json!({"parent":"../x"})),
+        ("cad_placements", json!({"definitionId":"../x"})),
         (
             "cad_properties",
             json!({"occurrence":"2/4","path":"outside.step"}),
@@ -510,6 +515,19 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
     assert_eq!(tree["stepSha256"], file.sha256);
     assert_eq!(tree["total"], 2);
     assert_eq!(tree["items"][0]["occurrence"], "2/4");
+    let definition = &tree["items"][0]["definitionId"];
+    let placements = studio
+        .tool("cad_placements", json!({"definitionId":definition}))
+        .await?;
+    assert_eq!(placements["stepSha256"], file.sha256);
+    assert_eq!(placements["total"], 2);
+    assert_eq!(placements["distinctPlacements"], 2);
+    assert_eq!(placements["duplicateGroupCount"], 0);
+    assert_eq!(placements["items"][1]["occurrences"], json!(["2/5"]));
+    assert_eq!(
+        placements["items"][1]["placement"][0][3].as_f64(),
+        Some(60.0)
+    );
     let second = studio
         .tool("cad_tree", json!({"parent":"2","offset":tree["next"]}))
         .await?;
@@ -604,6 +622,142 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
         .tool_result("cad_properties", json!({"occurrence":"2/5"}))
         .await?;
     assert_eq!(refused["isError"], true, "热会话也必须重新核对来源");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要清单固定的 SolidCraft CLI 与公开 cylinder_twice STEP"]
+async fn native_unmatched_proposal_requires_a_current_engineer_choice_even_for_one_path() -> Result
+{
+    let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
+    let step = PathBuf::from(
+        std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
+    );
+    sample::assert_solidcraft_pin(&exe)?;
+    let mut studio = Studio::with_drawing(&exe, &step, "装配工序用一件支架，核对候选再出图", None)?;
+    let source = Store::open(studio.dir.path().join("studio"))?;
+    let original = source.ingest_record(PROJECT)?;
+    let groups = studio
+        .tool(
+            "cad_tree",
+            json!({"groupByDefinition":true,"unmatchedOnly":true,"parent":"2"}),
+        )
+        .await?;
+    assert_eq!(groups["total"], 1);
+    let group = &groups["items"][0];
+    assert_eq!(group["occurrenceCount"], 2);
+    let items = studio
+        .tool(
+            "cad_tree",
+            json!({"definitionId":group["definitionId"],"unmatchedOnly":true}),
+        )
+        .await?;
+    assert_eq!(items["items"][1]["occurrence"], "2/5");
+    let proposal = json!({"bomRow":2,"stepSha256":groups["stepSha256"],"occurrences":["2/5"],"reason":"横向圆柱，待核实安装位置"});
+    for (field, invalid) in [
+        ("actor", json!("engineer")),
+        ("stepSha256", json!("old")),
+        ("occurrences", json!(["2/999"])),
+    ] {
+        let mut bad = proposal.clone();
+        bad[field] = invalid;
+        assert_eq!(
+            studio.tool_result("propose_material", bad).await?["isError"],
+            true
+        );
+    }
+    let proposed = studio.tool("propose_material", proposal.clone()).await?;
+    assert_eq!(proposed["status"], "draft");
+    let bom = studio.tool("bom", json!({})).await?;
+    assert_eq!(
+        bom["bom"]["items"][0]["materialProposal"],
+        proposed["materialProposal"]
+    );
+    assert_eq!(bom["bom"]["items"][0]["candidates"], json!([]));
+    assert_eq!(source.ingest_record(PROJECT)?.matches, original.matches);
+    assert!(source.turn_writes(&studio.turn)?.is_empty());
+    let page = studio.tool("page", json!({"pageId":TARGET})).await?;
+    let basis = json!({"kind":"engineer","reference":"装配工序用一件支架"});
+    studio.tool("draft_operation",json!({
+        "pageId":TARGET,"baseVersion":page["version"],"kind":"assembly","noNewMaterial":false,
+        "materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":1},"basis":basis}],
+        "rationale":"按本工序用量分料，不以实例数计件","sources":[basis]
+    })).await?;
+    let target = json!({"pageId":TARGET,"materialSeq":1});
+    let ask = json!({"cadSelection":target});
+    let details = studio.tool("render_targets", target.clone()).await?;
+    assert_eq!(details["materialProposal"], proposed["materialProposal"]);
+    assert!(details["cadSelection"].is_null());
+    let order = order_for(&["2/5"], "top");
+    studio
+        .assert_render_blocked(order.clone(), "cadSelection")
+        .await?;
+    let first = studio.tool("ask", ask.clone()).await?;
+    let qid = first["questionId"].as_str().ok_or("选件问题")?;
+    let (archive, _) = source.step_source(PROJECT)?;
+    fs::write(&archive, b"changed")?;
+    let stale = studio.tool("bom", json!({})).await?;
+    assert_eq!(stale["bom"]["items"][0]["row"], 2);
+    assert!(stale["materialProposalWarning"].is_string());
+    assert!(stale["bom"]["items"][0]["materialProposal"].is_null());
+    assert_eq!(
+        studio
+            .post_answer(qid, AnswerChoice::Choice { index: 0 })
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    fs::copy(&step, &archive)?;
+    studio.tool("propose_material", proposal.clone()).await?;
+    let pick = AnswerChoice::Choice { index: 0 };
+    assert_eq!(
+        studio.post_answer(qid, pick.clone()).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let second = studio.tool("ask", ask).await?;
+    studio
+        .answer(second["questionId"].as_str().ok_or("新问题")?, pick)
+        .await?;
+    assert_eq!(
+        studio.tool("render_targets", target.clone()).await?["cadSelection"]["occurrence"],
+        "2/5"
+    );
+    let queued = studio.tool("render", order.clone()).await?;
+    let result = studio.finish(&queued["jobId"]).await?;
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    let revision = studio.tool("generate", json!({})).await?;
+    let review = studio
+        .tool("review", json!({"revision":revision["revision"]}))
+        .await?;
+    assert_eq!(review["gate"], "draft");
+    assert_eq!(review["sha256"], revision["sha256"]);
+    let slot = studio
+        .tool("render_targets", json!({"pageId":TARGET,"slot":SLOT}))
+        .await?;
+    let png =
+        fs::read(source.project_file(PROJECT, slot["cad"]["image"].as_str().ok_or("图位图片")?)?)?;
+    check_workbook(&studio.download(&revision["revision"]).await?, &png)?;
+    studio.tool("propose_material", proposal.clone()).await?;
+    assert!(studio.tool("render_targets", target).await?["cadSelection"].is_null());
+    studio
+        .assert_render_blocked(order.clone(), "cadSelection")
+        .await?;
+    let mut correction = proposal;
+    correction["occurrences"] = json!(["2/4"]);
+    studio.tool("propose_material", correction.clone()).await?;
+    studio.recipe(0).await?;
+    studio
+        .assert_render_blocked(order.clone(), "焦点不在本工序")
+        .await?;
+    correction["occurrences"] = json!([]);
+    correction["reason"] = json!("撤回错配");
+    assert_eq!(
+        studio.tool("propose_material", correction).await?["status"],
+        "withdrawn"
+    );
+    studio
+        .assert_render_blocked(order, "焦点不在本工序")
+        .await?;
     Ok(())
 }
 

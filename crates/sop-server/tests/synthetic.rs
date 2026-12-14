@@ -3516,8 +3516,11 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         }),
     )?;
     let names = reviewer.tool_names().await?;
+    assert!(main.iter().any(|n| n == "propose_material"));
+    assert!(!names.iter().any(|n| n == "propose_material"));
     for tool in [
         "cad_tree",
+        "cad_placements",
         "cad_properties",
         "cad_pick",
         "cad_topology",

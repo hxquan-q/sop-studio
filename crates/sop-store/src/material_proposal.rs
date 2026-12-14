@@ -1,0 +1,373 @@
+//! Agent 提出的生产物料清单行与 STEP 实例关联，独立于导入匹配、分料和工序选件。
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::params;
+use sop_model::{Actor, MaterialProposal, MaterialProposalDraft};
+
+use crate::folder::digest;
+use crate::store::{now, to_json};
+use crate::{IngestRecord, Result, Store, StoreError, sha256_hex};
+
+impl Store {
+    /// 执行者由工具席位提供。同一行重提时整体替换，释放不再认领的实例。
+    pub fn propose_material(
+        &mut self,
+        id: &str,
+        cid: &str,
+        actor: &Actor,
+        proposal: MaterialProposalDraft,
+    ) -> Result<MaterialProposal> {
+        let tx = self.db.unchecked_transaction()?;
+        if self.conversation(cid)?.project_id.as_deref() != Some(id) {
+            return Err(StoreError::Conflict("对话不属于该材料关联项目".into()));
+        }
+        if !matches!(actor, Actor::Agent { .. }) {
+            return Err(StoreError::Invalid(
+                "物料关联草稿只能由主 Agent 提交".into(),
+            ));
+        }
+        let reason = proposal.reason.trim();
+        if reason.is_empty() {
+            return Err(StoreError::Invalid("缺少材料关联的判断理由".into()));
+        }
+
+        let (record, step_sha256) = self.material_sources(id)?;
+        if step_sha256 != proposal.step_sha256 {
+            return Err(StoreError::Conflict(
+                "调查所用 STEP 不是当前归档原件".into(),
+            ));
+        }
+        let current = self.stored_material_proposals(id)?;
+        if proposal.occurrences.is_empty() && !current.iter().any(|p| p.bom_row == proposal.bom_row)
+        {
+            return Err(StoreError::Invalid("该行没有可撤回的物料关联草稿".into()));
+        }
+        let draft = MaterialProposal {
+            id: tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
+            project_id: id.to_owned(),
+            bom_row: proposal.bom_row,
+            bom_evidence_sha256: bom_evidence(&record, proposal.bom_row)?,
+            step_sha256,
+            occurrences: proposal.occurrences,
+            reason: reason.to_owned(),
+            actor: actor.clone(),
+            conversation_id: cid.to_owned(),
+            at: now()?,
+        };
+        let others = current.iter().filter(|p| p.bom_row != draft.bom_row);
+        check_claims(&record, others.chain([&draft]))?;
+        tx.execute(
+            "INSERT INTO material_proposals (project_id, bom_row, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id, bom_row) DO UPDATE SET body = excluded.body",
+            params![draft.project_id, draft.bom_row, to_json(&draft)?],
+        )?;
+        tx.commit()?;
+        Ok(draft)
+    }
+
+    /// 按主表行号返回当前草稿；原件、解析行或未匹配实例有变时不沿用旧证据。
+    pub fn material_proposals(&self, project_id: &str) -> Result<Vec<MaterialProposal>> {
+        let drafts = self.stored_material_proposals(project_id)?;
+        if drafts.is_empty() {
+            return Ok(drafts);
+        }
+        let (record, step_sha256) =
+            self.material_sources(project_id)
+                .map_err(|error| match error {
+                    StoreError::NotFound(_) | StoreError::Io { .. } => {
+                        StoreError::Conflict("物料关联原件不可读，请恢复归档后重新核对".into())
+                    }
+                    other => other,
+                })?;
+        for draft in &drafts {
+            if draft.project_id != project_id
+                || draft.step_sha256 != step_sha256
+                || draft.bom_evidence_sha256 != bom_evidence(&record, draft.bom_row)?
+            {
+                return Err(StoreError::Conflict(format!(
+                    "生产物料清单第 {} 行的关联草稿与当前归档不符",
+                    draft.bom_row
+                )));
+            }
+        }
+        check_claims(&record, drafts.iter())?;
+        Ok(drafts)
+    }
+
+    fn stored_material_proposals(&self, project_id: &str) -> Result<Vec<MaterialProposal>> {
+        // 空路径只保留撤回者和理由，不再占用实例或参与选件。
+        let mut drafts: Vec<MaterialProposal> = self.bodies(
+            "SELECT body FROM material_proposals WHERE project_id = ?1 ORDER BY bom_row",
+            project_id,
+        )?;
+        drafts.retain(|p| !p.occurrences.is_empty());
+        Ok(drafts)
+    }
+
+    fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
+        let record = self.ingest_record(id)?;
+        if let Some(bom) = &record.bom_source {
+            let rel = format!("sources/{}", bom.path);
+            if !record
+                .sources
+                .iter()
+                .any(|s| s.path == rel && s.sha256 == bom.sha256)
+                || digest(&self.project_file(id, &rel)?)? != bom.sha256
+            {
+                return Err(StoreError::Conflict("BOM 原件与归档摘要不一致".into()));
+            }
+        }
+        let (path, step) = self.step_source(id)?;
+        if digest(&path)? != step.sha256 {
+            return Err(StoreError::Conflict("STEP 原件与归档摘要不一致".into()));
+        }
+        Ok((record, step.sha256))
+    }
+}
+
+fn bom_evidence(record: &IngestRecord, row: u32) -> Result<String> {
+    let line = record
+        .bom_line(None, row)
+        .ok_or_else(|| StoreError::NotFound(format!("生产物料清单第 {row} 行")))?;
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        line,
+        record.bom_source.as_ref().map(|source| &source.sha256),
+    ))?))
+}
+
+fn check_claims<'a>(
+    record: &IngestRecord,
+    drafts: impl Iterator<Item = &'a MaterialProposal>,
+) -> Result<()> {
+    let available: HashSet<_> = record
+        .matches
+        .unmatched_occurrences
+        .iter()
+        .filter(|o| !o.bodies.is_empty())
+        .map(|o| &o.occurrence_id)
+        .collect();
+    let mut claimed = HashMap::new();
+    for draft in drafts {
+        if record
+            .matches
+            .lines
+            .iter()
+            .filter(|line| line.row == draft.bom_row)
+            .flat_map(|line| &line.candidates)
+            .any(|c| {
+                c.body_count > 0
+                    && matches!(
+                        c.basis,
+                        sop_ingest::MatchBasis::Drawing {
+                            needs_confirmation: false,
+                            ..
+                        } | sop_ingest::MatchBasis::ControlledAlias { .. }
+                    )
+            })
+        {
+            return Err(StoreError::Invalid(
+                "已有完整图号或受控别名的实体候选，不能用草稿替代".into(),
+            ));
+        }
+        for path in &draft.occurrences {
+            if !available.contains(path) {
+                return Err(StoreError::Invalid(format!(
+                    "「{path}」不是归档中有实体的未匹配 STEP 实例完整路径"
+                )));
+            }
+            if let Some(row) = claimed.insert(path, draft.bom_row) {
+                if row == draft.bom_row {
+                    return Err(StoreError::Invalid(format!("STEP 实例「{path}」重复")));
+                }
+                return Err(StoreError::Conflict(format!(
+                    "STEP 实例「{path}」已关联生产物料清单第 {row} 行草稿"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use serde_json::json;
+    use sop_model::{ChatMode, ModelRef};
+
+    use super::*;
+
+    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn setup(root: &Path) -> TestResult<(Store, String, Actor, MaterialProposalDraft)> {
+        let mut store = Store::open(root.join("studio"))?;
+        let project = store.open_folder(&root.join("input").to_string_lossy())?;
+        let id = &project.id;
+        let model = ModelRef {
+            provider_id: "test".into(),
+            model: "test".into(),
+        };
+        let chat =
+            store.create_conversation("关联", Some(id), ChatMode::Dispatch, model.clone())?;
+        let dir = store.project_dir(id)?;
+        fs::create_dir_all(dir.join("sources"))?;
+        fs::write(dir.join("sources/input.step"), b"step")?;
+        fs::write(dir.join("sources/input.xlsx"), b"bom")?;
+        let line = |row: u32| {
+            json!({
+                "row": row, "sequence": row.to_string(), "partNo": row.to_string(),
+                "name": "垫片", "quantity": {"kind": "count", "value": 4},
+                "unit": "件", "keyMaterial": false,
+                "source": {"kind": "bom", "reference": format!("第 {row} 行")}
+            })
+        };
+        let archive = json!({
+            "geometry": {"kind": "step", "index": 0},
+            "sources": [
+                {"path": "sources/input.step", "sha256": sha256_hex(b"step"), "size": 4},
+                {"path": "sources/input.xlsx", "sha256": sha256_hex(b"bom"), "size": 3}
+            ],
+            "bomSource": {"path": "input.xlsx", "sha256": sha256_hex(b"bom"), "declarations": {}},
+            "bom": [line(4), line(5)], "allocations": [], "findings": [],
+            "matches": {"lines": [], "unmatchedOccurrences": [
+                {"occurrenceId": "1/2", "path": [], "componentName": "甲", "bodies": ["a"]},
+                {"occurrenceId": "1/3", "path": [], "componentName": "乙", "bodies": ["b"]},
+                {"occurrenceId": "1", "path": [], "componentName": "装配", "bodies": []}
+            ]}
+        });
+        fs::write(dir.join("ingest.json"), serde_json::to_vec(&archive)?)?;
+        let draft = MaterialProposalDraft {
+            step_sha256: sha256_hex(b"step"),
+            bom_row: 4,
+            occurrences: vec!["1/2".into(), "1/3".into()],
+            reason: "装配层级和形状一致".into(),
+        };
+        Ok((store, chat.id, Actor::Agent { model }, draft))
+    }
+
+    #[test]
+    fn correction_releases_only_removed_paths_and_keeps_ingest_unchanged() -> TestResult<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, cid, actor, mut draft) = setup(root.path())?;
+        let id = store
+            .conversation(&cid)?
+            .project_id
+            .ok_or("测试对话未绑定项目")?;
+        let original = store.ingest_record(&id)?;
+        let first = store.propose_material(&id, &cid, &actor, draft.clone())?;
+        assert_eq!(first.actor, actor);
+        assert_eq!(first.conversation_id, cid);
+        assert!(!first.at.is_empty());
+        assert_eq!(first.step_sha256, sha256_hex(b"step"));
+        assert_eq!(
+            first.bom_evidence_sha256,
+            sha256_hex(&serde_json::to_vec(&(
+                &original.bom[0],
+                sha256_hex(b"bom")
+            ))?)
+        );
+        let mut other = draft.clone();
+        other.bom_row = 5;
+        other.occurrences = vec!["1/3".into()];
+        assert!(matches!(
+            store.propose_material(&id, &cid, &actor, other.clone()),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.material_proposals(&id)?, vec![first]);
+        draft.occurrences.truncate(1);
+        let corrected = store.propose_material(&id, &cid, &actor, draft.clone())?;
+        let second = store.propose_material(&id, &cid, &actor, other.clone())?;
+        assert_eq!(store.material_proposals(&id)?, vec![corrected, second]);
+        draft.occurrences.clear();
+        draft.reason = "撤回错误认领".into();
+        store.propose_material(&id, &cid, &actor, draft)?;
+        other.occurrences.push("1/2".into());
+        let moved = store.propose_material(&id, &cid, &actor, other)?;
+        assert_eq!(store.material_proposals(&id)?, vec![moved]);
+        assert_eq!(store.ingest_record(&id)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_untrusted_provenance_and_invalid_claims() -> TestResult<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, cid, actor, draft) = setup(root.path())?;
+        let id = store
+            .conversation(&cid)?
+            .project_id
+            .ok_or("测试对话未绑定项目")?;
+        for field in [
+            "actor",
+            "conversationId",
+            "bomEvidenceSha256",
+            "projectId",
+            "id",
+        ] {
+            let mut forged = serde_json::to_value(&draft)?;
+            forged[field] = json!("forged");
+            assert!(serde_json::from_value::<MaterialProposalDraft>(forged).is_err());
+        }
+        let engineer = Actor::Engineer { name: None };
+        assert!(
+            store
+                .propose_material(&id, &cid, &engineer, draft.clone())
+                .is_err()
+        );
+        let wrong = store
+            .open_folder(&root.path().join("other").to_string_lossy())?
+            .id;
+        assert!(matches!(
+            store.propose_material(&wrong, &cid, &actor, draft.clone()),
+            Err(StoreError::Conflict(_))
+        ));
+        for paths in [vec![], vec!["2"], vec!["1"], vec!["1/2", "1/2"]] {
+            let mut bad = draft.clone();
+            bad.occurrences = paths.into_iter().map(String::from).collect();
+            assert!(store.propose_material(&id, &cid, &actor, bad).is_err());
+        }
+        let mut bad = draft.clone();
+        bad.reason = "  ".into();
+        assert!(store.propose_material(&id, &cid, &actor, bad).is_err());
+        let mut bad = draft.clone();
+        bad.bom_row = 9;
+        assert!(store.propose_material(&id, &cid, &actor, bad).is_err());
+        assert!(store.material_proposals(&id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_changed_sources_on_read_and_write() -> TestResult<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, cid, actor, draft) = setup(root.path())?;
+        let id = store
+            .conversation(&cid)?
+            .project_id
+            .ok_or("测试对话未绑定项目")?;
+        store.propose_material(&id, &cid, &actor, draft.clone())?;
+        for file in ["sources/input.step", "sources/input.xlsx"] {
+            let path = store.project_file(&id, file)?;
+            let bytes = fs::read(&path)?;
+            fs::write(&path, b"changed")?;
+            assert!(matches!(
+                store.material_proposals(&id),
+                Err(StoreError::Conflict(_))
+            ));
+            assert!(matches!(
+                store.propose_material(&id, &cid, &actor, draft.clone()),
+                Err(StoreError::Conflict(_))
+            ));
+            fs::write(&path, bytes)?;
+        }
+        let path = store.project_file(&id, "ingest.json")?;
+        let mut archive: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        archive["bom"][0]["name"] = json!("另一种物料");
+        fs::write(path, serde_json::to_vec(&archive)?)?;
+        assert!(matches!(
+            store.material_proposals(&id),
+            Err(StoreError::Conflict(_))
+        ));
+        Ok(())
+    }
+}

@@ -86,6 +86,12 @@ Studio 给主、子 Agent 的是同一组内置编制技能，而不是终端插
 
 Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面，`cad_topology` 和 `cad_measure` 查面、边与尺寸。`cad_preview` 用于比较取景，不写工序页或修订；有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
 
+### 未匹配物料
+
+`cad_tree({groupByDefinition:true,unmatchedOnly:true})` 按原生组件定义汇总导入时没命中的路径。用 `definitionId` 展开明细，或交给 `cad_placements` 比较该定义全部实例的世界变换。后者最多核对 1024 个实例，先对整组核对再分页，重复组排在前面；同位不等于可以扣减用量。`bom` 的 `sequence` 与 `parentSequence` 可追溯工艺层级；候选的 `ancestorCandidate` 标出同一行同时命中的最近上级，帮助核对套件边界，不改变导入计数。
+
+主 Agent 可以用 `propose_material` 为生产清单行提交有实体的未匹配路径、STEP 摘要和理由。Studio 校验原件、实例和行归属，记录执行者与证据；`bom`、`render_targets` 将 `materialProposal` 与原始候选分开返回。它不改分料用量，也不改变复审结论。工序计件分料引用该行时，须由工程师在 `ask({cadSelection:{pageId,materialSeq}})` 中指认本图焦点，即使只提议了一件。超过 24 个待选项先核对位置并缩小范围。同一行重提会替换草稿，空路径数组加理由可撤回该行草稿；两种情况下原指认都不能用于新出图。原件不符时 `bom` 仍可读归档行和待核项，但只返回 `materialProposalWarning` 而不提供失效草稿。
+
 ### 评论
 
 - 工程师在编审页把评论钉在整页、某一格或某个图位上，记下钉的人、时间和当时的页面版本。

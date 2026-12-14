@@ -32,6 +32,7 @@ struct Ray {
 
 enum Request {
     Tree(cad_tree::TreeArgs),
+    Placements(cad_placements::PlacementArgs),
     Properties(String),
     Pick(Ray),
     Geometry(cad_query::Query),
@@ -49,6 +50,7 @@ impl Request {
         let invalid = |e: serde_json::Error| RenderError::Invalid(e.to_string());
         match name {
             "cad_tree" => cad_tree::parse(args).map(Self::Tree),
+            "cad_placements" => cad_placements::parse(args).map(Self::Placements),
             "cad_properties" => {
                 let instance: Instance = serde_json::from_value(args).map_err(invalid)?;
                 sop_render::canonical_occurrence_path(&instance.occurrence).map(Self::Properties)
@@ -67,9 +69,14 @@ impl Request {
         }
     }
 
-    fn run(self, renderer: &mut Renderer) -> Result<(Value, Option<Vec<u8>>), RenderError> {
+    fn run(
+        self,
+        renderer: &mut Renderer,
+        unmatched: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(Value, Option<Vec<u8>>), RenderError> {
         let result = match self {
-            Self::Tree(tree) => cad_tree::run(renderer, tree)?,
+            Self::Tree(tree) => cad_tree::run(renderer, tree, unmatched)?,
+            Self::Placements(args) => cad_placements::run(renderer, args)?,
             Self::Pick(ray) => {
                 json!({"hit":renderer.pick_ray(ray.origin, ray.direction)?,"units":"mm","coordinateFrame":"world"})
             }
@@ -193,6 +200,22 @@ fn explore(
     let result = if warming {
         None
     } else {
+        let unmatched = if matches!(&request, Request::Tree(args) if args.unmatched_only()) {
+            let store = app
+                .store
+                .lock()
+                .map_err(|_| ApiError::internal("项目存储不可用"))?;
+            Some(
+                require_ingest(&store, pid)?
+                    .matches
+                    .unmatched_occurrences
+                    .into_iter()
+                    .map(|o| o.occurrence_id)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let (state, ctx, caller) = (app.clone(), scope.clone(), seat.clone());
         Some(
             open.renderer
@@ -203,7 +226,7 @@ fn explore(
                             .lock()
                             .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
                     },
-                    |renderer| request.run(renderer),
+                    |renderer| request.run(renderer, unmatched.as_ref()),
                 )
                 .map_err(engine_error)?,
         )

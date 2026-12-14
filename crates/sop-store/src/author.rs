@@ -311,7 +311,7 @@ pub(crate) fn build_materials(
                                 .iter()
                                 .filter(|m| {
                                     m.part_no == bom.part_no
-                                        && m.sources.contains(&bom.source)
+                                        && m.sources.first() == Some(&bom.source)
                                         && !matches!(m.role, MaterialRole::Restated { .. })
                                 })
                                 .filter_map(|line| numeric(&line.qty_page))

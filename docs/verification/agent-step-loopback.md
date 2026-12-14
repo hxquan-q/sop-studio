@@ -35,6 +35,9 @@ SOLIDCRAFT_EXE="$SOP_SOLIDCRAFT" SOP_TEST_CYLINDER_TWICE="$SOP_PUBLIC_STEP" \
 - `cad_preview` 不产生页面写入或修订。将 `reuse` 加图位交给 `render` 后，读回相机应一致，生成的 XLSX 应嵌入对应图位的 PNG。模拟归档 STEP 被替换后，已加载的会话也不得继续返回原有查询结果。
 - 对话测试还在工程师选件前查询位置和试拍，确认非视觉会话只收到几何信息，试拍不会代替指认、绕过正式出图门禁。
 
+- `cad_placements` 对双圆柱的同一 `definitionId` 返回两个不同位姿，第二个实例的世界变换平移 X 为 60 mm（不是质心 X）。
+- 同一测试文件的 `native_unmatched_proposal_requires_a_current_engineer_choice_even_for_one_path` 用没有图号的合成 BOM，按未匹配定义找到两个实例。主席位提议一个实例后，原匹配不变，未指认前不能挂图；同路径重提也会使旧问题和旧答复失效。工程师指认后，测试读回正式图位与 XLSX 嵌图，核对复审摘要及草稿状态。这是脚本化 MCP 验收，不测试真实模型的推理。
+
 ## 等候工程师期间重开
 
 第二条测试在提问轮结束、工程师未答复时，关闭实际 HTTP 监听，等服务独占的 Tokio 运行时销毁、服务线程退出并确认旧 ACP 读写端均已释放后，再打开同一份项目库。事件流用 `Last-Event-ID` 取回原问题，尚无工序图或 XLSX；按真实对话接口选第二个实例后，运行时重新连接并接回测试 ACP 会话。模拟重复提交同一答复，服务器返回冲突，不再开一轮。
