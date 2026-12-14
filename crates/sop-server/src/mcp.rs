@@ -267,7 +267,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_pick",
         access: Access::All,
-        description: "从世界坐标沿指定方向发射射线，通过 SolidCraft 精确拾取当前装配的表面；不会保留预览的临时剖切或显隐。",
+        description: "从世界坐标沿指定方向发射射线，通过 SolidCraft 精确拾取当前装配的表面；不会保留预览的临时剖切或显隐。给 occurrence 时穿过遮挡件取该实例的命中和场景实体名，并列出挡在前面的实例。",
     },
     ToolDef {
         name: "cad_topology",

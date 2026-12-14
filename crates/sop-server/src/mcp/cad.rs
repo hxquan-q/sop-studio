@@ -18,7 +18,8 @@ pub(super) fn schema(name: &str) -> Value {
     }
     let xyz = json!({"type":"array", "minItems":3, "maxItems":3, "items":{"type":"number"}});
     object(
-        json!({"origin":xyz,"direction":xyz}),
+        json!({"origin":xyz,"direction":xyz,
+            "occurrence":text("只取这条完整实例路径（含下级）的第一处命中，可穿过挡在前面的零件；同时返回 blockedBy")}),
         &["origin", "direction"],
     )
 }
@@ -28,6 +29,7 @@ pub(super) fn schema(name: &str) -> Value {
 struct Ray {
     origin: [f64; 3],
     direction: [f64; 3],
+    occurrence: Option<String>,
 }
 
 enum Request {
@@ -56,11 +58,16 @@ impl Request {
                 sop_render::canonical_occurrence_path(&instance.occurrence).map(Self::Properties)
             }
             "cad_pick" => {
-                let ray: Ray = serde_json::from_value(args).map_err(invalid)?;
+                let mut ray: Ray = serde_json::from_value(args).map_err(invalid)?;
                 let norm = ray.direction.iter().map(|n| n * n).sum::<f64>();
                 if !norm.is_finite() || norm == 0.0 {
                     return Err(RenderError::Invalid("射线方向必须是非零向量".into()));
                 }
+                ray.occurrence = ray
+                    .occurrence
+                    .as_deref()
+                    .map(sop_render::canonical_occurrence_path)
+                    .transpose()?;
                 Ok(Self::Pick(ray))
             }
             "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
@@ -77,8 +84,20 @@ impl Request {
         let result = match self {
             Self::Tree(tree) => cad_tree::run(renderer, tree, unmatched)?,
             Self::Placements(args) => cad_placements::run(renderer, args)?,
-            Self::Pick(ray) => {
-                json!({"hit":renderer.pick_ray(ray.origin, ray.direction)?,"units":"mm","coordinateFrame":"world"})
+            Self::Pick(Ray {
+                origin,
+                direction,
+                occurrence: None,
+            }) => {
+                json!({"hit":renderer.pick_ray(origin, direction)?,"units":"mm","coordinateFrame":"world"})
+            }
+            Self::Pick(Ray {
+                origin,
+                direction,
+                occurrence: Some(target),
+            }) => {
+                let (hit, blocked_by) = renderer.pick_ray_through(origin, direction, &target)?;
+                json!({"occurrence":target,"hit":hit,"blockedBy":blocked_by,"units":"mm","coordinateFrame":"world"})
             }
             Self::Properties(path) => {
                 let (bounds, props) = renderer.placed_occurrence(&path)?;

@@ -557,6 +557,19 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
         assert_eq!(cylinder["cylinder"]["axis"], json!(axis));
         selections.push(json!({"body":body,"type":"face","index":cylinder["index"]}));
     }
+    // 水平视线先碰到 2/4；指定实例时穿过它取到 2/5 的同一场景实体名。
+    let ray = json!({"origin":[-200,0,10],"direction":[1,0,0]});
+    assert_eq!(
+        studio.tool("cad_pick", ray.clone()).await?["hit"]["occurrence"],
+        "2/4"
+    );
+    let mut through = ray;
+    through["occurrence"] = json!("2/5");
+    let behind = studio.tool("cad_pick", through).await?;
+    assert_eq!(behind["hit"]["occurrence"], "2/5", "{behind}");
+    assert_eq!(behind["hit"]["body"], selections[1]["body"]);
+    assert_eq!(behind["blockedBy"], json!(["2/4"]));
+    assert_eq!(behind["stepSha256"], file.sha256);
     let result = studio
         .tool("cad_measure", json!({"items":selections}))
         .await?;

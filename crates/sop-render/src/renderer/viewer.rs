@@ -54,6 +54,16 @@ impl Renderer {
     ) -> Result<Option<PickHit>, RenderError> {
         pick(self.session.as_mut(), origin, direction)
     }
+
+    /// 沿视线找到 `occurrence`（完整实例路径，含其下级）的第一处精确命中，同时给出挡在前面的实例。
+    pub fn pick_ray_through(
+        &mut self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        occurrence: &str,
+    ) -> Result<(Option<PickHit>, Vec<String>), RenderError> {
+        pick_through(self.session.as_mut(), origin, direction, occurrence)
+    }
 }
 
 fn export(mcp: &mut dyn Link, temp: &Path, out: &Path) -> Result<(), RenderError> {
@@ -82,6 +92,37 @@ fn export(mcp: &mut dyn Link, temp: &Path, out: &Path) -> Result<(), RenderError
 }
 
 fn pick(mcp: &mut dyn Link, origin: Vec3, direction: Vec3) -> Result<Option<PickHit>, RenderError> {
+    let entry = ray_hits(mcp, origin, direction)?;
+    hits(&entry)?.first().map(hit).transpose()
+}
+
+/// 沿视线找到 `occurrence`（含其下级）的第一处命中，以及它前面挡着的实例，按远近不重复。
+/// 整机里内部零件常被外壳挡住，只取最近命中拿不到它的实体。
+fn pick_through(
+    mcp: &mut dyn Link,
+    origin: Vec3,
+    direction: Vec3,
+    occurrence: &str,
+) -> Result<(Option<PickHit>, Vec<String>), RenderError> {
+    let entry = ray_hits(mcp, origin, direction)?;
+    let mut blocked_by: Vec<String> = Vec::new();
+    for item in hits(&entry)? {
+        let hit = hit(item)?;
+        let inside = hit
+            .occurrence
+            .strip_prefix(occurrence)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if inside {
+            return Ok((Some(hit), blocked_by));
+        }
+        if !blocked_by.contains(&hit.occurrence) {
+            blocked_by.push(hit.occurrence);
+        }
+    }
+    Ok((None, blocked_by))
+}
+
+fn ray_hits(mcp: &mut dyn Link, origin: Vec3, direction: Vec3) -> Result<Value, RenderError> {
     let length = dot(direction, direction).sqrt();
     if !(length.is_finite() && length > 0.0) || origin.iter().any(|v| !v.is_finite()) {
         return Err(RenderError::Invalid("视线无效".to_owned()));
@@ -92,32 +133,29 @@ fn pick(mcp: &mut dyn Link, origin: Vec3, direction: Vec3) -> Result<Option<Pick
         json!({ "rays": [{ "origin": origin, "dir": dir }], "all": true }),
         STEP_TIMEOUT,
     )?;
-    let entry = value
+    value
         .get("hits")
         .and_then(Value::as_array)
         .and_then(|entries| match entries.as_slice() {
-            [entry] => Some(entry),
+            [entry] => Some(entry.clone()),
             _ => None,
         })
-        .ok_or_else(|| RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned()))?;
-    nearest(entry)
+        .ok_or_else(|| RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned()))
 }
 
-/// `all: true` 时一条射线的命中按远近排列，取第一个。除 `point`、`occurrence` 外，
-/// 整机上实际返回哪些字段待实测，缺了就留空。
-fn nearest(entry: &Value) -> Result<Option<PickHit>, RenderError> {
-    let item = match entry {
-        Value::Null => return Ok(None),
-        Value::Array(items) => match items.first() {
-            Some(item) => item,
-            None => return Ok(None),
-        },
-        _ => {
-            return Err(RenderError::Protocol(
-                "view.pick 的命中格式无法识别".to_owned(),
-            ));
-        }
-    };
+/// `all: true` 时一条射线的命中按远近排列；未命中是 `null` 或空数组。
+fn hits(entry: &Value) -> Result<&[Value], RenderError> {
+    match entry {
+        Value::Null => Ok(&[]),
+        Value::Array(items) => Ok(items),
+        _ => Err(RenderError::Protocol(
+            "view.pick 的命中格式无法识别".to_owned(),
+        )),
+    }
+}
+
+/// 除 `point`、`occurrence` 外，整机上实际返回哪些字段待实测，缺了就留空。
+fn hit(item: &Value) -> Result<PickHit, RenderError> {
     let point = vec3(item.get("point"))
         .ok_or_else(|| RenderError::Protocol("view.pick 的命中缺少坐标".to_owned()))?;
     let path = item
@@ -127,14 +165,14 @@ fn nearest(entry: &Value) -> Result<Option<PickHit>, RenderError> {
         .filter(|path| !path.is_empty())
         .ok_or_else(|| RenderError::Protocol("view.pick 的命中缺少装配实例".to_owned()))?;
     let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
-    Ok(Some(PickHit {
+    Ok(PickHit {
         occurrence: join(&path),
         name: text("occurrence_name"),
         body: text("body"),
         point,
         normal: vec3(item.get("normal")),
         depth: item.get("depth").and_then(Value::as_f64),
-    }))
+    })
 }
 
 fn vec3(value: Option<&Value>) -> Option<Vec3> {
@@ -252,6 +290,32 @@ mod tests {
             params,
             &json!({ "rays": [{ "origin": [0.0, 0.0, 300.0], "dir": [0.0, 0.0, -1.0] }], "all": true })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pick_through_reaches_an_occluded_instance_and_names_what_blocks_it() -> TestResult {
+        let reply = json!({ "hits": [[
+            { "point": [0.0, 0.0, 50.0], "occurrence": [2, 16], "body": "盖板" },
+            { "point": [0.0, 0.0, 49.0], "occurrence": [2, 16], "body": "盖板" },
+            { "point": [0.0, 0.0, 30.0], "occurrence": [2, 40], "body": "腔体" },
+            { "point": [0.0, 0.0, 20.0], "occurrence": [2, 160, 3], "body": "杆" },
+            { "point": [0.0, 0.0, 10.0], "occurrence": [2, 41] }
+        ]] });
+        let mut session = FakeSession::new(reply.clone());
+        let (hit, blocked) =
+            pick_through(&mut session, [0.0, 0.0, 300.0], [0.0, 0.0, -1.0], "2/160")?;
+        assert_eq!(
+            hit.map(|h| (h.occurrence, h.body)),
+            Some(("2/160/3".to_owned(), Some("杆".to_owned())))
+        );
+        assert_eq!(blocked, ["2/16", "2/40"]);
+        // 同前缀的兄弟实例不算在内。
+        let mut session = FakeSession::new(reply);
+        let (hit, blocked) =
+            pick_through(&mut session, [0.0, 0.0, 300.0], [0.0, 0.0, -1.0], "2/4")?;
+        assert_eq!(hit, None);
+        assert_eq!(blocked, ["2/16", "2/40", "2/160/3", "2/41"]);
         Ok(())
     }
 
