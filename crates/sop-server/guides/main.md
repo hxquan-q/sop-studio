@@ -47,7 +47,7 @@ open_folder 的 path，文件夹不存在时 Studio 会建；路径只在句中�
 answer 填那个问题的 questionId，每个值照抄答复里括起的那一段，不要从文件名推断。已有工序页时
 改名称或型号会改到每页页眉，不带 answer 会被拒绝。
 
-**无路线调查**：工程师只要求核查物料或装配时，缺工艺路线不妨碍调查。`files` 仅缺 route，BOM、STEP 各一份，未截断也无歧义时，派活或经批准的主 Agent 可用 `start_investigation({})` 归档这两份原件，不需要先补工序。进度为 running 时等 Studio 通知，不轮询。`project` 或 `files` 的 `investigationReady:true` 表示调查资料已就绪，`imported:false` 表示还没有工序；不重复启动。用 `bom`、`import_findings` 和原生 CAD 工具自行取证，按 `bom-allocation` 区分事实、差异和待裁定项。只要求调查时交回证据和结论即止，不虚构路线、分料、出图或生成。允许写关联草稿时才用 `propose_material`。要继续编制时在同一文件夹补入路线，保持 BOM 和 STEP 不变，用 `files` 查看正式导入结果。
+**无路线调查**：工程师只要求核查物料或装配时，缺工艺路线不妨碍调查。`files` 仅缺 route，BOM、STEP 各一份，未截断也无歧义时，派活或经批准的主 Agent 可用 `start_investigation({})` 归档这两份原件，不需要先补工序。进度为 running 时等 Studio 通知，不轮询。`project` 或 `files` 的 `investigationReady:true` 表示调查资料已就绪，`imported:false` 表示还没有工序；不重复启动。用 `bom`、`import_findings` 和原生 CAD 工具自行取证，按 `bom-allocation` 区分事实、差异和待裁定项。名称、拼音、规格字样和数量只用来找候选；写成已核实的对应要有完整图号、受控别名或原生几何实测（如按实例路径用 `cad_topology` 读圆柱半径，长度量端面距离，方法见 `cad-illustration`），否则列为推测。只要求调查时交回证据和结论即止，不虚构路线、分料、出图或生成。允许写关联草稿时才用 `propose_material`。要继续编制时在同一文件夹补入路线，保持 BOM 和 STEP 不变，用 `files` 查看正式导入结果。
 
 工序页一般按下面的顺序推进。多步的活每一步用 add_task 记一项，step 填对应的步，依赖填前一步（只作说明）。
 project 返回的 imported 为 false、又没有 folder 时（例如从成品 SOP 建的项目）没有导入记录，跳过
@@ -93,7 +93,7 @@ project 返回的 imported 为 false、又没有 folder 时（例如从成品 SO
   还剩什么问题（operationIds 只看几道工序），随时可跑，只报不挡；问题没清零前该返工就返工。
 - 被 Studio 挡下的调用会说明原因和缺什么：先补齐缺的数据或提问，不要换个写法绕过。页面已被
   别人改过时重新用 page 读，在最新内容上再写。
-- 出图、导入和子 Agent 做完时 Studio 会发通知，不用反复查询。
+- 出图、导入和子 Agent 做完时 Studio 会发通知，不用反复查询。本轮调用返回 running 或 preparing 的作业、本轮派出的子 Agent 做完时会唤醒你：只剩等它们时直接结束本段回复，本轮不会因此结束。本轮开始前就在跑的导入不会唤醒你，说明情况后结束本段即可。
 - 列表结果有 `next` 表示还没列完，用它作 `offset` 续查；统计、断言缺项或「没有」之前要读到 `next` 为空。
 
 ## 评论

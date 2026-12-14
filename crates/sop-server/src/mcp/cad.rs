@@ -19,24 +19,96 @@ pub(super) fn schema(name: &str) -> Value {
     let xyz = json!({"type":"array", "minItems":3, "maxItems":3, "items":{"type":"number"}});
     object(
         json!({"origin":xyz,"direction":xyz,
-            "occurrence":text("只取这条完整实例路径（含下级）的第一处命中，可穿过挡在前面的零件；同时返回 blockedBy")}),
-        &["origin", "direction"],
+            "occurrence":text("只取这条完整实例路径（含下级）的第一处命中，可穿过挡在前面的零件；同时返回 blockedBy。只给它不给射线时由 Studio 对准该实例")}),
+        &[],
     )
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ray {
-    origin: [f64; 3],
-    direction: [f64; 3],
+    origin: Option<[f64; 3]>,
+    direction: Option<[f64; 3]>,
     occurrence: Option<String>,
+}
+
+enum Pick {
+    Nearest {
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
+    Through {
+        origin: [f64; 3],
+        direction: [f64; 3],
+        occurrence: String,
+    },
+    /// 只给实例路径，由 Studio 对准。
+    Aimed(String),
+}
+
+impl Pick {
+    fn parse(args: Value) -> Result<Self, RenderError> {
+        let ray: Ray =
+            serde_json::from_value(args).map_err(|e| RenderError::Invalid(e.to_string()))?;
+        let occurrence = ray
+            .occurrence
+            .as_deref()
+            .map(sop_render::canonical_occurrence_path)
+            .transpose()?;
+        match (ray.origin, ray.direction, occurrence) {
+            (Some(origin), Some(direction), occurrence) => {
+                let norm = direction.iter().map(|n| n * n).sum::<f64>();
+                if !norm.is_finite() || norm == 0.0 {
+                    return Err(RenderError::Invalid("射线方向必须是非零向量".into()));
+                }
+                Ok(match occurrence {
+                    None => Self::Nearest { origin, direction },
+                    Some(occurrence) => Self::Through {
+                        origin,
+                        direction,
+                        occurrence,
+                    },
+                })
+            }
+            (None, None, Some(occurrence)) => Ok(Self::Aimed(occurrence)),
+            _ => Err(RenderError::Invalid(
+                "同时给出 origin 和 direction，或只给 occurrence 由 Studio 对准".into(),
+            )),
+        }
+    }
+
+    fn run(self, renderer: &mut Renderer) -> Result<Value, RenderError> {
+        Ok(match self {
+            Self::Nearest { origin, direction } => {
+                json!({"hit":renderer.pick_ray(origin, direction)?,"units":"mm","coordinateFrame":"world"})
+            }
+            Self::Through {
+                origin,
+                direction,
+                occurrence,
+            } => {
+                let (hit, blocked_by) =
+                    renderer.pick_ray_through(origin, direction, &occurrence)?;
+                json!({"occurrence":occurrence,"hit":hit,"blockedBy":blocked_by,"units":"mm","coordinateFrame":"world"})
+            }
+            Self::Aimed(occurrence) => match renderer.aim_at(&occurrence)? {
+                Some(aimed) => {
+                    json!({"occurrence":occurrence,"origin":aimed.origin,"direction":aimed.direction,
+                        "hit":aimed.hit,"blockedBy":aimed.blocked_by,"units":"mm","coordinateFrame":"world"})
+                }
+                None => {
+                    json!({"occurrence":occurrence,"hit":null,"units":"mm","coordinateFrame":"world"})
+                }
+            },
+        })
+    }
 }
 
 enum Request {
     Tree(cad_tree::TreeArgs),
     Placements(cad_placements::PlacementArgs),
     Properties(String),
-    Pick(Ray),
+    Pick(Pick),
     Geometry(cad_query::Query),
     Preview(Box<ViewRequest>),
 }
@@ -57,19 +129,7 @@ impl Request {
                 let instance: Instance = serde_json::from_value(args).map_err(invalid)?;
                 sop_render::canonical_occurrence_path(&instance.occurrence).map(Self::Properties)
             }
-            "cad_pick" => {
-                let mut ray: Ray = serde_json::from_value(args).map_err(invalid)?;
-                let norm = ray.direction.iter().map(|n| n * n).sum::<f64>();
-                if !norm.is_finite() || norm == 0.0 {
-                    return Err(RenderError::Invalid("射线方向必须是非零向量".into()));
-                }
-                ray.occurrence = ray
-                    .occurrence
-                    .as_deref()
-                    .map(sop_render::canonical_occurrence_path)
-                    .transpose()?;
-                Ok(Self::Pick(ray))
-            }
+            "cad_pick" => Pick::parse(args).map(Self::Pick),
             "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
             "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
@@ -84,21 +144,7 @@ impl Request {
         let result = match self {
             Self::Tree(tree) => cad_tree::run(renderer, tree, unmatched)?,
             Self::Placements(args) => cad_placements::run(renderer, args)?,
-            Self::Pick(Ray {
-                origin,
-                direction,
-                occurrence: None,
-            }) => {
-                json!({"hit":renderer.pick_ray(origin, direction)?,"units":"mm","coordinateFrame":"world"})
-            }
-            Self::Pick(Ray {
-                origin,
-                direction,
-                occurrence: Some(target),
-            }) => {
-                let (hit, blocked_by) = renderer.pick_ray_through(origin, direction, &target)?;
-                json!({"occurrence":target,"hit":hit,"blockedBy":blocked_by,"units":"mm","coordinateFrame":"world"})
-            }
+            Self::Pick(pick) => pick.run(renderer)?,
             Self::Properties(path) => {
                 let (bounds, props) = renderer.placed_occurrence(&path)?;
                 json!({"occurrence":path,"name":props["name"],"coordinateFrame":"world","units":"mm",
@@ -319,8 +365,39 @@ pub(super) async fn execute(
             watch.finish(notice);
         });
         return Ok(Output::json(
-            json!({"status":"preparing", "note":"正在打开模型，尚无几何结果。主 Agent 会收到通知，请勿轮询。"}),
+            json!({"status":"preparing", "note":"正在打开模型，尚无几何结果。主 Agent 结束本段回复即可，本轮不会因此结束，模型就绪时会收到通知；不要轮询。"}),
         ));
     }
     task.await.map_err(|_| ApiError::internal("CAD 查询中断"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_takes_a_full_ray_or_an_instance_alone() {
+        assert!(matches!(
+            Pick::parse(json!({"origin":[0,0,9],"direction":[0,0,-1]})),
+            Ok(Pick::Nearest { .. })
+        ));
+        assert!(matches!(
+            Pick::parse(json!({"origin":[0,0,9],"direction":[0,0,-1],"occurrence":"2/5"})),
+            Ok(Pick::Through { ref occurrence, .. }) if occurrence == "2/5"
+        ));
+        assert!(matches!(
+            Pick::parse(json!({"occurrence":" 2/5 "})),
+            Ok(Pick::Aimed(ref occurrence)) if occurrence == "2/5"
+        ));
+        for args in [
+            json!({}),
+            json!({"origin":[0,0,9],"occurrence":"2/5"}),
+            json!({"origin":[0,0,9],"direction":[0,0,0]}),
+        ] {
+            assert!(
+                matches!(Pick::parse(args.clone()), Err(RenderError::Invalid(_))),
+                "{args}"
+            );
+        }
+    }
 }

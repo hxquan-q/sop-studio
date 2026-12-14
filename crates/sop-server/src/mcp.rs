@@ -267,12 +267,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_pick",
         access: Access::All,
-        description: "从世界坐标沿指定方向发射射线，通过 SolidCraft 精确拾取当前装配的表面；不会保留预览的临时剖切或显隐。给 occurrence 时穿过遮挡件取该实例的命中和场景实体名，并列出挡在前面的实例。",
+        description: "从世界坐标沿指定方向发射射线，通过 SolidCraft 精确拾取当前装配的表面；不会保留预览的临时剖切或显隐。给 occurrence 时穿过遮挡件取该实例的命中和场景实体名，并列出挡在前面的实例；只给 occurrence 时由 Studio 对准该实例，并返回所用射线。",
     },
     ToolDef {
         name: "cad_topology",
         access: Access::All,
-        description: "查询实例下实体的 B-Rep 面和圆柱几何。区分面与孔，不从位图或显示网格反推孔轴。",
+        description: "查询实体的 B-Rep 面和圆柱几何，可直接给实例路径（回复写明实际量到的实例）。圆柱 radius 核对直径，extent 只是该圆柱面的轴向跨度；区分面与孔，不从位图或显示网格反推孔轴。",
     },
     ToolDef {
         name: "cad_measure",
@@ -2027,7 +2027,7 @@ async fn start_investigation(state: &AppState, ctx: &Ctx, args: Value) -> ApiRes
     })
     .await?;
     Ok(Output::json(
-        json!({"jobId":job.id,"status":"running","note":"等待 Studio 归档通知，无需轮询"}),
+        json!({"jobId":job.id,"status":"running","note":"归档进行中。结束本段回复即可，本轮不会因此结束，完成时 Studio 会通知你接着做；不要轮询"}),
     ))
 }
 

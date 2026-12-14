@@ -64,6 +64,86 @@ impl Renderer {
     ) -> Result<(Option<PickHit>, Vec<String>), RenderError> {
         pick_through(self.session.as_mut(), origin, direction, occurrence)
     }
+
+    /// 不给视线时对准 `occurrence`：从包围盒外沿六个坐标方向穿过它的包围盒中心，再穿过质心，
+    /// 返回第一条命中它（含下级）的视线；都没命中为 `None`。
+    pub fn aim_at(&mut self, occurrence: &str) -> Result<Option<Aimed>, RenderError> {
+        let target = super::canonical_occurrence_path(occurrence)?;
+        let (bounds, value) = self.placed_occurrence(&target)?;
+        let (min, max) = (bounds.min, bounds.max);
+        let mut centers = vec![[0, 1, 2].map(|i| (min[i] + max[i]) / 2.0)];
+        centers.extend(vec3(value.pointer("/total/center_of_mass")));
+        let reach = [0, 1, 2]
+            .map(|i| max[i] - min[i])
+            .iter()
+            .map(|d| d * d)
+            .sum::<f64>()
+            .sqrt()
+            + 1.0;
+        aim(self.session.as_mut(), &centers, reach, &target)
+    }
+}
+
+/// Studio 对准实例时用的视线和结果。`hit.occurrence` 可能是请求实例的下级。
+#[derive(Debug, PartialEq)]
+pub struct Aimed {
+    pub origin: Vec3,
+    pub direction: Vec3,
+    pub hit: PickHit,
+    pub blocked_by: Vec<String>,
+}
+
+const AXES: [Vec3; 6] = [
+    [0.0, 0.0, -1.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+];
+
+/// 起点退到中心外 `reach`（不小于包围盒对角线），视线必然从实例包围盒外进入。细长件的包围盒
+/// 中心在实体内；管、环的中心在孔里，靠垂直于轴的视线命中。所有视线合成一次 `view.pick`。
+fn aim(
+    mcp: &mut dyn Link,
+    centers: &[Vec3],
+    reach: f64,
+    occurrence: &str,
+) -> Result<Option<Aimed>, RenderError> {
+    let rays: Vec<(Vec3, Vec3)> = centers
+        .iter()
+        .flat_map(|center| {
+            AXES.map(|direction| {
+                let origin = [0, 1, 2].map(|i| center[i] - direction[i] * reach);
+                (origin, direction)
+            })
+        })
+        .collect();
+    let request: Vec<Value> = rays
+        .iter()
+        .map(|(origin, dir)| json!({ "origin": origin, "dir": dir }))
+        .collect();
+    let value = mcp.command(
+        "view.pick",
+        json!({ "rays": request, "all": true }),
+        STEP_TIMEOUT,
+    )?;
+    let entries = value
+        .get("hits")
+        .and_then(Value::as_array)
+        .filter(|entries| entries.len() == rays.len())
+        .ok_or_else(|| RenderError::Protocol("view.pick 返回的命中数与射线数不符".to_owned()))?;
+    for ((origin, direction), entry) in rays.into_iter().zip(entries) {
+        if let (Some(hit), blocked_by) = through(entry, occurrence)? {
+            return Ok(Some(Aimed {
+                origin,
+                direction,
+                hit,
+                blocked_by,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn export(mcp: &mut dyn Link, temp: &Path, out: &Path) -> Result<(), RenderError> {
@@ -104,9 +184,12 @@ fn pick_through(
     direction: Vec3,
     occurrence: &str,
 ) -> Result<(Option<PickHit>, Vec<String>), RenderError> {
-    let entry = ray_hits(mcp, origin, direction)?;
+    through(&ray_hits(mcp, origin, direction)?, occurrence)
+}
+
+fn through(entry: &Value, occurrence: &str) -> Result<(Option<PickHit>, Vec<String>), RenderError> {
     let mut blocked_by: Vec<String> = Vec::new();
-    for item in hits(&entry)? {
+    for item in hits(entry)? {
         let hit = hit(item)?;
         let inside = hit
             .occurrence
@@ -316,6 +399,45 @@ mod tests {
             pick_through(&mut session, [0.0, 0.0, 300.0], [0.0, 0.0, -1.0], "2/4")?;
         assert_eq!(hit, None);
         assert_eq!(blocked, ["2/16", "2/40", "2/160/3", "2/41"]);
+        Ok(())
+    }
+
+    #[test]
+    fn aim_sends_every_ray_at_once_and_keeps_the_first_that_reaches_the_instance() -> TestResult {
+        let blocker = json!({ "point": [5.0, 5.0, 12.0], "occurrence": [2, 40] });
+        let rod = json!({ "point": [5.0, 5.0, 6.0], "occurrence": [2, 160, 3], "body": "杆" });
+        let mut entries = vec![json!([blocker]), json!([blocker, rod]), json!(null)];
+        entries.resize(6, json!([]));
+        let mut session = FakeSession::new(json!({ "hits": entries }));
+        let aimed = aim(&mut session, &[[5.0, 5.0, 5.0]], 20.0, "2/160")?.ok_or("对准")?;
+        assert_eq!(aimed.hit.occurrence, "2/160/3");
+        assert_eq!(aimed.hit.body.as_deref(), Some("杆"));
+        assert_eq!(aimed.origin, [5.0, 5.0, -15.0]);
+        assert_eq!(aimed.direction, [0.0, 0.0, 1.0]);
+        assert_eq!(aimed.blocked_by, ["2/40"]);
+        assert_eq!(session.calls.len(), 1);
+        let rays = &session.calls[0].1["rays"];
+        assert_eq!(rays.as_array().map(Vec::len), Some(6));
+        assert_eq!(
+            rays[0],
+            json!({ "origin": [5.0, 5.0, 25.0], "dir": [0.0, 0.0, -1.0] })
+        );
+
+        let mut session = FakeSession::new(json!({ "hits": vec![json!([blocker]); 12] }));
+        assert_eq!(
+            aim(&mut session, &[[5.0; 3], [6.0; 3]], 20.0, "2/160")?,
+            None
+        );
+        assert_eq!(
+            session.calls[0].1["rays"].as_array().map(Vec::len),
+            Some(12)
+        );
+
+        let mut session = FakeSession::new(json!({ "hits": [[]] }));
+        assert!(matches!(
+            aim(&mut session, &[[5.0; 3]], 20.0, "2/160"),
+            Err(RenderError::Protocol(_))
+        ));
         Ok(())
     }
 

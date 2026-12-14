@@ -570,6 +570,24 @@ async fn native_agent_explores_world_geometry_then_reuses_its_preview_in_a_workb
     assert_eq!(behind["hit"]["body"], selections[1]["body"]);
     assert_eq!(behind["blockedBy"], json!(["2/4"]));
     assert_eq!(behind["stepSha256"], file.sha256);
+    // 只给实例路径时由 Studio 对准，取到同一场景实体；拓扑也可直接按实例查。
+    let aimed = studio.tool("cad_pick", json!({"occurrence":"2/5"})).await?;
+    assert_eq!(aimed["hit"]["occurrence"], "2/5", "{aimed}");
+    assert_eq!(aimed["hit"]["body"], selections[1]["body"]);
+    assert!(aimed["origin"].is_array() && aimed["blockedBy"].is_array());
+    let by_path = studio
+        .tool(
+            "cad_topology",
+            json!({"occurrence":"2/5","kind":"cylinders"}),
+        )
+        .await?;
+    assert_eq!(by_path["requested"], "2/5");
+    assert_eq!(by_path["occurrence"], "2/5");
+    assert_eq!(by_path["body"], selections[1]["body"]);
+    assert!(
+        by_path["total"].as_u64().is_some_and(|n| n > 0),
+        "{by_path}"
+    );
     let result = studio
         .tool("cad_measure", json!({"items":selections}))
         .await?;

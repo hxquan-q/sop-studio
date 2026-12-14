@@ -1,7 +1,8 @@
 //! 场景实体几何查询：`cad_topology` 与 `cad_measure`。
 //!
 //! 组件定义名可能由多个实例共用，面、边的选择器只接受场景实体全名：照抄 `cad_pick` 返回的
-//! `hit.body`，不按组件名或实例路径自己拼接，也不接受另一个 occurrence。
+//! `hit.body`，不按组件名或实例路径自己拼接。`cad_topology` 也可只给实例路径，由 Studio 对准
+//! 该实例取得场景实体名。
 //!
 use std::time::Duration;
 
@@ -24,10 +25,23 @@ enum Kind {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Topology {
-    body: String,
+struct TopologyArgs {
+    body: Option<String>,
+    occurrence: Option<String>,
     kind: Kind,
     #[serde(default)]
+    offset: usize,
+}
+
+/// 查哪个实体：照抄的场景实体全名，或由 Studio 对准实例取得。
+enum Target {
+    Body(String),
+    Occurrence(String),
+}
+
+pub(super) struct Topology {
+    target: Target,
+    kind: Kind,
     offset: usize,
 }
 
@@ -65,10 +79,12 @@ pub(super) fn schema(name: &str) -> Value {
     if name == "cad_topology" {
         return object(
             json!({
-                "body":body, "kind":{"type":"string","enum":["faces","edges","cylinders"]},
+                "body":body,
+                "occurrence":text("不给 body 时填完整实例路径，由 Studio 对准该实例取得场景实体"),
+                "kind":{"type":"string","enum":["faces","edges","cylinders"]},
                 "offset":{"type":"integer","minimum":0},
             }),
-            &["body", "kind"],
+            &["kind"],
         );
     }
     let item = object(
@@ -106,10 +122,25 @@ fn parse_measure(args: Value) -> Result<Measurement, RenderError> {
 }
 
 fn parse_topology(args: Value) -> Result<Topology, RenderError> {
-    let query: Topology = serde_json::from_value(args)
+    let args: TopologyArgs = serde_json::from_value(args)
         .map_err(|e| RenderError::Invalid(format!("拓扑参数无效：{e}")))?;
-    check_body(&query.body)?;
-    Ok(query)
+    let target = match (args.body, args.occurrence) {
+        (Some(body), None) => {
+            check_body(&body)?;
+            Target::Body(body)
+        }
+        (None, Some(occurrence)) => {
+            Target::Occurrence(sop_render::canonical_occurrence_path(&occurrence)?)
+        }
+        _ => {
+            return Err(RenderError::Invalid("body 和 occurrence 只给一个".into()));
+        }
+    };
+    Ok(Topology {
+        target,
+        kind: args.kind,
+        offset: args.offset,
+    })
 }
 
 fn check_body(name: &str) -> Result<(), RenderError> {
@@ -176,12 +207,33 @@ impl Topology {
             Kind::Edges => ("edges", "all"),
             Kind::Cylinders => ("cylinders", "cylinders"),
         };
+        // 对准子装配时只会落到其中一个下级实体，回复写明实际量到的实例。
+        let (body, measured) = match self.target {
+            Target::Body(body) => (body, None),
+            Target::Occurrence(requested) => {
+                let Some((body, hit)) = renderer
+                    .aim_at(&requested)?
+                    .and_then(|aimed| Some((aimed.hit.body.clone()?, aimed.hit)))
+                else {
+                    return Err(RenderError::Invalid(
+                        "没能对准该实例取得场景实体，请用 cad_pick 给出射线".into(),
+                    ));
+                };
+                (body, Some((requested, hit)))
+            }
+        };
         let result = renderer.tool(
             "body_topology",
-            json!({"body":self.body, "faces":faces}),
+            json!({"body":body, "faces":faces}),
             TIMEOUT,
         )?;
-        topology_reply(self.body, kind, self.offset, result)
+        let mut reply = topology_reply(body, kind, self.offset, result)?;
+        if let Some((requested, hit)) = measured {
+            reply["requested"] = json!(requested);
+            reply["occurrence"] = json!(hit.occurrence);
+            reply["name"] = json!(hit.name);
+        }
+        Ok(reply)
     }
 }
 
@@ -256,6 +308,29 @@ mod tests {
             return Err("expected a whitelisted reason".into());
         };
         assert!(reason.contains("cad_execute"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn topology_takes_either_a_scene_name_or_an_instance_path() -> TestResult {
+        let Query::Topology(by_path) = parse(
+            "cad_topology",
+            json!({"occurrence":" 2/116 ","kind":"cylinders"}),
+        )?
+        else {
+            return Err("topology parsed as measure".into());
+        };
+        assert!(matches!(by_path.target, Target::Occurrence(ref p) if p == "2/116"));
+        for args in [
+            json!({"kind":"cylinders"}),
+            json!({"body":"B","occurrence":"2/116","kind":"cylinders"}),
+            json!({"occurrence":"2//116","kind":"cylinders"}),
+        ] {
+            let error = parse("cad_topology", args)
+                .err()
+                .ok_or("an ambiguous target was accepted")?;
+            assert!(matches!(error, RenderError::Invalid(_)));
+        }
         Ok(())
     }
 
