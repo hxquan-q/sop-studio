@@ -210,6 +210,11 @@ const TOOLS: &[ToolDef] = &[
         description: "指认项目文件夹里一份文件的用处，记为 Agent 指认，优先于 Studio 的识别；role 为 null 撤销 Agent 的指认。工程师已指认的文件不能改。用于识别不出、认出几种用处或同一用处有好几份时，先用 read_sheet 看过内容再指认；指认后资料齐了会自动导入。",
     },
     ToolDef {
+        name: "start_investigation",
+        access: Access::Main,
+        description: "文件夹只有工艺路线缺失、BOM 和真实 STEP 各一份时，后台归档这两份原件供调查。返回 jobId，完成通知后用 project、bom 和 cad_tree 查询。不创建工序或修订，补齐原路线后才可编制。",
+    },
+    ToolDef {
         name: "inspect_reference_route",
         access: Access::Main,
         description: "按 files 的项目相对路径预览成品 SOP 参考工作簿「目录」中的工序顺序、工序数（count）、原件摘要及行号。只读；Studio 生成的路线草稿不是参考原件。",
@@ -489,6 +494,7 @@ fn input_schema(name: &str) -> Value {
         "cad_topology" | "cad_measure" => cad_query::schema(name),
         "cad_preview" => cad_preview::schema(),
         "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
+        "start_investigation" => object(json!({}), &[]),
         "inspect_reference_route" => {
             object(json!({"path":text("files 列出的参考文件")}), &["path"])
         }
@@ -703,6 +709,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "open_project" => "打开项目",
         "open_folder" => "打开文件夹",
         "files" => "查看项目文件夹",
+        "start_investigation" => "归档调查用 BOM 和 STEP",
         "read_note" => "读取项目工作笔记",
         "write_note" => "保存项目工作笔记草稿",
         "read_text" => "读取工艺说明",
@@ -1608,6 +1615,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
         "render" => render(state, ctx, args).await,
         "open_folder" => open_folder(state, ctx, args).await,
         "files" => files(state, ctx, args).await,
+        "start_investigation" => start_investigation(state, ctx, args).await,
         "inspect_reference_route" | "start_reference_route" => {
             reference_route::handle(state, ctx, args, name == "start_reference_route").await
         }
@@ -1745,7 +1753,7 @@ async fn open_folder(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outp
                 let project = s.project(bound)?;
                 if !project.route.is_empty()
                     || !s.pages(bound)?.is_empty()
-                    || ingest(s, bound)?.is_some()
+                    || (ingest(s, bound)?.is_some() && !s.investigation_ready(bound)?)
                 {
                     return Err(StoreError::Invalid(
                         "当前项目已有资料，不能用附件重新导入；请重读 project 或另开对话".into(),
@@ -1815,7 +1823,7 @@ async fn finish_folder_open(
         with_store(state, move |store| staged.publish(store, &open, &id)).await?;
         folders::folder_state_after_files(state, &project.id, &folder).await?
     };
-    let mut out = folder_json(&folder, 0)?;
+    let mut out = folder_json(state, &folder, 0).await?;
     out["project"] = json!({
         "id": project.id,
         "name": project.name,
@@ -1933,6 +1941,81 @@ impl StagedFolderAttachments {
     }
 }
 
+async fn start_investigation(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
+    use crate::imports::{self, ImportInputs, ImportRoute, SourceSelection, Upload};
+    use sop_store::PlanFile;
+
+    ctx.may_write()?;
+    if args != json!({}) {
+        return Err(ApiError::bad_request(
+            "调查只使用当前项目已识别的 BOM 与 STEP，不接收路径或其他参数",
+        ));
+    }
+    let open = ctx.clone();
+    let snapshot = with_store(state, move |s| {
+        open.still_open(s)?;
+        let id = open.project()?;
+        if s.investigation_ready(id)? {
+            return Err(StoreError::Conflict(
+                "调查原件已归档，请读取 project 和 bom".into(),
+            ));
+        }
+        s.folder_snapshot(id)
+    })
+    .await?;
+    let selection = SourceSelection::from_snapshot(&snapshot);
+    let cache = Arc::clone(&state.folders);
+    let (project, plan) = tokio::task::spawn_blocking(move || {
+        sop_store::investigation_plan(&snapshot, &cache).map(|plan| (snapshot.project, plan))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("调查资料扫描中断：{e}")))??;
+    let upload = |file: PlanFile| Upload {
+        name: file.rel,
+        path: file.path,
+    };
+    let input = ImportInputs {
+        meta: sop_ingest::ProjectMeta {
+            id: project.id,
+            name: project.name,
+            model: project.model,
+            revision: project.revision,
+        },
+        route: ImportRoute::Investigation {
+            cid: ctx.cid.clone(),
+            turn_id: ctx.turn_id.clone(),
+        },
+        bom: upload(plan.bom),
+        step: Some(upload(plan.step)),
+        assembly: None,
+        sop: None,
+        stamp: plan.stamp,
+        selection,
+        omit_reference: None,
+        retry_invalid_step_cache: false,
+    };
+    let watch = state
+        .chat
+        .as_ref()
+        .map(|chat| chat.job_watch(state, &ctx.cid, &ctx.turn_id))
+        .transpose()?;
+    let job = imports::start(state, input, true, move |_, outcome| {
+        if let Some(watch) = watch {
+            watch.finish(match outcome {
+                Ok(()) => {
+                    "BOM 和 STEP 已归档，可用 bom 和 cad_tree 调查。尚无工艺路线，未创建工序页。"
+                        .into()
+                }
+                Err(reason) => format!("调查原件归档失败：{reason}"),
+            });
+        }
+    })
+    .await?;
+    Ok(Output::json(
+        json!({"jobId":job.id,"status":"running","note":"等待 Studio 归档通知，无需轮询"}),
+    ))
+}
+
 async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let a: Listing = parse(args)?;
     let pid = ctx.project()?.to_owned();
@@ -1945,7 +2028,7 @@ async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
         Trigger::Never
     };
     let folder = folders::folder_state(state, &pid, trigger).await?;
-    let mut out = folder_json(&folder, a.offset)?;
+    let mut out = folder_json(state, &folder, a.offset).await?;
     if trigger == Trigger::Never
         && !folder.truncated
         && matches!(&folder.import, FolderImport::Waiting { missing, duplicated, ambiguous }
@@ -1958,18 +2041,22 @@ async fn files(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
 }
 
 /// 文件夹状态交给模型，文件从 `offset` 起列出。
-fn folder_json(folder: &FolderState, offset: usize) -> sop_store::Result<Value> {
+async fn folder_json(state: &AppState, folder: &FolderState, offset: usize) -> ApiResult<Value> {
+    let id = folder.project_id.clone();
+    let investigation_ready = with_store(state, move |s| s.investigation_ready(&id)).await?;
     let files = folder
         .files
         .iter()
         .map(serde_json::to_value)
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()
+        .map_err(StoreError::from)?;
     Ok(json!({
         "projectId": folder.project_id,
+        "investigationReady": investigation_ready,
         "folder": folder.folder,
         "missing": folder.missing,
         "truncated": folder.truncated,
-        "import": serde_json::to_value(&folder.import)?,
+        "import": folder.import,
         "files": chunk(files, offset),
     }))
 }
@@ -2286,13 +2373,15 @@ fn project_overview(store: &Store, pid: &str, offset: usize) -> sop_store::Resul
             "pages": op_pages,
         }));
     }
+    let investigation_ready = store.investigation_ready(pid)?;
     Ok(Output::json(json!({
         "id": project.id,
         "name": project.name,
         "model": project.model,
         "revision": project.revision,
         "folder": project.folder,
-        "imported": ingest(store, pid)?.is_some(),
+        "investigationReady": investigation_ready,
+        "imported": !investigation_ready && ingest(store, pid)?.is_some(),
         "latestRevision": store.latest_revision(pid)?.map(|r| r.number),
         "operations": chunk(items, offset),
     })))
@@ -2898,7 +2987,7 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 (None, None) => {
                     return Ok(Output::json(json!({
                         "revision": null,
-                        "note": "还没有修订，先 generate",
+                        "note": if store.investigation_ready(pid)? {"调查中，补工艺路线后才能编制和生成修订"} else {"还没有修订，先 generate"},
                     })));
                 }
             };
@@ -3197,8 +3286,14 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
         "check" => {
             let a: CheckArgs = parse(args)?;
             let scope = (!a.operation_ids.is_empty()).then_some(a.operation_ids.as_slice());
-            let report = store.check_problems(ctx.project()?, scope)?;
-            Ok(Output::json(check_page(report, a.offset)))
+            let pid = ctx.project()?;
+            let report = store.check_problems(pid, scope)?;
+            let mut result = check_page(report, a.offset);
+            if store.investigation_ready(pid)? {
+                result["note"] =
+                    json!("仅调查 BOM 与 STEP。没有工艺路线，尚不能编制或生成工作簿。");
+            }
+            Ok(Output::json(result))
         }
         "propose_plan" => {
             let a: PlanArgs = parse(args)?;

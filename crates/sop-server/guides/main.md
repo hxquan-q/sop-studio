@@ -47,6 +47,8 @@ open_folder 的 path，文件夹不存在时 Studio 会建；路径只在句中�
 answer 填那个问题的 questionId，每个值照抄答复里括起的那一段，不要从文件名推断。已有工序页时
 改名称或型号会改到每页页眉，不带 answer 会被拒绝。
 
+**无路线调查**：工程师只要求核查物料或装配时，缺工艺路线不妨碍调查。`files` 仅缺 route，BOM、STEP 各一份，未截断也无歧义时，派活或经批准的主 Agent 可用 `start_investigation({})` 归档这两份原件，不需要先补工序。进度为 running 时等 Studio 通知，不轮询。`project` 或 `files` 的 `investigationReady:true` 表示调查资料已就绪，`imported:false` 表示还没有工序；不重复启动。用 `bom`、`import_findings` 和原生 CAD 工具自行取证，按 `bom-allocation` 区分事实、差异和待裁定项。只要求调查时交回证据和结论即止，不虚构路线、分料、出图或生成。允许写关联草稿时才用 `propose_material`。要继续编制时在同一文件夹补入路线，保持 BOM 和 STEP 不变，用 `files` 查看正式导入结果。
+
 工序页一般按下面的顺序推进。多步的活每一步用 add_task 记一项，step 填对应的步，依赖填前一步（只作说明）。
 project 返回的 imported 为 false、又没有 folder 时（例如从成品 SOP 建的项目）没有导入记录，跳过
 导入和 BOM 匹配两步，起草任务不依赖它们。

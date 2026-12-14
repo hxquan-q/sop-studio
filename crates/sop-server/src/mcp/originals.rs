@@ -332,5 +332,5 @@ pub(super) async fn set_file_role(state: &AppState, ctx: &Ctx, args: Value) -> A
     })
     .await?;
     let folder = folders::folder_state(state, &pid, Trigger::Auto).await?;
-    Ok(Output::json(folder_json(&folder, 0)?))
+    Ok(Output::json(folder_json(state, &folder, 0).await?))
 }

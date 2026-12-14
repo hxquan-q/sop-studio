@@ -164,6 +164,7 @@ impl SourceSelection {
 
 pub(crate) struct ImportEntry {
     pub(crate) job: ImportJob,
+    investigation_turn: Option<String>,
     pub(crate) cancel: CancelToken,
     /// 这件导入用的那组原件。
     pub(crate) stamp: Stamp,
@@ -253,7 +254,11 @@ fn reusable_job(
         .filter(|entry| entry.job.project_id == id)
         .max_by_key(|entry| job_number(&entry.job.id))?;
     match &entry.job.state {
-        ImportState::Running { .. } | ImportState::Done => Some(entry.view()),
+        ImportState::Running { .. } => Some(entry.view()),
+        // 调查作业完成后，补路线产生新的一组原件，不能复用无路线的 Done。
+        ImportState::Done => {
+            (&entry.stamp == stamp && &entry.selection == selection).then(|| entry.view())
+        }
         ImportState::Failed { .. } | ImportState::Cancelled
             if !explicit_retry && &entry.stamp == stamp && &entry.selection == selection =>
         {
@@ -293,11 +298,38 @@ enum Geometry {
     Assembly(Upload),
 }
 
-/// 一次导入要的全部输入：STEP 和实例清单二选一。写进已有、还没导入过的文件夹项目；`sop` 是
-/// 文件夹里唯一的成品 SOP，用来认版式；`stamp` 记下这组原件。
+pub(crate) enum ImportRoute {
+    File(Upload),
+    Investigation { cid: String, turn_id: String },
+}
+
+impl ImportRoute {
+    fn file(&self) -> Option<&Upload> {
+        match self {
+            Self::File(route) => Some(route),
+            Self::Investigation { .. } => None,
+        }
+    }
+
+    fn check(&self, store: &Store, id: &str) -> sop_store::Result<()> {
+        if let Self::Investigation { cid, turn_id } = self
+            && (store.conversation(cid)?.project_id.as_deref() != Some(id)
+                || store.turn_stop_requested(turn_id)?
+                || store.turn(turn_id)?.outcome.is_some()
+                || !crate::mcp::main_may_write(store, cid))
+        {
+            return Err(sop_store::StoreError::Conflict(
+                "调查轮次或项目已改变".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 调查只归档 BOM 与 STEP，正式导入另需路线，允许用实例清单代替 STEP。
 pub(crate) struct ImportInputs {
     pub(crate) meta: ProjectMeta,
-    pub(crate) route: Upload,
+    pub(crate) route: ImportRoute,
     pub(crate) bom: Upload,
     pub(crate) step: Option<Upload>,
     pub(crate) assembly: Option<Upload>,
@@ -327,8 +359,11 @@ pub(crate) async fn start(
         _ => return Err(ApiError::bad_request("STEP 和实例清单须提供其中一个")),
     };
 
-    let names: Vec<_> = [&new.route, &new.bom, geometry.upload()]
+    let names: Vec<_> = new
+        .route
+        .file()
         .into_iter()
+        .chain([&new.bom, geometry.upload()])
         .chain(new.sop.as_ref())
         .map(|u| u.name.clone())
         .collect();
@@ -345,7 +380,13 @@ pub(crate) async fn start(
     // 这一段照样做完，不会留下登记了却没人做的作业。
     with_store(state, move |s| {
         let source_names: Vec<_> = names.iter().map(String::as_str).collect();
+        new.route.check(s, &id)?;
         s.check_import(&id, &source_names)?;
+        if new.route.file().is_none() && s.investigation_ready(&id)? {
+            return Err(sop_store::StoreError::Conflict(
+                "调查原件已归档，请读取 project 和 bom".into(),
+            ));
+        }
         if !selection.is_current(s, &id)? {
             return Err(sop_store::StoreError::Conflict(STALE_SELECTION.into()));
         }
@@ -362,9 +403,18 @@ pub(crate) async fn start(
         }
         // 从扫描到拿锁期间，另一个请求可能已经把同版本的作业跑到失败。
         if let Some(existing) = reusable_job(&entries, &id, &stamp, &selection, explicit_retry) {
+            if new.route.file().is_none() {
+                return Err(sop_store::StoreError::Conflict(
+                    "本项目已有归档作业，请用 files 核对进度".into(),
+                ));
+            }
             return Ok(existing);
         }
         let entry = ImportEntry {
+            investigation_turn: match &new.route {
+                ImportRoute::File(_) => None,
+                ImportRoute::Investigation { turn_id, .. } => Some(turn_id.clone()),
+            },
             job: ImportJob {
                 id: format!("import-{}", entries.len() + 1),
                 project_id: id,
@@ -483,7 +533,10 @@ fn run(
         .prefix("sop-import-")
         .tempdir()
         .map_err(|e| format!("建暂存目录失败：{e}"))?;
-    for upload in [&mut form.route, &mut form.bom, geometry.upload_mut()]
+    if let ImportRoute::File(route) = &mut form.route {
+        stage_copy(route, staged.path(), &form.stamp)?;
+    }
+    for upload in [&mut form.bom, geometry.upload_mut()]
         .into_iter()
         .chain(form.sop.as_mut())
     {
@@ -502,7 +555,11 @@ fn run(
     if is_cancelled() {
         return Err("已手动取消".into());
     }
-    if form.route.name == sop_ingest::REFERENCE_ROUTE_DRAFT {
+    let directory_route = form
+        .route
+        .file()
+        .filter(|route| route.name == sop_ingest::REFERENCE_ROUTE_DRAFT);
+    if let Some(route) = directory_route {
         let reference = form
             .sop
             .as_ref()
@@ -516,7 +573,7 @@ fn run(
                 directory.draft_csv(&reference.name, &assessment.reference.sha256)
             })
             .map_err(|e| reason(&e))?;
-        if std::fs::read(&form.route.path).map_err(|e| reason(&e))? != expected {
+        if std::fs::read(&route.path).map_err(|e| reason(&e))? != expected {
             return Err("目录路线草稿与当前参考原件不一致，请工程师核对原件和草稿".into());
         }
     }
@@ -539,8 +596,11 @@ fn run(
     }
     stage(ImportPhase::PrepareRouteAndBom);
     let id = form.meta.id.clone();
-    let draft = import_project(form.meta, &form.route.path, &form.bom.path, &assembly, &[])
-        .map_err(|e| reason(&e))?;
+    let draft = match form.route.file() {
+        Some(route) => import_project(form.meta, &route.path, &form.bom.path, &assembly, &[]),
+        None => sop_ingest::investigate_project(form.meta, &form.bom.path, &assembly, &[]),
+    }
+    .map_err(|e| reason(&e))?;
     let layout_id = match &form.sop {
         Some(sop) if !omit_reference => {
             let layouts = locked()?
@@ -554,7 +614,7 @@ fn run(
     if let Some(assessment) = &mut source_assessment {
         assessment.decision = if omit_reference {
             ReferenceImportDecision::OmittedByEngineer
-        } else if form.route.name == sop_ingest::REFERENCE_ROUTE_DRAFT {
+        } else if directory_route.is_some() {
             ReferenceImportDecision::RouteDirectory
         } else if layout_id.is_some() {
             ReferenceImportDecision::LayoutOnly
@@ -566,10 +626,13 @@ fn run(
         return Err("已手动取消".into());
     }
     stage(ImportPhase::SaveProject);
-    let primary = [&form.route, &form.bom, geometry.upload()];
-    let step_index = matches!(geometry, Geometry::Step(..)).then_some(primary.len() - 1);
-    let sources: Vec<_> = primary
+    let step_index = matches!(geometry, Geometry::Step(..))
+        .then_some(if form.route.file().is_some() { 2 } else { 1 });
+    let sources: Vec<_> = form
+        .route
+        .file()
         .into_iter()
+        .chain([&form.bom, geometry.upload()])
         .chain(form.sop.as_ref())
         .map(|u| SourceFile {
             name: &u.name,
@@ -584,6 +647,7 @@ fn run(
     {
         return Err(STALE_SELECTION.into());
     }
+    form.route.check(&store, &id).map_err(|e| e.to_string())?;
     // 落库与状态切为 Done 放在同一把作业锁内，杜绝取消与落库竞态产生半成品项目或误写 Done。
     let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
     if cancel.is_cancelled()
@@ -594,8 +658,11 @@ fn run(
     {
         return Err("已手动取消".into());
     }
-    store
-        .import_into_with_workbook_evidence(
+    match form.route {
+        ImportRoute::Investigation { .. } => {
+            store.save_investigation(&id, draft, &sources, bom_source)
+        }
+        ImportRoute::File(_) => store.import_into_with_workbook_evidence(
             &id,
             draft,
             &sources,
@@ -605,8 +672,9 @@ fn run(
                 bom_source: Some(bom_source),
                 reference_assessment: source_assessment,
             },
-        )
-        .map_err(|e| e.to_string())?;
+        ),
+    }
+    .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
         entry.job.state = ImportState::Done;
     }
@@ -771,6 +839,20 @@ pub(crate) async fn cancel(
     Ok(Json(job))
 }
 
+/// 只停止本轮启动的调查；正式导入不属于对话。终止引擎进程不占用存储锁。
+pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
+    let mut entries = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in entries.values_mut() {
+        if entry.investigation_turn.as_deref() == Some(turn_id)
+            && matches!(entry.job.state, ImportState::Running { .. })
+        {
+            entry.job.state = ImportState::Cancelled;
+            let cancel = entry.cancel.clone();
+            tokio::task::spawn_blocking(move || cancel.cancel());
+        }
+    }
+}
+
 fn cancel_in_map(jobs: &Jobs, id: &str) -> ApiResult<(ImportJob, CancelToken)> {
     let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
     let entry = jobs
@@ -845,7 +927,7 @@ mod tests {
                 model: project.model.clone(),
                 revision: project.revision.clone(),
             },
-            route: upload(plan.route),
+            route: ImportRoute::File(upload(plan.route)),
             bom: upload(plan.bom),
             step,
             assembly,
@@ -1088,8 +1170,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), ApiError> {
+    #[tokio::test]
+    async fn cancel_import_transitions_and_guards_completed_or_duplicate() -> Result<(), ApiError> {
         let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
         let selection = SourceSelection {
             folder: PathBuf::new(),
@@ -1109,6 +1191,7 @@ mod tests {
                             progress: None,
                         },
                     },
+                    investigation_turn: None,
                     cancel: CancelToken::new(),
                     stamp: Stamp::default(),
                     selection: selection.clone(),
@@ -1124,6 +1207,7 @@ mod tests {
                         project_id: "p2".into(),
                         state: ImportState::Done,
                     },
+                    investigation_turn: None,
                     cancel: CancelToken::new(),
                     stamp: Stamp::default(),
                     selection,
@@ -1133,6 +1217,35 @@ mod tests {
             );
         }
 
+        // 停止 Agent 不影响正式导入；只取消属于该轮的调查。
+        cancel_for_turn(&jobs, "a");
+        {
+            let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = map
+                .get_mut("import-2")
+                .ok_or_else(|| ApiError::internal("fixture"))?;
+            entry.investigation_turn = Some("b".into());
+            entry.job.state = ImportState::Running {
+                stage: "读取 STEP".into(),
+                progress: None,
+            };
+        }
+        cancel_for_turn(&jobs, "a");
+        assert!(matches!(
+            jobs.lock().unwrap_or_else(PoisonError::into_inner)["import-2"]
+                .job
+                .state,
+            ImportState::Running { .. }
+        ));
+        cancel_for_turn(&jobs, "b");
+        {
+            let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = map
+                .get_mut("import-2")
+                .ok_or_else(|| ApiError::internal("fixture"))?;
+            assert_eq!(entry.job.state, ImportState::Cancelled);
+            entry.job.state = ImportState::Done;
+        }
         // 1. Cancel running -> Cancelled
         let (cancelled, token) = cancel_in_map(&jobs, "import-1")?;
         assert_eq!(cancelled.state, ImportState::Cancelled);

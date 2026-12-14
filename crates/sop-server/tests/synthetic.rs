@@ -138,7 +138,7 @@ async fn open_and_import(app: &Router, folder: &Path) -> Result<(String, Value),
     Ok((id, state))
 }
 
-fn stage_public_cylinders(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+fn stage_public_step(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
     let solidcraft =
         PathBuf::from(std::env::var_os("SOP_SOLIDCRAFT").ok_or("缺少 SOP_SOLIDCRAFT")?);
     let step = fs::read(std::env::var_os("SOP_PUBLIC_STEP").ok_or("缺少 SOP_PUBLIC_STEP")?)?;
@@ -148,12 +148,17 @@ fn stage_public_cylinders(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Erro
     );
     let folder = dir.join("公开样件");
     fs::create_dir(&folder)?;
+    fs::write(folder.join("公开样件.step"), step)?;
+    Ok((folder, solidcraft))
+}
+
+fn stage_public_cylinders(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let (folder, solidcraft) = stage_public_step(dir)?;
     fs::write(folder.join("路线.csv"), ROUTE)?;
     fs::write(
         folder.join("bom.xlsx"),
         bom_xlsx_with_drawing(Some("cylinder_twice"))?,
     )?;
-    fs::write(folder.join("公开样件.step"), step)?;
     Ok((folder, solidcraft))
 }
 
@@ -1743,6 +1748,21 @@ async fn web_assets_fall_back_to_index() -> TestResult {
     Ok(())
 }
 
+async fn wait_for_import(app: &Router, pid: &str, job: &str) -> TestResult {
+    let uri = format!("/api/imports/{job}");
+    let mut result = Value::Null;
+    for _ in 0..500 {
+        result = send(app, get(&uri)?).await?.json()?;
+        if result["state"]["kind"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(result["projectId"], pid, "{result}");
+    assert_eq!(result["state"]["kind"], "done", "{result}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn folder_import_runs_as_a_job() -> TestResult {
     let (dir, app) = app()?;
@@ -1777,18 +1797,7 @@ async fn folder_import_runs_as_a_job() -> TestResult {
         .as_str()
         .ok_or("没有作业号")?
         .to_owned();
-    let mut state = Value::Null;
-    for _ in 0..500 {
-        state = send(&app, get(&format!("/api/imports/{job}"))?)
-            .await?
-            .json()?["state"]
-            .clone();
-        if state["kind"] != "running" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(state["kind"], "done", "{state}");
+    wait_for_import(&app, &id, &job).await?;
 
     let cancel_done = send(
         &app,
@@ -3298,6 +3307,15 @@ impl Chat {
 fn chat(mode: ChatMode, project: Option<&str>) -> Result<Chat, Box<dyn Error>> {
     let (dir, store) = seeded()?;
     let state = AppState::new(store, None, None)?;
+    chat_in(dir, state, mode, project)
+}
+
+fn chat_in(
+    dir: TempDir,
+    state: AppState,
+    mode: ChatMode,
+    project: Option<&str>,
+) -> Result<Chat, Box<dyn Error>> {
     let mut side = Store::open(dir.path().join("data"))?;
     let model = ModelRef {
         provider_id: "local".into(),
@@ -3493,9 +3511,12 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = drafter.tool_names().await?;
     assert!(names.iter().any(|n| n == "write_page"));
     assert!(!names.iter().any(|n| n == "generate" || n == "ask"));
+    assert!(main.iter().any(|n| n == "start_investigation"));
+    assert!(!names.iter().any(|n| n == "start_investigation"));
     for main_only in [
         "generate",
         "open_folder",
+        "start_investigation",
         "update_project",
         "read_note",
         "write_note",
@@ -3549,6 +3570,7 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         "write_page",
         "draft_operation",
         "render",
+        "start_investigation",
         "start_task",
         "complete_task",
         "dispatch",
@@ -3776,6 +3798,12 @@ async fn confirm_checked_agent_workbook_once_and_keep_the_draft() -> TestResult 
 #[tokio::test]
 async fn mcp_ask_mode_reads_but_does_not_write() -> TestResult {
     let chat = chat(ChatMode::Ask, Some(ID))?;
+    assert!(
+        chat.main
+            .blocked("start_investigation", json!({}))
+            .await?
+            .contains("问答模式")
+    );
     chat.main.ok("read_note", json!({})).await?;
     let denied = chat
         .main
@@ -3809,6 +3837,12 @@ async fn mcp_ask_mode_reads_but_does_not_write() -> TestResult {
 #[tokio::test]
 async fn mcp_plan_mode_waits_for_approval() -> TestResult {
     let chat = chat(ChatMode::Plan, Some(ID))?;
+    assert!(
+        chat.main
+            .blocked("start_investigation", json!({}))
+            .await?
+            .contains("计划还没确认")
+    );
     let base = chat.main.ok("page", json!({"pageId": "OP2"})).await?["version"].clone();
     let reason = chat
         .main
@@ -4453,6 +4487,92 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
         .await?;
     assert_eq!(updated["model"], "N-2");
     assert_eq!(chat.side.project(pid)?.model, "N-2");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要公开 cylinder_twice STEP 和固定版 SolidCraft CLI：SOP_PUBLIC_STEP 与 SOP_SOLIDCRAFT"]
+async fn mcp_investigation_keeps_material_proposal_when_route_arrives() -> TestResult {
+    let (dir, store) = seeded()?;
+    let (folder, solidcraft) = stage_public_step(dir.path())?;
+    sample::assert_solidcraft_pin(&solidcraft)?;
+    fs::write(folder.join("bom.xlsx"), bom_xlsx()?)?;
+    let state = AppState::new(store, None, Some(solidcraft))?;
+    let app = state.router();
+    let (pid, waiting) = open_and_import(&app, &folder).await?;
+    assert_eq!(waiting["import"]["missing"], json!(["route"]));
+    let chat = chat_in(dir, state, ChatMode::Dispatch, Some(&pid))?;
+    let main = &chat.main;
+    assert_eq!(send(&app, get("/api/imports")?).await?.json()?, json!([]));
+
+    let started = main.ok("start_investigation", json!({})).await?;
+    let job = started["jobId"].as_str().ok_or("没有调查作业号")?;
+    wait_for_import(&app, &pid, job).await?;
+    let project = main.ok("project", json!({})).await?;
+    assert_eq!(project["investigationReady"], true, "{project}");
+    assert_eq!(project["imported"], false);
+    assert_eq!(project["operations"]["items"], json!([]));
+    let files = main.ok("files", json!({})).await?;
+    assert_eq!(files["investigationReady"], true, "{files}");
+    assert_eq!(files["import"]["kind"], "waiting");
+    assert_eq!(files["import"]["missing"], json!(["route"]));
+
+    let bom = main.ok("bom", json!({})).await?;
+    let line = &bom["bom"]["items"][0];
+    assert_eq!(line["row"], 2);
+    assert_eq!(line["candidates"], json!([]));
+    let tree = main.ok("cad_tree", json!({"parent":"2"})).await?;
+    assert_eq!(tree["total"], 2);
+    let placements = main
+        .ok(
+            "cad_placements",
+            json!({"definitionId":tree["items"][0]["definitionId"]}),
+        )
+        .await?;
+    assert_eq!(placements["distinctPlacements"], 2);
+    assert_eq!(placements["stepSha256"], tree["stepSha256"]);
+    let occurrences = &placements["items"][1]["occurrences"];
+    assert_eq!(occurrences, &json!(["2/5"]));
+    let proposed = main
+        .ok(
+            "propose_material",
+            json!({
+                "bomRow":line["row"], "stepSha256":tree["stepSha256"],
+                "occurrences":occurrences, "reason":"横向圆柱，待核实安装位置"
+            }),
+        )
+        .await?;
+    assert_eq!(proposed["status"], "draft");
+    let proposal = &proposed["materialProposal"];
+    assert_eq!(&proposal["occurrences"], occurrences);
+    assert_eq!(
+        &main.ok("bom", json!({})).await?["bom"]["items"][0]["materialProposal"],
+        proposal
+    );
+    main.blocked("generate", json!({})).await?;
+    let pages = format!("/api/projects/{pid}/pages");
+    assert_eq!(send(&app, get(&pages)?).await?.json()?, json!([]));
+    assert!(chat.side.latest_revision(&pid)?.is_none());
+
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    let files = main.ok("files", json!({})).await?;
+    assert_eq!(files["import"]["kind"], "running", "{files}");
+    let job = files["import"]["jobId"].as_str().ok_or("没有导入作业号")?;
+    wait_for_import(&app, &pid, job).await?;
+    let files = main.ok("files", json!({})).await?;
+    assert_eq!(files["import"]["kind"], "imported", "{files}");
+    assert_eq!(files["investigationReady"], false);
+    let project = main.ok("project", json!({})).await?;
+    assert_eq!(project["imported"], true, "{project}");
+    assert_eq!(project["investigationReady"], false);
+    assert_eq!(project["operations"]["total"], 2);
+    let operations = &project["operations"]["items"];
+    for (index, code) in ["A01", "A02"].into_iter().enumerate() {
+        assert_eq!(operations[index]["code"], code);
+        assert!(operations[index]["pages"][0]["pageId"].is_string());
+    }
+    let bom = main.ok("bom", json!({})).await?;
+    assert_eq!(&bom["bom"]["items"][0]["materialProposal"], proposal);
     Ok(())
 }
 

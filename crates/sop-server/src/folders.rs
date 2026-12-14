@@ -401,10 +401,10 @@ async fn auto_import(
             model: project.model.clone(),
             revision: project.revision.clone(),
         },
-        route: Upload {
+        route: imports::ImportRoute::File(Upload {
             name: route.rel,
             path: route.path,
-        },
+        }),
         bom: Upload {
             name: bom.rel,
             path: bom.path,

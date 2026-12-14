@@ -760,9 +760,11 @@ impl Driver {
         let id = turn.id.clone();
         let stop_id = id.clone();
         let jobs = Arc::clone(&self.state.renders);
+        let imports = Arc::clone(&self.state.imports);
         if let Err(error) = with_store(&self.state, move |store| {
             store.request_turn_stop(&stop_id)?;
             crate::renders::cancel_for_turn(&jobs, &stop_id);
+            crate::imports::cancel_for_turn(&imports, &stop_id);
             Ok(())
         })
         .await
@@ -954,9 +956,11 @@ impl Driver {
         }
         let id = turn.id.clone();
         let jobs = Arc::clone(&self.state.renders);
+        let imports = Arc::clone(&self.state.imports);
         let finished = with_store(&self.state, move |s| {
             if outcome != TurnOutcome::Completed {
                 crate::renders::cancel_for_turn(&jobs, &id);
+                crate::imports::cancel_for_turn(&imports, &id);
             }
             s.finish_turn(&id, outcome)
         })

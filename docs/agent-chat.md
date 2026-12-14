@@ -86,6 +86,12 @@ Studio 给主、子 Agent 的是同一组内置编制技能，而不是终端插
 
 Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面，`cad_topology` 和 `cad_measure` 查面、边与尺寸。`cad_preview` 用于比较取景，不写工序页或修订；有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
 
+### 无路线调查
+
+项目文件夹仅缺工艺路线、BOM 与 STEP 各一份且用途明确时，主 Agent 可在派活或已批准的计划里调用 `start_investigation({})`。Studio 后台读取并归档这两份原件，不用成品 SOP 推断路线，不建立空工序或修订。`project` 和 `files` 的 `investigationReady: true` 表示可读 BOM、匹配发现与受控几何；正式导入仍在等待路线。调查可以形成物料关联草稿，不能把它当作分料。
+
+将工艺路线放入原项目文件夹后，`files` 仍按原有机制触发正式导入。仅当 BOM 和 STEP 与调查归档一致时才续接；完成后 `imported: true`，保留原有物料关联。更换原件要另建项目。
+
 ### 未匹配物料
 
 `cad_tree({groupByDefinition:true,unmatchedOnly:true})` 按原生组件定义汇总导入时没命中的路径。用 `definitionId` 展开明细，或交给 `cad_placements` 比较该定义全部实例的世界变换。后者最多核对 1024 个实例，先对整组核对再分页，重复组排在前面；同位不等于可以扣减用量。`bom` 的 `sequence` 与 `parentSequence` 可追溯工艺层级；候选的 `ancestorCandidate` 标出同一行同时命中的最近上级，帮助核对套件边界，不改变导入计数。
