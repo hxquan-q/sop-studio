@@ -122,21 +122,34 @@ pub fn import_project(
         operations,
         mut findings,
     } = read_route(route)?;
+    let mut draft = investigate_project(meta, bom, assembly_json, aliases)?;
+    draft.project.route = operations;
+    findings.append(&mut draft.findings);
+    draft.findings = findings;
+    Ok(draft)
+}
+
+/// 仅调查生产 BOM 与 STEP 实例的对应关系，不推断工艺路线。
+pub fn investigate_project(
+    meta: ProjectMeta,
+    bom: &Path,
+    assembly_json: &[u8],
+    aliases: &[Alias],
+) -> Result<ProductDraft, IngestError> {
     let BomBook {
         lines: bom,
         fields: bom_fields,
         sheets: bom_sheets,
     } = read_bom(bom)?;
     let occurrences = read_occurrences(assembly_json)?;
-    let (matches, match_findings) = match_bom(&bom, &occurrences, aliases);
-    findings.extend(match_findings);
+    let (matches, findings) = match_bom(&bom, &occurrences, aliases);
     Ok(ProductDraft {
         project: Project {
             id: meta.id,
             name: meta.name,
             model: meta.model,
             revision: meta.revision,
-            route: operations,
+            route: Vec::new(),
             book: Vec::new(),
             views: Vec::new(),
             datums: Vec::new(),

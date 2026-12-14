@@ -73,7 +73,7 @@ struct Recognition {
     zip: bool,
 }
 
-/// 路线、BOM、几何原件和可选成品 SOP 的相对路径与扫描时的文件版本。失败后不自动重试同一版本。
+/// 本次导入或调查所选原件的相对路径与扫描时的文件版本。失败后不自动重试同一版本。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Stamp(Vec<(String, FileVersion)>);
 
@@ -115,6 +115,13 @@ pub struct ImportPlan {
     pub step: bool,
     /// 文件夹里恰好一份成品 SOP 时是它，用来认版式。
     pub sop: Option<PlanFile>,
+    pub stamp: Stamp,
+}
+
+/// 缺少工艺路线时，显式调查只使用生产 BOM 和 STEP 原件。
+pub struct InvestigationPlan {
+    pub bom: PlanFile,
+    pub step: PlanFile,
     pub stamp: Stamp,
 }
 
@@ -161,6 +168,19 @@ struct Entry {
 struct ScannedFile {
     file: FolderFile,
     version: FileVersion,
+}
+
+impl ScannedFile {
+    fn plan_file(&self, root: &Path) -> PlanFile {
+        PlanFile {
+            rel: self.file.path.clone(),
+            path: root.join(&self.file.path),
+        }
+    }
+
+    fn stamp_entry(&self) -> (String, FileVersion) {
+        (self.file.path.clone(), self.version)
+    }
 }
 
 impl FolderCache {
@@ -231,8 +251,10 @@ impl FolderCache {
     }
 }
 
-/// 扫描项目文件夹。导入过的项目对比原件，没导入的判断资料齐没齐。
-pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<FolderScan> {
+fn scan_files(
+    snapshot: &FolderSnapshot,
+    cache: &FolderCache,
+) -> Result<(Vec<ScannedFile>, bool, bool)> {
     let root = &snapshot.folder;
     let missing = !root.is_dir();
     let (entries, truncated) = if missing {
@@ -283,18 +305,33 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
             version: entry.version,
         });
     }
-    let outcome = if snapshot.imported {
-        let mut changed = Vec::new();
-        for (rel, stored) in &snapshot.sources {
-            let state = source_state(cache, root, rel, stored)?;
-            if state != Some(SourceState::Current) {
-                changed.push(rel.clone());
-            }
-            if let Some(entry) = files.iter_mut().find(|entry| entry.file.path == *rel) {
-                entry.file.source = Some(state.unwrap_or(SourceState::Changed));
-            }
+    Ok((files, truncated, missing))
+}
+
+/// 扫描项目文件夹。导入过的项目对比原件，没导入的判断资料齐没齐。
+pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<FolderScan> {
+    let root = &snapshot.folder;
+    let (mut files, truncated, missing) = scan_files(snapshot, cache)?;
+    let mut changed = Vec::new();
+    for (rel, stored) in &snapshot.sources {
+        let state = source_state(cache, root, rel, stored)?;
+        if state != Some(SourceState::Current) {
+            changed.push(rel.clone());
         }
+        if let Some(entry) = files.iter_mut().find(|entry| entry.file.path == *rel) {
+            entry.file.source = Some(state.unwrap_or(SourceState::Changed));
+        }
+    }
+    let outcome = if snapshot.imported {
         ScanOutcome::Settled(FolderImport::Imported { changed })
+    } else if !changed.is_empty() {
+        ScanOutcome::Settled(FolderImport::Failed {
+            reason: format!(
+                "调查原件已更改或缺失：{}。请恢复原件或另建项目",
+                changed.join("、")
+            ),
+            diagnostic: None,
+        })
     } else {
         match plan(root, &files) {
             // 列出的部分各恰好一份，不说明没列出的部分里没有别的。
@@ -311,6 +348,59 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
         truncated,
         missing,
         outcome,
+    })
+}
+
+/// 仅在未导入且只缺工艺路线时，由调用方显式请求调查。
+pub fn investigation_plan(
+    snapshot: &FolderSnapshot,
+    cache: &FolderCache,
+) -> Result<InvestigationPlan> {
+    if snapshot.imported {
+        return Err(StoreError::Conflict("项目已正式导入资料".into()));
+    }
+    let (files, truncated, missing) = scan_files(snapshot, cache)?;
+    if missing {
+        return Err(StoreError::NotFound("项目文件夹".into()));
+    }
+    if truncated {
+        return Err(StoreError::Conflict("项目文件夹没有列全，不能调查".into()));
+    }
+    let (by_role, ambiguous) = group_files(&files);
+    if !ambiguous.is_empty() {
+        return Err(StoreError::Conflict(format!(
+            "请先指认文件用途：{}",
+            ambiguous.join("、")
+        )));
+    }
+    if by_role.contains_key(&FileRole::Route) {
+        return Err(StoreError::Conflict("已有工艺路线，请走正式导入".into()));
+    }
+    let Some([bom]) = by_role.get(&FileRole::Bom).map(Vec::as_slice) else {
+        return Err(StoreError::Conflict("调查需要且只能有一份生产 BOM".into()));
+    };
+    // 指认可以消除角色歧义，但不能把成品或修订当作原始 BOM。
+    let recognized = &bom.file.recognized;
+    if !recognized.contains(&FileRole::Bom)
+        || recognized.contains(&FileRole::FinishedSop)
+        || recognized.contains(&FileRole::Revision)
+    {
+        return Err(StoreError::Conflict("请提供独立的生产 BOM 原件".into()));
+    }
+    let Some([step]) = by_role.get(&FileRole::Step).map(Vec::as_slice) else {
+        return Err(StoreError::Conflict(
+            "调查需要且只能有一份 STEP 原件".into(),
+        ));
+    };
+    if by_role.contains_key(&FileRole::Assembly) || step.file.recognized != [FileRole::Step] {
+        return Err(StoreError::Conflict(
+            "调查只接受一份 STEP 原件，不接受实例清单".into(),
+        ));
+    }
+    Ok(InvestigationPlan {
+        bom: bom.plan_file(&snapshot.folder),
+        step: step.plan_file(&snapshot.folder),
+        stamp: Stamp(vec![bom.stamp_entry(), step.stamp_entry()]),
     })
 }
 
@@ -517,9 +607,8 @@ fn source_state(
     }))
 }
 
-/// 按「指认优先、否则识别」数每种用处的文件。路线、BOM 各恰好一份，STEP 和实例清单合起来
-/// 恰好一份，且没有认不准的文件时就绪。
-fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
+/// 按「指认优先、否则识别」分组，同时列出认不准的文件。
+fn group_files(files: &[ScannedFile]) -> (BTreeMap<FileRole, Vec<&ScannedFile>>, Vec<String>) {
     let mut ambiguous = Vec::new();
     let mut by_role: BTreeMap<FileRole, Vec<&ScannedFile>> = BTreeMap::new();
     for entry in files {
@@ -535,6 +624,12 @@ fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
         };
         by_role.entry(role).or_default().push(entry);
     }
+    (by_role, ambiguous)
+}
+
+/// 路线、BOM 各恰好一份，STEP 和实例清单合起来恰好一份，且没有认不准的文件时就绪。
+fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
+    let (by_role, ambiguous) = group_files(files);
     let of = |role: FileRole| by_role.get(&role).map_or(&[][..], Vec::as_slice);
     let mut missing = Vec::new();
     let mut duplicated = Vec::new();
@@ -569,21 +664,17 @@ fn plan(root: &Path, files: &[ScannedFile]) -> ScanOutcome {
         (Some(route), Some(bom), Some(geometry))
             if missing.is_empty() && duplicated.is_empty() && ambiguous.is_empty() =>
         {
-            let file = |entry: &ScannedFile| PlanFile {
-                rel: entry.file.path.clone(),
-                path: root.join(&entry.file.path),
-            };
             ScanOutcome::Ready(ImportPlan {
-                route: file(route),
-                bom: file(bom),
-                geometry: file(geometry),
+                route: route.plan_file(root),
+                bom: bom.plan_file(root),
+                geometry: geometry.plan_file(root),
                 step: !steps.is_empty(),
-                sop: sop.map(file),
+                sop: sop.map(|entry| entry.plan_file(root)),
                 stamp: Stamp(
                     [*route, *bom, *geometry]
                         .into_iter()
                         .chain(sop)
-                        .map(|entry| (entry.file.path.clone(), entry.version))
+                        .map(ScannedFile::stamp_entry)
                         .collect(),
                 ),
             })

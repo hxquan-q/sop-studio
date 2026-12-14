@@ -1008,7 +1008,9 @@ impl Store {
                 .iter()
                 .filter(|p| in_scope(Some(&p.operation_id)))
                 .collect();
-            problems.extend(self.unillustrated_pages(id, &scoped, &ingest)?);
+            if !scoped.is_empty() {
+                problems.extend(self.unillustrated_pages(id, &scoped, &ingest)?);
+            }
         }
         Ok(CheckReport { problems, revision })
     }

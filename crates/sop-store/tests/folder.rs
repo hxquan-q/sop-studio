@@ -16,7 +16,7 @@ use sop_model::{
 };
 use sop_store::{
     FolderCache, FolderScan, ImportPlan, RecipeMaterial, RecipeUpdate, ScanOutcome, SourceFile,
-    Store, StoreError, require_listed, scan_folder,
+    Store, StoreError, investigation_plan, require_listed, scan_folder,
 };
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -375,6 +375,111 @@ fn only_the_selected_finished_sop_changes_the_import_stamp() -> TestResult {
 }
 
 #[test]
+fn investigation_only_stamps_bom_and_step_and_does_not_enable_import() -> TestResult {
+    let dir = TempDir::new()?;
+    let folder = stocked(dir.path())?;
+    fs::remove_file(folder.join("路线.csv"))?;
+    fs::remove_file(folder.join("实例.json"))?;
+    fs::write(folder.join("整机.dat"), "ISO-10303-21;\nHEADER;\nENDSEC;\n")?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let snapshot = store.folder_snapshot(&id)?;
+    let plan = investigation_plan(&snapshot, &cache)?;
+    assert_eq!(plan.bom.rel, "资料/清单.xlsx");
+    assert_eq!(plan.step.rel, "整机.dat");
+    for file in [&plan.bom, &plan.step] {
+        assert_eq!(file.path, folder.join(&file.rel));
+        let source = fs::File::open(&file.path)?;
+        assert!(plan.stamp.matches_file(&file.rel, &source)?);
+    }
+    let reference = "参考.xlsx";
+    fs::write(folder.join(reference), "所选参考")?;
+    store.assign_file_role(&id, &ENGINEER, reference, Some(FileRole::FinishedSop))?;
+    let mut snapshot = store.folder_snapshot(&id)?;
+    assert!(investigation_plan(&snapshot, &cache)?.stamp == plan.stamp);
+    assert_eq!(
+        waiting(&scan_folder(&snapshot, &cache)?),
+        Some((&[FileRole::Route][..], &[][..], &[][..]))
+    );
+    snapshot.imported = true;
+    assert!(investigation_plan(&snapshot, &cache).is_err());
+    snapshot.imported = false;
+    fs::write(folder.join("路线.csv"), ROUTE)?;
+    assert!(investigation_plan(&snapshot, &cache).is_err());
+    let ordinary = ready(scan_folder(&snapshot, &cache)?)?;
+    assert!(ordinary.step);
+    assert_eq!(ordinary.sop.ok_or("正式导入缺少成品 SOP")?.rel, reference);
+    Ok(())
+}
+
+#[test]
+fn investigation_requires_unique_originals_and_a_complete_listing() -> TestResult {
+    let dir = TempDir::new()?;
+    let folder = stocked(dir.path())?;
+    fs::remove_file(folder.join("路线.csv"))?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let snapshot = store.folder_snapshot(&id)?;
+    let plan = || investigation_plan(&snapshot, &cache);
+    assert!(plan().is_err(), "只有实例清单");
+    store.assign_file_role(&id, &ENGINEER, "实例.json", Some(FileRole::Step))?;
+    assert!(investigation_plan(&store.folder_snapshot(&id)?, &cache).is_err());
+    fs::write(folder.join("整机.step"), "ISO-10303-21;")?;
+    assert!(plan().is_err(), "STEP 与实例清单并存");
+    fs::remove_file(folder.join("实例.json"))?;
+    plan()?;
+    for name in ["资料/清单.xlsx", "整机.step"] {
+        let source = folder.join(name);
+        let duplicate = folder.join("副本");
+        fs::copy(&source, &duplicate)?;
+        assert!(plan().is_err(), "重复 {name}");
+        fs::remove_file(&duplicate)?;
+        let hidden = folder.join(".临时移走");
+        fs::rename(&source, &hidden)?;
+        assert!(plan().is_err(), "缺少 {name}");
+        fs::rename(&hidden, &source)?;
+    }
+    plan()?;
+    fs::create_dir_all(folder.join("一/二/三/四"))?;
+    assert!(plan().is_err(), "目录截断");
+    Ok(())
+}
+
+#[test]
+fn investigation_only_resolves_ambiguous_files_with_a_current_assignment() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut store = Store::open(dir.path().join("data"))?;
+    let folder = dir.path().join("资料夹");
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let name = "两用.xlsx";
+    let mut sheets = vec![("路线", route_sheet()), ("生产物料清单", bom_sheet())];
+    fs::write(folder.join(name), workbook(&sheets)?)?;
+    fs::write(folder.join("整机.step"), "ISO-10303-21;")?;
+    assert!(investigation_plan(&store.folder_snapshot(&id)?, &cache).is_err());
+    store.assign_file_role(&id, &ENGINEER, name, Some(FileRole::Bom))?;
+    let snapshot = store.folder_snapshot(&id)?;
+    let plan = investigation_plan(&snapshot, &cache)?;
+    assert_eq!(plan.bom.rel, name);
+    let mut revision = snapshot.clone();
+    let digest = snapshot.role_fingerprints[name].clone();
+    revision.revisions.push(digest);
+    assert!(investigation_plan(&revision, &cache).is_err());
+    let extra = folder.join("未指认.xlsx");
+    fs::copy(&plan.bom.path, &extra)?;
+    assert!(investigation_plan(&snapshot, &cache).is_err());
+    fs::remove_file(extra)?;
+    sheets.push(("调试物料单", debug_sheet()));
+    fs::write(&plan.bom.path, workbook(&sheets)?)?;
+    let updated = fs::File::open(&plan.bom.path)?;
+    assert!(!plan.stamp.matches_file(name, &updated)?);
+    assert!(investigation_plan(&snapshot, &cache).is_err());
+    Ok(())
+}
+
+#[test]
 fn files_are_recognized_by_content() -> TestResult {
     let dir = TempDir::new()?;
     let mut store = Store::open(dir.path().join("data"))?;
@@ -583,6 +688,183 @@ fn a_truncated_listing_does_not_import() -> TestResult {
     let scanned = scan(&store, &cache, &id)?;
     assert!(!scanned.truncated);
     ready(scanned)?;
+    Ok(())
+}
+
+#[test]
+fn investigation_keeps_its_originals_until_the_same_sources_gain_a_route() -> TestResult {
+    use sop_model::ImportWorkbookEvidence;
+    use sop_store::{WorkbookImportEvidence, sha256_hex};
+
+    let dir = TempDir::new()?;
+    let root = dir.path().join("data");
+    let mut store = Store::open(&root)?;
+    let folder = stocked(dir.path())?;
+    let project = store.open_folder(path_str(&folder)?)?;
+    let id = &project.id;
+    let cache = FolderCache::default();
+    let plan = ready(scan(&store, &cache, id)?)?;
+    let full = draft(&store, id, &plan)?;
+    let mut investigation = full.clone();
+    investigation.project.route.clear();
+    fs::remove_file(&plan.route.path)?;
+    fs::remove_file(&plan.geometry.path)?;
+    let step_path = folder.join("装配.step");
+    let step_bytes = b"ISO-10303-21;\nEND-ISO-10303-21;";
+    fs::write(&step_path, step_bytes)?;
+    let bom = SourceFile {
+        name: &plan.bom.rel,
+        path: &plan.bom.path,
+    };
+    let step = SourceFile {
+        name: "装配.step",
+        path: &step_path,
+    };
+    let evidence = ImportWorkbookEvidence {
+        path: bom.name.into(),
+        sha256: sha256_hex(&fs::read(bom.path)?),
+        declarations: Default::default(),
+    };
+    let save = |store: &mut Store| {
+        store.save_investigation(id, investigation.clone(), &[bom, step], evidence.clone())
+    };
+    assert!(!store.investigation_ready(id)?);
+    assert_eq!(save(&mut store)?, project);
+    drop(store);
+    let mut store = Store::open(&root)?;
+    assert!(store.investigation_ready(id)?);
+    assert!(matches!(save(&mut store), Err(StoreError::Conflict(_))));
+    assert!(matches!(store.library(), Err(StoreError::NotFound(_))));
+    let snapshot = store.folder_snapshot(id)?;
+    assert!(!snapshot.imported);
+    assert_eq!(snapshot.project, project);
+    assert!(store.pages(id)?.is_empty() && store.revisions(id)?.is_empty());
+    let record = store.ingest_record(id)?;
+    assert_eq!(record.bom, full.bom);
+    assert_eq!(record.matches, full.matches);
+    store.check_problems(id, None)?;
+    fs::write(step.path, b"changed")?;
+    let changed = scan(&store, &cache, id)?;
+    assert!(matches!(
+        changed.outcome,
+        ScanOutcome::Settled(FolderImport::Failed { .. })
+    ));
+    assert!(
+        changed
+            .files
+            .iter()
+            .any(|f| f.path == step.name && f.source == Some(SourceState::Changed))
+    );
+    fs::write(step.path, step_bytes)?;
+    assert_eq!(snapshot.sources.len(), 2);
+    let (archived_step, stored) = store.step_source(id)?;
+    assert_eq!(stored, record.sources[1]);
+    let archived_bom = store.project_file(id, "sources/资料/清单.xlsx")?;
+
+    fs::write(&plan.route.path, ROUTE)?;
+    ready(scan(&store, &cache, id)?)?;
+    let route = SourceFile {
+        name: &plan.route.rel,
+        path: &plan.route.path,
+    };
+    let import = |store: &mut Store, sources: &[SourceFile<'_>], index| {
+        store.import_into_with_workbook_evidence(
+            id,
+            full.clone(),
+            sources,
+            index,
+            None,
+            WorkbookImportEvidence {
+                bom_source: Some(evidence.clone()),
+                reference_assessment: None,
+            },
+        )
+    };
+    let sources = [route, bom, step];
+    let renamed = SourceFile {
+        name: "另一份.step",
+        ..step
+    };
+    assert!(import(&mut store, &[route, bom, renamed], Some(2)).is_err());
+    assert!(import(&mut store, &sources, None).is_err());
+    assert!(import(&mut store, &sources, Some(0)).is_err());
+    for file in [step, bom] {
+        let original = fs::read(file.path)?;
+        fs::write(file.path, b"changed")?;
+        assert!(matches!(
+            import(&mut store, &sources, Some(2)),
+            Err(StoreError::Conflict(_))
+        ));
+        fs::write(file.path, original)?;
+    }
+    let missing = SourceFile {
+        name: "缺失.xlsx",
+        path: &plan.geometry.path,
+    };
+    assert!(import(&mut store, &[route, bom, step, missing], Some(2)).is_err());
+    assert!(!store.project_file(id, "sources/路线.csv")?.exists());
+    assert_eq!(store.ingest_record(id)?, record);
+    assert_eq!(fs::read(&archived_bom)?, fs::read(bom.path)?);
+    assert_eq!(fs::read(&archived_step)?, step_bytes);
+    assert!(store.investigation_ready(id)?);
+
+    import(&mut store, &sources, Some(2))?;
+    drop(store);
+    let mut store = Store::open(&root)?;
+    assert!(!store.investigation_ready(id)?);
+    assert!(store.folder_snapshot(id)?.imported);
+    assert_eq!(store.pages(id)?.len(), 2);
+    assert_eq!(store.ingest_record(id)?.sources[1..], record.sources);
+    // 重现归档记录已落盘、数据库事务尚未提交就重启的状态。
+    store.put_project(&project, &[])?;
+    drop(store);
+    let mut store = Store::open(&root)?;
+    assert!(store.investigation_ready(id)?);
+    assert_eq!(store.ingest_record(id)?, record);
+    import(&mut store, &sources, Some(2))?;
+    assert_eq!(store.pages(id)?.len(), 2);
+    assert_eq!(store.step_source(id)?, (archived_step, stored));
+    assert!(matches!(save(&mut store), Err(StoreError::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn interrupted_folder_import_reuses_only_identical_files_until_pages_commit() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("data");
+    let folder = stocked(dir.path())?;
+    let mut store = Store::open(&root)?;
+    let empty = store.open_folder(path_str(&folder)?)?;
+    let id = &empty.id;
+    let cache = FolderCache::default();
+    let plan = ready(scan(&store, &cache, id)?)?;
+    let original = draft(&store, id, &plan)?;
+    let sources = [&plan.route, &plan.bom, &plan.geometry].map(|file| SourceFile {
+        name: &file.rel,
+        path: &file.path,
+    });
+    let import = |s: &mut Store| s.import_into(id, original.clone(), &sources, None, None);
+    // 调查第一次归档只写完 BOM，重启后直接提供路线进行正式导入。
+    let saved = store.project_file(id, &format!("sources/{}", plan.bom.rel))?;
+    fs::create_dir_all(saved.parent().ok_or("原件目录")?)?;
+    fs::write(&saved, b"other")?;
+    assert!(import(&mut store).is_err());
+    assert_eq!(fs::read(&saved)?, b"other");
+    fs::copy(&plan.bom.path, &saved)?;
+    import(&mut store)?;
+    // 保留全部归档文件、恢复事务前的空项目状态，模拟正式导入中断。
+    store.put_project(&empty, &[])?;
+    drop(store);
+    let mut store = Store::open(&root)?;
+    assert!(!store.folder_snapshot(id)?.imported);
+    assert!(matches!(
+        store.ingest_record(id),
+        Err(StoreError::NotFound(_))
+    ));
+    ready(scan(&store, &cache, id)?)?;
+    import(&mut store)?;
+    assert_eq!(store.pages(id)?.len(), 2);
+    assert!(store.folder_snapshot(id)?.imported);
     Ok(())
 }
 

@@ -33,8 +33,8 @@ pub use import::{ImportReport, ProjectImport};
 pub use notes::ProjectNote;
 pub use review::{CheckReport, finding_operation, gates};
 pub use scan::{
-    FolderCache, FolderScan, ImportPlan, PlanFile, ScanOutcome, Stamp, finished_sop_layout,
-    listed_file_sha256, require_listed, scan_folder,
+    FolderCache, FolderScan, ImportPlan, InvestigationPlan, PlanFile, ScanOutcome, Stamp,
+    finished_sop_layout, investigation_plan, listed_file_sha256, require_listed, scan_folder,
 };
 pub use store::{Store, sha256_hex};
 pub use views::{RenderDraft, RenderedPanel};

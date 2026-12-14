@@ -16,13 +16,16 @@ use sop_model::{
     BookSheet, DocumentInfo, Finding, ImportWorkbookEvidence, Layout, Operation, Page, PageHeader,
     Project, ReferenceAssessment, ReferenceImportDecision, SheetKind, Signoff, StoredFile,
 };
+use tempfile::NamedTempFile;
 use ts_rs::TS;
 
 use crate::error::{Result, StoreError, io_at};
+use crate::folder::digest;
 use crate::layout_draft::{TEMPLATE_SHEET, template_rel};
 use crate::store::{Store, from_json, hex, safe_rel, save_library, to_json};
 
 const RECORD: &str = "ingest.json";
+const INVESTIGATION: &str = "investigation.json";
 
 /// 一份要归档的原件：存到项目 `sources/` 下的相对路径（以 `/` 分隔），以及它现在所在的位置。
 /// 导入文件夹项目时，相对路径就是原件在项目文件夹里的位置。
@@ -182,6 +185,63 @@ impl Store {
         self.write_ingest(project, ingested, sources, step_index, layout, evidence)
     }
 
+    /// 当前只有调查归档，仍可补路线正式导入。
+    pub fn investigation_ready(&self, id: &str) -> Result<bool> {
+        Ok(!self.ingest_superseded(id)?
+            && self.has_investigation(id)?
+            && self.project(id)?.route.is_empty())
+    }
+
+    fn has_investigation(&self, id: &str) -> Result<bool> {
+        let path = self.project_file(id, INVESTIGATION)?;
+        path.try_exists().map_err(io_at(&path))
+    }
+
+    /// 空文件夹项目只归档 BOM、STEP 和匹配结果，不写项目、页面或公司库。
+    pub fn save_investigation(
+        &mut self,
+        id: &str,
+        draft: ProductDraft,
+        sources: &[SourceFile<'_>],
+        bom_source: ImportWorkbookEvidence,
+    ) -> Result<Project> {
+        let names: Vec<&str> = sources.iter().map(|s| s.name).collect();
+        let project = self.import_target(id, &names)?;
+        if self.has_investigation(id)? {
+            return Err(StoreError::Conflict(format!("项目 {id} 已归档调查资料")));
+        }
+        if project.folder.is_none()
+            || !project.book.is_empty()
+            || !self.pages(id)?.is_empty()
+            || self.latest_revision(id)?.is_some()
+        {
+            return Err(StoreError::Conflict(
+                "只能在空文件夹项目中归档调查资料".into(),
+            ));
+        }
+        if !draft.project.route.is_empty()
+            || sources.len() != 2
+            || sources[0].name != bom_source.path
+        {
+            return Err(StoreError::Invalid("调查只接受 BOM 和 STEP 原件".into()));
+        }
+        let (_, ingested) = split(draft);
+        let archived = ArchivedIngest::new(
+            &project,
+            ingested,
+            sources,
+            ArchivedGeometry::Step { index: 1 },
+            WorkbookImportEvidence {
+                bom_source: Some(bom_source),
+                reference_assessment: None,
+            },
+        );
+        archived.write(&self.project_dir(id)?, INVESTIGATION, sources, &[], || {
+            Ok(())
+        })?;
+        Ok(project)
+    }
+
     /// 导入进已有项目前的检查：项目在、还没导入过，原件路径合法且不重复。只读，不落盘。
     pub fn check_import(&self, id: &str, source_names: &[&str]) -> Result<()> {
         self.import_target(id, source_names).map(drop)
@@ -189,16 +249,26 @@ impl Store {
 
     fn import_target(&self, id: &str, source_names: &[&str]) -> Result<Project> {
         let project = self.project(id)?;
-        if self.imported(&project)? {
+        if self.imported(&project)? || self.ingest_superseded(id)? {
             return Err(StoreError::Conflict(format!("项目 {id} 已导入过资料")));
         }
         check_names(source_names)?;
         Ok(project)
     }
 
-    /// 项目有了路线或导入记录就算导入过。
+    /// 文件夹正式导入以项目事务中的路线为提交点；历史记录没有文件夹来源。
     pub(crate) fn imported(&self, project: &Project) -> Result<bool> {
-        Ok(!project.route.is_empty() || self.project_file(&project.id, RECORD)?.exists())
+        if !project.route.is_empty() {
+            return Ok(true);
+        }
+        if self.has_investigation(&project.id)? {
+            return Ok(false);
+        }
+        match self.archived_ingest(&project.id) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// 归档原件、写导入记录、为每道工序建空白页，整体写入项目。项目目录是本次新建的时，
@@ -217,9 +287,14 @@ impl Store {
             Some(_) => return Err(StoreError::Invalid("STEP 原件不在归档列表中".into())),
             None => ArchivedGeometry::NoStep,
         };
-        if let Some(template) = builtin {
-            self.add_builtin_layout(&layout, &template)?;
-        }
+        let reused = if self.has_investigation(&project.id)? {
+            if project.route.is_empty() {
+                return Err(StoreError::Invalid("正式导入缺少工艺路线".into()));
+            }
+            self.investigation_sources(&project.id, sources, step_index, &evidence)?
+        } else {
+            Vec::new()
+        };
         let dir = self.project_dir(&project.id)?;
         let pages: Vec<Page> = project
             .route
@@ -235,63 +310,58 @@ impl Store {
                 hidden: false,
             })
             .collect();
-        let folder = project
-            .folder
-            .is_some()
-            .then(|| sources.iter().map(|s| s.name.to_owned()).collect());
-
-        let fresh = !dir.exists();
-        let mut written: Vec<PathBuf> = Vec::new();
-        let result = (|| {
-            let mut archived = Vec::with_capacity(sources.len());
-            for source in sources {
-                let (stored, path) = archive(&dir, source)?;
-                written.push(path);
-                archived.push(stored);
+        let archived = ArchivedIngest::new(&project, ingested, sources, geometry, evidence);
+        archived.write(&dir, RECORD, sources, &reused, || {
+            if let Some(template) = builtin {
+                self.add_builtin_layout(&layout, &template)?;
             }
-            if let Some(bom) = &evidence.bom_source
-                && !sources
-                    .iter()
-                    .zip(&archived)
-                    .any(|(input, stored)| input.name == bom.path && stored.sha256 == bom.sha256)
-            {
-                return Err(StoreError::Integrity(
-                    "BOM 来源核对与归档原件的摘要不一致".into(),
-                ));
-            }
-            let record = IngestRecord {
-                sources: archived,
-                bom: ingested.bom,
-                bom_fields: ingested.bom_fields,
-                bom_sheets: ingested.bom_sheets,
-                matches: ingested.matches,
-                allocations: ingested.allocations,
-                findings: ingested.findings,
-                bom_source: evidence.bom_source,
-                reference_assessment: evidence.reference_assessment,
-            };
-            let path = dir.join(RECORD);
-            fs::create_dir_all(&dir).map_err(io_at(&dir))?;
-            let archived = ArchivedIngest {
-                record,
-                geometry: Some(geometry),
-                folder,
-            };
-            written.push(path.clone());
-            fs::write(&path, to_json(&archived)?).map_err(io_at(&path))?;
             self.put_project(&project, &pages)
-        })();
-        if let Err(e) = result {
-            if fresh {
-                let _ = fs::remove_dir_all(&dir);
-            } else {
-                for path in written {
-                    let _ = fs::remove_file(path);
-                }
-            }
-            return Err(e);
-        }
+        })?;
         Ok(project)
+    }
+
+    /// 调查时固定先 BOM 后 STEP；补路线时按角色核对，不能用同名参考文件顶替。
+    fn investigation_sources(
+        &self,
+        id: &str,
+        sources: &[SourceFile<'_>],
+        step_index: Option<usize>,
+        evidence: &WorkbookImportEvidence,
+    ) -> Result<Vec<StoredFile>> {
+        let prior = self.archived_ingest(id)?;
+        let mismatch = || StoreError::Conflict("正式导入必须沿用调查时的 BOM 和 STEP 原件".into());
+        let [bom, step] = prior.record.sources.as_slice() else {
+            return Err(StoreError::Integrity("调查原件记录不完整".into()));
+        };
+        let workbook = evidence.bom_source.as_ref().ok_or_else(mismatch)?;
+        let bom_input = sources
+            .iter()
+            .find(|s| s.name == workbook.path)
+            .ok_or_else(mismatch)?;
+        let step_input = step_index
+            .and_then(|i| sources.get(i))
+            .ok_or_else(mismatch)?;
+        if !matches!(prior.geometry, Some(ArchivedGeometry::Step { index: 1 }))
+            || !prior.record.bom_source.is_some_and(|original| {
+                original.path == workbook.path && original.sha256 == workbook.sha256
+            })
+        {
+            return Err(mismatch());
+        }
+        for (input, stored) in [(bom_input, bom), (step_input, step)] {
+            if stored.path != format!("sources/{}", input.name)
+                || digest(input.path)? != stored.sha256
+            {
+                return Err(mismatch());
+            }
+            if digest(&self.project_file(id, &stored.path)?)? != stored.sha256 {
+                return Err(StoreError::Integrity(format!(
+                    "调查原件「{}」的归档摘要不一致",
+                    input.name
+                )));
+            }
+        }
+        Ok(prior.record.sources)
     }
 
     /// 新建前的检查：编号未被占用、原件文件名合法且不重复、版式定得下来。只读，不落盘。
@@ -393,23 +463,37 @@ impl Store {
         }
     }
 
-    fn archived_ingest(&self, id: &str) -> Result<ArchivedIngest> {
-        let superseded: Option<bool> = self
-            .db
+    fn ingest_superseded(&self, id: &str) -> Result<bool> {
+        self.db
             .query_row(
                 "SELECT ingest_superseded FROM projects WHERE id = ?1",
                 [id],
                 |row| row.get(0),
             )
-            .optional()?;
-        match superseded {
-            None => return Err(StoreError::NotFound(format!("项目 {id}"))),
-            Some(true) => return Err(StoreError::NotFound(format!("项目 {id} 的当前导入记录"))),
-            Some(false) => {}
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("项目 {id}")))
+    }
+
+    fn archived_ingest(&self, id: &str) -> Result<ArchivedIngest> {
+        if self.ingest_superseded(id)? {
+            return Err(StoreError::NotFound(format!("项目 {id} 的当前导入记录")));
         }
-        let path = self.project_file(id, RECORD)?;
+        let name = if self.has_investigation(id)? && self.project(id)?.route.is_empty() {
+            INVESTIGATION
+        } else {
+            RECORD
+        };
+        let path = self.project_file(id, name)?;
         match fs::read_to_string(&path) {
-            Ok(text) => from_json(&text),
+            Ok(text) => {
+                let archive: ArchivedIngest = from_json(&text)?;
+                // 归档先于 SQLite 事务完成，中断后仍按未导入处理，不能提前开放正式资料。
+                if name == RECORD && archive.folder.is_some() && self.project(id)?.route.is_empty()
+                {
+                    return Err(StoreError::NotFound(format!("项目 {id} 的正式导入未完成")));
+                }
+                Ok(archive)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::NotFound(format!("项目 {id} 的导入记录")))
             }
@@ -448,6 +532,102 @@ impl Store {
                 Err(missing())
             }
         }
+    }
+}
+
+impl ArchivedIngest {
+    fn new(
+        project: &Project,
+        ingested: Ingested,
+        sources: &[SourceFile<'_>],
+        geometry: ArchivedGeometry,
+        evidence: WorkbookImportEvidence,
+    ) -> Self {
+        Self {
+            record: IngestRecord {
+                sources: Vec::with_capacity(sources.len()),
+                bom: ingested.bom,
+                bom_fields: ingested.bom_fields,
+                bom_sheets: ingested.bom_sheets,
+                matches: ingested.matches,
+                allocations: ingested.allocations,
+                findings: ingested.findings,
+                bom_source: evidence.bom_source,
+                reference_assessment: evidence.reference_assessment,
+            },
+            geometry: Some(geometry),
+            folder: project
+                .folder
+                .is_some()
+                .then(|| sources.iter().map(|s| s.name.to_owned()).collect()),
+        }
+    }
+
+    /// 续接调查时只写新增原件，回滚也只删除本次创建的文件。
+    fn write(
+        mut self,
+        dir: &Path,
+        name: &str,
+        sources: &[SourceFile<'_>],
+        reused: &[StoredFile],
+        finish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let fresh = !dir.exists();
+        let mut written = Vec::new();
+        let result = (|| {
+            for source in sources {
+                if let Some(stored) = reused
+                    .iter()
+                    .find(|s| s.path.strip_prefix("sources/") == Some(source.name))
+                {
+                    self.record.sources.push(stored.clone());
+                } else {
+                    let (stored, path) = archive(dir, source, self.folder.is_some())?;
+                    written.extend(path);
+                    self.record.sources.push(stored);
+                }
+            }
+            if let Some(bom) = &self.record.bom_source
+                && !sources
+                    .iter()
+                    .zip(&self.record.sources)
+                    .any(|(input, stored)| input.name == bom.path && stored.sha256 == bom.sha256)
+            {
+                return Err(StoreError::Integrity(
+                    "BOM 来源核对与归档原件的摘要不一致".into(),
+                ));
+            }
+            let path = dir.join(name);
+            fs::create_dir_all(dir).map_err(io_at(dir))?;
+            let bytes = to_json(&self)?;
+            // 文件夹导入可能在写完记录后、提交项目事务前中断。仅复用完全相同的记录。
+            if name == RECORD && self.folder.is_some() && path.try_exists().map_err(io_at(&path))? {
+                if !fs::symlink_metadata(&path).map_err(io_at(&path))?.is_file()
+                    || fs::read(&path).map_err(io_at(&path))? != bytes.as_bytes()
+                {
+                    return Err(StoreError::Conflict(
+                        "上次导入未完成，请恢复当时的原件后重试".into(),
+                    ));
+                }
+            } else {
+                let mut tmp = NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+                tmp.write_all(bytes.as_bytes()).map_err(io_at(&path))?;
+                tmp.persist_noclobber(&path)
+                    .map_err(|e| io_at(&path)(e.error))?;
+                written.push(path);
+            }
+            finish()
+        })();
+        if result.is_err() {
+            if fresh {
+                let _ = fs::remove_dir_all(dir);
+            } else {
+                for path in written {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        result
     }
 }
 
@@ -546,15 +726,17 @@ fn source_name(name: &str) -> Result<()> {
     }
 }
 
-/// 边复制边算摘要，写完再改名，中途失败不留半个文件。返回归档记录和写到的位置。
-fn archive(dir: &Path, source: &SourceFile<'_>) -> Result<(StoredFile, PathBuf)> {
+/// 返回归档记录和本次创建的路径。重试时复用的文件不参与回滚。
+fn archive(
+    dir: &Path,
+    source: &SourceFile<'_>,
+    recover: bool,
+) -> Result<(StoredFile, Option<PathBuf>)> {
     let target = dir.join("sources").join(source_path(source.name)?);
     let parent = target.parent().unwrap_or(dir);
     fs::create_dir_all(parent).map_err(io_at(parent))?;
-    let file_name = source.name.rsplit('/').next().unwrap_or(source.name);
-    let tmp = parent.join(format!(".{file_name}.tmp"));
     let mut input = File::open(source.path).map_err(io_at(source.path))?;
-    let mut output = File::create(&tmp).map_err(io_at(&tmp))?;
+    let mut output = NamedTempFile::new_in(parent).map_err(io_at(parent))?;
     let mut hasher = Sha256::new();
     let mut size: u64 = 0;
     let mut buf = vec![0u8; 1 << 20];
@@ -564,21 +746,37 @@ fn archive(dir: &Path, source: &SourceFile<'_>) -> Result<(StoredFile, PathBuf)>
             break;
         }
         hasher.update(&buf[..n]);
-        output.write_all(&buf[..n]).map_err(io_at(&tmp))?;
+        output.write_all(&buf[..n]).map_err(io_at(&target))?;
         size += n as u64;
     }
-    output.sync_all().map_err(io_at(&tmp))?;
-    drop(output);
+    output.as_file().sync_all().map_err(io_at(&target))?;
     let size = u32::try_from(size)
         .map_err(|_| StoreError::Invalid(format!("原件 {} 超过 4 GB", source.name)))?;
-    fs::rename(&tmp, &target).map_err(io_at(&target))?;
+    let sha256 = hex(&hasher.finalize());
+    let created = match output.persist_noclobber(&target) {
+        Ok(_) => Some(target),
+        Err(e) if recover && e.error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&target)
+                .map_err(io_at(&target))?
+                .is_file()
+                || digest(&target)? != sha256
+            {
+                return Err(StoreError::Conflict(format!(
+                    "已有不同的归档原件：{}",
+                    source.name
+                )));
+            }
+            None
+        }
+        Err(e) => return Err(io_at(&target)(e.error)),
+    };
     Ok((
         StoredFile {
             path: format!("sources/{}", source.name),
-            sha256: hex(&hasher.finalize()),
+            sha256,
             size,
         },
-        target,
+        created,
     ))
 }
 

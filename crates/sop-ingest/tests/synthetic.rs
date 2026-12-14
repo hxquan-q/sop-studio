@@ -4,8 +4,8 @@ use std::{error::Error, fs, io::Write, path::Path};
 
 use serde_json::json;
 use sop_ingest::{
-    Alias, MatchBasis, Occurrence, ProjectMeta, import_project, match_bom, read_bom,
-    read_defined_occurrences, read_occurrences, read_route, read_workbook_declarations,
+    Alias, MatchBasis, Occurrence, ProjectMeta, import_project, investigate_project, match_bom,
+    read_bom, read_defined_occurrences, read_occurrences, read_route, read_workbook_declarations,
     reference_directory,
 };
 use sop_model::{
@@ -501,6 +501,61 @@ fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() ->
             .collect();
         assert_eq!(ranks, [revision_a, bare], "{label}");
     }
+    Ok(())
+}
+
+#[test]
+fn investigation_keeps_bom_and_matching_without_inventing_a_route() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bom = dir.path().join("bom.xlsx");
+    let route = dir.path().join("route.csv");
+    let cells = |n, values: [&str; 5]| {
+        let cells = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .zip(values)
+            .map(|(col, value)| text(&format!("{col}{n}"), value))
+            .collect::<Vec<_>>();
+        row(n, &cells)
+    };
+    let sheet = |part: &str| {
+        [
+            row(1, &[text("A1", "版本：R1")]),
+            cells(2, ["序号", "料号", "物料描述", "数量", "单位"]),
+            cells(3, ["1", part, "连接体", "2", "PC"]),
+        ]
+        .concat()
+    };
+    let main = sheet("MAIN");
+    let aux = sheet("AUX");
+    workbook_sheets(&bom, &[("生产物料清单", &main), ("调试物料单", &aux)])?;
+    let meta = ProjectMeta {
+        id: "P".into(),
+        name: "试验项目".into(),
+        model: String::new(),
+        revision: "1".into(),
+    };
+    let bytes = serde_json::to_vec(&assembly())?;
+    let aliases = [Alias {
+        from: "connector".into(),
+        to: "MAIN".into(),
+        source: Source {
+            kind: SourceKind::CompanyStandard,
+            reference: "别名登记第1条".into(),
+            note: None,
+        },
+    }];
+    let draft = investigate_project(meta.clone(), &bom, &bytes, &aliases)?;
+    assert!(draft.project.route.is_empty() && draft.project.book.is_empty());
+    assert!(draft.allocations.is_empty());
+    assert_eq!(draft.bom[0].part_no, "MAIN");
+    assert_eq!(draft.bom_fields[0].value, "R1");
+    assert_eq!(draft.bom_sheets[0].lines[0].part_no, "AUX");
+    assert_eq!(draft.matches.lines.len(), 1);
+    assert_eq!(draft.matches.lines[0].candidates[0].occurrence_id, "4");
+    assert!(draft.findings.iter().any(|item| item.id == "bom:3:count"));
+    assert!(import_project(meta.clone(), &route, &bom, &bytes, &aliases).is_err());
+    fs::write(&route, "工序号,工序名称\nA01,\n")?;
+    assert!(import_project(meta, &route, &bom, &bytes, &aliases).is_err());
     Ok(())
 }
 
