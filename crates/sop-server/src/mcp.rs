@@ -5,7 +5,7 @@
 //! 还是哪个子 Agent 在调、它能用哪些工具。工具直接读写存储；能不能写由 Studio 按这一轮的
 //! 模式、计划是否已确认和子 Agent 领到的范围判定，挡下时把原因作为工具结果交回，Agent 据此
 //! 补齐或提问。每次调用在对话里记一张工具卡片（调用与结果），Agent 运行时不必再记 Studio 工具。
-//! 列表从 `offset` 起返回其余全部。
+//! 列表从 `offset` 起按字节上限分页，有 `next` 时续查。
 //!
 //! 没有确认草稿、署名、放行、删除、解决评论和写公司库的工具。
 
@@ -467,7 +467,7 @@ fn view_schema() -> Value {
 }
 
 fn input_schema(name: &str) -> Value {
-    let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，默认 0"});
+    let offset = json!({"type": "integer", "minimum": 0, "description": "从第几条起，默认 0；上次结果有 next 时传 next，直到 next 为空"});
     let query = json!({"type": "string", "description": "空格分隔的关键词，全部出现才算命中"});
     let source = object(
         json!({
@@ -1052,14 +1052,29 @@ impl Output {
     }
 }
 
-/// 从 `offset` 起返回其余全部。
+/// 一页列表序列化后的字节上限。Rebon 把单次工具结果截在 100 000 字节（按转义后的 MCP 结果计），
+/// 截断的 JSON 不可续读；这里留出转义和外层字段的余量。
+const PAGE_BYTES: usize = 48_000;
+
+/// 从 `offset` 起按字节上限分页，至少给一项；还有剩余时 `next` 是下一页的 `offset`。
 fn chunk(items: Vec<Value>, offset: usize) -> Value {
     let total = items.len();
-    let items: Vec<Value> = items.into_iter().skip(offset).collect();
+    let mut used = 0;
+    let mut page = Vec::new();
+    for item in items.into_iter().skip(offset) {
+        let size = item.to_string().len();
+        if !page.is_empty() && used + size > PAGE_BYTES {
+            break;
+        }
+        used += size;
+        page.push(item);
+    }
+    let end = offset + page.len();
     json!({
         "total": total,
         "offset": offset,
-        "items": items,
+        "items": page,
+        "next": (end < total).then_some(end),
     })
 }
 
@@ -3931,13 +3946,19 @@ mod tests {
 
         assert_eq!(details[350]["bodyCount"], 0);
 
-        let slice = chunk(details.clone(), 0);
-        let seen: Vec<String> = slice["items"]
-            .as_array()
-            .ok_or("没有候选分片")?
-            .iter()
-            .map(|item| item["occurrence"].as_str().unwrap_or_default().to_owned())
-            .collect();
+        let mut seen: Vec<String> = Vec::new();
+        let mut offset = Some(0);
+        while let Some(at) = offset {
+            let slice = chunk(details.clone(), at);
+            seen.extend(
+                slice["items"]
+                    .as_array()
+                    .ok_or("没有候选分片")?
+                    .iter()
+                    .map(|item| item["occurrence"].as_str().unwrap_or_default().to_owned()),
+            );
+            offset = slice["next"].as_u64().map(|next| next as usize);
+        }
 
         assert_eq!(seen, (0..351).map(|n| format!("2/{n}")).collect::<Vec<_>>());
 
@@ -3945,26 +3966,42 @@ mod tests {
     }
 
     #[test]
-    fn chunk_returns_everything_from_offset() {
+    fn chunk_pages_by_bytes_until_every_item_is_returned() {
+        let small: Vec<Value> = (0..40).map(|i| json!({"row": i})).collect();
+        let all = chunk(small, 0);
+        assert_eq!(all["items"].as_array().map(Vec::len), Some(40));
+        assert!(all["next"].is_null());
+
         let items: Vec<Value> = (0..400)
-            .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(3)}))
+            .map(|i| json!({"row": i, "name": "一二三四五六七八九十".repeat(10)}))
             .collect();
-
-        let all = chunk(items.clone(), 0);
-
-        assert_eq!(all["total"], 400);
-
-        assert_eq!(all["items"].as_array().map(Vec::len), Some(400));
+        let mut rows = Vec::new();
+        let mut offset = Some(0);
+        while let Some(at) = offset {
+            let page = chunk(items.clone(), at);
+            assert_eq!(page["total"], 400);
+            assert!(page.to_string().len() <= PAGE_BYTES + 200, "单页超出上限");
+            rows.extend(page["items"].as_array().into_iter().flatten().cloned());
+            offset = page["next"].as_u64().map(|next| next as usize);
+        }
+        assert_eq!(rows, items, "按 next 续查能不重不漏取回全部");
 
         let rest = chunk(items.clone(), 399);
-
         assert_eq!(rest["items"][0], items[399]);
+        assert!(rest["next"].is_null());
 
-        assert_eq!(rest["items"].as_array().map(Vec::len), Some(1));
+        let huge = vec![json!({"text": "长".repeat(PAGE_BYTES)}), json!({"row": 1})];
+        let first = chunk(huge, 0);
+        assert_eq!(
+            first["items"].as_array().map(Vec::len),
+            Some(1),
+            "单项超限也要前进"
+        );
+        assert_eq!(first["next"], 1);
 
         let past = chunk(items, 500);
-
         assert_eq!(past["items"].as_array().map(Vec::len), Some(0));
+        assert!(past["next"].is_null());
     }
 
     #[test]

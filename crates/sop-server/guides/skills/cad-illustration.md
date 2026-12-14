@@ -14,7 +14,7 @@
 ## 先定工序、物料和实例
 
 1. 从 `project` 定位路线工序，再用 `page` 读取该工序的 `pageId`、`operationId`、已有配图。相邻工序同名不等于同一页。
-2. 在受控资料导入的项目中，先用 `draft_operation` 写本工序有依据的分料，再用 `render_targets({pageId})` 读**这页**的 `version`、`slots` 和 `materials`，列表从 `offset` 起整段返回。`stepAvailable: false` 或只有历史成品时，不把实例清单/历史配图当作能重出的 STEP。
+2. 在受控资料导入的项目中，先用 `draft_operation` 写本工序有依据的分料，再用 `render_targets({pageId})` 读**这页**的 `version`、`slots` 和 `materials`，列表有 `next` 时按它续查。`stepAvailable: false` 或只有历史成品时，不把实例清单/历史配图当作能重出的 STEP。
 3. 物料的 `occurrences` 是已登记的实例路径；为空而有 `candidateCount` 时，用 `render_targets({pageId, materialSeq})` 查这条物料所在 BOM 行的 STEP 候选。候选的 `basis` 比排名有用：`exactDrawing`（完整图号）和 `controlledAlias`（受控别名）能支持身份；`nameOnly`、`partialDrawing`（图号缺版次）要核实；`contested` 为真说明这个实例也是别的 BOM 行的候选。可靠实例数、本工序分配件数和整机件数须一致。名称相同、图号缺版次、候选排在第一、待核项已回答，均不等于已选中正确实例。比如同一图号的支架在左右两侧各有一件，本工序只装一件：不能因为左件排在第一就画左件。把候选和缺的工艺依据交给工程师；子 Agent 交回主 Agent。工程师答复后仍定不下实例时，不凭猜测填 `focus`：交工程师在工序页指认并出图。
 
 - `proposedCount` 表示有 Agent 关联草稿，读 `render_targets({pageId,materialSeq})` 的 `materialProposal` 核查理由。用于计件分料的出图焦点时，即使只有一个提议实例，也须 `ask({cadSelection:{pageId,materialSeq}})` 经工程师指认，再回读 `cadSelection.occurrence`；不得直接全选。超过 24 个须先按工序证据缩小范围重提。计长、分摊材料不按实例计件。
@@ -35,7 +35,7 @@
 - 用 `render` 指定 `pageId`，在 `order` 中填 `purpose`、`slot`、`side`、`intent` 和 `focus`。`focus[].occurrence` 抄 `occurrences` 或候选的 `occurrence`，不拼路径，不拿 `label` 当实例路径；`focus[].label` 写件名或位置编号，不带序号前缀。图位放不下全部标注框时，Studio 把同名焦点件合成一个标注并注明件数，每件的锚点照常保留。`context`、`hidden` 只用已核实的实例路径，不以隐藏目标件或补画不存在的件处理遮挡。
 - 爆炸图：`focus` 填装入件，`context` 填被装入的腔体或基座。不填 `explode.direction` 时沿「参照件中心 → 焦点件中心」移开；装入方向不是这个方向时，按世界坐标给出 `explode.direction`。`distance` 一般不填。焦点件只在出图时临时移开，出图后复原，不改模型。
 - 剖视图：`origin` 取在要看的位置上，`normal` 指向要剖掉的一侧；相机从剖掉的一侧看向剖面，标注只落在保留下来的材料上。`side` 只能填 `front`；要看另一侧，把 `normal` 反过来另出一张。
-- 工程师要求按原选择重出时，用 `render_targets({pageId, slot})`（分格的图加 `cell`）读该图位已保存的实例、角色和方向，`selectors` 从 `offset` 起整段返回。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
+- 工程师要求按原选择重出时，用 `render_targets({pageId, slot})`（分格的图加 `cell`）读该图位已保存的实例、角色和方向，`selectors` 有 `next` 时按它续查。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
 - 同一图位还在排队的旧作业会被新排的替代。已被手动取消或替代的作业、缺模型的失败，不原样循环重排。
 
 - 用户要看**某一个已确定的重复实例**时，先核对安装方位等依据，再只把该实例放进 `focus`。这是取景范围，不改变分料或整机用量。仍缺身份依据或工序分配不确定时停下问。

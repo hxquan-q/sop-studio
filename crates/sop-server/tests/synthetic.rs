@@ -4411,10 +4411,17 @@ async fn mcp_agent_opens_a_folder_and_lists_its_files_from_an_offset() -> TestRe
         chat.side.conversation(&chat.cid)?.project_id.as_deref(),
         Some(pid)
     );
-    // 结果不设上限，文件一次列全；offset 从中间接着列。
+    // 按字节分页；按 next 续查能列全，offset 从中间接着列。
     let first = &opened["files"];
     assert_eq!(first["total"], 300);
-    assert_eq!(first["items"].as_array().map(Vec::len), Some(300));
+    let mut listed = first["items"].as_array().map_or(0, Vec::len);
+    let mut next = first["next"].as_u64();
+    while let Some(offset) = next {
+        let page = chat.main.ok("files", json!({"offset": offset})).await?;
+        listed += page["files"]["items"].as_array().map_or(0, Vec::len);
+        next = page["files"]["next"].as_u64();
+    }
+    assert_eq!(listed, 300);
     let rest = chat.main.ok("files", json!({"offset": 120})).await?;
     assert_eq!(rest["files"]["items"][0]["path"], "说明-0120.txt");
 
