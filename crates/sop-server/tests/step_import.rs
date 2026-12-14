@@ -219,13 +219,20 @@ async fn step_failure_has_the_same_sanitized_diagnostic_in_rest_folder_and_mcp()
         ),
         ("exit 0", "missingResult"),
         (
-            "while [ \"$1\" != --json-out ]; do shift; done; printf '%s' '{\"error\":\"fixture-stderr-private-token\"}' > \"$2\"",
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"name":"open"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"fixture-stderr-private-token"}]}}\n' "$id" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done"#,
             "requestRejected",
         ),
     ] {
         let dir = TempDir::new()?;
         let script = format!(
-            "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then printf 'solidcraft 0.53.0-fixture\\n'; exit 0; fi\ncat >/dev/null\n{suffix}\n"
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then printf 'solidcraft 0.53.0-fixture\\n'; exit 0; fi\n{suffix}\n"
         );
         let rig = Rig::open(&dir, &script, STUB_STEP).await?;
         let first = rig.folder().await?;
@@ -280,7 +287,7 @@ async fn explicit_retry_rebuilds_invalid_cache_from_existing_public_step() -> Re
         .canonicalize()?;
     let fingerprint = "ac7c6593181a62d9ba61af0d216c9530b5f9aee12ca2275e4feffcfd3ccd5870";
     assert_eq!(sop_ingest::file_sha256(&step)?, fingerprint);
-    assert_eq!(sop_ingest::SolidCraft::new(&engine).version()?, "0.53.0");
+    let version = sop_ingest::SolidCraft::new(&engine).version()?;
     fs::write(
         dir.path().join("actual-executable"),
         format!("{}\n", engine.display()),
@@ -292,16 +299,15 @@ set -eu
 here=${0%/*}
 IFS= read -r native < "$here/actual-executable"
 if [ "$1" = --version ]; then exec "$native" "$@"; fi
-printf '%s\n' run >> "$here/invocations"
+printf '%s\n' "$1" >> "$here/invocations"
 if [ -f "$here/engine-recovered" ]; then exec "$native" "$@"; fi
-cat >/dev/null
 exit 7
 "#,
         &fs::read(&step)?,
     )
     .await?;
     let store = Store::open(dir.path().join("db"))?;
-    let cache = store.solidcraft_cache().join("0.53.0");
+    let cache = store.solidcraft_cache().join(&version);
     fs::create_dir_all(&cache)?;
     let cache = cache.join(format!("{fingerprint}.json"));
     fs::write(&cache, b"{}")?;
@@ -418,8 +424,7 @@ async fn waiting_step_reports_only_observed_stage_and_elapsed_time() -> Result {
 set -eu
 if [ "$1" = --version ]; then printf 'solidcraft 0.53.0-fixture\n'; exit 0; fi
 here=${0%/*}
-cat >/dev/null
-printf '%s\n' run >> "$here/invocations"
+printf '%s\n' "$1" >> "$here/invocations"
 touch "$here/engine-reading"
 count=0
 while [ ! -f "$here/engine-release" ] && [ "$count" -lt 120 ]; do
@@ -501,7 +506,7 @@ exit 0
     assert_eq!(end["state"]["kind"], "failed");
     assert_eq!(end["state"]["diagnostic"]["code"], "missingResult");
     assert!(end["state"].get("progress").is_none());
-    assert_eq!(fs::read_to_string(dir.path().join("invocations"))?, "run\n");
+    assert_eq!(fs::read_to_string(dir.path().join("invocations"))?, "mcp\n");
     Ok(())
 }
 

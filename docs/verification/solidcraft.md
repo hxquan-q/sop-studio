@@ -196,12 +196,27 @@ node scripts/check-cad-workbook.mjs /path/to/solidcraft-cli /path/to/cylinder_tw
 
 这一链路不验证从压缩包直接导入、参考文件的目录/维修流程/续页复刻，也不判断工艺变体是否兼容。表面处理等变体不能因修订号相同而视为可以互换，需工程师核对；不从 CAD 图推断工艺参数。
 
+## 0.63.0 整机打开实测（Linux）
+
+2026-12-15 在 128 核 Linux 服务器上用固定的 0.63.0 Linux 发行件测受控整机 STEP（千余个装配实例）。每项都在断网的新容器里从空的 `HOME` 开始，没有引擎导入缓存，也没有应用的实例树缓存。
+
+| 测量 | 耗时 |
+|---|---|
+| headless MCP `open` | 118.9 s |
+| 随后 `component.list` | 0.04 s |
+| CLI `run` 只跑 `component.list` | 2,671 s |
+| 同上加 `--validation off` | 2,693 s |
+| 应用 `start_investigation` 归档并读出实例树（改用 MCP 后） | 123.6 s |
+| 归档完成后第一次 `cad_tree`（出图会话另行冷开） | 120.3 s |
+
+MCP 读出的组件树与 CLI 结果逐项相同，应用的实例路径也一致。0.58 起 `run` 跑完脚本后还要对整份设计求值（见下文 0.58.1 一节），整机上这一步远长于打开本身；关掉全量校验也不能把它降到打开会话的量级。导入因此改为 headless MCP `open` 后取 `component.list`，缓存键、失败不留缓存和诊断码不变。Windows 上 0.63.0 的打开耗时没有实测，0.53.0 的旧数据（上文）不能套用。导入关闭会话后，第一次几何查询还要再冷开一次；两者共用会话可以再省一次打开，尚未实现。
+
 ## 未测
 
 | 项目 | 影响 | 已有线索 |
 |---|---|---|
 | 生产模型的深层嵌套实例出图 | 子装配里的零件能否单独隔离、取景和打锚点 | 两层合成重复件已复验；尚未用受控整机的深层实例复测 |
-| MCP `open` 比 CLI `run` 慢的原因 | 首次出图要等多久 | CLI 解析加网格 280–306 s，MCP `open` 1,416–2,134 s |
+| Windows 上 0.63.0 的整机打开耗时 | 导入和首次出图要等多久 | Linux 上 MCP `open` 约 2 分钟；0.53.0 时 Windows 的 MCP `open` 为 1,416–2,134 s |
 | GLB 导出是否保留实例名和路径 | 以后做三维预览时能否按实例高亮 | 两版都有 `file.export {format:"glb"}`；应用目前不导出 GLB |
 | roll 不为 0 的相机 | 以后需要倾斜构图时的锚点位置 | 应用的相机 roll 恒为 0，投影只验过这种情况 |
 | 爆炸图整体流程 | 内层实例能否移开，出图后模型能否复原 | 导入的装配由一个刚性组整体固定，内层实例直接 `occurrence.move` 会被拒。应用在 `edit.checkpoint` 之后用 `joint.list` 读刚性组、逐个 `component.unlock`，再移动焦点件；回复带 `reverted: true`（被关节固定）或重查包围盒不在预期位置，就按失败处理。出图后 `edit.restore_checkpoint`，重查焦点件包围盒和刚性组，与移动前不同就把会话标为中断。只用假会话测过 |
@@ -226,7 +241,7 @@ node scripts/check-cad-workbook.mjs /path/to/solidcraft-cli /path/to/cylinder_tw
 
 **源码核对（tag v0.53.0 对 v0.58.1）。** 应用用到的命令、工具参数和输出字段都还在；相机投影（`crates/viewport/src/camera.rs`，正交时半高为 0.4 倍距离）和 `view.pick` 的输出没变。影响应用的有三处：
 
-- CLI `run` 不带 `--allow-errors` 时，脚本跑完会再量一遍整份设计，有实体量不出就以退出码 1 结束。导入只要实例树，已改为带 `--allow-errors`，0.53.0 也认这个参数；脚本步骤失败仍写在结果文件的 `error` 里。
+- CLI `run` 不带 `--allow-errors` 时，脚本跑完会再量一遍整份设计，有实体量不出就以退出码 1 结束。导入当时改为带 `--allow-errors`；这一步求值在整机上很慢，导入现已改用 MCP 打开后取实例树，见上文 0.63.0 一节。
 - `occurrence.properties` 遇到量不出的实体不再整条失败，而是把它从 `bodies` 里去掉，写进 `unmeasured_bodies` 和 `warnings`。惯量改在精确曲面上积分，单次查询可能变慢。
 - 导入能读偏置曲面、补出没有曲线的边、去掉零宽面，面数会变，面编号照旧不能跨版本使用。
 

@@ -1,23 +1,21 @@
-//! 调用 SolidCraft 命令行读出 STEP 装配的实例树。
+//! 调用 SolidCraft 读出 STEP 装配的实例树：headless MCP 打开后取 `component.list`。
 //!
-//! 整机冷加载要十几分钟，结果按 CLI 版本和 STEP 内容摘要缓存，同一份图纸再导入时直接复用。
+//! 整机冷开要几分钟，结果按 CLI 版本和 STEP 内容摘要缓存，同一份图纸再导入时直接复用。
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sop_model::StepImportCode;
 use tempfile::TempDir;
 
 use crate::IngestError;
-
-/// 只取实例树；`read_occurrences` 读第一项结果。
-const SCRIPT: &[u8] = br#"{"commands":[{"command":"component.list","params":{}}]}"#;
 
 /// Windows 下不弹控制台窗口。
 #[cfg(windows)]
@@ -286,7 +284,7 @@ impl SolidCraft {
         Ok(version.to_owned())
     }
 
-    /// 读出 `step` 的实例树（`run --results` 的原始 JSON），按版本和摘要缓存在 `cache_dir` 下。
+    /// 读出 `step` 的实例树（`component.list` 的原始 JSON），按版本和摘要缓存在 `cache_dir` 下。
     pub fn assembly(&self, step: &Path, cache_dir: &Path) -> Result<Vec<u8>, IngestError> {
         self.assembly_cancellable(step, cache_dir, &CancelToken::new())
     }
@@ -347,19 +345,16 @@ impl SolidCraft {
             std::process::id(),
             seq
         ));
-        let bytes = self.run_cancellable(step, &tmp, cancel);
-        let bytes = match bytes {
+        let bytes = match self.read_tree(step, cancel) {
             Ok(b) if !cancel.is_cancelled() => b,
-            Ok(_) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(IngestError::Cancelled);
-            }
-            Err(e) => {
-                // 半成品不留作缓存；删除失败时下次会被覆盖。
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
+            Ok(_) => return Err(IngestError::Cancelled),
+            Err(e) => return Err(e),
         };
+        if let Err(error) = fs::write(&tmp, &bytes) {
+            // 半成品不留作缓存；删除失败时下次会被覆盖。
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(&tmp, error));
+        }
         if cancel.is_cancelled() {
             let _ = fs::remove_file(&tmp);
             return Err(IngestError::Cancelled);
@@ -378,31 +373,29 @@ impl SolidCraft {
         Ok(bytes)
     }
 
-    fn run_cancellable(
-        &self,
-        step: &Path,
-        json_out: &Path,
-        cancel: &CancelToken,
-    ) -> Result<Vec<u8>, IngestError> {
+    /// 用 headless MCP 打开 STEP 后取 `component.list`。0.63 的 CLI `run` 结束前还要对整份设计求值，
+    /// 整机实测比打开会话慢一个数量级。没有超时：取消时终止子进程树，读到管道结束即返回。
+    fn read_tree(&self, step: &Path, cancel: &CancelToken) -> Result<Vec<u8>, IngestError> {
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
         let input = SolidCraftStep::prepare(step)?;
+        let step = std::path::absolute(input.as_path()).map_err(|e| io_err(input.as_path(), e))?;
+        let folder = step.parent().ok_or_else(|| {
+            IngestError::Invalid(format!("STEP 原件没有所在目录：{}", step.display()))
+        })?;
         let mut child = self
             .command()
-            .arg("run")
-            .arg("-")
-            .arg("--in")
-            .arg(input.as_path())
-            .arg("--results")
-            .arg("--quiet")
-            .arg("--json-out")
-            .arg(json_out)
-            // 0.58 起不带它时 run 会再量一遍整份设计，有实体量不出就返回 1；这里只要实例树，
-            // 脚本步骤的失败仍写在结果文件里。放在最后，假 CLI 按位置取前面的参数。
-            .arg("--allow-errors")
+            .args([
+                "mcp",
+                "--headless",
+                "--structured",
+                "--all-tools",
+                "--allow-path",
+            ])
+            .arg(folder)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| assembly_error(StepImportCode::EngineUnavailable))?;
@@ -412,41 +405,63 @@ impl SolidCraft {
             return Err(IngestError::Cancelled);
         }
         let _guard = PidGuard { token: cancel, pid };
-        let write_result = child
-            .stdin
-            .take()
-            .map_or(Ok(()), |mut stdin| stdin.write_all(SCRIPT));
-        // 提前退出的引擎可能在写请求时已关闭管道；先回收并观察真实退出状态。
-        let out = child
-            .wait()
-            .map_err(|_| assembly_error(StepImportCode::LocalIo))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            terminate_process_tree(pid);
+            let _ = child.wait();
+            return Err(assembly_error(StepImportCode::LocalIo));
+        };
+        let mut link = Mcp {
+            stdin,
+            reader: BufReader::new(stdout),
+            next: 0,
+        };
+        let path = step.to_string_lossy();
+        let answer = link
+            .request(
+                "initialize",
+                json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "sop-ingest", "version": env!("CARGO_PKG_VERSION")}}),
+            )
+            .and_then(|_| link.notify("notifications/initialized"))
+            .and_then(|()| link.tool("open", json!({ "path": path })))
+            .and_then(|_| {
+                link.tool(
+                    "call_command",
+                    json!({"id": "component.list", "params": {}}),
+                )
+            })
+            .and_then(|tree| tree.ok_or(Reply::Empty));
+        drop(link);
+        // 自己退出的引擎直接取退出状态；还在运行的（已应答或被拒）才终止。
+        let status = match child.try_wait() {
+            Ok(Some(status)) => status,
+            _ => {
+                terminate_process_tree(pid);
+                child
+                    .wait()
+                    .map_err(|_| assembly_error(StepImportCode::LocalIo))?
+            }
+        };
         if cancel.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        if !out.success() {
-            return Err(IngestError::StepAssembly {
-                code: StepImportCode::EngineExited,
-                exit_code: out.code(),
-            });
-        }
-        if write_result.is_err() {
-            return Err(assembly_error(StepImportCode::MissingResult));
-        }
-        let bytes = match fs::read(json_out) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(assembly_error(StepImportCode::LocalIo)),
+        let tree = match answer {
+            Ok(tree) => tree,
+            // 没回完就结束了：干净退出视为没有结果，异常退出带上退出码。
+            Err(Reply::Closed) if status.success() => {
+                return Err(assembly_error(StepImportCode::MissingResult));
+            }
+            Err(Reply::Closed) => {
+                return Err(IngestError::StepAssembly {
+                    code: StepImportCode::EngineExited,
+                    exit_code: status.code(),
+                });
+            }
+            Err(Reply::Rejected) => return Err(assembly_error(StepImportCode::RequestRejected)),
+            Err(Reply::Empty) => return Err(assembly_error(StepImportCode::MissingResult)),
         };
-        if bytes.is_empty() {
-            return Err(assembly_error(StepImportCode::MissingResult));
-        }
-        // 失败的一步会以 {results, error} 写进结果文件，退出码不一定非零。
-        let rejected = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .is_some_and(|v| v.get("error").is_some_and(|error| !error.is_null()));
-        if rejected {
-            return Err(assembly_error(StepImportCode::RequestRejected));
-        }
+        let bytes =
+            serde_json::to_vec(&tree).map_err(|_| assembly_error(StepImportCode::InvalidResult))?;
         // 存进缓存前先确认能读出实例树。
         crate::read_occurrences(&bytes)
             .map_err(|_| assembly_error(StepImportCode::InvalidResult))?;
@@ -458,6 +473,77 @@ impl SolidCraft {
             exe: self.exe.display().to_string(),
             message,
         }
+    }
+}
+
+/// 读实例树时的一条 MCP 会话：逐行写请求，逐行读到同号响应为止，跳过通知和日志。
+struct Mcp {
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    next: u64,
+}
+
+enum Reply {
+    /// 引擎结束或关闭了输出。
+    Closed,
+    /// 响应带 `error` 或 `isError`。
+    Rejected,
+    /// 响应没有可用的结果。
+    Empty,
+}
+
+impl Mcp {
+    fn send(&mut self, message: &Value) -> Result<(), Reply> {
+        let mut line = message.to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|_| Reply::Closed)
+    }
+
+    fn notify(&mut self, method: &str) -> Result<(), Reply> {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": {}}))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Reply> {
+        self.next += 1;
+        let id = self.next;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            // 按字节读，非 UTF-8 的日志行和其他非 JSON 行一样跳过。
+            match self.reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => return Err(Reply::Closed),
+                Ok(_) => {}
+            }
+            let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if message.get("error").is_some() {
+                return Err(Reply::Rejected);
+            }
+            return message.get("result").cloned().ok_or(Reply::Empty);
+        }
+    }
+
+    /// 工具结果取 `structuredContent`，外包一层 `{result}` 时取里面一层；没有时为 `None`。
+    fn tool(&mut self, name: &str, arguments: Value) -> Result<Option<Value>, Reply> {
+        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(Reply::Rejected);
+        }
+        Ok(match result.get("structuredContent") {
+            Some(Value::Object(map)) if map.len() == 1 && map.contains_key("result") => {
+                Some(map["result"].clone())
+            }
+            Some(content) if !content.is_null() => Some(content.clone()),
+            _ => None,
+        })
     }
 }
 
@@ -532,7 +618,7 @@ mod tests {
         let marker = dir.path().join("pids.txt");
         let cache = dir.path().join("cache");
 
-        // 模拟 SolidCraft：--version 立即返回；run 时派生孙进程并休眠 60 秒，将子/孙 PID 写入标记文件。
+        // 模拟 SolidCraft：--version 立即返回；打开会话后不应答，派生孙进程并休眠 60 秒，将子/孙 PID 写入标记文件。
         let ps = dir.path().join("fake_sc.ps1");
         let ps_body = format!(
             concat!(
@@ -618,36 +704,107 @@ mod tests {
     }
 }
 
-#[cfg(all(test, windows))]
-mod run_args {
+#[cfg(all(test, unix))]
+mod mcp_reader {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
-    /// 假 CLI 照 0.58 的样子：结果文件照写，有实体量不出时不带 `--allow-errors` 就返回 1。
-    #[test]
-    fn unmeasured_bodies_do_not_fail_the_import() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TempDir::new()?;
-        let step = dir.path().join("part.step");
-        fs::write(&step, b"ISO-10303-21;")?;
-        let tree = dir.path().join("tree.json");
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const TREE: &str = r#"{"components":[{"id":0,"name":"root","parent":null,"bodies":[],"children":[{"id":2,"component":1,"name":"P:1"}]},{"id":1,"name":"P","parent":0,"bodies":["B"],"children":[]}]}"#;
+
+    /// 假引擎只认 `mcp`：逐行应答，打开模型和取实例树的应答由 `open`、`list` 给出。
+    fn engine(dir: &Path, open: &str, list: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let path = dir.join("engine");
         fs::write(
-            &tree,
-            r#"[{"components":[
-                {"id":0,"name":"root","parent":null,"bodies":[],"children":[{"id":2,"component":1,"name":"P:1"}]},
-                {"id":1,"name":"P","parent":0,"bodies":["B"],"children":[]}]}]"#,
-        )?;
-        let cmd = dir.path().join("fake_sc.cmd");
-        fs::write(
-            &cmd,
+            &path,
             format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft-cli 0.58.1-test\r\n  exit /b 0\r\n)\r\nmore >nul\r\ncopy /y \"{}\" \"%~8\" >nul\r\nif not \"%~9\"==\"--allow-errors\" exit /b 1\r\n",
-                tree.display()
+                r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'solidcraft-cli 0.63.0-test'; exit 0; fi
+[ "$1" = mcp ] || exit 9
+reply() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$1"; }}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"name":"open"'*) {open} ;;
+    *'"component.list"'*) {list} ;;
+    *) reply '{{}}' ;;
+  esac
+done
+"#
             ),
         )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(path)
+    }
 
-        let bytes = SolidCraft::new(&cmd).assembly(&step, &dir.path().join("cache"))?;
+    fn step(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let step = dir.join("part.step");
+        fs::write(&step, b"ISO-10303-21;")?;
+        Ok(step)
+    }
+
+    #[test]
+    fn opens_a_session_and_caches_the_tree() -> TestResult {
+        let dir = TempDir::new()?;
+        let step = step(dir.path())?;
+        let cache = dir.path().join("cache");
+        let list = format!(r#"reply '{{"structuredContent":{{"result":{TREE}}}}}'"#);
+        // 打开时先吐一行非 UTF-8 的日志，读取方应跳过它。
+        let exe = engine(dir.path(), r"printf '\377 log\n'; reply '{}'", &list)?;
+        let bytes = SolidCraft::new(&exe).assembly(&step, &cache)?;
         let occurrences = crate::read_occurrences(&bytes)?;
         assert_eq!(occurrences.len(), 1);
         assert_eq!(occurrences[0].occurrence_id, "2");
+        let cached = cache
+            .join("0.63.0-test")
+            .join(format!("{}.json", file_sha256(&step)?));
+        assert_eq!(fs::read(cached)?, bytes);
+        // 缓存命中时不再打开会话。
+        let exe = engine(dir.path(), "exit 7", "exit 7")?;
+        assert_eq!(SolidCraft::new(&exe).assembly(&step, &cache)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn failures_keep_their_diagnostic_codes_and_leave_no_cache() -> TestResult {
+        for (open, list, code, exit) in [
+            ("exit 7", "exit 7", StepImportCode::EngineExited, Some(7)),
+            ("exit 0", "exit 0", StepImportCode::MissingResult, None),
+            (
+                r#"reply '{"isError":true,"content":[{"type":"text","text":"x"}]}'"#,
+                "exit 0",
+                StepImportCode::RequestRejected,
+                None,
+            ),
+            (
+                "reply '{}'",
+                "reply '{}'",
+                StepImportCode::MissingResult,
+                None,
+            ),
+            (
+                "reply '{}'",
+                r#"reply '{"structuredContent":{"result":{"components":[]}}}'"#,
+                StepImportCode::InvalidResult,
+                None,
+            ),
+        ] {
+            let dir = TempDir::new()?;
+            let step = step(dir.path())?;
+            let cache = dir.path().join("cache");
+            let exe = engine(dir.path(), open, list)?;
+            match SolidCraft::new(&exe).assembly(&step, &cache) {
+                Err(IngestError::StepAssembly { code: c, exit_code }) => {
+                    assert_eq!((c, exit_code), (code, exit), "{open} / {list}");
+                }
+                other => return Err(format!("{open} / {list}: {other:?}").into()),
+            }
+            let left: Vec<_> = fs::read_dir(cache.join("0.63.0-test"))?.flatten().collect();
+            assert!(left.is_empty(), "失败不留缓存或临时文件");
+        }
         Ok(())
     }
 }

@@ -1870,21 +1870,20 @@ async fn folder_auto_import_retries_restored_step_with_preserved_mtime() -> Test
     )?;
     fs::write(
         &engine,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
-root=${0%/*}
+root=${{0%/*}}
 if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
-while [ "$1" != "--in" ]; do shift; done
-step=$2
-while [ "$1" != "--json-out" ]; do shift; done
-/bin/cat >/dev/null
-printf 'attempt\n' >> "$root/attempts"
-if /bin/grep -q 'BADDATA' "$step"; then
-  printf 'invalid fixture geometry\n' >&2
-  exit 2
-fi
-/bin/cat "$root/assembly.json" > "$2"
-"#,
+on_open() {{
+  printf 'attempt\n' >> "$root/attempts"
+  if /bin/grep -q 'BADDATA' "$step"; then
+    printf 'invalid fixture geometry\n' >&2
+    exit 2
+  fi
+}}
+{MCP_FAKE}"#
+        ),
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
     let app = router(store, None, Some(engine))?;
@@ -1953,25 +1952,44 @@ fn held_step_fixture(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     fs::write(dir.join("assembly.json"), serde_json::to_vec(&assembly())?)?;
     fs::write(
         &engine,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
-root=${0%/*}
+root=${{0%/*}}
 if [ "$1" = "--version" ]; then printf '0.53.0-fixture\n'; exit; fi
-while [ "$1" != "--json-out" ]; do shift; done
-/bin/cat >/dev/null
-: > "$root/started"
-tries=0
-while [ ! -f "$root/released" ]; do
-  tries=$((tries + 1))
-  if [ "$tries" -gt 500 ]; then exit 2; fi
-  /bin/sleep 0.02
-done
-/bin/cat "$root/assembly.json" > "$2"
-"#,
+on_open() {{
+  : > "$root/started"
+  tries=0
+  while [ ! -f "$root/released" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 500 ]; then exit 2; fi
+    /bin/sleep 0.02
+  done
+}}
+{MCP_FAKE}"#
+        ),
     )?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
     Ok(engine)
 }
+
+/// 假 SolidCraft 的 MCP 会话：`open` 先调脚本里的 `on_open`（`$step` 是模型路径），
+/// `component.list` 回 `$root/assembly.json`，其余请求回空结果。
+#[cfg(unix)]
+const MCP_FAKE: &str = r#"reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | /bin/sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"name":"open"'*)
+      step=$(printf '%s' "$line" | /bin/sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+      on_open
+      reply '{}' ;;
+    *'"component.list"'*) reply "{\"structuredContent\":{\"result\":$(/bin/cat "$root/assembly.json")}}" ;;
+    *) reply '{}' ;;
+  esac
+done
+"#;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -3072,16 +3090,26 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     let assembly_file = dir.path().join("fast-assembly.json");
     fs::write(&assembly_file, &assembly_json)?;
     let ps = dir.path().join("fake_solidcraft.ps1");
+    // 假引擎按 MCP 逐行应答：打开含 SLOW 的模型时挂起，其余模型回实例树。
     let ps_body = format!(
         concat!(
-            "param([string]$InPath, [string]$OutPath)\n",
-            "$content = Get-Content -Raw $InPath\n",
-            "if ($content -match 'SLOW') {{\n",
-            "  Set-Content -Path '{}' -Value \"$PID\"\n",
-            "  Start-Sleep -Seconds 60\n",
-            "  exit 0\n",
-            "}}\n",
-            "Copy-Item -Path '{}' -Destination $OutPath -Force\n"
+            "while (($line = [Console]::In.ReadLine()) -ne $null) {{\n",
+            "  $message = $line | ConvertFrom-Json\n",
+            "  if ($null -eq $message.id) {{ continue }}\n",
+            "  $result = '{{}}'\n",
+            "  if ($message.params.name -eq 'open') {{\n",
+            "    if ((Get-Content -Raw $message.params.arguments.path) -match 'SLOW') {{\n",
+            "      Set-Content -Path '{}' -Value \"$PID\"\n",
+            "      Start-Sleep -Seconds 60\n",
+            "      exit 0\n",
+            "    }}\n",
+            "  }} elseif ($message.params.arguments.id -eq 'component.list') {{\n",
+            "    $tree = (Get-Content -Raw '{}').Trim()\n",
+            "    $result = '{{\"structuredContent\":{{\"result\":' + $tree + '}}}}'\n",
+            "  }}\n",
+            "  [Console]::Out.WriteLine('{{\"jsonrpc\":\"2.0\",\"id\":' + $message.id + ',\"result\":' + $result + '}}')\n",
+            "  [Console]::Out.Flush()\n",
+            "}}\n"
         ),
         marker.display(),
         assembly_file.display()
@@ -3091,7 +3119,7 @@ async fn cancel_running_step_import_kills_subprocess_and_allows_subsequent_impor
     fs::write(
         &cmd,
         format!(
-            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" \"%~4\" \"%~8\"\r\n",
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo solidcraft 0.53.0-test\r\n  exit /b 0\r\n)\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
             ps.display()
         ),
     )?;
