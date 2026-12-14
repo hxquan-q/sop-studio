@@ -306,9 +306,28 @@ impl Settings {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(&self.path, serde_json::to_vec_pretty(&self.file)?)?;
+        write_private(&self.path, &serde_json::to_vec_pretty(&self.file)?)?;
         Ok(())
     }
+}
+
+/// 写含密钥的文件。Unix 上先收紧到只许本人读写再写入；Rebon 备份配置时会复制这份权限。
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    fs::write(path, bytes)
 }
 
 /// Rebon 不写上限就去外网查模型表，所以每个模型都要写明上下文窗口和最大输出。
@@ -367,6 +386,13 @@ mod tests {
         let shown = serde_json::to_string(&settings.view())?;
         assert!(!shown.contains("sk-secret"));
         assert!(!format!("{:?}", settings.file.providers).contains("sk-secret"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join(FILE);
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
 
         // 不填密钥时沿用原来的。
         settings.save_provider(ProviderDraft {
@@ -381,6 +407,12 @@ mod tests {
             model: "deepseek-reasoner".into(),
         };
         settings.update(Some(model.clone()), None)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join(FILE))?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "已有文件重写时收紧权限");
+        }
         let reloaded = Settings::load(dir.path())?;
         let (provider, found) = reloaded.resolve(&model)?;
         assert_eq!(provider.api_key, "sk-secret");

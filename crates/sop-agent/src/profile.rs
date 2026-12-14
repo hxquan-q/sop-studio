@@ -5,7 +5,7 @@ use serde_json::{Map, json};
 use sop_model::ModelSpec;
 
 use crate::AgentError;
-use crate::settings::StoredProvider;
+use crate::settings::{StoredProvider, write_private};
 
 /// 对话 Agent 的配置里唯一的提供方名。Rebon 用它作 `providers/` 下的文件名，
 /// 所以不用设置里使用者起的名称。
@@ -100,9 +100,9 @@ impl Profile {
             "updates": {"disabled": true},
             "projects": projects,
         });
-        fs::write(
-            self.config.join("config.json"),
-            serde_json::to_vec_pretty(&config)?,
+        write_private(
+            &self.config.join("config.json"),
+            &serde_json::to_vec_pretty(&config)?,
         )?;
         let settings =
             json!({"plugins": {"updater": {"enabled": false}}, "autoMemoryEnabled": false});
@@ -204,6 +204,14 @@ mod tests {
         );
         assert_eq!(config["subAgentsEnabled"], false);
         assert_eq!(config["updates"]["disabled"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(profile.config.join("config.json"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(
             config["projects"][profile.trust_key().as_str()]["hasTrustDialogAccepted"],
             true
