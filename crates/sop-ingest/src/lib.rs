@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sop_model::{Finding, MaterialLine, Project, Source, StepImportCode};
 use ts_rs::TS;
 
-pub use assembly::{Occurrence, read_occurrences};
+pub use assembly::{Occurrence, read_defined_occurrences, read_occurrences};
 pub use bom::{BomBook, BomField, BomLine, BomSheet, read_bom};
 pub use matching::{BomMatch, MatchBasis, MatchCandidate, MatchReport, match_bom};
 pub use office_format::{CompoundExcelFormat, classify_compound_excel};

@@ -124,10 +124,11 @@ impl<'a> Prepared<'a> {
             names.insert(full.clone());
             drawings.insert(full);
             // 导出版本不是图号；保留图号本身的 -A、-B 等区分。
-            let no_export_version = label
+            let export_label = label.strip_suffix('-').unwrap_or(label);
+            let no_export_version = export_label
                 .match_indices('_')
                 .find(|(i, _)| {
-                    label[i + 1..]
+                    export_label[i + 1..]
                         .split('_')
                         .next()
                         .is_some_and(is_export_version)

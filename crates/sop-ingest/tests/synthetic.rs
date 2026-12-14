@@ -4,8 +4,9 @@ use std::{error::Error, fs, io::Write, path::Path};
 
 use serde_json::json;
 use sop_ingest::{
-    Alias, MatchBasis, ProjectMeta, import_project, read_bom, read_occurrences, read_route,
-    read_workbook_declarations, reference_directory,
+    Alias, MatchBasis, Occurrence, ProjectMeta, import_project, match_bom, read_bom,
+    read_defined_occurrences, read_occurrences, read_route, read_workbook_declarations,
+    reference_directory,
 };
 use sop_model::{
     DeclaredVariantComparison, FieldRef, OperationKind, Quantity, Source, SourceKind, WorkState,
@@ -434,6 +435,73 @@ fn assembly() -> serde_json::Value {
             {"id": 91, "parent": 0, "name": "PRT7321-B", "bodies": ["ring"], "children": []}
         ]
     }, {"rows": []}])
+}
+
+#[test]
+fn defined_occurrences_preserve_repeated_paths_and_the_original_payload() -> TestResult {
+    let bytes = serde_json::to_vec(&assembly())?;
+    let defined = read_defined_occurrences(&bytes)?;
+    let paths: Vec<_> = defined
+        .iter()
+        .map(|(id, o)| (*id, o.occurrence_id.as_str()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (80, "2"),
+            (89, "2/6"),
+            (80, "3"),
+            (89, "3/6"),
+            (90, "4"),
+            (91, "5")
+        ]
+    );
+    let original = read_occurrences(&bytes)?;
+    assert!(defined.iter().map(|(_, o)| o).eq(&original));
+    assert_eq!(
+        serde_json::to_value(&original[1])?,
+        json!({"occurrenceId":"2/6", "path":["Group:1", "PRT7321-A_V100:1"],
+               "componentName":"PRT7321-A_V100", "bodies":["solid", "skin"]})
+    );
+    Ok(())
+}
+
+#[test]
+fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bom = dir.path().join("bom.xlsx");
+    bom_fixture(&bom)?;
+    let lines: Vec<_> = read_bom(&bom)?
+        .lines
+        .into_iter()
+        .filter(|line| matches!(line.row, 12 | 13))
+        .collect();
+    for (label, revision_a, bare) in [
+        ("PRT7321-A_V100-:1", Some(1), Some(3)),
+        ("PRT7321-B_V100-", None, Some(3)),
+        ("PRT7321_V2-", Some(3), Some(1)),
+        ("PRT7321_V2--", None, None),
+        ("PRT7321_V2-_copy", None, None),
+        ("PRT7321_V2-A", None, None),
+        ("PRT7321_V2.", None, None),
+        ("PRT7321_12-", None, None),
+        ("PRT7321_V2-15", None, None),
+    ] {
+        let occurrence = Occurrence {
+            occurrence_id: "1".into(),
+            path: vec![label.into()],
+            component_name: label.into(),
+            bodies: vec![],
+        };
+        let (report, _) = match_bom(&lines, &[occurrence], &[]);
+        let ranks: Vec<_> = report
+            .lines
+            .iter()
+            .map(|line| line.candidates.first().map(|candidate| candidate.rank))
+            .collect();
+        assert_eq!(ranks, [revision_a, bare], "{label}");
+    }
+    Ok(())
 }
 
 #[test]

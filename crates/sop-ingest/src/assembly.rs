@@ -51,6 +51,14 @@ struct Pending<'a> {
 
 /// 支持 `component.list` 本身，以及 CLI `run --results` 以它为首项的数组。
 pub fn read_occurrences(json: &[u8]) -> Result<Vec<Occurrence>, IngestError> {
+    Ok(read_defined_occurrences(json)?
+        .into_iter()
+        .map(|(_, occurrence)| occurrence)
+        .collect())
+}
+
+/// 按装配树顺序返回组件定义 ID 与每条完整实例路径，重复放置共享同一 ID。
+pub fn read_defined_occurrences(json: &[u8]) -> Result<Vec<(u64, Occurrence)>, IngestError> {
     let value: serde_json::Value = serde_json::from_slice(json)?;
     let tree: Tree = match value {
         serde_json::Value::Array(results) => {
@@ -131,12 +139,15 @@ pub fn read_occurrences(json: &[u8]) -> Result<Vec<Occurrence>, IngestError> {
                 ancestors: ancestors.clone(),
             });
         }
-        occurrences.push(Occurrence {
-            occurrence_id,
-            path: parent_names,
-            component_name: definition.name.clone(),
-            bodies: definition.bodies.clone(),
-        });
+        occurrences.push((
+            definition.id,
+            Occurrence {
+                occurrence_id,
+                path: parent_names,
+                component_name: definition.name.clone(),
+                bodies: definition.bodies.clone(),
+            },
+        ));
     }
     Ok(occurrences)
 }
