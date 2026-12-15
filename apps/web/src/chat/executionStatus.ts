@@ -2,9 +2,19 @@ import type { WorkbenchTone } from "@/components/workbench";
 import { scopedJobKey, type JobView, type ToolCall } from "./replay";
 
 export type ToolPhase = "live" | "paused" | "unsynced" | "settled";
-export type ToolState = "done" | "running" | "paused" | "unsynced" | "blocked" | "failed" | "unknown";
+/** `blocked` 等工程师处理；`returned` 是 Studio 没执行、把原因交回 Agent 自己补的拒绝。 */
+export type ToolState = "done" | "running" | "paused" | "unsynced" | "blocked" | "returned" | "failed" | "unknown";
+export type EngineerGate = "cad" | "image";
+
+/** 只有 Studio 给了类别、且类别属于这个工具的拒绝才要工程师处理。 */
+export function engineerGate({ tool, outcome }: Pick<ToolCall, "tool" | "outcome">): EngineerGate | undefined {
+  if (outcome?.kind !== "blocked") return;
+  if (tool === "render" && outcome.code === "cadSelectionRequired") return "cad";
+  if (tool === "view_image" && outcome.code === "manualImageReviewRequired") return "image";
+}
 
 export function toolState(call: ToolCall, phase: ToolPhase): ToolState {
+  if (call.outcome?.kind === "blocked") return engineerGate(call) ? "blocked" : "returned";
   if (call.outcome) return call.outcome.kind === "ok" ? "done" : call.outcome.kind;
   return phase === "live" ? "running" : phase === "settled" ? "unknown" : phase;
 }

@@ -178,9 +178,11 @@ it("单次工具调用的文字状态从真实回执变化，调用成功不把�
   rerender(view(ctx([
     event(3, { kind: "toolResult", callId: "c", outcome: { kind: "blocked", reason: "仍待人工确认" }, output: "", pages: [] }),
   ])));
-  const blocked = screen.getByRole("button", { name: /安排合成配图.*未获准/ });
-  expect(within(blocked).getByText("未获准")).toBeVisible();
-  expect(blocked).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  const returned = screen.getByRole("button", { name: /安排合成配图.*已退回/ });
+  expect(within(returned).getByText("已退回")).not.toHaveClass("text-warning");
+  expect(returned).not.toHaveAccessibleDescription();
+  fireEvent.click(returned);
+  expect(screen.getByText("Studio 未执行，原因已交给 Agent。")).toBeVisible();
   expect(screen.queryByText("仍待人工确认")).not.toBeInTheDocument();
 });
 
@@ -205,16 +207,16 @@ it("只有 Studio 的结构化出图拒绝显示选件原因，未关联问题�
   expect(row).toHaveAttribute("aria-expanded", "false");
   expect(row).toHaveAccessibleDescription("出图焦点尚无有效确认；先核对工程师指认的 STEP 实例。");
   expect(trace.getByText("需先选件 1")).toBeVisible();
-  expect(trace.getByText("未获准 2")).toBeVisible();
-  expect(trace.getByRole("button", { name: /提交工序出图.*未获准/ })).toHaveAccessibleDescription("核对前置条件或工程师审批。");
-  expect(trace.getByRole("button", { name: /读取物料.*未获准/ })).toBeVisible();
+  expect(trace.getByText("已退回 2")).toBeVisible();
+  expect(trace.getByRole("button", { name: /提交工序出图.*已退回/ })).not.toHaveAccessibleDescription();
+  expect(trace.getByRole("button", { name: /读取物料.*已退回/ })).toBeVisible();
   expect(trace.queryByRole("link")).toBeNull();
   expect(trace.queryByRole("button", { name: /定位|重试/ })).toBeNull();
   expect(trace.queryByText(reason)).toBeNull();
   expect(trace.queryByText("synthetic-private-marker")).toBeNull();
 });
 
-it("同名工具按钮分别关联安全说明，不暴露输入、输出或原始原因", () => {
+it("同名的退回调用各自展开，不暴露输入、输出或原始原因", () => {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "核对工艺清单", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
     event(2, { kind: "toolCall", callId: "left", title: "读取工艺清单", tool: "bom", input: "{}" }),
@@ -224,17 +226,13 @@ it("同名工具按钮分别关联安全说明，不暴露输入、输出或原�
   ]);
   const ctx = context(state);
   render(<MessageScrollerProvider><Thread ctx={ctx} /></MessageScrollerProvider>);
-  const [first, second] = screen.getAllByRole("button", { name: /读取工艺清单.*未获准/ });
-  expect(first).toHaveAccessibleDescription("核对前置条件或工程师审批。");
-  expect(second).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  const [first, second] = screen.getAllByRole("button", { name: /读取工艺清单.*已退回/ });
   expect(screen.queryByText(/缺少工位范围|尚未确认资料/)).not.toBeInTheDocument();
-  expect(first?.getAttribute("aria-describedby")).not.toBe(second?.getAttribute("aria-describedby"));
   fireEvent.click(first!);
   expect(first).toHaveAttribute("aria-expanded", "true");
   expect(second).toHaveAttribute("aria-expanded", "false");
-  fireEvent.click(first!);
-  expect(first).toHaveAccessibleDescription("核对前置条件或工程师审批。");
-  expect(second).toHaveAccessibleDescription("核对前置条件或工程师审批。");
+  expect(screen.getAllByText("Studio 未执行，原因已交给 Agent。")).toHaveLength(1);
+  expect(screen.queryByText(/缺少工位范围|尚未确认资料/)).not.toBeInTheDocument();
 });
 
 it("选件只链接同工程中的精确续页，从公开实例路径取选项名称", () => {
@@ -299,15 +297,15 @@ it("仅结构化 view_image 授权阻断显示待人工核图，而不泄露路�
   expect(row).toHaveAccessibleDescription("本次调用未向 Agent 提供图片，请由工程师核图。");
   expect(row).toHaveAttribute("aria-expanded", "false");
   expect(trace.getByText("待人工核图 1")).toBeVisible();
-  expect(trace.getByText("未获准 2")).toBeVisible();
-  expect(trace.getByRole("button", { name: /另一次看图.*未获准/ })).toBeVisible();
-  expect(trace.getByRole("button", { name: /读取物料.*未获准/ })).toBeVisible();
+  expect(trace.getByText("已退回 2")).toBeVisible();
+  expect(trace.getByRole("button", { name: /另一次看图.*已退回/ })).toBeVisible();
+  expect(trace.getByRole("button", { name: /读取物料.*已退回/ })).toBeVisible();
   expect(trace.queryByRole("button", { name: /重试|核图操作/ })).toBeNull();
   expect(trace.queryByRole("link")).toBeNull();
   expect(container).not.toHaveTextContent(secret);
 });
 
-it("执行记录摘要按出图作业结论计失败，按回执计未获准，正常返回的调用不上色", () => {
+it("执行记录摘要按出图作业结论计失败，按回执计退回，正常返回的调用不上色", () => {
   const state = replay([
     event(1, { kind: "turnStarted", message: { text: "合成出图", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
     event(2, { kind: "toolCall", callId: "r", tool: "render", title: "合成出图", input: "{}" }),
@@ -323,9 +321,40 @@ it("执行记录摘要按出图作业结论计失败，按回执计未获准，�
   const summary = view.getByRole("group", { name: "执行记录" }).querySelector("summary")!;
   expect(summary).toHaveTextContent("工具 3 次");
   expect(summary).toHaveTextContent("失败 1");
-  expect(summary).toHaveTextContent("未获准 1");
+  expect(summary).toHaveTextContent("已退回 1");
+  expect(summary).not.toHaveTextContent("待处理");
   const done = within(view.getByRole("button", { name: /合成读取/ })).getByText("调用完成");
   expect(done).not.toHaveClass("text-success");
+});
+
+it("退回 Agent 的调用不算待处理：完成的一轮收起执行记录，也不提示编辑请求；要工程师选件时保持展开", () => {
+  const head = [
+    event(1, { kind: "turnStarted", message: { text: "合成核查", mentions: [], attachments: [] }, mode: "dispatch", model: agent.model }),
+    event(2, { kind: "toolCall", callId: "a", tool: "cad_tree", title: "合成浏览", input: "" }),
+    event(3, { kind: "toolResult", callId: "a", outcome: { kind: "blocked", reason: "合成忙" }, output: "", pages: [] }),
+    event(4, { kind: "toolCall", callId: "b", tool: "cad_tree", title: "合成浏览", input: "" }),
+    event(5, { kind: "toolResult", callId: "b", outcome: { kind: "ok" }, output: "", pages: [] }),
+  ];
+  const tail = [
+    event(8, { kind: "reply", text: "合成结论" }),
+    event(9, { kind: "turnFinished", outcome: { kind: "completed" }, pages: [], cells: 0 }),
+  ];
+  const view = (events: ChatEvent[]) => <TooltipProvider><MessageScrollerProvider>
+    <Thread ctx={context(replay(events), { canRecover: true })} />
+  </MessageScrollerProvider></TooltipProvider>;
+  const { rerender } = render(view([...head, ...tail]));
+  const record = screen.getByRole("group", { name: "执行记录" });
+  expect(record).not.toHaveAttribute("open");
+  expect(record.querySelector("summary")).toHaveTextContent("已退回 1");
+  expect(screen.queryByRole("button", { name: "编辑此轮请求" })).toBeNull();
+
+  rerender(view([...head,
+    event(6, { kind: "toolCall", callId: "r", tool: "render", title: "合成出图", input: "" }),
+    event(7, { kind: "toolResult", callId: "r", outcome: { kind: "blocked", reason: "合成", code: "cadSelectionRequired" }, output: "", pages: [] }),
+    ...tail]));
+  expect(screen.getByRole("group", { name: "执行记录" })).toHaveAttribute("open");
+  expect(screen.getByRole("group", { name: "执行记录" }).querySelector("summary")).toHaveTextContent("待处理 1");
+  expect(screen.getByRole("button", { name: "编辑此轮请求" })).toBeVisible();
 });
 
 function copyReplyFixture() {

@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, Clock3, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, Pause, PenLine, ScanSearch, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleDashed, Clock3, CornerUpLeft, FileImage, FileSpreadsheet, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, Pause, PenLine, ScanSearch, ShieldAlert, Unplug, Wrench, type LucideIcon } from "lucide-react";
 import { useId } from "react";
 import {
   Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle,
@@ -6,7 +6,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { cn } from "@/lib/utils";
-import { renderEvidence, toolState, type ToolPhase, type ToolState } from "./executionStatus";
+import { engineerGate, renderEvidence, toolState, type ToolPhase, type ToolState } from "./executionStatus";
 import { formatDuration } from "./labels";
 import type { JobView, ToolCall } from "./replay";
 import { toolAnchorId } from "./turnNavigation";
@@ -16,7 +16,8 @@ const STATES: Record<ToolState, { label: string; tone: WorkbenchTone; icon: Luci
   running: { label: "调用中", tone: "info", icon: LoaderCircle },
   paused: { label: "暂停待回执", tone: "warning", icon: Pause },
   unsynced: { label: "调用未同步", tone: "neutral", icon: Unplug },
-  blocked: { label: "未获准", tone: "warning", icon: ShieldAlert },
+  blocked: { label: "待处理", tone: "warning", icon: ShieldAlert },
+  returned: { label: "已退回", tone: "neutral", icon: CornerUpLeft },
   failed: { label: "调用失败", tone: "danger", icon: OctagonX },
   unknown: { label: "调用无回执", tone: "neutral", icon: CircleDashed },
 };
@@ -25,10 +26,9 @@ const BLOCK_HINTS = {
   image: { label: "待人工核图", details: "本次调用未向 Agent 提供图片，请由工程师核图。", icon: FileImage },
 };
 
-function blockHint({ tool, outcome }: ToolCall) {
-  if (outcome?.kind !== "blocked") return;
-  if (tool === "render" && outcome.code === "cadSelectionRequired") return BLOCK_HINTS.cad;
-  if (tool === "view_image" && outcome.code === "manualImageReviewRequired") return BLOCK_HINTS.image;
+function blockHint(call: ToolCall) {
+  const gate = engineerGate(call);
+  return gate && BLOCK_HINTS[gate];
 }
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
@@ -72,8 +72,7 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
     : render?.kind === "running" ? LoaderCircle : render?.kind === "failed" ? OctagonX
     : render?.kind === "cancelled" || render?.kind === "unsynced" ? CircleDashed
     : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon);
-  const nextStep = hint?.details ?? (state === "blocked" ? "核对前置条件或工程师审批。"
-    : state === "failed" ? "工具调用未完成，不会自动重试。" : undefined);
+  const nextStep = hint?.details ?? (state === "failed" ? "工具调用未完成，不会自动重试。" : undefined);
   const important = render?.tone === "danger" || state === "failed";
   const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
   const nextStepId = useId();
@@ -108,6 +107,7 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
       </div>}
       <TraceCollapsibleContent className="mx-2.5! ml-[2.125rem]! mt-0! pb-1">
         {state === "unknown" && <p className="mb-1 text-xs wrap-anywhere">这一轮已结束，没有收到此调用的结果。</p>}
+        {state === "returned" && <p className="mb-1 text-xs wrap-anywhere">Studio 未执行，原因已交给 Agent。</p>}
         {render?.kind === "failed" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}
         <dl className="flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-xs">
           <div className="min-w-0"><dt>调用</dt><dd className="font-mono text-foreground wrap-anywhere">{call.tool}</dd></div>

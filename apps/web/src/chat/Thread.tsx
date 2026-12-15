@@ -97,7 +97,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
   const handoff = current ? handoffWorkbook(turn, ctx) : undefined;
   const revision = handoff?.artifact.kind === "workbook" ? handoff.artifact.workbook.revision : undefined;
   const recoverTool = turn.outcome?.kind === "completed" && ctx.canRecover && turn.message.text.trim() && turn.parts.some((block) =>
-    block.kind === "tools" && block.calls.some((call) => !call.outcome || call.outcome.kind !== "ok" ||
+    block.kind === "tools" && block.calls.some((call) => !settledCall(call) ||
       renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.needsReview));
   const tail = groups.length - 1;
   const firstAgent = groups.findIndex((group) => group.kind === "agent");
@@ -241,10 +241,12 @@ function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: T
   const elapsed = start !== undefined && end !== undefined && end >= start ? end - start : undefined;
   let failed = 0;
   let blocked = 0;
+  let returned = 0;
   for (const call of calls) {
     const state = toolState(call, phase);
     if (state === "failed" || renderEvidence(call, ctx.state.jobs, ctx.feedAvailable)?.kind === "failed") failed += 1;
     else if (state === "blocked") blocked += 1;
+    else if (state === "returned") returned += 1;
   }
   const current = live ? calls.findLast((call) => !call.outcome)?.title : calls.at(-1)?.title;
   return (
@@ -255,9 +257,16 @@ function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: T
       {/* summary 是可聚焦控件，每秒改名会让读屏反复朗读；运行状态由标题栏的状态播报。 */}
       {elapsed !== undefined && <span aria-hidden={live || undefined} className="shrink-0 tabular-nums">{formatDuration(elapsed)}</span>}
       {failed > 0 && <WorkbenchStatus tone="danger">{`失败 ${failed}`}</WorkbenchStatus>}
-      {blocked > 0 && <WorkbenchStatus tone="warning">{`未获准 ${blocked}`}</WorkbenchStatus>}
+      {blocked > 0 && <WorkbenchStatus tone="warning">{`待处理 ${blocked}`}</WorkbenchStatus>}
+      {returned > 0 && <WorkbenchStatus tone="neutral">{`已退回 ${returned}`}</WorkbenchStatus>}
     </>
   );
+}
+
+/** 正常返回，或被 Studio 连同原因退回给 Agent：都不需要工程师接手。 */
+function settledCall(call: ToolCall) {
+  const state = toolState(call, "settled");
+  return state === "done" || state === "returned";
 }
 
 function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx: ThreadContext }) {
@@ -333,7 +342,7 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
   return groups.map((group, index) => {
     if (group.kind === "process") {
       const settled = turn.outcome?.kind === "completed" && group.blocks.every((block) =>
-        block.kind === "thought" || (block.kind === "tools" && block.calls.every((call) => call.outcome?.kind === "ok")));
+        block.kind === "thought" || (block.kind === "tools" && block.calls.every(settledCall)));
       const running = live && isTail && index === groups.length - 1;
       return (
         <details key={group.key} aria-label="执行记录" open={!settled}
