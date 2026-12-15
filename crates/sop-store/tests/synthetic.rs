@@ -2604,6 +2604,113 @@ fn confirmed_drafts_become_overrides_and_release_the_sign_gate() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn confirming_operation_kind_draft_clears_the_imported_kind_finding() -> TestResult {
+    let (dir, mut store) = store()?;
+    let route = dir.path().join("route.csv");
+    fs::write(&route, "工序号,工序名称\nOP2,装配支架\n")?;
+    let route = read_route(&route)?;
+    let mut project = project()?;
+    project.id = IMPORTED.into();
+    project.route = route.operations;
+    assert!(matches!(
+        &project.route[0].state,
+        WorkState::NeedsConfirmation { findings }
+            if findings.iter().any(|f| f.id == "operation:OP2:kind")
+    ));
+    store.create_project(
+        ProductDraft {
+            project,
+            bom: Vec::new(),
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
+            matches: MatchReport {
+                lines: Vec::new(),
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: route.findings,
+        },
+        &[],
+        None,
+        None,
+    )?;
+    let conversation =
+        store.create_conversation("补齐工序", Some(IMPORTED), ChatMode::Dispatch, model())?;
+
+    let turn = store.start_turn(
+        &conversation.id,
+        message("补步骤"),
+        ChatMode::Dispatch,
+        model(),
+    )?;
+    let base_version = store.versioned_page(IMPORTED, "OP2")?.version;
+    let mut edit = step("检查支架固定");
+    edit.target = FieldRef::Text {
+        section: TextSection::Steps,
+        index: Some(0),
+    };
+    store.write_drafts(
+        IMPORTED,
+        "OP2",
+        &turn.id,
+        &agent(),
+        base_version,
+        vec![edit],
+    )?;
+    store.finish_turn(&turn.id, TurnOutcome::Completed)?;
+    let before = store.project(IMPORTED)?.route[0].state.clone();
+    assert!(
+        matches!(&before, WorkState::NeedsConfirmation { findings }
+            if findings.iter().any(|f| f.id == "operation:OP2:kind")),
+        "确认前应保留类别缺项：{before:?}"
+    );
+    store.confirm_page_drafts(IMPORTED, "OP2", "工艺员")?;
+    let still_open = store.project(IMPORTED)?.route[0].state.clone();
+    assert!(
+        matches!(&still_open, WorkState::NeedsConfirmation { findings }
+            if findings.iter().any(|f| f.id == "operation:OP2:kind")),
+        "只确认步骤时类别缺项仍应保留：{still_open:?}"
+    );
+
+    let turn = store.start_turn(
+        &conversation.id,
+        message("补类别"),
+        ChatMode::Dispatch,
+        model(),
+    )?;
+    let base_version = store.versioned_page(IMPORTED, "OP2")?.version;
+    store.draft_operation(
+        IMPORTED,
+        "OP2",
+        &turn.id,
+        &agent(),
+        base_version,
+        OperationDraft {
+            kind: Some(OperationKind::Prefabrication),
+            no_new_material: Some(true),
+            materials: None,
+            rationale: "按预制工序编制".into(),
+            sources: Vec::new(),
+        },
+    )?;
+    store.finish_turn(&turn.id, TurnOutcome::Completed)?;
+    let confirmed = store.confirm_page_drafts(IMPORTED, "OP2", "工艺员")?;
+    assert!(
+        confirmed
+            .iter()
+            .all(|w| matches!(w.state, WriteState::Confirmed { .. }))
+    );
+    let project = store.project(IMPORTED)?;
+    assert_eq!(project.route[0].kind, OperationKind::Prefabrication);
+    assert_eq!(
+        project.route[0].state,
+        WorkState::Draft,
+        "确认类别后路线状态应立即刷新，不再等待类别确认"
+    );
+    Ok(())
+}
+
 fn recover_legacy_orphan(confirm: bool) -> TestResult {
     let (_dir, mut store) = store()?;
     let baseline = store.page(ID, "OP2")?;

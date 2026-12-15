@@ -20,7 +20,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::author::{RecipeMaterial, build_materials, check_kind_change};
 use crate::edit::{apply_value, editable_fields, field_value};
 use crate::error::{Result, StoreError};
-use crate::review::{mark_operation_edited, required};
+use crate::review::{mark_operation_confirmed, mark_operation_edited, required};
 use crate::store::{
     Store, from_json, now, page_conflict, save_page, save_project, sql_int, to_json, uint,
 };
@@ -1495,9 +1495,18 @@ impl Store {
         let writer = Actor::Engineer {
             name: Some(by.clone()),
         };
+        let project = if confirmed {
+            let mut project = self.project(id)?;
+            let pages = self.pages(id)?;
+            mark_operation_confirmed(&mut project, &pages, &page);
+            Some(project)
+        } else {
+            None
+        };
         let tx = self.db.savepoint()?;
-        if confirmed {
+        if let Some(project) = &project {
             save_page(&tx, id, &page, &writer, None, None)?;
+            save_project(&tx, project)?;
         }
         for (turn_id, cid) in &turns {
             for w in out.iter().filter(|w| w.turn_id == *turn_id) {

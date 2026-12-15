@@ -199,6 +199,44 @@ pub(crate) fn mark_operation_edited(project: &mut Project, operation_id: &str) {
     }
 }
 
+/// 确认工作页草稿后刷新所属工序状态。工程师确认的类别不再算导入缺项，其余导入待核项保留。
+pub(crate) fn mark_operation_confirmed(
+    project: &mut Project,
+    pages: &[Page],
+    confirmed_page: &Page,
+) {
+    let Some(op) = project
+        .route
+        .iter_mut()
+        .find(|entry| entry.id == confirmed_page.operation_id)
+    else {
+        return;
+    };
+    let kind_target = FieldRef::Operation {
+        operation_id: op.id.clone(),
+    };
+    let kind_decided = pages
+        .iter()
+        .filter(|page| page.operation_id == op.id)
+        .chain(std::iter::once(confirmed_page))
+        .flat_map(|page| &page.overrides)
+        .any(|entry| {
+            entry.field == kind_target
+                && entry.basis.kind == SourceKind::Engineer
+                && !entry.after.trim().is_empty()
+        });
+    let mut open = open_route_findings(op);
+    if kind_decided {
+        let kind_id = format!("operation:{}:kind", op.code);
+        open.retain(|finding| finding.id != kind_id);
+    }
+    op.state = if open.is_empty() {
+        WorkState::Draft
+    } else {
+        WorkState::NeedsConfirmation { findings: open }
+    };
+}
+
 /// 按新修订的复审结果更新有页面的工序状态。
 fn update_states(project: &mut Project, pages: &[Page], findings: &[Finding]) {
     for op in &mut project.route {
