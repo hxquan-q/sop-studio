@@ -1417,6 +1417,7 @@ fn kind(e: &RenderError) -> &'static str {
         RenderError::Screenshot(_) => "截图无效",
         RenderError::Spawn(_) => "无法启动",
         RenderError::Invalid(_) => "参数无效",
+        RenderError::Image(_) => "图片处理失败",
         RenderError::Io(_) => "读写文件失败",
         RenderError::Restore(_) => "恢复显示失败",
         RenderError::Broken => "会话已中断",

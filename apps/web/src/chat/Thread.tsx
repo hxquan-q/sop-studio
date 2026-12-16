@@ -1,6 +1,6 @@
 import {
   Activity, ArrowUpRight, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Copy, FileSpreadsheet, FileText, GitMerge, Hourglass, Image,
-  Layers, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
+  ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { Markdown } from "@/components/markdown";
@@ -22,6 +22,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
 import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
+import { BrandMark } from "../shell/BrandMark";
 import { ApiError } from "../lib/api";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
 import { formatBytes, sourceKindLabels } from "../lib/labels";
@@ -121,12 +122,10 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
           <MessageScrollerItem key={group.key} messageId={group.key}>
             <Message>
               <MessageContent className="gap-2.5 @min-[32rem]/agent:gap-3">
-                {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-1.5 px-0 text-xs font-normal">
-                  <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary text-primary-foreground">
-                    <Layers className="size-3.5" aria-hidden="true" />
-                  </span>
-                  <span className="text-sm font-semibold text-foreground">SOP Agent</span>
-                  <span className="border-l pl-2 text-muted-foreground">{modeLabels[turn.mode]}</span>
+                {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-2 px-0 text-xs font-normal">
+                  <BrandMark className="size-6 rounded-md [&_svg]:size-3.5" />
+                  <span className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">SOP Agent</span>
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{modeLabels[turn.mode]}</span>
                 </MessageHeader>}
                 <TurnBlocks blocks={handoff ? group.blocks.filter((block) => block !== handoff) : group.blocks}
                   ctx={ctx} live={live} isTail={isTail} turn={turn} />
@@ -144,7 +143,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                 </div>}
                 {isTail && handoff && ctx.ws && (
                   <section aria-label="本轮产物" id={blockAnchorId(turn.id, handoff.key)} tabIndex={-1}
-                    className="min-w-0 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
+                    className="min-w-0 rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
                     <ArtifactCard artifact={handoff.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} primaryDownload />
                   </section>
                 )}
@@ -292,7 +291,7 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
             </Attachment>
           ))}
           {message.text.trim() && <Bubble variant="muted" align="end" className="max-w-[94%] @min-[32rem]/agent:max-w-[84%]">
-            <BubbleContent className="rounded-tr-sm border-border/60 bg-primary-soft! text-sm/6 whitespace-pre-wrap wrap-anywhere">{message.text}</BubbleContent>
+            <BubbleContent className="rounded-xl rounded-br-sm border border-border bg-muted px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>}
           <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
@@ -346,8 +345,8 @@ function TurnBlocks({ blocks, ctx, live, isTail, turn }: {
       const running = live && isTail && index === groups.length - 1;
       return (
         <details key={group.key} aria-label="执行记录" open={!settled}
-          className="group/process min-w-0 rounded-lg border border-border/75 bg-canvas/70">
-          <summary className="flex min-h-9 min-w-0 cursor-pointer list-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+          className="group/process min-w-0 rounded-lg border border-border bg-card">
+          <summary className="flex min-h-9 min-w-0 cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 text-xs text-muted-foreground outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             {running
               ? <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 text-primary motion-safe:animate-spin" />
               : <Activity aria-hidden="true" className="size-3.5 shrink-0" />}

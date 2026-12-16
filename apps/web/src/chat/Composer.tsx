@@ -45,7 +45,7 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 
 const WORKBOOK = /\.xlsx$/i;
 const NO_MENTIONS: string[] = [];
-const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1 px-2 text-xs aria-disabled:opacity-50";
+const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1.5 rounded-lg px-3 text-xs aria-disabled:opacity-50";
 
 export function Composer({
   draftKey, draftProjectId, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
@@ -420,7 +420,7 @@ export function Composer({
         <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
         <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
       </div>}
-      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-lg border-input bg-card focus-within:border-primary/65">
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-xl border border-border bg-card shadow-[var(--shadow-card)] transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/15">
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
@@ -431,7 +431,7 @@ export function Composer({
               return label !== undefined && words.every((word) => label.includes(word));
             });
           }}>
-          <MentionInput asChild className="max-h-[min(12rem,22dvh)] min-h-11 rounded-none border-0 bg-transparent px-3 pt-2.5 pb-2 text-sm/6 @min-[32rem]/agent:min-h-14 focus-visible:ring-0">
+          <MentionInput asChild className="max-h-[min(12rem,22dvh)] min-h-12 rounded-none border-0 bg-transparent px-4 pt-3 pb-2 text-[15px]/6 @min-[32rem]/agent:min-h-14 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
               aria-labelledby={undefined} aria-describedby={fileBlocker} onKeyDown={onKeyDown}
               onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
@@ -461,11 +461,11 @@ export function Composer({
               }} remove={(id) => { remove(id); inputRef.current?.focus({ preventScroll: true }); }} />
           </InputGroupAddon>
         )}
-        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-1 gap-y-1 rounded-b-lg border-t border-border/70 bg-canvas/60 px-1.5 py-1.5 @min-[28rem]/agent:px-2.5">
+        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-1 gap-y-1 rounded-b-xl border-t border-border/70 bg-muted/30 px-2 py-1.5 @min-[28rem]/agent:px-2.5">
           <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-0.5 @min-[28rem]/agent:gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
-                <InputGroupButton size="icon-sm" className="rounded-md text-foreground" aria-label="添加文件" disabled={workbookLocked}
+                <InputGroupButton size="icon-sm" className="rounded-lg text-muted-foreground hover:text-foreground" aria-label="添加文件" disabled={workbookLocked}
                   onClick={() => fileInput.current?.click()}>
                   <Paperclip />
                 </InputGroupButton>
@@ -479,7 +479,7 @@ export function Composer({
             }} />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <InputGroupButton className="h-8 gap-1 rounded-md px-1.5 text-xs text-foreground" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
+                <InputGroupButton className="h-8 gap-1 rounded-lg px-2 text-xs text-foreground" aria-label={`模式：${modeLabels[mode]}`} disabled={disabled}>
                   <ModeIcon className="hidden text-primary @min-[22rem]/agent:block" />{modeLabels[mode]}<ChevronDown className="text-muted-foreground" />
                 </InputGroupButton>
               </DropdownMenuTrigger>
@@ -561,7 +561,7 @@ export function Composer({
       </InputGroup>
       {dragging && (
         <div aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-primary bg-primary-soft/95 text-primary">
+          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-border bg-background/95 text-foreground shadow-[var(--shadow-card)]">
           <FileUp className="size-6" />
           <p className="font-medium">松开以加入草稿</p>
           <span className="text-xs">路线 / BOM / STEP / 成品 SOP</span>

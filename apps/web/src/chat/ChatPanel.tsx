@@ -454,7 +454,7 @@ export function ChatPanel({
     <section ref={chatRegion} tabIndex={-1} aria-label="对话"
       className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={cid} autoScroll>
-      <header className="flex min-h-11 shrink-0 items-center gap-2 border-b px-3 py-1.5 @min-[28rem]/agent:px-5">
+      <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
         <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
         <div className="min-w-0 flex-1 @min-[34rem]/agent:flex @min-[34rem]/agent:items-center @min-[34rem]/agent:gap-2">
           <div className="flex min-w-0 items-center gap-2">

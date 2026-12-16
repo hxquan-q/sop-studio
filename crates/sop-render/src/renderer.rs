@@ -20,7 +20,7 @@ use sop_model::{
 use crate::camera::{Bounds, Orbit, Vec3, add, dot, norm, scale, sub};
 use crate::plan::{self, Mark, panel_finding};
 use crate::session::{Link, Session};
-use crate::{RenderError, RenderedView, ViewRequest};
+use crate::{FocusOcclusion, RenderError, RenderedView, ViewRequest};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 冷读大装配实测接近 36 分钟，留足余量。
@@ -150,6 +150,8 @@ struct Sight {
     hit: Option<Hit>,
     /// 第一个可见命中落在自身上的射线数。
     seen: usize,
+    /// 第一个可见命中落在别的实例上时，按遮挡实例路径计数。
+    blockers: BTreeMap<String, u32>,
 }
 
 /// 拾取时对照的截图。
@@ -356,6 +358,37 @@ impl Renderer {
         occurrence: &str,
     ) -> Result<CadCandidateBounds, RenderError> {
         Ok(self.placed_occurrence(occurrence)?.0)
+    }
+
+    /// 这个实例包含的可见实体场景名，用于 SolidCraft 的只读检查命令。
+    pub fn occurrence_bodies(&mut self, occurrence: &str) -> Result<Vec<String>, RenderError> {
+        let path = parse_path(occurrence)?;
+        let value = self.occurrence_properties(&path)?;
+        let names: Vec<String> = value
+            .get("bodies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|body| body.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if names.is_empty() {
+            return Err(RenderError::Invalid(format!(
+                "实例 {occurrence} 没有可检查的实体"
+            )));
+        }
+        Ok(names)
+    }
+
+    /// 用 SolidCraft 原生孔检查读取一个实体的孔、沉孔和螺纹。
+    pub fn inspect_holes(&mut self, body: &str) -> Result<Value, RenderError> {
+        self.session
+            .command("inspect.holes", json!({ "body": body }), STEP_TIMEOUT)
+    }
+
+    /// 用 SolidCraft 原生干涉与间距检查比较实体。
+    pub fn inspect_clearance(&mut self, params: Value) -> Result<Value, RenderError> {
+        self.session
+            .command("inspect.clearance", params, STEP_TIMEOUT)
     }
 
     /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
@@ -871,13 +904,24 @@ impl Renderer {
         for (part, chunk) in focus.iter().zip(entries.chunks(RAYS_PER_FOCUS)) {
             let mut sight = Sight::default();
             for entry in chunk {
-                let first = first_visible(entry, hidden, shown, cut)?;
-                // 截图之外的命中不算看得见。
-                if let Some(hit) =
-                    first.filter(|hit| hit.path.starts_with(&part.path) && in_frame(hit.point))
-                {
+                let hits = visible_hits(entry, hidden, shown, cut)?;
+                let Some(first) = hits.first() else {
+                    continue;
+                };
+                // 截图之外的命中既不算看得见，也不算遮挡。
+                if !in_frame(first.point) {
+                    continue;
+                }
+                if first.path.starts_with(&part.path) {
                     sight.seen += 1;
-                    sight.hit.get_or_insert(hit);
+                    sight.hit.get_or_insert_with(|| first.clone());
+                } else if hits
+                    .iter()
+                    .skip(1)
+                    .any(|hit| hit.path.starts_with(&part.path))
+                {
+                    // 这条射线后面确实命中焦点件，前面的可见实例才算遮挡，包围盒空角旁路过的件不算。
+                    *sight.blockers.entry(join(&first.path)).or_insert(0) += 1;
                 }
             }
             sights.push(sight);
@@ -999,10 +1043,33 @@ impl Renderer {
             };
             instances.push((name, join(&part.path), mark));
         }
-        let (mut marks, mut missed) = callout_marks(&instances, false);
+        let occlusions = shot
+            .sights
+            .iter()
+            .enumerate()
+            .filter(|(_, sight)| sight.seen < RAYS_PER_FOCUS && !sight.blockers.is_empty())
+            .filter_map(|(index, sight)| {
+                let focus = join(&shot.focus.get(index)?.path);
+                let mut blockers: Vec<(&String, &u32)> = sight.blockers.iter().collect();
+                blockers.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                Some(FocusOcclusion {
+                    focus,
+                    blockers: blockers
+                        .into_iter()
+                        .take(3)
+                        .map(|(path, _)| path.clone())
+                        .collect(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let blocked_by = |path: &str| -> Option<String> {
+            let found = occlusions.iter().find(|item| item.focus == path)?;
+            Some(found.blockers.join("、"))
+        };
+        let (mut marks, mut missed) = callout_marks(&instances, false, &blocked_by);
         let mut layout = plan::layout(request.rect, size, &request.view_id, &marks);
         if layout.crowded {
-            (marks, missed) = callout_marks(&instances, true);
+            (marks, missed) = callout_marks(&instances, true, &blocked_by);
             layout = plan::layout(request.rect, size, &request.view_id, &marks);
         }
         findings.extend(missed);
@@ -1036,6 +1103,23 @@ impl Renderer {
             explode: shot.explode,
             section: shot.section,
         };
+        let content_share = content_share(&shot.png).unwrap_or(0.0);
+        let focus_share = if request.purpose == ViewPurpose::Overview {
+            0.0
+        } else {
+            focus_share(&shot, size)
+        };
+        let visible_focus = shot
+            .sights
+            .iter()
+            .filter(|sight| sight.hit.is_some())
+            .count();
+        let metrics = crate::RenderMetrics {
+            content_share,
+            focus_share,
+            visible_focus,
+            focus_count: shot.focus.len(),
+        };
         RenderedView {
             view: View {
                 id: request.view_id.clone(),
@@ -1049,6 +1133,8 @@ impl Renderer {
             png: shot.png,
             callouts: layout.callouts,
             findings,
+            metrics,
+            occlusions,
         }
     }
 }
@@ -1286,7 +1372,11 @@ fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String>
 
 /// 每个焦点件一个标注；`merge` 时同名焦点件合成一个标注，指向其中拾取命中、标注 ID 最小的
 /// 一件，与焦点顺序无关。另返回未命中焦点件的待核项。
-fn callout_marks(instances: &[(String, String, Mark)], merge: bool) -> (Vec<Mark>, Vec<Finding>) {
+fn callout_marks(
+    instances: &[(String, String, Mark)],
+    merge: bool,
+    blocked_by: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<Mark>, Vec<Finding>) {
     // (件名, 指向的那一件, 件数, 未命中的实例路径)
     let mut groups: Vec<(&str, &Mark, usize, Vec<&str>)> = Vec::new();
     for (name, path, mark) in instances {
@@ -1308,12 +1398,24 @@ fn callout_marks(instances: &[(String, String, Mark)], merge: bool) -> (Vec<Mark
         .into_iter()
         .map(|(name, kept, count, missed)| {
             if !missed.is_empty() {
+                let blockers: Vec<String> = missed
+                    .iter()
+                    .filter_map(|path| blocked_by(path))
+                    .collect();
+                let blocked = if blockers.is_empty() {
+                    String::new()
+                } else {
+                    format!("，挡在前面的是 {}", blockers.join("；"))
+                };
                 let (message, actual) = if count == 1 {
-                    ("焦点件被遮挡或未命中，请核对标注位置".to_owned(), None)
+                    (
+                        format!("焦点件被遮挡或未命中{blocked}，请隐藏遮挡件或换视角后重出"),
+                        None,
+                    )
                 } else {
                     (
                         format!(
-                            "同名焦点件 {count} 件中有 {} 件被遮挡或未命中，请核对标注位置",
+                            "同名焦点件 {count} 件中有 {} 件被遮挡或未命中{blocked}，请核对标注位置",
                             missed.len()
                         ),
                         Some(missed.join("、")),
@@ -1528,14 +1630,14 @@ fn focus_share(shot: &Shot, [width, height]: [u32; 2]) -> f64 {
 }
 
 /// 一条射线由近到远的命中里，第一个在当前显示状态下可见的；被剖掉一侧的命中不算。
-fn first_visible(
+fn visible_hits(
     entry: &Value,
     hidden: &[Vec<u64>],
     shown: Option<&[Vec<u64>]>,
     cut: Option<Cut>,
-) -> Result<Option<Hit>, RenderError> {
+) -> Result<Vec<Hit>, RenderError> {
     let items = match entry {
-        Value::Null => return Ok(None),
+        Value::Null => return Ok(Vec::new()),
         Value::Array(items) => items,
         _ => {
             return Err(RenderError::Protocol(
@@ -1543,6 +1645,7 @@ fn first_visible(
             ));
         }
     };
+    let mut hits = Vec::with_capacity(items.len());
     for item in items {
         let point = item
             .get("point")
@@ -1562,10 +1665,20 @@ fn first_visible(
             shown.is_some_and(|shown| !shown.iter().any(|prefix| path.starts_with(prefix)));
         let cut_away = cut.is_some_and(|cut| cut.removes(point));
         if !is_hidden && !outside && !cut_away {
-            return Ok(Some(Hit { point, path }));
+            hits.push(Hit { point, path });
         }
     }
-    Ok(None)
+    Ok(hits)
+}
+
+#[cfg(test)]
+fn first_visible(
+    entry: &Value,
+    hidden: &[Vec<u64>],
+    shown: Option<&[Vec<u64>]>,
+    cut: Option<Cut>,
+) -> Result<Option<Hit>, RenderError> {
+    Ok(visible_hits(entry, hidden, shown, cut)?.into_iter().next())
 }
 
 /// 焦点件被遮挡时依次尝试的备选视角：先翻到对面（如腔体开口侧），再试正俯视开口侧，局部视图再补其余方位。
@@ -2342,7 +2455,19 @@ mod tests {
             view.view.anchors.is_empty(),
             "盖板挡住的焦点件不能记为看得见"
         );
+        assert_eq!(
+            view.occlusions,
+            vec![crate::FocusOcclusion {
+                focus: "1/2".to_owned(),
+                blockers: vec!["1/4".to_owned()],
+            }]
+        );
         assert!(view.findings.iter().any(|f| f.message.contains("未命中")));
+        assert!(
+            view.findings
+                .iter()
+                .any(|f| f.message.contains("挡在前面的是 1/4"))
+        );
         Ok(())
     }
 
@@ -2921,6 +3046,7 @@ mod tests {
             sights: vec![Sight {
                 hit: None,
                 seen: RAYS_PER_FOCUS,
+                ..Sight::default()
             }],
             explode: None,
             section: None,

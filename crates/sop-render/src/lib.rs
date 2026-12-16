@@ -9,6 +9,7 @@ mod plan;
 mod png;
 mod renderer;
 mod session;
+mod sheet;
 
 use std::io;
 
@@ -23,6 +24,7 @@ use ts_rs::TS;
 pub use camera::projected_pixel;
 pub use renderer::viewer::{Aimed, PickHit};
 pub use renderer::{Renderer, canonical_occurrence_path};
+pub use sheet::{compose_grid, crop_png};
 
 /// 需要突出显示并加标注的装配实例。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -67,6 +69,26 @@ pub struct ViewRequest {
     pub framing: Option<sop_model::Framing>,
 }
 
+/// 一张图的构图指标，给没有读图能力的模型核对取景是否清楚。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderMetrics {
+    /// 与所在行两端背景明显不同的像素占画面比例。
+    pub content_share: f64,
+    /// 焦点件可见部分约占画面的比例。
+    pub focus_share: f64,
+    /// 被视线拾取命中的焦点件数。
+    pub visible_focus: usize,
+    /// 焦点件总数。
+    pub focus_count: usize,
+}
+
+/// 一个焦点件被其他可见实例挡住的提示。`blockers` 按挡在前面的射线数从多到少排列。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusOcclusion {
+    pub focus: String,
+    pub blockers: Vec<String>,
+}
+
 /// 出图结果：带配方的视图、图片、排好的标注和需要工程师核对的问题。
 #[derive(Debug, Clone)]
 pub struct RenderedView {
@@ -74,6 +96,8 @@ pub struct RenderedView {
     pub png: Vec<u8>,
     pub callouts: Vec<Callout>,
     pub findings: Vec<Finding>,
+    pub metrics: RenderMetrics,
+    pub occlusions: Vec<FocusOcclusion>,
 }
 
 #[derive(Debug, Error)]
@@ -92,6 +116,8 @@ pub enum RenderError {
     Screenshot(&'static str),
     #[error("出图要求无效：{0}")]
     Invalid(String),
+    #[error("图片处理失败：{0}")]
+    Image(String),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("出图后无法恢复模型显示状态：{0}")]

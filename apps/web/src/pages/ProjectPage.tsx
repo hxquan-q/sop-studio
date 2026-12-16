@@ -58,13 +58,13 @@ function StateOverview({
     count: counts.get(kind) ?? 0,
   })).filter((group) => group.count > 0);
   return (
-    <ToggleGroup type="single" aria-label="按工序状态筛选" size="sm" spacing={1}
+    <ToggleGroup type="single" aria-label="按工序状态筛选" size="sm" spacing={0}
       value={filter ?? "all"} onValueChange={(value) => onFilter(value && value !== "all" ? value as StateKind : null)}
-      className="w-full flex-wrap justify-start">
-      <ToggleGroupItem ref={allRef} value="all">全部 <span className="text-muted-foreground">{project.route.length}</span></ToggleGroupItem>
+      className="flex w-full flex-wrap justify-start gap-0.5">
+      <ToggleGroupItem ref={allRef} value="all" className="h-7 rounded-md border-0 bg-transparent px-2 text-xs data-[state=on]:bg-muted data-[state=on]:text-foreground data-[state=on]:shadow-none">全部 <span className="text-muted-foreground">{project.route.length}</span></ToggleGroupItem>
       {groups.map(({ kind, count }) => {
         const Icon = stateIcons[kind];
-        return <ToggleGroupItem key={kind} value={kind}>
+        return <ToggleGroupItem key={kind} value={kind} className="h-7 rounded-md border-0 bg-transparent px-2 text-xs data-[state=on]:bg-muted data-[state=on]:text-foreground data-[state=on]:shadow-none">
           <Icon className={stateTones[kind]} />{stateLabels[kind]} <span className="text-muted-foreground">{count}</span>
         </ToggleGroupItem>;
       })}
@@ -83,7 +83,7 @@ function ViewList({ views, pages, assetUrl }: { views: View[]; pages: Page[]; as
         const asset =
           view.source.kind === "historical" || view.source.kind === "fixedAsset" ? view.source.asset : uses[0]?.panel.image;
         return (
-          <li key={view.id} className="grid gap-2.5 rounded-lg border bg-card p-3">
+          <li key={view.id} className="grid gap-2.5 rounded-lg border border-border bg-card p-3">
             <div className="grid h-35 place-items-center rounded-md bg-muted">
               {asset ? <img className="max-h-35 max-w-full object-contain" src={assetUrl(asset)} alt="" loading="lazy" /> : <span className="text-xs text-muted-foreground">无预览图</span>}
             </div>
@@ -139,7 +139,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
   }, [pages]);
   const activeRoute = project.route.length > 0;
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
+    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-5 bg-background px-4 py-5 @min-[40rem]/canvas:px-6">
       <WorkbenchPageHeader title={project.name} titleId="project-overview-title" className="[&_h1]:text-lg/7"
         meta={<dl className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
           {project.model && <div className="flex min-w-0 flex-wrap gap-x-1.5">
@@ -163,7 +163,7 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
           <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
           <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
         </TabsList>
-        <TabsContent value="route" className="overflow-hidden rounded-lg border bg-card">
+        <TabsContent value="route" className="overflow-hidden rounded-lg border border-border bg-card">
           {activeRoute ? <>
           <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
             <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} allRef={allFilter} /></div>

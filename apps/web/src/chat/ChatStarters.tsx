@@ -6,6 +6,7 @@ import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
 import type { Reference } from "../model/Reference";
 import { FolderRecognition } from "../shell/FolderRecognition";
+import { cn } from "@/lib/utils";
 import type { Workspace } from "./labels";
 
 type Starter = { label: string; route: Route } | { label: string; prompt: string };
@@ -94,41 +95,45 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
   const steps = nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
   return (
     <Empty role="region" aria-label="对话起点"
-      className="w-full max-w-lg flex-none items-stretch gap-4 border-0 p-4 text-left text-wrap">
+      className="w-full max-w-[34rem] flex-none items-stretch gap-5 border-0 p-4 text-left text-wrap">
       <EmptyHeader className="max-w-none min-w-0 flex-row items-center gap-3">
-        <EmptyMedia variant="icon" className="mb-0 bg-primary-soft text-primary"><Layers aria-hidden="true" /></EmptyMedia>
+        <EmptyMedia variant="icon" className="mb-0 size-9! rounded-lg border border-border bg-background text-foreground shadow-[var(--shadow-card)] [&_svg:not([class*='size-'])]:size-4!">
+          <Layers aria-hidden="true" />
+        </EmptyMedia>
         <div className="min-w-0">
-          <h3 className="text-base font-semibold">{opened ? "还没有消息" : "开始新对话"}</h3>
-          <p className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-            <FolderKanban aria-hidden="true" className="size-3 shrink-0" />
+          <h3 className="text-[18px] font-semibold tracking-[-0.01em]">{opened ? "还没有消息" : "开始新对话"}</h3>
+          <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
             <span className="wrap-anywhere">{workspace?.project.name ?? "未归项目"}</span>
           </p>
         </div>
       </EmptyHeader>
       {workspace && folder && workspace.projectId === folder.projectId && <FolderRecognition project={workspace.project} state={folder} />}
       {(steps.length > 0 || canEdit || onPickWorkbook) && (
-        <EmptyContent className="max-w-none items-stretch gap-2 border-t pt-3 text-left text-wrap">
-          <div className="flex min-w-0 flex-wrap gap-2">
+        <EmptyContent className="max-w-none items-stretch gap-2.5 border-t border-border pt-4 text-left text-wrap">
+          <div className="grid min-w-0 gap-2 @min-[24rem]/agent:grid-cols-2">
             {steps.map((step, index) => {
               const disabled = "prompt" in step && draft.length > 0;
               const Icon = "route" in step ? FolderKanban : step === WHOLE_BOOK ? FileSpreadsheet : PencilLine;
               return (
-                <Button type="button" key={step.label} variant={index === 0 && !disabled ? "default" : "outline"} disabled={disabled}
+                <Button type="button" key={step.label} variant="default" disabled={disabled}
                   onClick={() => "prompt" in step ? onFill(step.prompt) : onNavigate(step.route)}
-                  className="h-auto min-h-8 max-w-full justify-start text-left whitespace-normal">
-                  <Icon data-icon="inline-start" />
-                  <span className="min-w-0 wrap-anywhere">{step.label}</span>
-                  {"route" in step && <ArrowRight data-icon="inline-end" />}
+                  className={cn("group h-auto min-h-11 w-full justify-start gap-2.5 rounded-lg border border-border bg-background px-3 py-2 text-left text-[13px] font-medium whitespace-normal text-foreground shadow-none transition-colors hover:border-border hover:bg-muted/60 hover:text-foreground disabled:opacity-50")}>
+                  <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground transition-colors group-hover:bg-background group-hover:text-foreground">
+                    <Icon className="size-3.5" />
+                  </span>
+                  <span className="min-w-0 flex-1 wrap-anywhere">{step.label}</span>
+                  {"route" in step && <ArrowRight data-icon="inline-end" className="text-muted-foreground transition-transform group-hover:translate-x-0.5" />}
                 </Button>
               );
             })}
             {!workspace && onPickWorkbook && (
-              <Button type="button" onClick={onPickWorkbook}>
+              <Button type="button" onClick={onPickWorkbook} className="h-auto min-h-11 justify-start gap-2.5 rounded-lg px-3 py-2 text-[13px]">
                 <Paperclip data-icon="inline-start" />添加项目资料
               </Button>
             )}
             {!steps.length && canEdit && (
-              <Button type="button" variant={onPickWorkbook ? "outline" : "default"} onClick={onCompose}>
+              <Button type="button" variant={onPickWorkbook ? "outline" : "default"} onClick={onCompose} className="h-auto min-h-11 justify-start gap-2.5 rounded-lg px-3 py-2 text-[13px]">
                 <PencilLine data-icon="inline-start" />撰写消息
               </Button>
             )}

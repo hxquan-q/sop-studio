@@ -44,6 +44,7 @@ use crate::routes::{ApiResult, AppState, with_store};
 
 mod cad;
 pub(crate) mod cad_choice;
+mod cad_inspect;
 mod cad_placements;
 mod cad_preview;
 mod cad_query;
@@ -280,9 +281,19 @@ const TOOLS: &[ToolDef] = &[
         description: "用 SolidCraft 测量当前 STEP 几何。测量结果不是公差、力矩或工艺要求。",
     },
     ToolDef {
+        name: "cad_holes",
+        access: Access::All,
+        description: "用 SolidCraft 原生只读检查指定实例实体上的孔：孔径、深度、沉孔/锥孔和孔组，供核对螺孔、过孔与紧固件规格。孔是几何事实，不替代工艺要求。",
+    },
+    ToolDef {
+        name: "cad_clearance",
+        access: Access::All,
+        description: "用 SolidCraft 原生只读检查实例之间的干涉和间距：overlaps 是共享体积的实体对，near 是小于 clearance 毫米的实体对，nearest 给出每个实体的最近对象。只检查实体，报告里只给一个实例且没有 against 时没有对照对象；结果不是工艺公差。",
+    },
+    ToolDef {
         name: "cad_preview",
         access: Access::All,
-        description: "临时试拍一张 CAD 图，比较视角、检查可见面与标注依据；不挂图、不确认选件。可按 reuse 补 slot 调 render 正式提交，图位比例不同时需复核。",
+        description: "临时试拍一张 CAD 图，比较视角、检查可见面与标注依据；不挂图、不确认选件。可用 directions 或 viewDirections 一次拍 2 到 4 个观察方向并返回带 A/B/C/D 标记的对照页、各视角 composition 和 best 推荐，适合先选角度。可按选中视角的 reuse 补 slot 调 render 正式提交，图位比例不同时需复核。",
     },
     ToolDef {
         name: "import_findings",
@@ -332,12 +343,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_status",
         access: Access::All,
-        description: "查出图作业的进度和结果。完成后可用 render_targets 传 pageId、slot（分格时加 cell）核对当前图位的实例与标注。",
+        description: "查出图作业的进度和结果。作业完成后，已挂到页上的配图会随结果返回（模型能读图时）；先看实际图片和 findings 再决定是否补拍或重出。也可用 render_targets 传 pageId、slot（分格时加 cell）核对当前图位的实例与标注。",
     },
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看项目里的一张 PNG 或 JPEG 图片，如 page 返回的配图路径。没有实际启用读图时不返回图片，须标记待人工核图。",
+        description: "看项目里的一张 PNG 或 JPEG 图片，如 page 返回的配图路径或操作员引用的图。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
@@ -492,6 +503,7 @@ fn input_schema(name: &str) -> Value {
         ),
         "cad_properties" | "cad_pick" => cad::schema(name),
         "cad_topology" | "cad_measure" => cad_query::schema(name),
+        "cad_holes" | "cad_clearance" => cad_inspect::schema(name),
         "cad_preview" => cad_preview::schema(),
         "list_projects" | "project" | "tasks" | "files" => object(json!({"offset": offset}), &[]),
         "start_investigation" => object(json!({}), &[]),
@@ -606,7 +618,21 @@ fn input_schema(name: &str) -> Value {
         ),
         "render_status" => object(json!({"jobId": text("render 返回的作业号")}), &["jobId"]),
         "view_image" => object(
-            json!({"path": text("相对项目目录的路径，如 media/A05-0.png")}),
+            json!({
+                "path": text("相对项目目录的路径，如 media/A05-0.png"),
+                "crop": {
+                    "type": "object",
+                    "description": "可选：按原图像素范围裁剪后返回 PNG，只支持 PNG 图片",
+                    "properties": {
+                        "x": {"type": "integer", "minimum": 0},
+                        "y": {"type": "integer", "minimum": 0},
+                        "width": {"type": "integer", "minimum": 1},
+                        "height": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["x", "y", "width", "height"],
+                    "additionalProperties": false,
+                },
+            }),
             &["path"],
         ),
         "write_page" => object(
@@ -728,6 +754,8 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_pick" => "拾取装配表面",
         "cad_topology" => "检查实体几何",
         "cad_measure" => "测量 CAD 几何",
+        "cad_holes" => "检查装配孔",
+        "cad_clearance" => "检查干涉与间距",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -1033,7 +1061,8 @@ fn approvals(events: &[ChatEvent]) -> (bool, Vec<String>) {
 /// 交给模型的结果。
 struct Output {
     text: String,
-    image: Option<(&'static str, String)>,
+    /// 同时交给模型的图片（MIME 和 base64）；没有读图权限时会在记录前清空。
+    images: Vec<(&'static str, String)>,
     workbook: Option<WorkbookArtifact>,
     render_job_id: Option<String>,
     /// 这次调用写过的页。
@@ -1044,7 +1073,7 @@ impl Output {
     fn json(value: Value) -> Self {
         Self {
             text: value.to_string(),
-            image: None,
+            images: Vec::new(),
             workbook: None,
             render_job_id: None,
             pages: Vec::new(),
@@ -1208,8 +1237,19 @@ struct SkillArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PathArgs {
     path: String,
+    crop: Option<CropArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CropArgs {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Deserialize)]
@@ -1426,7 +1466,7 @@ async fn call(
     let result = match tool.name {
         "view_image" => execute_image(state, &ctx, &caller, args).await,
         name if exploring => cad::execute(state, &ctx, name, args, &caller).await,
-        _ => execute(state, &ctx, tool.name, args).await,
+        _ => execute(state, &ctx, &caller, tool.name, args).await,
     };
     let mut cad_question = None;
     let (mut outcome, mut output) = match result {
@@ -1456,7 +1496,7 @@ async fn call(
                 outcome,
                 Output {
                     text: e.message,
-                    image: None,
+                    images: Vec::new(),
                     workbook: None,
                     render_job_id: None,
                     pages: Vec::new(),
@@ -1471,15 +1511,15 @@ async fn call(
             && outcome == ToolOutcome::Ok
             && !caller.is_current(&preview_state, store, &ctx)
         {
-            output.image = None;
+            output.images.clear();
             output.text = "会话已变更，请重新查询 CAD".into();
             outcome = ToolOutcome::Blocked {
                 reason: output.text.clone(),
                 code: None,
             };
         }
-        if output.image.is_some() && !caller.is_allowed(&preview_state, store, &ctx) {
-            output.image = None;
+        if !output.images.is_empty() && !caller.is_allowed(&preview_state, store, &ctx) {
+            output.images.clear();
             output.text = IMAGE_REQUIRES_VISION.into();
             outcome = ToolOutcome::Blocked {
                 reason: output.text.clone(),
@@ -1503,16 +1543,16 @@ async fn call(
                 cad_question,
             },
         )?;
-        Ok((outcome != ToolOutcome::Ok, output.image, output.text))
+        Ok((outcome != ToolOutcome::Ok, output.images, output.text))
     })
     .await;
-    let (is_error, image, text) = match recorded {
+    let (is_error, images, text) = match recorded {
         Ok(result) => result,
         Err(e) => return refused(&format!("工具已执行，但记录结果失败：{}", e.message)),
     };
 
     let mut content = Vec::new();
-    if let Some((mime, data)) = image {
+    for (mime, data) in images {
         content.push(json!({"type": "image", "data": data, "mimeType": mime}));
     }
     content.push(json!({"type": "text", "text": text}));
@@ -1616,16 +1656,47 @@ fn read_project_image(store: &Store, ctx: &Ctx, args: Value) -> sop_store::Resul
         )));
     }
     let bytes = std::fs::read(&path).map_err(|_| missing())?;
+    let (bytes, cropped) = match a.crop {
+        None => (bytes, None),
+        Some(_) if ext != "png" => {
+            return Err(StoreError::Invalid("只能裁剪 PNG 图片".into()));
+        }
+        Some(crop) => {
+            let bytes = sop_render::crop_png(&bytes, crop.x, crop.y, crop.width, crop.height)
+                .map_err(|e| match e {
+                    sop_render::RenderError::Image(message) => StoreError::Invalid(message),
+                    other => StoreError::Invalid(other.to_string()),
+                })?;
+            (bytes, Some((crop.x, crop.y, crop.width, crop.height)))
+        }
+    };
+    let size = bytes.len() as u64;
+    if size > MAX_IMAGE_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "图片 {} 超过 {} MB",
+            a.path,
+            MAX_IMAGE_BYTES / 1024 / 1024
+        )));
+    }
+    let cropped = cropped.map_or_else(String::new, |(x, y, width, height)| {
+        format!(" 裁剪 ({x},{y},{width},{height})")
+    });
     Ok(Output {
-        text: format!("{}（{} KB）", a.path, size.div_ceil(1024)),
-        image: Some((mime, STANDARD.encode(bytes))),
+        text: format!("{}{cropped}（{} KB）", a.path, size.div_ceil(1024)),
+        images: vec![(mime, STANDARD.encode(bytes))],
         workbook: None,
         render_job_id: None,
         pages: Vec::new(),
     })
 }
 
-async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiResult<Output> {
+async fn execute(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &ToolCaller,
+    name: &str,
+    args: Value,
+) -> ApiResult<Output> {
     match name {
         "render" => render(state, ctx, args).await,
         "open_folder" => open_folder(state, ctx, args).await,
@@ -1638,20 +1709,7 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
         "read_sheet" => originals::read_sheet(state, ctx, args).await,
         "set_file_role" => originals::set_file_role(state, ctx, args).await,
         "dispatch" => dispatch(state, ctx, args).await,
-        "render_status" => {
-            let a: JobArgs = parse(args)?;
-            let job = state
-                .renders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&a.job_id)
-                .map(|entry| entry.job.clone())
-                .filter(|job| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
-                .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
-            Ok(Output::json(
-                serde_json::to_value(job).map_err(StoreError::from)?,
-            ))
-        }
+        "render_status" => render_status(state, ctx, caller, args).await,
         _ => {
             let jobs = Arc::clone(&state.renders);
             let (ctx, name) = (ctx.clone(), name.to_owned());
@@ -1665,6 +1723,86 @@ async fn execute(state: &AppState, ctx: &Ctx, name: &str, args: Value) -> ApiRes
             .await
         }
     }
+}
+
+/// 查询一次出图作业。完成后把该作业挂上的图位图片（有读图权限时）一并交给模型，
+/// 让 Agent 像读图核验一样直接看到成品，而不必再猜路径或额外多走一轮。
+async fn render_status(
+    state: &AppState,
+    ctx: &Ctx,
+    caller: &ToolCaller,
+    args: Value,
+) -> ApiResult<Output> {
+    let a: JobArgs = parse(args)?;
+    let (job, saved_panels) = renders::queued(&state.renders, &a.job_id)
+        .filter(|(job, _)| ctx.project_id.as_deref() == Some(job.project_id.as_str()))
+        .ok_or_else(|| ApiError::bad_request(format!("本项目没有出图作业 {}", a.job_id)))?;
+    let state_for_store = state.clone();
+    let ctx_for_store = ctx.clone();
+    let caller_for_store = caller.clone();
+    let job_for_store = job.clone();
+    let panels_for_store = saved_panels.clone();
+    let output = with_store(state, move |store| {
+        let mut value = serde_json::to_value(&job_for_store)?;
+        let mut images = Vec::new();
+        if matches!(
+            job_for_store.state,
+            crate::renders::RenderJobState::Done { .. }
+        ) {
+            let mut panels: Vec<Value> = panels_for_store
+                .iter()
+                .map(|panel| json!({"id": panel.id, "image": panel.image}))
+                .collect();
+            if !panels.is_empty()
+                && caller_for_store.is_allowed(&state_for_store, store, &ctx_for_store)
+            {
+                let project_id = ctx_for_store.project()?;
+                let mut omitted = 0usize;
+                for (index, panel) in panels_for_store.iter().enumerate() {
+                    let reason =
+                        match store
+                            .project_file(project_id, &panel.image)
+                            .and_then(|file| {
+                                std::fs::read(&file).map_err(|_| {
+                                    StoreError::NotFound(format!("图片 {}", panel.image))
+                                })
+                            }) {
+                            Ok(bytes) if bytes.len() as u64 > MAX_IMAGE_BYTES => {
+                                Some(format!("超过 {} MB", MAX_IMAGE_BYTES / 1024 / 1024))
+                            }
+                            Ok(bytes) => {
+                                images.push(("image/png", STANDARD.encode(bytes)));
+                                None
+                            }
+                            Err(_) => Some("文件缺失或不可读".to_owned()),
+                        };
+                    if let Some(reason) = reason {
+                        panels[index]["imageOmitted"] = json!(reason);
+                        omitted += 1;
+                    }
+                }
+                if omitted > 0 {
+                    value["imagesOmitted"] = json!(omitted);
+                    value["note"] = json!(format!(
+                        "有 {omitted} 张图片未随结果返回，请标为待人工核图或用 view_image 查看"
+                    ));
+                }
+            } else if !panels.is_empty() {
+                value["manualImageReviewRequired"] = json!(true);
+                value["note"] = json!(IMAGE_REQUIRES_VISION);
+            }
+            value["panels"] = json!(panels);
+        }
+        Ok(Output {
+            text: value.to_string(),
+            images,
+            workbook: None,
+            render_job_id: None,
+            pages: Vec::new(),
+        })
+    })
+    .await?;
+    Ok(output)
 }
 
 async fn render(state: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {

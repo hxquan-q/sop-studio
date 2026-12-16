@@ -222,7 +222,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           revealWorkspace();
           chat.onSelectProject?.(id, !showCanvas);
         }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
-      <div className="min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
         <ResizablePanelGroup orientation="horizontal" groupRef={group} defaultLayout={initialLayout.current}
           onLayoutChanged={layoutChanged}>
           <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
@@ -239,7 +239,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
             </div>
           </ResizablePanel>
           <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
-            className={mode === "split" ? "hover:bg-primary/60 active:bg-primary" : "hidden"} />
+            className={mode === "split" ? "bg-border transition-colors hover:bg-foreground/30 active:bg-foreground/60" : "hidden"} />
           <ResizablePanel id="canvas" minSize={420} collapsible collapsedSize={0}>
             <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
               <CanvasFrame route={route} settingsLabel={activeProject ? "项目设置" : "设置"} onView={openArea}

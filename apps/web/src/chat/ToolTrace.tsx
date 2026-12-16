@@ -51,8 +51,8 @@ export function ToolTrace({ calls, phase, jobs, connected, anchor, questionActio
   const counts = new Map<string, number>();
   for (const { label } of rows) counts.set(label, (counts.get(label) ?? 0) + 1);
   return (
-    <Trace className="gap-0 divide-y divide-border/70 rounded-md bg-card" role="group" aria-label="工具调用">
-      {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-t-md px-2 py-1.5 text-xs text-muted-foreground tabular-nums">
+    <Trace className="gap-0 divide-y divide-border/70 overflow-hidden rounded-lg border border-border bg-card" role="group" aria-label="工具调用">
+      {calls.length > 1 && <div role="status" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 bg-muted/25 px-3 py-2 text-xs text-muted-foreground tabular-nums">
         <span className="font-medium text-foreground">工具调用 {calls.length} 次</span>
         {[...counts].map(([label, count]) =>
           <span className="max-w-full whitespace-normal" key={label}>{label} {count}</span>)}
@@ -78,10 +78,10 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
   const nextStepId = useId();
   return (
     <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 rounded-md px-2 py-1.5 hover:bg-muted/60 focus-visible:ring-inset"
+      <TraceCollapsibleTrigger className="min-h-9 w-full gap-2 rounded-lg px-3 py-1.5 hover:bg-muted/50 focus-visible:ring-inset"
         aria-describedby={nextStep ? nextStepId : undefined}>
         <TraceLine className="grid w-full flex-1 grid-cols-[1rem_minmax(0,1fr)] items-start gap-2">
-          <TraceIcon className="mt-0.5"><Icon className={cn((render?.kind === "running" || state === "running") && "text-primary motion-safe:animate-spin",
+          <TraceIcon className="mt-0.5 grid size-6! place-items-center rounded-md bg-muted/60"><Icon className={cn("size-3.5", (render?.kind === "running" || state === "running") && "text-primary motion-safe:animate-spin",
             important && "text-destructive", state === "blocked" && "text-warning")} /></TraceIcon>
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">

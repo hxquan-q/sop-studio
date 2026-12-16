@@ -226,7 +226,8 @@ impl From<RenderError> for RenderFailureCode {
             RenderError::Command { .. }
             | RenderError::Protocol(_)
             | RenderError::Screenshot(_)
-            | RenderError::Invalid(_) => Self::EngineRejected,
+            | RenderError::Invalid(_)
+            | RenderError::Image(_) => Self::EngineRejected,
             RenderError::Io(_) => Self::StorageUnavailable,
         }
     }
@@ -268,10 +269,18 @@ pub struct RenderStatus {
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, Queued>>>;
 
+/// 作业完成时实际挂到页上的图位；图归档路径按摘要命名，后续覆盖图位也不影响这里记录的旧图。
+#[derive(Debug, Clone)]
+pub(crate) struct PanelRef {
+    pub(crate) id: String,
+    pub(crate) image: String,
+}
+
 /// 一件出图作业和它占的图位（分格时带格号，见 [`place`]）；Agent 安排的还记着所在的轮次，这一轮停止时随之取消。
 pub(crate) struct Queued {
     pub(crate) job: RenderJob,
     places: Vec<String>,
+    panels: Vec<PanelRef>,
     turn_id: Option<String>,
 }
 /// 常驻的模型会话，以及排在它上面的作业。
@@ -640,6 +649,7 @@ pub(crate) async fn queue(
             Queued {
                 job: job.clone(),
                 places,
+                panels: Vec::new(),
                 turn_id: draft.as_ref().map(|d| d.turn_id.clone()),
             },
         );
@@ -690,12 +700,15 @@ pub(crate) async fn queue(
             return;
         }
         // 已取消的作业不再改回进行中或完成。
-        let set = |next: RenderJobState| {
+        let set = |next: RenderJobState, panels: Option<Vec<PanelRef>>| {
             let mut jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = jobs.get_mut(&job_id)
                 && matches!(entry.job.state, RenderJobState::Running { .. })
             {
                 entry.job.state = next;
+                if let Some(panels) = panels {
+                    entry.panels = panels;
+                }
             }
         };
         let outcome = run(work, &store, &session.session, &cancelled_reason, &set);
@@ -712,7 +725,7 @@ pub(crate) async fn queue(
         };
         let (done, progress) = final_progress(outcome.as_ref().err().copied(), total);
         if let Err(code) = outcome {
-            set(code.state());
+            set(code.state(), None);
         }
         if let Some(watch) = watch {
             watch.progress(&job_id, done, total, progress);
@@ -746,12 +759,15 @@ fn run(
     store: &Mutex<Store>,
     session: &Mutex<Option<Session>>,
     cancelled_reason: &dyn Fn() -> Option<RenderFailureCode>,
-    set: &dyn Fn(RenderJobState),
+    set: &dyn Fn(RenderJobState, Option<Vec<PanelRef>>),
 ) -> Result<usize, RenderFailureCode> {
     let stage = |stage: &str| {
-        set(RenderJobState::Running {
-            stage: stage.into(),
-        });
+        set(
+            RenderJobState::Running {
+                stage: stage.into(),
+            },
+            None,
+        );
     };
     let mut slot = session.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(code) = cancelled_reason() {
@@ -847,23 +863,39 @@ fn run(
             verify_step(&step_at_publish, &work.sha256)?;
         }
     }
+    let mut attached_panels = Vec::with_capacity(panels.len());
     for panel in panels {
+        let view_id = panel.view.id.clone();
         let stored = match &work.draft {
             Some(draft) => store.attach_view_draft(&work.project_id, &work.page_id, panel, draft),
             None => store.attach_view(&work.project_id, &work.page_id, panel),
         };
-        if let Err(error) = stored {
-            let code = match error {
-                StoreError::NotFound(_) => RenderFailureCode::PageChanged,
-                StoreError::Conflict(_) | StoreError::Invalid(_) => RenderFailureCode::SlotConflict,
-                _ => RenderFailureCode::StorageUnavailable,
-            };
-            set(code.state());
+        let page = match stored {
+            Ok(page) => page,
+            Err(error) => {
+                let code = match error {
+                    StoreError::NotFound(_) => RenderFailureCode::PageChanged,
+                    StoreError::Conflict(_) | StoreError::Invalid(_) => {
+                        RenderFailureCode::SlotConflict
+                    }
+                    _ => RenderFailureCode::StorageUnavailable,
+                };
+                set(code.state(), None);
+                return Err(code);
+            }
+        };
+        let Some(attached) = page.panels.iter().find(|entry| entry.id == view_id) else {
+            let code = RenderFailureCode::StorageUnavailable;
+            set(code.state(), None);
             return Err(code);
-        }
+        };
+        attached_panels.push(PanelRef {
+            id: attached.id.clone(),
+            image: attached.image.clone(),
+        });
     }
     let count = findings.len();
-    set(RenderJobState::Done { findings });
+    set(RenderJobState::Done { findings }, Some(attached_panels));
     Ok(count)
 }
 
@@ -924,6 +956,13 @@ pub(crate) async fn jobs(
         .collect();
     list.sort_by_key(|job| std::cmp::Reverse(job_number(&job.id)));
     Json(list)
+}
+
+/// 读作业和它完成时挂上的图位，给 `render_status` 返回这次作业实际写入的图片。
+pub(crate) fn queued(jobs: &Jobs, id: &str) -> Option<(RenderJob, Vec<PanelRef>)> {
+    let jobs = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = jobs.get(id)?;
+    Some((entry.job.clone(), entry.panels.clone()))
 }
 
 /// `GET /api/renders/{id}`。
@@ -1013,6 +1052,7 @@ mod tests {
                             state: state.clone(),
                         },
                         places: vec!["0".into()],
+                        panels: Vec::new(),
                         turn_id: turn.map(str::to_owned),
                     },
                 );
@@ -1098,6 +1138,7 @@ mod tests {
                     Queued {
                         job,
                         places: vec!["0".into()],
+                        panels: Vec::new(),
                         turn_id: None,
                     },
                 );

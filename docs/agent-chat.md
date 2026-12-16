@@ -82,9 +82,9 @@ Studio 给主、子 Agent 的是同一组内置编制技能，而不是终端插
 | 把本工序的 BOM 行、STEP 实例、配图意图和版式图位对应起来 | [cad-illustration](../crates/sop-server/guides/skills/cad-illustration.md) |
 | 独立读回修订，区分可返工问题和需要人裁定的问题 | [review-rework](../crates/sop-server/guides/skills/review-rework.md) |
 
-以支架定位为例：先确定**是哪道工序使用哪一行 BOM、用几件**，再用 `render_targets` 检查本页物料的实例、候选和图位。左右两侧同图号而本工序只装一件，不能取候选第一项出图；需工程师厘清对应位置。Studio 不在同图号的重复实例中按工序猜分；未形成可验证分配时仍由工程师在工序页指认，回答待核项不会自动变成实例绑定。若已能唯一确定，`render` 以这些实例为焦点生成定位或细节图，`render_status` 区分完成和失败。核图要重新读取 `page` 后用 `view_image` 看对应图位；看到白模、写入图位、生成 XLSX、通过复审和工程师署名是不同的结果。模型不能读图时应报告待人工核图，不报「核验通过」。
+以支架定位为例：先确定**是哪道工序使用哪一行 BOM、用几件**，再用 `render_targets` 检查本页物料的实例、候选和图位。左右两侧同图号而本工序只装一件，不能取候选第一项出图；需工程师厘清对应位置。Studio 不在同图号的重复实例中按工序猜分；未形成可验证分配时仍由工程师在工序页指认，回答待核项不会自动变成实例绑定。若已能唯一确定，`render` 以这些实例为焦点生成定位或细节图，`render_status` 区分完成和失败，完成时把这次作业实际挂上的图位 PNG 随结果返回给能读图的模型（不能读图时标记待人工核图；图片超过大小上限或不可读时在对应 panel 标 `imageOmitted` 并在结果里注明）。核图要重新读取 `page`，结合 `render_status` 返回的图片或用 `view_image` 看对应图位；看到白模、写入图位、生成 XLSX、通过复审和工程师署名是不同的结果。模型不能读图时应报告待人工核图，不报「核验通过」。
 
-Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面（只给实例路径时由 Studio 对准），`cad_topology` 和 `cad_measure` 查面、边与尺寸；`cad_topology` 也可直接按实例路径读圆柱几何，回复写明实际量到的实例。`cad_preview` 用于比较取景，不写工序页或修订；有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
+Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面（只给实例路径时由 Studio 对准），`cad_topology` 和 `cad_measure` 查面、边与尺寸；`cad_topology` 也可直接按实例路径读圆柱几何，回复写明实际量到的实例。`cad_holes` 调用 SolidCraft 原生孔检查读出实例实体的孔、沉孔和孔组；`cad_clearance` 调用原生干涉与间距检查比较实例之间的重叠和最近距离，结果只是几何，不替代工艺公差。`cad_preview` 用于比较取景，不写工序页或修订；结果里的 `composition`（`contentShare`、`focusShare`、`visibleFocus`、`focusCount`）量化主体占比和焦点命中。传入 2 到 4 个 `directions` 或 `viewDirections` 时，它按同一要求各拍一张并返回带 A/B/C/D 标记的对照页、每个视角的元数据和 `best` 选景参考。有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。`view_image` 支持对 PNG 传 `crop` 按像素裁剪放大，用来看清细小零件、标注落点或锚点。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
 
 ### 无路线调查
 

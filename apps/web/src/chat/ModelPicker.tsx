@@ -1,4 +1,4 @@
-import { ChevronDown, Eye } from "lucide-react";
+import { ChevronDown, Eye, EyeOff } from "lucide-react";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuRadioGroup,
   DropdownMenuRadioItem, DropdownMenuTrigger,
@@ -27,10 +27,11 @@ export function ModelPicker({ settings, model, disabled, onModel }: {
       <DropdownMenuTrigger asChild>
         <InputGroupButton aria-label={`模型：${label}${selectedVision ? "，能读图" : ""}`} disabled={disabled}
           title={label} className="h-8 min-w-0 max-w-20 gap-1 px-1 text-xs @min-[21rem]/agent:max-w-28 @min-[28rem]/agent:max-w-44 @min-[34rem]/agent:max-w-72">
-          {selectedVision && <Eye aria-hidden="true" />}
-          <span className="grid min-w-0 text-left leading-tight @min-[36rem]/agent:flex @min-[36rem]/agent:items-center @min-[36rem]/agent:gap-1.5">
+          {selectedVision ? <Eye aria-hidden="true" />
+            : model && selectedVision === false ? <EyeOff aria-hidden="true" className="text-muted-foreground" /> : null}
+          <span className="flex min-w-0 items-center gap-1.5 text-left leading-tight">
             <span className="truncate font-medium">{model?.model ?? "未配置模型"}</span>
-            {selectedProvider && <span className="truncate text-xs font-normal text-muted-foreground @min-[36rem]/agent:max-w-28">{selectedProvider.name}</span>}
+            {selectedProvider && <span className="hidden truncate text-xs font-normal text-muted-foreground @min-[28rem]/agent:inline @min-[36rem]/agent:max-w-28">{selectedProvider.name}</span>}
           </span>
           <ChevronDown aria-hidden="true" className="text-muted-foreground" />
         </InputGroupButton>

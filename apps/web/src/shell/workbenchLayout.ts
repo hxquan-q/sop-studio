@@ -5,7 +5,8 @@ export type CompactPane = Exclude<PaneMode, "split">;
 const MODE_KEY = "sop-studio.workbench-mode";
 const SPLIT_KEY = "sop-studio.workbench-split";
 const LEGACY_CANVAS_KEY = "sop-studio.canvas-open";
-const DEFAULT_SPLIT = 55;
+// 画布是主产物，默认略宽于对话；拖动后的比例记在本地。
+const DEFAULT_SPLIT = 44;
 
 export function preferredPane(storage: Storage): CompactPane | undefined {
   const mode = storage.getItem(MODE_KEY);
