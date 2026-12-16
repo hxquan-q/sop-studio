@@ -48,9 +48,9 @@ const shortcuts: [string, string[]][] = [
 ];
 
 const ERROR = "text-destructive wrap-anywhere";
-const sectionClass = "scroll-mt-6 border-t py-6 first:border-t-0 first:pt-0";
-const headClass = "mb-3 flex items-center justify-between gap-4";
-const titleClass = "text-base font-semibold";
+const sectionClass = "scroll-mt-6 border-b border-border pb-7 last:border-b-0 last:pb-0";
+const headClass = "mb-4 flex items-center justify-between gap-4";
+const titleClass = "text-[13px] font-semibold";
 const captionClass = "font-normal text-muted-foreground";
 /** 读图、默认、移除三列居中。 */
 const centerClass = "w-16 text-center";
@@ -130,19 +130,19 @@ function Settings({ initial }: { initial: ChatSettings }) {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 bg-card @max-[880px]/canvas:flex-col">
-      <nav className="grid w-55 flex-none content-start gap-0.5 border-r bg-sidebar px-2 py-3 @max-[880px]/canvas:flex @max-[880px]/canvas:w-auto @max-[880px]/canvas:overflow-x-auto @max-[880px]/canvas:border-r-0 @max-[880px]/canvas:border-b @max-[880px]/canvas:px-3 @max-[880px]/canvas:py-2"
+    <div className="flex h-full min-h-0 flex-1 bg-background @max-[880px]/canvas:flex-col">
+      <nav className="grid w-52 flex-none content-start gap-px border-r border-border px-3 py-5 @max-[880px]/canvas:flex @max-[880px]/canvas:w-auto @max-[880px]/canvas:overflow-x-auto @max-[880px]/canvas:border-r-0 @max-[880px]/canvas:border-b @max-[880px]/canvas:px-3 @max-[880px]/canvas:py-2"
         aria-label="设置">
         {sections.map(({ id, label, icon: Icon }) => (
           <Button key={id} type="button" variant="ghost"
-            className="justify-start gap-2 px-2.5 font-normal text-muted-foreground aria-[current=true]:bg-primary-soft aria-[current=true]:font-medium aria-[current=true]:text-primary @max-[880px]/canvas:h-7 @max-[880px]/canvas:flex-none"
+            className="h-8 justify-start gap-2 rounded-md px-2 text-[13px] font-normal text-muted-foreground aria-[current=true]:bg-muted aria-[current=true]:font-medium aria-[current=true]:text-foreground @max-[880px]/canvas:h-8 @max-[880px]/canvas:flex-none"
             aria-current={id === current ? "true" : undefined} onClick={() => jump(id)}>
             <Icon />{label}
           </Button>
         ))}
       </nav>
-      <div className="min-w-0 flex-1 overflow-auto px-8 pt-6 pb-12 @max-[880px]/canvas:px-4 @max-[880px]/canvas:pt-5 @max-[880px]/canvas:pb-10">
-        <div className="max-w-220">
+      <div className="min-w-0 flex-1 overflow-auto bg-background px-8 py-7 @max-[880px]/canvas:px-4 @max-[880px]/canvas:py-5">
+        <div className="mx-auto grid max-w-3xl gap-6">
           <section className={sectionClass} id="settings-models">
             <div className={headClass}>
               <h2 className={titleClass}>模型服务</h2>
@@ -152,7 +152,7 @@ function Settings({ initial }: { initial: ChatSettings }) {
             </div>
             {settings.providers.length > 0 && <ul className="overflow-hidden rounded-lg border">
               {settings.providers.map((item) => (
-                <li key={item.id} className={cn("border-t first:border-t-0", item.id === selected && "bg-primary-soft")}>
+                <li key={item.id} className={cn("border-t first:border-t-0", item.id === selected && "bg-muted/60")}>
                   <button type="button"
                     className="grid h-11 w-full cursor-pointer grid-cols-[16px_112px_minmax(0,1fr)_auto_minmax(0,max-content)] items-center gap-2.5 px-3.5 text-left *:truncate"
                     aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>

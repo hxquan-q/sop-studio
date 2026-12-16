@@ -209,7 +209,7 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
   }));
   return (
     <article aria-label={`作业指导书 · ${page.sheetName}`} data-canvas-focus={`page:${page.id}`} tabIndex={-1}
-      className="@container/sheet mx-auto min-w-0 max-w-[1180px] border border-input bg-card text-[13px] leading-normal shadow-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      className="@container/sheet mx-auto min-w-0 max-w-[1180px] rounded-[3px] border border-border bg-card text-[13px] leading-normal shadow-[0_1px_2px_rgb(9_9_11/0.05),0_10px_28px_-16px_rgb(9_9_11/0.16)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       onClick={() => select(null)}>
       <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-input px-3 py-2">
         <h2 className="text-base font-semibold">作业指导书</h2>

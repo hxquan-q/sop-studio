@@ -35,7 +35,7 @@ function SourceFlag({ folder, statusUnknown }: { folder?: FolderState; statusUnk
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section aria-label={title} className="flex min-w-0 shrink-0 items-center gap-1 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch">
-      <h3 className="hidden px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground @min-[44rem]/frame:block">{title}</h3>
+      <h3 className="hidden px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground/80 @min-[44rem]/frame:block">{title}</h3>
       {children}
     </section>
   );
@@ -46,7 +46,7 @@ function Row({ to, current, label, children, containsCurrent }: {
 }) {
   return (
     <a href={routeHref(to)} aria-current={current ? "page" : containsCurrent ? "location" : undefined} aria-label={label}
-      className="flex h-8 min-w-0 shrink-0 items-center gap-2 rounded-md px-2 text-sm whitespace-nowrap outline-none hover:bg-sidebar-accent focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary @max-[44rem]/frame:aria-[current=location]:bg-primary-soft @max-[44rem]/frame:aria-[current=location]:text-primary [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-muted-foreground">
+      className="flex h-8 min-w-0 shrink-0 items-center gap-2 rounded-md px-2 text-[13px] font-normal whitespace-nowrap text-sidebar-foreground/75 outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-medium aria-[current=page]:text-sidebar-foreground @max-[44rem]/frame:aria-[current=location]:bg-sidebar-accent @max-[44rem]/frame:aria-[current=location]:text-sidebar-foreground [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-muted-foreground">
       {children}
     </a>
   );
@@ -69,7 +69,7 @@ export function SettingsNav({ route, project, folder, folderStatusUnknown, revis
     : ready?.model.split("/").pop() || "未配置模型";
   return (
     <nav aria-label="设置分区"
-      className="flex min-w-0 shrink-0 items-center gap-3 overflow-x-auto border-b bg-sidebar px-2 py-1 @min-[44rem]/frame:w-52 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch @min-[44rem]/frame:gap-2 @min-[44rem]/frame:overflow-x-hidden @min-[44rem]/frame:overflow-y-auto @min-[44rem]/frame:border-r @min-[44rem]/frame:border-b-0 @min-[44rem]/frame:py-2">
+      className="flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-sidebar px-2 py-1.5 @min-[44rem]/frame:w-48 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch @min-[44rem]/frame:gap-3 @min-[44rem]/frame:overflow-x-hidden @min-[44rem]/frame:overflow-y-auto @min-[44rem]/frame:border-r @min-[44rem]/frame:border-b-0 @min-[44rem]/frame:px-2 @min-[44rem]/frame:py-3">
       {project && <Group title="项目">
         <Row to={{ page: "project" }} current={route.page === "project"}>
           <FolderOpen /><span className="min-w-0 flex-1 truncate">资料</span>

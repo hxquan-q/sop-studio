@@ -98,7 +98,7 @@ function OperationList({ route, activeId, pageOps, openOn }: {
     mounted.current = true;
   }, [activeId]);
   return (
-    <nav className="hidden min-h-0 overflow-auto overscroll-contain border-r bg-sidebar p-2 @min-[64rem]/canvas:block" aria-label="工序">
+    <nav className="hidden min-h-0 overflow-auto overscroll-contain border-r border-border bg-sidebar px-2 py-3 @min-[64rem]/canvas:block" aria-label="工序">
       {route.map((operation) => {
         const active = operation.id === activeId;
         return (
@@ -106,17 +106,17 @@ function OperationList({ route, activeId, pageOps, openOn }: {
             key={operation.id}
             ref={active ? activeRef : undefined}
             href={routeHref({ page: "operation", operationId: operation.id })}
-            className="grid gap-0.5 rounded-lg px-2.5 py-1.5 outline-none hover:bg-sidebar-accent focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-primary-soft aria-[current=page]:text-primary"
+            className="grid gap-0.5 rounded-md border-0 px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent"
             aria-current={active ? "page" : undefined}
           >
             <span className="flex items-center gap-1.5 *:last:ml-auto">
-              <code className="font-mono text-xs font-semibold">{operation.code}</code>
-              {operation.keyStation && <Star className="size-3 fill-current text-primary" aria-label="关键工位" />}
+              <code className="w-6 font-mono text-[11px] font-medium text-muted-foreground">{operation.code}</code>
+              {operation.keyStation && <Star className="size-3 fill-current text-warning" aria-label="关键工位" />}
               {pageOps.has(operation.id) && <FileText className="size-3 text-muted-foreground" aria-label="有页面" />}
               <CommentCount count={openOn(operation.id)} />
               <StateBadge state={operation.state} />
             </span>
-            <span className="truncate text-sm">{operation.name}</span>
+            <span className="truncate text-[13px]">{operation.name}</span>
           </a>
         );
       })}
@@ -255,7 +255,7 @@ function PageWorkspace({
   const summary = stateSummary(operation.state);
 
   return <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
-    <div className="flex min-w-0 shrink-0 flex-col border-b bg-card">
+    <div className="flex min-w-0 shrink-0 flex-col border-b border-border bg-background">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-1.5 @min-[42rem]/opmain:px-4">
         {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing} aria-pressed={paperMode}
           onClick={() => setPaperMode(value => !value)}>{paperMode ? "工作表视图" : "纸面预览"}</Button>}
@@ -384,8 +384,8 @@ export function OperationPage({ project, library, review, pages, operationId, pa
     {!hideList && <OperationList route={project.route} activeId={operation.id} pageOps={new Set(pagesByOperation.keys())}
       openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
     <div className="@container/opmain flex min-h-0 min-w-0 flex-col">
-      <WorkbenchPageHeader focusKey={`operation:${operation.id}`} className="shrink-0 border-b bg-card px-3 py-2.5 @min-[42rem]/opmain:px-4" title={operation.name} meta={<>
-        <code className="font-mono text-xs">{operation.code}</code>
+      <WorkbenchPageHeader focusKey={`operation:${operation.id}`} className="shrink-0 border-b border-border bg-background px-4 py-2.5 @min-[42rem]/opmain:px-5" title={operation.name} meta={<>
+        <code className="w-6 font-mono text-[11px] text-muted-foreground">{operation.code}</code>
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />

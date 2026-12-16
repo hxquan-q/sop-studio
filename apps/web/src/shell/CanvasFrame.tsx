@@ -42,12 +42,12 @@ export function CanvasFrame({ route, settingsLabel, onView, accessory, described
   return (
     <Tabs value={area} onValueChange={(value) => onView(value as CanvasArea)} activationMode="manual"
       className="@container/frame h-full min-h-0 gap-0 bg-canvas">
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b bg-background px-2 sm:px-3">
-        <TabsList variant="line" aria-label="画布" className="max-w-full gap-0 px-0 sm:gap-2">
-          <TabsTrigger value="workbook" className="gap-1.5 px-2 data-active:text-primary">
+      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-2.5 sm:px-4">
+        <TabsList variant="line" aria-label="画布" className="h-11 max-w-full gap-4 px-0">
+          <TabsTrigger value="workbook" className="h-11 gap-1.5 rounded-none px-0.5 text-[13px] data-active:text-foreground after:inset-x-0 after:bottom-0 after:h-[1.5px] after:bg-foreground">
             <FileSpreadsheet aria-hidden="true" className="size-3.5" />工作簿
           </TabsTrigger>
-          <TabsTrigger value="settings" className="gap-1.5 px-2 data-active:text-primary">
+          <TabsTrigger value="settings" className="h-11 gap-1.5 rounded-none px-0.5 text-[13px] data-active:text-foreground after:inset-x-0 after:bottom-0 after:h-[1.5px] after:bg-foreground">
             <Settings2 aria-hidden="true" className="size-3.5" />{settingsLabel}
           </TabsTrigger>
         </TabsList>

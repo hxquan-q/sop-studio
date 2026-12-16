@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, Layers, MessageSquare, PencilLine, Settings } from "lucide-react";
+import { Check, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, MessageSquare, PencilLine, Settings } from "lucide-react";
 import { useCallback, useRef, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,6 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { Route } from "../lib/route";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
+import { BrandMark } from "./BrandMark";
 import { ProjectRail } from "./ProjectRail";
 import { ProjectSearch } from "./ProjectSearch";
 import type { CompactPane } from "./workbenchLayout";
@@ -38,11 +39,13 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild ref={infoTrigger}>
-        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="min-w-0 max-w-full shrink gap-2 px-1.5 lg:h-9 lg:justify-start lg:border-border lg:bg-background">
-          <FolderKanban data-icon="inline-start" className="text-muted-foreground" />
-          <span className="min-w-0 truncate">{project.name}</span>
-          {version && <span className="ml-auto hidden max-w-[35%] truncate font-mono text-xs text-muted-foreground lg:inline">{version}</span>}
-          <ChevronsUpDown data-icon="inline-end" className="text-muted-foreground" />
+        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="h-auto min-h-8 min-w-0 max-w-full flex-1 gap-2 rounded-md px-2 py-1 lg:mx-1 lg:w-[calc(100%-0.5rem)] lg:flex-none lg:justify-start lg:hover:bg-sidebar-accent">
+          <FolderKanban data-icon="inline-start" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-0 text-left">
+            <span className="w-full truncate text-[13px] font-medium leading-4">{project.name}</span>
+            {version && <span className="hidden w-full truncate font-mono text-[10px] leading-3 text-muted-foreground lg:block">{version}</span>}
+          </span>
+          <ChevronsUpDown data-icon="inline-end" className="size-3.5 shrink-0 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" collisionPadding={8}
@@ -111,11 +114,11 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
     onSettings={onSettings} onOpenFolder={onOpenFolder} />;
 
   return (
-    <header className="flex h-12 min-w-0 shrink-0 items-center gap-1.5 border-b bg-background px-2 sm:gap-3 sm:px-3">
+    <header className="flex h-11 min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-background px-2.5 sm:gap-3 sm:px-4">
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-          <Layers aria-hidden="true" className="size-4 shrink-0 text-primary" />
-          <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-sm font-semibold sm:inline" : "truncate text-sm font-semibold"}>SOP Studio</span>
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
+          <BrandMark className="size-6 rounded-md [&_svg]:size-3.5" />
+          <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] sm:inline" : "truncate text-[13px] font-semibold tracking-[-0.01em]"}>SOP Studio</span>
         </div>
         {!project && onOpenFolder && <Button size="sm" variant="outline" onClick={onOpenFolder} aria-label="打开项目文件夹">
           <FolderOpen data-icon="inline-start" />打开文件夹
@@ -124,7 +127,7 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
           <Separator orientation="vertical" className="h-4!" />
           {switcher}
         </>}
-        {badge}
+        {badge && <span className="hidden shrink-0 sm:inline-flex">{badge}</span>}
       </div>
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         {search}
@@ -139,7 +142,7 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
           value={pane} onValueChange={(value) => { if (value) setPane(value as CompactPane); }} aria-label="工作区布局">
           {PANE_CHOICES.map(({ id, name, label, icon: Icon }) => (
             <ToggleGroupItem key={id} value={id} aria-label={label} aria-controls={id === "agent" ? "agent-pane" : "workbench-canvas"}
-              className="data-[state=on]:bg-primary-soft data-[state=on]:text-primary">
+              className="data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-[var(--shadow-card)]">
               <Icon aria-hidden="true" />
               <span className="max-[380px]:sr-only">{name}</span>
             </ToggleGroupItem>

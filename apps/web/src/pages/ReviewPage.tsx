@@ -56,7 +56,7 @@ export function ReviewPage({
   const filesEvidence = useRef<HTMLDivElement>(null);
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-4 bg-canvas px-3 py-4 @min-[40rem]/canvas:px-5">
+    <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-5 bg-background px-4 py-5 @min-[40rem]/canvas:px-6">
       <WorkbenchPageHeader title={<span ref={recoveryTitle} tabIndex={-1} className="rounded-sm focus-visible:outline-2 focus-visible:outline-ring">工作簿与复审</span>} meta={projectName ?? (!current ? history.subject : undefined)} />
       {notice}
       {current && latest ? (

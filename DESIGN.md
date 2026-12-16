@@ -6,11 +6,11 @@
 
 ## 气质
 
-工程办公室的白天桌面：浅色、克制、信息密。钢蓝 `primary` 是唯一的品牌色；琥珀 `warning` 只留给等工程师处理的事，绿 `success` 只表示完成。纸面（作业指导书预览）是主角，外围的界面退后。
+中性工作台：近白表面、发丝描边、墨色主操作（`primary` 是 `#18181b`）；蓝 `info` 只标运行中的动作，琥珀 `warning` 只留给等工程师处理的事，绿 `success` 只表示完成。纸面（作业指导书预览）是主角，外围的界面退后。布局参考 Linear 与 shadcn 桌面应用：侧栏与主区分栏贴合，不用浮动窗口和大圆角。
 
 ## 布局
 
-主工作台由左侧 Agent 对话和右侧工作簿画布组成，桌面可拖动分隔线，窄屏一次显示一侧。项目切换和项目设置从顶栏进入。
+主工作台由左侧 Agent 对话和右侧工作簿画布组成，桌面可拖动分隔线（默认对话 44%），窄屏一次显示一侧。项目切换和项目设置从顶栏进入。桌面下侧栏（`w-[236px]`、`bg-sidebar`、右侧发丝线）常驻；主区白底直接贴合，不再套浮动窗口。
 
 画布顶部显示工作簿，底部标签定位到工序的具体工作表或续页。名称框显示所选位置，编辑栏显示单元格内容。表格独立横向和纵向滚动。
 
@@ -31,17 +31,17 @@
 
 ## 字与密度
 
-- 正文 `text-sm`（14px），注释和元信息 `text-xs`。工作台里最大的字是 `text-base font-semibold`，不用更大的标题。
+- 界面字体随包附带 Inter Variable 与 JetBrains Mono Variable（`@fontsource-variable/*`），中文回退到 Noto Sans SC / PingFang SC / Microsoft YaHei UI。正文默认 13px，内容段落用 `text-sm`（14px），注释和元信息 `text-xs`（12px）；页标题可用 17–18px `font-semibold tracking-[-0.01em]`。
 - 工序号、料号、单元格地址、文件名用 `font-mono text-xs`。数字列右对齐，全局已开 `tabular-nums`。中英数字混排的文本值可以用 `wrap-anywhere` 断行，避免撑破列宽。
 - 控件高度：默认 `h-8`，工具栏和表格里用 `size="sm"`（h-7）。表格行 `h-9`。
 - 间距：组内 `gap-2`，组间 `gap-4`，面板内边距 `p-4`。
 
 ## 表面
 
-- 卡片：`rounded-lg border bg-card`，不加阴影。阴影只留给浮层（菜单、弹窗、提示），组件已自带。纸面（sheet）是画布的主角，可以加极浅的阴影或留白来突出。
+- 卡片：`rounded-lg border border-border bg-card`（`WorkbenchSection` 的 `surface` 已封装），不叠重阴影。只有纸面、输入框用极浅的 `--shadow-card`；浮层用 `--shadow-pop`。
 - 纸面和只读表格内部用容器查询（`@container`）按自身宽度调整网格，而不是按视口断点。
 - 不嵌套卡片；卡片里分区用 `Separator` 或 `border-t`。
-- 圆角跟随令牌：控件 `rounded-md`，卡片 `rounded-lg`，徽章用组件默认。
+- 圆角跟随令牌：`--radius`（0.5rem）派生；卡片和输入区最多 `rounded-lg`/`rounded-xl`，徽章用 `rounded-full`，不用 2xl 以上。品牌标识用 `BrandMark`（`apps/web/src/shell/BrandMark.tsx`，墨色方块）。
 
 ## 工作台组合
 

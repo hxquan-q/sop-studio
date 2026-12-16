@@ -4,12 +4,12 @@
 
 ## 自主查清几何事实
 
-按问题选择工具，查询和试拍不需要先写分料，也不要求工程师打开查看器。这六件工具都读项目归档的 STEP：`render_targets` 的 `stepAvailable` 为 false 或只有实例清单时它们被拒，如实说明缺三维原件，不从名称或历史配图推断几何。首次打开大模型返回 `status: preparing` 时没有查询结果，先做其他独立工作或结束本段，主 Agent 收到就绪通知后再按需重试，不轮询。只组合相同 `stepSha256` 的证据，换源后重新定位。
+按问题选择工具，查询和试拍不需要先写分料，也不要求工程师打开查看器。这些几何与试拍工具都读项目归档的 STEP：`render_targets` 的 `stepAvailable` 为 false 或只有实例清单时它们被拒，如实说明缺三维原件，不从名称或历史配图推断几何。首次打开大模型返回 `status: preparing` 时没有查询结果，先做其他独立工作或结束本段，主 Agent 收到就绪通知后再按需重试，不轮询。只组合相同 `stepSha256` 的证据，换源后重新定位。
 
 - **在哪里**：`cad_tree({query})` 查完整装配树，`parent` 限定直接子级，按 `next` 续传 `offset`。从树或 BOM 抄完整 `occurrence` 给 `cad_properties`，比较 `bounds` 和 `placement.world`（世界坐标，毫米）。包围盒只用于定位，不能证明贴合、朝向正确或领料顺序。
 - **被什么挡住**：`cad_pick({origin, direction})` 用世界坐标射线查原始装配第一处命中，返回最近命中，未命中为空。射线起点 `origin` 取在实体之外、朝着要查的位置：用 `cad_properties` 的 `bounds` 定位目标，沿探测方向的反方向退到装配外；也可用确认位于装配外的预览 `camera.eye`。核对 `hit.occurrence`，命中的是遮挡件时换探测方向或把遮挡件放入试拍的 `hidden`。要量装在内部的零件，加上它的完整路径 `cad_pick({origin,direction,occurrence})`：返回这条视线上该实例（含下级）的第一处命中和挡在它前面的 `blockedBy`；`hit` 为空说明这条视线没穿过它，按 `bounds` 中心重新瞄准，或只给 `cad_pick({occurrence})` 由 Studio 对准。试拍不会改变下一次射线查询；单条射线未命中不代表零件不存在。
-- **形状与尺寸**：把命中的 `hit.body` 场景全名给 `cad_topology({body,kind:"cylinders"})` 看轴、半径，或用 `faces`、`edges` 分页查面、边。也可直接给实例路径 `cad_topology({occurrence,kind:"cylinders"})`，回复的 `occurrence` 是实际量到的实例，对准子装配时只落到其中一个下级件，要量哪件就给它的末级路径；多实体零件只量到回复 `body` 那一个实体。`radius` 是半径；`extent` 两端之差只是该圆柱面的轴向跨度，倒角、头部不在内，整件长度用 `faces` 找两端面再 `cad_measure` 量距离。斜放零件的包围盒不等于长度。重复实例共用定义名，不能用组件名代替 `hit.body`。用 `cad_measure({items:[{body,type:"face",index}]})` 测量，支持一到两个面或边（`type:"edge"`）；照抄同一实体上的 `index`。最近距离与轴线距离不同，圆柱面不一定是孔。写工程依据时引用原件摘要和实例路径，不从几何猜公差、力矩、安装顺序或其他工艺要求。
-- **哪张图更清楚**：按下文选视图，先 `cad_preview({purpose,focus,intent,...})` 试拍，不传 `pageId`、`slot` 或 `cell`。可换观察方向、显隐和剖切比较，或配合 `direction` / `viewDirection` 指定 `framing:{target:[x,y,z],distance:毫米}`，正交视口高度为距离的 0.8 倍。看实际相机、`anchors`、焦点 `surfaceHit`、`findings` 和返回的图片。没有 `surfaceHit` 仅代表未证实；`manualImageReviewRequired` 为真时只能核几何，不能宣称图片已目检。选好后将 `reuse` 补上图位作为 `render.order`，仍须遵守以下工序选件规则。试拍不入书，不算指认；正式图位宽高比可能不同，挂图后重新核对。
+- **形状与尺寸**：把命中的 `hit.body` 场景全名给 `cad_topology({body,kind:"cylinders"})` 看轴、半径，或用 `faces`、`edges` 分页查面、边。要核对实例上的孔和沉孔时用 `cad_holes({occurrence})`；要核对两件是否干涉或最小间距时用 `cad_clearance({occurrences:[...],against:[...],clearance:毫米})`，结果只是几何，不是工艺公差；只给 `against` 时核对它与装配中其他实体，这时不配 `nearest`。也可直接给实例路径 `cad_topology({occurrence,kind:"cylinders"})`，回复的 `occurrence` 是实际量到的实例，对准子装配时只落到其中一个下级件，要量哪件就给它的末级路径；多实体零件只量到回复 `body` 那一个实体。`radius` 是半径；`extent` 两端之差只是该圆柱面的轴向跨度，倒角、头部不在内，整件长度用 `faces` 找两端面再 `cad_measure` 量距离。斜放零件的包围盒不等于长度。重复实例共用定义名，不能用组件名代替 `hit.body`。用 `cad_measure({items:[{body,type:"face",index}]})` 测量，支持一到两个面或边（`type:"edge"`）；照抄同一实体上的 `index`。最近距离与轴线距离不同，圆柱面不一定是孔。写工程依据时引用原件摘要和实例路径，不从几何猜公差、力矩、安装顺序或其他工艺要求。
+- **哪张图更清楚**：按下文选视图，先 `cad_preview({purpose,focus,intent,...})` 试拍，不传 `pageId`、`slot` 或 `cell`。可换观察方向、显隐和剖切比较，或配合 `direction` / `viewDirection` 指定 `framing:{target:[x,y,z],distance:毫米}`，正交视口高度为距离的 0.8 倍。拿不准从哪边看时，一次传 `directions:["isometric","front","top","right"]` 或 `viewDirections:[[x,y,z],...]`（2 到 4 个）得到带 A/B/C/D 标记的对照页，返回的 `views[]` 各有相机、`anchors`、`focus`、`findings`、`composition` 和 `reuse`，`best` 是按可见焦点数和焦点占比给出的选景参考；仍要按工序选件规则核对。看实际相机、`anchors`、焦点 `surfaceHit`、`findings`、`composition` 和返回的图片。`composition.focusShare` 是焦点件可见部分占画面的比例，`visibleFocus / focusCount` 是命中点可见的焦点件数；焦点项里的 `blockedBy` 列出挡在前面的可见实例，可据此隐藏遮挡件或换方向。低于约 5% 或焦点件被遮挡时换局部取景、减少无关 `context`、隐藏遮挡件或改从另一侧看。没有 `surfaceHit` 仅代表未证实；`manualImageReviewRequired` 为真时只能核几何，不能宣称图片已目检。选好后将 `reuse` 补上图位作为 `render.order`，仍须遵守以下工序选件规则。试拍不入书，不算指认；正式图位宽高比可能不同，挂图后重新核对。
 
 ## 先定工序、物料和实例
 
@@ -45,7 +45,7 @@
 
 ## 提交后验图
 
-- `render` 返回 `jobId` 仅表示排队。收完成通知，或用 `render_status` 看该作业：`failed` 记录原因；`done` 也要读 `findings`。
-- 重读本页 `page`，用该图位的 `panels[].image` 调 `view_image`。看到实际图片后再判断是否能辨认目标件、定位参照、方向和遮挡；文件名或成功通知不是目检。模型不能读图时标记「待人工核图」。底图与工作簿里的可编辑标注分开，标注命中、指针和最终落位结合出图发现及生成后 `review` 核对；不要从位图推算孔轴、公差或力矩。
-- `render_status` 里有「截图几乎是纯色」或「焦点件可见部分约占画面…」的待核项时，先用 `view_image` 看图：空图就重出；焦点件太小就换局部视图、去掉多余的 `context`，把图位分格逐处放大，或在另一个图位加放大细节图。若 STEP 中确实缺少某件实体，在汇报中如实说明，不用无关零件冒充。
+- `render` 返回 `jobId` 仅表示排队。收完成通知，或用 `render_status` 看该作业：`failed` 记录原因；`done` 时结果会带 `findings` 和该作业挂上的图位 `panels`，模型能读图时图片也随 `render_status` 返回。先看实际图片，再决定是否需要重出。
+- 用 `view_image` 或 `render_status` 返回的图片判断能否辨认目标件、定位参照、方向和遮挡；图上的小零件、标注落点或锚点看不清时，给 `view_image` 加 `crop:{x,y,width,height}`（原图像素，可配合 `render_targets` 返回的 `resolution` 和 `pixel`）裁剪放大后再判断。文件名或成功通知不是目检。模型不能读图时标记「待人工核图」。底图与工作簿里的可编辑标注分开，标注命中、指针和最终落位结合出图发现及生成后 `review` 核对；不要从位图推算孔轴、公差或力矩。
+- 成图标准：一张图只回答一个操作问题；焦点件占画面足够大、不被裁断；背景参照只保留辨认位置所需的相邻部分；零件朝向一眼能看出；装在里面看不到的用 `hidden` 或 `section`，叠装关系看不清的用 `explode`。出图结果出现「截图几乎是纯色」或「焦点件可见部分约占画面…」时：空图就重出；焦点件太小就换局部视图、去掉多余的 `context`，把图位分格逐处放大，或在另一图位加放大细节图。若 STEP 中确实缺少某件实体，在汇报中如实说明，不用无关零件冒充。
 - 汇报 **工序 / 页和图位 / BOM 行与实例依据 / 此图表达什么 / 已核还是待核**。证据缺失、指针未命中或装反风险看不清时，交代具体阻塞，不宣称可投产。出好的图挂到页上是待确认的草稿，确认或撤回、署名、放行只归工程师。

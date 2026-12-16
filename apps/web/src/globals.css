@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "@fontsource-variable/inter/index.css";
+@import "@fontsource-variable/jetbrains-mono/index.css";
 
 @source "../node_modules/streamdown/dist/*.js";
 @source "../node_modules/@streamdown/cjk/dist/*.js";
@@ -8,9 +10,9 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-sans: "Inter Variable", "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --font-heading: var(--font-sans);
-  --font-mono: "Cascadia Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -37,6 +39,8 @@
   --color-conflict-soft: var(--conflict-soft);
   --color-review: var(--review);
   --color-review-soft: var(--review-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
   --color-canvas: var(--canvas);
   --color-border: var(--border);
   --color-input: var(--input);
@@ -64,55 +68,61 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
-/* 工程办公室的白天桌面：浅色，钢蓝是唯一的品牌色；琥珀只留给等工程师的事，绿只表示完成。 */
+/* 中性的工作台：近白表面、发丝描边、墨色主操作；颜色只用来表达状态。 */
 :root {
   color-scheme: light;
   --radius: 0.5rem;
 
   --background: #ffffff;
-  --foreground: #111827;
+  --foreground: #09090b;
   --card: #ffffff;
-  --card-foreground: #111827;
+  --card-foreground: #09090b;
   --popover: #ffffff;
-  --popover-foreground: #111827;
-  --primary: #1d5c8f;
-  --primary-foreground: #ffffff;
-  --primary-soft: #ebf3fa;
-  --secondary: #f3f4f6;
-  --secondary-foreground: #111827;
-  --muted: #f3f4f6;
-  --muted-foreground: #5f6772;
-  --accent: #eef0f3;
-  --accent-foreground: #111827;
-  --destructive: #b42318;
-  --destructive-soft: #fbeceb;
-  --success: #1f7337;
-  --success-soft: #e8f4ea;
-  --warning: #b25400;
-  --warning-soft: #fdf0e1;
+  --popover-foreground: #09090b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --primary-soft: #f1f2f4;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #dc2626;
+  --destructive-soft: #fef2f2;
+  --success: #15803d;
+  --success-soft: #f0fdf4;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
   --conflict: #c2410c;
-  --conflict-soft: #fdeee6;
-  --review: #4f5fb3;
-  --review-soft: #eceefa;
-  --canvas: #f6f7f9;
-  --border: #e5e7eb;
-  --input: #d1d5db;
-  --ring: #1d5c8f;
+  --conflict-soft: #fff7ed;
+  --review: #4338ca;
+  --review-soft: #eef2ff;
+  --info: #1d4ed8;
+  --info-soft: #eff6ff;
+  --canvas: #fafafa;
+  --border: #e4e4e7;
+  --input: #d4d4d8;
+  --ring: #2563eb;
 
-  --chart-1: #1d5c8f;
-  --chart-2: #5f8db8;
-  --chart-3: #8eb0d0;
-  --chart-4: #b25400;
-  --chart-5: #248a3d;
+  --chart-1: #18181b;
+  --chart-2: #3f3f46;
+  --chart-3: #71717a;
+  --chart-4: #a1a1aa;
+  --chart-5: #2563eb;
 
-  --sidebar: #f3f4f6;
-  --sidebar-foreground: #111827;
-  --sidebar-primary: #1d5c8f;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #e6e8ec;
-  --sidebar-accent-foreground: #111827;
-  --sidebar-border: #e5e7eb;
-  --sidebar-ring: #1d5c8f;
+  --sidebar: #fafafa;
+  --sidebar-foreground: #18181b;
+  --sidebar-primary: #18181b;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #f0f0f2;
+  --sidebar-accent-foreground: #09090b;
+  --sidebar-border: #ececef;
+  --sidebar-ring: #2563eb;
+
+  --shadow-card: 0 1px 2px rgb(9 9 11 / 0.04);
+  --shadow-window: 0 8px 24px -14px rgb(9 9 11 / 0.16);
+  --shadow-pop: 0 4px 12px rgb(9 9 11 / 0.08), 0 16px 40px -18px rgb(9 9 11 / 0.22);
 }
 
 @layer base {
@@ -128,8 +138,10 @@
     @apply font-sans;
   }
   body {
-    @apply bg-background text-sm text-foreground antialiased;
+    @apply bg-background text-[13px] leading-[1.45] text-foreground antialiased;
     font-variant-numeric: tabular-nums;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
   }
   ::selection {
     background: color-mix(in srgb, var(--primary) 18%, transparent);
@@ -139,6 +151,18 @@
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: #c7cad1 transparent;
+    scrollbar-color: #d4d4d8 transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 9px;
+    height: 9px;
+  }
+  *::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background: #d4d4d8 padding-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: #a1a1aa padding-box;
   }
 }

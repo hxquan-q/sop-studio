@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use sop_render::{RenderError, Renderer, ViewRequest};
+use sop_render::{RenderError, Renderer};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -110,7 +110,8 @@ enum Request {
     Properties(String),
     Pick(Pick),
     Geometry(cad_query::Query),
-    Preview(Box<ViewRequest>),
+    Inspect(cad_inspect::Query),
+    Preview(Box<cad_preview::Prepared>),
 }
 
 impl Request {
@@ -132,6 +133,7 @@ impl Request {
             "cad_pick" => Pick::parse(args).map(Self::Pick),
             "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
             "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
+            "cad_holes" | "cad_clearance" => cad_inspect::parse(name, args).map(Self::Inspect),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -152,8 +154,9 @@ impl Request {
                     "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]})
             }
             Self::Geometry(query) => query.run(renderer)?,
-            Self::Preview(request) => {
-                let (meta, png) = cad_preview::run(renderer, &request)?;
+            Self::Inspect(query) => query.run(renderer)?,
+            Self::Preview(prepared) => {
+                let (meta, png) = cad_preview::run(renderer, &prepared)?;
                 return Ok((meta, Some(png)));
             }
         };
@@ -326,7 +329,7 @@ fn explore(
         None
     };
     Ok(Output {
-        image,
+        images: image.into_iter().collect(),
         ..Output::json(result)
     })
 }

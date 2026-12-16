@@ -18,7 +18,7 @@ function HeadingRow({ title, meta, actions, level, titleId, focusKey }: HeadingS
       <div className="flex min-w-0 flex-wrap items-start gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-[1_1_12rem] flex-col gap-1">
           <Heading id={titleId} data-canvas-focus={focusKey} tabIndex={focusKey === undefined ? undefined : -1}
-            className={cn("font-heading font-semibold wrap-anywhere", level === 1 ? "text-base/6" : "text-sm/5",
+            className={cn("font-heading font-semibold tracking-[-0.01em] wrap-anywhere", level === 1 ? "text-[17px]/6" : "text-[13px]/5",
               focusKey !== undefined && "rounded-sm focus-visible:ring-2 focus-visible:ring-ring")}>
             {title}
           </Heading>
@@ -54,7 +54,7 @@ export function WorkbenchSection({
   const titleId = useId();
   return (
     <section data-slot="workbench-section" id={id} aria-labelledby={titleId}
-      className={cn("flex min-w-0 flex-col gap-3", variant === "surface" && "rounded-lg border bg-card p-4 text-card-foreground", className)}>
+      className={cn("flex min-w-0 flex-col gap-3", variant === "surface" && "rounded-lg border border-border/80 bg-card p-4 text-card-foreground", className)}>
       <HeadingRow title={title} meta={meta} actions={actions} level={headingLevel} titleId={titleId} />
       <div className={cn("min-w-0", bodyClassName)}>{children}</div>
     </section>
@@ -63,7 +63,7 @@ export function WorkbenchSection({
 
 const toneClasses = {
   neutral: "bg-muted text-muted-foreground",
-  info: "bg-primary-soft text-primary",
+  info: "bg-info-soft text-info",
   success: "bg-success-soft text-success",
   warning: "bg-warning-soft text-warning",
   danger: "bg-destructive-soft text-destructive",

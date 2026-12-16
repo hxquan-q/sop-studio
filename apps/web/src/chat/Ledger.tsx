@@ -37,8 +37,8 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
   const stuck = tasks.filter((t) => t.state.kind === "blocked").length;
   const asking = tasks.filter((t) => t.state.kind === "awaitingAnswer").length;
   return (
-    <Collapsible className="group/ledger rounded-lg bg-canvas">
-      <CollapsibleTrigger className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50">
+    <Collapsible className="group/ledger rounded-lg border border-border bg-card">
+      <CollapsibleTrigger className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg px-3 py-2 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/40">
         <ListChecks className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="font-medium">{`任务 ${done}/${counted.length}`}</span>
         {stuck > 0 && <WorkbenchStatus tone="danger">{`受阻 ${stuck}`}</WorkbenchStatus>}

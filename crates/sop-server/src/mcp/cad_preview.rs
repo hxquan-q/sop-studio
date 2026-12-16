@@ -6,11 +6,15 @@ use sop_model::{
     Explode, Framing, Rect, RenderStyle, SectionPlane, Side, ViewDirection, ViewPurpose, ViewSource,
 };
 use sop_render::{
-    FocusTarget, RenderError, RenderedView, Renderer, ViewRequest, canonical_occurrence_path,
+    FocusTarget, RenderError, RenderMetrics, RenderedView, Renderer, ViewRequest,
+    canonical_occurrence_path,
 };
 
 /// 不填 size 时的预览像素尺寸。
 const DEFAULT_SIZE: [u32; 2] = [1024, 768];
+/// 多视角对照页每格的默认像素尺寸；总图约 1292x972，便于一次看全四个候选。
+const SHEET_CELL_SIZE: [u32; 2] = [640, 480];
+const SHEET_KEYS: [&str; 4] = ["A", "B", "C", "D"];
 const MIN_SIDE: u32 = 320;
 const MAX_SIDE: u32 = 1600;
 /// 与 sop-render 的面板换算一致：96 dpi 下一像素 9525 EMU，按两倍分辨率出图。
@@ -30,6 +34,10 @@ struct PreviewArgs {
     style: Option<RenderStyle>,
     direction: Option<ViewDirection>,
     view_direction: Option<[f64; 3]>,
+    #[serde(default)]
+    directions: Vec<ViewDirection>,
+    #[serde(default)]
+    view_directions: Vec<[f64; 3]>,
     framing: Option<Framing>,
     side: Option<Side>,
     explode: Option<Explode>,
@@ -55,6 +63,22 @@ pub(super) fn schema() -> Value {
             json!({"type": "string", "enum": ["front", "back"], "description": "不填为 front"}),
         );
         properties.insert(
+            "directions".into(),
+            json!({
+                "type": "array", "minItems": 2, "maxItems": 4,
+                "items": {"type": "string", "enum": ["isometric", "front", "top", "right"]},
+                "description": "可选：同一要求按几个固定机位各拍一张并拼成 A/B/C/D 对照页；不能与 direction 或 viewDirection 同用",
+            }),
+        );
+        properties.insert(
+            "viewDirections".into(),
+            json!({
+                "type": "array", "minItems": 2, "maxItems": 4,
+                "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "description": "可选：按几个自定义观察方向各拍一张并拼成对照页；不能与 direction 或 viewDirection 同用，也不能和 directions 合计超过 4 个",
+            }),
+        );
+        properties.insert(
             "size".into(),
             object(
                 json!({
@@ -69,8 +93,13 @@ pub(super) fn schema() -> Value {
     schema
 }
 
+/// 解析后的预览：单视角一项，多视角每项带对照页上的字母编号。
+pub(super) struct Prepared {
+    views: Vec<(&'static str, ViewRequest)>,
+}
+
 /// 解析并校验预览要求；不需要打开模型，可在占用渲染会话前调用。
-pub(super) fn request(args: Value) -> Result<ViewRequest, RenderError> {
+pub(super) fn request(args: Value) -> Result<Prepared, RenderError> {
     let a: PreviewArgs =
         serde_json::from_value(args).map_err(|e| RenderError::Invalid(format!("参数不对：{e}")))?;
     if a.intent.trim().is_empty() {
@@ -78,7 +107,23 @@ pub(super) fn request(args: Value) -> Result<ViewRequest, RenderError> {
             "intent 要写这张图让操作员看清什么".into(),
         ));
     }
-    let [width, height] = a.size.map_or(DEFAULT_SIZE, |s| [s.width, s.height]);
+    let compare = a.directions.len() + a.view_directions.len();
+    if compare > 0 {
+        if a.direction.is_some() || a.view_direction.is_some() {
+            return Err(RenderError::Invalid(
+                "directions/viewDirections 要与单视角的 direction、viewDirection 分开用".into(),
+            ));
+        }
+        if !(2..=4).contains(&compare) {
+            return Err(RenderError::Invalid("对照页要 2 到 4 个观察方向".into()));
+        }
+    }
+    let default_size = if compare > 0 {
+        SHEET_CELL_SIZE
+    } else {
+        DEFAULT_SIZE
+    };
+    let [width, height] = a.size.map_or(default_size, |s| [s.width, s.height]);
     if ![width, height]
         .iter()
         .all(|side| (MIN_SIDE..=MAX_SIDE).contains(side))
@@ -87,7 +132,7 @@ pub(super) fn request(args: Value) -> Result<ViewRequest, RenderError> {
             "size 的宽和高须在 {MIN_SIDE} 到 {MAX_SIDE} 像素之间"
         )));
     }
-    let request = ViewRequest {
+    let base = ViewRequest {
         view_id: "preview".into(),
         callout_prefix: "preview_".into(),
         purpose: a.purpose,
@@ -109,18 +154,86 @@ pub(super) fn request(args: Value) -> Result<ViewRequest, RenderError> {
         view_direction: a.view_direction,
         framing: a.framing,
     };
-    request.check()?;
-    Ok(request)
+    if compare == 0 {
+        base.check()?;
+        return Ok(Prepared {
+            views: vec![("A", base)],
+        });
+    }
+    let mut views = Vec::with_capacity(compare);
+    for (direction, view_direction) in a
+        .directions
+        .into_iter()
+        .map(|direction| (Some(direction), None))
+        .chain(
+            a.view_directions
+                .into_iter()
+                .map(|vector| (None, Some(vector))),
+        )
+    {
+        let mut request = base.clone();
+        request.direction = direction;
+        request.view_direction = view_direction;
+        request.check()?;
+        views.push((SHEET_KEYS[views.len()], request));
+    }
+    Ok(Prepared { views })
 }
 
-/// 出一张预览，返回元数据和 PNG。模型显示状态由 `Renderer::render` 恢复并核对。
+/// 出一张预览或一张多视角对照页，返回元数据和 PNG。模型显示状态由 `Renderer::render` 恢复并核对。
 pub(super) fn run(
     renderer: &mut Renderer,
-    request: &ViewRequest,
+    prepared: &Prepared,
 ) -> Result<(Value, Vec<u8>), RenderError> {
-    let view = renderer.render(request)?;
-    let meta = metadata(request, &view)?;
-    Ok((meta, view.png))
+    if let [(_, request)] = prepared.views.as_slice() {
+        let view = renderer.render(request)?;
+        let meta = metadata(request, &view)?;
+        return Ok((meta, view.png));
+    }
+    let mut rendered = Vec::with_capacity(prepared.views.len());
+    for (key, request) in &prepared.views {
+        let view = renderer.render(request)?;
+        let meta = metadata(request, &view)?;
+        rendered.push((*key, meta, view.metrics, view.png));
+    }
+    let keys: Vec<&str> = rendered.iter().map(|(key, ..)| *key).collect();
+    let pngs: Vec<&[u8]> = rendered.iter().map(|(.., png)| png.as_slice()).collect();
+    let sheet = sop_render::compose_grid(&pngs, &keys)?;
+    if sheet.len() < 24 {
+        return Err(RenderError::Protocol("预览拼图没有写出完整 PNG".into()));
+    }
+    let width = u32::from_be_bytes([sheet[16], sheet[17], sheet[18], sheet[19]]);
+    let height = u32::from_be_bytes([sheet[20], sheet[21], sheet[22], sheet[23]]);
+    let best = rendered
+        .iter()
+        .max_by(|a, b| better(a.2, b.2))
+        .map(|(key, ..)| *key)
+        .unwrap_or("A");
+    let mut views = Vec::with_capacity(rendered.len());
+    for (key, mut meta, _, _) in rendered {
+        meta["key"] = json!(key);
+        views.push(meta);
+    }
+    Ok((
+        json!({
+            "image": {"width": width, "height": height},
+            "sheet": {"columns": if keys.len() == 1 { 1 } else { 2 }, "keys": keys},
+            "views": views,
+            "best": best,
+            "note": "对照页按 views 顺序排列，每格左上角是字母；best 按可见焦点数和焦点占比选出，只作选景参考，提交前仍须按工序核对实例",
+        }),
+        sheet,
+    ))
+}
+
+fn better(a: RenderMetrics, b: RenderMetrics) -> std::cmp::Ordering {
+    let visible = a.visible_focus == a.focus_count;
+    let other_visible = b.visible_focus == b.focus_count;
+    visible
+        .cmp(&other_visible)
+        .then(a.visible_focus.cmp(&b.visible_focus))
+        .then_with(|| a.focus_share.total_cmp(&b.focus_share))
+        .then_with(|| a.content_share.total_cmp(&b.content_share))
 }
 
 /// 面板宽或高（EMU），使 sop-render 换算出的像素恰为 `pixels`。
@@ -152,7 +265,11 @@ fn metadata(request: &ViewRequest, rendered: &RenderedView) -> Result<Value, Ren
                 }
                 _ => Value::Null,
             };
-            Ok(json!({"occurrence": path, "surfaceHit": hit}))
+            let mut entry = json!({"occurrence": path, "surfaceHit": hit});
+            if let Some(occlusion) = rendered.occlusions.iter().find(|item| item.focus == path) {
+                entry["blockedBy"] = json!(occlusion.blockers);
+            }
+            Ok(entry)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let hits: Vec<Value> = anchors
@@ -177,8 +294,18 @@ fn metadata(request: &ViewRequest, rendered: &RenderedView) -> Result<Value, Ren
         "focus": focus,
         "anchors": hits,
         "findings": findings,
+        "composition": {
+            "contentShare": round_share(rendered.metrics.content_share),
+            "focusShare": round_share(rendered.metrics.focus_share),
+            "visibleFocus": rendered.metrics.visible_focus,
+            "focusCount": rendered.metrics.focus_count,
+        },
         "reuse": reuse(request, recipe)?,
     }))
+}
+
+fn round_share(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
 }
 
 /// 并入 render 的 order 再补图位即可按这次的视角正式出图。请求给过机位或观察方向时原样保留，
@@ -221,6 +348,7 @@ fn reuse(request: &ViewRequest, recipe: &sop_model::CadRecipe) -> Result<Value, 
 mod tests {
     use super::*;
     use sop_model::{Anchor3d, CadRecipe, Camera, LengthUnit, Projection, View};
+    use sop_render::FocusOcclusion;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -259,6 +387,8 @@ mod tests {
             "hidden",
             "direction",
             "viewDirection",
+            "directions",
+            "viewDirections",
             "framing",
             "explode",
             "section",
@@ -275,12 +405,50 @@ mod tests {
 
     #[test]
     fn request_defaults_to_front_and_a_bounded_preview_size() -> TestResult {
-        let request = request(args())?;
+        let prepared = request(args())?;
+        let request = &prepared.views[0].1;
         assert_eq!(request.side, Side::Front);
         assert_eq!(request.view_id, "preview");
         assert_eq!((request.rect.x, request.rect.y), (0, 0));
         assert_eq!(rendered_pixels(request.rect.cx), DEFAULT_SIZE[0]);
         assert_eq!(rendered_pixels(request.rect.cy), DEFAULT_SIZE[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_directions_form_a_sheet_with_four_keys() -> TestResult {
+        let prepared = request(with(json!({
+            "directions": ["isometric", "front", "top"],
+            "viewDirections": [[0.0, 1.0, 0.0]],
+        })))?;
+        let keys: Vec<&str> = prepared.views.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys, ["A", "B", "C", "D"]);
+        assert_eq!(
+            prepared.views[0].1.direction,
+            Some(ViewDirection::Isometric)
+        );
+        assert_eq!(prepared.views[3].1.view_direction, Some([0.0, 1.0, 0.0]));
+        assert_eq!(
+            rendered_pixels(prepared.views[0].1.rect.cx),
+            SHEET_CELL_SIZE[0]
+        );
+        assert_eq!(
+            rendered_pixels(prepared.views[0].1.rect.cy),
+            SHEET_CELL_SIZE[1]
+        );
+        assert!(invalid(with(json!({"directions": ["front"]}))));
+        assert!(invalid(with(json!({"directions": ["front", "back"]}))));
+        assert!(invalid(with(json!({
+            "directions": ["front", "top"],
+            "direction": "front",
+        }))));
+        assert!(invalid(with(json!({
+            "directions": ["isometric", "front", "top", "right"],
+            "viewDirections": [[0.0, 1.0, 0.0]],
+        }))));
+        assert!(invalid(with(json!({
+            "viewDirections": [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+        }))));
         Ok(())
     }
 
@@ -356,6 +524,13 @@ mod tests {
             },
             png: Vec::new(),
             callouts: Vec::new(),
+            metrics: sop_render::RenderMetrics {
+                content_share: 0.0,
+                focus_share: 0.0,
+                visible_focus: 0,
+                focus_count: 0,
+            },
+            occlusions: Vec::new(),
             findings: vec![Finding {
                 id: "render:preview:alternate-side".into(),
                 severity: Severity::Review,
@@ -386,6 +561,7 @@ mod tests {
             "context": [],
             "explode": {"direction": [0.0, 0.0, 1.0]},
         })))?;
+        let request = &request.views[0].1;
         let view = rendered(
             vec![
                 anchor("2/6", [5.0, 0.0, 0.0]),
@@ -393,7 +569,7 @@ mod tests {
             ],
             None,
         );
-        let meta = metadata(&request, &view)?;
+        let meta = metadata(request, &view)?;
 
         assert_eq!(
             meta["focus"][0],
@@ -410,8 +586,23 @@ mod tests {
     }
 
     #[test]
+    fn blocked_focus_lists_the_occurrences_in_front() -> TestResult {
+        let prepared = request(args())?;
+        let mut view = rendered(Vec::new(), None);
+        view.occlusions.push(FocusOcclusion {
+            focus: "2/6".into(),
+            blockers: vec!["2/3".into(), "2/4".into()],
+        });
+        let meta = metadata(&prepared.views[0].1, &view)?;
+        assert_eq!(meta["focus"][0]["blockedBy"], json!(["2/3", "2/4"]));
+        assert_eq!(meta["focus"][0]["surfaceHit"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_exact_anchors_stay_unconfirmed() -> TestResult {
         let request = request(args())?;
+        let request = &request.views[0].1;
         let view = rendered(
             vec![
                 anchor("2/6", [0.0, 0.0, 0.0]),
@@ -420,7 +611,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            metadata(&request, &view)?["focus"][0]["surfaceHit"],
+            metadata(request, &view)?["focus"][0]["surfaceHit"],
             Value::Null
         );
         Ok(())
@@ -428,8 +619,8 @@ mod tests {
 
     #[test]
     fn automatic_view_is_pinned_to_the_actual_sight_line() -> TestResult {
-        let request = request(with(json!({"side": "back"})))?;
-        let reuse = &metadata(&request, &rendered(Vec::new(), None))?["reuse"];
+        let prepared = request(with(json!({"side": "back"})))?;
+        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), None))?["reuse"];
         assert_eq!(reuse["viewDirection"], json!([0.0, 1.0, 0.0]));
         assert_eq!(reuse["side"], "front");
         assert_eq!(
@@ -449,8 +640,8 @@ mod tests {
 
     #[test]
     fn requested_direction_is_kept_instead_of_the_derived_sight_line() -> TestResult {
-        let request = request(with(json!({"direction": "top", "side": "back"})))?;
-        let reuse = &metadata(&request, &rendered(Vec::new(), None))?["reuse"];
+        let prepared = request(with(json!({"direction": "top", "side": "back"})))?;
+        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), None))?["reuse"];
         assert_eq!(reuse["direction"], "top");
         assert_eq!(reuse["side"], "back");
         assert!(reuse.get("viewDirection").is_none());
@@ -464,8 +655,8 @@ mod tests {
             origin: [0.0, 0.0, 0.0],
             normal: [0.0, -1.0, 0.0],
         };
-        let request = request(with(json!({"section": plane})))?;
-        let reuse = &metadata(&request, &rendered(Vec::new(), Some(plane)))?["reuse"];
+        let prepared = request(with(json!({"section": plane})))?;
+        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), Some(plane)))?["reuse"];
         assert_eq!(reuse["section"]["normal"], json!([0.0, -1.0, 0.0]));
         assert!(reuse.get("viewDirection").is_none());
         assert!(reuse.get("framing").is_none());
