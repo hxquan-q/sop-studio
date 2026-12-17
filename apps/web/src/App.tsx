@@ -10,7 +10,7 @@ import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { rememberConversation } from "./chat/drafts";
 import { confirmRevisionDrafts, onWrites } from "./lib/chat";
-import { navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
+import { isNewProductRoute, navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
 import type { RecipeUpdate } from "./model/RecipeUpdate";
@@ -128,8 +128,9 @@ function matchesWorkbookOrigin(scope: WorkbookOrigin | undefined, projectId: str
 }
 
 function LiveProject({
-  projectId, library, onOpenFolder, projects, selectProject, onProjectSwitcherMount, openProject, refreshCatalog, entry, finishEntry,
+  projectId, library, onOpenFolder, projects, selectProject, onNewProduct, onProjectSwitcherMount, openProject, refreshCatalog, entry, finishEntry,
 }: ProjectSelector & {
+  onNewProduct: () => void;
   projectId: string;
   library: CompanyLibrary | null;
   onOpenFolder: () => void;
@@ -297,6 +298,7 @@ function LiveProject({
             setDialog("info");
           }),
           onOpenProject: openProject,
+          onNewProduct,
         }}
       >
         {(route) => {
@@ -429,15 +431,28 @@ async function loadCatalog(signal: AbortSignal) {
   return { projects, library };
 }
 
+type LocationSelection = { project: string | null; newProduct: boolean };
+
+function readLocationSelection(): LocationSelection {
+  return { project: selectedProjectId(), newProduct: isNewProductRoute() };
+}
+
 function Live() {
   const { result, retry, refresh } = useResource(loadCatalog);
   useEffect(() => onWrites(() => refresh()), [refresh]);
-  const [selected, setSelected] = useState(selectedProjectId);
+  const [selection, setSelection] = useState<LocationSelection>(() => {
+    const initial = readLocationSelection();
+    if (initial.newProduct) rememberConversation(undefined);
+    return initial;
+  });
+  const applySelection = useCallback((next: LocationSelection) => {
+    setSelection((previous) => previous.project === next.project && previous.newProduct === next.newProduct ? previous : next);
+  }, []);
   const pendingSwitcherFocus = useRef<string | undefined>(undefined);
   useEffect(() => {
     const restore = () => {
       pendingSwitcherFocus.current = undefined;
-      setSelected(selectedProjectId());
+      applySelection(readLocationSelection());
     };
     window.addEventListener("popstate", restore);
     window.addEventListener("hashchange", restore);
@@ -445,7 +460,7 @@ function Live() {
       window.removeEventListener("popstate", restore);
       window.removeEventListener("hashchange", restore);
     };
-  }, []);
+  }, [applySelection]);
   const [opening, setOpening] = useState(false);
   const [entry, setEntry] = useState<ProjectEntry>();
   const finishEntry = useCallback(() => setEntry(undefined), []);
@@ -460,6 +475,7 @@ function Live() {
     const previous = window.location.href;
     const url = new URL(previous);
     url.searchParams.set("project", id);
+    url.searchParams.delete("new");
     url.hash = destination === "newFolder" ? "" : routeHref({ page: "operation" });
     if (destination !== "newFolder") prepareProjectWorkspace(localStorage);
     if (url.href !== previous) {
@@ -469,11 +485,30 @@ function Live() {
     }
     // 这次地址变更已同步；只把焦点交接给随后挂载的目标工程。
     pendingSwitcherFocus.current = destination === "switcher" ? id : undefined;
-    setSelected(id);
-  }, []);
+    applySelection({ project: id, newProduct: false });
+  }, [applySelection]);
+
+  const selectNewProduct = useCallback(() => {
+    rememberConversation(undefined);
+    const previous = window.location.href;
+    const url = new URL(previous);
+    url.searchParams.delete("project");
+    url.searchParams.set("new", "1");
+    url.hash = "";
+    if (url.href !== previous) {
+      window.history.pushState(null, "", url);
+      window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: url.href }));
+    }
+    pendingSwitcherFocus.current = undefined;
+    setEntry(undefined);
+    applySelection({ project: null, newProduct: true });
+  }, [applySelection]);
 
   const listed = result.status === "ready" ? result.data.projects : undefined;
-  const active = selected === null ? listed?.[0]?.id : listed?.find((project) => project.id === selected)?.id;
+  const newProduct = selection.newProduct && !selection.project;
+  const active = newProduct ? undefined : selection.project === null
+    ? listed?.[0]?.id
+    : listed?.find((project) => project.id === selection.project)?.id;
   function selectFromMenu(id: string, enterCanvas: boolean) {
     const switching = id !== active;
     setEntry(switching && enterCanvas ? { id, waitForDialog: false } : undefined);
@@ -482,7 +517,7 @@ function Live() {
 
   // 打开文件夹、对话里 Agent 打开的项目，都从这里切过去。列表里已有的项目只在后台重读列表；
   // 新建的项目要等列表读回来才选得中，否则会先落到第一个项目上，所以回到读取中。
-  const opened = useCallback((target: string | Project) => {
+  const opened = useCallback((target: string | Project, keepChat = false) => {
     const fromFolder = typeof target !== "string";
     const id = fromFolder ? target.id : target;
     // 为新文件夹挂载工作台时不要恢复旧项目的会话，历史和未发草稿仍归原会话。
@@ -490,7 +525,7 @@ function Live() {
     const freshFolder = fromFolder && Boolean(target.folder) && !listedProject;
     if (fromFolder && !listedProject) rememberConversation(undefined);
     setEntry(fromFolder && id !== active ? { id, waitForDialog: true, freshFolder } : undefined);
-    selectProject(id, freshFolder ? "newFolder" : "workbook");
+    selectProject(id, freshFolder || keepChat ? "newFolder" : "workbook");
     setOpening(false);
     if (listedProject) refresh();
     else retry();
@@ -511,24 +546,27 @@ function Live() {
     },
     onOpenFolder: () => setOpening(true),
     onOpenProject: opened,
+    onNewProduct: selectNewProduct,
   };
   let body: ReactNode;
+  const shellKey = newProduct ? "new-product" : undefined;
   if (result.status === "loading") {
-    body = <WorkbenchShell chat={chat}>{() => <Loading />}</WorkbenchShell>;
+    body = <WorkbenchShell key={shellKey} chat={chat}>{() => <Loading />}</WorkbenchShell>;
   } else if (result.status === "error") {
-    body = <WorkbenchShell chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</WorkbenchShell>;
+    body = <WorkbenchShell key={shellKey} chat={chat}>{() => <LoadError error={result.error} retry={retry} />}</WorkbenchShell>;
   } else {
     const { projects, library } = result.data;
     const firstProject = projects[0];
     const projectId = active;
     body = projectId ? (
       <LiveProject key={projectId} projectId={projectId} projects={projects} library={library}
-        selectProject={selectFromMenu} onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
+        selectProject={selectFromMenu} onNewProduct={selectNewProduct}
+        onProjectSwitcherMount={onProjectSwitcherMount} onOpenFolder={() => setOpening(true)} openProject={opened}
         refreshCatalog={refresh} entry={entry?.id === projectId ? entry : undefined} finishEntry={finishEntry} />
     ) : (
-      <WorkbenchShell chat={chat}>
+      <WorkbenchShell key={shellKey} chat={chat}>
         {() => (
-          <EmptyCanvas title={selected === null ? "还没有项目" : "找不到指定项目"}>
+          <EmptyCanvas title={newProduct ? "新产品" : selection.project === null ? "还没有项目" : "找不到指定项目"}>
             {firstProject && <Button onClick={() => selectProject(firstProject.id)}>打开{firstProject.name}</Button>}
             <Button variant={projects.length ? "outline" : "default"} onClick={() => setOpening(true)}><FolderOpen />打开文件夹</Button>
           </EmptyCanvas>

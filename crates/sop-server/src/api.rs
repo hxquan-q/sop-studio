@@ -99,6 +99,7 @@ pub struct ConversationView {
 
 /// 工程师发的消息。没有进行中的一轮时以它开始新的一轮；否则插进去，
 /// `interrupt` 时先停下 Agent 正在答的一段。
+/// `expectWorkbook` 要求交付归档工作簿，或明确提出待裁定问题。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -108,6 +109,9 @@ pub struct SendRequest {
     pub model: ModelRef,
     #[serde(default)]
     pub interrupt: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub expect_workbook: Option<bool>,
 }
 
 /// 回答 Agent 的提问。

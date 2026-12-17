@@ -6,10 +6,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useIsNarrow } from "@/hooks/use-mobile";
 import { ChatPanel } from "../chat/ChatPanel";
+import { ImageCanvas, ProjectFiles, type ImageSelection } from "../chat/StudioFiles";
 import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
+import type { ChatProgress } from "../chat/Ledger";
 import { defaultModel, useChatSettings } from "../chat/useChatSettings";
-import { navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
+import { isNewProductRoute, navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
@@ -20,7 +22,8 @@ import { CanvasFrame, canvasArea, useCanvasNav, type CanvasArea } from "./Canvas
 import { SettingsNav } from "./SettingsNav";
 import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar, type ProjectSwitcherMounted } from "./WorkbenchToolbar";
-import { paneLayout, preferredPane, savedSplit, savePane, saveSplit, type CompactPane } from "./workbenchLayout";
+import { WorkspacePanel } from "./WorkspacePanel";
+import { paneLayout, preferredPane, savedSplit, savePane, saveSplit } from "./workbenchLayout";
 
 export type ProjectLanding = { focusReady: boolean; preferAgent?: boolean; finish: () => void };
 
@@ -37,12 +40,20 @@ export type WorkbenchProject = {
   /** 演示没有后端，不提供。 */
   onOpenFolder?: () => void;
   onEditProject?: (invoker: HTMLButtonElement) => void;
-  onOpenProject: (projectId: string) => void;
+  onNewProduct?: () => void;
+  onOpenProject: (projectId: string, keepChat?: boolean) => void;
 };
 
 /** 明确的工作簿、工序和设置深链优先于上次的布局。 */
-function initialPane(): CompactPane | undefined {
-  return window.location.hash.replace(/^#\/?/, "") === "" ? preferredPane(localStorage) : "canvas";
+function initialPanelOpen(): boolean | undefined {
+  if (window.location.hash.replace(/^#\/?/, "") !== "") return true;
+  const preferred = preferredPane(localStorage);
+  return preferred === undefined ? undefined : preferred === "canvas";
+}
+
+function initialTab() {
+  if (window.location.hash.replace(/^#\/?/, "") !== "") return "canvas";
+  return preferredPane(localStorage) === "canvas" ? "canvas" : "files";
 }
 
 export function WorkbenchShell({ project, chat, badge, children }: {
@@ -54,15 +65,20 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const { route, visit } = useCanvasNav();
   const settings = useChatSettings();
   const compact = useIsNarrow(1024);
-  const [requestedPane, setRequestedPane] = useState(initialPane);
+  const newProduct = !project && !chat.currentProjectId && isNewProductRoute();
+  const [requestedOpen, setRequestedOpen] = useState<boolean | undefined>(() => newProduct ? false : initialPanelOpen());
+  const [tab, setTab] = useState(() => newProduct ? "files" : initialTab());
+  const [progress, setProgress] = useState<ChatProgress>();
+  const [selection, setSelection] = useState<ImageSelection>();
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
-  const startInChat = activeProject || (chat.projects?.length === 0 && !selectedProjectId());
+  const startInChat = activeProject || newProduct || (chat.projects?.length === 0 && !selectedProjectId());
   const configured = settings.status === "ready" && Boolean(defaultModel(settings.settings));
   const agentFirst = startInChat && configured && chat.folder?.import.kind !== "running";
-  const pane = requestedPane ?? (agentFirst ? "agent" : "canvas");
-  const mode = compact || pane === "agent" ? pane : "split";
-  const showAgent = mode !== "canvas";
-  const showCanvas = mode !== "agent";
+  const panelOpen = requestedOpen ?? (settings.status === "loading" ? false : !agentFirst);
+  const mode = compact ? (panelOpen ? "canvas" : "agent") : panelOpen ? "split" : "agent";
+  const showChat = !compact || !panelOpen;
+  const image = selection?.current.projectId === activeProject?.id ? selection : undefined;
+  const showCanvas = panelOpen && tab === "canvas" && !image;
   const group = useGroupRef();
   const split = useRef(savedSplit(localStorage));
   const initialLayout = useRef(paneLayout(mode, split.current));
@@ -70,6 +86,8 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const pendingEntry = useRef<string | null>(null);
   const pendingReturn = useRef<HTMLElement | null>(null);
   const agentPane = useRef<HTMLDivElement>(null);
+  const panelRegion = useRef<HTMLDivElement>(null);
+  const panelToggle = useRef<HTMLButtonElement>(null);
   const ws = chat.workspace;
   // 空地址也会解析成工作簿；只看对话时，未打开的默认工序不应成为消息焦点。
   const shown = ws && route.page === "operation" && (showCanvas || route.operationId)
@@ -79,15 +97,36 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     : undefined;
   const { canvas, requestReference, requestWorkbook, returnToReference } = useCanvasReference(route, ws?.projectId, showCanvas);
 
-  const revealWorkspace = useCallback(() => setRequestedPane("canvas"), []);
+  const revealWorkspace = useCallback(() => {
+    setSelection(undefined);
+    setRequestedOpen(true);
+    setTab("canvas");
+  }, []);
+
+  const reportProgress = useCallback((next: ChatProgress) => {
+    setProgress((previous) => previous && previous.cid === next.cid && previous.connected === next.connected
+      && previous.tasks === next.tasks && previous.run === next.run ? previous : next);
+  }, []);
 
   const href = routeHref(route);
   const previousHash = useRef(window.location.hash);
   useEffect(() => {
     const hash = window.location.hash;
-    if (hash !== previousHash.current) setRequestedPane(initialPane());
+    if (hash === previousHash.current) return;
     previousHash.current = hash;
+    setSelection(undefined);
+    if (hash.replace(/^#\/?/, "") === "") {
+      setRequestedOpen(false);
+      setTab("files");
+    } else {
+      setRequestedOpen(true);
+      setTab("canvas");
+    }
   }, [route]);
+
+  useLayoutEffect(() => {
+    if (requestedOpen === undefined && settings.status !== "loading" && !agentFirst && tab !== "canvas") setTab("canvas");
+  }, [requestedOpen, settings.status, agentFirst, tab]);
 
   useLayoutEffect(() => {
     group.current?.setLayout(paneLayout(mode, split.current));
@@ -108,8 +147,9 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     if (!landing.focusReady || (landing.preferAgent && settings.status === "loading")) return;
     // 新目录的整本派活不自动选中第一道工序；无模型时保留工作簿入口。
     const toAgent = landing.preferAgent && configured;
-    if (toAgent && requestedPane !== "agent") {
-      setRequestedPane("agent");
+    if (toAgent) {
+      if (panelOpen) setRequestedOpen(false);
+      landing.finish();
       return;
     }
     if (!toAgent && !showCanvas) {
@@ -118,13 +158,13 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     }
     const frame = requestAnimationFrame(() => {
       if (document.activeElement === document.body) {
-        const target = toAgent ? agentPane.current : canvas.current?.querySelector<HTMLElement>("#workbench-canvas");
+        const target = canvas.current?.querySelector<HTMLElement>("#workbench-canvas");
         target?.focus({ preventScroll: true });
       }
       landing.finish();
     });
     return () => cancelAnimationFrame(frame);
-  }, [landing, route.page, showCanvas, revealWorkspace, configured, settings.status, requestedPane]);
+  }, [landing, route.page, showCanvas, revealWorkspace, configured, settings.status, panelOpen]);
 
   useLayoutEffect(() => {
     if (pendingEntry.current && window.location.hash !== pendingEntry.current) {
@@ -143,26 +183,45 @@ export function WorkbenchShell({ project, chat, badge, children }: {
       pendingReturn.current = null;
       const active = document.activeElement;
       if (trigger.isConnected && !trigger.closest("[hidden], [inert]") &&
-        (active === document.body || canvas.current?.contains(active))) {
+        (active === document.body || panelRegion.current?.contains(active) || active?.closest?.("[hidden], [inert]"))) {
         trigger.focus({ preventScroll: true });
       }
     }
-  }, [href, route.page, showCanvas, currentPage]);
+  }, [href, route.page, showCanvas, currentPage, panelOpen]);
 
   function openChangePage(anchor: HTMLAnchorElement) {
     chatOrigin.current = anchor;
     pendingEntry.current = anchor.hash;
   }
 
-  function choosePane(next: CompactPane) {
-    if (next === "agent" || landing?.preferAgent) landing?.finish();
-    if (next === "agent") {
-      pendingEntry.current = null;
-      pendingReturn.current = !returnToReference() && canvas.current?.contains(document.activeElement) ? chatOrigin.current ?? agentPane.current : null;
-      chatOrigin.current = null;
+  function closePanel() {
+    landing?.finish();
+    if (tab === "canvas") {
+      const returned = returnToReference();
+      if (!returned && panelRegion.current?.contains(document.activeElement)) pendingReturn.current = panelToggle.current;
+    } else if (panelRegion.current?.contains(document.activeElement)) {
+      pendingReturn.current = panelToggle.current;
     }
-    setRequestedPane(next);
-    savePane(localStorage, next);
+    setRequestedOpen(false);
+    savePane(localStorage, "agent");
+  }
+
+  function openPanelTab(next: string) {
+    landing?.finish();
+    setRequestedOpen(true);
+    setTab(next);
+    savePane(localStorage, "canvas");
+  }
+
+  function togglePanel() {
+    if (panelOpen) closePanel();
+    else openPanelTab(tab);
+  }
+
+  function openImage(next: ImageSelection) {
+    if (next.current.projectId !== activeProject?.id) return;
+    setSelection(next);
+    openPanelTab("canvas");
   }
 
   function layoutChanged(layout: Layout, { isUserInteraction, requestedLayout }: LayoutChangedMeta) {
@@ -210,27 +269,51 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const describedBy = project && (route.page === "project" || (route.page === "operation" && !route.operationId && !project.route.length))
     ? "project-overview-title" : undefined;
 
+  const canvasContent = (
+    <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
+      <CanvasFrame route={route} settingsLabel={activeProject ? "项目设置" : "设置"} onView={openArea}
+        describedBy={describedBy}
+        accessory={!compact && <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" size="icon-sm" variant="ghost" aria-label="收起画布" aria-controls="workbench-canvas"
+              onClick={closePanel}><PanelRightClose /></Button>
+          </TooltipTrigger>
+          <TooltipContent>收起画布</TooltipContent>
+        </Tooltip>}
+        nav={canvasArea(route) === "settings" && <SettingsNav route={route} project={activeProject} folder={chat.folder}
+          folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />}>
+        {route.page === "settings" ? <SettingsPage />
+          : route.page === "layout" ? <LayoutPage key={route.draftId} draftId={route.draftId} />
+          : children(route)}
+      </CanvasFrame>
+    </section>
+  );
+
   return (
-    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background lg:flex-row">
+    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background">
       <WorkbenchToolbar project={activeProject} projects={chat.projects} revisions={chat.revisions} badge={badge}
-        pane={pane} compact={compact} setPane={choosePane} visible={showCanvas ? route : undefined}
-        operationId={shown} onRoute={openRoute} onWorkbook={() => openArea("workbook")}
+        panelOpen={panelOpen} onTogglePanel={togglePanel} toggleRef={panelToggle}
+        progress={progress} progressVisible={panelOpen && tab === "progress"} onOpenProgress={() => openPanelTab("progress")}
         settingsActive={settingsActive} onSettings={() => settingsActive ? openArea("workbook") : openRoute({ page: "settings" })}
         onOperation={(operationId) => openRoute({ page: "operation", operationId })}
         onRevision={(revision) => openRoute({ page: "review", revision })}
         onSelectProject={(id) => {
           revealWorkspace();
           chat.onSelectProject?.(id, !showCanvas);
-        }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} />
+        }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} onNewProduct={chat.onNewProduct} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
         <ResizablePanelGroup orientation="horizontal" groupRef={group} defaultLayout={initialLayout.current}
           onLayoutChanged={layoutChanged}>
           <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
-            <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showAgent}>
+            <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showChat}>
               <ChatPanel key={chat.currentProjectId} draftProjectId={chat.currentProjectId} ws={ws} folder={chat.folderStatusUnknown ? undefined : chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                 currentPage={currentPage} onOpenChangePage={openChangePage}
-                settings={settings} projectNames={names} visible={showAgent} settingsActive={settingsActive}
-                onOpenProject={(id) => { revealWorkspace(); chat.onOpenProject(id); }} onNavigate={openRoute}
+                settings={settings} projectNames={names} visible={showChat} settingsActive={settingsActive}
+                onProgress={reportProgress} onOpenImage={openImage}
+                onOpenProject={(id, keepChat) => {
+                  if (!keepChat) revealWorkspace();
+                  chat.onOpenProject(id, keepChat);
+                }} onNavigate={openRoute}
                 onNavigateReference={(request, current) => {
                   if (!inCurrentProject(request.projectId)) return;
                   requestReference(request, current);
@@ -238,26 +321,16 @@ export function WorkbenchShell({ project, chat, badge, children }: {
                 }} />
             </div>
           </ResizablePanel>
-          <ResizableHandle disabled={mode !== "split"} aria-label="调整 Agent 和画布宽度" aria-hidden={mode !== "split"}
+          <ResizableHandle disabled={mode !== "split"} aria-label="调整对话和右侧面板宽度" aria-hidden={mode !== "split"}
             className={mode === "split" ? "bg-border transition-colors hover:bg-foreground/30 active:bg-foreground/60" : "hidden"} />
-          <ResizablePanel id="canvas" minSize={420} collapsible collapsedSize={0}>
-            <section ref={canvas} aria-label="产物画布" className="h-full min-w-0" hidden={!showCanvas}>
-              <CanvasFrame route={route} settingsLabel={activeProject ? "项目设置" : "设置"} onView={openArea}
-                describedBy={describedBy}
-                accessory={!compact && <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button type="button" size="icon-sm" variant="ghost" aria-label="收起画布" aria-controls="workbench-canvas"
-                      onClick={() => choosePane("agent")}><PanelRightClose /></Button>
-                  </TooltipTrigger>
-                  <TooltipContent>收起画布</TooltipContent>
-                </Tooltip>}
-                nav={canvasArea(route) === "settings" && <SettingsNav route={route} project={activeProject} folder={chat.folder}
-                  folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />}>
-                {route.page === "settings" ? <SettingsPage />
-                  : route.page === "layout" ? <LayoutPage key={route.draftId} draftId={route.draftId} />
-                  : children(route)}
-              </CanvasFrame>
-            </section>
+          <ResizablePanel id="canvas" minSize={320} collapsible collapsedSize={0}>
+            <div ref={panelRegion} className="h-full min-w-0" hidden={!panelOpen}>
+              <WorkspacePanel tab={tab} onTabChange={setTab} project={activeProject} folder={chat.folder}
+                folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} progress={progress}
+                onNavigate={openRoute} files={panelOpen && tab === "files" && activeProject &&
+                  <ProjectFiles key={activeProject.id} projectId={activeProject.id} onOpen={openImage} />}
+                canvas={<>{canvasContent}{image && <ImageCanvas selection={image} onOpen={openImage} onClose={revealWorkspace} />}</>} />
+            </div>
           </ResizablePanel>
         </ResizablePanelGroup>
       </div>

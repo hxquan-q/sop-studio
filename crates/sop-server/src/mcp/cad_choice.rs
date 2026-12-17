@@ -44,6 +44,18 @@ pub(super) fn scope(
     )?))
 }
 
+pub(super) fn reliable(candidate: &sop_ingest::MatchCandidate, contested: bool) -> bool {
+    candidate.body_count > 0
+        && !contested
+        && matches!(
+            candidate.basis,
+            sop_ingest::MatchBasis::Drawing {
+                needs_confirmation: false,
+                ..
+            } | sop_ingest::MatchBasis::ControlledAlias { .. }
+        )
+}
+
 struct Choices {
     paths: Vec<String>,
     proposal_id: Option<String>,
@@ -62,17 +74,7 @@ fn choices(
     }
     let mut occurrences: Vec<_> = ranked_candidates(record, bom_row)
         .into_iter()
-        .filter(|(c, contested)| {
-            c.body_count > 0
-                && !contested
-                && matches!(
-                    c.basis,
-                    sop_ingest::MatchBasis::Drawing {
-                        needs_confirmation: false,
-                        ..
-                    } | sop_ingest::MatchBasis::ControlledAlias { .. }
-                )
-        })
+        .filter(|(c, contested)| reliable(c, *contested))
         .filter_map(|(c, _)| sop_render::canonical_occurrence_path(&c.occurrence_id).ok())
         .collect();
     occurrences.sort_unstable();
@@ -425,16 +427,7 @@ pub(crate) fn check_render(
             });
         }
     }
-    // 未匹配路径的准入以导入快照为准。换提案、撤回或清空分料不能释放旧焦点的门禁。
-    if ambiguous.is_empty()
-        && !record
-            .matches
-            .unmatched_occurrences
-            .iter()
-            .any(|o| targets.contains(o.occurrence_id.as_str()))
-    {
-        return Ok(RenderCheck::Ready(RenderSelectionProof::default()));
-    }
+    // 有导入记录时，争用或弱证据可能令候选全部落选；没有待选问题不代表焦点可用。
     if targets.iter().any(|&target| !allowed.contains(target)) {
         return Err(StoreError::Invalid(
             "焦点不在本工序已登记或归档 BOM 的可靠 STEP 实例中；参照件用 context，其他焦点请工程师在工序页指认".into(),

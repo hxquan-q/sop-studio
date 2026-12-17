@@ -29,6 +29,7 @@ use ts_rs::TS;
 
 use crate::error::ApiError;
 use crate::routes::{ApiResult, AppState, with_store};
+use crate::runtime::JobWatch;
 
 /// 一次导入作业。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -163,6 +164,7 @@ impl SourceSelection {
 }
 
 pub(crate) struct ImportEntry {
+    waiting: Vec<JobWatch>,
     pub(crate) job: ImportJob,
     investigation_turn: Option<String>,
     pub(crate) cancel: CancelToken,
@@ -174,6 +176,20 @@ pub(crate) struct ImportEntry {
 }
 
 impl ImportEntry {
+    fn finish(&mut self, state: ImportState) {
+        self.job.state = state;
+        let pid = &self.job.project_id;
+        let note = match &self.job.state {
+            ImportState::Done => format!("项目 {pid} 资料已导入，可用 project 查看。"),
+            ImportState::Failed { reason, .. } => format!("项目 {pid} 导入失败：{reason}"),
+            ImportState::Cancelled => format!("项目 {pid} 导入已取消。"),
+            ImportState::Running { .. } => return,
+        };
+        for watch in self.waiting.drain(..) {
+            watch.finish(note.clone());
+        }
+    }
+
     pub(crate) fn view(&self) -> ImportJob {
         let mut job = self.job.clone();
         if let ImportState::Running { progress, .. } = &mut job.state {
@@ -229,6 +245,18 @@ fn phase_name(phase: ImportPhase) -> &'static str {
 
 /// 本次运行中提交过的作业，按作业号查。
 pub(crate) type Jobs = Arc<Mutex<HashMap<String, ImportEntry>>>;
+
+/// 整本编制轮次可能晚于导入开始。检查状态和登记通知共用作业锁。
+pub(crate) fn watch_running(jobs: &Jobs, pid: &str, watch: impl FnOnce() -> JobWatch) -> bool {
+    let mut entries = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(entry) = entries.values_mut().find(|entry| {
+        entry.job.project_id == pid && matches!(entry.job.state, ImportState::Running { .. })
+    }) else {
+        return false;
+    };
+    entry.waiting.push(watch());
+    true
+}
 
 /// 在扫描后的快速查询和锁内登记共用同一规则。显式重试只绕过失败或取消的记录。
 pub(crate) fn current_job(
@@ -411,6 +439,7 @@ pub(crate) async fn start(
             return Ok(existing);
         }
         let entry = ImportEntry {
+            waiting: Vec::new(),
             investigation_turn: match &new.route {
                 ImportRoute::File(_) => None,
                 ImportRoute::Investigation { turn_id, .. } => Some(turn_id.clone()),
@@ -488,14 +517,14 @@ fn work(
         if let Some(entry) = jobs.get_mut(job_id)
             && matches!(entry.job.state, ImportState::Running { .. })
         {
-            entry.job.state = match &outcome {
+            entry.finish(match &outcome {
                 Ok(()) => ImportState::Done,
                 Err(_) if cancel.is_cancelled() => ImportState::Cancelled,
                 Err(failure) => ImportState::Failed {
                     reason: failure.reason.clone(),
                     diagnostic: failure.diagnostic.clone(),
                 },
-            };
+            });
         }
     }
     let notice = outcome.map_err(|failure| match failure.diagnostic {
@@ -676,7 +705,7 @@ fn run(
     }
     .map_err(|e| e.to_string())?;
     if let Some(entry) = map.get_mut(job_id) {
-        entry.job.state = ImportState::Done;
+        entry.finish(ImportState::Done);
     }
     Ok(())
 }
@@ -846,7 +875,7 @@ pub(crate) fn cancel_for_turn(jobs: &Jobs, turn_id: &str) {
         if entry.investigation_turn.as_deref() == Some(turn_id)
             && matches!(entry.job.state, ImportState::Running { .. })
         {
-            entry.job.state = ImportState::Cancelled;
+            entry.finish(ImportState::Cancelled);
             let cancel = entry.cancel.clone();
             tokio::task::spawn_blocking(move || cancel.cancel());
         }
@@ -864,7 +893,7 @@ fn cancel_in_map(jobs: &Jobs, id: &str) -> ApiResult<(ImportJob, CancelToken)> {
             "该导入作业已结束，不能取消",
         ));
     }
-    entry.job.state = ImportState::Cancelled;
+    entry.finish(ImportState::Cancelled);
     Ok((entry.job.clone(), entry.cancel.clone()))
 }
 
@@ -1183,6 +1212,7 @@ mod tests {
             map.insert(
                 "import-1".into(),
                 ImportEntry {
+                    waiting: Vec::new(),
                     job: ImportJob {
                         id: "import-1".into(),
                         project_id: "p1".into(),
@@ -1202,6 +1232,7 @@ mod tests {
             map.insert(
                 "import-2".into(),
                 ImportEntry {
+                    waiting: Vec::new(),
                     job: ImportJob {
                         id: "import-2".into(),
                         project_id: "p2".into(),
@@ -1246,9 +1277,12 @@ mod tests {
             assert_eq!(entry.job.state, ImportState::Cancelled);
             entry.job.state = ImportState::Done;
         }
+        let (watch, notice) = JobWatch::for_test();
+        assert!(watch_running(&jobs, "p1", || watch));
         // 1. Cancel running -> Cancelled
         let (cancelled, token) = cancel_in_map(&jobs, "import-1")?;
         assert_eq!(cancelled.state, ImportState::Cancelled);
+        assert!(notice().is_some_and(|msg| msg.contains("已取消")));
         token.cancel();
         assert!(token.is_cancelled());
 
@@ -1261,6 +1295,17 @@ mod tests {
         assert_eq!(done.status, StatusCode::CONFLICT);
 
         // 4. Cancel unknown -> 404 Not Found
+        let (watch, notice) = JobWatch::for_test();
+        {
+            let mut map = jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = map
+                .get_mut("import-2")
+                .ok_or_else(|| ApiError::internal("fixture"))?;
+            entry.waiting.push(watch);
+            entry.finish(ImportState::Done);
+        }
+        assert!(notice().is_some_and(|msg| msg.contains("已导入")));
+        assert!(!watch_running(&jobs, "p2", || JobWatch::for_test().0));
         let missing = expect_error(cancel_in_map(&jobs, "import-99"));
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
         Ok(())

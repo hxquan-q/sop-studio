@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::SendRequest;
 use crate::error::ApiError;
 use crate::mcp::{self, SeatRole};
 use crate::routes::{ApiResult, AppState, with_store};
@@ -93,15 +94,13 @@ type Reply<T> = oneshot::Sender<ApiResult<T>>;
 
 /// 随消息一起写进存储的事（回答、确认计划）。驱动核对过这条消息能交出去才写，
 /// 和开始一轮或记下插话在同一次存储操作里；它报错时消息不交。
-pub(crate) type Record = Box<dyn FnOnce(&mut Store) -> sop_store::Result<()> + Send>;
+/// 返回答复关联的生成任务编号。
+pub(crate) type Record = Box<dyn FnOnce(&mut Store) -> sop_store::Result<Vec<String>> + Send>;
 
 /// 交给驱动任务的事，逐条处理。
 enum Input {
     Send {
-        message: UserMessage,
-        mode: ChatMode,
-        model: ModelRef,
-        interrupt: bool,
+        request: SendRequest,
         record: Option<Record>,
         reply: Reply<Turn>,
     },
@@ -268,6 +267,20 @@ pub(crate) struct JobWatch {
 }
 
 impl JobWatch {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, impl FnOnce() -> Option<String>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = Self {
+            tx,
+            turn_id: "test".into(),
+            note: None,
+        };
+        (watch, move || match rx.try_recv() {
+            Ok(Input::JobDone { note, .. }) => note,
+            _ => None,
+        })
+    }
+
     pub(crate) fn progress(&self, job_id: &str, done: u32, total: u32, state: sop_model::JobState) {
         let _ = self.tx.send(Input::JobProgress {
             turn_id: self.turn_id.clone(),
@@ -323,26 +336,30 @@ impl AppState {
         model: ModelRef,
         interrupt: bool,
     ) -> ApiResult<Turn> {
-        self.send_recorded(cid, message, mode, model, interrupt, None)
-            .await
+        self.send_recorded(
+            cid,
+            SendRequest {
+                message,
+                mode,
+                model,
+                interrupt,
+                expect_workbook: None,
+            },
+            None,
+        )
+        .await
     }
 
     /// 同 [`Self::send_message`]，消息能交出去时先写下 `record`。
     pub(crate) async fn send_recorded(
         &self,
         cid: &str,
-        message: UserMessage,
-        mode: ChatMode,
-        model: ModelRef,
-        interrupt: bool,
+        request: SendRequest,
         record: Option<Record>,
     ) -> ApiResult<Turn> {
         let chat = self.chat_for(cid).await?;
         chat.request(self, cid, |reply| Input::Send {
-            message,
-            mode,
-            model,
-            interrupt,
+            request,
             record,
             reply,
         })
@@ -395,6 +412,7 @@ struct Main {
 /// 进行中的一轮。
 struct Running {
     id: String,
+    workbook_reminded: bool,
     model: ModelRef,
     /// 主 Agent 正在答的一段的进程代号。
     prompting: Option<u64>,
@@ -421,6 +439,7 @@ struct Running {
 impl Running {
     fn new(turn: &Turn) -> Self {
         Self {
+            workbook_reminded: false,
             id: turn.id.clone(),
             model: turn.model.clone(),
             prompting: None,
@@ -509,17 +528,14 @@ impl Driver {
     async fn handle(&mut self, input: Input) {
         match input {
             Input::Send {
-                message,
-                mode,
-                model,
-                interrupt,
+                request,
                 record,
                 reply,
             } => {
                 if self.turn.is_some() {
-                    self.steer(message, interrupt, record, reply).await;
+                    self.steer(request, record, reply).await;
                 } else {
-                    self.start(message, mode, model, record, reply).await;
+                    self.start(request, record, reply).await;
                 }
             }
             Input::Stop { reply } => self.stop(reply).await,
@@ -623,14 +639,14 @@ impl Driver {
     }
 
     /// 没有进行中的一轮：以这条消息开始新的一轮。
-    async fn start(
-        &mut self,
-        message: UserMessage,
-        mode: ChatMode,
-        model: ModelRef,
-        record: Option<Record>,
-        reply: Reply<Turn>,
-    ) {
+    async fn start(&mut self, request: SendRequest, record: Option<Record>, reply: Reply<Turn>) {
+        let SendRequest {
+            message,
+            mode,
+            model,
+            expect_workbook,
+            ..
+        } = request;
         if let Err(e) = self.chat.resolve(&model) {
             let _ = reply.send(Err(e.into()));
             return;
@@ -639,10 +655,13 @@ impl Driver {
         // 记录、开轮和读上下文一起成败，免得记下了回答却没开出这一轮。
         let started = with_store(&self.state, move |s| {
             s.atomic(|s| {
-                if let Some(record) = record {
-                    record(s)?;
-                }
+                let inherited = record
+                    .map(|record| record(s))
+                    .transpose()?
+                    .unwrap_or_default();
                 let turn = s.start_turn(&cid, first.clone(), mode, model)?;
+                let turn =
+                    s.update_workbook_goal(turn, expect_workbook == Some(true), inherited)?;
                 let context = turn_context(s, &cid, mode, &first)?;
                 Ok((turn, context))
             })
@@ -666,13 +685,13 @@ impl Driver {
     }
 
     /// 运行中又发来的消息：记下后插进正在答的一段，或排到它之后。
-    async fn steer(
-        &mut self,
-        message: UserMessage,
-        interrupt: bool,
-        record: Option<Record>,
-        reply: Reply<Turn>,
-    ) {
+    async fn steer(&mut self, request: SendRequest, record: Option<Record>, reply: Reply<Turn>) {
+        let SendRequest {
+            message,
+            interrupt,
+            expect_workbook,
+            ..
+        } = request;
         let Some(turn) = &self.turn else { return };
         if turn.stopping.is_some() {
             let _ = reply.send(Err(conflict("正在停止这一轮，停下后再发")));
@@ -685,16 +704,18 @@ impl Driver {
         let (cid, tid, steer) = (self.cid.clone(), turn.id.clone(), message.clone());
         let recorded = with_store(&self.state, move |s| {
             s.atomic(|s| {
-                if let Some(record) = record {
-                    record(s)?;
-                }
+                let inherited = record
+                    .map(|record| record(s))
+                    .transpose()?
+                    .unwrap_or_default();
                 s.append_event(
                     &cid,
                     Some(&tid),
                     &engineer(),
                     EventBody::Steer { message: steer },
                 )?;
-                s.turn(&tid)
+                let turn = s.turn(&tid)?;
+                s.update_workbook_goal(turn, expect_workbook == Some(true), inherited)
             })
         })
         .await;
@@ -920,6 +941,47 @@ impl Driver {
             return;
         }
         if turn.jobs == 0 && turn.subs.is_empty() {
+            let id = turn.id.clone();
+            let cid = self.cid.clone();
+            let status = with_store(&self.state, move |s| {
+                if !s.expects_workbook(&id)? || s.workbook_or_question(&id)? {
+                    return Ok((true, None));
+                }
+                Ok((false, s.conversation(&cid)?.project_id))
+            })
+            .await;
+            if let Ok((false, Some(pid))) = &status
+                && crate::imports::watch_running(&self.state.imports, pid, || JobWatch {
+                    tx: self.chat.driver(&self.state, &self.cid),
+                    turn_id: turn.id.clone(),
+                    note: None,
+                })
+            {
+                turn.jobs += 1;
+                return;
+            }
+            match status {
+                Ok((true, _)) => {}
+                Ok((false, _)) if !turn.workbook_reminded => {
+                    turn.workbook_reminded = true;
+                    self.prompt(vec![text("<studio_notice>本轮尚无与当前内容一致的 SOP 工作簿。请根据已有成果继续完成整本编制，生成修订并复审。若缺资料或需要工程师裁定，用 ask 说明具体缺项。已完成的内容沿用即可。</studio_notice>".into())]).await;
+                    return;
+                }
+                Ok((false, _)) => {
+                    self.finish(TurnOutcome::Failed {
+                        message: "本轮缺少与当前内容一致的 SOP 修订，可继续编制。".into(),
+                    })
+                    .await;
+                    return;
+                }
+                Err(error) => {
+                    self.finish(TurnOutcome::Failed {
+                        message: error.message,
+                    })
+                    .await;
+                    return;
+                }
+            }
             self.finish(TurnOutcome::Completed).await;
         }
     }

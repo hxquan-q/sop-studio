@@ -112,6 +112,9 @@ CREATE INDEX IF NOT EXISTS events_renders ON events (
 ) WHERE turn_id IS NOT NULL
     AND json_extract(body, '$.body.kind') = 'job'
     AND json_extract(body, '$.body.jobId') GLOB 'render-*';
+CREATE INDEX IF NOT EXISTS events_artifacts ON events (
+    json_extract(body, '$.body.artifact.projectId'), json_extract(body, '$.body.artifact.sha256')
+) WHERE json_extract(body, '$.body.kind') = 'artifact';
 CREATE TABLE IF NOT EXISTS ledger_tasks (
     conversation_id TEXT NOT NULL REFERENCES conversations(id),
     id TEXT NOT NULL,

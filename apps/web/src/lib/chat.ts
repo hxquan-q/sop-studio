@@ -15,6 +15,7 @@ import type { NewConversation } from "../model/NewConversation";
 import type { PageWrite } from "../model/PageWrite";
 import type { ProviderDraft } from "../model/ProviderDraft";
 import type { Revision } from "../model/Revision";
+import type { SendRequest } from "../model/SendRequest";
 import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { projectPath, request, requestNoContent } from "./api";
@@ -101,8 +102,9 @@ export function cancelImport(jobId: string) {
 }
 
 /** 交一条消息：进行中就插进去（`interrupt` 时先停下正在答的一段），否则开始新的一轮。 */
-export function sendMessage(cid: string, message: UserMessage, mode: ChatMode, model: ModelRef, interrupt = false) {
-  return send<Turn>("POST", `${conversationPath(cid)}/messages`, { message, mode, model, interrupt });
+export function sendMessage(cid: string, message: UserMessage, mode: ChatMode, model: ModelRef, interrupt = false, expectWorkbook = false) {
+  const request: SendRequest = { message, mode, model, interrupt, ...(expectWorkbook && { expectWorkbook }) };
+  return send<Turn>("POST", `${conversationPath(cid)}/messages`, request);
 }
 
 export function stopTurn(cid: string) {

@@ -15,6 +15,7 @@ function writtenPages(batch: readonly ChatEvent[]): string[] | undefined {
   for (const { body } of batch) {
     if (
       body.kind === "reverted" ||
+      body.kind === "artifact" ||
       body.kind === "toolResult" ||
       body.kind === "turnStarted"
     ) {
@@ -73,7 +74,7 @@ export function useConversation(cid: string | undefined) {
         hydrated = true;
       }
       // 标题在第一轮里改，轮次的开始和结束也要从对话本身读。
-      if (batch.some((e) => e.body.kind === "turnStarted" || e.body.kind === "turnFinished")) {
+      if (batch.some((e) => e.body.kind === "turnStarted" || e.body.kind === "turnFinished" || e.body.kind === "artifact")) {
         getConversation(cid, abort.signal).then((value) => { if (!abort.signal.aborted) setView(value); }, () => undefined);
       }
     };

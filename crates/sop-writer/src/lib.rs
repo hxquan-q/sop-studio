@@ -8,6 +8,7 @@ pub mod error;
 pub mod grid;
 pub mod inspect;
 pub mod layout_check;
+pub mod office;
 pub mod package;
 pub mod preview;
 pub mod sheet;

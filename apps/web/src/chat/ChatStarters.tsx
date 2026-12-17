@@ -1,12 +1,9 @@
-import { ArrowRight, FileSpreadsheet, FolderKanban, Layers, Paperclip, PencilLine } from "lucide-react";
+import { FileSpreadsheet, FolderKanban, PencilLine } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Empty, EmptyContent, EmptyHeader, EmptyMedia } from "@/components/ui/empty";
 import type { Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
 import type { Reference } from "../model/Reference";
-import { FolderRecognition } from "../shell/FolderRecognition";
-import { cn } from "@/lib/utils";
 import type { Workspace } from "./labels";
 
 type Starter = { label: string; route: Route } | { label: string; prompt: string };
@@ -14,7 +11,7 @@ export type PromptStarter = Extract<Starter, { prompt: string }>;
 
 const SOURCES: Route = { page: "project" };
 const ENGINEER = "不要代替工程师确认草稿、署名或放行。";
-const WHOLE_BOOK: PromptStarter = {
+export const WHOLE_BOOK: PromptStarter = {
   label: "编制整本 SOP 草稿",
   prompt: `请根据当前项目的受控资料和本次附件，按完整工艺路线为产线员工编制整本 SOP 草稿。逐道工序写清生产 BOM 分料与用量、操作步骤和自检要点，用核实过的 STEP 实例配局部图。保留出处，只有资料不足或需要我裁定时再问我。交付可编辑的 XLSX，独立复审这次修订并列出待核项。${ENGINEER}`,
 };
@@ -92,59 +89,50 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
   onNavigate: (route: Route) => void;
   onPickWorkbook?: () => void;
 }) {
-  const steps = nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
+  const steps = !workspace && onPickWorkbook && canEdit && mode === "dispatch" ? [WHOLE_BOOK]
+    : nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
   return (
-    <Empty role="region" aria-label="对话起点"
-      className="w-full max-w-[34rem] flex-none items-stretch gap-5 border-0 p-4 text-left text-wrap">
-      <EmptyHeader className="max-w-none min-w-0 flex-row items-center gap-3">
-        <EmptyMedia variant="icon" className="mb-0 size-9! rounded-lg border border-border bg-background text-foreground shadow-[var(--shadow-card)] [&_svg:not([class*='size-'])]:size-4!">
-          <Layers aria-hidden="true" />
-        </EmptyMedia>
-        <div className="min-w-0">
-          <h3 className="text-[18px] font-semibold tracking-[-0.01em]">{opened ? "还没有消息" : "开始新对话"}</h3>
-          <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-            <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="wrap-anywhere">{workspace?.project.name ?? "未归项目"}</span>
-          </p>
-        </div>
-      </EmptyHeader>
-      {workspace && folder && workspace.projectId === folder.projectId && <FolderRecognition project={workspace.project} state={folder} />}
+    <section role="region" aria-label="对话起点" className="flex w-full min-w-0 flex-col items-center gap-3 text-center">
+      <div className="flex min-w-0 flex-col items-center gap-1">
+        <h3 className="text-[18px] font-semibold tracking-[-0.01em]">{opened ? "还没有消息" : "开始新对话"}</h3>
+        <p className="flex max-w-full min-w-0 items-center justify-center gap-1.5 text-xs text-muted-foreground">
+          <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">{workspace?.project.name ?? "未归项目"}</span>
+        </p>
+      </div>
       {(steps.length > 0 || canEdit || onPickWorkbook) && (
-        <EmptyContent className="max-w-none items-stretch gap-2.5 border-t border-border pt-4 text-left text-wrap">
-          <div className="grid min-w-0 gap-2 @min-[24rem]/agent:grid-cols-2">
-            {steps.map((step, index) => {
-              const disabled = "prompt" in step && draft.length > 0;
-              const Icon = "route" in step ? FolderKanban : step === WHOLE_BOOK ? FileSpreadsheet : PencilLine;
-              return (
-                <Button type="button" key={step.label} variant="default" disabled={disabled}
-                  onClick={() => "prompt" in step ? onFill(step.prompt) : onNavigate(step.route)}
-                  className={cn("group h-auto min-h-11 w-full justify-start gap-2.5 rounded-lg border border-border bg-background px-3 py-2 text-left text-[13px] font-medium whitespace-normal text-foreground shadow-none transition-colors hover:border-border hover:bg-muted/60 hover:text-foreground disabled:opacity-50")}>
-                  <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground transition-colors group-hover:bg-background group-hover:text-foreground">
-                    <Icon className="size-3.5" />
-                  </span>
-                  <span className="min-w-0 flex-1 wrap-anywhere">{step.label}</span>
-                  {"route" in step && <ArrowRight data-icon="inline-end" className="text-muted-foreground transition-transform group-hover:translate-x-0.5" />}
-                </Button>
-              );
-            })}
-            {!workspace && onPickWorkbook && (
-              <Button type="button" onClick={onPickWorkbook} className="h-auto min-h-11 justify-start gap-2.5 rounded-lg px-3 py-2 text-[13px]">
-                <Paperclip data-icon="inline-start" />添加项目资料
+        <div className="flex w-full flex-wrap items-center justify-center gap-1.5">
+          {steps.map((step) => {
+            const disabled = "prompt" in step && draft.length > 0;
+            const Icon = "route" in step ? FolderKanban : step === WHOLE_BOOK ? FileSpreadsheet : PencilLine;
+            return (
+              <Button type="button" key={step.label} size="sm"
+                variant={step === WHOLE_BOOK ? "default" : "outline"} disabled={disabled}
+                onClick={() => "prompt" in step ? onFill(step.prompt) : onNavigate(step.route)}
+                className="max-w-full whitespace-normal">
+                <Icon data-icon="inline-start" aria-hidden="true" />
+                {step.label}
               </Button>
-            )}
-            {!steps.length && canEdit && (
-              <Button type="button" variant={onPickWorkbook ? "outline" : "default"} onClick={onCompose} className="h-auto min-h-11 justify-start gap-2.5 rounded-lg px-3 py-2 text-[13px]">
-                <PencilLine data-icon="inline-start" />撰写消息
-              </Button>
-            )}
-          </div>
-          {onPickWorkbook && (
-            <Button type="button" variant="ghost" size="sm" className="-ml-2 h-auto min-h-7 self-start py-1 text-xs whitespace-normal text-muted-foreground" onClick={onPickWorkbook}>
-              <FileSpreadsheet data-icon="inline-start" />选取成品 SOP 抽取版式
+            );
+          })}
+          {!workspace && onPickWorkbook && (
+            <Button type="button" size="sm" variant="outline" onClick={onPickWorkbook}>
+              <FileSpreadsheet data-icon="inline-start" aria-hidden="true" />添加项目资料
             </Button>
           )}
-        </EmptyContent>
+          {!steps.length && canEdit && (
+            <Button type="button" size="sm" variant={onPickWorkbook ? "outline" : "default"} onClick={onCompose}>
+              <PencilLine data-icon="inline-start" aria-hidden="true" />撰写消息
+            </Button>
+          )}
+          {workspace && onPickWorkbook && (
+            <Button type="button" size="sm" variant="ghost"
+              className="text-xs text-muted-foreground" onClick={onPickWorkbook}>
+              <FileSpreadsheet data-icon="inline-start" aria-hidden="true" />选取成品 SOP 抽取版式
+            </Button>
+          )}
+        </div>
       )}
-    </Empty>
+    </section>
   );
 }

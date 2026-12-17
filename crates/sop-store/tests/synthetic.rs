@@ -1851,6 +1851,47 @@ fn task(title: &str, depends_on: Vec<String>) -> NewTask {
 }
 
 #[test]
+fn reverting_an_occurrence_draft_keeps_the_material_line() -> TestResult {
+    let (_dir, mut store) = store()?;
+    let (_cid, turn) = running_turn(&mut store)?;
+    let base = store.versioned_page(ID, "OP2")?.version;
+    let before = store.page(ID, "OP2")?.materials;
+    let writes = store.write_drafts(
+        ID,
+        "OP2",
+        &turn,
+        &agent(),
+        base,
+        vec![DraftCell {
+            target: FieldRef::Material {
+                part_no: "M-002".into(),
+                attr: MaterialAttr::Occurrences,
+            },
+            after: "2/4\n2/5".into(),
+            rationale: "与主件同轴".into(),
+            sources: vec![Source {
+                kind: SourceKind::Cad,
+                reference: "2/4 2/5".into(),
+                note: None,
+            }],
+            answer: None,
+        }],
+    )?;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].before, "");
+    let drafted = store.page(ID, "OP2")?;
+    assert_eq!(drafted.materials[1].occurrences, ["2/4", "2/5"]);
+    store.finish_turn(&turn, TurnOutcome::Completed)?;
+    store.revert_page_drafts(ID, "OP2", "工程师")?;
+    assert_eq!(
+        store.page(ID, "OP2")?.materials,
+        before,
+        "撤回指认只清空实例，物料行保留"
+    );
+    Ok(())
+}
+
+#[test]
 fn agent_draft_on_stale_page_version_is_refused_and_logged() -> TestResult {
     let (_dir, mut store) = store()?;
     let (cid, turn) = running_turn(&mut store)?;

@@ -1,5 +1,5 @@
 import {
-  ChevronDown, Circle, CircleCheck, CircleMinus, ListChecks, LoaderCircle, MessageCircleQuestion, OctagonAlert, ScanSearch, X,
+  ChevronDown, Circle, CircleCheck, CircleMinus, ListChecks, LoaderCircle, LocateFixed, MessageCircleQuestion, OctagonAlert, ScanSearch, X,
   type LucideIcon,
 } from "lucide-react";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -23,22 +23,36 @@ const STATES: Record<TaskState["kind"], { icon: LucideIcon; label: string; tone:
 
 const LIVE = new Set<TaskState["kind"]>(["todo", "inProgress", "verifying", "awaitingAnswer"]);
 
-/** 任务账本：贴在输入框上方，Agent 拆出的任务和各自进度。 */
-export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
+/** ChatPanel 对外同步的当前会话任务，供右侧「进度」页签实时显示和取消。 */
+export type ChatProgress = {
+  cid?: string;
+  tasks: LedgerTask[];
+  connected: boolean;
+  run: (action: () => Promise<unknown>) => Promise<boolean>;
+};
+
+/** 任务账本：Agent 拆出的任务和各自进度。 */
+export function Ledger({ tasks, cid, connected = true, run, onNavigate, defaultOpen = false, variant = "card" }: {
   tasks: LedgerTask[];
   cid?: string;
   connected?: boolean;
   run: (action: () => Promise<unknown>) => Promise<boolean>;
   onNavigate: (route: Route) => void;
+  defaultOpen?: boolean;
+  variant?: "card" | "panel";
 }) {
   if (!tasks.length) return null;
   const counted = tasks.filter((t) => t.state.kind !== "cancelled");
   const done = counted.filter((t) => t.state.kind === "done").length;
   const stuck = tasks.filter((t) => t.state.kind === "blocked").length;
   const asking = tasks.filter((t) => t.state.kind === "awaitingAnswer").length;
+  const panel = variant === "panel";
   return (
-    <Collapsible className="group/ledger rounded-lg border border-border bg-card">
-      <CollapsibleTrigger className="flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg px-3 py-2 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/40">
+    <Collapsible defaultOpen={defaultOpen} className={panel ? "rounded-none" : "group/ledger rounded-lg border border-border bg-card"}>
+      <CollapsibleTrigger className={cn(
+        "flex w-full min-w-0 flex-wrap items-center gap-1.5 rounded-lg px-3 py-2 text-left text-xs outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/40",
+        panel && "group/ledger border-b border-border",
+      )}>
         <ListChecks className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="font-medium">{`任务 ${done}/${counted.length}`}</span>
         {stuck > 0 && <WorkbenchStatus tone="danger">{`受阻 ${stuck}`}</WorkbenchStatus>}
@@ -47,7 +61,10 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
         <ChevronDown className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/ledger:rotate-180" aria-hidden="true" />
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <ol className="flex max-h-[min(14rem,25dvh)] flex-col gap-0.5 overflow-y-auto border-t px-1.5 py-1.5">
+        <ol className={cn(
+          "flex flex-col gap-0.5 overflow-y-auto px-1.5 py-1.5",
+          panel ? "" : "max-h-[min(14rem,25dvh)] border-t",
+        )}>
           {tasks.map((task) => {
             const { icon: C, label, tone } = STATES[task.state.kind];
             const live = LIVE.has(task.state.kind);
@@ -64,6 +81,13 @@ export function Ledger({ tasks, cid, connected = true, run, onNavigate }: {
                     {task.title}
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
+                  {task.state.kind !== "blocked" && operationId && (
+                    <Button size="icon-xs" variant="ghost" aria-label={`定位 ${task.title}`}
+                      className="shrink-0 text-muted-foreground" title="定位工序"
+                      onClick={() => onNavigate({ page: "operation", operationId })}>
+                      <LocateFixed />
+                    </Button>
+                  )}
                   {live && cid && connected && (
                     <Button size="icon-xs" variant="ghost" aria-label={`取消 ${task.title}`}
                       className="shrink-0"

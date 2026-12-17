@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct TreeArgs {
     parent: Option<String>,
+    subtree: Option<String>,
+    #[serde(default)]
+    bodies_only: bool,
     query: Option<String>,
     #[serde(default)]
     group_by_definition: bool,
@@ -37,7 +40,9 @@ fn definition_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Erro
 pub(super) fn schema() -> Value {
     object(
         json!({
-            "parent": text("仅列出这个完整实例路径的直接子级；不填时查全树"),
+            "parent": text("仅列出这个完整实例路径的直接子级；与 subtree 互斥，两者都不填时查全树"),
+            "subtree": text("按完整实例路径列出自身和所有后代，与 parent 互斥。明细 depth 从顶层实例 1 起；subtreeBodyCount、subtreeOccurrenceCount 分别统计该实例及全部后代的实体数、实例数，不受筛选和分页影响"),
+            "bodiesOnly": {"type":"boolean","default":false,"description":"仅列出自身有直属实体的实例（bodyCount > 0），不计后代实体"},
             "query": text("空格分隔的路径、实例名或组件关键词"),
             "groupByDefinition": {"type":"boolean","default":false,"description":"过滤后按组件定义分页汇总，返回 definitionId、实例数和示例路径"},
             "definitionId": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","maxLength":20,"description":"仅查此组件定义；不分组时分页列出具体实例路径"},
@@ -55,11 +60,14 @@ pub(super) fn parse(args: Value) -> Result<TreeArgs, RenderError> {
     if !(1..=100).contains(&args.limit.unwrap_or(40)) {
         return Err(RenderError::Invalid("limit 应为 1 到 100".into()));
     }
-    args.parent = args
-        .parent
-        .as_deref()
-        .map(canonical_occurrence_path)
-        .transpose()?;
+    if args.parent.is_some() && args.subtree.is_some() {
+        return Err(RenderError::Invalid(
+            "parent 与 subtree 不能同时指定".into(),
+        ));
+    }
+    for path in [&mut args.parent, &mut args.subtree].into_iter().flatten() {
+        *path = canonical_occurrence_path(path)?;
+    }
     Ok(args)
 }
 
@@ -76,6 +84,20 @@ pub(super) fn run(
     page(&components, args, unmatched)
 }
 
+fn in_subtree(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Default)]
+struct Counts {
+    children: usize,
+    subtree_bodies: usize,
+    subtree_occurrences: usize,
+}
+
 fn page(
     components: &Value,
     args: TreeArgs,
@@ -86,18 +108,27 @@ fn page(
     let bytes = serde_json::to_vec(components).map_err(|e| RenderError::Protocol(e.to_string()))?;
     let occurrences = sop_ingest::read_defined_occurrences(&bytes)
         .map_err(|e| RenderError::Protocol(e.to_string()))?;
-    if let Some(path) = &parent
-        && !occurrences.iter().any(|(_, o)| &o.occurrence_id == path)
+    // sop_ingest 先列父实例再列子实例；逆序按完整路径向直接父级累加一次。
+    let mut counts = HashMap::<&str, Counts>::with_capacity(occurrences.len());
+    for (_, item) in occurrences.iter().rev() {
+        let path = item.occurrence_id.as_str();
+        let here = counts.entry(path).or_default();
+        here.subtree_bodies += item.bodies.len();
+        here.subtree_occurrences += 1;
+        if let Some((ancestor, _)) = path.rsplit_once('/') {
+            let (bodies, instances) = (here.subtree_bodies, here.subtree_occurrences);
+            let above = counts.entry(ancestor).or_default();
+            above.children += 1;
+            above.subtree_bodies += bodies;
+            above.subtree_occurrences += instances;
+        }
+    }
+    if let Some(path) = parent.as_deref().or(args.subtree.as_deref())
+        && !counts.contains_key(path)
     {
         return Err(RenderError::Invalid(
-            "找不到父实例，请从装配树复制完整路径".into(),
+            "找不到装配实例，请从装配树复制完整路径".into(),
         ));
-    }
-    let mut counts = HashMap::<&str, usize>::new();
-    for (_, item) in &occurrences {
-        if let Some((path, _)) = item.occurrence_id.rsplit_once('/') {
-            *counts.entry(path).or_default() += 1;
-        }
     }
     let query = terms(args.query.as_deref());
     let mut groups = BTreeMap::new();
@@ -107,6 +138,11 @@ fn page(
         let path = o.occurrence_id.as_str();
         let ancestor = path.rsplit_once('/').map(|(p, _)| p);
         if (parent.is_some() && ancestor != parent.as_deref())
+            || args
+                .subtree
+                .as_deref()
+                .is_some_and(|root| !in_subtree(path, root))
+            || (args.bodies_only && o.bodies.is_empty())
             || args.definition_id.is_some_and(|wanted| wanted != *id)
             || unmatched.is_some_and(|paths| !paths.contains(path))
         {
@@ -114,16 +150,20 @@ fn page(
         }
         let detail = !args.group_by_definition && total >= args.offset && items.len() < limit;
         if detail || !query.is_empty() {
+            let count = &counts[path];
             let mut row = json!({
                 "occurrence": path, "parent": ancestor, "name": o.path.last(), "path": o.path,
                 "component": o.component_name, "bodyCount": o.bodies.len(),
-                "childCount": counts.get(path).copied().unwrap_or_default(),
+                "childCount": count.children,
             });
             if !query.is_empty() && !hit(&query, &row) {
                 continue;
             }
             if detail {
                 row["definitionId"] = json!(id.to_string());
+                row["depth"] = json!(o.path.len());
+                row["subtreeBodyCount"] = json!(count.subtree_bodies);
+                row["subtreeOccurrenceCount"] = json!(count.subtree_occurrences);
                 items.push(row);
             }
         }
@@ -140,7 +180,7 @@ fn page(
                 "definitionId": id.to_string(), "component": o.component_name,
                 "occurrenceCount": count, "sampleOccurrence": o.occurrence_id,
                 "bodyCount": o.bodies.len(),
-                "childCount": counts.get(o.occurrence_id.as_str()).copied().unwrap_or_default(),
+                "childCount": counts[o.occurrence_id.as_str()].children,
             }));
         }
     }
@@ -168,6 +208,98 @@ mod tests {
             {"id":89,"name":"Ring","bodies":["solid"],"children":[]},
             {"id":u64::MAX,"name":"Ring","bodies":["solid"],"children":[]}
         ]})
+    }
+
+    fn nested_tree() -> Value {
+        json!({"components":[
+            {"id":0,"name":"Root","bodies":[],"children":[
+                {"id":2,"component":1,"name":"Frame"}
+            ]},
+            {"id":1,"name":"Frame","bodies":["base"],"children":[
+                {"id":6,"component":2,"name":"Group:1"},
+                {"id":60,"component":2,"name":"Group:2"},
+                {"id":9,"component":3,"name":"Empty"}
+            ]},
+            {"id":2,"name":"Group","bodies":[],"children":[
+                {"id":7,"component":4,"name":"Insert"}
+            ]},
+            {"id":3,"name":"Empty","bodies":[],"children":[]},
+            {"id":4,"name":"Insert","bodies":["inner","outer"],"children":[]}
+        ]})
+    }
+
+    #[test]
+    fn subtree_matches_whole_segments_and_keeps_absolute_depth() -> Result<(), RenderError> {
+        let tree = nested_tree();
+        let result = page(&tree, parse(json!({"subtree":"02 / 6"}))?, None)?;
+        assert_eq!(result["total"], 2);
+        let group = &result["items"][0];
+        assert_eq!(group["occurrence"], "2/6");
+        assert_eq!(group["parent"], "2");
+        assert_eq!(group["depth"], 2);
+        assert_eq!(group["bodyCount"], 0);
+        assert_eq!(group["subtreeBodyCount"], 2);
+        assert_eq!(group["subtreeOccurrenceCount"], 2);
+        let leaf = &result["items"][1];
+        assert_eq!(leaf["occurrence"], "2/6/7");
+        assert_eq!(leaf["depth"], 3);
+        assert_eq!(leaf["subtreeBodyCount"], 2);
+        assert_eq!(leaf["subtreeOccurrenceCount"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_counts_include_self_and_repeated_placements() -> Result<(), RenderError> {
+        let tree = nested_tree();
+        let args = parse(json!({"subtree":"2","bodiesOnly":true,"limit":1}))?;
+        let result = page(&tree, args, None)?;
+        assert_eq!(result["total"], 3);
+        assert_eq!(result["next"], 1);
+        let frame = &result["items"][0];
+        assert_eq!(frame["occurrence"], "2");
+        assert_eq!(frame["depth"], 1);
+        assert_eq!(frame["childCount"], 3);
+        assert_eq!(frame["bodyCount"], 1);
+        assert_eq!(frame["subtreeBodyCount"], 5);
+        assert_eq!(frame["subtreeOccurrenceCount"], 6);
+
+        let args = parse(json!({"subtree":"2/9"}))?;
+        let empty = page(&tree, args, None)?;
+        assert_eq!(empty["items"][0]["subtreeOccurrenceCount"], 1);
+        assert_eq!(empty["items"][0]["subtreeBodyCount"], 0);
+        let args = parse(json!({"subtree":"2/9","bodiesOnly":true}))?;
+        assert_eq!(page(&tree, args, None)?["total"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bodies_only_filters_before_grouping_and_expanding_paths() -> Result<(), RenderError> {
+        let tree = nested_tree();
+        let args = parse(json!({"subtree":"2/60","bodiesOnly":true,"groupByDefinition":true}))?;
+        let result = page(&tree, args, None)?;
+        assert_eq!(result["total"], 1);
+        let group = &result["items"][0];
+        assert_eq!(group["occurrenceCount"], 1);
+        assert_eq!(group["sampleOccurrence"], "2/60/7");
+        let args = parse(json!({"subtree":"2/60","definitionId":group["definitionId"]}))?;
+        let details = page(&tree, args, None)?;
+        assert_eq!(details["total"], 1);
+        assert_eq!(details["items"][0]["occurrence"], "2/60/7");
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_rejects_parent_and_invalid_or_missing_paths() -> Result<(), RenderError> {
+        assert!(parse(json!({"parent":"2","subtree":"2/6"})).is_err());
+        for path in ["", "2//6", "2/Group"] {
+            assert!(parse(json!({"subtree":path})).is_err());
+        }
+        let args = parse(json!({"subtree":"2/7","bodiesOnly":true}))?;
+        assert!(matches!(
+            page(&nested_tree(), args, None),
+            Err(RenderError::Invalid(_))
+        ));
+        Ok(())
     }
 
     #[test]

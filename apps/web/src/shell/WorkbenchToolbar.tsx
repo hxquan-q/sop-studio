@@ -1,49 +1,45 @@
-import { Check, ChevronsUpDown, FileSpreadsheet, FolderKanban, FolderOpen, MessageSquare, PencilLine, Settings } from "lucide-react";
-import { useCallback, useRef, type ReactNode } from "react";
+import {
+  Check, ChevronsUpDown, FolderKanban, FolderOpen, ListChecks, PanelRightClose, PanelRightOpen, PencilLine, Plus, Settings,
+} from "lucide-react";
+import { useCallback, useRef, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { Route } from "../lib/route";
+import type { ChatProgress } from "../chat/Ledger";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
 import { BrandMark } from "./BrandMark";
-import { ProjectRail } from "./ProjectRail";
 import { ProjectSearch } from "./ProjectSearch";
-import type { CompactPane } from "./workbenchLayout";
-
-const PANE_CHOICES = [
-  { id: "agent", name: "Agent", label: "只看 Agent", icon: MessageSquare },
-  { id: "canvas", name: "画布", label: "只看画布", icon: FileSpreadsheet },
-] as const;
 
 export type ProjectSwitcherMounted = (projectId: string, button: HTMLButtonElement) => void;
 
-function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFolder, onEditProject }: {
+function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFolder, onEditProject, onNewProduct }: {
   project: Project;
   projects?: readonly Project[];
   onSelect: (id: string) => void;
   onMount?: ProjectSwitcherMounted;
   onOpenFolder?: () => void;
   onEditProject?: (invoker: HTMLButtonElement) => void;
+  onNewProduct?: () => void;
 }) {
   const trigger = useCallback((button: HTMLButtonElement | null) => {
     if (button) onMount?.(project.id, button);
   }, [onMount, project.id]);
   const version = [project.model, project.revision].filter(Boolean).join(" · ");
   const infoTrigger = useRef<HTMLButtonElement>(null);
-  const handingOffFocus = useRef(false);
+  const launchingFocus = useRef(false);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild ref={infoTrigger}>
-        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目" className="h-auto min-h-8 min-w-0 max-w-full flex-1 gap-2 rounded-md px-2 py-1 lg:mx-1 lg:w-[calc(100%-0.5rem)] lg:flex-none lg:justify-start lg:hover:bg-sidebar-accent">
+        <Button ref={trigger} size="sm" variant="ghost" aria-label="切换项目"
+          className="h-auto min-h-8 min-w-0 max-w-[min(20rem,calc(100vw-10rem))] gap-1.5 rounded-md px-1.5 py-1 text-left">
           <FolderKanban data-icon="inline-start" className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="flex min-w-0 flex-1 flex-col items-start gap-0 text-left">
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-0">
             <span className="w-full truncate text-[13px] font-medium leading-4">{project.name}</span>
-            {version && <span className="hidden w-full truncate font-mono text-[10px] leading-3 text-muted-foreground lg:block">{version}</span>}
+            {version && <span className="hidden w-full truncate font-mono text-[10px] leading-3 text-muted-foreground sm:block">{version}</span>}
           </span>
           <ChevronsUpDown data-icon="inline-end" className="size-3.5 shrink-0 text-muted-foreground" />
         </Button>
@@ -51,8 +47,8 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
       <DropdownMenuContent align="start" collisionPadding={8}
         className="flex min-w-[min(15rem,calc(100vw-1rem))] max-w-[min(27rem,calc(100vw-1rem))] flex-col overscroll-contain [@media(max-height:11rem)]:block"
         onCloseAutoFocus={(event) => {
-          if (!handingOffFocus.current) return;
-          handingOffFocus.current = false;
+          if (!launchingFocus.current) return;
+          launchingFocus.current = false;
           // 焦点交给目标工程或弹窗，关闭旧菜单时不拉回旧按钮。
           event.preventDefault();
         }}>
@@ -60,7 +56,7 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
         {projects.length > 0 && <DropdownMenuGroup aria-label="项目列表"
           className="min-h-7 min-w-0 overflow-y-auto overscroll-contain [@media(max-height:11rem)]:overflow-visible">
           {projects.map((item) => <DropdownMenuItem key={item.id} onSelect={() => {
-            if (item.id !== project.id) handingOffFocus.current = true;
+            if (item.id !== project.id) launchingFocus.current = true;
             onSelect(item.id);
           }}>
             <FolderKanban />
@@ -68,12 +64,16 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
             {item.id === project.id && <Check aria-label="当前项目" />}
           </DropdownMenuItem>)}
         </DropdownMenuGroup>}
-        {(onEditProject || onOpenFolder) && <>
+        {(onEditProject || onOpenFolder || onNewProduct) && <>
           <DropdownMenuSeparator className="shrink-0" />
           <DropdownMenuGroup aria-label="项目操作" className="shrink-0">
+            {onNewProduct && <DropdownMenuItem onSelect={() => {
+              launchingFocus.current = true;
+              onNewProduct();
+            }}><Plus />新产品</DropdownMenuItem>}
             {onEditProject && <DropdownMenuItem onSelect={() => {
               if (!infoTrigger.current) return;
-              handingOffFocus.current = true;
+              launchingFocus.current = true;
               onEditProject(infoTrigger.current);
             }}><PencilLine />项目信息</DropdownMenuItem>}
             {onOpenFolder && <DropdownMenuItem onSelect={onOpenFolder}><FolderOpen />打开文件夹</DropdownMenuItem>}
@@ -84,18 +84,21 @@ function ProjectSwitcher({ project, projects = [], onSelect, onMount, onOpenFold
   );
 }
 
-export function WorkbenchToolbar({ project, projects, revisions, pane, compact, setPane, settingsActive, onSettings, onOperation, onRevision,
-  onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, badge, visible, operationId, onRoute, onWorkbook }: {
-  visible?: Route;
-  operationId?: string;
-  onRoute: (route: Route) => void;
-  onWorkbook: () => void;
+export function WorkbenchToolbar({
+  project, projects, revisions, badge, panelOpen, onTogglePanel, toggleRef,
+  progress, progressVisible, onOpenProgress, settingsActive, onSettings, onOperation, onRevision,
+  onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, onNewProduct,
+}: {
   project?: Project;
   projects?: readonly Project[];
   revisions?: readonly Revision[];
-  pane: CompactPane;
-  compact: boolean;
-  setPane: (pane: CompactPane) => void;
+  badge?: ReactNode;
+  panelOpen: boolean;
+  onTogglePanel: () => void;
+  toggleRef?: Ref<HTMLButtonElement>;
+  progress?: ChatProgress;
+  progressVisible: boolean;
+  onOpenProgress: () => void;
   settingsActive: boolean;
   onSettings: () => void;
   onOperation: (id: string) => void;
@@ -104,33 +107,46 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
   onProjectSwitcherMount?: ProjectSwitcherMounted;
   onOpenFolder?: () => void;
   onEditProject?: (invoker: HTMLButtonElement) => void;
-  badge?: ReactNode;
+  onNewProduct?: () => void;
 }) {
-  const search = <ProjectSearch project={project} revisions={revisions} onOperation={onOperation} onRevision={onRevision} />;
-  const switcher = project && <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject} onMount={onProjectSwitcherMount}
-    onOpenFolder={onOpenFolder} onEditProject={onEditProject} />;
-  if (!compact) return <ProjectRail project={project} revisions={revisions} badge={badge} switcher={switcher} search={search}
-    visible={visible} operationId={operationId} onRoute={onRoute} onWorkbook={onWorkbook} onAgent={() => setPane("agent")}
-    onSettings={onSettings} onOpenFolder={onOpenFolder} />;
-
+  const tasks = progress?.tasks ?? [];
+  const counted = tasks.filter((task) => task.state.kind !== "cancelled");
+  const done = counted.filter((task) => task.state.kind === "done").length;
+  const stuck = tasks.filter((task) => task.state.kind === "blocked").length;
+  const asking = tasks.filter((task) => task.state.kind === "awaitingAnswer").length;
   return (
-    <header className="flex h-11 min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-background px-2.5 sm:gap-3 sm:px-4">
+    <header className="flex h-11 min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-background px-2.5 sm:gap-2 sm:px-3">
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <div className="flex min-w-0 shrink-0 items-center gap-2">
-          <BrandMark className="size-6 rounded-md [&_svg]:size-3.5" />
-          <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] sm:inline" : "truncate text-[13px] font-semibold tracking-[-0.01em]"}>SOP Studio</span>
-        </div>
+        <BrandMark className="size-6 shrink-0 rounded-md [&_svg]:size-3.5" />
+        <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] sm:inline" : "truncate text-[13px] font-semibold tracking-[-0.01em]"}>SOP Studio</span>
         {!project && onOpenFolder && <Button size="sm" variant="outline" onClick={onOpenFolder} aria-label="打开项目文件夹">
           <FolderOpen data-icon="inline-start" />打开文件夹
         </Button>}
         {project && <>
           <Separator orientation="vertical" className="h-4!" />
-          {switcher}
+          <ProjectSwitcher project={project} projects={projects} onSelect={onSelectProject} onMount={onProjectSwitcherMount}
+            onOpenFolder={onOpenFolder} onEditProject={onEditProject} onNewProduct={onNewProduct} />
         </>}
         {badge && <span className="hidden shrink-0 sm:inline-flex">{badge}</span>}
       </div>
-      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-        {search}
+      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+        {tasks.length > 0 && !progressVisible && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="sm"
+                aria-label={`查看进度：任务 ${done}/${counted.length}${stuck ? `，受阻 ${stuck}` : ""}${asking ? `，待答复 ${asking}` : ""}`}
+                onClick={onOpenProgress} className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground">
+                <ListChecks aria-hidden="true" className="size-3.5" />
+                <span className="hidden sm:inline">{`任务 ${done}/${counted.length}`}</span>
+                <span className="tabular-nums sm:hidden">{`${done}/${counted.length}`}</span>
+                {stuck > 0 && <span className="text-destructive">{stuck}</span>}
+                {asking > 0 && <span className="text-warning">{asking}</span>}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>查看进度</TooltipContent>
+          </Tooltip>
+        )}
+        <ProjectSearch project={project} revisions={revisions} onOperation={onOperation} onRevision={onRevision} />
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon-sm" aria-label="模型与设置" aria-pressed={settingsActive} onClick={onSettings}
@@ -138,16 +154,16 @@ export function WorkbenchToolbar({ project, projects, revisions, pane, compact, 
           </TooltipTrigger>
           <TooltipContent>模型与设置</TooltipContent>
         </Tooltip>
-        <ToggleGroup type="single" variant="outline" size="sm" spacing={0}
-          value={pane} onValueChange={(value) => { if (value) setPane(value as CompactPane); }} aria-label="工作区布局">
-          {PANE_CHOICES.map(({ id, name, label, icon: Icon }) => (
-            <ToggleGroupItem key={id} value={id} aria-label={label} aria-controls={id === "agent" ? "agent-pane" : "workbench-canvas"}
-              className="data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-[var(--shadow-card)]">
-              <Icon aria-hidden="true" />
-              <span className="max-[380px]:sr-only">{name}</span>
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button ref={toggleRef} type="button" variant="ghost" size="icon-sm"
+              aria-label={panelOpen ? "收起右侧面板" : "展开右侧面板"} aria-expanded={panelOpen} aria-controls="workspace-panel"
+              onClick={onTogglePanel}>
+              {panelOpen ? <PanelRightClose /> : <PanelRightOpen />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{panelOpen ? "收起右侧面板" : "展开右侧面板"}</TooltipContent>
+        </Tooltip>
       </div>
     </header>
   );

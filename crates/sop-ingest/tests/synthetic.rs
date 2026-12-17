@@ -505,6 +505,47 @@ fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() ->
 }
 
 #[test]
+fn separate_specification_and_inline_dimensions_are_not_inferred_drawings() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bom = dir.path().join("bom.xlsx");
+    let cells = |n, values: [&str; 7]| {
+        let cells = ["A", "B", "C", "D", "E", "F", "G"]
+            .into_iter()
+            .zip(values)
+            .map(|(col, value)| text(&format!("{col}{n}"), value))
+            .collect::<Vec<_>>();
+        row(n, &cells)
+    };
+    let sheet = [
+        cells(
+            1,
+            [
+                "序号",
+                "料号",
+                "物料名称",
+                "规格型号",
+                "数量",
+                "单位",
+                "图号",
+            ],
+        ),
+        cells(2, ["1", "A", "螺钉", "M10x20", "1", "PC", ""]),
+        cells(3, ["2", "B", "螺钉\\M2.5X20", "", "1", "PC", ""]),
+        cells(4, ["3", "C", "螺钉\\M10x20\\PT-8562", "", "1", "PC", ""]),
+        cells(5, ["4", "D", "垫片", "", "1", "PC", "M10x20"]),
+    ]
+    .concat();
+    workbook(&bom, "生产物料清单", &sheet)?;
+    let lines = read_bom(&bom)?.lines;
+    assert_eq!(lines[0].specification.as_deref(), Some("M10x20"));
+    assert_eq!(lines[1].specification.as_deref(), Some("M2.5X20"));
+    assert!(lines[0].drawing_no.is_none() && lines[1].drawing_no.is_none());
+    assert_eq!(lines[2].drawing_no.as_deref(), Some("PT-8562"));
+    assert_eq!(lines[3].drawing_no.as_deref(), Some("M10x20"));
+    Ok(())
+}
+
+#[test]
 fn investigation_keeps_bom_and_matching_without_inventing_a_route() -> TestResult {
     let dir = tempfile::tempdir()?;
     let bom = dir.path().join("bom.xlsx");

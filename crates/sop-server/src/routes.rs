@@ -156,6 +156,10 @@ impl AppState {
                 "/projects/{id}/folder/files",
                 post(folders::upload).layer(DefaultBodyLimit::max(SOURCE_LIMIT)),
             )
+            .route(
+                "/projects/{id}/folder/originals/{*path}",
+                get(folders::download_original),
+            )
             .route("/projects/{id}/folder/roles", put(folders::roles))
             .route("/projects/{id}/folder/import", post(folders::import))
             .route(
@@ -169,6 +173,8 @@ impl AppState {
             .route("/projects/{id}/pages/{page}/recipe", post(save_recipe))
             .route("/projects/{id}/review", get(review))
             .route("/projects/{id}/files/{*path}", get(project_file))
+            .route("/projects/{id}/artifacts", get(project_artifacts))
+            .route("/projects/{id}/artifacts/{sha}", get(artifact_file))
             .route("/projects/{id}/generate", post(generate))
             .route(
                 "/projects/{id}/revisions",
@@ -337,6 +343,52 @@ async fn project_file(
     Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
 }
 
+async fn project_artifacts(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<sop_model::StudioArtifact>>> {
+    with_store(&state, move |s| s.artifacts(&id))
+        .await
+        .map(Json)
+}
+
+async fn artifact_file(
+    State(state): State<AppState>,
+    Path((id, sha)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let (artifact, bytes) = with_store(&state, move |s| s.artifact_bytes(&id, &sha)).await?;
+    let ext = artifact.kind.extension();
+    let disposition = if ext == "png" { "inline" } else { "attachment" };
+    let name = format!(
+        "{}.{}",
+        artifact
+            .title
+            .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
+        ext
+    );
+    let content = HeaderValue::from_str(&format!(
+        "{disposition}; filename=\"draft.{ext}\"; filename*=UTF-8''{}",
+        percent_encode(&name)
+    ))
+    .map_err(|_| ApiError::internal("无法设置下载名称"))?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mime_for(&name)),
+            ),
+            (header::CONTENT_DISPOSITION, content),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn generate(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -436,7 +488,7 @@ fn download_name(project: &Project, revision: &Revision) -> String {
 }
 
 /// RFC 5987 的 `attr-char` 之外全部百分号编码。
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {

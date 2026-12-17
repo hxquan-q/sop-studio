@@ -11,6 +11,7 @@ import type { LedgerTask } from "./LedgerTask";
 import type { ModelRef } from "./ModelRef";
 import type { PageWrite } from "./PageWrite";
 import type { RepeatedCall } from "./RepeatedCall";
+import type { StudioArtifact } from "./StudioArtifact";
 import type { SubAgentInfo } from "./SubAgentInfo";
 import type { ToolOutcome } from "./ToolOutcome";
 import type { TurnOutcome } from "./TurnOutcome";
@@ -78,4 +79,4 @@ pages: Array<string>,
 /**
  * 本轮写过的格数。
  */
-cells: number, };
+cells: number, } | { "kind": "artifact", artifact: StudioArtifact, };

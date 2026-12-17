@@ -96,7 +96,11 @@ Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打
 
 `cad_tree({groupByDefinition:true,unmatchedOnly:true})` 按原生组件定义汇总导入时没命中的路径。用 `definitionId` 展开明细，或交给 `cad_placements` 比较该定义全部实例的世界变换。后者最多核对 1024 个实例，先对整组核对再分页，重复组排在前面；同位不等于可以扣减用量。`bom` 的 `sequence` 与 `parentSequence` 可追溯工艺层级；候选的 `ancestorCandidate` 标出同一行同时命中的最近上级，帮助核对套件边界，不改变导入计数。
 
-主 Agent 可以用 `propose_material` 为生产清单行提交有实体的未匹配路径、STEP 摘要和理由。Studio 校验原件、实例和行归属，记录执行者与证据；`bom`、`render_targets` 将 `materialProposal` 与原始候选分开返回。它不改分料用量，也不改变复审结论。工序计件分料引用该行时，须由工程师在 `ask({cadSelection:{pageId,materialSeq}})` 中指认本图焦点，即使只提议了一件。超过 24 个待选项先核对位置并缩小范围。同一行重提会替换草稿，空路径数组加理由可撤回该行草稿；两种情况下原指认都不能用于新出图。原件不符时 `bom` 仍可读归档行和待核项，但只返回 `materialProposalWarning` 而不提供失效草稿。
+`cad_tree({subtree,bodiesOnly:true})` 按完整路径展开装配中的有实体实例，`bom({occurrence})` 可从拾取或试拍路径精确反查主表。名称与规格相符仍只算弱证据，`contested` 按整张主表标明是否存在同级或更强的其他行候选。
+
+主 Agent 可以用 `propose_material` 为生产清单行提交有实体的未匹配路径或仅本行命中的名称候选、STEP 摘要和理由。Studio 校验原件、实例和行归属，记录执行者与证据；`bom`、`render_targets` 将 `materialProposal` 与原始候选分开返回。它不改分料用量，也不改变复审结论。工序计件分料引用该行时，先用 `write_page` 在本页指认 `occurrences` 草稿（数量等于本工序用量）；没有本页指认时，即使只提议了一件，也须由工程师在 `ask({cadSelection:{pageId,materialSeq}})` 中指认本图焦点。超过 24 个待选项先核对位置并缩小范围。同一行重提会替换草稿，空路径数组加理由可撤回该行草稿；两种情况下原指认都不能用于新出图。原件不符时 `bom` 仍可读归档行和待核项，但只返回 `materialProposalWarning` 而不提供失效草稿。
+
+工序页物料行的 `occurrences` 可以用 `write_page` 写成指认草稿：列出本工序该物料对应的 STEP 实例完整路径，每行一个，数量等于本工序用量，并附出处；理由里分开实测与推测。Studio 校验每个路径是该 BOM 行的可靠候选、有实体的弱候选（部分图号或仅名称，且不是其他行的完整图号或受控别名候选），或该行 `propose_material` 草稿中的实例；未匹配实例要先 `propose_material` 关联到行。同一实例不能指认给两行物料或两页。它和页面其他修改一样是草稿：不改变分料用量，不形成受控别名或工程师裁定，也不能签署；工程师在编审页确认或撤回，确认、署名和放行只归工程师。
 
 ### 评论
 

@@ -49,6 +49,7 @@ pub(crate) fn mime_for(path: &str) -> &'static str {
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "xlsx" => XLSX,
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         _ => "application/octet-stream",
     }
 }

@@ -92,6 +92,7 @@ struct Columns {
     sequence: usize,
     part: usize,
     description: usize,
+    specification: Option<usize>,
     qty: usize,
     unit: usize,
     drawing: Option<usize>,
@@ -109,6 +110,7 @@ impl Columns {
                 row,
                 &["物料描述(名称+规格)", "物料描述", "名称规格", "物料名称"],
             )?,
+            specification: column(row, &["规格", "规格型号", "物料规格"]),
             qty: column(row, &["数量"])?,
             unit: column(row, &["单位"])?,
             drawing: column(row, &["图号", "图纸编号"]),
@@ -202,6 +204,17 @@ fn numeric(qty: &Quantity) -> Option<f64> {
     }
 }
 
+// M10x20、2.5X100 一类规格也含字母和四位数字，不能因此升级为图号证据。
+fn dimension_token(token: &str) -> bool {
+    let token = token.strip_prefix(['M', 'm']).unwrap_or(token);
+    token.contains(['x', 'X'])
+        && token.split(['x', 'X']).all(|part| {
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            part.split_once('.')
+                .map_or_else(|| digits(part), |(a, b)| digits(a) && digits(b))
+        })
+}
+
 /// 描述中的图号一般紧跟第一个反斜线；尺寸、表面处理和材质不能填作图号。
 fn drawing_segment(description: &str) -> Option<String> {
     description.split('\\').skip(1).find_map(|segment| {
@@ -210,6 +223,7 @@ fn drawing_segment(description: &str) -> Option<String> {
         if !token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || dimension_token(token)
             || token.bytes().filter(u8::is_ascii_digit).count() < 4
             || !token.bytes().any(|b| b.is_ascii_alphabetic())
             || (!token.contains(['.', '-', '_'])
@@ -430,7 +444,7 @@ fn parse_sheet(
             part_no: part_no(part),
             drawing_no: nonempty(cell(row, cols.drawing)).or_else(|| drawing_segment(description)),
             name: name.to_owned(),
-            specification,
+            specification: specification.or_else(|| nonempty(cell(row, cols.specification))),
             quantity,
             unit,
             position: nonempty(cell(row, cols.position)),

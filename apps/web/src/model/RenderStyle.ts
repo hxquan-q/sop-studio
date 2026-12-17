@@ -3,4 +3,4 @@
 /**
  * SolidCraft 出图用的受控外观。
  */
-export type RenderStyle = "whiteModel";
+export type RenderStyle = "whiteModel" | "accentModel";

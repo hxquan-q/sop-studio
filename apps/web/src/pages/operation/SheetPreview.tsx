@@ -110,6 +110,8 @@ function MaterialTable({ page }: { page: Page }) {
                   return formatQuantity(line.qtyPage);
                 case "qtyProduct":
                   return formatQuantity(line.qtyProduct);
+                case "occurrences":
+                  return line.occurrences.join("、");
               }
             };
             return (

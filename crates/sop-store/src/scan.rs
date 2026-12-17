@@ -351,6 +351,41 @@ pub fn scan_folder(snapshot: &FolderSnapshot, cache: &FolderCache) -> Result<Fol
     })
 }
 
+/// 独立查看一份 STEP 时，文件来自当前项目的完整扫描。不能取代正式导入的归档。
+pub fn standalone_step(
+    snapshot: &FolderSnapshot,
+    cache: &FolderCache,
+) -> Result<(PathBuf, String)> {
+    if snapshot.imported || !snapshot.project.route.is_empty() || !snapshot.sources.is_empty() {
+        return Err(StoreError::Invalid("请核对项目归档的 STEP 原件".into()));
+    }
+    let (files, truncated, missing) = scan_files(snapshot, cache)?;
+    if missing || truncated {
+        return Err(StoreError::Conflict("项目文件夹缺失或没有列全".into()));
+    }
+    let (by_role, _) = group_files(&files);
+    let Some([step]) = by_role.get(&FileRole::Step).map(Vec::as_slice) else {
+        return Err(StoreError::Invalid(
+            "独立查看需要一份明确的 STEP 原件".into(),
+        ));
+    };
+    if step.file.recognized != [FileRole::Step] || by_role.contains_key(&FileRole::Assembly) {
+        return Err(StoreError::Invalid("请核对 STEP 文件内容和装配来源".into()));
+    }
+    let path = snapshot.folder.join(&step.file.path);
+    let canonical = path.canonicalize().map_err(io_at(&path))?;
+    if !canonical.starts_with(
+        snapshot
+            .folder
+            .canonicalize()
+            .map_err(io_at(&snapshot.folder))?,
+    ) {
+        return Err(StoreError::Invalid("STEP 原件须位于项目文件夹".into()));
+    }
+    let hash = digest(&canonical)?;
+    Ok((canonical, hash))
+}
+
 /// 仅在未导入且只缺工艺路线时，由调用方显式请求调查。
 pub fn investigation_plan(
     snapshot: &FolderSnapshot,

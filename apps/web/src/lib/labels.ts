@@ -95,6 +95,7 @@ export const materialAttrLabels: Record<MaterialAttr, string> = {
   name: "名称",
   qtyPage: "本工序用量",
   qtyProduct: "整机用量",
+  occurrences: "三维实例",
 };
 
 export const textSectionLabels: Record<TextSection, string> = {

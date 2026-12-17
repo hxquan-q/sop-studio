@@ -420,15 +420,7 @@ async fn send(
     Path(cid): Path<String>,
     Json(request): Json<SendRequest>,
 ) -> ApiResult<Json<Turn>> {
-    let turn = state
-        .send_message(
-            &cid,
-            request.message,
-            request.mode,
-            request.model,
-            request.interrupt,
-        )
-        .await?;
+    let turn = state.send_recorded(&cid, request, None).await?;
     Ok(Json(turn))
 }
 
@@ -458,14 +450,21 @@ async fn answer(
     Json(request): Json<AnswerRequest>,
 ) -> ApiResult<Json<Turn>> {
     let (id, q, choice) = (cid.clone(), qid.clone(), request.answer.clone());
-    let (text, conversation) = with_store(&state, move |s| {
+    let ((text, source_turn), conversation) = with_store(&state, move |s| {
         let text = answer_text(s, &id, &q, &choice)?;
         Ok((text, s.conversation(&id)?))
     })
     .await?;
     let id = cid.clone();
-    let record: Record = Box::new(move |s| record_answer(s, &id, &qid, request.answer));
-    reply(&state, &cid, text, conversation, record).await
+    let expect_workbook = source_turn.as_ref().and_then(|turn| turn.expect_workbook);
+    let record: Record = Box::new(move |s| {
+        record_answer(s, &id, &qid, request.answer)?;
+        match source_turn {
+            Some(turn) => s.workbook_tasks(&turn),
+            None => Ok(Vec::new()),
+        }
+    });
+    reply(&state, &cid, text, conversation, record, expect_workbook).await
 }
 
 /// 回答交给主 Agent 的话。问题不存在、已经答过或回答不成立时报错。
@@ -474,18 +473,26 @@ fn answer_text(
     cid: &str,
     qid: &str,
     answer: &AnswerChoice,
-) -> sop_store::Result<String> {
+) -> sop_store::Result<(String, Option<Turn>)> {
     let events = s.events(cid, 0)?;
-    let Some((prompt, options, cad_selection, actor)) = events.iter().find_map(|e| match &e.body {
-        EventBody::Ask {
-            question_id,
-            prompt,
-            options,
-            cad_selection,
-            ..
-        } if question_id == qid => Some((prompt, options, cad_selection.as_ref(), &e.actor)),
-        _ => None,
-    }) else {
+    let Some((prompt, options, cad_selection, actor, turn_id)) =
+        events.iter().find_map(|e| match &e.body {
+            EventBody::Ask {
+                question_id,
+                prompt,
+                options,
+                cad_selection,
+                ..
+            } if question_id == qid => Some((
+                prompt,
+                options,
+                cad_selection.as_ref(),
+                &e.actor,
+                e.turn_id.as_deref(),
+            )),
+            _ => None,
+        })
+    else {
         return Err(StoreError::NotFound(format!("问题 {qid}")));
     };
     if events
@@ -529,7 +536,8 @@ fn answer_text(
         }
         AnswerChoice::Skipped => "先跳过，先做不依赖它的事".to_owned(),
     };
-    Ok(format!("{}{said}", answer_prefix(qid, prompt)))
+    let source = turn_id.map(|id| s.turn(id)).transpose()?;
+    Ok((format!("{}{said}", answer_prefix(qid, prompt)), source))
 }
 
 /// 回答问题时代工程师交给 Agent 的那句话的开头，含 Agent 自己写的问题原文。
@@ -589,9 +597,17 @@ async fn approve_plan(
             &Actor::Engineer { name: None },
             EventBody::PlanApproved,
         )?;
-        Ok(())
+        Ok(Vec::new())
     });
-    reply(&state, &cid, APPROVED_TEXT.to_owned(), conversation, record).await
+    reply(
+        &state,
+        &cid,
+        APPROVED_TEXT.to_owned(),
+        conversation,
+        record,
+        None,
+    )
+    .await
 }
 
 /// 最近交来的计划还没确认；没有待确认的计划时报冲突。
@@ -620,6 +636,7 @@ async fn reply(
     text: String,
     conversation: Conversation,
     record: Record,
+    expect_workbook: Option<bool>,
 ) -> ApiResult<Json<Turn>> {
     let message = UserMessage {
         text,
@@ -630,10 +647,13 @@ async fn reply(
     let turn = state
         .send_recorded(
             cid,
-            message,
-            conversation.mode,
-            conversation.model,
-            false,
+            SendRequest {
+                message,
+                mode: conversation.mode,
+                model: conversation.model,
+                interrupt: false,
+                expect_workbook,
+            },
             Some(record),
         )
         .await?;
