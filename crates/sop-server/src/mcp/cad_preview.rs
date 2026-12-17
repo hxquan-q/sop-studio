@@ -1,9 +1,9 @@
-//! Agent 试视角用的临时 CAD 预览：按正式出图的同一套规则出一张图，只回传图片和实际相机、
-//! 拾取结果，不挂图、不写草稿或修订、不留图片文件。
+//! 临时试拍与独立图集共用正式出图的相机和拾取规则。只有图集保存到项目。
 
 use super::*;
 use sop_model::{
-    Explode, Framing, Rect, RenderStyle, SectionPlane, Side, ViewDirection, ViewPurpose, ViewSource,
+    CadCandidateBounds, CadRecipe, Explode, Framing, Rect, RenderStyle, SectionPlane, Side,
+    ViewDirection, ViewPurpose, ViewSource,
 };
 use sop_render::{
     FocusTarget, RenderError, RenderMetrics, RenderedView, Renderer, ViewRequest,
@@ -17,6 +17,8 @@ const SHEET_CELL_SIZE: [u32; 2] = [640, 480];
 const SHEET_KEYS: [&str; 4] = ["A", "B", "C", "D"];
 const MIN_SIDE: u32 = 320;
 const MAX_SIDE: u32 = 1600;
+/// cad-illustration 的局部试拍参考线，不是正式图的放行条件。
+const SMALL_FOCUS_SHARE: f64 = 0.05;
 /// 与 sop-render 的面板换算一致：96 dpi 下一像素 9525 EMU，按两倍分辨率出图。
 const EMU_PER_PIXEL: f64 = 9525.0;
 const PIXEL_DENSITY: f64 = 2.0;
@@ -45,7 +47,7 @@ struct PreviewArgs {
     size: Option<Size>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Size {
     width: u32,
@@ -91,6 +93,360 @@ pub(super) fn schema() -> Value {
     }
     schema["required"] = json!(["purpose", "focus", "intent"]);
     schema
+}
+
+pub(super) fn gallery_schema() -> Value {
+    let mut view = schema();
+    if let Some(fields) = view["properties"].as_object_mut() {
+        for key in ["purpose", "directions", "viewDirections", "style"] {
+            fields.remove(key);
+        }
+        fields.insert("subject".into(), json!({
+            "type":"string", "enum":["part","detail","assembly","assemblyPart","assemblyPair","prefab"],
+            "description":"零件、局部细节、组合件、组合件与零件、组合件与组合件、预制件。detail 用 direction 或 viewDirection 加 framing 指定细部。对照时分组着色用两个 focus，白模参照放在 context。"
+        }));
+    }
+    view["required"] = json!(["subject", "intent", "focus"]);
+    object(
+        json!({"views": {"type":"array", "minItems":1, "maxItems":6, "items":view}}),
+        &["views"],
+    )
+}
+
+pub(super) fn assembly_schema() -> Value {
+    object(
+        json!({
+            "focus": {
+                "type": "array", "minItems": 1,
+                "items": object(json!({
+                    "occurrence": text("STEP 实例路径"),
+                    "label": text("标注文字；可在同类件名称前加色组前缀 1: 黄、2: 红、3: 绿，两图沿用同组颜色"),
+                }), &["occurrence"]),
+                "description": "所装或要核对的实例，保留顺序和标签",
+            },
+            "context": {
+                "type": "array", "minItems": 1, "items": {"type": "string"},
+                "description": "整机参照实例路径，定位图必填",
+            },
+            "detail": {
+                "type": "array", "minItems": 1,
+                "items": text("从 focus 选取的局部目标完整实例路径"),
+                "description": "局部配合图的焦点，须选自 focus",
+            },
+            "detailContext": ids("可选：局部配合图的近邻参照实例路径"),
+            "direction": {
+                "type": "string", "enum": ["isometric", "front", "top", "right"],
+                "description": "可选：定位图固定正交机位，默认 top；与 viewDirection 互斥",
+            },
+            "viewDirection": {
+                "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                "description": "可选：定位图观察方向，世界坐标（Z 轴朝上）中从相机指向目标的非零向量；与 direction 互斥，给出时不自动套用默认机位",
+            },
+            "detailDirection": {
+                "type": "string", "enum": ["isometric", "front", "top", "right"],
+                "description": "可选：局部配合图固定正交机位，默认 isometric；与 detailViewDirection 互斥",
+            },
+            "detailViewDirection": {
+                "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                "description": "可选：局部配合图观察方向，世界坐标（Z 轴朝上）中从相机指向目标的非零向量；与 detailDirection 互斥，给出时不自动套用默认机位",
+            },
+            "hidden": ids("可选：两张图共用的隐藏实例路径，不能隐藏焦点目标"),
+            "size": object(
+                json!({
+                    "width": {"type": "integer", "minimum": MIN_SIDE, "maximum": MAX_SIDE},
+                    "height": {"type": "integer", "minimum": MIN_SIDE, "maximum": MAX_SIDE},
+                }),
+                &["width", "height"],
+            ),
+            "intent": text("两张图要让操作员看清什么"),
+        }),
+        &["focus", "context", "detail", "intent"],
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Location,
+    Detail,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Location => "location",
+            Self::Detail => "detail",
+        }
+    }
+}
+
+pub(super) struct Subject {
+    kind: ArtifactKind,
+    request: ViewRequest,
+    role: Option<Role>,
+}
+
+pub(super) fn subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Gallery {
+        views: Vec<serde_json::Map<String, Value>>,
+    }
+    let gallery: Gallery =
+        serde_json::from_value(args).map_err(|e| RenderError::Invalid(e.to_string()))?;
+    if !(1..=6).contains(&gallery.views.len()) {
+        return Err(RenderError::Invalid("一次展示 1 至 6 张独立局部图".into()));
+    }
+    gallery
+        .views
+        .into_iter()
+        .map(|mut args| {
+            let kind: ArtifactKind =
+                serde_json::from_value(args.remove("subject").unwrap_or_default())
+                    .map_err(|_| RenderError::Invalid("每张图必须指定 subject".into()))?;
+            if matches!(kind, ArtifactKind::Docx | ArtifactKind::Xlsx)
+                || ["purpose", "style", "directions", "viewDirections"]
+                    .iter()
+                    .any(|key| args.contains_key(*key))
+            {
+                return Err(RenderError::Invalid(
+                    "请用局部图 subject 和单个视角；多视角试拍用 cad_preview".into(),
+                ));
+            }
+            args.insert("purpose".into(), json!("localAssembly"));
+            args.insert("style".into(), json!("accentModel"));
+            let (_, request) = request(Value::Object(args))?.views.remove(0);
+            if request.intent.chars().count() > 120 || request.intent.chars().any(char::is_control)
+            {
+                return Err(RenderError::Invalid("图名请用 120 字以内的单行文字".into()));
+            }
+            if request.focus.is_empty() || request.focus.len() + request.context.len() > 128 {
+                return Err(RenderError::Invalid(
+                    "请指定焦点，每张图的焦点与参照合计不超过 128 个实例".into(),
+                ));
+            }
+            match kind {
+                ArtifactKind::Part if request.focus.len() != 1 || !request.context.is_empty() => {
+                    return Err(RenderError::Invalid(
+                        "单件白模只指定一个焦点，装配参照请用 assemblyPart".into(),
+                    ));
+                }
+                ArtifactKind::Detail if request.framing.is_none() => {
+                    return Err(RenderError::Invalid(
+                        "局部细节需指定 framing 的 target、distance 及观察方向".into(),
+                    ));
+                }
+                ArtifactKind::AssemblyPart | ArtifactKind::AssemblyPair
+                    if request.context.is_empty() && request.focus.len() < 2 =>
+                {
+                    return Err(RenderError::Invalid(
+                        "请指定两个焦点，或将白模参照放进 context".into(),
+                    ));
+                }
+                _ => {}
+            }
+            Ok(Subject {
+                kind,
+                request,
+                role: None,
+            })
+        })
+        .collect()
+}
+
+/// 解析成对装配图参数，返回整机定位与局部配合两个强调色局部图。两张图共用传入的隐藏清单。
+pub(super) fn assembly_subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Assembly {
+        focus: Vec<FocusTarget>,
+        context: Vec<String>,
+        detail: Vec<String>,
+        #[serde(default)]
+        detail_context: Vec<String>,
+        direction: Option<ViewDirection>,
+        view_direction: Option<[f64; 3]>,
+        detail_direction: Option<ViewDirection>,
+        detail_view_direction: Option<[f64; 3]>,
+        #[serde(default)]
+        hidden: Vec<String>,
+        size: Option<Size>,
+        intent: String,
+    }
+    let args: Assembly =
+        serde_json::from_value(args).map_err(|e| RenderError::Invalid(e.to_string()))?;
+    if args.focus.is_empty() {
+        return Err(RenderError::Invalid("focus 至少需要一个目标实例".into()));
+    }
+    if args.context.is_empty() {
+        return Err(RenderError::Invalid(
+            "context 必填，请提供整机参照实例路径".into(),
+        ));
+    }
+    if args.detail.is_empty() {
+        return Err(RenderError::Invalid(
+            "detail 至少列出一个从 focus 选取的局部目标".into(),
+        ));
+    }
+    let mut focus: Vec<FocusTarget> = args
+        .focus
+        .into_iter()
+        .map(|target| {
+            Ok(FocusTarget {
+                occurrence: canonical_occurrence_path(&target.occurrence)?,
+                label: target.label,
+            })
+        })
+        .collect::<Result<Vec<_>, RenderError>>()?;
+    sop_render::group_assembly_targets(&mut focus);
+    let context = canonical_paths(args.context)?;
+    let detail = canonical_paths(args.detail)?;
+    let detail_focus: Vec<FocusTarget> = detail
+        .iter()
+        .map(|path| {
+            focus
+                .iter()
+                .find(|target| &target.occurrence == path)
+                .cloned()
+                .ok_or_else(|| RenderError::Invalid(format!("detail 的路径必须选自 focus：{path}")))
+        })
+        .collect::<Result<Vec<_>, RenderError>>()?;
+    let detail_context = canonical_paths(args.detail_context)?;
+    if detail_focus.len() < 2 && detail_context.is_empty() {
+        return Err(RenderError::Invalid(
+            "局部配合图需多个焦点，或至少一个焦点加 detailContext 参照".into(),
+        ));
+    }
+    let hidden = canonical_paths(args.hidden)?;
+    for (targets, references) in [(&focus, &context), (&detail_focus, &detail_context)] {
+        for path in references {
+            if targets
+                .iter()
+                .any(|target| within(path, &target.occurrence))
+                || hidden.iter().any(|root| within(path, root))
+            {
+                return Err(RenderError::Invalid(
+                    "参照应是可见的独立实例或包含焦点的上级装配，不能是焦点本身、其下级或已隐藏实例".into(),
+                ));
+            }
+        }
+    }
+    for path in &hidden {
+        if let Some(target) = focus
+            .iter()
+            .find(|target| within(&target.occurrence, path) || within(path, &target.occurrence))
+        {
+            return Err(RenderError::Invalid(format!(
+                "hidden 不能隐藏焦点目标：{path} 与 {} 重叠",
+                target.occurrence
+            )));
+        }
+    }
+    let (direction, view_direction) = direction_choice(
+        args.direction,
+        args.view_direction,
+        ViewDirection::Top,
+        "定位图的 direction 与 viewDirection 不能同时给出",
+    )?;
+    let (detail_direction, detail_view_direction) = direction_choice(
+        args.detail_direction,
+        args.detail_view_direction,
+        ViewDirection::Isometric,
+        "局部配合图的 detailDirection 与 detailViewDirection 不能同时给出",
+    )?;
+    let view = |targets: &[FocusTarget],
+                refs: &[String],
+                direction: Option<ViewDirection>,
+                vector: Option<[f64; 3]>| {
+        json!({
+            "subject": "assemblyPart", "intent": args.intent,
+            "focus": targets, "context": refs, "hidden": hidden,
+            "direction": direction, "viewDirection": vector, "size": args.size,
+        })
+    };
+    let mut subjects = subjects(json!({
+        "views": [
+            view(&focus, &context, direction, view_direction),
+            view(&detail_focus, &detail_context, detail_direction, detail_view_direction),
+        ],
+    }))?;
+    subjects[0].role = Some(Role::Location);
+    subjects[1].role = Some(Role::Detail);
+    Ok(subjects)
+}
+
+fn canonical_paths(paths: Vec<String>) -> Result<Vec<String>, RenderError> {
+    paths
+        .iter()
+        .map(|path| canonical_occurrence_path(path))
+        .collect()
+}
+
+fn direction_choice(
+    direction: Option<ViewDirection>,
+    view_direction: Option<[f64; 3]>,
+    default: ViewDirection,
+    conflict: &str,
+) -> Result<(Option<ViewDirection>, Option<[f64; 3]>), RenderError> {
+    match (direction, view_direction) {
+        (Some(_), Some(_)) => Err(RenderError::Invalid(conflict.into())),
+        (None, Some(vector)) => Ok((None, Some(vector))),
+        (Some(direction), None) => Ok((Some(direction), None)),
+        (None, None) => Ok((Some(default), None)),
+    }
+}
+
+impl Subject {
+    fn annotate(&self, meta: &mut Value) {
+        meta["subject"] = json!(self.kind);
+        if let Some(role) = self.role {
+            meta["role"] = json!(role.as_str());
+        }
+    }
+
+    pub(super) fn render(
+        self,
+        renderer: &mut Renderer,
+        pid: &str,
+        sha: &str,
+    ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
+        let request = &self.request;
+        let view = renderer.render(request)?;
+        if view.png.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(RenderError::Invalid(
+                "单张预览超过 5 MiB，请减小 size".into(),
+            ));
+        }
+        let bounds = framing_bounds(renderer, request)?;
+        let (mut meta, _) =
+            metadata_with(request, &view, &bounds, self.role == Some(Role::Location))?;
+        let sources = request
+            .focus
+            .iter()
+            .map(|v| ("焦点", &v.occurrence))
+            .chain(request.context.iter().map(|v| ("参照", v)))
+            .map(|(role, path)| Source {
+                kind: sop_model::SourceKind::Cad,
+                reference: format!("{role} {path}"),
+                note: Some(sha.to_owned()),
+            })
+            .collect();
+        let artifact = StudioArtifact {
+            project_id: pid.to_owned(),
+            kind: self.kind,
+            title: match self.role {
+                Some(Role::Location) => format!("整机定位 · {}", request.intent),
+                Some(Role::Detail) => format!("局部配合 · {}", request.intent),
+                None => request.intent.clone(),
+            },
+            sha256: sop_store::sha256_hex(&view.png),
+            size: view.png.len() as u64,
+            sources,
+            warnings: view.findings.iter().map(|f| f.message.clone()).collect(),
+        };
+        self.annotate(&mut meta);
+        meta["sha256"] = json!(artifact.sha256);
+        Ok((meta, artifact, view.png))
+    }
 }
 
 /// 解析后的预览：单视角一项，多视角每项带对照页上的字母编号。
@@ -185,16 +541,18 @@ pub(super) fn run(
     renderer: &mut Renderer,
     prepared: &Prepared,
 ) -> Result<(Value, Vec<u8>), RenderError> {
+    // 对照页只换机位，焦点和手动取景要求相同。
+    let bounds = framing_bounds(renderer, &prepared.views[0].1)?;
     if let [(_, request)] = prepared.views.as_slice() {
         let view = renderer.render(request)?;
-        let meta = metadata(request, &view)?;
+        let (meta, _) = metadata(request, &view, &bounds)?;
         return Ok((meta, view.png));
     }
     let mut rendered = Vec::with_capacity(prepared.views.len());
     for (key, request) in &prepared.views {
         let view = renderer.render(request)?;
-        let meta = metadata(request, &view)?;
-        rendered.push((*key, meta, view.metrics, view.png));
+        let (meta, rank) = metadata(request, &view, &bounds)?;
+        rendered.push((*key, meta, rank, view.png));
     }
     let keys: Vec<&str> = rendered.iter().map(|(key, ..)| *key).collect();
     let pngs: Vec<&[u8]> = rendered.iter().map(|(.., png)| png.as_slice()).collect();
@@ -204,11 +562,7 @@ pub(super) fn run(
     }
     let width = u32::from_be_bytes([sheet[16], sheet[17], sheet[18], sheet[19]]);
     let height = u32::from_be_bytes([sheet[20], sheet[21], sheet[22], sheet[23]]);
-    let best = rendered
-        .iter()
-        .max_by(|a, b| better(a.2, b.2))
-        .map(|(key, ..)| *key)
-        .unwrap_or("A");
+    let best = best_view(rendered.iter().map(|(key, _, rank, _)| (*key, *rank)));
     let mut views = Vec::with_capacity(rendered.len());
     for (key, mut meta, _, _) in rendered {
         meta["key"] = json!(key);
@@ -220,20 +574,66 @@ pub(super) fn run(
             "sheet": {"columns": if keys.len() == 1 { 1 } else { 2 }, "keys": keys},
             "views": views,
             "best": best,
-            "note": "对照页按 views 顺序排列，每格左上角是字母；best 按可见焦点数和焦点占比选出，只作选景参考，提交前仍须按工序核对实例",
+            "note": "对照页按 views 顺序排列，每格左上角是字母；best 只比较全部焦点都有唯一同路径画内命中的非空视图，优先无裁切风险、无遮挡和焦点占比高的视角；无候选为 null。提交前仍须按工序核对实例",
         }),
         sheet,
     ))
 }
 
-fn better(a: RenderMetrics, b: RenderMetrics) -> std::cmp::Ordering {
-    let visible = a.visible_focus == a.focus_count;
-    let other_visible = b.visible_focus == b.focus_count;
-    visible
-        .cmp(&other_visible)
-        .then(a.visible_focus.cmp(&b.visible_focus))
-        .then_with(|| a.focus_share.total_cmp(&b.focus_share))
-        .then_with(|| a.content_share.total_cmp(&b.content_share))
+#[derive(Clone, Copy)]
+struct Rank {
+    crop_risk: bool,
+    occluded: bool,
+    metrics: RenderMetrics,
+}
+
+fn best_view<'a>(views: impl Iterator<Item = (&'a str, Option<Rank>)>) -> Option<&'a str> {
+    views
+        .filter_map(|(key, rank)| Some((key, rank?)))
+        .max_by(|(_, a), (_, b)| {
+            b.crop_risk
+                .cmp(&a.crop_risk)
+                .then(b.occluded.cmp(&a.occluded))
+                .then_with(|| a.metrics.focus_share.total_cmp(&b.metrics.focus_share))
+                .then_with(|| a.metrics.content_share.total_cmp(&b.metrics.content_share))
+        })
+        .map(|(key, _)| key)
+}
+
+fn framing_bounds(
+    renderer: &mut Renderer,
+    request: &ViewRequest,
+) -> Result<Vec<CadCandidateBounds>, RenderError> {
+    if request.framing.is_none() {
+        return Ok(Vec::new());
+    }
+    request
+        .focus
+        .iter()
+        .map(|target| renderer.occurrence_bounds(&target.occurrence))
+        .collect()
+}
+
+/// 包围盒角点越界只代表裁切风险；爆炸图按配方中已经核实的位移投影。
+fn bounds_outside(bounds: CadCandidateBounds, recipe: &CadRecipe) -> bool {
+    let offset = match recipe.explode {
+        Some(Explode {
+            direction: Some(direction),
+            distance: Some(distance),
+        }) => direction.map(|v| v * distance),
+        _ => [0.0; 3],
+    };
+    (0..8).any(|corner| {
+        let point = [0, 1, 2].map(|i| {
+            let end = if corner & (1 << i) == 0 {
+                bounds.min[i]
+            } else {
+                bounds.max[i]
+            };
+            end + offset[i]
+        });
+        sop_render::projected_pixel(&recipe.camera, recipe.resolution, point).is_none()
+    })
 }
 
 /// 面板宽或高（EMU），使 sop-render 换算出的像素恰为 `pixels`。
@@ -241,7 +641,20 @@ fn panel_emu(pixels: u32) -> i32 {
     (f64::from(pixels) * EMU_PER_PIXEL / PIXEL_DENSITY).round() as i32
 }
 
-fn metadata(request: &ViewRequest, rendered: &RenderedView) -> Result<Value, RenderError> {
+fn metadata(
+    request: &ViewRequest,
+    rendered: &RenderedView,
+    bounds: &[CadCandidateBounds],
+) -> Result<(Value, Option<Rank>), RenderError> {
+    metadata_with(request, rendered, bounds, false)
+}
+
+fn metadata_with(
+    request: &ViewRequest,
+    rendered: &RenderedView,
+    bounds: &[CadCandidateBounds],
+    preserve_context: bool,
+) -> Result<(Value, Option<Rank>), RenderError> {
     let ViewSource::Cad { recipe } = &rendered.view.source else {
         return Err(RenderError::Protocol("预览没有返回 CAD 配方".into()));
     };
@@ -251,24 +664,43 @@ fn metadata(request: &ViewRequest, rendered: &RenderedView) -> Result<Value, Ren
     let anchors = &rendered.view.anchors;
 
     // 只认路径与焦点件完全相同且唯一的锚点；命中子件或没命中都只算未证实，不推断为不可见。
+    let mut confirmed = 0;
+    let mut crop_risk = false;
+    let mut paths = Vec::with_capacity(request.focus.len());
     let focus = request
         .focus
         .iter()
-        .map(|target| -> Result<Value, RenderError> {
+        .enumerate()
+        .map(|(index, target)| -> Result<Value, RenderError> {
             let path = canonical_occurrence_path(&target.occurrence)?;
             let mut exact = anchors
                 .iter()
                 .filter(|anchor| anchor.occurrence_path.as_deref() == Some(path.as_str()));
             let hit = match (exact.next(), exact.next()) {
                 (Some(anchor), None) => {
-                    json!({"point": anchor.point, "pixel": pixel(anchor.point)})
+                    let projected = pixel(anchor.point);
+                    if projected.is_some() {
+                        confirmed += 1;
+                    } else {
+                        crop_risk = true;
+                    }
+                    json!({"point": anchor.point, "pixel": projected})
                 }
                 _ => Value::Null,
             };
             let mut entry = json!({"occurrence": path, "surfaceHit": hit});
+            if let Some(label) = &target.label {
+                entry["label"] = json!(label);
+            }
             if let Some(occlusion) = rendered.occlusions.iter().find(|item| item.focus == path) {
                 entry["blockedBy"] = json!(occlusion.blockers);
             }
+            if let Some(&bounds) = bounds.get(index) {
+                let outside = bounds_outside(bounds, recipe);
+                entry["boundsOutsideFrame"] = json!(outside);
+                crop_risk |= outside;
+            }
+            paths.push(path);
             Ok(entry)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -288,29 +720,151 @@ fn metadata(request: &ViewRequest, rendered: &RenderedView) -> Result<Value, Ren
         .map(|f| json!({"severity": f.severity, "message": f.message, "actual": f.actual}))
         .collect();
 
-    Ok(json!({
-        "image": {"width": size[0], "height": size[1]},
+    let metrics = rendered.metrics;
+    let occluded = !rendered.occlusions.is_empty();
+    let unconfirmed = confirmed != paths.len()
+        || metrics.visible_focus != metrics.focus_count
+        || metrics.focus_count != paths.len();
+    let local = request.purpose != ViewPurpose::Overview;
+    let small = local && metrics.visible_focus > 0 && metrics.focus_share < SMALL_FOCUS_SHARE;
+    let blank = rendered.findings.iter().any(|f| f.id.ends_with(":blank"));
+    let risks: Vec<_> = [
+        (occluded, "occluded"),
+        (unconfirmed, "unconfirmed"),
+        (crop_risk, "possibleCrop"),
+        (small, "smallFocus"),
+        (blank, "blank"),
+    ]
+    .into_iter()
+    .filter_map(|(present, code)| present.then_some(code))
+    .collect();
+    let rank = (!blank && !unconfirmed && confirmed > 0).then_some(Rank {
+        crop_risk,
+        occluded,
+        metrics,
+    });
+    let reuse = reuse(request, recipe)?;
+    let image = json!({"width": size[0], "height": size[1]});
+    let retake = if risks.is_empty() {
+        None
+    } else {
+        retake(
+            request,
+            rendered,
+            &paths,
+            &reuse,
+            &image,
+            risks == ["smallFocus"],
+            preserve_context,
+        )?
+    };
+    let meta = json!({
+        "image": image,
         "camera": camera,
         "focus": focus,
         "anchors": hits,
         "findings": findings,
         "composition": {
-            "contentShare": round_share(rendered.metrics.content_share),
-            "focusShare": round_share(rendered.metrics.focus_share),
-            "visibleFocus": rendered.metrics.visible_focus,
-            "focusCount": rendered.metrics.focus_count,
+            "contentShare": round_share(metrics.content_share),
+            "focusShare": round_share(metrics.focus_share),
+            "visibleFocus": metrics.visible_focus,
+            "focusCount": metrics.focus_count,
+            "confirmedFocus": confirmed,
         },
-        "reuse": reuse(request, recipe)?,
-    }))
+        "risks": risks,
+        "retake": retake,
+        "reuse": reuse,
+    });
+    Ok((meta, rank))
+}
+
+/// 只给下一次 cad_preview 的建议参数，不替换当前配方，也不推断复拍效果。
+fn retake(
+    request: &ViewRequest,
+    rendered: &RenderedView,
+    focus: &[String],
+    reuse: &Value,
+    image: &Value,
+    zoom: bool,
+    preserve_context: bool,
+) -> Result<Option<Value>, RenderError> {
+    let mut blockers = Vec::new();
+    for blocker in rendered.occlusions.iter().flat_map(|item| &item.blockers) {
+        let overlaps = focus
+            .iter()
+            .any(|path| within(path, blocker) || within(blocker, path));
+        // 整机图的射线可能命中没有实例路径的实体，不能把空路径传给 hidden。
+        if !blocker.is_empty()
+            && !overlaps
+            && !blockers.contains(blocker)
+            && !(preserve_context && request.context.iter().any(|path| within(path, blocker)))
+        {
+            blockers.push(blocker.clone());
+        }
+    }
+    let mut args = reuse.clone();
+    args["size"] = image.clone();
+    let mut hidden = Vec::new();
+    for path in &request.hidden {
+        let canonical = canonical_occurrence_path(path)?;
+        if !focus.iter().any(|target| within(target, &canonical)) {
+            hidden.push(path.clone());
+        }
+    }
+    if hidden.len() != request.hidden.len() {
+        args["hidden"] = json!(hidden);
+        return Ok(Some(args));
+    }
+    if zoom
+        && !preserve_context
+        && let [hit] = rendered.view.anchors.as_slice()
+        && let Some(distance) = reuse["framing"]["distance"].as_f64()
+    {
+        args["framing"] = json!({"target": hit.point, "distance": distance / 2.0});
+        return Ok(Some(args));
+    }
+    // 解除手动裁切，让渲染器按焦点和剩余参照重新取景。
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("framing");
+    }
+    if !blockers.is_empty() {
+        let mut context = Vec::new();
+        for path in &request.context {
+            if !blockers.contains(&canonical_occurrence_path(path)?) {
+                context.push(path);
+            }
+        }
+        hidden.extend(blockers);
+        args["context"] = json!(context);
+        args["hidden"] = json!(hidden);
+    } else if zoom && !request.context.is_empty() && !preserve_context {
+        args["context"] = json!([]);
+    } else if request.framing.is_none() {
+        if request.direction.is_none() && request.view_direction.is_none() {
+            return Ok(None);
+        }
+        // 没有能安全移除的遮挡件时，交还自动机位选择。
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("direction");
+            fields.remove("viewDirection");
+        }
+    }
+    Ok(Some(args))
 }
 
 fn round_share(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
+/// hidden 作用于整棵子树，不能隐藏焦点目标、其上级或下级。
+fn within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// 并入 render 的 order 再补图位即可按这次的视角正式出图。请求给过机位或观察方向时原样保留，
 /// 不用实际相机反推，免得俯视极点处丢掉画面转角；图位宽高比不同，画幅不保证一致。
-fn reuse(request: &ViewRequest, recipe: &sop_model::CadRecipe) -> Result<Value, RenderError> {
+fn reuse(request: &ViewRequest, recipe: &CadRecipe) -> Result<Value, RenderError> {
     let camera = &recipe.camera;
     let forward = [0, 1, 2].map(|i| camera.target[i] - camera.eye[i]);
     let distance = forward.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -347,7 +901,7 @@ fn reuse(request: &ViewRequest, recipe: &sop_model::CadRecipe) -> Result<Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sop_model::{Anchor3d, CadRecipe, Camera, LengthUnit, Projection, View};
+    use sop_model::{Anchor3d, Camera, LengthUnit, Projection, View};
     use sop_render::FocusOcclusion;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -569,7 +1123,9 @@ mod tests {
             ],
             None,
         );
-        let meta = metadata(request, &view)?;
+        let (meta, rank) = metadata(request, &view, &[])?;
+        assert!(rank.is_none());
+        assert_eq!(meta["composition"]["confirmedFocus"], 1);
 
         assert_eq!(
             meta["focus"][0],
@@ -593,9 +1149,194 @@ mod tests {
             focus: "2/6".into(),
             blockers: vec!["2/3".into(), "2/4".into()],
         });
-        let meta = metadata(&prepared.views[0].1, &view)?;
+        let (meta, _) = metadata(&prepared.views[0].1, &view, &[])?;
         assert_eq!(meta["focus"][0]["blockedBy"], json!(["2/3", "2/4"]));
         assert_eq!(meta["focus"][0]["surfaceHit"], Value::Null);
+        Ok(())
+    }
+
+    fn visible(share: f64) -> RenderedView {
+        let mut view = rendered(vec![anchor("2/6", [3.0, 0.0, 1.0])], None);
+        view.findings.clear();
+        if let ViewSource::Cad { recipe } = &mut view.view.source {
+            recipe.explode = None;
+        }
+        view.metrics = RenderMetrics {
+            content_share: 0.3,
+            focus_share: share,
+            visible_focus: 1,
+            focus_count: 1,
+        };
+        view
+    }
+
+    #[test]
+    fn retake_restores_a_hidden_focus_ancestor_but_not_unrelated_paths() -> TestResult {
+        let prepared = request(with(json!({
+            "focus":[{"occurrence":"2/6"}], "hidden":[" 02 ","20"], "direction":"front"
+        })))?;
+        let mut view = visible(0.0);
+        view.view.anchors.clear();
+        view.metrics.visible_focus = 0;
+        let (meta, _) = metadata(&prepared.views[0].1, &view, &[])?;
+        let retry = request(meta["retake"].clone())?;
+        assert_eq!(retry.views[0].1.hidden, ["20"]);
+        assert_eq!(meta["reuse"]["hidden"], json!([" 02 ", "20"]));
+        Ok(())
+    }
+
+    #[test]
+    fn retake_hides_only_blockers_outside_the_focus_subtrees() -> TestResult {
+        let prepared = request(with(json!({
+            "focus": [{"occurrence":"2/6"}, {"occurrence":" 2 / 30 "}, {"occurrence":"4/5"}],
+            "context": [" 2 / 03 ", "2/31", "5/3", "2"],
+            "hidden": ["9"], "directions": ["front", "top"],
+        })))?;
+        let mut view = visible(0.2);
+        if let ViewSource::Cad { recipe } = &mut view.view.source {
+            recipe.resolution = SHEET_CELL_SIZE;
+        }
+        view.metrics.focus_count = 3;
+        view.occlusions = vec![
+            FocusOcclusion {
+                focus: "2/6".into(),
+                blockers: vec!["2/3".into(), "2/30".into(), "4".into()],
+            },
+            FocusOcclusion {
+                focus: "4/5".into(),
+                blockers: vec!["2/3".into(), "2/30/1".into()],
+            },
+        ];
+        let (meta, rank) = metadata(&prepared.views[1].1, &view, &[])?;
+        assert!(rank.is_none());
+        assert_eq!(meta["risks"], json!(["occluded", "unconfirmed"]));
+        assert_eq!(meta["reuse"]["hidden"], json!(["9"]));
+        assert_eq!(
+            meta["reuse"]["context"],
+            json!([" 2 / 03 ", "2/31", "5/3", "2"])
+        );
+        let retry = request(meta["retake"].clone())?;
+        assert_eq!(retry.views.len(), 1);
+        let retry = &retry.views[0].1;
+        assert_eq!(retry.direction, Some(ViewDirection::Top));
+        assert_eq!(retry.rect, prepared.views[1].1.rect);
+        assert_eq!(retry.focus, prepared.views[1].1.focus);
+        assert_eq!(retry.hidden, ["9", "2/3"]);
+        assert_eq!(retry.context, ["2/31", "5/3", "2"]);
+        assert!(retry.framing.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_small_focus_suggests_a_closer_preview_not_a_gallery_write() -> TestResult {
+        let gallery = subjects(json!({"views":[{
+            "subject":"assemblyPart", "intent":"装入位置", "focus":[{"occurrence":"2/6"}],
+            "context":["2"], "viewDirection":[0.0, 1.0, 0.0],
+        }]}))?;
+        let input = &gallery[0].request;
+        let (meta, _) = metadata(input, &visible(0.04999), &[])?;
+        assert_eq!(meta["risks"], json!(["smallFocus"]));
+        assert_eq!(meta["reuse"]["framing"]["distance"], 100.0);
+        let retry = request(meta["retake"].clone())?;
+        let retry = &retry.views[0].1;
+        assert_eq!(retry.style, Some(RenderStyle::AccentModel));
+        assert_eq!(retry.view_direction, input.view_direction);
+        let frame = retry.framing.ok_or("缺少复拍取景")?;
+        assert_eq!(frame.target, [3.0, 0.0, 1.0]);
+        assert_eq!(frame.distance, 50.0);
+        let (normal, rank) = metadata(input, &visible(0.05), &[])?;
+        assert!(rank.is_some());
+        assert_eq!(normal["risks"], json!([]));
+        assert!(normal["retake"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_frame_checks_moved_bounds_and_suggests_auto_fit() -> TestResult {
+        let prepared = request(with(json!({
+            "direction":"front", "framing":{"target":[0,0,0], "distance":100},
+            "explode":{"direction":[0,0,1], "distance":12},
+        })))?;
+        let input = &prepared.views[0].1;
+        let bounds = CadCandidateBounds {
+            min: [0.0, 0.0, -12.0],
+            max: [4.0, 2.0, 15.0],
+        };
+        let mut view = visible(0.8);
+        if let ViewSource::Cad { recipe } = &mut view.view.source {
+            recipe.explode = input.explode;
+        }
+        let (meta, cropped) = metadata(input, &view, &[bounds])?;
+        assert_eq!(meta["focus"][0]["boundsOutsideFrame"], true);
+        assert_eq!(meta["risks"], json!(["possibleCrop"]));
+        let retry = request(meta["retake"].clone())?;
+        assert!(retry.views[0].1.framing.is_none());
+        assert_eq!(retry.views[0].1.explode, input.explode);
+        let inside = CadCandidateBounds {
+            max: [4.0, 2.0, 5.0],
+            ..bounds
+        };
+        view.metrics.focus_share = 0.1;
+        let (normal, clear) = metadata(input, &view, &[inside])?;
+        assert_eq!(normal["focus"][0]["boundsOutsideFrame"], false);
+        assert_eq!(
+            best_view([("A", cropped), ("B", clear)].into_iter()),
+            Some("B")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recommendation_needs_in_frame_evidence_not_just_high_shares() -> TestResult {
+        let prepared = request(with(json!({"directions": ["top", "front"]})))?;
+        let input = &prepared.views[0].1;
+        let mut view = visible(0.9);
+        view.view.anchors = vec![anchor("2/6/1", [0.0; 3])];
+        let (meta, child) = metadata(input, &view, &[])?;
+        assert_eq!(meta["risks"], json!(["unconfirmed"]));
+        let retry = request(meta["retake"].clone())?;
+        assert!(retry.views[0].1.direction.is_none());
+        assert!(retry.views[0].1.view_direction.is_none());
+        view.view.anchors = vec![anchor("2/6", [100.0; 3])];
+        let (_, outside) = metadata(input, &view, &[])?;
+        let mut blank = visible(0.8);
+        blank.findings = rendered(Vec::new(), None).findings;
+        blank.findings[0].id = "render:preview:blank".into();
+        let (_, empty) = metadata(input, &blank, &[])?;
+        let missing = [("A", child), ("B", outside), ("C", empty)];
+        assert_eq!(best_view(missing.into_iter()), None);
+        let (_, clear) = metadata(input, &visible(0.1), &[])?;
+        let mut blocked = visible(0.7);
+        blocked.occlusions.push(FocusOcclusion {
+            focus: "2/6".into(),
+            blockers: vec!["2/3".into()],
+        });
+        let (_, partial) = metadata(input, &blocked, &[])?;
+        assert_eq!(
+            best_view([("A", clear), ("B", partial)].into_iter()),
+            Some("A")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overview_has_no_focus_share_estimate_and_no_best_without_targets() -> TestResult {
+        let empty = request(with(json!({
+            "purpose":"overview", "focus":[], "context":[],
+            "viewDirections":[[0,1,0], [1,0,0]],
+        })))?;
+        let mut view = visible(0.0);
+        view.view.anchors.clear();
+        view.metrics.visible_focus = 0;
+        view.metrics.focus_count = 0;
+        let (meta, rank) = metadata(&empty.views[0].1, &view, &[])?;
+        assert!(rank.is_none());
+        assert_eq!(meta["risks"], json!([]));
+        assert!(meta["retake"].is_null());
+
+        let overview = request(with(json!({"purpose":"overview"})))?;
+        let (meta, _) = metadata(&overview.views[0].1, &visible(0.0), &[])?;
+        assert_eq!(meta["risks"], json!([]));
         Ok(())
     }
 
@@ -610,17 +1351,17 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(
-            metadata(request, &view)?["focus"][0]["surfaceHit"],
-            Value::Null
-        );
+        let (meta, rank) = metadata(request, &view, &[])?;
+        assert_eq!(meta["focus"][0]["surfaceHit"], Value::Null);
+        assert!(rank.is_none());
         Ok(())
     }
 
     #[test]
     fn automatic_view_is_pinned_to_the_actual_sight_line() -> TestResult {
         let prepared = request(with(json!({"side": "back"})))?;
-        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), None))?["reuse"];
+        let (meta, _) = metadata(&prepared.views[0].1, &rendered(Vec::new(), None), &[])?;
+        let reuse = &meta["reuse"];
         assert_eq!(reuse["viewDirection"], json!([0.0, 1.0, 0.0]));
         assert_eq!(reuse["side"], "front");
         assert_eq!(
@@ -641,7 +1382,8 @@ mod tests {
     #[test]
     fn requested_direction_is_kept_instead_of_the_derived_sight_line() -> TestResult {
         let prepared = request(with(json!({"direction": "top", "side": "back"})))?;
-        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), None))?["reuse"];
+        let (meta, _) = metadata(&prepared.views[0].1, &rendered(Vec::new(), None), &[])?;
+        let reuse = &meta["reuse"];
         assert_eq!(reuse["direction"], "top");
         assert_eq!(reuse["side"], "back");
         assert!(reuse.get("viewDirection").is_none());
@@ -656,10 +1398,248 @@ mod tests {
             normal: [0.0, -1.0, 0.0],
         };
         let prepared = request(with(json!({"section": plane})))?;
-        let reuse = &metadata(&prepared.views[0].1, &rendered(Vec::new(), Some(plane)))?["reuse"];
+        let view = rendered(Vec::new(), Some(plane));
+        let (meta, _) = metadata(&prepared.views[0].1, &view, &[])?;
+        let reuse = &meta["reuse"];
         assert_eq!(reuse["section"]["normal"], json!([0.0, -1.0, 0.0]));
         assert!(reuse.get("viewDirection").is_none());
         assert!(reuse.get("framing").is_none());
+        Ok(())
+    }
+
+    fn assembly_args() -> Value {
+        json!({
+            "focus": [
+                {"occurrence": " 2 / 6 ", "label": "密封圈"},
+                {"occurrence": "3/1", "label": "盖板"},
+            ],
+            "context": [" 1 / 2 "],
+            "detail": [" 2 / 6 "],
+            "detailContext": [" 2 / 7 "],
+            "intent": "看清装入位置和配合",
+        })
+    }
+
+    fn invalid_assembly(args: Value) -> bool {
+        matches!(assembly_subjects(args), Err(RenderError::Invalid(_)))
+    }
+
+    #[test]
+    fn assembly_schema_lists_pair_fields_and_required_refs() {
+        let schema = assembly_schema();
+        let properties = &schema["properties"];
+        for kept in [
+            "focus",
+            "context",
+            "detail",
+            "detailContext",
+            "direction",
+            "viewDirection",
+            "detailDirection",
+            "detailViewDirection",
+            "hidden",
+            "size",
+            "intent",
+        ] {
+            assert!(properties.get(kept).is_some(), "{kept}");
+        }
+        assert_eq!(
+            schema["required"],
+            json!(["focus", "context", "detail", "intent"])
+        );
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(properties["context"]["minItems"], json!(1));
+        assert_eq!(properties["detail"]["minItems"], json!(1));
+        assert_eq!(properties["viewDirection"]["minItems"], json!(3));
+    }
+
+    #[test]
+    fn assembly_pair_canonicalizes_paths_and_defaults_directions() -> TestResult {
+        let subjects = assembly_subjects(assembly_args())?;
+        assert_eq!(subjects.len(), 2);
+        let location = &subjects[0];
+        assert_eq!(location.kind, ArtifactKind::AssemblyPart);
+        assert_eq!(location.role, Some(Role::Location));
+        assert_eq!(location.request.purpose, ViewPurpose::LocalAssembly);
+        assert_eq!(location.request.style, Some(RenderStyle::AccentModel));
+        assert_eq!(location.request.direction, Some(ViewDirection::Top));
+        assert_eq!(location.request.view_direction, None);
+        assert_eq!(location.request.intent, "看清装入位置和配合");
+        assert_eq!(
+            location.request.focus,
+            vec![
+                FocusTarget {
+                    occurrence: "2/6".into(),
+                    label: Some("1:密封圈".into()),
+                },
+                FocusTarget {
+                    occurrence: "3/1".into(),
+                    label: Some("2:盖板".into()),
+                },
+            ]
+        );
+        assert_eq!(location.request.context, ["1/2"]);
+        assert!(location.request.hidden.is_empty());
+        assert_eq!(rendered_pixels(location.request.rect.cx), DEFAULT_SIZE[0]);
+
+        let detail = &subjects[1];
+        assert_eq!(detail.kind, ArtifactKind::AssemblyPart);
+        assert_eq!(detail.role, Some(Role::Detail));
+        assert_eq!(detail.request.purpose, ViewPurpose::LocalAssembly);
+        assert_eq!(detail.request.style, Some(RenderStyle::AccentModel));
+        assert_eq!(detail.request.direction, Some(ViewDirection::Isometric));
+        assert_eq!(detail.request.view_direction, None);
+        assert_eq!(
+            detail.request.focus,
+            vec![FocusTarget {
+                occurrence: "2/6".into(),
+                label: Some("1:密封圈".into()),
+            }]
+        );
+        assert_eq!(detail.request.context, ["2/7"]);
+        assert_eq!(rendered_pixels(detail.request.rect.cy), DEFAULT_SIZE[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_detail_keeps_the_second_groups_color_and_reserves_explicit_colors() -> TestResult {
+        let mut args = assembly_args();
+        args["detail"] = json!(["3/1"]);
+        let views = assembly_subjects(args.clone())?;
+        assert_eq!(views[0].request.focus[1], views[1].request.focus[0]);
+        assert_eq!(views[1].request.focus[0].label.as_deref(), Some("2:盖板"));
+        args["focus"][1]["label"] = json!("1:盖板");
+        let views = assembly_subjects(args)?;
+        assert_eq!(views[0].request.focus[0].label.as_deref(), Some("2:密封圈"));
+        assert_eq!(views[1].request.focus[0].label.as_deref(), Some("1:盖板"));
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_custom_directions_and_vectors_override_defaults() -> TestResult {
+        let subjects = assembly_subjects(json!({
+            "focus": [{"occurrence": "2/6"}, {"occurrence": "3/1", "label": "盖板"}],
+            "context": ["1"],
+            "detail": ["3/1", "2/6"],
+            "direction": "right",
+            "detailDirection": "front",
+            "hidden": [" 9 / 2 "],
+            "size": {"width": 800, "height": 600},
+            "intent": "看清装配",
+        }))?;
+        assert_eq!(subjects[0].request.direction, Some(ViewDirection::Right));
+        assert_eq!(subjects[1].request.direction, Some(ViewDirection::Front));
+        assert!(subjects[1].request.context.is_empty());
+        assert_eq!(
+            subjects[1]
+                .request
+                .focus
+                .iter()
+                .map(|target| (target.occurrence.as_str(), target.label.as_deref()))
+                .collect::<Vec<_>>(),
+            [("3/1", Some("2:盖板")), ("2/6", Some("1:2/6"))]
+        );
+        assert_eq!(subjects[0].request.hidden, ["9/2"]);
+        assert_eq!(subjects[1].request.hidden, ["9/2"]);
+        assert_eq!(rendered_pixels(subjects[0].request.rect.cx), 800);
+        assert_eq!(rendered_pixels(subjects[1].request.rect.cy), 600);
+
+        let subjects = assembly_subjects(json!({
+            "focus": [{"occurrence": "2/6"}, {"occurrence": "3/1"}],
+            "context": ["1"],
+            "detail": ["2/6"],
+            "detailContext": ["3/1"],
+            "viewDirection": [0.0, -1.0, 0.0],
+            "detailViewDirection": [1.0, 0.0, 0.0],
+            "intent": "看清开口",
+        }))?;
+        assert_eq!(subjects[0].request.direction, None);
+        assert_eq!(subjects[0].request.view_direction, Some([0.0, -1.0, 0.0]));
+        assert_eq!(subjects[1].request.direction, None);
+        assert_eq!(subjects[1].request.view_direction, Some([1.0, 0.0, 0.0]));
+
+        for conflict in [
+            json!({"direction": "top", "viewDirection": [0.0, 1.0, 0.0]}),
+            json!({"detailDirection": "top", "detailViewDirection": [0.0, 1.0, 0.0]}),
+            json!({"viewDirection": [0.0, 0.0, 0.0]}),
+            json!({"detailViewDirection": [0.0, 0.0, 0.0]}),
+        ] {
+            let mut args = assembly_args();
+            args.as_object_mut()
+                .ok_or("参数不是对象")?
+                .extend(conflict.as_object().cloned().unwrap_or_default());
+            assert!(invalid_assembly(args), "{conflict}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_requires_reference_detail_subset_and_unhidden_targets() {
+        let invalid: Vec<Value> = vec![
+            json!({"focus": [{"occurrence": "2/6"}], "detail": ["2/6"], "intent": "缺少整机参照"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": [], "detail": ["2/6"], "intent": "空参照"}),
+            json!({"focus": [], "context": ["1"], "detail": ["2/6"], "intent": "空焦点"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": [], "intent": "空局部"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["9/9"], "intent": "局部不在焦点中"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "intent": "单焦点无局部参照"}),
+            json!({"focus": [{"occurrence":"2/6"}], "context":["1"], "detail":["2/6"], "detailContext":["2/06"], "intent":"自身不是参照"}),
+            json!({"focus": [{"occurrence":"2/6"}], "context":["1/3"], "detail":["2/6"], "detailContext":["2/7"], "hidden":["1"], "intent":"参照已隐藏"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "detailContext": ["2/7"], "hidden": ["2"], "intent": "隐藏焦点上级"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "detailContext": ["2/7"], "hidden": ["2/6"], "intent": "隐藏焦点"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "detailContext": ["2/7"], "hidden": ["2/6/1"], "intent": "隐藏焦点下级"}),
+            json!({"focus": [{"occurrence": "2/6"}, {"occurrence": " 2 / 6 "}], "context": ["1"], "detail": ["2/6"], "intent": "重复焦点"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "detailContext": ["2/7"], "extra": true, "intent": "未知字段"}),
+            json!({"focus": [{"occurrence": "2/6"}], "context": ["1"], "detail": ["2/6"], "detailContext": ["2/7"], "intent": "  "}),
+        ];
+        for args in invalid {
+            assert!(invalid_assembly(args));
+        }
+
+        let single_with_reference = json!({
+            "focus": [{"occurrence": "2/6", "label": "密封圈"}],
+            "context": ["1"],
+            "detail": ["2/6"],
+            "detailContext": ["2/7"],
+            "hidden": ["2/60"],
+            "intent": "单件加局部参照",
+        });
+        assert!(assembly_subjects(single_with_reference).is_ok());
+    }
+
+    #[test]
+    fn assembly_metadata_keeps_role_labels_and_location_context() -> TestResult {
+        let subjects = assembly_subjects(json!({
+            "focus": [{"occurrence": "2/6", "label": "密封圈"}],
+            "context": ["1"],
+            "detail": ["2/6"],
+            "detailContext": ["2/7"],
+            "intent": "看清装入位置",
+        }))?;
+        let (location, detail) = (&subjects[0], &subjects[1]);
+        let (meta, _) = metadata_with(&location.request, &visible(0.04999), &[], true)?;
+        assert_eq!(meta["focus"][0]["label"], json!("1:密封圈"));
+        assert_eq!(meta["risks"], json!(["smallFocus"]));
+        assert_eq!(meta["reuse"]["context"], json!(["1"]));
+        let retry = meta["retake"].as_object().ok_or("缺少复拍建议")?;
+        assert_eq!(retry["context"], json!(["1"]));
+        assert!(retry.get("framing").is_none());
+        assert!(retry.get("direction").is_none());
+        let mut location_meta = meta;
+        location.annotate(&mut location_meta);
+        assert_eq!(location_meta["subject"], json!(ArtifactKind::AssemblyPart));
+        assert_eq!(location_meta["role"], json!("location"));
+        assert_eq!(location_meta["risks"], json!(["smallFocus"]));
+        assert!(location_meta.get("retake").is_some());
+        assert!(location_meta.get("reuse").is_some());
+
+        let (meta, _) = metadata(&detail.request, &visible(0.5), &[])?;
+        assert_eq!(meta["focus"][0]["label"], json!("1:密封圈"));
+        let mut detail_meta = meta;
+        detail.annotate(&mut detail_meta);
+        assert_eq!(detail_meta["role"], json!("detail"));
+        assert!(detail_meta.get("risks").is_some());
+        assert!(detail_meta.get("retake").is_some());
+        assert!(detail_meta.get("reuse").is_some());
         Ok(())
     }
 }

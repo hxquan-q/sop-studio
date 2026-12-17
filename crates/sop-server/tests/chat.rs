@@ -149,7 +149,10 @@ async fn harness_with_solidcraft(
     })
 }
 
-async fn scripted_tool(h: &Harness, text: &str) -> Result<(Turn, Value), Box<dyn Error>> {
+async fn scripted_tool(
+    h: &Harness,
+    text: &str,
+) -> Result<(Turn, ToolOutcome, Option<String>), Box<dyn Error>> {
     let (status, result) = h
         .http(
             Method::POST,
@@ -167,13 +170,55 @@ async fn scripted_tool(h: &Harness, text: &str) -> Result<(Turn, Value), Box<dyn
         .filter(|e| e.turn_id.as_deref() == Some(&turn.id))
         .find_map(|e| match e.body {
             EventBody::ToolResult {
-                outcome, output, ..
-            } => Some((outcome, output)),
+                outcome,
+                output,
+                render_job_id,
+                ..
+            } => {
+                assert!(output.is_empty(), "工具正文不写入对话事件");
+                Some((outcome, render_job_id))
+            }
             _ => None,
         })
         .ok_or("没有 MCP 工具结果")?;
-    assert_eq!(output.0, ToolOutcome::Ok, "{}", output.1);
-    Ok((turn, serde_json::from_str(&output.1)?))
+    Ok((turn, output.0, output.1))
+}
+
+async fn choose_instance(h: &Harness, page: &Page, occurrence: &str) -> TestResult {
+    let scope = json!({"pageId":page.id,"materialSeq":1});
+    let (turn, outcome, _) =
+        scripted_tool(h, &format!("!tool ask {}", json!({"cadSelection":scope}))).await?;
+    assert_eq!(outcome, ToolOutcome::Ok);
+    let (id, index) = h
+        .events()?
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::Ask {
+                question_id,
+                cad_selection: Some(s),
+                ..
+            } if e.turn_id.as_ref() == Some(&turn.id) => s
+                .occurrences
+                .iter()
+                .position(|path| path == occurrence)
+                .map(|i| (question_id, i)),
+            _ => None,
+        })
+        .ok_or("没有对应的结构化选件问题")?;
+    let uri = format!("/api/conversations/{}/questions/{id}/answer", h.cid);
+    let (status, answer) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({"answer":{"kind":"choice","index":index}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        h.outcome(&serde_json::from_value(answer)?).await?,
+        TurnOutcome::Completed
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -405,7 +450,7 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         attachments.push(item["id"].as_str().ok_or("没有附件编号")?.to_owned());
     }
     let folder = h.dir.path().join("公开样件");
-    let (_, opened) = scripted_tool(
+    let (_, opened, _) = scripted_tool(
         &h,
         &format!(
             "项目放在 {}\n!tool open_folder {}",
@@ -414,7 +459,9 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         ),
     )
     .await?;
-    let pid = opened["projectId"].as_str().ok_or("没有项目编号")?;
+    assert_eq!(opened, ToolOutcome::Ok);
+    let conversation = h.side.conversation(&h.cid)?;
+    let pid = conversation.project_id.as_deref().ok_or("没有项目编号")?;
     let project = format!("/api/projects/{pid}");
     let (status, imported) = h
         .http(Method::GET, &format!("{project}/ingest"), None)
@@ -442,29 +489,37 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         "materials": [{"kind": "bom", "bomRow": 2, "quantity": {"kind": "count", "value": 1}, "basis": {"kind": "engineer", "reference": "合成分料"}}]
     }))).await?;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    let (_, targets) = scripted_tool(
-        &h,
-        &format!("!tool render_targets {}", json!({"pageId": page.id})),
-    )
-    .await?;
+    let original_chat = h.cid.clone();
+    h.cid = h
+        .side
+        .create_conversation("核对候选", Some(pid), ChatMode::Ask, model("m"))?
+        .id;
+    let inspection = h
+        .side
+        .start_turn(&h.cid, message("核对候选"), ChatMode::Ask, model("m"))?;
+    let token = h.state.open_seat(&h.cid, "main", SeatRole::Main)?;
+    let targets = h
+        .mcp(&token, "render_targets", json!({"pageId": page.id}))
+        .await?;
     assert_eq!(targets["stepAvailable"], true);
     assert_eq!(targets["slots"][1]["range"], "E6:H8");
     assert_eq!(targets["materials"]["items"][0]["occurrences"], json!([]));
     assert_eq!(targets["materials"]["items"][0]["bomRow"], 2, "{targets}");
     assert_eq!(targets["materials"]["items"][0]["candidateCount"], 2);
-    let (_, detail) = scripted_tool(
-        &h,
-        &format!(
-            "!tool render_targets {}",
-            json!({"pageId": page.id, "materialSeq": 1})
-        ),
-    )
-    .await?;
+    let detail = h
+        .mcp(
+            &token,
+            "render_targets",
+            json!({"pageId":page.id,"materialSeq":1}),
+        )
+        .await?;
+    h.side.finish_turn(&inspection.id, TurnOutcome::Completed)?;
+    h.cid = original_chat;
     let choices = detail["candidates"]["items"].as_array().ok_or("没有候选")?;
     assert_eq!(choices.len(), 2);
     assert!(choices.iter().all(|c| c["basis"] == "exactDrawing" && c["bodyCount"].as_u64().is_some_and(|b| b > 0)));
-    // 这个选择由工程师消息给出；模拟 ACP 对端只调用相应 Studio 工具。
     let occurrence = "2/5";
+    choose_instance(&h, page, occurrence).await?;
     assert!(
         choices.iter().any(|c| c["occurrence"] == occurrence),
         "{choices:?}"
@@ -486,15 +541,11 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
     assert_eq!(other_copy.len(), original.len());
     assert_ne!(sha256_hex(other_copy.as_bytes()), original_metadata.sha256);
     fs::write(&archived_path, &other_copy)?;
-    let (failed, result) = scripted_render(&h, &order(1)).await?;
-    assert_eq!(result["state"]["kind"], "failed", "不应出图：{result}");
-    let reason = result["state"]["reason"]
-        .as_str()
-        .ok_or("缺失出图失败原因")?;
-    assert!(
-        reason.contains("摘要") && reason.contains("原件") && reason.contains("重试"),
-        "{reason}"
-    );
+    let (failed, outcome, job) = scripted_tool(&h, &order(1)).await?;
+    assert!(job.is_none(), "选件依据已改变，不能创建作业");
+    let ToolOutcome::Blocked { reason, code: None } = outcome else {
+        return Err("错误原件应在出图前被拒绝".into());
+    };
     assert!(
         !reason.contains(archived_path.to_str().ok_or("没有归档位置")?),
         "不应交出本机绝对路径：{reason}"
@@ -527,7 +578,10 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
     assert!(
         writes.as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
-                row["after"] == panel.image && row["sources"][0]["reference"] == occurrence
+                row["after"] == panel.image
+                    && row["sources"]
+                        .as_array()
+                        .is_some_and(|sources| sources.iter().any(|s| s["reference"] == occurrence))
             })
         }),
         "{writes}"
@@ -577,8 +631,8 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
     assert_eq!(status, StatusCode::CONFLICT, "保留 Agent 草稿时不能署名");
     // 即使会话中已有这个 STEP，错误还原后也不能多挂一张图，现有归档保持不变。
     fs::write(&archived_path, &other_copy)?;
-    let (_, warm_result) = scripted_render(&h, &order(0)).await?;
-    assert_eq!(warm_result["state"]["kind"], "failed", "{warm_result}");
+    let (_, warm_result, job) = scripted_tool(&h, &order(0)).await?;
+    assert!(matches!(warm_result, ToolOutcome::Blocked { code: None, .. }) && job.is_none());
     assert_eq!(h.side.page(pid, &page.id)?.panels, actual.panels);
     let after = h.state.router().oneshot(download()?).await?;
     assert_eq!(after.status(), StatusCode::OK);
@@ -589,6 +643,7 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
         .filter_map(|c| c["occurrence"].as_str())
         .find(|&id| id != occurrence)
         .ok_or("没有第二个实例")?;
+    choose_instance(&h, page, second).await?;
     let (_, result) = scripted_render(&h, &format!("工程师指定画另一个实例 {second}，放第一图位。\n!tool render {}", json!({"pageId": page.id, "order": {"purpose": "localAssembly", "slot": 0, "side": "back", "intent": "对照另一侧的实例", "context": [occurrence], "focus": [{"occurrence": second}]}}))).await?;
     assert_eq!(result["state"]["kind"], "done", "{result}");
     let second_panel = h
@@ -607,8 +662,9 @@ async fn chat_uses_real_step_evidence_to_place_a_draft_picture_in_excel() -> Tes
 }
 
 async fn scripted_render(h: &Harness, call: &str) -> Result<(Turn, Value), Box<dyn Error>> {
-    let (turn, queued) = scripted_tool(h, call).await?;
-    let job = queued["jobId"].as_str().ok_or("没有出图作业编号")?;
+    let (turn, outcome, job) = scripted_tool(h, call).await?;
+    assert_eq!(outcome, ToolOutcome::Ok);
+    let job = job.ok_or("没有出图作业编号")?;
     let (status, result) = h
         .http(Method::GET, &format!("/api/renders/{job}"), None)
         .await?;
@@ -792,6 +848,7 @@ async fn review_keeps_the_revision_generated_by_the_agent_when_a_new_one_exists(
     )?;
     let token = h.state.open_seat(&h.cid, "main", SeatRole::Main)?;
     let generated = h.mcp(&token, "generate", json!({})).await?;
+    assert!(h.side.workbook_or_question(&turn.id)?);
     let first = h.side.latest_revision(id)?.ok_or("没有 R1")?;
     assert_eq!(generated["revision"], first.number);
     assert_eq!(generated["sha256"], first.file.sha256);
@@ -816,10 +873,12 @@ async fn review_keeps_the_revision_generated_by_the_agent_when_a_new_one_exists(
         .http(Method::POST, &page_url, Some(recipe("校正第二轮装配")))
         .await?;
     assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(!h.side.workbook_or_question(&turn.id)?);
     let (status, generated_by_engineer) = h.http(Method::POST, &generate_url, None).await?;
     assert_eq!(status, StatusCode::OK, "{generated_by_engineer}");
     let second: Revision = serde_json::from_value(generated_by_engineer)?;
     assert_eq!(second.parent, Some(first.number));
+    assert!(!h.side.workbook_or_question(&turn.id)?);
     assert_ne!(second.file.sha256, first.file.sha256);
 
     let pinned = h
@@ -1344,6 +1403,221 @@ async fn provider_error_fails_the_turn_with_its_message() -> TestResult {
         !serde_json::to_string(&recorded)?.contains(KEY),
         "密钥进了对话记录"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_goal_survives_steering_and_answering_a_question() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let ask = json!({"question":"选哪个方向", "options":[{"label":"左"},{"label":"右"}]});
+    let uri = format!("/api/conversations/{}/messages", h.cid);
+    let (status, result) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({
+                "message":message(&format!("!tool ask {ask}\n!say 已提问\n!wait")),
+                "mode":"dispatch","model":model("m"),"expectWorkbook":true
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let turn: Turn = serde_json::from_value(result)?;
+    h.until("已提问", said("已提问")).await?;
+    let same = h.send("同时核对物料").await?;
+    assert_eq!(same.id, turn.id);
+    assert_eq!(same.expect_workbook, Some(true));
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    assert!(h.side.workbook_or_question(&turn.id)?);
+    let qid = h
+        .events()?
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::Ask { question_id, .. } => Some(question_id),
+            _ => None,
+        })
+        .ok_or("没有记下提问")?;
+    let uri = format!("/api/conversations/{}/questions/{qid}/answer", h.cid);
+    let (status, result) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({"answer":{"kind":"choice","index":0}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let next: Turn = serde_json::from_value(result)?;
+    assert_eq!(next.expect_workbook, Some(true));
+    assert!(!h.side.workbook_or_question(&turn.id)?);
+    assert!(matches!(
+        h.outcome(&next).await?,
+        TurnOutcome::Failed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_planned_workbook_requires_delivery_only_in_the_responsible_turn() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let task = json!({"title":"生成整本","doneWhen":"交付修订","step":"generate"});
+    let turn = h
+        .send(&format!("!tool add_task {task}\n!say 已完成"))
+        .await?;
+    assert!(matches!(
+        h.outcome(&turn).await?,
+        TurnOutcome::Failed { .. }
+    ));
+    assert!(h.side.expects_workbook(&turn.id)?);
+    let next = h.send("!say 查看资料").await?;
+    assert_eq!(h.outcome(&next).await?, TurnOutcome::Completed);
+    let cancel = json!({"taskId":"t2"});
+    let cancelled = h
+        .send(&format!(
+            "!tool add_task {task}\n!tool cancel_task {cancel}"
+        ))
+        .await?;
+    assert_eq!(h.outcome(&cancelled).await?, TurnOutcome::Completed);
+    assert!(!h.side.expects_workbook(&cancelled.id)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_agent_generation_after_an_answer_releases_the_goal() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let task = json!({"title":"生成整本","doneWhen":"交付修订","step":"generate"});
+    let ask =
+        json!({"question":"选择方向","options":[{"label":"左"},{"label":"右"}],"taskId":"t1"});
+    let turn = h
+        .send(&format!("!tool add_task {task}\n!tool ask {ask}"))
+        .await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let qid = h
+        .events()?
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::Ask { question_id, .. } => Some(question_id),
+            _ => None,
+        })
+        .ok_or("缺少问题")?;
+    let uri = format!("/api/conversations/{}/questions/{qid}/answer", h.cid);
+    let (status, result) = h
+        .http(
+            Method::POST,
+            &uri,
+            Some(json!({"answer":{"kind":"other","text":"左\n!say 继续\n!wait"}})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let next: Turn = serde_json::from_value(result)?;
+    h.until("继续", said("继续")).await?;
+    assert!(h.side.expects_workbook(&next.id)?);
+    let uri = format!("/api/conversations/{}/tasks/t1/cancel", h.cid);
+    let (status, result) = h.http(Method::POST, &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(!h.side.expects_workbook(&next.id)?);
+    h.send("只核对物料").await?;
+    assert_eq!(h.outcome(&next).await?, TurnOutcome::Completed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_steering_keeps_the_workbook_goal() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let uri = format!("/api/conversations/{}/messages", h.cid);
+    let (status, result) = h.http(Method::POST, &uri, Some(json!({
+        "message":message("!say 开始\n!hang"), "mode":"dispatch", "model":model("m"), "expectWorkbook":true
+    }))).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let turn: Turn = serde_json::from_value(result)?;
+    h.until("开始", said("开始")).await?;
+    let same = h.send_with("顺便核对用量", "m", true).await?;
+    assert_eq!(same.id, turn.id);
+    assert_eq!(same.expect_workbook, Some(true));
+    assert!(matches!(
+        h.outcome(&turn).await?,
+        TurnOutcome::Failed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn steering_can_request_a_workbook_during_an_open_turn() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let turn = h.send("!say 开始\n!wait").await?;
+    h.until("开始", said("开始")).await?;
+    let uri = format!("/api/conversations/{}/messages", h.cid);
+    let (status, result) = h.http(Method::POST, &uri, Some(json!({
+        "message":message("编制整本"), "mode":"dispatch", "model":model("m"), "expectWorkbook":true
+    }))).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["id"], turn.id);
+    assert!(matches!(
+        h.outcome(&turn).await?,
+        TurnOutcome::Failed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workbook_request_retries_once_and_rejects_a_standalone_draft_as_delivery() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let export = json!({"title":"装配清单","sources":[{"kind":"cad","reference":"装配树"}],
+        "sheets":[{"name":"零件","rows":[["名称","数量"],["垫片",2]]}]});
+    let (status, result) = h.http(Method::POST, &format!("/api/conversations/{}/messages", h.cid),
+        Some(json!({"message":message(&format!("!tool export_xlsx {export}")),"mode":"dispatch","model":model("m"),"expectWorkbook":true}))).await?;
+    assert_eq!(status, StatusCode::OK);
+    let turn: Turn = serde_json::from_value(result)?;
+    assert!(matches!(
+        h.outcome(&turn).await?,
+        TurnOutcome::Failed { .. }
+    ));
+    assert_eq!(replies(&h.events()?, agent), "好的。");
+    assert_eq!(h.side.artifacts(ID)?.len(), 1);
+    assert!(h.side.latest_revision(ID)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn office_draft_is_downloadable_from_its_project_and_readable_as_a_source() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let root = h.dir.path().join("装配资料");
+    fs::create_dir(&root)?;
+    let project = h.side.open_folder(root.to_str().ok_or("路径")?)?;
+    h.cid = h
+        .side
+        .create_conversation("交接", Some(&project.id), ChatMode::Dispatch, model("m"))?
+        .id;
+    let args = json!({"title":"核对记录","paragraphs":["检查方向"],"tables":[[["部件","数量"],["支架","2"]]],
+        "sources":[{"kind":"cad","reference":"2/4"}]});
+    let turn = h.send(&format!("!tool export_docx {args}")).await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let files = h.side.artifacts(&project.id)?;
+    assert_eq!(files.len(), 1);
+    let sha = &files[0].sha256;
+    let uri = format!("/api/projects/{}/artifacts/{sha}", project.id);
+    let request = Request::get(uri)
+        .header(header::HOST, "127.0.0.1:5180")
+        .body(Body::empty())?;
+    let response = h.state.router().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data = to_bytes(response.into_body(), usize::MAX).await?;
+    assert_eq!(sha256_hex(&data), *sha);
+    assert!(matches!(
+        h.side.artifact_bytes(ID, sha),
+        Err(StoreError::NotFound(_))
+    ));
+    fs::write(root.join("记录.docx"), data)?;
+    let next = h
+        .side
+        .start_turn(&h.cid, message("读取记录"), ChatMode::Dispatch, model("m"))?;
+    let token = h.state.open_seat(&h.cid, "main", SeatRole::Main)?;
+    let read = h
+        .mcp(&token, "read_docx", json!({"path":"记录.docx"}))
+        .await?;
+    assert_eq!(read["sha256"], sha.as_str());
+    assert_eq!(read["rows"][4]["cells"], json!(["支架", "2"]));
+    assert!(h.side.pages(&project.id)?.is_empty());
+    assert!(!h.side.workbook_or_question(&next.id)?);
     Ok(())
 }
 

@@ -147,6 +147,23 @@ fn check_claims<'a>(
         .filter(|o| !o.bodies.is_empty())
         .map(|o| &o.occurrence_id)
         .collect();
+    // 只有同一行的名称弱证据时仍须交工程师指认。跨行争用、版次待核和强证据均不在此放行。
+    let mut named = HashMap::new();
+    for line in &record.matches.lines {
+        for c in &line.candidates {
+            let owner = (c.body_count > 0
+                && matches!(c.basis, sop_ingest::MatchBasis::Name { .. }))
+            .then_some(line.row);
+            named
+                .entry(&c.occurrence_id)
+                .and_modify(|row| {
+                    if *row != owner {
+                        *row = None;
+                    }
+                })
+                .or_insert(owner);
+        }
+    }
     let mut claimed = HashMap::new();
     for draft in drafts {
         if record
@@ -171,9 +188,9 @@ fn check_claims<'a>(
             ));
         }
         for path in &draft.occurrences {
-            if !available.contains(path) {
+            if !available.contains(path) && named.get(path) != Some(&Some(draft.bom_row)) {
                 return Err(StoreError::Invalid(format!(
-                    "「{path}」不是归档中有实体的未匹配 STEP 实例完整路径"
+                    "「{path}」须是有实体的未匹配 STEP 实例或仅本行命中的名称候选"
                 )));
             }
             if let Some(row) = claimed.insert(path, draft.bom_row) {
@@ -287,6 +304,39 @@ mod tests {
         let moved = store.propose_material(&id, &cid, &actor, other)?;
         assert_eq!(store.material_proposals(&id)?, vec![moved]);
         assert_eq!(store.ingest_record(&id)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_exclusive_name_candidate_with_a_body_can_be_proposed() -> TestResult<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, cid, actor, mut draft) = setup(root.path())?;
+        let id = store.conversation(&cid)?.project_id.ok_or("未绑定")?;
+        let path = store.project_file(&id, "ingest.json")?;
+        let mut archive: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let candidate = |id: &str, bodies: usize| {
+            json!({"occurrenceId":id,"bodyCount":bodies,"path":["垫片"],
+                "basis":{"kind":"name","name":"垫片"},"rank":4})
+        };
+        archive["matches"]["lines"] = json!([
+            {"row":4,"candidates":[candidate("2",1),candidate("3",1),candidate("4",0)]},
+            {"row":5,"candidates":[candidate("3",1)]}
+        ]);
+        fs::write(path, serde_json::to_vec(&archive)?)?;
+        for (row, occurrence) in [(5, "2"), (4, "3"), (5, "3"), (4, "4")] {
+            draft.bom_row = row;
+            draft.occurrences = vec![occurrence.into()];
+            assert!(
+                store
+                    .propose_material(&id, &cid, &actor, draft.clone())
+                    .is_err()
+            );
+        }
+        draft.bom_row = 4;
+        draft.occurrences = vec!["2".into()];
+        let proposal = store.propose_material(&id, &cid, &actor, draft)?;
+        assert_eq!(store.material_proposals(&id)?, [proposal]);
+        assert!(store.ingest_record(&id)?.allocations.is_empty());
         Ok(())
     }
 

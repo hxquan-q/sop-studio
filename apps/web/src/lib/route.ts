@@ -13,6 +13,12 @@ export function selectedProjectId() {
   return new URLSearchParams(window.location.search).get("project");
 }
 
+/** 地址栏要求从当前项目另起一个无项目的新产品对话。 */
+export function isNewProductRoute() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get("new") === "1" && !params.get("project");
+}
+
 export function parseRoute(hash: string): Route {
   const [path, query] = hash.replace(/^#\/?/, "").split("?");
   let segments: string[];
@@ -67,6 +73,7 @@ export function navigate(route: Route): void {
 export function projectRouteHref(projectId: string, route: Route): string {
   const url = new URL(window.location.href);
   url.searchParams.set("project", projectId);
+  url.searchParams.delete("new");
   url.hash = routeHref(route);
   return `${url.pathname}${url.search}${url.hash}`;
 }

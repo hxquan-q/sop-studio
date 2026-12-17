@@ -31,8 +31,14 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const WHITE_MODEL: &str = "#ECEFF3";
 /// 焦点件调色板：同类零件同色，多类零件自动区分颜色，便于工位按图号辨认。
 const FOCUS_PALETTE: &[&str] = &[
-    "#E8590C", "#D97706", "#16A34A", "#2563EB", "#9333EA", "#DC2626",
+    "#E8590C", "#D97706", "#16A34A", "#2563EB", "#9333EA", "#DC2626", "#0891B2", "#DB2777",
 ];
+/// 子装配内次要实体的浅色等级：与主件同色系但逐件变浅，主件保持饱和强调色。
+const CHILD_TINT_START: f64 = 0.22;
+const CHILD_TINT_END: f64 = 0.72;
+/// accentModel 多焦点装配图按标签前缀分组：1 黄、2 红、3 绿，前缀相同即同色。
+const LABEL_GROUP_COLORS: &[(&str, &str)] =
+    &[("1:", "#EAB308"), ("2:", "#DC2626"), ("3:", "#16A34A")];
 /// 局部视图的默认视角：偏高俯角便于看清腔内安装位。
 const DEFAULT_YAW: f64 = 0.52;
 const DEFAULT_PITCH: f64 = 0.78;
@@ -98,6 +104,7 @@ struct Part {
 struct PlacedDefinition {
     id: u64,
     path: Vec<u64>,
+    bounds: Option<Bounds>,
 }
 
 impl PlacedDefinition {
@@ -110,6 +117,7 @@ impl PlacedDefinition {
                 .iter()
                 .map(Value::as_u64)
                 .collect::<Option<_>>()?,
+            bounds: body.get("bbox").and_then(Bounds::from_json),
         })
     }
 }
@@ -139,6 +147,7 @@ struct Shot {
     explode: Option<Explode>,
     section: Option<SectionPlane>,
     shared_appearance: bool,
+    shared_focus_definitions: bool,
     alternate_side: bool,
     size: [u32; 2],
 }
@@ -450,73 +459,60 @@ impl Renderer {
             changes.hidden.clone_from(&paths.hidden);
             self.visibility(json!({ "visible": false, "paths": paths.hidden }))?;
         }
-        // 白模风格：背景参照件（如腔体/基座）统一涂成工程白模色；
-        // 无参照的白模图或单组件细节，焦点件也用浅灰白；其余焦点件按组件组着色，
-        // 带参照件时焦点件不涂白，否则和腔体混成一片。
-        let white = request.style == Some(RenderStyle::WhiteModel) && context.is_empty();
-        let reference_definitions = definitions_by_id(context, &paths.hidden);
-        // SolidCraft 0.63 的组件名可能与根装配同名。appearance 只接受组件级选择，
-        // 按实体所属的数字 ID（字符串）着色；不同实例共享定义时保留参照色。
-        let neutral_focus: BTreeSet<u64> = focus
-            .iter()
-            .flat_map(|part| part.visible_definitions(&paths.hidden))
-            .filter(|body| different_placement_of(body, &reference_definitions))
-            .map(|body| body.id)
-            .collect();
-        let context_components: Vec<String> =
-            reference_definitions.keys().map(u64::to_string).collect();
-        if !context_components.is_empty() {
-            changes.colored.extend(context_components.iter().cloned());
+        let white_pbr = json!({
+            "metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45
+        });
+        let accent_pbr = json!({
+            "metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45
+        });
+        let is_detail = request.purpose == ViewPurpose::Foolproof
+            || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
+        let AppearancePlan {
+            references,
+            neutral_focus,
+            groups: focus_colors,
+            shared_appearance,
+            shared_focus_definitions,
+        } = plan_appearance(
+            request.style,
+            request.purpose,
+            focus,
+            &request.focus,
+            context,
+            &paths.hidden,
+        );
+        if !references.is_empty() {
+            changes.colored.extend(references.iter().cloned());
             self.session.command(
                 "appearance.assign",
                 json!({
-                    "components": context_components,
+                    "components": references,
                     "color": WHITE_MODEL,
-                    "pbr": { "metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45 }
+                    "pbr": white_pbr.clone(),
                 }),
                 STEP_TIMEOUT,
             )?;
         }
-
-        let mut assigned = neutral_focus.clone();
-        let mut focus_groups: Vec<(&str, Vec<String>)> = Vec::new();
-        for part in focus {
-            let ids: Vec<String> = part
-                .visible_definitions(&paths.hidden)
-                .filter(|body| assigned.insert(body.id))
-                .map(|body| body.id.to_string())
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            // 同类件沿用同一配色，命令只传组件 ID，不用名称定位。
-            let key = display_name(&part.name);
-            if let Some((_, group)) = focus_groups.iter_mut().find(|(name, _)| *name == key) {
-                group.extend(ids);
-            } else {
-                focus_groups.push((key, ids));
-            }
-        }
-        let is_detail = request.purpose == ViewPurpose::Foolproof
-            || (request.purpose == ViewPurpose::LocalAssembly && context.is_empty());
-        let pure_white_detail = is_detail && context.is_empty() && focus_groups.len() == 1;
-        for (idx, (_, components)) in focus_groups.into_iter().enumerate() {
-            changes.colored.extend(components.iter().cloned());
-            let color = if white || pure_white_detail {
-                WHITE_MODEL
-            } else {
-                FOCUS_PALETTE[idx % FOCUS_PALETTE.len()]
-            };
+        if !neutral_focus.is_empty() {
+            changes.colored.extend(neutral_focus.iter().cloned());
             self.session.command(
                 "appearance.assign",
                 json!({
-                    "components": components,
-                    "color": color,
-                    "pbr": if white {
-                        json!({"metallic": 0.04, "roughness": 0.78, "dielectric_ior": 1.45})
-                    } else {
-                        json!({"metallic": 0.06, "roughness": 0.65, "dielectric_ior": 1.45})
-                    }
+                    "components": neutral_focus,
+                    "color": WHITE_MODEL,
+                    "pbr": white_pbr.clone(),
+                }),
+                STEP_TIMEOUT,
+            )?;
+        }
+        for group in focus_colors {
+            changes.colored.extend(group.components.iter().cloned());
+            self.session.command(
+                "appearance.assign",
+                json!({
+                    "components": group.components,
+                    "color": group.color,
+                    "pbr": if group.white_pbr { white_pbr.clone() } else { accent_pbr.clone() }
                 }),
                 STEP_TIMEOUT,
             )?;
@@ -562,12 +558,14 @@ impl Renderer {
             if is_detail {
                 // 细节放大图只按焦点件包围盒取景，直接拉近放大到安装局部/预制件。
                 Some(focused)
-            } else if request.purpose == ViewPurpose::LocalAssembly {
+            } else if request.purpose == ViewPurpose::LocalAssembly
+                && request.style != Some(RenderStyle::AccentModel)
+            {
                 // 参照件（常是整块腔体）只用来交代位置，取景只取焦点件及其装入位置周围一块。
                 let around = seats.map_or(focused, |seat| seat.union(focused));
                 Some(around.neighborhood(whole.union(around), LOCAL_MARGIN))
             } else {
-                // 逐孔位、接线图要连同周围的孔位和端子一起看，按焦点件和参照件整体取景。
+                // 着色对照、逐孔位和接线图需要同时看全焦点件与参照件。
                 Some(whole)
             }
         } else {
@@ -672,7 +670,8 @@ impl Renderer {
                 origin: cut.origin,
                 normal: cut.normal,
             }),
-            shared_appearance: !neutral_focus.is_empty(),
+            shared_appearance,
+            shared_focus_definitions,
             alternate_side: dot(requested_orbit.forward(), orbit.forward()) <= 0.0,
             size,
         })
@@ -972,6 +971,11 @@ impl Renderer {
         let mut verified = Vec::new();
         let mut findings = Vec::new();
         if shot.shared_appearance {
+            let message = if request.style == Some(RenderStyle::AccentModel) {
+                "焦点与参照复用同一组件，共享定义的部分以白模展示，无法单独着色。请按实例标注核对，或分图出图。"
+            } else {
+                "焦点与参照复用同一组件，图片以白模展示。请按实例标注核对，或仅指定焦点件重新出图。"
+            };
             findings.push(Finding {
                 id: format!("render:{}:shared-appearance", request.view_id),
                 severity: Severity::Review,
@@ -979,11 +983,18 @@ impl Renderer {
                 target: FieldRef::Panel {
                     id: request.view_id.clone(),
                 },
-                message: "焦点与参照复用同一组件，图片以白模展示。请按实例标注核对，或仅指定焦点件重新出图。".to_owned(),
+                message: message.to_owned(),
                 expected: None,
                 actual: None,
                 sources: Vec::new(),
             });
+        }
+        if shot.shared_focus_definitions {
+            findings.push(panel_finding(
+                &request.view_id,
+                "shared-focus-definition",
+                "多个焦点复用同一组件定义，SolidCraft 按组件定义着色，无法分别配色；重复组件已合并同色或保留白模，请核对标注或分图出图。",
+            ));
         }
         if shot.alternate_side {
             findings.push(Finding {
@@ -1004,7 +1015,7 @@ impl Renderer {
         } else {
             "视线拾取命中可见表面"
         };
-        let labels = callout_labels(&shot.focus, &request.focus);
+        let labels = callout_labels(&shot.focus, &request.focus, request.style);
         let mut instances = Vec::with_capacity(shot.focus.len());
         for (index, ((part, text), target)) in shot
             .focus
@@ -1173,6 +1184,377 @@ fn different_placement_of(
         .is_some_and(|paths| paths.len() > 1 || !paths.contains(focus.path.as_slice()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColorGroup {
+    components: Vec<String>,
+    color: String,
+    white_pbr: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AppearancePlan {
+    /// 参照件用的组件定义，统一涂工程白模色。
+    references: Vec<String>,
+    /// 无法安全着色、需要显式保持白模的焦点定义。
+    neutral_focus: Vec<String>,
+    /// 按顺序执行的焦点着色命令分组。
+    groups: Vec<ColorGroup>,
+    /// 焦点与参照共享组件定义。
+    shared_appearance: bool,
+    /// 多个焦点组共享组件定义，无法分别配色。
+    shared_focus_definitions: bool,
+}
+
+/// 生成外观着色命令。SolidCraft 0.63 只接受组件定义级的颜色选择，所以先按定义归并，
+/// 有冲突的定义保守保留白模并在出图结果里告警。
+fn plan_appearance(
+    style: Option<RenderStyle>,
+    purpose: ViewPurpose,
+    focus: &[Part],
+    targets: &[crate::FocusTarget],
+    context: &[Part],
+    hidden: &[Vec<u64>],
+) -> AppearancePlan {
+    let reference_definitions = definitions_by_id(context, hidden);
+    let references: Vec<String> = reference_definitions.keys().map(u64::to_string).collect();
+    let neutral_focus: BTreeSet<u64> = focus
+        .iter()
+        .flat_map(|part| part.visible_definitions(hidden))
+        .filter(|body| different_placement_of(body, &reference_definitions))
+        .map(|body| body.id)
+        .collect();
+    let shared_appearance = !neutral_focus.is_empty();
+    if style == Some(RenderStyle::AccentModel) {
+        plan_accent(
+            focus,
+            targets,
+            hidden,
+            references,
+            &neutral_focus,
+            shared_appearance,
+        )
+    } else {
+        plan_classic(
+            style,
+            purpose,
+            context.is_empty(),
+            focus,
+            hidden,
+            references,
+            neutral_focus,
+            shared_appearance,
+        )
+    }
+}
+
+/// 既有默认配色与 WhiteModel 的行为保持不变。
+#[allow(clippy::too_many_arguments)]
+fn plan_classic(
+    style: Option<RenderStyle>,
+    purpose: ViewPurpose,
+    context_empty: bool,
+    focus: &[Part],
+    hidden: &[Vec<u64>],
+    references: Vec<String>,
+    neutral_focus: BTreeSet<u64>,
+    shared_appearance: bool,
+) -> AppearancePlan {
+    let white = style == Some(RenderStyle::WhiteModel) && context_empty;
+    let mut assigned = neutral_focus;
+    let mut focus_groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for part in focus {
+        let ids: Vec<String> = part
+            .visible_definitions(hidden)
+            .filter(|body| assigned.insert(body.id))
+            .map(|body| body.id.to_string())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        // 同类件沿用同一配色，命令只传组件 ID，不用名称定位。
+        let key = display_name(&part.name);
+        if let Some((_, group)) = focus_groups.iter_mut().find(|(name, _)| *name == key) {
+            group.extend(ids);
+        } else {
+            focus_groups.push((key, ids));
+        }
+    }
+    let is_detail = purpose == ViewPurpose::Foolproof
+        || (purpose == ViewPurpose::LocalAssembly && context_empty);
+    let pure_white_detail = is_detail && context_empty && focus_groups.len() == 1;
+    let groups = focus_groups
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, components))| ColorGroup {
+            components,
+            color: if white || pure_white_detail {
+                WHITE_MODEL.to_owned()
+            } else {
+                FOCUS_PALETTE[idx % FOCUS_PALETTE.len()].to_owned()
+            },
+            white_pbr: white,
+        })
+        .collect();
+    AppearancePlan {
+        references,
+        neutral_focus: Vec::new(),
+        groups,
+        shared_appearance,
+        shared_focus_definitions: false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entity {
+    id: u64,
+    direct: bool,
+    bounds: Option<Bounds>,
+}
+
+#[derive(Debug, Clone)]
+struct FocusGroup {
+    entities: Vec<Entity>,
+    /// 显式标签前缀指定的固定颜色；普通标签与无标签按既有调色板着色。
+    fixed_color: Option<&'static str>,
+}
+
+/// 只从显式标签的前缀取色，完整标签不参与实例身份或归并。
+fn label_group_color(target: Option<&crate::FocusTarget>) -> Option<&'static str> {
+    let label = target?.label.as_deref()?;
+    LABEL_GROUP_COLORS
+        .iter()
+        .find_map(|(prefix, color)| label.starts_with(prefix).then_some(*color))
+}
+
+/// 先在整组中固定配色，再从中取局部子集，避免第二张图从首色重新排起。
+pub fn group_assembly_targets(targets: &mut [crate::FocusTarget]) {
+    let free: Vec<_> = LABEL_GROUP_COLORS
+        .iter()
+        .filter(|(_, color)| {
+            !targets
+                .iter()
+                .any(|t| label_group_color(Some(t)) == Some(color))
+        })
+        .map(|(prefix, _)| *prefix)
+        .collect();
+    let mut palette = free
+        .iter()
+        .copied()
+        .chain(LABEL_GROUP_COLORS.iter().map(|(p, _)| *p).cycle());
+    let mut groups = BTreeMap::new();
+    for target in targets {
+        if label_group_color(Some(target)).is_some() {
+            continue;
+        }
+        let label = target
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target.occurrence);
+        let prefix = groups
+            .entry(label.to_owned())
+            .or_insert_with(|| palette.next().unwrap_or_default());
+        target.label = Some(format!("{prefix}{label}"));
+    }
+}
+
+fn entity_weight(entity: &Entity) -> f64 {
+    entity.bounds.map_or(0.0, |bounds| {
+        let size = std::array::from_fn::<f64, 3, _>(|i| (bounds.max[i] - bounds.min[i]).max(0.0));
+        let volume = size[0] * size[1] * size[2];
+        if volume > 0.0 && volume.is_finite() {
+            volume
+        } else {
+            let diagonal = bounds.diag();
+            if diagonal.is_finite() { diagonal } else { 0.0 }
+        }
+    })
+}
+
+fn main_entity(entities: &[Entity]) -> usize {
+    let mut best = 0;
+    for (index, entity) in entities.iter().enumerate().skip(1) {
+        let current = &entities[best];
+        let better = match (entity.direct, current.direct) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => entity_weight(entity) > entity_weight(current),
+        };
+        if better {
+            best = index;
+        }
+    }
+    best
+}
+
+fn tint_amount(rank: usize, total: usize) -> f64 {
+    if total <= 1 {
+        (CHILD_TINT_START + CHILD_TINT_END) / 2.0
+    } else {
+        CHILD_TINT_START + (CHILD_TINT_END - CHILD_TINT_START) * rank as f64 / (total - 1) as f64
+    }
+}
+
+/// 把颜色按比例混向白色，保持与主件同色系，又让主件保持最深的强调色。
+fn blend_with_white(color: &str, amount: f64) -> String {
+    let hex = color.strip_prefix('#').unwrap_or(color);
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |start: usize| -> u8 {
+        let raw = hex
+            .get(start..start + 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .unwrap_or(128);
+        (f64::from(raw) + (255.0 - f64::from(raw)) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    format!("#{:02X}{:02X}{:02X}", channel(0), channel(2), channel(4))
+}
+
+fn plan_accent(
+    focus: &[Part],
+    targets: &[crate::FocusTarget],
+    hidden: &[Vec<u64>],
+    references: Vec<String>,
+    neutral_focus: &BTreeSet<u64>,
+    shared_appearance: bool,
+) -> AppearancePlan {
+    let mut raw_groups: Vec<FocusGroup> = Vec::new();
+    for (index, part) in focus.iter().enumerate() {
+        let fixed_color = label_group_color(targets.get(index));
+        let mut entities: Vec<Entity> = Vec::new();
+        for body in part.visible_definitions(hidden) {
+            if neutral_focus.contains(&body.id) {
+                continue;
+            }
+            let direct = body.path == part.path;
+            if let Some(existing) = entities.iter_mut().find(|entity| entity.id == body.id) {
+                existing.direct |= direct;
+                if entity_weight(&Entity {
+                    id: existing.id,
+                    direct: existing.direct,
+                    bounds: body.bounds,
+                }) > entity_weight(existing)
+                {
+                    existing.bounds = body.bounds;
+                }
+            } else {
+                entities.push(Entity {
+                    id: body.id,
+                    direct,
+                    bounds: body.bounds,
+                });
+            }
+        }
+        if !entities.is_empty() {
+            raw_groups.push(FocusGroup {
+                entities,
+                fixed_color,
+            });
+        }
+    }
+
+    // 多实例预制件共享同一组定义：定义级着色本来就只能同色，合并成一个色系并告警。
+    let mut groups: Vec<FocusGroup> = Vec::new();
+    let mut shared_focus_definitions = false;
+    for group in raw_groups {
+        let ids: BTreeSet<u64> = group.entities.iter().map(|entity| entity.id).collect();
+        let same = groups.iter().find(|existing| {
+            existing.entities.len() == ids.len()
+                && existing
+                    .entities
+                    .iter()
+                    .all(|entity| ids.contains(&entity.id))
+        });
+        if let Some(existing) = same {
+            shared_focus_definitions = true;
+            if existing.fixed_color == group.fixed_color {
+                continue;
+            }
+            // 同一组定义要求不同颜色时，交给下面的共享冲突处理留白。
+        }
+        groups.push(group);
+    }
+
+    // 不同焦点组部分共享定义时无法分别配色，共享定义显式留作白模，其余照常着色。
+    let mut occurrences = BTreeMap::<u64, usize>::new();
+    for group in &groups {
+        for entity in &group.entities {
+            *occurrences.entry(entity.id).or_default() += 1;
+        }
+    }
+    let overlaps: BTreeSet<u64> = occurrences
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(id, _)| *id)
+        .collect();
+    if !overlaps.is_empty() {
+        shared_focus_definitions = true;
+    }
+    for group in &mut groups {
+        group
+            .entities
+            .retain(|entity| !overlaps.contains(&entity.id));
+    }
+    groups.retain(|group| !group.entities.is_empty());
+
+    let mut colors = Vec::new();
+    let mut palette_index = 0usize;
+    for group in &groups {
+        if let Some(color) = group.fixed_color {
+            colors.push(ColorGroup {
+                components: group
+                    .entities
+                    .iter()
+                    .map(|entity| entity.id.to_string())
+                    .collect(),
+                color: color.to_owned(),
+                white_pbr: false,
+            });
+            continue;
+        }
+        let main = main_entity(&group.entities);
+        // 局部对照优先用橙、蓝，避免橙与赭在阴影下难以辨认。
+        let shifted = match palette_index % FOCUS_PALETTE.len() {
+            1 => 3,
+            3 => 1,
+            other => other,
+        };
+        palette_index += 1;
+        let base = FOCUS_PALETTE[shifted];
+        let children: Vec<&Entity> = group
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != main)
+            .map(|(_, entity)| entity)
+            .collect();
+        let mut buckets: Vec<(String, Vec<String>)> =
+            vec![(base.to_owned(), vec![group.entities[main].id.to_string()])];
+        for (rank, child) in children.iter().enumerate() {
+            let color = blend_with_white(base, tint_amount(rank, children.len()));
+            if let Some((_, components)) = buckets.iter_mut().find(|(value, _)| *value == color) {
+                components.push(child.id.to_string());
+            } else {
+                buckets.push((color, vec![child.id.to_string()]));
+            }
+        }
+        colors.extend(buckets.into_iter().map(|(color, components)| ColorGroup {
+            components,
+            color,
+            white_pbr: false,
+        }));
+    }
+
+    AppearancePlan {
+        references,
+        neutral_focus: overlaps.iter().map(u64::to_string).collect(),
+        groups: colors,
+        shared_appearance,
+        shared_focus_definitions,
+    }
+}
+
 impl ViewRequest {
     /// 不打开模型先检查出图要求，便于在排队前拒绝。
     pub fn check(&self) -> Result<(), RenderError> {
@@ -1229,7 +1611,7 @@ fn validate(request: &ViewRequest) -> Result<Paths, RenderError> {
         && (request.style.is_some() || request.direction.is_some())
     {
         return Err(RenderError::Invalid(
-            "工程白模和固定机位仅适用于局部图".to_owned(),
+            "白模、强调色样式和固定机位仅适用于局部图".to_owned(),
         ));
     }
     if request.purpose != ViewPurpose::Overview && request.focus.is_empty() {
@@ -1342,7 +1724,11 @@ fn image_size(rect: Rect) -> [u32; 2] {
     [side(width), side(height)]
 }
 
-fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String> {
+fn callout_labels(
+    parts: &[Part],
+    targets: &[crate::FocusTarget],
+    style: Option<RenderStyle>,
+) -> Vec<String> {
     let selected: Vec<_> = parts
         .iter()
         .zip(targets)
@@ -1350,8 +1736,22 @@ fn callout_labels(parts: &[Part], targets: &[crate::FocusTarget]) -> Vec<String>
             let label = target
                 .label
                 .as_deref()
-                .unwrap_or_else(|| display_name(&part.name));
-            (part, target.label.is_some(), label)
+                .map(|text| {
+                    if style == Some(RenderStyle::AccentModel) {
+                        LABEL_GROUP_COLORS
+                            .iter()
+                            .find_map(|(prefix, _)| text.strip_prefix(prefix))
+                            .unwrap_or(text)
+                    } else {
+                        text
+                    }
+                })
+                .filter(|text| !text.trim().is_empty());
+            (
+                part,
+                label.is_some(),
+                label.unwrap_or_else(|| display_name(&part.name)),
+            )
         })
         .collect();
     let mut counts = BTreeMap::new();
@@ -1848,14 +2248,17 @@ mod tests {
         let a = PlacedDefinition {
             id: 3,
             path: vec![2, 4],
+            bounds: None,
         };
         let b = PlacedDefinition {
             id: 3,
             path: vec![2, 5],
+            bounds: None,
         };
         let c = PlacedDefinition {
             id: 6,
             path: vec![2, 6],
+            bounds: None,
         };
         let reference = [Part {
             path: vec![2],
@@ -1926,6 +2329,7 @@ mod tests {
         pub struct World {
             pub calls: Vec<String>,
             pub colors: Vec<Value>,
+            pub cleared_colors: Vec<Value>,
             pub offsets: HashMap<Vec<u64>, Vec3>,
             pub moves: Vec<Vec3>,
             pub locked: bool,
@@ -1983,6 +2387,8 @@ mod tests {
             pub png: Vec<u8>,
             /// 按射线给出由近到远的命中。
             pub pick: fn(&Value) -> Value,
+            /// 所有实体都归到同一个组件定义，模拟共享定义的多个实例。
+            pub shared_component: Option<u64>,
         }
 
         impl Fake {
@@ -1994,6 +2400,7 @@ mod tests {
                     quirks: Quirks::default(),
                     png,
                     pick,
+                    shared_component: None,
                 }
             }
 
@@ -2086,10 +2493,15 @@ mod tests {
                             [1, id] if *id >= SPREAD_FROM => format!("件:{id}"),
                             _ => "件:1".to_owned(),
                         };
-                        json!({ "name": name, "bodies": [{ "component": params["occurrence"], "path": path, "bbox": { "min": bounds.min, "max": bounds.max } }] })
+                        let component = self
+                            .shared_component
+                            .unwrap_or_else(|| params["occurrence"].as_u64().unwrap_or_default());
+                        json!({ "name": name, "bodies": [{ "component": component, "path": path, "bbox": { "min": bounds.min, "max": bounds.max } }] })
                     }
                     "appearance.assign" => {
-                        if !params["color"].is_null() {
+                        if params["color"].is_null() {
+                            world.cleared_colors.push(params);
+                        } else {
                             world.colors.push(params);
                         }
                         json!({})
@@ -3051,6 +3463,7 @@ mod tests {
             explode: None,
             section: None,
             shared_appearance: false,
+            shared_focus_definitions: false,
             alternate_side: false,
             size: [128, 96],
         };
@@ -3091,13 +3504,566 @@ mod tests {
         ];
         let mut targets: Vec<_> = parts.iter().map(|part| focus_target(&part.path)).collect();
         assert_eq!(
-            callout_labels(&parts, &targets),
+            callout_labels(&parts, &targets, None),
             ["[2/4/6] 支架", "[2/7/6] 支架", "垫圈"]
         );
         targets[0].label = Some("支架".into());
         assert_eq!(
-            callout_labels(&parts, &targets),
+            callout_labels(&parts, &targets, None),
             ["支架", "[2/7/6] 支架", "垫圈"]
         );
+    }
+
+    #[test]
+    fn accent_model_colors_a_single_focus_restores_and_persists_style() -> TestResult {
+        for purpose in [ViewPurpose::LocalAssembly, ViewPurpose::Foolproof] {
+            let dir = tempfile::tempdir()?;
+            let world = World::locked();
+            let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+            let mut order = request(None, None);
+            order.style = Some(RenderStyle::AccentModel);
+            order.purpose = purpose;
+            order.context.clear();
+            let view = renderer.render(&order)?;
+            {
+                let state = see(&world);
+                assert_eq!(state.colors.len(), 1, "{purpose:?}：{:?}", state.colors);
+                assert_eq!(state.colors[0]["components"], json!(["2"]));
+                assert_eq!(state.colors[0]["color"], FOCUS_PALETTE[0]);
+                assert_ne!(state.colors[0]["color"], WHITE_MODEL);
+                assert_eq!(
+                    state.cleared_colors.len(),
+                    1,
+                    "{purpose:?}：出图后应清除着色"
+                );
+                assert_eq!(state.cleared_colors[0]["components"], json!(["2"]));
+                assert!(state.restored());
+            }
+            assert!(!renderer.is_broken());
+            let ViewSource::Cad { recipe } = &view.view.source else {
+                return Err("应带 CAD 配方".into());
+            };
+            assert_eq!(recipe.style, Some(RenderStyle::AccentModel));
+            let value = serde_json::to_value(recipe.as_ref())?;
+            assert_eq!(value["style"], "accentModel");
+            let round_trip: CadRecipe = serde_json::from_value(value)?;
+            assert_eq!(round_trip.style, Some(RenderStyle::AccentModel));
+        }
+        assert_eq!(
+            serde_json::to_value(RenderStyle::AccentModel)?,
+            json!("accentModel")
+        );
+        assert_eq!(
+            serde_json::from_value::<RenderStyle>(json!("accentModel"))?,
+            RenderStyle::AccentModel
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accent_model_keeps_references_white_and_rejects_overview() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+        let mut order = request(None, None);
+        order.style = Some(RenderStyle::AccentModel);
+        let _ = renderer.render(&order)?;
+        {
+            let state = see(&world);
+            let reference = state
+                .colors
+                .iter()
+                .find(|value| value["components"] == json!(["3"]))
+                .ok_or("参照件应着白模色")?;
+            assert_eq!(reference["color"], WHITE_MODEL);
+            let focus = state
+                .colors
+                .iter()
+                .find(|value| value["components"] == json!(["2"]))
+                .ok_or("焦点件应着强调色")?;
+            assert_ne!(focus["color"], WHITE_MODEL);
+            assert!(state.cleared_colors.iter().any(|value| {
+                value["components"]
+                    .as_array()
+                    .is_some_and(|items| items.len() == 2)
+            }));
+        }
+        let mut overview = request(None, None);
+        overview.style = Some(RenderStyle::AccentModel);
+        overview.purpose = ViewPurpose::Overview;
+        overview.focus.clear();
+        overview.context.clear();
+        assert!(matches!(
+            overview.check(),
+            Err(RenderError::Invalid(message)) if message.contains("仅适用于局部图")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn accent_model_groups_explicit_selection_items_instead_of_display_names() -> TestResult {
+        let make = || {
+            let mut order = request(None, None);
+            order.context.clear();
+            order.focus = ["1/2", "1/3"]
+                .into_iter()
+                .map(|occurrence| crate::FocusTarget {
+                    occurrence: occurrence.into(),
+                    label: None,
+                })
+                .collect();
+            order
+        };
+        let dir = tempfile::tempdir()?;
+
+        let world = World::locked();
+        let mut classic = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+        let _ = classic.render(&make())?;
+        {
+            let state = see(&world);
+            assert_eq!(state.colors.len(), 1, "既有同名分组和白模细节保持不变");
+            assert_eq!(state.colors[0]["color"], WHITE_MODEL);
+            assert_eq!(state.colors[0]["components"], json!(["2", "3"]));
+        }
+
+        let mut accent = make();
+        accent.style = Some(RenderStyle::AccentModel);
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+        let _ = renderer.render(&accent)?;
+        let state = see(&world);
+        assert_eq!(state.colors.len(), 2, "{:?}", state.colors);
+        assert_eq!(state.colors[0]["components"], json!(["2"]));
+        assert_eq!(state.colors[1]["components"], json!(["3"]));
+        assert_ne!(state.colors[0]["color"], state.colors[1]["color"]);
+        assert_eq!(state.colors[0]["color"], FOCUS_PALETTE[0]);
+        assert_eq!(state.colors[1]["color"], "#2563EB");
+        Ok(())
+    }
+
+    #[test]
+    fn accent_model_warns_when_focus_and_reference_share_a_definition() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, focus_first);
+        fake.shared_component = Some(9);
+        let mut renderer = fake.renderer(dir.path());
+        let mut order = request(None, None);
+        order.style = Some(RenderStyle::AccentModel);
+        let view = renderer.render(&order)?;
+        {
+            let state = see(&world);
+            assert!(
+                state
+                    .colors
+                    .iter()
+                    .all(|value| value["color"] == WHITE_MODEL),
+                "共享定义不能把参照误染成焦点色：{:?}",
+                state.colors
+            );
+            assert!(
+                state
+                    .colors
+                    .iter()
+                    .any(|value| value["components"] == json!(["9"]))
+            );
+            assert!(
+                state
+                    .cleared_colors
+                    .iter()
+                    .any(|value| value["components"] == json!(["9"]))
+            );
+        }
+        let shared = view
+            .findings
+            .iter()
+            .find(|finding| finding.id.ends_with(":shared-appearance"))
+            .ok_or("应报告共享定义")?;
+        assert!(shared.message.contains("白模"), "{}", shared.message);
+        Ok(())
+    }
+
+    #[test]
+    fn accent_model_keeps_selected_prefab_instances_colored_and_warns() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut fake = Fake::new(&world, png(true)?, focus_first);
+        fake.shared_component = Some(9);
+        let mut renderer = fake.renderer(dir.path());
+        let mut order = request(None, None);
+        order.style = Some(RenderStyle::AccentModel);
+        order.context.clear();
+        order.focus = ["1/2", "1/3"]
+            .into_iter()
+            .map(|occurrence| crate::FocusTarget {
+                occurrence: occurrence.into(),
+                label: None,
+            })
+            .collect();
+        let view = renderer.render(&order)?;
+        let state = see(&world);
+        assert_eq!(state.colors.len(), 1, "{:?}", state.colors);
+        assert_eq!(state.colors[0]["components"], json!(["9"]));
+        assert_ne!(state.colors[0]["color"], WHITE_MODEL);
+        assert!(
+            view.findings
+                .iter()
+                .any(|finding| finding.id.ends_with(":shared-focus-definition"))
+        );
+        Ok(())
+    }
+
+    fn style_definition(id: u64, path: &[u64], size: [f64; 3]) -> PlacedDefinition {
+        PlacedDefinition {
+            id,
+            path: path.to_vec(),
+            bounds: Some(Bounds {
+                min: [0.0; 3],
+                max: size,
+            }),
+        }
+    }
+
+    fn style_part(path: &[u64], name: &str, definitions: Vec<PlacedDefinition>) -> Part {
+        Part {
+            path: path.to_vec(),
+            name: name.to_owned(),
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [10.0; 3],
+            },
+            definitions,
+        }
+    }
+
+    fn color_map(plan: &AppearancePlan) -> BTreeMap<u64, String> {
+        plan.groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .components
+                    .iter()
+                    .map(|id| (id.parse::<u64>().unwrap_or_default(), group.color.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accent_plan_distinguishes_subassembly_entities_and_highlights_main() {
+        let subassembly = style_part(
+            &[2],
+            "组件:1",
+            vec![
+                style_definition(12, &[2, 2], [2.0, 2.0, 2.0]),
+                style_definition(11, &[2, 1], [10.0, 10.0, 4.0]),
+                style_definition(13, &[2, 3], [3.0, 3.0, 3.0]),
+            ],
+        );
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[subassembly],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!plan.shared_appearance && !plan.shared_focus_definitions);
+        assert!(plan.references.is_empty() && plan.neutral_focus.is_empty());
+        let colors = color_map(&plan);
+        assert_eq!(colors.len(), 3, "{colors:?}");
+        assert_eq!(colors.get(&11).map(String::as_str), Some(FOCUS_PALETTE[0]));
+        assert_ne!(colors.get(&12), colors.get(&13));
+        for id in [11, 12, 13] {
+            assert_ne!(colors.get(&id).map(String::as_str), Some(WHITE_MODEL));
+        }
+
+        // 直属实体优先于更大子件作为主要件。
+        let direct = style_part(
+            &[2],
+            "组件:1",
+            vec![
+                style_definition(21, &[2, 1], [100.0, 100.0, 100.0]),
+                style_definition(20, &[2], [2.0, 2.0, 2.0]),
+            ],
+        );
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[direct],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            color_map(&plan).get(&20).map(String::as_str),
+            Some(FOCUS_PALETTE[0])
+        );
+    }
+
+    #[test]
+    fn accent_plan_colors_assembly_plus_part_and_two_assemblies() {
+        let assembly = |path: Vec<u64>, main: u64, child: u64| {
+            style_part(
+                &path,
+                "组件:1",
+                vec![
+                    style_definition(main, &path, [8.0, 8.0, 4.0]),
+                    style_definition(child, &[path[0], 9], [3.0, 3.0, 3.0]),
+                ],
+            )
+        };
+        let part = style_part(&[4], "零件:1", vec![style_definition(30, &[4], [5.0; 3])]);
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[assembly(vec![2], 10, 11), part],
+            &[],
+            &[],
+            &[],
+        );
+        let colors = color_map(&plan);
+        assert_eq!(colors.len(), 3, "{colors:?}");
+        assert_eq!(colors.get(&10).map(String::as_str), Some(FOCUS_PALETTE[0]));
+        assert_eq!(colors.get(&30).map(String::as_str), Some("#2563EB"));
+        assert_ne!(colors.get(&11), colors.get(&10));
+        assert_ne!(colors.get(&30), colors.get(&10));
+
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[assembly(vec![2], 10, 11), assembly(vec![3], 20, 21)],
+            &[],
+            &[],
+            &[],
+        );
+        let colors = color_map(&plan);
+        assert_eq!(colors.get(&10).map(String::as_str), Some(FOCUS_PALETTE[0]));
+        assert_eq!(colors.get(&20).map(String::as_str), Some("#2563EB"));
+        assert_ne!(colors.get(&11), colors.get(&10));
+        assert_ne!(colors.get(&21), colors.get(&20));
+        assert!(!plan.shared_focus_definitions);
+    }
+
+    #[test]
+    fn accent_plan_leaves_partially_shared_definitions_white_and_warns() {
+        let first = style_part(
+            &[2],
+            "组件:1",
+            vec![
+                style_definition(10, &[2], [5.0; 3]),
+                style_definition(12, &[2, 1], [1.0; 3]),
+            ],
+        );
+        let second = style_part(
+            &[3],
+            "组件:2",
+            vec![
+                style_definition(20, &[3], [5.0; 3]),
+                style_definition(12, &[3, 1], [1.0; 3]),
+            ],
+        );
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[first, second],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(plan.shared_focus_definitions);
+        assert_eq!(plan.neutral_focus, ["12"]);
+        let colors = color_map(&plan);
+        assert!(!colors.contains_key(&12), "{colors:?}");
+        assert_eq!(colors.get(&10).map(String::as_str), Some(FOCUS_PALETTE[0]));
+        assert_eq!(colors.get(&20).map(String::as_str), Some("#2563EB"));
+    }
+
+    fn style_target(occurrence: &str, label: Option<&str>) -> crate::FocusTarget {
+        crate::FocusTarget {
+            occurrence: occurrence.to_owned(),
+            label: label.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn accent_plan_groups_explicit_label_prefixes_across_different_definitions() {
+        let first = style_part(
+            &[2],
+            "组件:1",
+            vec![
+                style_definition(10, &[2], [5.0; 3]),
+                style_definition(11, &[2, 1], [1.0; 3]),
+            ],
+        );
+        let second = style_part(&[3], "组件:2", vec![style_definition(20, &[3], [5.0; 3])]);
+        let third = style_part(&[4], "零件:1", vec![style_definition(30, &[4], [5.0; 3])]);
+        let fourth = style_part(&[5], "零件:2", vec![style_definition(40, &[5], [5.0; 3])]);
+        let targets = [
+            style_target("2", Some("1:引伸柱甲")),
+            style_target("3", Some("1:引伸柱乙")),
+            style_target("4", Some("2:抽头片")),
+            style_target("5", Some("3:预制件")),
+        ];
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[first, second, third, fourth],
+            &targets,
+            &[],
+            &[],
+        );
+        assert!(!plan.shared_appearance && !plan.shared_focus_definitions);
+        let colors = color_map(&plan);
+        assert_eq!(colors.len(), 5, "{colors:?}");
+        for id in [10, 11, 20] {
+            assert_eq!(colors.get(&id).map(String::as_str), Some("#EAB308"));
+        }
+        assert_eq!(colors.get(&30).map(String::as_str), Some("#DC2626"));
+        assert_eq!(colors.get(&40).map(String::as_str), Some("#16A34A"));
+    }
+
+    #[test]
+    fn accent_plan_keeps_prefix_color_for_selected_subsets_in_main_and_detail_views() {
+        for purpose in [ViewPurpose::LocalAssembly, ViewPurpose::Foolproof] {
+            let part = style_part(&[3], "组件:1", vec![style_definition(20, &[3], [5.0; 3])]);
+            let targets = [style_target("3", Some("2:抽头片"))];
+            let plan = plan_appearance(
+                Some(RenderStyle::AccentModel),
+                purpose,
+                &[part],
+                &targets,
+                &[],
+                &[],
+            );
+            let colors = color_map(&plan);
+            assert_eq!(colors.get(&20).map(String::as_str), Some("#DC2626"));
+            assert_ne!(colors.get(&20).map(String::as_str), Some(FOCUS_PALETTE[0]));
+        }
+    }
+
+    #[test]
+    fn accent_plan_keeps_ordinary_and_missing_labels_on_the_existing_palette() {
+        let parts = || {
+            [
+                style_part(&[2], "组件:1", vec![style_definition(10, &[2], [5.0; 3])]),
+                style_part(&[3], "组件:2", vec![style_definition(20, &[3], [5.0; 3])]),
+            ]
+        };
+        for targets in [
+            [style_target("2", Some("支架:1")), style_target("3", None)],
+            [
+                style_target("2", Some("4:其他")),
+                style_target("3", Some("01:引伸柱")),
+            ],
+            [
+                style_target("2", Some("说明 1:引伸柱")),
+                style_target("3", Some("1：全角")),
+            ],
+        ] {
+            let parts = parts();
+            let plan = plan_appearance(
+                Some(RenderStyle::AccentModel),
+                ViewPurpose::LocalAssembly,
+                &parts,
+                &targets,
+                &[],
+                &[],
+            );
+            let colors = color_map(&plan);
+            assert_eq!(colors.get(&10).map(String::as_str), Some(FOCUS_PALETTE[0]));
+            assert_eq!(colors.get(&20).map(String::as_str), Some("#2563EB"));
+        }
+    }
+
+    #[test]
+    fn accent_plan_degrades_shared_definitions_and_references_with_labeled_focus() {
+        let focus = style_part(&[2], "组件:1", vec![style_definition(10, &[2], [5.0; 3])]);
+        let reference = style_part(&[3], "参照", vec![style_definition(10, &[3], [5.0; 3])]);
+        let targets = [style_target("2", Some("1:引伸柱"))];
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[focus],
+            &targets,
+            &[reference],
+            &[],
+        );
+        assert!(plan.shared_appearance);
+        assert_eq!(plan.references, ["10"]);
+        assert!(plan.neutral_focus.is_empty(), "参照组已将此定义留白");
+        assert!(plan.groups.is_empty(), "{:?}", plan.groups);
+
+        let yellow = style_part(&[2], "组件:1", vec![style_definition(10, &[2], [5.0; 3])]);
+        let red = style_part(&[3], "组件:2", vec![style_definition(10, &[3], [5.0; 3])]);
+        let targets = [
+            style_target("2", Some("1:引伸柱")),
+            style_target("3", Some("2:抽头片")),
+        ];
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[yellow, red],
+            &targets,
+            &[],
+            &[],
+        );
+        assert!(plan.shared_focus_definitions);
+        assert_eq!(plan.neutral_focus, ["10"]);
+        assert!(plan.groups.is_empty(), "{:?}", plan.groups);
+
+        let one = style_part(&[2], "组件:1", vec![style_definition(10, &[2], [5.0; 3])]);
+        let two = style_part(&[3], "组件:1", vec![style_definition(10, &[3], [5.0; 3])]);
+        let targets = [
+            style_target("2", Some("1:引伸柱甲")),
+            style_target("3", Some("1:引伸柱乙")),
+        ];
+        let plan = plan_appearance(
+            Some(RenderStyle::AccentModel),
+            ViewPurpose::LocalAssembly,
+            &[one, two],
+            &targets,
+            &[],
+            &[],
+        );
+        assert!(plan.shared_focus_definitions);
+        assert!(plan.neutral_focus.is_empty());
+        assert_eq!(
+            color_map(&plan).get(&10).map(String::as_str),
+            Some("#EAB308")
+        );
+    }
+
+    #[test]
+    fn accent_model_applies_label_prefix_colors_and_restores() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let world = World::locked();
+        let mut renderer = Fake::new(&world, png(true)?, focus_first).renderer(dir.path());
+        let mut order = request(None, None);
+        order.style = Some(RenderStyle::AccentModel);
+        order.context.clear();
+        order.focus = vec![
+            style_target("1/2", Some("1:引伸柱")),
+            style_target("1/3", Some("2:抽头片")),
+        ];
+        let _ = renderer.render(&order)?;
+        let state = see(&world);
+        let color = |component: &str| {
+            state
+                .colors
+                .iter()
+                .find(|value| value["components"] == json!([component]))
+                .and_then(|value| value["color"].as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(color("2").as_deref(), Some("#EAB308"));
+        assert_eq!(color("3").as_deref(), Some("#DC2626"));
+        assert_eq!(
+            state.cleared_colors,
+            [json!({"components":["2","3"],"color":null})]
+        );
+        assert!(state.restored());
+        drop(state);
+        assert!(!renderer.is_broken());
+        Ok(())
     }
 }

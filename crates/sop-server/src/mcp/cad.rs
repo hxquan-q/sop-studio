@@ -112,6 +112,14 @@ enum Request {
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
     Preview(Box<cad_preview::Prepared>),
+    Gallery(Vec<cad_preview::Subject>),
+}
+
+#[derive(Default)]
+struct Inspection {
+    meta: Value,
+    preview: Option<Vec<u8>>,
+    artifacts: Vec<(StudioArtifact, Vec<u8>)>,
 }
 
 impl Request {
@@ -132,6 +140,8 @@ impl Request {
             }
             "cad_pick" => Pick::parse(args).map(Self::Pick),
             "cad_preview" => cad_preview::request(args).map(Box::new).map(Self::Preview),
+            "cad_gallery" => cad_preview::subjects(args).map(Self::Gallery),
+            "cad_assembly_views" => cad_preview::assembly_subjects(args).map(Self::Gallery),
             "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
             "cad_holes" | "cad_clearance" => cad_inspect::parse(name, args).map(Self::Inspect),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
@@ -142,7 +152,9 @@ impl Request {
         self,
         renderer: &mut Renderer,
         unmatched: Option<&std::collections::HashSet<String>>,
-    ) -> Result<(Value, Option<Vec<u8>>), RenderError> {
+        pid: &str,
+        sha: &str,
+    ) -> Result<Inspection, RenderError> {
         let result = match self {
             Self::Tree(tree) => cad_tree::run(renderer, tree, unmatched)?,
             Self::Placements(args) => cad_placements::run(renderer, args)?,
@@ -157,10 +169,31 @@ impl Request {
             Self::Inspect(query) => query.run(renderer)?,
             Self::Preview(prepared) => {
                 let (meta, png) = cad_preview::run(renderer, &prepared)?;
-                return Ok((meta, Some(png)));
+                return Ok(Inspection {
+                    meta,
+                    preview: Some(png),
+                    ..Inspection::default()
+                });
+            }
+            Self::Gallery(subjects) => {
+                let mut entries = Vec::with_capacity(subjects.len());
+                let mut artifacts = Vec::with_capacity(subjects.len());
+                for subject in subjects {
+                    let (meta, artifact, png) = subject.render(renderer, pid, sha)?;
+                    entries.push(meta);
+                    artifacts.push((artifact, png));
+                }
+                return Ok(Inspection {
+                    meta: json!({"views": entries, "previewOnly":true}),
+                    artifacts,
+                    preview: None,
+                });
             }
         };
-        Ok((result, None))
+        Ok(Inspection {
+            meta: result,
+            ..Inspection::default()
+        })
     }
 }
 
@@ -173,10 +206,10 @@ fn source(state: &AppState, ctx: &Ctx) -> ApiResult<(PathBuf, String, PathBuf)> 
     if store.conversation(&ctx.cid)?.project_id != ctx.project_id {
         return Err(ApiError::bad_request("对话项目已变更，请重新查询"));
     }
-    let (path, file) = store
-        .step_source(ctx.project()?)
-        .map_err(|_| ApiError::bad_request("项目没有可读的归档 STEP 原件，请检查资料并导入"))?;
-    Ok((path, file.sha256, renders::work_dir(&store)))
+    let work = renders::work_dir(&store);
+    drop(store);
+    let (path, sha) = crate::viewer::inspection_step(state, ctx.project()?)?;
+    Ok((path, sha, work))
 }
 
 fn engine_error(error: RenderError) -> ApiError {
@@ -294,7 +327,7 @@ fn explore(
                             .lock()
                             .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
                     },
-                    |renderer| request.run(renderer, unmatched.as_ref()),
+                    |renderer| request.run(renderer, unmatched.as_ref(), pid, &sha),
                 )
                 .map_err(engine_error)?,
         )
@@ -307,11 +340,17 @@ fn explore(
             "查询期间 STEP 已变更，请重新核对原件",
         ));
     }
-    let Some((mut result, png)) = result else {
+    let Some(Inspection {
+        meta: mut result,
+        preview: png,
+        artifacts,
+    }) = result
+    else {
         return Ok(Output::json(Value::Null));
     };
     result["stepSha256"] = json!(sha);
-    let image = if let Some(bytes) = png {
+    let mut images = Vec::new();
+    if png.is_some() || !artifacts.is_empty() {
         let allowed = app
             .store
             .lock()
@@ -319,17 +358,28 @@ fn explore(
         if !allowed {
             result["manualImageReviewRequired"] = json!(true);
             result["note"] = json!(IMAGE_REQUIRES_VISION);
-            None
-        } else if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(ApiError::bad_request("预览图超过 5 MB，请减小 size"));
         } else {
-            Some(("image/png", STANDARD.encode(bytes)))
+            let mut remaining = MAX_IMAGE_BYTES;
+            for bytes in png.iter().chain(artifacts.iter().map(|(_, bytes)| bytes)) {
+                if bytes.len() as u64 > remaining {
+                    if artifacts.is_empty() {
+                        return Err(ApiError::bad_request("预览图超过 5 MB，请减小 size"));
+                    }
+                    result["manualImageReviewRequired"] = json!(true);
+                    result["imagesReturned"] = json!(images.len());
+                    result["note"] = json!(
+                        "模型只收到前 imagesReturned 张图。其余用 view_image 传 artifactSha256 逐张回看，或请工程师在画布核对"
+                    );
+                    break;
+                }
+                remaining -= bytes.len() as u64;
+                images.push(("image/png", STANDARD.encode(bytes)));
+            }
         }
-    } else {
-        None
-    };
+    }
     Ok(Output {
-        images: image.into_iter().collect(),
+        images,
+        artifacts,
         ..Output::json(result)
     })
 }
@@ -341,6 +391,9 @@ pub(super) async fn execute(
     args: Value,
     caller: &ToolCaller,
 ) -> ApiResult<Output> {
+    if matches!(name, "cad_gallery" | "cad_assembly_views") {
+        ctx.may_write()?;
+    }
     let request = Request::parse(name, args).map_err(engine_error)?;
     let exe = state
         .solidcraft

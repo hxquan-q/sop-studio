@@ -40,6 +40,7 @@ import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } fr
 import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { PanelPreview, panelArtifacts } from "./PanelPreview";
+import { ArtifactList, type OpenImage } from "./StudioFiles";
 import { SentReferences, type SentReferenceVisit } from "./SentReferences";
 import { sentReferenceEvidence } from "./sentReferenceEvidence";
 import { controlPending, useControlRequest } from "./useControlRequest";
@@ -47,6 +48,7 @@ import { blockAnchorId, blockedCadQuestionDestination, handoffWorkbook, turnGrou
 
 /** 对话记录里各张卡片要用到的上下文和操作。 */
 export type ThreadContext = {
+  onOpenImage?: OpenImage;
   ws?: Workspace;
   cid?: string;
   conversationProject?: string;
@@ -406,6 +408,9 @@ function BlockView({ block, ctx, live, last, turn, toolPhase }: {
         <TraceIcon><ShieldAlert className="text-warning" /></TraceIcon>
         <TraceTitle className="whitespace-normal wrap-anywhere">权限请求已被 Studio 拒绝</TraceTitle>
       </TraceLine></Trace>;
+    case "files":
+      return ctx.cid === block.conversationId && ctx.conversationProject === ctx.ws?.projectId && ctx.ws
+        ? <ArtifactList files={block.files.filter((file) => file.projectId === ctx.ws?.projectId)} onOpen={ctx.onOpenImage} /> : null;
     case "artifact":
       return ctx.cid && ctx.cid === block.conversationId && ctx.conversationProject === ctx.ws?.projectId && ctx.ws
         ? <ArtifactCard artifact={block.artifact} ws={ctx.ws} onNavigate={ctx.onNavigate} /> : null;

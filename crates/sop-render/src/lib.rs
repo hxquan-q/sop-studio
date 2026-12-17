@@ -23,7 +23,7 @@ use ts_rs::TS;
 
 pub use camera::projected_pixel;
 pub use renderer::viewer::{Aimed, PickHit};
-pub use renderer::{Renderer, canonical_occurrence_path};
+pub use renderer::{Renderer, canonical_occurrence_path, group_assembly_targets};
 pub use sheet::{compose_grid, crop_png};
 
 /// 需要突出显示并加标注的装配实例。

@@ -11,6 +11,7 @@ import type { ModelRef } from "../model/ModelRef";
 import type { PageWrite } from "../model/PageWrite";
 import type { RepeatedCall } from "../model/RepeatedCall";
 import type { SubAgentInfo } from "../model/SubAgentInfo";
+import type { StudioArtifact } from "../model/StudioArtifact";
 import type { ToolOutcome } from "../model/ToolOutcome";
 import type { Turn } from "../model/Turn";
 import type { TurnOutcome } from "../model/TurnOutcome";
@@ -34,6 +35,7 @@ export type ToolCall = {
 /** 回答里的一段：主 Agent 或子 Agent 的公开回复、执行状态、工具，以及 Studio 插进来的卡片。 */
 export type ChatArtifact = { kind: "panel"; write: PageWrite } | { kind: "workbook"; workbook: WorkbookArtifact };
 export type Block =
+  | { kind: "files"; key: string; conversationId: string; files: StudioArtifact[] }
   | { kind: "artifact"; key: string; conversationId: string; artifact: ChatArtifact }
   | { kind: "thought"; key: string; startedAt: string; endedAt?: string }
   | { kind: "permissionDenied"; key: string }
@@ -169,6 +171,11 @@ export function replay(events: readonly ChatEvent[]): Replay {
         items.push({ kind: "turn", turn: view });
         break;
       }
+      case "artifact":
+        if (actor.kind !== "agent" || !turn) break;
+        if (last?.kind === "files") last.files.push(body.artifact);
+        else push({ kind: "files", key, conversationId: event.conversationId, files: [body.artifact] });
+        break;
       case "reply":
         if (turn && body.text.trim() && (actor.kind === "agent" || sub?.info.turnId === turn.id)) turn.executionObserved = true;
         if (last?.kind === "reply") last.text += body.text;

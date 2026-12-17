@@ -111,6 +111,31 @@ struct Model {
     exists: bool,
 }
 
+/// 查看与试拍允许只有 STEP 的项目；正式出图仍由 Store::step_source 验证归档。
+pub(crate) fn inspection_step(state: &AppState, id: &str) -> ApiResult<(PathBuf, String)> {
+    let folder = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?;
+        match store.step_source(id) {
+            Ok((path, file)) => return Ok((path, file.sha256)),
+            Err(StoreError::NotFound(_)) if !store.investigation_ready(id)? => {
+                store.folder_snapshot(id)?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    Ok(sop_store::standalone_step(&folder, &state.folders)?)
+}
+
+async fn model_source(state: &AppState, id: String) -> ApiResult<(PathBuf, String)> {
+    let app = state.clone();
+    tokio::task::spawn_blocking(move || inspection_step(&app, &id))
+        .await
+        .map_err(|_| ApiError::internal("读取 STEP 原件中断"))?
+}
+
 /// GLB 按 SolidCraft 版本和 STEP 摘要存放，写成后不再修改。
 async fn locate(state: &AppState, project_id: &str) -> ApiResult<Model> {
     let exe = state
@@ -123,19 +148,16 @@ async fn locate(state: &AppState, project_id: &str) -> ApiResult<Model> {
         .map_err(|e| ApiError::internal(format!("请求处理中断：{e}")))?
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     let id = project_id.to_owned();
+    let (step, sha256) = model_source(state, id.clone()).await?;
     with_store(state, move |store| {
-        let (step, file) = store.step_source(&id).map_err(|e| match e {
-            StoreError::NotFound(_) => StoreError::Invalid("本项目没有可用的三维模型".into()),
-            other => other,
-        })?;
         let dir_rel = format!("viewer/{version}");
-        let rel = model_relative(&version, &file.sha256);
+        let rel = model_relative(&version, &sha256);
         let dir = store.project_file(&id, &dir_rel)?;
         let glb = store.project_file(&id, &rel)?;
         Ok(Model {
             exe,
             step,
-            sha256: file.sha256,
+            sha256,
             work_dir: renders::work_dir(store),
             exists: glb.is_file(),
             dir,
@@ -283,10 +305,7 @@ pub(crate) async fn pick(
     Path(project_id): Path<String>,
     Json(request): Json<PickRequest>,
 ) -> ApiResult<Json<Option<PickHit>>> {
-    let current = with_store(&state, move |store| {
-        Ok(store.step_source(&project_id)?.1.sha256)
-    })
-    .await?;
+    let (_, current) = model_source(&state, project_id).await?;
     if current != request.step {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

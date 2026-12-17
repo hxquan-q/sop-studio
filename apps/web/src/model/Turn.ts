@@ -5,6 +5,8 @@ import type { TurnOutcome } from "./TurnOutcome";
 
 /**
  * 一轮：从工程师发出消息到 Agent 停下。
+ * `expectWorkbook` 让整本编制在工程师答复后继续要求交付当前修订。
+ * `workbookTaskIds` 跟踪回答后续办的生成任务，取消后随账本失效。
  */
 export type Turn = { id: string, conversationId: string, 
 /**
@@ -22,4 +24,4 @@ finishedAt?: string,
 /**
  * 运行中为空。
  */
-outcome?: TurnOutcome, };
+outcome?: TurnOutcome, expectWorkbook?: boolean, workbookTaskIds?: Array<string>, };

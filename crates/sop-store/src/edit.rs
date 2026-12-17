@@ -58,6 +58,7 @@ pub fn editable_fields(page: &Page, formats: &TextFormats) -> Vec<EditableField>
             MaterialAttr::Name,
             MaterialAttr::QtyPage,
             MaterialAttr::QtyProduct,
+            MaterialAttr::Occurrences,
         ] {
             targets.push(FieldRef::Material {
                 part_no: m.part_no.clone(),
@@ -207,6 +208,7 @@ pub fn field_value(page: &Page, target: &FieldRef, f: &TextFormats) -> Option<St
                     .as_ref()
                     .map(|q| quantity(q, f))
                     .unwrap_or_default(),
+                MaterialAttr::Occurrences => m.occurrences.join("\n"),
             })
         }
         FieldRef::Text { section, index } => match (section_list(page, *section), index) {
@@ -406,6 +408,14 @@ pub fn apply_value(page: &mut Page, target: &FieldRef, value: &str, f: &TextForm
                     } else {
                         Some(parse_quantity(value, f)?)
                     };
+                }
+                MaterialAttr::Occurrences => {
+                    m.occurrences = value
+                        .split(|c: char| c.is_whitespace() || matches!(c, '、' | ',' | '，'))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
                 }
             }
         }

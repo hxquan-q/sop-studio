@@ -359,6 +359,46 @@ async fn provider_without_vision_never_receives_a_picture_on_the_live_mcp_seat()
 }
 
 #[tokio::test]
+async fn vision_seat_can_reopen_only_published_gallery_pngs_in_its_project() -> Result {
+    let mut studio = Studio::open().await?;
+    let session = studio.new_chat(Some(model("image"))).await?;
+    let turn = studio.start(&session.id, session.model).await?;
+    let channel = studio.launched().await?;
+    let bytes = STANDARD.decode(PNG)?;
+    let sha = sop_store::sha256_hex(&bytes);
+    let artifact = sop_model::StudioArtifact {
+        project_id: PROJECT.into(),
+        kind: sop_model::ArtifactKind::Part,
+        title: "零件".into(),
+        sha256: sha.clone(),
+        size: bytes.len() as u64,
+        sources: vec![],
+        warnings: vec![],
+    };
+    studio.store.stage_artifact(&artifact, &bytes)?;
+    let request = json!({"name":"view_image","arguments":{"artifactSha256":sha}});
+    let unpublished = studio.rpc(&channel, "tools/call", request.clone()).await?;
+    assert_eq!(unpublished["result"]["isError"], true);
+    studio.store.append_event(
+        &session.id,
+        Some(&turn.id),
+        &Actor::Studio,
+        EventBody::Artifact { artifact },
+    )?;
+    let published = studio.rpc(&channel, "tools/call", request.clone()).await?;
+    assert_eq!(published["result"]["content"][0]["data"], PNG);
+    let mut both = request.clone();
+    both["arguments"]["path"] = json!(PATH);
+    let refused = studio.rpc(&channel, "tools/call", both).await?;
+    assert_eq!(refused["result"]["isError"], true);
+    studio.settings(false, false).await?;
+    let revoked = studio.rpc(&channel, "tools/call", request).await?;
+    blocked(&revoked["result"]);
+    assert!(!serde_json::to_string(&studio.store.events(&session.id, 0)?)?.contains(PNG));
+    Ok(())
+}
+
+#[tokio::test]
 async fn launched_vision_seat_reads_exact_bytes_but_a_disabled_or_unresolved_seat_cannot() -> Result
 {
     let mut studio = Studio::open().await?;

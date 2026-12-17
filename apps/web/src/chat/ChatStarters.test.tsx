@@ -93,7 +93,7 @@ it("选中项目即可派活编制整本 SOP，编辑后只经会话接口发送
   const dispatch = { mode: "dispatch", model: conversation.model };
   expect(writes().map(([url, init]) => [url, JSON.parse(init!.body as string)])).toEqual([
     ["/api/conversations", { ...dispatch, projectId: project.projectId }],
-    ["/api/conversations/author/messages", { ...dispatch, interrupt: false, message: { text, attachments: [], mentions: [] } }],
+    ["/api/conversations/author/messages", { ...dispatch, interrupt: false, expectWorkbook: true, message: { text, attachments: [], mentions: [] } }],
   ]);
 });
 

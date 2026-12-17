@@ -1,12 +1,15 @@
 //! 按证据给出 BOM 行与装配实例的候选，不把名称相似或候选数量当成人工裁定。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sop_model::{FieldRef, Finding, MaterialAttr, Quantity, Severity};
 use ts_rs::TS;
 
 use crate::{Alias, BomLine, Occurrence, bom::part_no};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(
@@ -52,6 +55,9 @@ impl MatchBasis {
 pub struct MatchCandidate {
     pub occurrence_id: String,
     pub path: Vec<String>,
+    /// 实例所属组件定义的名称，图号和版次常写在这里；早于此字段的归档为空串。
+    #[serde(default)]
+    pub component: String,
     pub body_count: usize,
     pub basis: MatchBasis,
     /// 同级证据并列；顺序由实例 ID 稳定排序，不推断工序归属。
@@ -79,6 +85,51 @@ fn key(raw: &str) -> String {
         .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '.' | '_'))
         .flat_map(char::to_uppercase)
         .collect()
+}
+
+fn narrow(c: char) -> char {
+    match c {
+        '！'..='～' => char::from((c as u32 - 0xfee0) as u8),
+        _ => c,
+    }
+}
+
+// 名称允许排版差异，但不能像图号那样去掉小数点，或把相邻的两段数字拼起来。
+fn name_key(raw: &str) -> String {
+    let mut result = String::new();
+    let mut separated = false;
+    let mut chars = raw
+        .chars()
+        .map(narrow)
+        .flat_map(char::to_uppercase)
+        .peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace()
+            || "-_:,;/\\()[]{}、。【】·—–".contains(c)
+            || (c == '.' && !chars.peek().is_some_and(char::is_ascii_digit))
+        {
+            separated = true;
+            continue;
+        }
+        if separated && c.is_ascii_digit() && result.ends_with(|prev: char| prev.is_ascii_digit()) {
+            result.push(' ');
+        }
+        separated = false;
+        result.push(match c {
+            '×' | '*' => 'X',
+            _ => c,
+        });
+    }
+    result
+}
+
+fn instance_name_key(label: &str) -> String {
+    let label = label.trim_end();
+    let stem = label
+        .rsplit_once([':', '：'])
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| narrow(c).is_ascii_digit()))
+        .map_or(label, |(stem, _)| stem);
+    name_key(stem)
 }
 
 fn placement_name(name: &str) -> &str {
@@ -114,15 +165,15 @@ impl<'a> Prepared<'a> {
     fn new(occurrence: &'a Occurrence) -> Self {
         let labels = std::iter::once(occurrence.component_name.as_str())
             .chain(occurrence.path.last().map(String::as_str))
-            .chain(occurrence.bodies.iter().map(String::as_str))
-            .map(placement_name);
+            .chain(occurrence.bodies.iter().map(String::as_str));
         let mut names = HashSet::new();
         let mut drawings = HashSet::new();
         let mut stems = HashSet::new();
         for label in labels {
-            let full = key(label);
-            names.insert(full.clone());
-            drawings.insert(full);
+            // 括号里可能是规格，不能先按图号的导出规则截断。
+            names.insert(instance_name_key(label));
+            let label = placement_name(label);
+            drawings.insert(key(label));
             // 导出版本不是图号；保留图号本身的 -A、-B 等区分。
             let export_label = label.strip_suffix('-').unwrap_or(label);
             let no_export_version = export_label
@@ -154,6 +205,23 @@ impl<'a> Prepared<'a> {
             stems,
         }
     }
+
+    // 同一实例的组件、末级放置和直属几何体可能同时给出裸名和带尺寸的名称。
+    fn conflicts_with_spec(&self, name: &str, (spec, prefix): (&str, &str)) -> bool {
+        self.names.iter().any(|label| {
+            if let Some(suffix) = label.strip_prefix(name) {
+                return suffix.bytes().any(|b| b.is_ascii_digit());
+            }
+            // 单独标出的同类规格只能否决裸名，不跨标签拼出新的匹配依据。
+            label != spec
+                && (!prefix.is_empty()
+                    || (spec.contains('X') && label.contains('X'))
+                    || (spec.parse::<f64>().is_ok() && label.parse::<f64>().is_ok()))
+                && label
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    }
 }
 
 fn finding(line: &BomLine, code: &str, attr: MaterialAttr, message: String) -> Finding {
@@ -179,6 +247,15 @@ pub fn match_bom(
     aliases: &[Alias],
 ) -> (MatchReport, Vec<Finding>) {
     let parts: Vec<_> = occurrences.iter().map(Prepared::new).collect();
+    // 共用倒排表只缩小查找范围；每种证据仍只比对自己的键。
+    let mut by_key = HashMap::<&str, Vec<usize>>::new();
+    for (i, part) in parts.iter().enumerate() {
+        for k in part.drawings.iter().chain(&part.stems).chain(&part.names) {
+            if !k.is_empty() {
+                by_key.entry(k).or_default().push(i);
+            }
+        }
+    }
     let mut lines = Vec::new();
     let mut findings = Vec::new();
     let mut hits: BTreeMap<&str, (u32, Vec<usize>)> = BTreeMap::new();
@@ -188,15 +265,46 @@ pub fn match_bom(
             .drawing_no
             .as_deref()
             .map(|number| (number, key(number), drawing_variant(number).map(key)));
-        let name = key(&line.name);
+        let name = if line.name.chars().any(char::is_alphanumeric) {
+            name_key(&line.name)
+        } else {
+            String::new()
+        };
+        let description = line
+            .specification
+            .as_ref()
+            .filter(|_| !name.is_empty())
+            .map(|spec| format!("{}\\{spec}", line.name))
+            .map(|text| (name_key(&text), text))
+            .filter(|(full, _)| full != &name);
+        let dimension = description.as_ref().and_then(|(full, _)| {
+            let spec = full.strip_prefix(&name)?.trim_start();
+            let (prefix, _) = spec.split_once(|c: char| c.is_ascii_digit())?;
+            Some((spec, prefix))
+        });
         let aliases: Vec<_> = aliases
             .iter()
             .filter(|alias| part_no(&alias.to) == line.part_no)
             .map(|alias| (alias, key(&alias.from)))
             .filter(|(_, alias_key)| !alias_key.is_empty())
             .collect();
+        let mut keys = vec![&name];
+        if let Some((full, _)) = &description {
+            keys.push(full);
+        }
+        if let Some((_, number, stem)) = &drawing {
+            keys.push(number);
+            keys.extend(stem);
+        }
+        keys.extend(aliases.iter().map(|(_, alias)| alias));
+        let indices: HashSet<_> = keys
+            .into_iter()
+            .filter_map(|k| by_key.get(k.as_str()))
+            .flatten()
+            .collect();
         let mut candidates = Vec::new();
-        for part in &parts {
+        for &i in indices {
+            let part = &parts[i];
             let basis = if let Some((drawing_no, _, _)) =
                 drawing.as_ref().filter(|(_, drawing_key, _)| {
                     !drawing_key.is_empty() && part.drawings.contains(drawing_key)
@@ -205,9 +313,10 @@ pub fn match_bom(
                     drawing_no: (*drawing_no).to_owned(),
                     needs_confirmation: false,
                 }
-            } else if let Some((alias, _)) = aliases.iter().find(|(_, alias_key)| {
-                part.names.contains(alias_key) || part.drawings.contains(alias_key)
-            }) {
+            } else if let Some((alias, _)) = aliases
+                .iter()
+                .find(|(_, alias_key)| part.drawings.contains(alias_key))
+            {
                 MatchBasis::ControlledAlias {
                     alias: (*alias).clone(),
                 }
@@ -221,7 +330,14 @@ pub fn match_bom(
                     drawing_no: (*drawing_no).to_owned(),
                     needs_confirmation: true,
                 }
-            } else if !name.is_empty() && part.names.contains(&name) {
+            } else if let Some((full, text)) = &description
+                && part.names.contains(full)
+            {
+                MatchBasis::Name { name: text.clone() }
+            } else if !name.is_empty()
+                && part.names.contains(&name)
+                && !dimension.is_some_and(|size| part.conflicts_with_spec(&name, size))
+            {
                 MatchBasis::Name {
                     name: line.name.clone(),
                 }
@@ -242,6 +358,7 @@ pub fn match_bom(
             candidates.push(MatchCandidate {
                 occurrence_id: occurrence.occurrence_id.clone(),
                 path: occurrence.path.clone(),
+                component: occurrence.component_name.clone(),
                 body_count: occurrence.bodies.len(),
                 basis,
                 rank,

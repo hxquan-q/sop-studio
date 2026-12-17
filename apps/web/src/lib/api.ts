@@ -25,6 +25,7 @@ import type { ReferenceReview } from "../model/ReferenceReview";
 import type { ReviewState } from "../model/ReviewState";
 import type { SheetPreview } from "../model/SheetPreview";
 import type { Signature } from "../model/Signature";
+import type { StudioArtifact } from "../model/StudioArtifact";
 import type { SignRequest } from "../model/SignRequest";
 import type { TemplateReplace } from "../model/TemplateReplace";
 import type { TemplateShapes } from "../model/TemplateShapes";
@@ -216,8 +217,20 @@ export function revisionUrl(projectId: string, number: number) {
   return `/api${projectPath(projectId)}/revisions/${number}/file`;
 }
 
+export function listArtifacts(projectId: string, signal: AbortSignal) {
+  return request<StudioArtifact[]>(`${projectPath(projectId)}/artifacts`, { signal });
+}
+
+export function artifactUrl(file: StudioArtifact) {
+  return `/api${projectPath(file.projectId)}/artifacts/${encodeURIComponent(file.sha256)}`;
+}
+
 export function projectFileUrl(projectId: string, path: string) {
   return `/api${projectPath(projectId)}/files/${path.split(/[\\/]/).map(encodeURIComponent).join("/")}`;
+}
+
+export function folderOriginalUrl(projectId: string, path: string) {
+  return `/api${projectPath(projectId)}/folder/originals/${path.split(/[\\/]/).map(encodeURIComponent).join("/")}`;
 }
 
 function workbookForm(file: File) {

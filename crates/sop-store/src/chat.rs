@@ -184,13 +184,25 @@ fn state_key(state: &WriteState) -> &'static str {
     }
 }
 
+/// 分料草稿新增的物料行只记本工序用量一格，改前为空；撤回时整行删掉。
+/// 实例指认等其他物料格首次写入时改前也为空，但行本来就在。
+fn adds_material_line(target: &FieldRef, before: &str) -> bool {
+    matches!(
+        target,
+        FieldRef::Material {
+            attr: MaterialAttr::QtyPage,
+            ..
+        }
+    ) && before.is_empty()
+}
+
 /// 数量和工艺参数必须附出处才能写。
 fn needs_source(target: &FieldRef) -> bool {
     matches!(
         target,
         FieldRef::Parameter { .. }
             | FieldRef::Material {
-                attr: MaterialAttr::QtyPage | MaterialAttr::QtyProduct,
+                attr: MaterialAttr::QtyPage | MaterialAttr::QtyProduct | MaterialAttr::Occurrences,
                 ..
             }
     )
@@ -315,6 +327,19 @@ pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Re
             if named {
                 continue;
             }
+            // 列出认得出的写法，免得照着描述的一部分改写后仍对不上。
+            let accepted: Vec<String> = std::iter::once(m.part_no.clone())
+                .chain(
+                    m.name
+                        .split(|c: char| c == '\\' || c.is_whitespace())
+                        .filter(|w| {
+                            let p = plain(w);
+                            segments[i].contains(&p) && !shared(&p)
+                        })
+                        .map(str::to_owned),
+                )
+                .map(|w| format!("「{w}」"))
+                .collect();
             out.push(Finding {
                 id: format!("agent-steps:{}:{}", page.id, m.part_no),
                 severity: Severity::Blocking,
@@ -324,8 +349,11 @@ pub(crate) fn unnamed_materials(db: &Connection, id: &str, pages: &[Page]) -> Re
                     index: None,
                 },
                 message: format!(
-                    "物料表第{}行「{}」（{}）在作业步骤里没有写到，按当前物料表重写步骤",
-                    m.seq, m.name, m.part_no
+                    "物料表第{}行「{}」（{}）在作业步骤里没有写到，按当前物料表重写步骤；步骤里写出其中一项即可认出：{}",
+                    m.seq,
+                    m.name,
+                    m.part_no,
+                    accepted.join("、")
                 ),
                 expected: None,
                 actual: None,
@@ -528,6 +556,8 @@ impl Store {
             started_at: at.clone(),
             finished_at: None,
             outcome: None,
+            expect_workbook: None,
+            workbook_task_ids: None,
         };
         conversation.mode = mode;
         conversation.model = model.clone();
@@ -771,6 +801,82 @@ impl Store {
             "SELECT body FROM events WHERE conversation_id = ?1 AND seq > ?2 ORDER BY seq",
             params![cid, sql_int(after)?],
         )
+    }
+
+    pub fn update_workbook_goal(
+        &mut self,
+        mut turn: Turn,
+        required: bool,
+        inherited: Vec<String>,
+    ) -> Result<Turn> {
+        if turn.mode == ChatMode::Dispatch && (required || !inherited.is_empty()) {
+            if required {
+                turn.expect_workbook = Some(true);
+            }
+            if !inherited.is_empty() {
+                let ids = turn.workbook_task_ids.get_or_insert_default();
+                ids.extend(inherited);
+                ids.sort();
+                ids.dedup();
+            }
+            self.db.execute(
+                "UPDATE turns SET body = ?2 WHERE id = ?1",
+                params![turn.id, to_json(&turn)?],
+            )?;
+        }
+        Ok(turn)
+    }
+
+    /// 自由派活时，本轮登记或推进的生成任务也构成交付要求。
+    pub fn workbook_tasks(&self, turn: &Turn) -> Result<Vec<String>> {
+        if turn.mode != ChatMode::Dispatch {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT id FROM ledger_tasks WHERE conversation_id = ?1
+             AND json_extract(body, '$.step') = 'generate' AND json_extract(body, '$.state.kind') <> 'cancelled'
+             AND (id IN (SELECT value FROM json_each(?3)) OR id IN (
+                 SELECT json_extract(body, '$.body.task.id') FROM events WHERE conversation_id = ?1
+                 AND turn_id = ?2 AND json_extract(body, '$.body.kind') = 'task'))",
+        )?;
+        let inherited = turn.workbook_task_ids.as_deref().unwrap_or_default();
+        let rows = stmt.query_map(
+            params![turn.conversation_id, turn.id, to_json(&inherited)?],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn expects_workbook(&self, turn_id: &str) -> Result<bool> {
+        let turn = self.turn(turn_id)?;
+        Ok(turn.expect_workbook == Some(true) || !self.workbook_tasks(&turn)?.is_empty())
+    }
+
+    /// 只认本轮尚待回答的问题或与当前项目一致的最后一份修订。
+    pub fn workbook_or_question(&self, turn_id: &str) -> Result<bool> {
+        let pending: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events q WHERE q.turn_id = ?1
+             AND json_extract(q.body, '$.body.kind') = 'ask' AND NOT EXISTS (
+                SELECT 1 FROM events a WHERE a.conversation_id = q.conversation_id AND a.seq > q.seq
+                AND json_extract(a.body, '$.body.kind') = 'answer'
+                AND json_extract(a.body, '$.body.questionId') = json_extract(q.body, '$.body.questionId')))",
+            [turn_id],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(true);
+        }
+        let book: Option<String> = self.db.query_row(
+            "SELECT json_extract(body, '$.body.workbook') FROM events WHERE turn_id = ?1
+             AND json_extract(body, '$.body.kind') = 'toolResult'
+             AND json_extract(body, '$.body.workbook.revision') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [turn_id], |row| row.get(0),
+        ).optional()?;
+        let Some(book) = book else { return Ok(false) };
+        let book: sop_model::WorkbookArtifact = from_json(&book)?;
+        Ok(self
+            .current_revision(&book.project_id)?
+            .is_some_and(|rev| rev.number == book.revision && rev.file.sha256 == book.sha256))
     }
 
     pub fn tasks(&self, cid: &str) -> Result<Vec<LedgerTask>> {
@@ -1567,8 +1673,7 @@ impl Store {
         let mut rest = &earlier[..];
         while let Some(i) = rest.iter().position(|p| pending_at(p, &origin.at)) {
             let prior = &rest[i];
-            let added =
-                matches!(prior.target, FieldRef::Material { .. }) && prior.before.is_empty();
+            let added = adds_material_line(&prior.target, &prior.before);
             // 图位的值只记图片路径；同样的图换了视图或标注也是别人改过，要比整组图位。
             let follows = match prior.target {
                 FieldRef::Panel { .. } => self.panel_follows(prior, &origin)?,
@@ -1626,7 +1731,9 @@ impl Store {
                             }
                         }
                     }
-                    FieldRef::Material { part_no, .. } if w.before.is_empty() => {
+                    FieldRef::Material { part_no, .. }
+                        if adds_material_line(&w.target, &w.before) =>
+                    {
                         let before_len = page.materials.len();
                         page.materials.retain(|m| m.part_no != *part_no);
                         if page.materials.len() != before_len {

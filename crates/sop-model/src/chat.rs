@@ -63,6 +63,8 @@ pub struct ModelRef {
 }
 
 /// 一轮：从工程师发出消息到 Agent 停下。
+/// `expectWorkbook` 让整本编制在工程师答复后继续要求交付当前修订。
+/// `workbookTaskIds` 跟踪回答后续办的生成任务，取消后随账本失效。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
@@ -81,6 +83,10 @@ pub struct Turn {
     /// 运行中为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<TurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_workbook: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbook_task_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -187,6 +193,49 @@ pub struct WorkbookArtifact {
     pub project_id: String,
     pub revision: u32,
     pub sha256: String,
+}
+
+/// 独立展示的局部视图或办公文档草稿。与挂到工序页的配图、已归档修订分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ArtifactKind {
+    Part,
+    Detail,
+    Assembly,
+    AssemblyPart,
+    AssemblyPair,
+    Prefab,
+    Docx,
+    Xlsx,
+}
+
+impl ArtifactKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            _ => "png",
+        }
+    }
+}
+
+/// 可从对话重放的独立产物。执行者、时间和轮次取所属的 ChatEvent。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StudioArtifact {
+    pub project_id: String,
+    pub kind: ArtifactKind,
+    /// 展示名称，不能用作存储路径。
+    pub title: String,
+    /// 下载时核对实际字节；不使用模型提供的摘要。
+    pub sha256: String,
+    pub size: u64,
+    /// 视图记录归档 STEP 摘要和实例。文档记录编制依据。
+    pub sources: Vec<crate::Source>,
+    /// 框选范围、遮挡或配色等须人工核对的发现。
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -322,6 +371,10 @@ pub enum EventBody {
         pages: Vec<String>,
         /// 本轮写过的格数。
         cells: u32,
+    },
+    /// 只有 Studio 写入并校验后才能产生下载入口。
+    Artifact {
+        artifact: StudioArtifact,
     },
 }
 

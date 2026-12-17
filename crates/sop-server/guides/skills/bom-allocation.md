@@ -7,7 +7,8 @@
 - `cad_tree({groupByDefinition:true,unmatchedOnly:true})` 按定义汇总，`cad_tree({definitionId,unmatchedOnly:true})` 展开路径；传 `next` 为下一页 `offset`。同名不等于同定义。`cad_placements({definitionId})` 查该定义**全部**实例（含已匹配，单次最多 1024 条），按世界矩阵相同分组，重复组优先。`count` 是整组数，`occurrences` 是本页路径。同位只报疑点，不自行去重或扣减。
 - 从 `bom` 的 `specification`、图号和 `remark` 提取标准、尺寸、头型、牙型、材质与版次。拼音、缩写和数量只帮助找候选；用 `cad-illustration` 的拾取、拓扑和测量核对直径及端面距离，区分名义长度与含头部总长。记录冲突，不把相反偏差抵消，不自行推定公差或等效版次。
 - 对照 `sequence`、`parentSequence` 和装配父路径区分整套采购、内部子件、毛坯、加工阶段和替代分支。`bom` 每个候选的 `ancestorCandidate` 是同一行也命中的最近上级路径，`bodyCount` 是直属实体数。同图号连续嵌套先查最外层独立装配，不能每层都领料。计长先统一单位再对照总长；包装分摊、小数定额、无定额不能取整、归零或擅自当损耗。
-- 主 Agent 可用 `propose_material({bomRow,stepSha256,occurrences,reason})` 把主表行与同一受控 STEP 上未匹配的有实体路径关联为草稿。理由列核查过的来源、测量值、差异和未决项。`bom` 的 `materialProposal` 与原始 `candidates` 分开；同一行重提整体替换并使旧选件失效，误关联可用空 `occurrences` 加撤回理由释放该行，再按正确行提议。出现 `materialProposalWarning` 时不能使用先前读过的提案。子 Agent 只交回调查依据。草稿不等于受控别名、分料、工程师裁定或待核结案。
+- 用 `bom({occurrence})` 按完整路径反查主表，`candidates` 只列该实例，`materialProposal` 仍是整行草稿。`contested` 表示其他行有同级或更强证据，即使关键词或分页没列出那一行。名称和规格写法等价仍是 `name` 弱证据，不能抵作图号。查不到关联不代表 STEP 里没有此件。
+- 主 Agent 可用 `propose_material({bomRow,stepSha256,occurrences,reason})` 提议有实体的未匹配件或仅本行命中的名称候选；已有完整图号或受控别名候选的行不另提关联草稿。理由列核查过的来源、测量值、差异和未决项。`bom` 的 `materialProposal` 与原始 `candidates` 分开；同一行重提整体替换并使旧选件失效，误关联可用空 `occurrences` 加撤回理由释放该行，再按正确行提议。出现 `materialProposalWarning` 时不能使用先前读过的提案。子 Agent 只交回调查依据。草稿不等于受控别名、分料、工程师裁定或待核结案。
 
 ## 工序分料
 
@@ -16,3 +17,14 @@
 3. 用 `page` 最新版本调用 `draft_operation`。`kind` 取工具列出的工序类别；`materials` 是**整页物料表**，改一行也要保留其余有效行。BOM 项用 `bomRow` 指明行，其他物料表的行同时照抄 `sheet`，`quantity` 用 `count`、`measured`（含单位）或有依据的 `asNeeded`；`basis.reference` 指向支持**本工序用量**的路线行、受控标准或工程师裁定。不要把分料只写进文字步骤；改了分料就按 `sop-writing` 重写这页步骤，不能只改物料表。
 4. 整机数量已知而本工序的分摊未知，不能一键全配或改为「适量」。已装好的组件只作前道成果引用，不再次扣料；确实没有新增投料才用 `noNewMaterial: true`。缺行、计量单位冲突、超配时先解决依据，再写草稿。
 5. 图文交接：记录「工序编号 / 页 / BOM 行 / 本工序用量与出处」。一行物料并不一定有 CAD 实体；胶、油等耗材不因此漏列或伪造模型。有可视实体时，用 `render_targets` 接到这页的 STEP 实例与图位，按 `cad-illustration` 出图；配图是起草的一部分。
+
+## 没对上的物料
+
+分料后用 `assembly_materials({pageId})` 看每项物料的 `status`、`reason`、`reliable`、`weak`、`contested`、`weakTotal`、`contestedTotal`、`designationDraft`、`drawingNo`、`specification` 和 `qtyProduct`。`weak` 是弱候选（部分图号或仅名称），`path` 是 STEP 实例名层级，`component` 是实例所属的组件定义名，图号和版次常写在这里；`contested` 是与其他行争用的候选。
+
+- `onlyWeakCandidates`：对照 BOM 图号与 STEP 名称（版次后缀、`-A`、`_Vnnn` 等差异）、规格与几何（`cad_properties` 包围盒、`cad_topology` 半径、`cad_measure` 长度），核对数量与 `qtyProduct` 是否吻合；用 `write_page` 把本页实例指认到该物料的 `occurrences`（每行一个，数量等于本工序用量），每件写明依据。
+- `noCandidates`：用 `occurrences` 或 `cad_tree({unmatchedOnly:true, groupByDefinition:true})` 按规格字样（如螺纹规格、长度）和形状找定义；用实例数对照 BOM 整机用量；用 `cad_topology`、`cad_measure` 核尺寸；用 `cad_clearance` 查与本工序主件的接触或最近距离。确定后先 `propose_material` 把整机该行的全部实例关联到行，再在本页用 `write_page` 指认本工序的那几件。
+- `status` 为 `needsDesignation` 或 `reason` 为 `tooFewReliableInstances`：候选数与本工序用量不一致时，按装配关系挑（与本页主件接触或成对、位置一致），每件写明依据；可靠候选少于用量时补查 `weak`、`contested` 和未匹配实例，必要时先 `propose_material`，不能按候选顺序截取。
+- 配对实例：`cad_clearance` 按实体名报告，同一定义的多个实例会并成一个实体，分不出哪件配哪件。逐件配对改用 `cad_placements({definitionId})` 取整个定义各实例的世界位姿，与本页主件的 `cad_properties` 包围盒中心比距离；同轴的螺钉与柱子 XY 坐标相同、高度不同。
+- `noReliableInstance`：候选都被其他行争用。用 `contested[].path` 配 `bom({occurrence})` 核对争用行；弱候选经尺寸、装配关系核实后可指认，其他行有完整图号或受控别名的强候选时不硬写，列入待工程师裁定。
+- 理由写法：列出已核实的事实（图号、尺寸、接触关系、数量）和仍是推测的部分，不把推测写成已确认；`write_page` 的出处 `kind` 用 `cad`（实例路径、测量值）与 `bom`（行号）。受控资料互相矛盾时列入待工程师裁定。

@@ -4,7 +4,7 @@ use ts_rs::TS;
 use crate::Actor;
 
 /// 物料关联提案。bom_row 为生产清单原件行号，step_sha256 为调查所用 STEP 摘要。
-/// occurrences 只列尚未匹配的有实体实例完整路径，空数组撤回该行现有草稿。reason 记录 Agent 的判断依据。
+/// occurrences 列有实体的完整路径：未匹配件或仅本行命中的名称候选。空数组撤回该行现有草稿。reason 记录 Agent 的判断依据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]

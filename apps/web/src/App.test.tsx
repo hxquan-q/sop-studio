@@ -84,12 +84,11 @@ it("窄屏下切到画布再切回，输入框里的字还在", async () => {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
   stubApi({ "/api/projects": () => Response.json([]), "/api/conversations": () => Response.json([]) });
   render(<App />);
-  fireEvent.click(await screen.findByRole("radio", { name: "只看 Agent" }));
   fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "先别发" } });
 
-  fireEvent.click(screen.getByRole("radio", { name: "只看画布" }));
+  fireEvent.click(screen.getByRole("button", { name: "展开右侧面板" }));
   expect(screen.queryByRole("combobox", { name: "消息" })).toBeNull();
-  fireEvent.click(screen.getByRole("radio", { name: "只看 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "收起右侧面板" }));
 
   expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("先别发");
 });
@@ -129,8 +128,10 @@ it("桌面选取新文件夹后，整本派活归到新项目，不沿用旧会�
   fireEvent.click(await screen.findByRole("button", { name: "浏览" }));
   expect(await screen.findByDisplayValue(folder)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "打开" }));
-  const status = within(await screen.findByRole("region", { name: "文件夹识别" }));
-  expect(status.getByText("读取 STEP")).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "打开项目文件夹" })).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "展开右侧面板" }));
+  const panel = within(await screen.findByRole("complementary", { name: "右侧面板" }));
+  expect(await panel.findByRole("status")).toHaveTextContent("读取 STEP");
   await waitFor(() => expect(screen.queryByRole("region", { name: "产物画布" })).toBeNull());
   const start = await screen.findByRole("button", { name: "编制整本 SOP 草稿" });
   expect(screen.getByLabelText("消息")).toHaveValue("");
@@ -183,15 +184,21 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   fireEvent.click(screen.getByRole("button", { name: "打开项目文件夹" }));
   fireEvent.change(await screen.findByLabelText("文件夹"), { target: { value: folder } });
   fireEvent.click(screen.getByRole("button", { name: "打开" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "打开项目文件夹" })).not.toBeInTheDocument());
 
-  const sources = within(await screen.findByRole("region", { name: "文件夹识别" }));
+  fireEvent.click(await screen.findByRole("button", { name: "展开右侧面板" }));
+  const panel = within(await screen.findByRole("complementary", { name: "右侧面板" }));
+  const sources = within(await panel.findByRole("region", { name: "项目文件" }));
   expect(sources.getByText("几何/总装.step")).toBeVisible();
   expect(sources.getByText("受控清单.xlsx")).toBeVisible();
   expect(sources.getByText("流程.xlsx")).toBeVisible();
   expect(sources.getByText("版式.xlsx")).toBeVisible();
-  expect(sources.queryByText(/未确认|上一份|合成/)).toBeNull();
+  expect(sources.getByText("未确认.xlsx")).toBeVisible();
+  expect(sources.getByText("输出/上一份.xlsx")).toBeVisible();
   expect(window.location.search + window.location.hash).toBe("?project=p1");
-  expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "收起右侧面板" }));
+  expect(await screen.findByRole("region", { name: "对话" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "展开右侧面板" })).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByRole("button", { name: "去掉焦点" })).toBeNull();
   expect(screen.getByLabelText("消息")).toHaveValue("");
   fireEvent.click(screen.getByRole("button", { name: "编制整本 SOP 草稿" }));
@@ -201,6 +208,7 @@ it("手机从空工作台打开资料目录，在项目级 Agent 核对文件后
   await waitFor(() => expect(writes()).toHaveLength(3));
   expect(JSON.parse(writes()[1]![1]!.body as string)).toMatchObject({ projectId: "p1", mode: "dispatch" });
   const message = JSON.parse(writes()[2]![1]!.body as string).message;
+  expect(JSON.parse(writes()[2]![1]!.body as string).expectWorkbook).toBe(true);
   expect(message).toEqual({ text: expect.stringContaining("整本 SOP"), mentions: [], attachments: [] });
   expect(message.text).not.toContain(folder);
   expect(sessionStorage.getItem("sop-studio.draft:")).toContain("没有项目的未发草稿");
@@ -301,7 +309,7 @@ it.each(["menu", "open folder"] as const)("窄屏只看 Agent 时从 %s 进入�
   });
   render(<App />);
   const switcher = await screen.findByRole("button", { name: "切换项目" });
-  expect(screen.getByRole("radio", { name: "只看 Agent" })).toBeChecked();
+  expect(screen.getByRole("button", { name: "展开右侧面板" })).toHaveAttribute("aria-expanded", "false");
   switcher.focus();
   fireEvent.keyDown(switcher, { key: "Enter" });
   if (entry === "menu") {
@@ -319,6 +327,138 @@ it.each(["menu", "open folder"] as const)("窄屏只看 Agent 时从 %s 进入�
   await waitFor(() => expect(content).toHaveFocus());
   expect(window.location.search).toBe("?project=p2");
   expect(window.location.hash).toBe("#/operation");
-  expect(screen.getByRole("radio", { name: "只看画布" })).toBeChecked();
+  expect(screen.getByRole("button", { name: "收起右侧面板" })).toHaveAttribute("aria-expanded", "true");
   expect(calls(fetch, "/api/folders/open")).toBe(entry === "menu" ? 0 : 1);
+});
+it("项目切换菜单的新产品入口清掉记住的旧会话，保留历史和草稿", async () => {
+  const prior = { id: "old", projectId: "p1", title: "旧项目对话", mode: "dispatch", model: { providerId: "p", model: "m" } };
+  const fetch = oneProject({}, {
+    "/api/conversations": () => Response.json([prior]),
+    "/api/conversations/old": () => Response.json({ conversation: prior, tasks: [], turns: [] }),
+    "/api/conversations/old/messages": () => Response.json({ id: "turn" }),
+  });
+  vi.stubGlobal("EventSource", class { close() {} });
+  localStorage.setItem("sop-studio.conversation", prior.id);
+  sessionStorage.setItem("sop-studio.draft:old", JSON.stringify({ text: "旧项目未发草稿", mentions: [], attachments: [] }));
+  window.history.replaceState(null, "", "/?project=p1");
+  render(<App />);
+  expect(await screen.findByRole("heading", { name: prior.title })).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("旧项目未发草稿");
+
+  fireEvent.keyDown(screen.getByRole("button", { name: "切换项目" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "新产品" }));
+
+  await waitFor(() => expect(window.location.search).toBe("?new=1"));
+  expect(window.location.hash).toBe("");
+  expect(localStorage.getItem("sop-studio.conversation")).toBeNull();
+  expect(sessionStorage.getItem("sop-studio.draft:old")).toContain("旧项目未发草稿");
+  expect(await screen.findByText("未归项目")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "消息" })).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "切换项目" })).not.toBeInTheDocument();
+  expect(calls(fetch, "/api/projects/p1")).toBe(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "对话历史" }));
+  expect(await screen.findByRole("heading", { name: "样品", level: 3 })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^旧项目对话/ })).toBeInTheDocument();
+});
+
+it("新对话首次归入项目后原位显示局部图，点图才打开画布", async () => {
+  const fresh = { id: "fresh", title: "出图", mode: "dispatch", model: { providerId: "p", model: "m" } };
+  const artifact = { projectId: "p1", kind: "detail", title: "支架端部", sha256: "a".repeat(64), size: 123, sources: [], warnings: [] };
+  const event = { conversationId: "fresh", turnId: "turn", at: "2026-12-01T09:00:00Z" };
+  const events = [
+    { ...event, seq: 1, actor: { kind: "engineer" }, body: { kind: "turnStarted", mode: fresh.mode, model: fresh.model,
+      message: { text: "画出端部", mentions: [], attachments: [] } } },
+    { ...event, seq: 2, actor: { kind: "agent", model: fresh.model }, body: { kind: "artifact", artifact } },
+  ];
+  let bound = false;
+  let emit = () => {};
+  vi.stubGlobal("EventSource", class {
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      emit = () => events.forEach((item) => this.onmessage?.({ data: JSON.stringify(item) }));
+      if (bound) queueMicrotask(emit);
+    }
+    close() {}
+  });
+  const fetch = oneProject({}, {
+    "/api/conversations": (init) => Response.json(init?.method === "POST" ? fresh : [fresh]),
+    "/api/conversations/fresh": () => Response.json({ conversation: bound ? { ...fresh, projectId: "p1" } : fresh, tasks: [], turns: [] }),
+    "/api/conversations/fresh/messages": () => Response.json({ id: "turn" }),
+    "/api/projects/p1/artifacts": () => Response.json([artifact]),
+  });
+  window.history.replaceState(null, "", "/?new=1");
+  render(<App />);
+  fireEvent.change(await screen.findByRole("combobox", { name: "消息" }), { target: { value: "画出端部" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  await waitFor(() => expect(calls(fetch, "/api/conversations/fresh")).toBeGreaterThan(0));
+  bound = true;
+  emit();
+  await waitFor(() => expect(window.location.search).toBe("?project=p1"));
+  expect(window.location.hash).toBe("");
+  const preview = await screen.findByRole("button", { name: /支架端部/ });
+  expect(screen.queryByRole("complementary", { name: "右侧面板" })).toBeNull();
+  expect(localStorage.getItem("sop-studio.conversation")).toBe("fresh");
+  fireEvent.click(preview);
+  expect(await screen.findByRole("region", { name: "局部视图" })).toBeVisible();
+});
+
+it("无项目的新产品对话首次附件不带 projectId，打开项目取消 new 参数并支持历史往返", async () => {
+  const prior = { id: "old", projectId: "p1", title: "旧项目对话", mode: "dispatch", model: { providerId: "p", model: "m" } };
+  const fresh = { id: "fresh", title: "", mode: "dispatch", model: { providerId: "p", model: "m" } };
+  vi.stubGlobal("EventSource", class { close() {} });
+  localStorage.setItem("sop-studio.conversation", prior.id);
+  sessionStorage.setItem("sop-studio.draft:old", JSON.stringify({ text: "旧草稿", mentions: [], attachments: [] }));
+  const fetch = oneProject({}, {
+    "/api/conversations": (init) => Response.json(init?.method === "POST" ? fresh : [prior]),
+    "/api/conversations/fresh": () => Response.json({ conversation: fresh, tasks: [], turns: [] }),
+    "/api/conversations/fresh/attachments": () => Response.json({ id: "a1", name: "零件说明.txt", mediaType: "text/plain", bytes: 4 }),
+    "/api/conversations/fresh/messages": () => Response.json({ id: "turn" }),
+    "/api/conversations/old": () => Response.json({ conversation: prior, tasks: [], turns: [] }),
+  });
+  window.history.replaceState(null, "", "/?new=1");
+  render(<App />);
+  expect((await screen.findAllByText("未归项目")).length).toBeGreaterThan(0);
+  expect(localStorage.getItem("sop-studio.conversation")).toBeNull();
+  expect(calls(fetch, "/api/projects/p1")).toBe(0);
+  expect(screen.queryByRole("button", { name: "切换项目" })).not.toBeInTheDocument();
+
+  const input = screen.getByRole("combobox", { name: "消息" });
+  fireEvent.change(input, { target: { value: "按附件说明编制" } });
+  const fileInput = document.querySelector('input[type="file"][multiple]') as HTMLInputElement;
+  expect(fileInput).toBeTruthy();
+  fireEvent.change(fileInput, {
+    target: { files: [new File(["data"], "零件说明.txt", { type: "text/plain" })] },
+  });
+  expect(await screen.findByRole("button", { name: "移除 零件说明.txt" })).toBeVisible();
+  const send = screen.getByRole("button", { name: "发送" });
+  expect(send).toHaveAttribute("aria-disabled", "false");
+  fireEvent.click(send);
+  await waitFor(() => expect(calls(fetch, "/api/conversations/fresh/attachments")).toBe(1));
+  await waitFor(() => expect(calls(fetch, "/api/conversations/fresh/messages")).toBe(1));
+  const sent = fetch.mock.calls.find(([url]) => url === "/api/conversations/fresh/messages");
+  expect(JSON.parse(sent![1]!.body as string).message).toMatchObject({
+    text: "按附件说明编制", attachments: [{ id: "a1" }],
+  });
+  await waitFor(() => expect(screen.getByLabelText("消息")).toHaveValue(""));
+  const created = fetch.mock.calls.find(([url, init]) => url === "/api/conversations" && init?.method === "POST");
+  expect(created).toBeTruthy();
+  expect(JSON.parse(created![1]!.body as string)).not.toHaveProperty("projectId");
+  expect(sessionStorage.getItem("sop-studio.draft:old")).toContain("旧草稿");
+
+  fireEvent.click(screen.getByRole("button", { name: "展开右侧面板" }));
+  const panel = within(await screen.findByRole("complementary", { name: "右侧面板" }));
+  fireEvent.keyDown(panel.getByRole("tab", { name: "画布" }), { key: "Enter" });
+  fireEvent.click(await panel.findByRole("button", { name: "打开样品" }));
+  await waitFor(() => expect(window.location.search).toBe("?project=p1"));
+  expect(window.location.hash).toBe("#/operation");
+  expect(await screen.findByRole("button", { name: "切换项目" })).toHaveTextContent("样品");
+
+  window.history.back();
+  await waitFor(() => expect(window.location.search).toBe("?new=1"));
+  expect((await screen.findAllByText("未归项目")).length).toBeGreaterThan(0);
+  expect(screen.queryByRole("button", { name: "切换项目" })).not.toBeInTheDocument();
+  window.history.forward();
+  await waitFor(() => expect(window.location.search).toBe("?project=p1"));
+  expect(await screen.findByRole("button", { name: "切换项目" })).toHaveTextContent("样品");
 });

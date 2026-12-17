@@ -269,7 +269,7 @@ impl Bounds {
         Ok(bounds)
     }
 
-    fn from_json(value: &Value) -> Option<Self> {
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
             min: vec3(value.get("min"))?,
             max: vec3(value.get("max"))?,

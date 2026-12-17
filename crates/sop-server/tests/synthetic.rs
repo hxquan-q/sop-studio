@@ -204,14 +204,15 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
         !reason.contains("previous-installation"),
         "不要回显旧安装目录：{reason}"
     );
+    assert_eq!(failed["state"]["code"], "engineUnavailable");
     assert!(
-        reason.contains("找不到") && reason.contains("安装") && reason.contains("重试"),
+        reason.contains("引擎") && reason.contains("重试"),
         "{reason}"
     );
     assert!(observer.page(&pid, &page_id)?.panels.is_empty());
     drop(unavailable);
 
-    // 选择了安装目录而不是可执行文件时，要说明应改选文件，而不是叫用户改权限。
+    // 误选目录时同样只公开引擎不可用，不泄露安装路径。
     let installation = dir.path().join("directory-instead-of-engine");
     fs::create_dir(&installation)?;
     let misconfigured = router(Store::open(&root)?, None, Some(installation))?;
@@ -220,8 +221,9 @@ async fn moved_solidcraft_installation_fails_safely_and_new_session_can_render()
     let reason = failed["state"]["reason"]
         .as_str()
         .ok_or("缺少路径类型的出图失败原因")?;
+    assert_eq!(failed["state"]["code"], "engineUnavailable");
     assert!(
-        reason.contains("请选择 CLI 可执行文件") && reason.contains("重试"),
+        reason.contains("引擎") && reason.contains("重试"),
         "{reason}"
     );
     assert!(!reason.contains("directory-instead-of-engine"));
@@ -321,7 +323,11 @@ async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_sl
     };
     let stopped = send(&app, cancel()?).await?;
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.json()?);
-    assert_eq!(stopped.json()?["state"]["reason"], "已手动取消");
+    assert_eq!(stopped.json()?["state"]["code"], "cancelled");
+    assert_eq!(
+        stopped.json()?["state"]["reason"],
+        "已手动取消，未发布工序图"
+    );
     let during = observer.page(&pid, &page.id)?;
     assert_eq!(
         during.panels, original.panels,
@@ -352,8 +358,8 @@ async fn cancelling_a_two_sided_render_keeps_old_picture_and_retry_uses_exact_sl
         "已发布的图不能答复已取消"
     );
     assert_eq!(
-        send(&app, get(&job_url)?).await?.json()?["state"]["reason"],
-        "已手动取消"
+        send(&app, get(&job_url)?).await?.json()?["state"],
+        stopped.json()?["state"]
     );
     let result = observer.page(&pid, &page.id)?;
     assert_eq!(result.panels.len(), 2);
@@ -569,7 +575,7 @@ async fn partial_native_screenshot_keeps_published_picture_until_explicit_retry(
     assert_eq!(archived.status, StatusCode::OK);
     assert_eq!(r1.json()?["file"]["sha256"], sha256_hex(&archived.body));
 
-    for (fault, diagnostic) in [("truncate-once", "不完整"), ("omit-once", "没有生成")] {
+    for fault in ["truncate-once", "omit-once"] {
         let marker = sidecar.join(fault);
         fs::write(&marker, [])?;
         let failed = wait_for_render(&app, &view_uri, &orders[1]).await?;
@@ -578,8 +584,12 @@ async fn partial_native_screenshot_keeps_published_picture_until_explicit_retry(
         let reason = failed["state"]["reason"]
             .as_str()
             .ok_or("没有出图失败说明")?;
+        assert_eq!(
+            failed["state"]["code"], "engineRejected",
+            "{fault}: {failed}"
+        );
         assert!(
-            reason.contains(diagnostic) && reason.contains("重试"),
+            reason.contains("未能生成") && reason.contains("检查"),
             "{reason}"
         );
         assert!(
@@ -3567,7 +3577,10 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     let names = reviewer.tool_names().await?;
     assert!(main.iter().any(|n| n == "propose_material"));
     assert!(!names.iter().any(|n| n == "propose_material"));
+    assert!(main.iter().any(|n| n == "cad_assembly_views"));
+    assert!(!names.iter().any(|n| n == "cad_assembly_views"));
     for tool in [
+        "assembly_materials",
         "cad_tree",
         "cad_placements",
         "cad_properties",
@@ -4608,6 +4621,52 @@ async fn mcp_investigation_keeps_material_proposal_when_route_arrives() -> TestR
     }
     let bom = main.ok("bom", json!({})).await?;
     assert_eq!(&bom["bom"]["items"][0]["materialProposal"], proposal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_bom_traces_an_exact_instance_and_keeps_competing_rows_visible() -> TestResult {
+    let (dir, store) = seeded()?;
+    let folder = stocked(dir.path(), "装配核对")?;
+    fs::write(
+        folder.join("bom.xlsx"),
+        sample::bom_xlsx_rows(
+            &[
+                ["FAST-A", "1", "内六角螺钉\\M6×20", "1", "PC"],
+                ["FAST-B", "2", "内六角螺钉\\M6×20", "1", "PC"],
+                ["FAST-C", "3", "内六角螺钉\\M6×200", "1", "PC"],
+            ],
+            None,
+        )?,
+    )?;
+    let mut tree = assembly();
+    tree[0]["components"][0]["children"] = json!([
+        {"id":2,"component":90,"name":"内六角螺钉_M６x２０:1"},
+        {"id":20,"component":90,"name":"内六角螺钉_M６x２０:2"}
+    ]);
+    tree[0]["components"][1]["name"] = json!("内六角螺钉_M６x２０");
+    fs::write(folder.join("实例.json"), serde_json::to_vec(&tree)?)?;
+    let state = AppState::new(store, None, None)?;
+    let (pid, status) = open_and_import(&state.router(), &folder).await?;
+    assert_eq!(status["import"]["kind"], "imported", "{status}");
+    let chat = chat_in(dir, state, ChatMode::Ask, Some(&pid))?;
+    let main = &chat.main;
+    let all = main.ok("bom", json!({"occurrence":"2"})).await?;
+    assert_eq!(all["bom"]["total"], 2, "{all}");
+    let single = main
+        .ok("bom", json!({"occurrence":"2","query":"FAST-A"}))
+        .await?;
+    assert_eq!(single["bom"]["total"], 1);
+    let row = &single["bom"]["items"][0];
+    let candidates = row["candidates"].as_array().ok_or("缺少候选")?;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["occurrenceId"], "2");
+    assert_eq!(candidates[0]["basis"]["kind"], "name");
+    assert_eq!(candidates[0]["contested"], true);
+    assert!(row["materialProposal"].is_null());
+    let missing = main.ok("bom", json!({"occurrence":"2/1"})).await?;
+    assert_eq!(missing["bom"]["total"], 0);
+    main.blocked("bom", json!({"occurrence":"../2"})).await?;
     Ok(())
 }
 

@@ -20,12 +20,12 @@ import type { Reference } from "../model/Reference";
 import type { UserMessage } from "../model/UserMessage";
 import { discardAttachmentDraft } from "./attachmentDraft";
 import { ChatProjectContext } from "./ChatProjectContext";
-import { ChatStarters, starterPrompts } from "./ChatStarters";
+import { ChatStarters, starterPrompts, WHOLE_BOOK } from "./ChatStarters";
 import { Composer } from "./Composer";
 import { adoptDraft, readDraft, rememberConversation, saveDraft, selectedConversationId } from "./drafts";
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
-import { Ledger } from "./Ledger";
+import type { ChatProgress } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { runningTurnActivity, waitingQuestionIds } from "./replay";
 import { TranscriptNavigator, type QuestionsOpener, type TranscriptJump } from "./TranscriptNavigator";
@@ -39,7 +39,7 @@ import { configuredModelSpec, defaultModel, usableModels, type SettingsState } f
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
   ws, draftProjectId = ws?.projectId, folder, focus, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, visible, settingsActive = false,
-  onNavigate, onNavigateReference,
+  onNavigate, onNavigateReference, onProgress, onOpenImage,
 }: {
   ws?: Workspace;
   /** 项目明细尚在加载时，也按已经选定的项目隔离未发输入。 */
@@ -51,11 +51,14 @@ export function ChatPanel({
   onOpenChangePage?: (anchor: HTMLAnchorElement) => void;
   settings: SettingsState;
   projectNames: ReadonlyMap<string, string>;
-  onOpenProject?: (projectId: string) => void;
+  onOpenProject?: (projectId: string, keepChat?: boolean) => void;
   visible: boolean;
   settingsActive?: boolean;
   onNavigate: (route: Route, projectId?: string, workbook?: WorkbookLanding, stillCurrent?: () => boolean) => void;
   onNavigateReference?: (request: SentReferenceVisit, stillCurrent: () => boolean) => void;
+  /** 把当前会话的任务同步给侧边「进度」页签。 */
+  onProgress?: (progress: ChatProgress) => void;
+  onOpenImage?: ThreadContext["onOpenImage"];
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const latestSettings = useRef(ready);
@@ -88,6 +91,7 @@ export function ChatPanel({
   const restore = useRef<((text: string) => boolean) | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState("");
   const creating = useRef<Promise<string> | undefined>(undefined);
+  const awaitingProject = useRef<string | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
   const [session, setSession] = useState(0);
   const sessionRef = useRef(0);
@@ -138,6 +142,7 @@ export function ChatPanel({
 
   const open = useCallback((id: string | undefined) => {
     creating.current = undefined;
+    awaitingProject.current = undefined;
     sessionRef.current += 1;
     setSession(sessionRef.current);
     selectCid(id);
@@ -175,10 +180,11 @@ export function ChatPanel({
     if (cid) return Promise.resolve(cid);
     const carried = own;
     const at = sessionRef.current;
-    creating.current ??= createConversation({ projectId: ws?.projectId, mode, model }).then(
+    creating.current ??= createConversation({ projectId: draftProjectId, mode, model }).then(
       (c) => {
         if (sessionRef.current === at) {
           adoptDraft(c.id, draftProjectId);
+          if (!draftProjectId) awaitingProject.current = c.id;
           selectCid(c.id);
           setPicked({ ...carried, cid: c.id });
         }
@@ -200,7 +206,8 @@ export function ChatPanel({
       const id = await ensure();
       if (!stillActive() || stillAllowed?.() === false) return;
       if (!configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
-      await sendMessage(id, message, mode, model, interrupt);
+      const expectWorkbook = mode === "dispatch" && message.text.startsWith(WHOLE_BOOK.prompt);
+      await sendMessage(id, message, mode, model, interrupt, expectWorkbook);
       // 发出时输入框可能已经卸下（例如刚换了项目），记着的输入也要清掉。
       saveDraft(id, { text: "", mentions: [], attachments: [] });
       sent = true;
@@ -220,6 +227,11 @@ export function ChatPanel({
   const groups = groupByProject(conversations.list, projectNames);
 
   const owner = view?.conversation.id === cid ? view?.conversation.projectId : undefined;
+  useEffect(() => {
+    if (!owner || !cid || awaitingProject.current !== cid || activeCid.current !== cid || selectedProjectId()) return;
+    awaitingProject.current = undefined;
+    onOpenProject?.(owner, true);
+  }, [owner, cid, onOpenProject]);
   const foreignEmptyOwner = owner && owner !== ws?.projectId && !state.items.length && !error && settings.status === "ready"
     ? owner : undefined;
   const headerWorkspace = ws && ws.project.id === ws.projectId && (selectedProjectId() ?? ws.projectId) === ws.projectId
@@ -260,6 +272,10 @@ export function ChatPanel({
   }, [settingsActive, visible, session, ws?.projectId, cid, usable, feedAvailable, settings.status]);
   const scopedWorkspace = !cid || (view && owner === ws?.projectId) ? ws : undefined;
   const stillActive = () => sessionRef.current === session && (selectedProjectId() ?? ws?.projectId) === ws?.projectId;
+  useEffect(() => {
+    if (!onProgress) return;
+    onProgress({ cid, tasks: state.tasks, connected: feedAvailable, run });
+  }, [onProgress, cid, state.tasks, feedAvailable, run]);
   const runningKey = cid && state.running ? JSON.stringify([cid, state.running.id]) : undefined;
   const stop = useControlRequest(runningKey);
   const stopping = controlPending(stop.phase);
@@ -295,6 +311,7 @@ export function ChatPanel({
     });
   }, [cid]);
   const ctx: ThreadContext = {
+    onOpenImage,
     onLocateQuestion: locateQuestion,
     cadReplyPending: (id) => cadReplies.has(JSON.stringify([cid, id])),
     onCadReplyPending: trackCadReply,
@@ -390,6 +407,7 @@ export function ChatPanel({
   );
 
   let body: ReactNode;
+  let welcome = false;
   if (settings.status === "loading" || missing || (cid && !view && !error)) {
     body = <Centered><Spinner aria-label="读取中" className="size-5 text-muted-foreground" /></Centered>;
   } else if (settings.status === "off") {
@@ -428,15 +446,14 @@ export function ChatPanel({
       </Notice>
     );
   } else if (!state.items.length) {
+    welcome = true;
     body = (
-      <Centered>
-        <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} mode={mode} draft={draft}
-          opened={Boolean(cid)} canEdit={feedAvailable} onCompose={() => input.current?.focus()}
-          onNavigate={onNavigate} onPickWorkbook={feedAvailable ? () => pick.current?.() : undefined} onFill={(prompt) => {
-            setDraft((previous) => previous || prompt);
-            input.current?.focus();
-          }} />
-      </Centered>
+      <ChatStarters workspace={scopedWorkspace} folder={scopedWorkspace ? folder : undefined} focus={scopedWorkspace ? focus : undefined} mode={mode} draft={draft}
+        opened={Boolean(cid)} canEdit={feedAvailable} onCompose={() => input.current?.focus()}
+        onNavigate={onNavigate} onPickWorkbook={feedAvailable ? () => pick.current?.() : undefined} onFill={(prompt) => {
+          setDraft((previous) => previous || prompt);
+          input.current?.focus();
+        }} />
     );
   } else {
     body = (
@@ -450,10 +467,21 @@ export function ChatPanel({
     );
   }
 
+  const composer = (
+    <Composer draftKey={cid} draftProjectId={draftProjectId} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
+      attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
+      focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
+      running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
+      stopPhase={stop.phase} restoreRef={restore}
+      commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
+      alert={alert} onNavigate={onNavigate}
+      ensureConversation={ensure} onSend={send} onStop={onStop} />
+  );
+
   return (
     <section ref={chatRegion} tabIndex={-1} aria-label="对话"
       className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
-      <MessageScrollerProvider key={cid} autoScroll>
+      <MessageScrollerProvider key={session} autoScroll>
       <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
         <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
         <div className="min-w-0 flex-1 @min-[34rem]/agent:flex @min-[34rem]/agent:items-center @min-[34rem]/agent:gap-2">
@@ -522,20 +550,23 @@ export function ChatPanel({
           </Tooltip>}
         </div>
       </header>
-      <div className="flex min-h-0 flex-1 flex-col">{body}</div>
-      </MessageScrollerProvider>
-      {enabled && (
-        <div className="mx-auto w-full max-w-[52rem] shrink-0 px-2 pt-1.5 pb-2 @min-[28rem]/agent:px-5 @min-[28rem]/agent:pb-4 @min-[44rem]/agent:px-8">
-          <Composer key={session} draftKey={cid} draftProjectId={draftProjectId} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
-            attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
-            focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
-            running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
-            stopPhase={stop.phase} restoreRef={restore}
-            commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
-            ledger={<Ledger tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />} alert={alert} onNavigate={onNavigate}
-            ensureConversation={ensure} onSend={send} onStop={onStop} />
+      <div className={welcome
+        ? "flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-3 py-6 @min-[28rem]/agent:px-6"
+        : "flex min-h-0 flex-1 flex-col"}>
+        <div className={welcome
+          ? "my-auto flex w-full max-w-[46rem] flex-col items-center gap-5"
+          : "flex min-h-0 flex-1 flex-col"}>
+          {body}
+          {enabled && (
+            <div className={welcome
+              ? "w-full"
+              : "mx-auto w-full max-w-[52rem] shrink-0 px-2 pt-1.5 pb-2 @min-[28rem]/agent:px-5 @min-[28rem]/agent:pb-4 @min-[44rem]/agent:px-8"}>
+              {composer}
+            </div>
+          )}
         </div>
-      )}
+      </div>
+      </MessageScrollerProvider>
     </section>
   );
 }
