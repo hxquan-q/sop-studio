@@ -371,7 +371,33 @@ fn solidcraft_stdio_peer() -> Result {
                         } else {
                             20
                         };
-                        json!({"name":"BR-1200","bodies":[{"component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]})
+                        let occ = params["path"]
+                            .as_array()
+                            .and_then(|steps| steps.last())
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default();
+                        json!({
+                            "name": "BR-1200",
+                            "coordinate_frame": "world",
+                            "occurrence": occ,
+                            "path": params["path"],
+                            "body_count": 1,
+                            "bodies": [{"name":"Bracket","component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]
+                        })
+                    }
+                    Some("inspect.clearance") => {
+                        let hold = trace_path.with_extension("hold");
+                        if hold.exists() {
+                            fs::write(trace_path.with_extension("entered"), b"")?;
+                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                            while hold.exists() {
+                                if std::time::Instant::now() >= deadline {
+                                    return Err("test clearance timed out".into());
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        json!({"pairs":[]})
                     }
                     Some("browser.visibility") => {
                         if params["isolate"] == true {
@@ -949,6 +975,69 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
     let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
     assert_eq!(drafts.as_array().ok_or("drafts")?.len(), 1);
     studio.tool("generate", json!({}), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn aborted_cad_clearance_releases_solidcraft_lock_for_next_query() -> Result {
+    let studio = Studio::new(None)?;
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+
+    // 先启动会卡在 inspect.clearance 的请求，进入引擎后直接丢弃请求 Future（模拟 MCP 客户端超时断连）。
+    let entered = studio.dir.path().join("rpc.entered");
+    let aborted = tokio::select! {
+        res = studio.tool(
+            "cad_clearance",
+            json!({"occurrences": ["2/6"], "against": ["3/6"], "clearance": 10.0}),
+            true,
+        ) => {
+            return Err(format!("阻塞中的 cad_clearance 不应提前返回：{res:?}").into());
+        }
+        res = tokio::time::timeout(Duration::from_secs(8), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => {
+            res?;
+            true
+        }
+    };
+    assert!(aborted);
+
+    // hold 仍在磁盘上（未取消的对端会再占锁 10 秒）；取消传播应尽快杀掉对端并释放锁。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"cad_properties","arguments":{"occurrence":"2/6"}
+        }});
+        let (status, bytes) = studio
+            .request(
+                Method::POST,
+                &format!("/mcp/{}/main", studio.conversation),
+                Some(&call),
+                true,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&bytes)?;
+        let result = &response["result"];
+        if result["isError"] != true {
+            let body: Value = serde_json::from_str(
+                result["content"][0]["text"]
+                    .as_str()
+                    .ok_or("cad_properties")?,
+            )?;
+            assert_eq!(body["occurrence"], "2/6");
+            break;
+        }
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("断连后会话锁未释放：{text}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fs::remove_file(hold)?;
     Ok(())
 }
 

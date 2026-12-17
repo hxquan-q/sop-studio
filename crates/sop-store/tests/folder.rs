@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use sop_ingest::{ProductDraft, ProjectMeta, import_project};
 use sop_model::{
-    Actor, FileRole, FolderImport, OperationKind, ProjectPatch, Quantity, Severity, SignGate,
-    Source, SourceKind, SourceState, Verdict,
+    Actor, FileRole, FolderImport, OperationKind, Panel, ProjectPatch, Quantity, Rect, Severity,
+    SignGate, Source, SourceKind, SourceState, Verdict,
 };
 use sop_store::{
     FolderCache, FolderScan, ImportPlan, RecipeMaterial, RecipeUpdate, ScanOutcome, SourceFile,
@@ -1424,4 +1424,71 @@ fn secondary_bom_keeps_child_shortage_when_only_unrelated_part_is_allocated() ->
 #[test]
 fn secondary_bom_accepts_child_as_covered_when_its_parent_is_allocated_whole() -> TestResult {
     audit_secondary_bom_allocation("PART-A", false)
+}
+
+#[test]
+fn output_dir_files_are_not_recognized_as_controlled_sources() -> TestResult {
+    let dir = TempDir::new()?;
+    let folder = stocked(dir.path())?;
+    let mut store = Store::open(dir.path().join("data-1"))?;
+    let id = store.open_folder(path_str(&folder)?)?.id;
+    let cache = FolderCache::default();
+    let plan = ready(scan(&store, &cache, &id)?)?;
+    import(&mut store, &id, &plan)?;
+
+    // 在 A01 上放一张图位并生成带图工作簿到「输出/」，确保其字节满足 finished_sop 的识别条件。
+    let mut pages = store.pages(&id)?;
+    let media = store.project_file(&id, "media")?;
+    fs::create_dir_all(&media)?;
+    fs::write(media.join("a01.png"), b"\x89PNG\r\n\x1a\n")?;
+    let a01 = pages
+        .iter_mut()
+        .find(|page| page.id == "A01")
+        .ok_or("缺少 A01")?;
+    a01.panels.push(Panel {
+        id: "Panel_A01_0".into(),
+        view_id: "Panel_A01_0".into(),
+        image: "media/a01.png".into(),
+        rect: Rect {
+            x: 0,
+            y: 0,
+            cx: 360_000,
+            cy: 360_000,
+        },
+    });
+    store.put_project(&store.project(&id)?, &pages)?;
+    let rev = store.generate(&id)?;
+    let (_, bytes) = store.revision_bytes(&id, rev.number)?;
+    let output_name = format!("输出/{}_R{}.xlsx", store.project(&id)?.name, rev.number);
+    assert!(folder.join(&output_name).is_file());
+    assert_eq!(
+        roles(&scan(&store, &cache, &id)?, &output_name),
+        Some([FileRole::Revision].as_slice())
+    );
+
+    // 在根目录放一份同样满足成品 SOP 特征的参考件，并在「输出/」里再放一份 BOM 和路线副本。
+    fs::write(folder.join("参考SOP.xlsx"), &bytes)?;
+    fs::write(
+        folder.join("输出/导出清单.xlsx"),
+        workbook(&[("BOM", bom_sheet())])?,
+    )?;
+    fs::write(folder.join("输出/导出路线.csv"), ROUTE)?;
+
+    // 换用全新的存储重新打开该文件夹：没有历史修订记录时，「输出/」下的文件也不能被误认成原件或参考版式。
+    let mut fresh = Store::open(dir.path().join("data-2"))?;
+    let reopened = fresh.open_folder(path_str(&folder)?)?.id;
+    let scanned = scan(&fresh, &FolderCache::default(), &reopened)?;
+    assert_eq!(
+        roles(&scanned, "参考SOP.xlsx"),
+        Some([FileRole::FinishedSop].as_slice())
+    );
+    assert_eq!(roles(&scanned, &output_name), Some([].as_slice()));
+    assert_eq!(roles(&scanned, "输出/导出清单.xlsx"), Some([].as_slice()));
+    assert_eq!(roles(&scanned, "输出/导出路线.csv"), Some([].as_slice()));
+    let next = ready(scanned)?;
+    assert_eq!(
+        next.sop.as_ref().map(|file| file.rel.as_str()),
+        Some("参考SOP.xlsx")
+    );
+    Ok(())
 }

@@ -26,6 +26,9 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 冷读大装配实测接近 36 分钟，留足余量。
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// `inspect.clearance` 在大装配体上容易耗时过长，超时须低于 Rebon 的 30 s HTTP MCP 限时，
+/// 以便 Studio 先于客户端断连返回明确提示并释放共享会话锁。
+const CLEARANCE_TIMEOUT: Duration = Duration::from_secs(24);
 
 /// 白模基底色（用于背景参照件/腔体与白模细节图），高对比浅灰白，呈现干净工程白模质感。
 const WHITE_MODEL: &str = "#ECEFF3";
@@ -397,7 +400,7 @@ impl Renderer {
     /// 用 SolidCraft 原生干涉与间距检查比较实体。
     pub fn inspect_clearance(&mut self, params: Value) -> Result<Value, RenderError> {
         self.session
-            .command("inspect.clearance", params, STEP_TIMEOUT)
+            .command("inspect.clearance", params, CLEARANCE_TIMEOUT)
     }
 
     /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
@@ -2182,6 +2185,40 @@ mod tests {
         assert_eq!(display_name("密封圈:1"), "密封圈");
         assert_eq!(display_name("A:B"), "A:B");
         assert_eq!(display_name(":3"), ":3");
+    }
+
+    #[test]
+    fn inspect_clearance_uses_timeout_below_mcp_transport_limit() -> Result<(), RenderError> {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Option<Duration>>>);
+        impl Link for Shared {
+            fn tool(
+                &mut self,
+                name: &str,
+                arguments: Value,
+                timeout: Duration,
+            ) -> Result<Value, RenderError> {
+                assert_eq!(name, "call_command");
+                assert_eq!(arguments["id"], "inspect.clearance");
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(timeout);
+                Ok(json!({ "pairs": [] }))
+            }
+            fn is_broken(&self) -> bool {
+                false
+            }
+            fn mark_broken(&mut self) {}
+        }
+        let mut renderer = Renderer {
+            session: Box::new(Shared(std::sync::Arc::clone(&seen))),
+            version: "test".into(),
+            work_dir: PathBuf::new(),
+            shots: 0,
+        };
+        renderer.inspect_clearance(json!({ "bodies": ["A"], "against": ["B"] }))?;
+        let used = *seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(used, Some(CLEARANCE_TIMEOUT));
+        assert!(CLEARANCE_TIMEOUT < Duration::from_secs(30));
+        Ok(())
     }
 
     #[test]
