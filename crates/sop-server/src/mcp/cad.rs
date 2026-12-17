@@ -229,6 +229,28 @@ fn engine_error(error: RenderError) -> ApiError {
     }
 }
 
+/// 请求 Future 在等待阻塞线程期间被取消（如 MCP 客户端超时断连）时通知引擎中止并释放会话锁。
+struct AbortOnDrop(Option<Arc<AtomicBool>>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct CallSignals {
+    handed_off: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
+}
+
 fn explore(
     app: AppState,
     scope: Ctx,
@@ -236,8 +258,12 @@ fn explore(
     request: Request,
     exe: PathBuf,
     ready: oneshot::Sender<()>,
-    handed_off: Arc<AtomicBool>,
+    signals: CallSignals,
 ) -> ApiResult<Output> {
+    let CallSignals {
+        handed_off,
+        aborted,
+    } = signals;
     let mut slot = app.render_session.session.try_lock().map_err(|_| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -277,7 +303,8 @@ fn explore(
                         .conversation(&scope.cid)
                         .is_ok_and(|c| c.project_id == scope.project_id)
             } else {
-                !ready.as_ref().is_some_and(oneshot::Sender::is_closed)
+                !aborted.load(Ordering::Acquire)
+                    && !ready.as_ref().is_some_and(oneshot::Sender::is_closed)
                     && seat.is_current(&app, &store, &scope)
             }
         });
@@ -317,20 +344,27 @@ fn explore(
         } else {
             None
         };
-        let (state, ctx, caller) = (app.clone(), scope.clone(), seat.clone());
-        Some(
-            open.renderer
-                .with_cancellation(
-                    move || {
-                        !state
-                            .store
-                            .lock()
-                            .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
-                    },
-                    |renderer| request.run(renderer, unmatched.as_ref(), pid, &sha),
-                )
-                .map_err(engine_error)?,
-        )
+        let (state, ctx, caller, stop) = (
+            app.clone(),
+            scope.clone(),
+            seat.clone(),
+            Arc::clone(&aborted),
+        );
+        let outcome = open.renderer.with_cancellation(
+            move || {
+                stop.load(Ordering::Acquire)
+                    || !state
+                        .store
+                        .lock()
+                        .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
+            },
+            |renderer| request.run(renderer, unmatched.as_ref(), pid, &sha),
+        );
+        let broken = open.renderer.is_broken();
+        if broken {
+            *slot = None;
+        }
+        Some(outcome.map_err(engine_error)?)
     };
     drop(slot);
     if source(&app, &scope)?.1 != sha
@@ -401,10 +435,16 @@ pub(super) async fn execute(
         .ok_or_else(|| ApiError::bad_request("本机未配置 SolidCraft"))?;
     let (ready, mut opened) = oneshot::channel();
     let handed_off = Arc::new(AtomicBool::new(false));
-    let owner = Arc::clone(&handed_off);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let mut guard = AbortOnDrop(Some(Arc::clone(&aborted)));
+    let signals = CallSignals {
+        handed_off: Arc::clone(&handed_off),
+        aborted: Arc::clone(&aborted),
+    };
     let (app, scope, seat) = (state.clone(), ctx.clone(), caller.clone());
-    let task =
-        tokio::task::spawn_blocking(move || explore(app, scope, seat, request, exe, ready, owner));
+    let task = tokio::task::spawn_blocking(move || {
+        explore(app, scope, seat, request, exe, ready, signals)
+    });
     if let Some(chat) = &state.chat
         && tokio::time::timeout(Duration::from_secs(15), &mut opened)
             .await
@@ -412,6 +452,7 @@ pub(super) async fn execute(
     {
         let watch = chat.job_watch(state, &ctx.cid, &ctx.turn_id)?;
         handed_off.store(true, Ordering::Release);
+        guard.disarm();
         drop(opened);
         tokio::spawn(async move {
             let notice = match task.await {
@@ -424,7 +465,9 @@ pub(super) async fn execute(
             json!({"status":"preparing", "note":"正在打开模型，尚无几何结果。主 Agent 结束本段回复即可，本轮不会因此结束，模型就绪时会收到通知；不要轮询。"}),
         ));
     }
-    task.await.map_err(|_| ApiError::internal("CAD 查询中断"))?
+    let result = task.await.map_err(|_| ApiError::internal("CAD 查询中断"))?;
+    guard.disarm();
+    result
 }
 
 #[cfg(test)]

@@ -250,6 +250,7 @@ impl Session {
                 {
                     self.broken = true;
                     let _ = self.child.kill();
+                    let _ = self.child.wait();
                     return Err(RenderError::Broken);
                 }
                 check_at = now + Duration::from_secs(1);
@@ -277,6 +278,7 @@ impl Session {
                 Err(RecvTimeoutError::Timeout) => {
                     self.broken = true;
                     let _ = self.child.kill();
+                    let _ = self.child.wait();
                     return Err(RenderError::Timeout {
                         method: method.to_owned(),
                         seconds: timeout.as_secs(),

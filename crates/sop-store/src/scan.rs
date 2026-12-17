@@ -15,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::create::is_step;
 use crate::error::{Result, StoreError, io_at};
-use crate::folder::{FolderSnapshot, digest, ingest_error};
+use crate::folder::{FolderSnapshot, OUTPUT_DIR, digest, ingest_error};
 
 /// 往下最多列到第几层（文件夹本身是第 1 层）。
 const MAX_DEPTH: usize = 4;
@@ -265,22 +265,42 @@ fn scan_files(
     let want_digest = !snapshot.revisions.is_empty();
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (recognition, digest) = match cache.known(&entry.path, entry.version, want_digest) {
-            Ok(Some(known)) => known,
-            Ok(None) => continue,
-            // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
-            Err(_) => (
-                Recognition {
-                    roles: Vec::new(),
-                    zip: false,
-                },
-                None,
-            ),
+        let recognized = if in_output_dir(&entry.rel) {
+            let mut roles = Vec::new();
+            if want_digest {
+                match zip_head(&entry.path) {
+                    Ok(true)
+                        if cache
+                            .digest(&entry.path, entry.version)
+                            .is_ok_and(|d| snapshot.revisions.contains(&d)) =>
+                    {
+                        roles.push(FileRole::Revision);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {}
+                }
+            }
+            roles
+        } else {
+            let (recognition, digest) = match cache.known(&entry.path, entry.version, want_digest) {
+                Ok(Some(known)) => known,
+                Ok(None) => continue,
+                // 正被别的程序独占（如还在写入）：这次认不出，不记缓存，下次再认。
+                Err(_) => (
+                    Recognition {
+                        roles: Vec::new(),
+                        zip: false,
+                    },
+                    None,
+                ),
+            };
+            let mut roles = recognition.roles;
+            if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
+                roles.push(FileRole::Revision);
+            }
+            roles
         };
-        let mut recognized = recognition.roles;
-        if digest.is_some_and(|d| snapshot.revisions.contains(&d)) {
-            recognized.push(FileRole::Revision);
-        }
         let assigned = snapshot
             .assigned
             .iter()
@@ -543,6 +563,26 @@ fn list(root: &Path) -> Result<(Vec<Entry>, bool)> {
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok((out, truncated))
+}
+
+/// Studio 写进输出目录的文件只列出并按摘要核对修订，不作为受控原件参与角色识别。
+fn in_output_dir(rel: &str) -> bool {
+    rel.strip_prefix(OUTPUT_DIR)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn zip_head(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let mut read = 0;
+    while read < magic.len() {
+        let n = file.read(&mut magic[read..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        read += n;
+    }
+    Ok(&magic == b"PK\x03\x04")
 }
 
 /// 按内容识别，不看扩展名和文件名：STEP 看文件头；路线、BOM 用导入时的解析试读；
