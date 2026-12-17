@@ -668,7 +668,9 @@ fn preparing(run: &StepRun) -> bool {
                     .get("text")
                     .and_then(Value::as_str)
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                    .is_some_and(|reply| reply.get("status").and_then(Value::as_str) == Some("preparing"))
+                    .is_some_and(|reply| {
+                        reply.get("status").and_then(Value::as_str) == Some("preparing")
+                    })
             })
         })
 }
