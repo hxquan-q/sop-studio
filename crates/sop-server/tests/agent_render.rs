@@ -365,25 +365,47 @@ fn solidcraft_stdio_peer() -> Result {
             (Some("tools/call"), Some("call_command")) => {
                 let params = &args["params"];
                 match args["id"].as_str() {
-                    Some("occurrence.properties") => {
-                        let x = if params["path"] == json!([2, 6]) {
-                            0
+                    Some("component.list") => {
+                        let scene_file = trace_path.with_extension("scene");
+                        if scene_file.is_file() {
+                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            scene["components"].clone()
                         } else {
-                            20
-                        };
-                        let occ = params["path"]
-                            .as_array()
-                            .and_then(|steps| steps.last())
-                            .and_then(Value::as_u64)
-                            .unwrap_or_default();
-                        json!({
-                            "name": "BR-1200",
-                            "coordinate_frame": "world",
-                            "occurrence": occ,
-                            "path": params["path"],
-                            "body_count": 1,
-                            "bodies": [{"name":"Bracket","component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]
-                        })
+                            repeated_assembly()
+                        }
+                    }
+                    Some("occurrence.properties") => {
+                        let scene_file = trace_path.with_extension("scene");
+                        if scene_file.is_file() {
+                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            let key = params["path"]
+                                .as_array()
+                                .ok_or("path")?
+                                .iter()
+                                .map(|n| n.as_u64().unwrap_or_default().to_string())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            scene["properties"][&key].clone()
+                        } else {
+                            let x = if params["path"] == json!([2, 6]) {
+                                0
+                            } else {
+                                20
+                            };
+                            let occ = params["path"]
+                                .as_array()
+                                .and_then(|steps| steps.last())
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            json!({
+                                "name": "BR-1200",
+                                "coordinate_frame": "world",
+                                "occurrence": occ,
+                                "path": params["path"],
+                                "body_count": 1,
+                                "bodies": [{"name":"Bracket","component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]
+                            })
+                        }
                     }
                     Some("inspect.clearance") => {
                         let hold = trace_path.with_extension("hold");
@@ -397,7 +419,22 @@ fn solidcraft_stdio_peer() -> Result {
                                 std::thread::sleep(Duration::from_millis(10));
                             }
                         }
-                        json!({"pairs":[]})
+                        let scene_file = trace_path.with_extension("scene");
+                        if scene_file.is_file() {
+                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            scene["clearance"].clone()
+                        } else {
+                            json!({"pairs":[]})
+                        }
+                    }
+                    Some("inspect.hole_stacks") => {
+                        let scene_file = trace_path.with_extension("scene");
+                        if scene_file.is_file() {
+                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            scene["hole_stacks"].clone()
+                        } else {
+                            json!({"stacks":[],"lone":[],"unchecked":[]})
+                        }
                     }
                     Some("browser.visibility") => {
                         if params["isolate"] == true {
@@ -406,18 +443,47 @@ fn solidcraft_stdio_peer() -> Result {
                         json!({})
                     }
                     Some("appearance.assign") => {
-                        assert_eq!(params["components"], json!(["90"]));
+                        let scene_file = trace_path.with_extension("scene");
+                        if !scene_file.is_file() {
+                            assert_eq!(params["components"], json!(["90"]));
+                        }
                         json!({})
                     }
                     Some("view.pick") => {
                         let count = params["rays"].as_array().ok_or("pick rays")?.len();
                         assert!(!isolated.is_empty() && count.is_multiple_of(isolated.len()));
+                        let scene_file = trace_path.with_extension("scene");
+                        let props = if scene_file.is_file() {
+                            let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            Some(scene["properties"].clone())
+                        } else {
+                            None
+                        };
                         let hits: Vec<_> = (0..count)
                             .map(|i| {
                                 let k = i / (count / isolated.len());
-                                // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
-                                let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
-                                json!([{"point":[x,2,4],"occurrence":isolated[k]}])
+                                if let Some(ref props) = props {
+                                    let key = isolated[k]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .map(|n| n.as_u64().unwrap_or_default().to_string())
+                                        .collect::<Vec<_>>()
+                                        .join("/");
+                                    let bbox = &props[&key]["bodies"][0]["bbox"];
+                                    let cx = (bbox["min"][0].as_f64().unwrap_or(0.0)
+                                        + bbox["max"][0].as_f64().unwrap_or(4.0))
+                                        * 0.5;
+                                    let cy = (bbox["min"][1].as_f64().unwrap_or(0.0)
+                                        + bbox["max"][1].as_f64().unwrap_or(4.0))
+                                        * 0.5;
+                                    let cz = bbox["max"][2].as_f64().unwrap_or(4.0);
+                                    json!([{"point":[cx,cy,cz],"occurrence":isolated[k]}])
+                                } else {
+                                    // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
+                                    let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
+                                    json!([{"point":[x,2,4],"occurrence":isolated[k]}])
+                                }
                             })
                             .collect();
                         json!({"hits":hits})
@@ -1360,6 +1426,173 @@ async fn cancelled_render_leaves_no_panel_and_records_a_terminal_job() -> Result
         studio.finish(&fresh["jobId"], 10).await?["state"]["kind"],
         "done"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cad_group_clusters_multi_bom_composite_copies_and_isolated_preview_renders_without_context()
+-> Result {
+    let studio = Studio::new(None)?;
+    // 构造一个拍平装配：底板(1/1) 上装有两套同款复合结构（各含支架 + 衬套 + 螺钉），
+    // 其中第二套的螺钉(1/7)在 STEP 中未匹配 BOM，用来验证 extraNeighbors 发现未匹配件。
+    let components = json!({"components": [
+        {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
+            {"id": 1, "component": 10, "name": "Chassis:1"},
+            {"id": 2, "component": 20, "name": "BracketA:1"},
+            {"id": 3, "component": 30, "name": "BushingA:1"},
+            {"id": 4, "component": 40, "name": "ScrewA:1"},
+            {"id": 5, "component": 20, "name": "BracketB:2"},
+            {"id": 6, "component": 30, "name": "BushingB:2"},
+            {"id": 7, "component": 50, "name": "UnknownPart:1"}
+        ]},
+        {"id": 10, "name": "CHASSIS", "parent": 1, "bodies": ["ChassisBody"], "children": []},
+        {"id": 20, "name": "BR-200", "parent": 1, "bodies": ["BracketBody"], "children": []},
+        {"id": 30, "name": "BS-300", "parent": 1, "bodies": ["BushingBody"], "children": []},
+        {"id": 40, "name": "SC-400", "parent": 1, "bodies": ["ScrewBody"], "children": []},
+        {"id": 50, "name": "PART_99", "parent": 1, "bodies": ["ExtraScrewBody"], "children": []}
+    ]});
+    let prop = |path: Value, name: &str, body: &str, comp: u64, x: f64| {
+        let occ = path
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        json!({
+            "name": name,
+            "coordinate_frame": "world",
+            "occurrence": occ,
+            "path": path,
+            "body_count": 1,
+            "bodies": [{"name": body, "component": comp, "path": path, "bbox": {"min": [x, 0.0, 0.0], "max": [x + 4.0, 4.0, 4.0]}}]
+        })
+    };
+    let scene = json!({
+        "components": components,
+        "properties": {
+            "1": prop(json!([1]), "Chassis:1", "ChassisBody", 10, -50.0),
+            "2": prop(json!([2]), "BracketA:1", "BracketBody", 20, 0.0),
+            "3": prop(json!([3]), "BushingA:1", "BushingBody", 30, 2.0),
+            "4": prop(json!([4]), "ScrewA:1", "ScrewBody", 40, 2.0),
+            "5": prop(json!([5]), "BracketB:2", "BracketBody (BracketB:2)", 20, 100.0),
+            "6": prop(json!([6]), "BushingB:2", "BushingBody (BushingB:2)", 30, 102.0),
+            "7": prop(json!([7]), "UnknownPart:1", "ExtraScrewBody", 50, 102.0)
+        },
+        "clearance": {
+            "overlaps": [
+                {"body_a": "BracketBody", "body_b": "BushingBody"},
+                {"body_a": "BracketBody (BracketB:2)", "body_b": "BushingBody (BushingB:2)"},
+                {"body_a": "BracketBody", "body_b": "ChassisBody"},
+                {"body_a": "BracketBody (BracketB:2)", "body_b": "ChassisBody"}
+            ],
+            "near": [
+                {"body_a": "BushingBody (BushingB:2)", "body_b": "ExtraScrewBody", "distance": 0.2}
+            ]
+        },
+        "hole_stacks": {
+            "stacks": [{
+                "axis": [0.0, 0.0, 1.0],
+                "start": [2.0, 2.0, 0.0],
+                "end": [2.0, 2.0, 4.0],
+                "grip_mm": 4.0,
+                "layers": [
+                    {"body": "BracketBody", "d_mm": 3.2, "t": [0.0, 2.0]},
+                    {"body": "ScrewBody", "d_mm": 3.0, "t": [0.0, 4.0]}
+                ]
+            }],
+            "lone": [],
+            "unchecked": []
+        }
+    });
+    fs::write(
+        studio.dir.path().join("rpc.scene"),
+        serde_json::to_vec(&scene)?,
+    )?;
+
+    // 改写归档 ingest.json 里的 BOM 行与匹配结果
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let ingest_path = store.project_file(PROJECT, "ingest.json")?;
+    let mut archive: Value = serde_json::from_slice(&fs::read(&ingest_path)?)?;
+    let bom_line = |row: u32, seq: &str, parent: Option<&str>, name: &str, dwg: &str| {
+        json!({
+            "row": row,
+            "sequence": seq,
+            "parentSequence": parent,
+            "partNo": format!("P-{row}"),
+            "drawingNo": dwg,
+            "name": name,
+            "quantity": {"kind": "count", "value": 2},
+            "qtyProduct": {"kind": "count", "value": 2},
+            "unit": "件",
+            "keyMaterial": false,
+            "source": {"kind": "bom", "reference": format!("第 {row} 行")}
+        })
+    };
+    let cand = |occ: &str, name: &str, dwg: &str| {
+        json!({
+            "occurrenceId": occ,
+            "path": [name],
+            "component": dwg,
+            "bodyCount": 1,
+            "subtreeBodyCount": 1,
+            "basis": {"kind": "drawing", "drawingNo": dwg, "needsConfirmation": false},
+            "rank": 1
+        })
+    };
+    archive["bom"] = json!([
+        bom_line(10, "1", None, "支架组件", "ASM-100"),
+        bom_line(11, "1.1", Some("1"), "支架", "BR-200"),
+        bom_line(12, "1.2", Some("1"), "衬套", "BS-300"),
+        bom_line(13, "1.3", Some("1"), "螺钉", "SC-400")
+    ]);
+    archive["matches"] = json!({
+        "lines": [
+            {"row": 10, "candidates": []},
+            {"row": 11, "candidates": [cand("2", "BracketA:1", "BR-200"), cand("5", "BracketB:2", "BR-200")]},
+            {"row": 12, "candidates": [cand("3", "BushingA:1", "BS-300"), cand("6", "BushingB:2", "BS-300")]},
+            {"row": 13, "candidates": [cand("4", "ScrewA:1", "SC-400")]}
+        ],
+        "unmatchedOccurrences": [
+            {"occurrenceId": "1", "path": ["Chassis:1"], "componentName": "CHASSIS", "bodies": ["ChassisBody"], "subtreeBodyCount": 1},
+            {"occurrenceId": "7", "path": ["UnknownPart:1"], "componentName": "PART_99", "bodies": ["ExtraScrewBody"], "subtreeBodyCount": 1}
+        ]
+    });
+    fs::write(&ingest_path, serde_json::to_vec(&archive)?)?;
+
+    // 传入父 BOM 行 10 并排除底板 "1"：自动展开子行 11/12/13，并聚出两套独立复合结构副本
+    let grouped = studio
+        .tool(
+            "cad_group",
+            json!({"bomRows": [10], "exclude": ["1"], "contactTolMm": 0.5}),
+            true,
+        )
+        .await?;
+    assert_eq!(grouped["mode"], "bomRows");
+    assert_eq!(grouped["resolvedBomRows"], json!([10, 11, 12, 13]));
+    assert_eq!(grouped["expandedParentRows"], json!([10]));
+    let items = grouped["items"].as_array().ok_or("groups")?;
+    assert_eq!(items.len(), 2, "排除底板后两套同款复合结构应拆成 2 个独立组: {grouped}");
+
+    // 第一套（3 件：支架+衬套+螺钉，其中螺钉经 hole_stacks 连入）排在前面；
+    // 已展开为子行的父容器行 10 不再计为缺失行。
+    assert_eq!(items[0]["memberCount"], 3);
+    assert_eq!(items[0]["coverage"]["missingRows"], json!([]));
+    assert_eq!(items[0]["coverage"]["complete"], true);
+
+    // 第二套（2 件：支架+衬套）缺螺钉行 13，但在 extraNeighbors 里抓出未匹配件 "7"
+    assert_eq!(items[1]["memberCount"], 2);
+    assert_eq!(items[1]["coverage"]["missingRows"], json!([13]));
+    assert_eq!(items[1]["coverage"]["complete"], false);
+    assert_eq!(items[1]["extraNeighbors"][0]["occurrence"], "7");
+    assert_eq!(items[1]["extraNeighbors"][0]["matchBasis"], "unmatched");
+
+    // 直接沿用第一套的 isolatedPreviewReuse 调 cad_preview，验证纯隔离无背景渲染
+    let mut preview_args = items[0]["isolatedPreviewReuse"].clone();
+    preview_args["intent"] = json!("复合结构独立展示");
+    let preview = studio.tool("cad_preview", preview_args, true).await?;
+    assert_eq!(preview["isolated"], true);
+    assert_eq!(preview["hasContext"], false);
+    assert_eq!(preview["reuse"]["context"], json!([]));
+    assert_eq!(preview["focus"].as_array().map(Vec::len), Some(3));
     Ok(())
 }
 

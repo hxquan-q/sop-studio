@@ -403,6 +403,12 @@ impl Renderer {
             .command("inspect.clearance", params, CLEARANCE_TIMEOUT)
     }
 
+    /// 在整机中找相互接触的实体间的对齐孔串，供复合结构物理成组辅助建边。
+    pub fn inspect_hole_stacks(&mut self) -> Result<Value, RenderError> {
+        self.session
+            .command("inspect.hole_stacks", json!({}), CLEARANCE_TIMEOUT)
+    }
+
     /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
     pub fn placed_occurrence(
         &mut self,
@@ -1876,6 +1882,30 @@ fn resolve_explode(
     let direction = match (explode.direction, union(focus), union(context)) {
         (Some(direction), _, _) => direction,
         (None, Some(focus), Some(context)) => sub(focus.center(), context.center()),
+        (None, Some(_), None) if focus.len() >= 2 => {
+            // 无参照件的多小件复合结构：以包围盒最大的主件为中心，其余件相对主件中心沿主向量拉开。
+            let main_idx = focus
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.bounds.diag().total_cmp(&b.bounds.diag()))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let main = focus[main_idx].bounds;
+            let others = focus
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != main_idx)
+                .map(|(_, p)| p.bounds)
+                .reduce(Bounds::union);
+            match others {
+                Some(others) => sub(others.center(), main.center()),
+                None => {
+                    return Err(RenderError::Invalid(
+                        "爆炸图不给方向时需要参照件".to_owned(),
+                    ));
+                }
+            }
+        }
         _ => {
             return Err(RenderError::Invalid(
                 "爆炸图不给方向时需要参照件".to_owned(),

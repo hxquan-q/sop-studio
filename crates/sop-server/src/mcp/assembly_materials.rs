@@ -67,6 +67,8 @@ fn candidate_entry(candidate: &MatchCandidate) -> Value {
         "occurrence": candidate.occurrence_id,
         "basis": basis_name(&candidate.basis),
         "bodyCount": candidate.body_count,
+        "subtreeBodyCount": candidate.effective_body_count(),
+        "isAssembly": candidate.is_assembly(),
         "rank": candidate.rank,
         "path": candidate.path.join(" / "),
         "component": candidate.component,
@@ -92,11 +94,11 @@ struct CandidateLists {
     contested_total: usize,
 }
 
-/// 与 cad_choice::choices 同一口径：有实体、未争用、完整图号或受控别名。
+/// 与 cad_choice::choices 同一口径：有实体（或含子件实体的子装配）、未争用、完整图号或受控别名。
 fn candidates(record: &IngestRecord, row: u32) -> CandidateLists {
     let mut lists = CandidateLists::default();
     for (candidate, is_contested) in ranked_candidates(record, row) {
-        if candidate.body_count > 0 {
+        if candidate.effective_body_count() > 0 {
             if is_contested {
                 lists.contested.push(candidate_entry(candidate));
             } else if is_weak_basis(&candidate.basis) {
@@ -365,6 +367,7 @@ mod tests {
             path: vec![occurrence.into()],
             component: String::new(),
             body_count,
+            subtree_body_count: body_count,
             basis,
             rank,
         }

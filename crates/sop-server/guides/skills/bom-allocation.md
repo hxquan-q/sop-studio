@@ -6,7 +6,8 @@
 
 - `cad_tree({groupByDefinition:true,unmatchedOnly:true})` 按定义汇总，`cad_tree({definitionId,unmatchedOnly:true})` 展开路径；传 `next` 为下一页 `offset`。同名不等于同定义。`cad_placements({definitionId})` 查该定义**全部**实例（含已匹配，单次最多 1024 条），按世界矩阵相同分组，重复组优先。`count` 是整组数，`occurrences` 是本页路径。同位只报疑点，不自行去重或扣减。
 - 从 `bom` 的 `specification`、图号和 `remark` 提取标准、尺寸、头型、牙型、材质与版次。拼音、缩写和数量只帮助找候选；用 `cad-illustration` 的拾取、拓扑和测量核对直径及端面距离，区分名义长度与含头部总长。记录冲突，不把相反偏差抵消，不自行推定公差或等效版次。
-- 对照 `sequence`、`parentSequence` 和装配父路径区分整套采购、内部子件、毛坯、加工阶段和替代分支。`bom` 每个候选的 `ancestorCandidate` 是同一行也命中的最近上级路径，`bodyCount` 是直属实体数。同图号连续嵌套先查最外层独立装配，不能每层都领料。计长先统一单位再对照总长；包装分摊、小数定额、无定额不能取整、归零或擅自当损耗。
+- 对照 `sequence`、`parentSequence` 和装配父路径区分整套采购、内部子件、毛坯、加工阶段和替代分支。`bom` 每个候选的 `ancestorCandidate` 是同一行也命中的最近上级路径，`bodyCount` 是直属实体数，`subtreeBodyCount` 是含全部后代的实体数，`isAssembly` 为真表示有子件实体的子装配节点（同样可作为可靠候选和关联/指认目标；父路径与子路径互斥，不能同时指认给两行或两页）。同图号连续嵌套先查最外层独立装配，不能每层都领料。计长先统一单位再对照总长；包装分摊、小数定额、无定额不能取整、归零或擅自当损耗。
+- 复合结构或装配件由多个小 BOM 行组成、且在 STEP 里拍平或跨节点分布时，先用 `cad_group({bomRows:[...], exclude:[腔体或大底板路径]})` 按物理接触与对齐孔串一次聚出独立的实例簇 `groups[]`；有父子层级的 BOM 传父行即可默认展开子行。核对 `coverage.missingRows` 与 `extraNeighbors`（接触到但不在目标行里的相邻件或未匹配件），再结合 `cad_topology` / `cad_measure` 核实尺寸后提议或指认，不靠候选顺序凑件。
 - 用 `bom({occurrence})` 按完整路径反查主表，`candidates` 只列该实例，`materialProposal` 仍是整行草稿。`contested` 表示其他行有同级或更强证据，即使关键词或分页没列出那一行。名称和规格写法等价仍是 `name` 弱证据，不能抵作图号。查不到关联不代表 STEP 里没有此件。
 - 主 Agent 可用 `propose_material({bomRow,stepSha256,occurrences,reason})` 提议有实体的未匹配件或仅本行命中的名称候选；已有完整图号或受控别名候选的行不另提关联草稿。理由列核查过的来源、测量值、差异和未决项。`bom` 的 `materialProposal` 与原始 `candidates` 分开；同一行重提整体替换并使旧选件失效，误关联可用空 `occurrences` 加撤回理由释放该行，再按正确行提议。出现 `materialProposalWarning` 时不能使用先前读过的提案。子 Agent 只交回调查依据。草稿不等于受控别名、分料、工程师裁定或待核结案。
 

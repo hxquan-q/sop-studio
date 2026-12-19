@@ -492,6 +492,7 @@ fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() ->
             path: vec![label.into()],
             component_name: label.into(),
             bodies: vec![],
+            subtree_body_count: 0,
         };
         let (report, _) = match_bom(&lines, &[occurrence], &[]);
         let ranks: Vec<_> = report

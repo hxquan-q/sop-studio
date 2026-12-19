@@ -111,6 +111,7 @@ enum Request {
     Pick(Pick),
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
+    Group(cad_group::GroupArgs),
     Preview(Box<cad_preview::Prepared>),
     Gallery(Vec<cad_preview::Subject>),
 }
@@ -144,6 +145,7 @@ impl Request {
             "cad_assembly_views" => cad_preview::assembly_subjects(args).map(Self::Gallery),
             "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
             "cad_holes" | "cad_clearance" => cad_inspect::parse(name, args).map(Self::Inspect),
+            "cad_group" => cad_group::parse(args).map(Self::Group),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -152,6 +154,8 @@ impl Request {
         self,
         renderer: &mut Renderer,
         unmatched: Option<&std::collections::HashSet<String>>,
+        record: Option<&IngestRecord>,
+        proposals: &[sop_model::MaterialProposal],
         pid: &str,
         sha: &str,
     ) -> Result<Inspection, RenderError> {
@@ -167,6 +171,7 @@ impl Request {
             }
             Self::Geometry(query) => query.run(renderer)?,
             Self::Inspect(query) => query.run(renderer)?,
+            Self::Group(args) => cad_group::run(renderer, args, record, proposals)?,
             Self::Preview(prepared) => {
                 let (meta, png) = cad_preview::run(renderer, &prepared)?;
                 return Ok(Inspection {
@@ -328,21 +333,33 @@ fn explore(
     let result = if warming {
         None
     } else {
-        let unmatched = if matches!(&request, Request::Tree(args) if args.unmatched_only()) {
+        let (unmatched, record, proposals) = if matches!(&request, Request::Tree(args) if args.unmatched_only()) {
             let store = app
                 .store
                 .lock()
                 .map_err(|_| ApiError::internal("项目存储不可用"))?;
-            Some(
-                require_ingest(&store, pid)?
-                    .matches
-                    .unmatched_occurrences
-                    .into_iter()
-                    .map(|o| o.occurrence_id)
-                    .collect(),
+            (
+                Some(
+                    require_ingest(&store, pid)?
+                        .matches
+                        .unmatched_occurrences
+                        .into_iter()
+                        .map(|o| o.occurrence_id)
+                        .collect(),
+                ),
+                None,
+                Vec::new(),
             )
+        } else if matches!(&request, Request::Group(_)) {
+            let store = app
+                .store
+                .lock()
+                .map_err(|_| ApiError::internal("项目存储不可用"))?;
+            let rec = ingest(&store, pid)?;
+            let props = store.material_proposals(pid).unwrap_or_default();
+            (None, rec, props)
         } else {
-            None
+            (None, None, Vec::new())
         };
         let (state, ctx, caller, stop) = (
             app.clone(),
@@ -358,7 +375,16 @@ fn explore(
                         .lock()
                         .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
             },
-            |renderer| request.run(renderer, unmatched.as_ref(), pid, &sha),
+            |renderer| {
+                request.run(
+                    renderer,
+                    unmatched.as_ref(),
+                    record.as_ref(),
+                    &proposals,
+                    pid,
+                    &sha,
+                )
+            },
         );
         let broken = open.renderer.is_broken();
         if broken {

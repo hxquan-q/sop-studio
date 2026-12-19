@@ -19,6 +19,21 @@ pub struct Occurrence {
     pub component_name: String,
     /// 该定义的直属几何体，不把所有后代几何体记为本层用量。
     pub bodies: Vec<String>,
+    /// 该实例及全部后代的几何体总数；旧归档缺此字段时为 0。
+    #[serde(default)]
+    pub subtree_body_count: usize,
+}
+
+impl Occurrence {
+    /// 兼容旧归档的有效实体数：有子树统计时取子树数，否则回退到直属实体数。
+    pub fn effective_body_count(&self) -> usize {
+        self.subtree_body_count.max(self.bodies.len())
+    }
+
+    /// 自身没有直属实体但后代有实体的子装配容器节点。
+    pub fn is_assembly(&self) -> bool {
+        self.bodies.is_empty() && self.subtree_body_count > 0
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,8 +161,60 @@ pub fn read_defined_occurrences(json: &[u8]) -> Result<Vec<(u64, Occurrence)>, I
                 path: parent_names,
                 component_name: definition.name.clone(),
                 bodies: definition.bodies.clone(),
+                subtree_body_count: 0,
             },
         ));
     }
+    // 列表顺序保证父实例先于子实例；逆序向直接父级累加后代实体数。
+    let mut subtree_counts = HashMap::<String, usize>::with_capacity(occurrences.len());
+    for (_, item) in occurrences.iter_mut().rev() {
+        let total = item.bodies.len()
+            + subtree_counts
+                .get(&item.occurrence_id)
+                .copied()
+                .unwrap_or(0);
+        item.subtree_body_count = total;
+        if let Some((parent, _)) = item.occurrence_id.rsplit_once('/') {
+            *subtree_counts.entry(parent.to_owned()).or_default() += total;
+        }
+    }
     Ok(occurrences)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtree_body_count_accumulates_nested_assemblies_and_keeps_empty_zero() {
+        let json = br#"{
+            "components": [
+                {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
+                    {"id": 10, "component": 2, "name": "SubAsm:1"},
+                    {"id": 20, "component": 5, "name": "EmptyAsm:1"}
+                ]},
+                {"id": 2, "name": "SubAsm", "parent": 1, "bodies": [], "children": [
+                    {"id": 11, "component": 3, "name": "Bracket:1"},
+                    {"id": 12, "component": 4, "name": "Screw:1"}
+                ]},
+                {"id": 3, "name": "Bracket", "parent": 2, "bodies": ["B1"], "children": []},
+                {"id": 4, "name": "Screw", "parent": 2, "bodies": ["S1", "S2"], "children": []},
+                {"id": 5, "name": "EmptyAsm", "parent": 1, "bodies": [], "children": []}
+            ]
+        }"#;
+        let list = read_occurrences(json).expect("occurrences");
+        let by_id: HashMap<&str, &Occurrence> = list
+            .iter()
+            .map(|o| (o.occurrence_id.as_str(), o))
+            .collect();
+        assert!(by_id["10"].is_assembly());
+        assert_eq!(by_id["10"].bodies.len(), 0);
+        assert_eq!(by_id["10"].subtree_body_count, 3);
+        assert_eq!(by_id["10"].effective_body_count(), 3);
+        assert!(!by_id["10/11"].is_assembly());
+        assert_eq!(by_id["10/11"].subtree_body_count, 1);
+        assert_eq!(by_id["10/12"].subtree_body_count, 2);
+        assert!(!by_id["20"].is_assembly());
+        assert_eq!(by_id["20"].effective_body_count(), 0);
+    }
 }
