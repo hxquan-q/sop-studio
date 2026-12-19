@@ -333,7 +333,8 @@ fn explore(
     let result = if warming {
         None
     } else {
-        let (unmatched, record, proposals) = if matches!(&request, Request::Tree(args) if args.unmatched_only()) {
+        let (unmatched, record, proposals) = if matches!(&request, Request::Tree(args) if args.unmatched_only())
+        {
             let store = app
                 .store
                 .lock()
