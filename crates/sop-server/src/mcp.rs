@@ -2446,6 +2446,8 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
                 "label": c.path.last(),
                 "component": c.component,
                 "bodyCount": c.body_count,
+                "subtreeBodyCount": c.effective_body_count(),
+                "isAssembly": c.is_assembly(),
                 "basis": basis,
                 "contested": contested,
             })
@@ -2467,7 +2469,7 @@ fn selection_material_evidence(
             let (basis, rank) = record.matches.lines.iter()
                 .filter(|entry| entry.row == line.row)
                 .flat_map(|entry| &entry.candidates)
-                .filter(|entry| entry.occurrence_id == occurrence && entry.body_count != 0)
+                .filter(|entry| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
                 .find_map(|entry| match entry.basis {
                     MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
                     MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),

@@ -422,7 +422,57 @@ fn solidcraft_stdio_peer() -> Result {
                         let scene_file = trace_path.with_extension("scene");
                         if scene_file.is_file() {
                             let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
-                            scene["clearance"].clone()
+                            // 按真实 SolidCraft 契约过滤：
+                            // - 仅 bodies：只返回两端都在 bodies 内的内部接触对
+                            // - 仅 against：只返回至少一端在 against 内、另一端不在 against 内的世界邻居对
+                            // - bodies + against：只返回一端在 bodies、另一端在 against 内的跨集接触对
+                            let bodies_set: Option<std::collections::HashSet<&str>> = params
+                                .get("bodies")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect());
+                            let against_set: Option<std::collections::HashSet<&str>> = params
+                                .get("against")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect());
+                            let matches = |entry: &Value| -> bool {
+                                let a = entry
+                                    .get("body_a")
+                                    .or_else(|| entry.get("a"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let b = entry
+                                    .get("body_b")
+                                    .or_else(|| entry.get("b"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                match (&bodies_set, &against_set) {
+                                    (Some(bs), None) => bs.contains(a) && bs.contains(b),
+                                    (None, Some(ag)) => {
+                                        (ag.contains(a) && !ag.contains(b))
+                                            || (ag.contains(b) && !ag.contains(a))
+                                    }
+                                    (Some(bs), Some(ag)) => {
+                                        (bs.contains(a) && ag.contains(b))
+                                            || (bs.contains(b) && ag.contains(a))
+                                    }
+                                    (None, None) => true,
+                                }
+                            };
+                            let filter_arr = |key: &str| -> Vec<Value> {
+                                scene["clearance"]
+                                    .get(key)
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|e| matches(e))
+                                    .cloned()
+                                    .collect()
+                            };
+                            json!({
+                                "overlaps": filter_arr("overlaps"),
+                                "near": filter_arr("near"),
+                                "pairs": filter_arr("pairs"),
+                            })
                         } else {
                             json!({"pairs":[]})
                         }
@@ -431,6 +481,9 @@ fn solidcraft_stdio_peer() -> Result {
                         let scene_file = trace_path.with_extension("scene");
                         if scene_file.is_file() {
                             let scene: Value = serde_json::from_slice(&fs::read(scene_file)?)?;
+                            if scene["hole_stacks_error"].as_bool() == Some(true) {
+                                return Err("simulated hole_stacks failure".into());
+                            }
                             scene["hole_stacks"].clone()
                         } else {
                             json!({"stacks":[],"lone":[],"unchecked":[]})
@@ -1486,19 +1539,36 @@ async fn cad_group_clusters_multi_bom_composite_copies_and_isolated_preview_rend
             ],
             "near": [
                 {"body_a": "BushingBody (BushingB:2)", "body_b": "ExtraScrewBody", "distance": 0.2}
+            ],
+            "pairs": [
+                {"a": "BracketBody", "b": "BushingBody", "distance_mm": 0.0},
+                {"a": "BushingBody (BushingB:2)", "b": "ExtraScrewBody", "distance_mm": 0.2}
             ]
         },
         "hole_stacks": {
-            "stacks": [{
-                "axis": [0.0, 0.0, 1.0],
-                "start": [2.0, 2.0, 0.0],
-                "end": [2.0, 2.0, 4.0],
-                "grip_mm": 4.0,
-                "layers": [
-                    {"body": "BracketBody", "d_mm": 3.2, "t": [0.0, 2.0]},
-                    {"body": "ScrewBody", "d_mm": 3.0, "t": [0.0, 4.0]}
-                ]
-            }],
+            "stacks": [
+                {
+                    "axis": [0.0, 0.0, 1.0],
+                    "start": [2.0, 2.0, 0.0],
+                    "end": [2.0, 2.0, 4.0],
+                    "grip_mm": 4.0,
+                    "layers": [
+                        {"body": "BracketBody", "d_mm": 3.2, "t": [0.0, 2.0]},
+                        {"body": "ScrewBody", "d_mm": 3.0, "t": [0.0, 4.0]}
+                    ]
+                },
+                {
+                    "axis": [1.0, 0.0, 0.0],
+                    "start": [0.0, 2.0, 2.0],
+                    "end": [104.0, 2.0, 2.0],
+                    "grip_mm": 104.0,
+                    "layers": [
+                        {"body": "BracketBody", "d_mm": 5.0, "t": [0.0, 4.0]},
+                        {"body": "ChassisBody", "d_mm": 5.0, "t": [4.0, 100.0]},
+                        {"body": "BracketBody (BracketB:2)", "d_mm": 5.0, "t": [100.0, 104.0]}
+                    ]
+                }
+            ],
             "lone": [],
             "unchecked": []
         }
@@ -1589,14 +1659,55 @@ async fn cad_group_clusters_multi_bom_composite_copies_and_isolated_preview_rend
     assert_eq!(items[1]["extraNeighbors"][0]["occurrence"], "7");
     assert_eq!(items[1]["extraNeighbors"][0]["matchBasis"], "unmatched");
 
-    // 直接沿用第一套的 isolatedPreviewReuse 调 cad_preview，验证纯隔离无背景渲染
-    let mut preview_args = items[0]["isolatedPreviewReuse"].clone();
-    preview_args["intent"] = json!("复合结构独立展示");
-    let preview = studio.tool("cad_preview", preview_args, true).await?;
+    // 直接原样复用第一套的 isolatedPreviewReuse 调 cad_preview（不手动补字段），验证纯隔离无背景渲染
+    let preview = studio
+        .tool(
+            "cad_preview",
+            items[0]["isolatedPreviewReuse"].clone(),
+            true,
+        )
+        .await?;
     assert_eq!(preview["isolated"], true);
     assert_eq!(preview["hasContext"], false);
     assert_eq!(preview["reuse"]["context"], json!([]));
     assert_eq!(preview["focus"].as_array().map(Vec::len), Some(3));
+
+    // 同时验证去重后的成员 links 没有因 SolidCraft 同时返回 overlaps 与 pairs 而重复
+    let bracket_member = items[0]["members"]
+        .as_array()
+        .ok_or("members")?
+        .iter()
+        .find(|m| m["occurrence"] == "2")
+        .ok_or("member 2")?;
+    let bracket_links = bracket_member["links"].as_array().ok_or("links")?;
+    assert_eq!(
+        bracket_links.len(),
+        2,
+        "BracketA 应只连 BushingA(overlap) 与 ScrewA(holeStack)，不出现重复边: {bracket_links:?}"
+    );
+
+    // 验证 seed 模式按 against 契约做 2 跳物理扩展（5 -> 6 -> 7），且不越过被排除的底板 1
+    let seeded = studio
+        .tool(
+            "cad_group",
+            json!({"seed": "5", "hops": 2, "exclude": ["1"], "contactTolMm": 0.5}),
+            true,
+        )
+        .await?;
+    assert_eq!(seeded["mode"], "seed");
+    let seed_items = seeded["items"].as_array().ok_or("seed items")?;
+    assert_eq!(seed_items.len(), 1);
+    let seed_occs: Vec<&str> = seed_items[0]["members"]
+        .as_array()
+        .ok_or("seed members")?
+        .iter()
+        .filter_map(|m| m["occurrence"].as_str())
+        .collect();
+    assert_eq!(
+        seed_occs,
+        vec!["5", "6", "7"],
+        "从 5 出发 2 跳应纳入 6 与未匹配件 7，且排除底板 1: {seeded}"
+    );
     Ok(())
 }
 

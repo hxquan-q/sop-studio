@@ -1882,30 +1882,6 @@ fn resolve_explode(
     let direction = match (explode.direction, union(focus), union(context)) {
         (Some(direction), _, _) => direction,
         (None, Some(focus), Some(context)) => sub(focus.center(), context.center()),
-        (None, Some(_), None) if focus.len() >= 2 => {
-            // 无参照件的多小件复合结构：以包围盒最大的主件为中心，其余件相对主件中心沿主向量拉开。
-            let main_idx = focus
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.bounds.diag().total_cmp(&b.bounds.diag()))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let main = focus[main_idx].bounds;
-            let others = focus
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != main_idx)
-                .map(|(_, p)| p.bounds)
-                .reduce(Bounds::union);
-            match others {
-                Some(others) => sub(others.center(), main.center()),
-                None => {
-                    return Err(RenderError::Invalid(
-                        "爆炸图不给方向时需要参照件".to_owned(),
-                    ));
-                }
-            }
-        }
         _ => {
             return Err(RenderError::Invalid(
                 "爆炸图不给方向时需要参照件".to_owned(),

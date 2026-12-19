@@ -19,6 +19,7 @@ const MAX_TOL_MM: f64 = 20.0;
 const DEFAULT_TOL_MM: f64 = 0.5;
 const MAX_BODIES: usize = 256;
 const MAX_EXTRA_NEIGHBORS: usize = 16;
+const MAX_PREVIEW_FOCUS: usize = 128;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -238,16 +239,17 @@ impl BomIndex {
             };
             index.qty_by_row.insert(line.row, qty);
         }
-        // 全表计算竞争关系，与 mcp.rs::bom 口径一致。
-        let mut best: HashMap<&str, (u32, Option<u32>)> = HashMap::new();
+        // 全表计算竞争关系，统一先规范化实例路径，与 mcp.rs::bom 口径一致。
+        let mut best: HashMap<String, (u32, Option<u32>)> = HashMap::new();
         for matched in &record.matches.lines {
             for c in &matched.candidates {
                 if c.effective_body_count() == 0 {
                     continue;
                 }
-                let entry = best
-                    .entry(c.occurrence_id.as_str())
-                    .or_insert((c.rank, Some(matched.row)));
+                let Ok(path) = canonical_occurrence_path(&c.occurrence_id) else {
+                    continue;
+                };
+                let entry = best.entry(path).or_insert((c.rank, Some(matched.row)));
                 if c.rank < entry.0 {
                     *entry = (c.rank, Some(matched.row));
                 } else if c.rank == entry.0 && entry.1 != Some(matched.row) {
@@ -265,7 +267,7 @@ impl BomIndex {
                     continue;
                 };
                 let contested = best
-                    .get(c.occurrence_id.as_str())
+                    .get(&path)
                     .is_some_and(|(_, owner)| *owner != Some(matched.row));
                 let ev = OccurrenceEvidence {
                     bom_row: Some(matched.row),
@@ -305,7 +307,15 @@ impl BomIndex {
                 if !list.iter().any(|(existing, _)| existing == &path) {
                     list.push((path.clone(), ev.clone()));
                 }
-                index.by_occurrence.entry(path).or_insert(ev);
+                index
+                    .by_occurrence
+                    .entry(path)
+                    .and_modify(|cur| {
+                        if rank_of(ev.match_basis) < rank_of(cur.match_basis) {
+                            *cur = ev.clone();
+                        }
+                    })
+                    .or_insert(ev);
             }
         }
         index
@@ -375,9 +385,33 @@ struct Edge {
     distance_mm: Option<f64>,
 }
 
-/// 从 SolidCraft `inspect.clearance` 返回值中抽取实体对（兼容 `overlaps` / `near` / `pairs` 字段）。
+/// 从 SolidCraft `inspect.clearance` 返回值中抽取实体对（兼容 `overlaps` / `near` / `pairs` 字段），
+/// 并按无序实体对去重，避免 SolidCraft 0.58+ 同时返回 `overlaps`/`near` 与 `pairs` 时产生重复边。
 fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
-    let mut out = Vec::new();
+    let mut dedup: BTreeMap<(String, String), (&'static str, Option<f64>)> = BTreeMap::new();
+    let mut push = |a: String, b: String, kind: &'static str, distance_mm: Option<f64>| {
+        if a == b {
+            return;
+        }
+        let key = if a <= b { (a, b) } else { (b, a) };
+        dedup
+            .entry(key)
+            .and_modify(|(cur_kind, cur_dist)| {
+                let better_kind = (*cur_kind != "overlap") && (kind == "overlap");
+                let better_dist = match (*cur_dist, distance_mm) {
+                    (None, Some(_)) => true,
+                    (Some(c), Some(n)) => n < c,
+                    _ => false,
+                };
+                if better_kind {
+                    *cur_kind = kind;
+                    *cur_dist = distance_mm.or(*cur_dist);
+                } else if kind == *cur_kind && better_dist {
+                    *cur_dist = distance_mm;
+                }
+            })
+            .or_insert((kind, distance_mm));
+    };
     let pair_names = |entry: &Value| -> Option<(String, String)> {
         let a = entry
             .get("body_a")
@@ -394,12 +428,7 @@ fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
     if let Some(overlaps) = report.get("overlaps").and_then(Value::as_array) {
         for entry in overlaps {
             if let Some((a, b)) = pair_names(entry) {
-                out.push(ClearancePair {
-                    a,
-                    b,
-                    kind: "overlap",
-                    distance_mm: Some(0.0),
-                });
+                push(a, b, "overlap", Some(0.0));
             }
         }
     }
@@ -410,12 +439,7 @@ fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
                     .get("distance")
                     .or_else(|| entry.get("distance_mm"))
                     .and_then(Value::as_f64);
-                out.push(ClearancePair {
-                    a,
-                    b,
-                    kind: "near",
-                    distance_mm: dist,
-                });
+                push(a, b, "near", dist);
             }
         }
     }
@@ -433,16 +457,19 @@ fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
                 } else {
                     "near"
                 };
-                out.push(ClearancePair {
-                    a,
-                    b,
-                    kind,
-                    distance_mm: dist,
-                });
+                push(a, b, kind, dist);
             }
         }
     }
-    out
+    dedup
+        .into_iter()
+        .map(|((a, b), (kind, distance_mm))| ClearancePair {
+            a,
+            b,
+            kind,
+            distance_mm,
+        })
+        .collect()
 }
 
 /// 并查集，把同一物理连通分量聚为一个复合结构副本。
@@ -542,7 +569,8 @@ fn read_component_occurrences(
     Ok(occurrences.into_iter().map(|(_, o)| o).collect())
 }
 
-/// 从整机 `inspect.clearance` 找出与给定实体集接触的实体对。
+/// 从整机 `inspect.clearance` 找出给定实体集与装配中其他实体（世界邻居）的接触对。
+/// SolidCraft 契约：只传 `against` 时比较 `against` 与装配中其他所有实体；只传 `bodies` 时只比较 `bodies` 内部两两组合。
 fn query_world_neighbors(
     renderer: &mut Renderer,
     bodies: &[String],
@@ -552,43 +580,99 @@ fn query_world_neighbors(
         return Ok(Vec::new());
     }
     let report = renderer.inspect_clearance(json!({
+        "against": bodies,
+        "clearance": tol_mm,
+    }))?;
+    Ok(extract_clearance_pairs(&report))
+}
+
+/// 比较给定实体集内部两两之间的接触对（SolidCraft `inspect.clearance` 只传 `bodies`）。
+fn query_internal_contacts(
+    renderer: &mut Renderer,
+    bodies: &[String],
+    tol_mm: f64,
+) -> Result<Vec<ClearancePair>, RenderError> {
+    if bodies.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let report = renderer.inspect_clearance(json!({
         "bodies": bodies,
         "clearance": tol_mm,
     }))?;
     Ok(extract_clearance_pairs(&report))
 }
 
+/// 合并多组 `ClearancePair` 并按无序实体对去重，防止同时查询内部与世界邻居时重复建边。
+fn merge_clearance_pairs(
+    batches: impl IntoIterator<Item = Vec<ClearancePair>>,
+) -> Vec<ClearancePair> {
+    let mut dedup: BTreeMap<(String, String), (&'static str, Option<f64>)> = BTreeMap::new();
+    for batch in batches {
+        for pair in batch {
+            if pair.a == pair.b {
+                continue;
+            }
+            let key = if pair.a <= pair.b {
+                (pair.a, pair.b)
+            } else {
+                (pair.b, pair.a)
+            };
+            dedup
+                .entry(key)
+                .and_modify(|(cur_kind, cur_dist)| {
+                    let better_kind = (*cur_kind != "overlap") && (pair.kind == "overlap");
+                    let better_dist = match (*cur_dist, pair.distance_mm) {
+                        (None, Some(_)) => true,
+                        (Some(c), Some(n)) => n < c,
+                        _ => false,
+                    };
+                    if better_kind {
+                        *cur_kind = pair.kind;
+                        *cur_dist = pair.distance_mm.or(*cur_dist);
+                    } else if pair.kind == *cur_kind && better_dist {
+                        *cur_dist = pair.distance_mm;
+                    }
+                })
+                .or_insert((pair.kind, pair.distance_mm));
+        }
+    }
+    dedup
+        .into_iter()
+        .map(|((a, b), (kind, distance_mm))| ClearancePair {
+            a,
+            b,
+            kind,
+            distance_mm,
+        })
+        .collect()
+}
+
 /// 按 SolidCraft 场景实体命名约定（原名 / `原名 (路径)` / `"原名"@occ[path]`）
-/// 把外部邻居的场景实体名反查回所属完整实例路径。
-fn resolve_external_body_owners(
+/// 把场景实体名反查回所属完整实例路径。
+/// 必须在过滤 `exclude` 之前先用全机 `occurrences` 建立索引，避免排除实例上的通用实体名（如 `Body1`）
+/// 因候选数降为 1 而被误归属到另一个同名非排除实例。
+fn resolve_all_body_owners(
     occurrences: &[sop_ingest::Occurrence],
-    external_bodies: &HashSet<String>,
+    bodies: &HashSet<String>,
     known: &HashMap<String, BodyEntry>,
-    exclude: &[String],
 ) -> HashMap<String, String> {
     let mut resolved = HashMap::new();
-    let missing: Vec<&String> = external_bodies
-        .iter()
-        .filter(|b| !known.contains_key(*b))
-        .collect();
+    let missing: Vec<&String> = bodies.iter().filter(|b| !known.contains_key(*b)).collect();
     if missing.is_empty() {
         return resolved;
     }
     let mut by_direct_body: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut by_label: HashMap<String, &str> = HashMap::new();
+    let mut by_label: HashMap<String, Vec<&str>> = HashMap::new();
     for o in occurrences {
-        if within_any(&o.occurrence_id, exclude) {
-            continue;
-        }
         for b in &o.bodies {
             by_direct_body
                 .entry(b.as_str())
                 .or_default()
                 .push(o.occurrence_id.as_str());
-            by_label.insert(
-                format!("{b} ({})", o.path.join("/")),
-                o.occurrence_id.as_str(),
-            );
+            by_label
+                .entry(format!("{b} ({})", o.path.join("/")))
+                .or_default()
+                .push(o.occurrence_id.as_str());
         }
     }
     for body_name in missing {
@@ -596,15 +680,15 @@ fn resolve_external_body_owners(
             .split_once("@occ[")
             .and_then(|(_, r)| r.strip_suffix(']'))
         {
-            if let Ok(canon) = canonical_occurrence_path(rest)
-                && !within_any(&canon, exclude)
-            {
+            if let Ok(canon) = canonical_occurrence_path(rest) {
                 resolved.insert(body_name.clone(), canon);
             }
             continue;
         }
-        if let Some(&occ) = by_label.get(body_name.as_str()) {
-            resolved.insert(body_name.clone(), occ.to_owned());
+        if let Some(list) = by_label.get(body_name.as_str())
+            && list.len() == 1
+        {
+            resolved.insert(body_name.clone(), list[0].to_owned());
             continue;
         }
         if let Some(list) = by_direct_body.get(body_name.as_str())
@@ -614,6 +698,194 @@ fn resolve_external_body_owners(
         }
     }
     resolved
+}
+
+fn resolve_external_body_owners(
+    occurrences: &[sop_ingest::Occurrence],
+    external_bodies: &HashSet<String>,
+    known: &HashMap<String, BodyEntry>,
+    exclude: &[String],
+) -> HashMap<String, String> {
+    resolve_all_body_owners(occurrences, external_bodies, known)
+        .into_iter()
+        .filter(|(_, occ)| !within_any(occ, exclude))
+        .collect()
+}
+
+/// 在同组目标里既命中父子装配节点又命中其多级后代时，始终保留最外层目标节点，
+/// 并把所有后代对应的 BOM 行归并记入该最外层祖先节点的覆盖集合。
+fn rollup_nested_targets(
+    raw_targets: &[String],
+    assignments: &mut HashMap<String, Vec<u32>>,
+) -> Vec<String> {
+    let mut ordered: Vec<String> = raw_targets.to_vec();
+    ordered.sort_by(|a, b| {
+        let depth_a = a.bytes().filter(|&c| c == b'/').count();
+        let depth_b = b.bytes().filter(|&c| c == b'/').count();
+        depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
+    });
+    let mut roots: Vec<String> = Vec::new();
+    for path in ordered {
+        if let Some(ancestor) = roots.iter().find(|root| {
+            path.len() > root.len()
+                && path
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            if let Some(child_rows) = assignments.remove(&path) {
+                let entry = assignments.entry(ancestor.clone()).or_default();
+                for r in child_rows {
+                    if !entry.contains(&r) {
+                        entry.push(r);
+                    }
+                }
+            }
+        } else {
+            roots.push(path);
+        }
+    }
+    roots.sort_unstable();
+    roots
+}
+
+/// 按全机 `component.list` 的预估实体数（`effective_body_count`）把待量测实例预算截断在 `MAX_BODIES` 内，
+/// 避免先对超大规模实例逐个做 `occurrence.properties` RPC 再把未量测实例留成假单件组。
+fn cap_occurrences_by_body_budget(
+    candidates: Vec<String>,
+    body_count_by_occ: &HashMap<&str, usize>,
+    current_bodies: usize,
+) -> (Vec<String>, Vec<String>, usize) {
+    let mut accepted = Vec::new();
+    let mut omitted = Vec::new();
+    let mut used = current_bodies;
+    for occ in candidates {
+        let est = body_count_by_occ
+            .get(occ.as_str())
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        if used + est > MAX_BODIES && (!accepted.is_empty() || current_bodies > 0) {
+            omitted.push(occ);
+        } else {
+            used += est;
+            accepted.push(occ);
+        }
+    }
+    (accepted, omitted, used)
+}
+
+fn edge_kind_priority(kind: &str) -> u8 {
+    match kind {
+        "overlap" => 0,
+        "near" => 1,
+        "holeStack" => 2,
+        _ => 3,
+    }
+}
+
+/// 对无向边去重（按 `(min, max, kind)` 去重，同一对同类型保留最小距离），避免 `links` 重复。
+fn dedup_edges(edges: Vec<Edge>) -> Vec<Edge> {
+    let mut map: BTreeMap<(String, String, &'static str), Option<f64>> = BTreeMap::new();
+    for e in edges {
+        if e.from == e.to {
+            continue;
+        }
+        let (a, b) = if e.from <= e.to {
+            (e.from, e.to)
+        } else {
+            (e.to, e.from)
+        };
+        map.entry((a, b, e.kind))
+            .and_modify(|cur| match (*cur, e.distance_mm) {
+                (None, Some(_)) => *cur = e.distance_mm,
+                (Some(c), Some(n)) if n < c => *cur = Some(n),
+                _ => {}
+            })
+            .or_insert(e.distance_mm);
+    }
+    let mut out: Vec<Edge> = map
+        .into_iter()
+        .map(|((from, to, kind), distance_mm)| Edge {
+            from,
+            to,
+            kind,
+            distance_mm,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| edge_kind_priority(a.kind).cmp(&edge_kind_priority(b.kind)))
+    });
+    out
+}
+
+/// 把 `inspect.hole_stacks` 返回的对齐孔串转成成员间辅助连接边。
+/// 先解析每一层对应的真实实例（含 `exclude` 实例）；遇被排除的大底板/机架层时断开当前连续段，
+/// 防止同一孔串穿过公共底板把两套独立结构误桥接成一个组。
+fn extract_hole_stack_edges(
+    stacks_val: &Value,
+    all_occurrences: &[sop_ingest::Occurrence],
+    body_owner: &HashMap<String, BodyEntry>,
+    member_set: &HashSet<&str>,
+    exclude: &[String],
+) -> Vec<Edge> {
+    let Some(stacks) = stacks_val.get("stacks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut stack_bodies = HashSet::new();
+    for stack in stacks {
+        if let Some(layers) = stack.get("layers").and_then(Value::as_array) {
+            for layer in layers {
+                if let Some(body) = layer.get("body").and_then(Value::as_str) {
+                    stack_bodies.insert(body.to_owned());
+                }
+            }
+        }
+    }
+    let resolved_all = resolve_all_body_owners(all_occurrences, &stack_bodies, body_owner);
+    let mut edges = Vec::new();
+    for stack in stacks {
+        let Some(layers) = stack.get("layers").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut run: Vec<String> = Vec::new();
+        let flush_run = |run: &mut Vec<String>, edges: &mut Vec<Edge>| {
+            for pair in run.windows(2) {
+                edges.push(Edge {
+                    from: pair[0].clone(),
+                    to: pair[1].clone(),
+                    kind: "holeStack",
+                    distance_mm: None,
+                });
+            }
+            run.clear();
+        };
+        for layer in layers {
+            let Some(body) = layer.get("body").and_then(Value::as_str) else {
+                continue;
+            };
+            let owner = body_owner
+                .get(body)
+                .map(|e| e.occurrence.as_str())
+                .or_else(|| resolved_all.get(body).map(String::as_str));
+            let Some(occ) = owner else {
+                // 未能确定归属的中间层同样截断，避免跨未知载体盲连。
+                flush_run(&mut run, &mut edges);
+                continue;
+            };
+            if within_any(occ, exclude) || !member_set.contains(occ) {
+                flush_run(&mut run, &mut edges);
+                continue;
+            }
+            if run.last().map(String::as_str) != Some(occ) {
+                run.push(occ.to_owned());
+            }
+        }
+        flush_run(&mut run, &mut edges);
+    }
+    edges
 }
 
 pub(super) fn run(
@@ -633,6 +905,10 @@ pub(super) fn run(
                 (o.component_name.clone(), o.path.clone()),
             )
         })
+        .collect();
+    let body_count_by_occ: HashMap<&str, usize> = all_occurrences
+        .iter()
+        .map(|o| (o.occurrence_id.as_str(), o.effective_body_count()))
         .collect();
 
     let (mode, resolved_rows, expanded_from, target_occurrences, row_assignments) =
@@ -657,29 +933,8 @@ pub(super) fn run(
                     }
                 }
             }
-            // 同组内如果既命中父子装配节点又命中其后代，保留最外层目标节点以避免重复渲染同一实体，
-            // 同时把后代对应的 BOM 行归并记入父节点的覆盖集合。
             let raw_targets: Vec<String> = target_set.into_iter().collect();
-            let mut targets = Vec::new();
-            for path in &raw_targets {
-                if let Some(parent) = raw_targets.iter().find(|other| {
-                    other.len() < path.len()
-                        && path
-                            .strip_prefix(other.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }) {
-                    if let Some(child_rows) = assignments.remove(path) {
-                        let entry = assignments.entry(parent.clone()).or_default();
-                        for r in child_rows {
-                            if !entry.contains(&r) {
-                                entry.push(r);
-                            }
-                        }
-                    }
-                } else {
-                    targets.push(path.clone());
-                }
-            }
+            let targets = rollup_nested_targets(&raw_targets, &mut assignments);
             ("bomRows", rows, expanded, targets, assignments)
         } else {
             let seed = args.seed.clone().unwrap_or_default();
@@ -696,7 +951,21 @@ pub(super) fn run(
             ("seed", Vec::new(), Vec::new(), vec![seed], HashMap::new())
         };
 
-    // 采集目标实例的实体和包围盒
+    // 在调用 occurrence.properties 之前先按预估实体数截断目标预算，避免对超大规模实例逐个做 RPC，
+    // 也防止未量测实例残留在 member_occurrences 里变成假单件组。
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let mut omitted_occurrences: Vec<String> = Vec::new();
+    let (target_occurrences, initial_omitted, _) =
+        cap_occurrences_by_body_budget(target_occurrences, &body_count_by_occ, 0);
+    if !initial_omitted.is_empty() {
+        degraded_reasons.push(format!(
+            "bodyLimitExceeded(omitted {} target occurrences over {MAX_BODIES} bodies)",
+            initial_omitted.len()
+        ));
+        omitted_occurrences.extend(initial_omitted);
+    }
+
+    // 采集预算内目标实例的实体和包围盒
     let MappedBodies {
         mut body_owner,
         mut occ_bodies,
@@ -711,7 +980,6 @@ pub(super) fn run(
         .into_iter()
         .collect();
 
-    let mut degraded_reasons: Vec<String> = Vec::new();
     if all_target_bodies.len() > MAX_BODIES {
         degraded_reasons.push(format!(
             "bodyLimitExceeded({} > {MAX_BODIES})",
@@ -744,7 +1012,9 @@ pub(super) fn run(
                 &body_owner,
                 &args.exclude,
             );
-            let mut new_occs = Vec::new();
+            let mut pending_edges: Vec<Edge> = Vec::new();
+            let mut candidate_new_occs: Vec<String> = Vec::new();
+            let mut seen_new: HashSet<String> = HashSet::new();
             for pair in pairs {
                 let oa = body_owner
                     .get(&pair.a)
@@ -760,22 +1030,43 @@ pub(super) fn run(
                 if oa == ob || within_any(&oa, &args.exclude) || within_any(&ob, &args.exclude) {
                     continue;
                 }
-                raw_edges.push(Edge {
+                pending_edges.push(Edge {
                     from: oa.clone(),
                     to: ob.clone(),
                     kind: pair.kind,
                     distance_mm: pair.distance_mm,
                 });
                 for occ in [oa, ob] {
-                    if visited_occ.insert(occ.clone()) {
-                        new_occs.push(occ);
+                    if !visited_occ.contains(&occ) && seen_new.insert(occ.clone()) {
+                        candidate_new_occs.push(occ);
                     }
+                }
+            }
+            candidate_new_occs.sort_unstable();
+            let (new_occs, hop_omitted, _) = cap_occurrences_by_body_budget(
+                candidate_new_occs,
+                &body_count_by_occ,
+                body_owner.len(),
+            );
+            if !hop_omitted.is_empty() {
+                degraded_reasons.push(format!(
+                    "bodyLimitExceeded(omitted {} expanded occurrences over {MAX_BODIES} bodies)",
+                    hop_omitted.len()
+                ));
+                omitted_occurrences.extend(hop_omitted);
+            }
+            for occ in &new_occs {
+                visited_occ.insert(occ.clone());
+            }
+            for edge in pending_edges {
+                if visited_occ.contains(&edge.from) && visited_occ.contains(&edge.to) {
+                    raw_edges.push(edge);
                 }
             }
             if new_occs.is_empty() {
                 break;
             }
-            // 为新纳入的实例补充实体和包围盒
+            // 为新纳入的预算内实例补充实体和包围盒
             let mapped = map_occurrence_bodies(renderer, &new_occs)?;
             let mut next_frontier = Vec::new();
             for (k, v) in mapped.body_owner {
@@ -789,19 +1080,22 @@ pub(super) fn run(
                 occ_bounds.entry(k).or_insert(v);
             }
             member_occurrences.extend(new_occs);
-            if body_owner.len() > MAX_BODIES {
-                degraded_reasons.push(format!(
-                    "bodyLimitExceeded({} > {MAX_BODIES})",
-                    body_owner.len()
-                ));
+            if body_owner.len() >= MAX_BODIES {
                 break;
+            }
+            next_frontier.sort_unstable();
+            next_frontier.dedup();
+            if next_frontier.len() > MAX_BODIES {
+                next_frontier.truncate(MAX_BODIES);
             }
             frontier = next_frontier;
         }
     } else if !all_target_bodies.is_empty() {
-        // 2. bomRows 模式：一次调用 inspect.clearance(bodies, clearance=tol_mm)
-        // 同时获得目标内部接触边和紧邻的外部邻居（用来提示漏列或未匹配小件）。
-        let pairs = query_world_neighbors(renderer, &all_target_bodies, tol_mm)?;
+        // 2. bomRows 模式：分别查目标内部两两接触（`bodies`）和目标与整机其他实体的世界邻居（`against`），
+        // 按无序对去重合并，既建齐内部连通边也识别漏列/未匹配的紧邻小件。
+        let internal_pairs = query_internal_contacts(renderer, &all_target_bodies, tol_mm)?;
+        let world_pairs = query_world_neighbors(renderer, &all_target_bodies, tol_mm)?;
+        let pairs = merge_clearance_pairs([internal_pairs, world_pairs]);
         let mut ext_bodies = HashSet::new();
         for pair in &pairs {
             if !body_owner.contains_key(&pair.a) {
@@ -860,40 +1154,40 @@ pub(super) fn run(
         }
     }
 
-    // 3. 合并同一孔串上的对齐层作为辅助连接边（可选容错：引擎不支持或超时不阻塞主结果）
-    if !all_target_bodies.is_empty()
-        && let Ok(stacks_val) = renderer.inspect_hole_stacks()
-        && let Some(stacks) = stacks_val.get("stacks").and_then(Value::as_array)
-    {
-        let member_set: HashSet<&str> = member_occurrences.iter().map(String::as_str).collect();
-        for stack in stacks {
-            let Some(layers) = stack.get("layers").and_then(Value::as_array) else {
-                continue;
-            };
-            let mut layer_occs: Vec<String> = Vec::new();
-            for layer in layers {
-                let Some(body) = layer.get("body").and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some(entry) = body_owner.get(body)
-                    && member_set.contains(entry.occurrence.as_str())
-                    && !layer_occs.contains(&entry.occurrence)
-                {
-                    layer_occs.push(entry.occurrence.clone());
-                }
+    // 3. 合并同一孔串上的对齐层作为辅助连接边；
+    // 会话已中断时必须上抛错误；仅超时或命令不可用时显式写入 degradedReasons，不静默吞错。
+    if !all_target_bodies.is_empty() {
+        match renderer.inspect_hole_stacks() {
+            Ok(stacks_val) => {
+                let member_set: HashSet<&str> =
+                    member_occurrences.iter().map(String::as_str).collect();
+                raw_edges.extend(extract_hole_stack_edges(
+                    &stacks_val,
+                    &all_occurrences,
+                    &body_owner,
+                    &member_set,
+                    &args.exclude,
+                ));
             }
-            for pair in layer_occs.windows(2) {
-                raw_edges.push(Edge {
-                    from: pair[0].clone(),
-                    to: pair[1].clone(),
-                    kind: "holeStack",
-                    distance_mm: None,
-                });
+            Err(err) => {
+                if renderer.is_broken()
+                    || matches!(err, RenderError::Broken | RenderError::Exited { .. })
+                {
+                    return Err(err);
+                }
+                let reason = match err {
+                    RenderError::Timeout { seconds, .. } => {
+                        format!("holeStacksTimeout({seconds}s)")
+                    }
+                    other => format!("holeStacksUnavailable({other})"),
+                };
+                degraded_reasons.push(reason);
             }
         }
     }
 
-    // 4. 并查集求物理连通分量
+    // 4. 边去重并用并查集求物理连通分量
+    let raw_edges = dedup_edges(raw_edges);
     member_occurrences.sort_unstable();
     member_occurrences.dedup();
     let idx_of: HashMap<&str, usize> = member_occurrences
@@ -1048,6 +1342,18 @@ pub(super) fn run(
             })
             .collect();
 
+        let isolated_preview_reuse = if focus_targets.len() <= MAX_PREVIEW_FOCUS {
+            json!({
+                "purpose": "localAssembly",
+                "style": "accentModel",
+                "intent": "复合结构独立视图",
+                "focus": focus_targets,
+                "context": [],
+            })
+        } else {
+            Value::Null
+        };
+
         let mut group = json!({
             "groupId": group_id,
             "memberCount": members.len(),
@@ -1055,12 +1361,7 @@ pub(super) fn run(
             "center": group_bounds.map(bounds_center),
             "members": members,
             "extraNeighbors": extra_neighbors,
-            "isolatedPreviewReuse": {
-                "purpose": "localAssembly",
-                "style": "accentModel",
-                "focus": focus_targets,
-                "context": [],
-            },
+            "isolatedPreviewReuse": isolated_preview_reuse,
         });
         if mode == "bomRows" {
             group["coverage"] = json!({
@@ -1090,6 +1391,9 @@ pub(super) fn run(
     if !degraded_reasons.is_empty() {
         response["degraded"] = json!(true);
         response["degradedReasons"] = json!(degraded_reasons);
+    }
+    if !omitted_occurrences.is_empty() {
+        response["omittedOccurrences"] = json!(omitted_occurrences);
     }
     Ok(response)
 }
@@ -1156,11 +1460,15 @@ mod tests {
     }
 
     #[test]
-    fn extract_clearance_pairs_supports_overlaps_near_and_pairs() {
+    fn extract_clearance_pairs_deduplicates_across_overlaps_near_and_pairs() {
         let report = json!({
             "overlaps": [{"body_a": "A", "body_b": "B"}],
             "near": [{"body_a": "B", "body_b": "C", "distance": 0.2}],
-            "pairs": [{"a": "C", "b": "D", "distance_mm": 0.0}]
+            "pairs": [
+                {"a": "B", "b": "A", "distance_mm": 0.1},
+                {"a": "C", "b": "B", "distance_mm": 0.15},
+                {"a": "C", "b": "D", "distance_mm": 0.0}
+            ]
         });
         let pairs = extract_clearance_pairs(&report);
         assert_eq!(pairs.len(), 3);
@@ -1179,7 +1487,7 @@ mod tests {
                 a: "B".into(),
                 b: "C".into(),
                 kind: "near",
-                distance_mm: Some(0.2),
+                distance_mm: Some(0.15),
             }
         );
         assert_eq!(
@@ -1191,5 +1499,199 @@ mod tests {
                 distance_mm: Some(0.0),
             }
         );
+    }
+
+    #[test]
+    fn resolve_external_body_owners_does_not_misattribute_excluded_shared_body_name() {
+        let occs = vec![
+            sop_ingest::Occurrence {
+                occurrence_id: "1".into(),
+                path: vec!["Chassis:1".into()],
+                component_name: "CHASSIS".into(),
+                bodies: vec!["Body1".into()],
+                subtree_body_count: 1,
+            },
+            sop_ingest::Occurrence {
+                occurrence_id: "2".into(),
+                path: vec!["Bracket:1".into()],
+                component_name: "BRACKET".into(),
+                bodies: vec!["Body1".into()],
+                subtree_body_count: 1,
+            },
+            sop_ingest::Occurrence {
+                occurrence_id: "3".into(),
+                path: vec!["Pin:1".into()],
+                component_name: "PIN".into(),
+                bodies: vec!["UniquePin".into()],
+                subtree_body_count: 1,
+            },
+        ];
+        let ext: HashSet<String> = ["Body1".into(), "UniquePin".into()].into_iter().collect();
+        let resolved =
+            resolve_external_body_owners(&occs, &ext, &HashMap::new(), &["1".to_owned()]);
+        // Body1 在排除实例 1 和非排除实例 2 中重名，不能因为排除 1 就误归属给 2。
+        assert!(!resolved.contains_key("Body1"));
+        assert_eq!(resolved.get("UniquePin").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn hole_stack_edges_break_across_excluded_carrier_layer() {
+        let occs = vec![
+            sop_ingest::Occurrence {
+                occurrence_id: "1".into(),
+                path: vec!["Chassis:1".into()],
+                component_name: "CHASSIS".into(),
+                bodies: vec!["ChassisBody".into()],
+                subtree_body_count: 1,
+            },
+            sop_ingest::Occurrence {
+                occurrence_id: "2".into(),
+                path: vec!["GroupA:1".into()],
+                component_name: "A".into(),
+                bodies: vec!["BodyA".into()],
+                subtree_body_count: 1,
+            },
+            sop_ingest::Occurrence {
+                occurrence_id: "3".into(),
+                path: vec!["GroupA:2".into()],
+                component_name: "A2".into(),
+                bodies: vec!["BodyA2".into()],
+                subtree_body_count: 1,
+            },
+            sop_ingest::Occurrence {
+                occurrence_id: "4".into(),
+                path: vec!["GroupB:1".into()],
+                component_name: "B".into(),
+                bodies: vec!["BodyB".into()],
+                subtree_body_count: 1,
+            },
+        ];
+        let body_owner: HashMap<String, BodyEntry> = [
+            (
+                "BodyA".into(),
+                BodyEntry {
+                    occurrence: "2".into(),
+                },
+            ),
+            (
+                "BodyA2".into(),
+                BodyEntry {
+                    occurrence: "3".into(),
+                },
+            ),
+            (
+                "BodyB".into(),
+                BodyEntry {
+                    occurrence: "4".into(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let members: HashSet<&str> = ["2", "3", "4"].into_iter().collect();
+        let stacks = json!({
+            "stacks": [{
+                "layers": [
+                    {"body": "BodyA"},
+                    {"body": "BodyA2"},
+                    {"body": "ChassisBody"},
+                    {"body": "BodyB"}
+                ]
+            }]
+        });
+        let edges = extract_hole_stack_edges(&stacks, &occs, &body_owner, &members, &["1".into()]);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].from, "2");
+        assert_eq!(edges[0].to, "3");
+    }
+
+    #[test]
+    fn rollup_nested_targets_collapses_three_level_hierarchy_to_outermost() {
+        let raw = vec!["1/2/3/4".into(), "1/2/3".into(), "1/2".into(), "1/9".into()];
+        let mut assignments: HashMap<String, Vec<u32>> = [
+            ("1/2".into(), vec![10]),
+            ("1/2/3".into(), vec![11]),
+            ("1/2/3/4".into(), vec![12]),
+            ("1/9".into(), vec![20]),
+        ]
+        .into_iter()
+        .collect();
+        let roots = rollup_nested_targets(&raw, &mut assignments);
+        assert_eq!(roots, vec!["1/2", "1/9"]);
+        let mut covered = assignments.get("1/2").cloned().unwrap_or_default();
+        covered.sort_unstable();
+        assert_eq!(covered, vec![10, 11, 12]);
+        assert!(!assignments.contains_key("1/2/3"));
+        assert!(!assignments.contains_key("1/2/3/4"));
+    }
+
+    #[test]
+    fn bom_index_canonicalizes_competition_and_prefers_material_proposal_over_name_only() {
+        let record = IngestRecord {
+            sources: Vec::new(),
+            bom: vec![
+                bom_line(10, "1", None, "支架"),
+                bom_line(11, "2", None, "压板"),
+            ],
+            bom_fields: Vec::new(),
+            bom_sheets: Vec::new(),
+            matches: sop_ingest::MatchReport {
+                lines: vec![
+                    sop_ingest::BomMatch {
+                        row: 10,
+                        candidates: vec![sop_ingest::MatchCandidate {
+                            occurrence_id: "01/02".into(),
+                            path: vec!["Bracket:1".into()],
+                            component: "BR".into(),
+                            body_count: 1,
+                            subtree_body_count: 1,
+                            basis: sop_ingest::MatchBasis::Name {
+                                name: "支架".into(),
+                            },
+                            rank: 4,
+                        }],
+                    },
+                    sop_ingest::BomMatch {
+                        row: 11,
+                        candidates: vec![sop_ingest::MatchCandidate {
+                            occurrence_id: "1/2".into(),
+                            path: vec!["Bracket:1".into()],
+                            component: "BR".into(),
+                            body_count: 1,
+                            subtree_body_count: 1,
+                            basis: sop_ingest::MatchBasis::Name {
+                                name: "压板".into(),
+                            },
+                            rank: 4,
+                        }],
+                    },
+                ],
+                unmatched_occurrences: Vec::new(),
+            },
+            allocations: Vec::new(),
+            findings: Vec::new(),
+            bom_source: None,
+            reference_assessment: None,
+        };
+        let proposals = vec![MaterialProposal {
+            id: "mp-1".into(),
+            project_id: "proj-1".into(),
+            bom_row: 11,
+            bom_evidence_sha256: "sha-bom".into(),
+            step_sha256: "sha-step".into(),
+            occurrences: vec!["1/2".into()],
+            reason: "经核对属于压板".into(),
+            actor: sop_model::Actor::Studio,
+            conversation_id: "conv-1".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        }];
+        let index = BomIndex::build(Some(&record), &proposals);
+        // 规范化前 "01/02" 与 "1/2" 指向同一实例，在自动候选表里应判为竞争。
+        let row10_ev = &index.by_row[&10][0].1;
+        assert!(row10_ev.contested);
+        // materialProposal (rank 3) 应覆盖 nameOnly (rank 5) 成为该实例主归属。
+        let ev = index.evidence_for("1/2");
+        assert_eq!(ev.bom_row, Some(11));
+        assert_eq!(ev.match_basis, "materialProposal");
     }
 }
