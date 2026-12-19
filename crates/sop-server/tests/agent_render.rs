@@ -465,8 +465,8 @@ fn solidcraft_stdio_peer() -> Result {
                                 if let Some(ref props) = props {
                                     let key = isolated[k]
                                         .as_array()
-                                        .unwrap()
-                                        .iter()
+                                        .into_iter()
+                                        .flatten()
                                         .map(|n| n.as_u64().unwrap_or_default().to_string())
                                         .collect::<Vec<_>>()
                                         .join("/");
@@ -1570,7 +1570,11 @@ async fn cad_group_clusters_multi_bom_composite_copies_and_isolated_preview_rend
     assert_eq!(grouped["resolvedBomRows"], json!([10, 11, 12, 13]));
     assert_eq!(grouped["expandedParentRows"], json!([10]));
     let items = grouped["items"].as_array().ok_or("groups")?;
-    assert_eq!(items.len(), 2, "排除底板后两套同款复合结构应拆成 2 个独立组: {grouped}");
+    assert_eq!(
+        items.len(),
+        2,
+        "排除底板后两套同款复合结构应拆成 2 个独立组: {grouped}"
+    );
 
     // 第一套（3 件：支架+衬套+螺钉，其中螺钉经 hole_stacks 连入）排在前面；
     // 已展开为子行的父容器行 10 不再计为缺失行。

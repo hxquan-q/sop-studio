@@ -461,7 +461,7 @@ fn defined_occurrences_preserve_repeated_paths_and_the_original_payload() -> Tes
     assert_eq!(
         serde_json::to_value(&original[1])?,
         json!({"occurrenceId":"2/6", "path":["Group:1", "PRT7321-A_V100:1"],
-               "componentName":"PRT7321-A_V100", "bodies":["solid", "skin"]})
+               "componentName":"PRT7321-A_V100", "bodies":["solid", "skin"], "subtreeBodyCount":2})
     );
     Ok(())
 }

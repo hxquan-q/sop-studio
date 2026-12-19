@@ -186,7 +186,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subtree_body_count_accumulates_nested_assemblies_and_keeps_empty_zero() {
+    fn subtree_body_count_accumulates_nested_assemblies_and_keeps_empty_zero()
+    -> Result<(), IngestError> {
         let json = br#"{
             "components": [
                 {"id": 1, "name": "Root", "parent": null, "bodies": [], "children": [
@@ -202,11 +203,9 @@ mod tests {
                 {"id": 5, "name": "EmptyAsm", "parent": 1, "bodies": [], "children": []}
             ]
         }"#;
-        let list = read_occurrences(json).expect("occurrences");
-        let by_id: HashMap<&str, &Occurrence> = list
-            .iter()
-            .map(|o| (o.occurrence_id.as_str(), o))
-            .collect();
+        let list = read_occurrences(json)?;
+        let by_id: HashMap<&str, &Occurrence> =
+            list.iter().map(|o| (o.occurrence_id.as_str(), o)).collect();
         assert!(by_id["10"].is_assembly());
         assert_eq!(by_id["10"].bodies.len(), 0);
         assert_eq!(by_id["10"].subtree_body_count, 3);
@@ -216,5 +215,6 @@ mod tests {
         assert_eq!(by_id["10/12"].subtree_body_count, 2);
         assert!(!by_id["20"].is_assembly());
         assert_eq!(by_id["20"].effective_body_count(), 0);
+        Ok(())
     }
 }

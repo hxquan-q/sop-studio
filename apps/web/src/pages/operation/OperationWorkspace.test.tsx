@@ -34,7 +34,7 @@ const ingest: IngestRecord = {
   bom: [{ row: 8, sequence: "1.1", parentSequence: "1", partNo: "P-7", drawingNo: null, name: "盖板", specification: null,
     unit: "件", quantity: null, position: null, keyMaterial: false, qtyProduct: null, remark: null, source }],
   matches: { unmatchedOccurrences: [], lines: [{ row: 8, candidates: [
-    { occurrenceId: "instance:03:cover", path: ["总成", "盖板"], component: "盖板", bodyCount: 1, rank: 1, basis: { kind: "name", name: "盖板" } },
+    { occurrenceId: "instance:03:cover", path: ["总成", "盖板"], component: "盖板", bodyCount: 1, subtreeBodyCount: 1, rank: 1, basis: { kind: "name", name: "盖板" } },
   ] }] },
 };
 const url = (path: string) => `/files/${path}`;

@@ -15,4 +15,8 @@ path: Array<string>, componentName: string,
 /**
  * 该定义的直属几何体，不把所有后代几何体记为本层用量。
  */
-bodies: Array<string>, };
+bodies: Array<string>, 
+/**
+ * 该实例及全部后代的几何体总数；旧归档缺此字段时为 0。
+ */
+subtreeBodyCount: number, };

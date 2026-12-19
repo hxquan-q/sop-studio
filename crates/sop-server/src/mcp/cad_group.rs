@@ -216,7 +216,7 @@ struct BomIndex {
     /// 每条 BOM 行对应的候选实例路径与依据。
     by_row: HashMap<u32, Vec<(String, OccurrenceEvidence)>>,
     names_by_row: HashMap<u32, String>,
-    qty_by_row: HashMap<u32, Option<u64>>,
+    qty_by_row: HashMap<u32, Option<u32>>,
 }
 
 impl BomIndex {
@@ -273,7 +273,11 @@ impl BomIndex {
                     contested,
                     label: label.clone(),
                 };
-                index.by_row.entry(matched.row).or_default().push((path.clone(), ev.clone()));
+                index
+                    .by_row
+                    .entry(matched.row)
+                    .or_default()
+                    .push((path.clone(), ev.clone()));
                 index
                     .by_occurrence
                     .entry(path)
@@ -343,6 +347,26 @@ struct BodyEntry {
     occurrence: String,
 }
 
+struct MappedBodies {
+    body_owner: HashMap<String, BodyEntry>,
+    occ_bodies: HashMap<String, Vec<String>>,
+    occ_bounds: HashMap<String, CadCandidateBounds>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ClearancePair {
+    a: String,
+    b: String,
+    kind: &'static str,
+    distance_mm: Option<f64>,
+}
+
+struct NeighborLink {
+    occurrence: String,
+    kind: &'static str,
+    distance_mm: Option<f64>,
+}
+
 #[derive(Clone)]
 struct Edge {
     from: String,
@@ -352,7 +376,7 @@ struct Edge {
 }
 
 /// 从 SolidCraft `inspect.clearance` 返回值中抽取实体对（兼容 `overlaps` / `near` / `pairs` 字段）。
-fn extract_clearance_pairs(report: &Value) -> Vec<(String, String, &'static str, Option<f64>)> {
+fn extract_clearance_pairs(report: &Value) -> Vec<ClearancePair> {
     let mut out = Vec::new();
     let pair_names = |entry: &Value| -> Option<(String, String)> {
         let a = entry
@@ -370,7 +394,12 @@ fn extract_clearance_pairs(report: &Value) -> Vec<(String, String, &'static str,
     if let Some(overlaps) = report.get("overlaps").and_then(Value::as_array) {
         for entry in overlaps {
             if let Some((a, b)) = pair_names(entry) {
-                out.push((a, b, "overlap", Some(0.0)));
+                out.push(ClearancePair {
+                    a,
+                    b,
+                    kind: "overlap",
+                    distance_mm: Some(0.0),
+                });
             }
         }
     }
@@ -381,7 +410,12 @@ fn extract_clearance_pairs(report: &Value) -> Vec<(String, String, &'static str,
                     .get("distance")
                     .or_else(|| entry.get("distance_mm"))
                     .and_then(Value::as_f64);
-                out.push((a, b, "near", dist));
+                out.push(ClearancePair {
+                    a,
+                    b,
+                    kind: "near",
+                    distance_mm: dist,
+                });
             }
         }
     }
@@ -399,7 +433,12 @@ fn extract_clearance_pairs(report: &Value) -> Vec<(String, String, &'static str,
                 } else {
                     "near"
                 };
-                out.push((a, b, kind, dist));
+                out.push(ClearancePair {
+                    a,
+                    b,
+                    kind,
+                    distance_mm: dist,
+                });
             }
         }
     }
@@ -456,14 +495,7 @@ fn bounds_center(bounds: CadCandidateBounds) -> [f64; 3] {
 fn map_occurrence_bodies(
     renderer: &mut Renderer,
     occurrences: &[String],
-) -> Result<
-    (
-        HashMap<String, BodyEntry>,
-        HashMap<String, Vec<String>>,
-        HashMap<String, CadCandidateBounds>,
-    ),
-    RenderError,
-> {
+) -> Result<MappedBodies, RenderError> {
     let mut body_owner = HashMap::new();
     let mut occ_bodies = HashMap::new();
     let mut occ_bounds = HashMap::new();
@@ -487,7 +519,11 @@ fn map_occurrence_bodies(
         }
         occ_bodies.insert(occ.clone(), names);
     }
-    Ok((body_owner, occ_bodies, occ_bounds))
+    Ok(MappedBodies {
+        body_owner,
+        occ_bodies,
+        occ_bounds,
+    })
 }
 
 /// 一次 `component.list` 拿到全机所有实例的展开结果，供元数据与外部邻居实体名反查复用。
@@ -499,7 +535,8 @@ fn read_component_occurrences(
         json!({"id": "component.list", "params": {}}),
         std::time::Duration::from_secs(60),
     )?;
-    let bytes = serde_json::to_vec(&components).map_err(|e| RenderError::Protocol(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(&components).map_err(|e| RenderError::Protocol(e.to_string()))?;
     let occurrences = sop_ingest::read_defined_occurrences(&bytes)
         .map_err(|e| RenderError::Protocol(e.to_string()))?;
     Ok(occurrences.into_iter().map(|(_, o)| o).collect())
@@ -510,7 +547,7 @@ fn query_world_neighbors(
     renderer: &mut Renderer,
     bodies: &[String],
     tol_mm: f64,
-) -> Result<Vec<(String, String, &'static str, Option<f64>)>, RenderError> {
+) -> Result<Vec<ClearancePair>, RenderError> {
     if bodies.is_empty() {
         return Ok(Vec::new());
     }
@@ -647,7 +684,9 @@ pub(super) fn run(
         } else {
             let seed = args.seed.clone().unwrap_or_default();
             if within_any(&seed, &args.exclude) {
-                return Err(RenderError::Invalid("seed 不能位于 exclude 排除范围内".into()));
+                return Err(RenderError::Invalid(
+                    "seed 不能位于 exclude 排除范围内".into(),
+                ));
             }
             if !comp_map.contains_key(&seed) {
                 return Err(RenderError::Invalid(format!(
@@ -658,8 +697,11 @@ pub(super) fn run(
         };
 
     // 采集目标实例的实体和包围盒
-    let (mut body_owner, mut occ_bodies, mut occ_bounds) =
-        map_occurrence_bodies(renderer, &target_occurrences)?;
+    let MappedBodies {
+        mut body_owner,
+        mut occ_bodies,
+        mut occ_bounds,
+    } = map_occurrence_bodies(renderer, &target_occurrences)?;
 
     let mut all_target_bodies: Vec<String> = occ_bodies
         .values()
@@ -681,8 +723,7 @@ pub(super) fn run(
     // 1. 若是 seed 模式，做 hops 跳物理扩展
     let mut member_occurrences: Vec<String> = target_occurrences.clone();
     let mut raw_edges: Vec<Edge> = Vec::new();
-    let mut external_neighbor_edges: HashMap<String, Vec<(String, &'static str, Option<f64>)>> =
-        HashMap::new();
+    let mut external_neighbor_edges: HashMap<String, Vec<NeighborLink>> = HashMap::new();
 
     if mode == "seed" {
         let mut frontier: Vec<String> = all_target_bodies.clone();
@@ -693,9 +734,9 @@ pub(super) fn run(
             }
             let pairs = query_world_neighbors(renderer, &frontier, tol_mm)?;
             let mut ext_bodies = HashSet::new();
-            for (a, b, _, _) in &pairs {
-                ext_bodies.insert(a.clone());
-                ext_bodies.insert(b.clone());
+            for pair in &pairs {
+                ext_bodies.insert(pair.a.clone());
+                ext_bodies.insert(pair.b.clone());
             }
             let ext_owners = resolve_external_body_owners(
                 &all_occurrences,
@@ -704,15 +745,15 @@ pub(super) fn run(
                 &args.exclude,
             );
             let mut new_occs = Vec::new();
-            for (a, b, kind, dist) in pairs {
+            for pair in pairs {
                 let oa = body_owner
-                    .get(&a)
+                    .get(&pair.a)
                     .map(|e| e.occurrence.clone())
-                    .or_else(|| ext_owners.get(&a).cloned());
+                    .or_else(|| ext_owners.get(&pair.a).cloned());
                 let ob = body_owner
-                    .get(&b)
+                    .get(&pair.b)
                     .map(|e| e.occurrence.clone())
-                    .or_else(|| ext_owners.get(&b).cloned());
+                    .or_else(|| ext_owners.get(&pair.b).cloned());
                 let (Some(oa), Some(ob)) = (oa, ob) else {
                     continue;
                 };
@@ -722,8 +763,8 @@ pub(super) fn run(
                 raw_edges.push(Edge {
                     from: oa.clone(),
                     to: ob.clone(),
-                    kind,
-                    distance_mm: dist,
+                    kind: pair.kind,
+                    distance_mm: pair.distance_mm,
                 });
                 for occ in [oa, ob] {
                     if visited_occ.insert(occ.clone()) {
@@ -735,16 +776,16 @@ pub(super) fn run(
                 break;
             }
             // 为新纳入的实例补充实体和包围盒
-            let (new_owner, new_bodies, new_bounds) = map_occurrence_bodies(renderer, &new_occs)?;
+            let mapped = map_occurrence_bodies(renderer, &new_occs)?;
             let mut next_frontier = Vec::new();
-            for (k, v) in new_owner {
+            for (k, v) in mapped.body_owner {
                 next_frontier.push(k.clone());
                 body_owner.entry(k).or_insert(v);
             }
-            for (k, v) in new_bodies {
+            for (k, v) in mapped.occ_bodies {
                 occ_bodies.entry(k).or_insert(v);
             }
-            for (k, v) in new_bounds {
+            for (k, v) in mapped.occ_bounds {
                 occ_bounds.entry(k).or_insert(v);
             }
             member_occurrences.extend(new_occs);
@@ -762,30 +803,26 @@ pub(super) fn run(
         // 同时获得目标内部接触边和紧邻的外部邻居（用来提示漏列或未匹配小件）。
         let pairs = query_world_neighbors(renderer, &all_target_bodies, tol_mm)?;
         let mut ext_bodies = HashSet::new();
-        for (a, b, _, _) in &pairs {
-            if !body_owner.contains_key(a) {
-                ext_bodies.insert(a.clone());
+        for pair in &pairs {
+            if !body_owner.contains_key(&pair.a) {
+                ext_bodies.insert(pair.a.clone());
             }
-            if !body_owner.contains_key(b) {
-                ext_bodies.insert(b.clone());
+            if !body_owner.contains_key(&pair.b) {
+                ext_bodies.insert(pair.b.clone());
             }
         }
-        let ext_owners = resolve_external_body_owners(
-            &all_occurrences,
-            &ext_bodies,
-            &body_owner,
-            &args.exclude,
-        );
+        let ext_owners =
+            resolve_external_body_owners(&all_occurrences, &ext_bodies, &body_owner, &args.exclude);
         let member_set: HashSet<&str> = member_occurrences.iter().map(String::as_str).collect();
-        for (a, b, kind, dist) in pairs {
+        for pair in pairs {
             let oa = body_owner
-                .get(&a)
+                .get(&pair.a)
                 .map(|e| e.occurrence.clone())
-                .or_else(|| ext_owners.get(&a).cloned());
+                .or_else(|| ext_owners.get(&pair.a).cloned());
             let ob = body_owner
-                .get(&b)
+                .get(&pair.b)
                 .map(|e| e.occurrence.clone())
-                .or_else(|| ext_owners.get(&b).cloned());
+                .or_else(|| ext_owners.get(&pair.b).cloned());
             let (Some(oa), Some(ob)) = (oa, ob) else {
                 continue;
             };
@@ -798,19 +835,27 @@ pub(super) fn run(
                 raw_edges.push(Edge {
                     from: oa,
                     to: ob,
-                    kind,
-                    distance_mm: dist,
+                    kind: pair.kind,
+                    distance_mm: pair.distance_mm,
                 });
             } else if a_in && !b_in {
                 external_neighbor_edges
                     .entry(oa)
                     .or_default()
-                    .push((ob, kind, dist));
+                    .push(NeighborLink {
+                        occurrence: ob,
+                        kind: pair.kind,
+                        distance_mm: pair.distance_mm,
+                    });
             } else if b_in && !a_in {
                 external_neighbor_edges
                     .entry(ob)
                     .or_default()
-                    .push((oa, kind, dist));
+                    .push(NeighborLink {
+                        occurrence: oa,
+                        kind: pair.kind,
+                        distance_mm: pair.distance_mm,
+                    });
             }
         }
     }
@@ -858,10 +903,9 @@ pub(super) fn run(
         .collect();
     let mut uf = UnionFind::new(member_occurrences.len());
     for edge in &raw_edges {
-        if let (Some(&ia), Some(&ib)) = (
-            idx_of.get(edge.from.as_str()),
-            idx_of.get(edge.to.as_str()),
-        ) {
+        if let (Some(&ia), Some(&ib)) =
+            (idx_of.get(edge.from.as_str()), idx_of.get(edge.to.as_str()))
+        {
             uf.union(ia, ib);
         }
     }
@@ -883,7 +927,11 @@ pub(super) fn run(
             paths
         })
         .collect();
-    components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.first().cmp(&b.first())));
+    components.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.first().cmp(&b.first()))
+    });
 
     let mut group_items = Vec::with_capacity(components.len());
     for (group_id, paths) in components.into_iter().enumerate() {
@@ -950,11 +998,13 @@ pub(super) fn run(
         let mut extras: BTreeMap<String, (&'static str, Option<f64>, String)> = BTreeMap::new();
         for path in &paths {
             if let Some(list) = external_neighbor_edges.get(path) {
-                for (other, kind, dist) in list {
-                    if !group_set.contains(other.as_str()) {
-                        extras
-                            .entry(other.clone())
-                            .or_insert((*kind, *dist, path.clone()));
+                for link in list {
+                    if !group_set.contains(link.occurrence.as_str()) {
+                        extras.entry(link.occurrence.clone()).or_insert((
+                            link.kind,
+                            link.distance_mm,
+                            path.clone(),
+                        ));
                     }
                 }
             }
@@ -1073,22 +1123,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_validates_mutual_exclusion_and_bounds() {
+    fn parse_validates_mutual_exclusion_and_bounds() -> Result<(), RenderError> {
         assert!(parse(json!({})).is_err());
         assert!(parse(json!({"bomRows": [2], "seed": "1/2"})).is_err());
         assert!(parse(json!({"bomRows": [0]})).is_err());
         assert!(parse(json!({"seed": "1/2", "hops": 3})).is_err());
         assert!(parse(json!({"seed": "1/2", "contactTolMm": -0.1})).is_err());
         assert!(parse(json!({"seed": "1/2", "contactTolMm": 21.0})).is_err());
-        let parsed = parse(json!({"bomRows": [2, 3], "exclude": ["1/1"], "contactTolMm": 1.0}))
-            .expect("valid bomRows args");
+        let parsed = parse(json!({"bomRows": [2, 3], "exclude": ["1/1"], "contactTolMm": 1.0}))?;
         assert_eq!(parsed.bom_rows, vec![2, 3]);
         assert!(parsed.expand_children);
         assert_eq!(parsed.exclude, vec!["1/1"]);
+        Ok(())
     }
 
     #[test]
-    fn expand_bom_rows_recurses_over_parent_sequence() {
+    fn expand_bom_rows_recurses_over_parent_sequence() -> Result<(), RenderError> {
         let bom = vec![
             bom_line(2, "1", None, "支架组件"),
             bom_line(3, "1.1", Some("1"), "支架本体"),
@@ -1096,12 +1146,13 @@ mod tests {
             bom_line(5, "1.2.1", Some("1.2"), "密封圈"),
             bom_line(6, "2", None, "其他件"),
         ];
-        let (rows, expanded) = expand_bom_rows(&bom, &[2], true).expect("expand");
+        let (rows, expanded) = expand_bom_rows(&bom, &[2], true)?;
         assert_eq!(rows, vec![2, 3, 4, 5]);
         assert_eq!(expanded, vec![2, 4]);
-        let (flat, no_exp) = expand_bom_rows(&bom, &[2], false).expect("no expand");
+        let (flat, no_exp) = expand_bom_rows(&bom, &[2], false)?;
         assert_eq!(flat, vec![2]);
         assert!(no_exp.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1113,8 +1164,32 @@ mod tests {
         });
         let pairs = extract_clearance_pairs(&report);
         assert_eq!(pairs.len(), 3);
-        assert_eq!(pairs[0], ("A".into(), "B".into(), "overlap", Some(0.0)));
-        assert_eq!(pairs[1], ("B".into(), "C".into(), "near", Some(0.2)));
-        assert_eq!(pairs[2], ("C".into(), "D".into(), "overlap", Some(0.0)));
+        assert_eq!(
+            pairs[0],
+            ClearancePair {
+                a: "A".into(),
+                b: "B".into(),
+                kind: "overlap",
+                distance_mm: Some(0.0),
+            }
+        );
+        assert_eq!(
+            pairs[1],
+            ClearancePair {
+                a: "B".into(),
+                b: "C".into(),
+                kind: "near",
+                distance_mm: Some(0.2),
+            }
+        );
+        assert_eq!(
+            pairs[2],
+            ClearancePair {
+                a: "C".into(),
+                b: "D".into(),
+                kind: "overlap",
+                distance_mm: Some(0.0),
+            }
+        );
     }
 }
