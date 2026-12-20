@@ -13,17 +13,17 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::Deserialize;
-use sop_agent::{AgentError, ProviderDraft, test_connection};
+use sop_agent::{AgentError, ProviderDraft, SettingsUpdate, fetch_model_ids, test_connection};
 use sop_model::{
-    ActivityStage, Actor, AnswerChoice, Attachment, ChatEvent, ChatMode, ChatSettings,
-    ConnectionTest, Conversation, DraftWorkbookPreview, EventBody, JobState, PageWrite, Revision,
-    SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
+    ActivityStage, Actor, AnswerChoice, Attachment, ChatEvent, ChatSettings, ConnectionTest,
+    Conversation, DraftWorkbookPreview, EventBody, JobState, PageWrite, Revision, SubAgentState,
+    TaskState, Turn, TurnOutcome, UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
 use crate::api::{
-    AnswerRequest, ByRequest, ChatSettingsPatch, ConversationPatch, ConversationView,
-    NewConversation, SendRequest,
+    AnswerRequest, ByRequest, ChatSettingsPatch, ConversationOverview, ConversationPatch,
+    ConversationView, DiscoveredModels, NewConversation, SendRequest,
 };
 use crate::error::ApiError;
 use crate::imports::{bad_form, write_field};
@@ -32,7 +32,7 @@ use crate::routes::{ApiResult, AppState, SOURCE_LIMIT, with_store};
 use crate::runtime::{DEFAULT_TITLE, Record};
 
 /// 事件流没有新事件时隔这么久再查，与 Agent 回复片段的攒批间隔一致。
-const POLL: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_millis(60);
 /// 确认计划后交给主 Agent 的话。
 const APPROVED_TEXT: &str = "计划已确认，开始执行。";
 
@@ -42,7 +42,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/chat/providers", post(save_provider))
         .route("/chat/providers/{pid}", delete(remove_provider))
         .route("/chat/providers/{pid}/test", post(test_provider))
+        .route("/chat/providers/{pid}/models", get(fetch_provider_models))
         .route("/conversations", get(conversations).post(create))
+        .route("/conversations/overview", get(conversations_overview))
         .route(
             "/conversations/{cid}",
             get(conversation).patch(update).delete(remove_conversation),
@@ -99,9 +101,20 @@ async fn update_settings(
 ) -> ApiResult<Json<ChatSettings>> {
     let chat = state.chat()?;
     let mut settings = chat.settings();
-    settings
-        .update(patch.default_model, patch.sub_agents)
-        .map_err(settings_error)?;
+    let update = SettingsUpdate {
+        default_model: patch.default_model,
+        sub_agent_model: if patch.clear_sub_agent_model {
+            Some(None)
+        } else {
+            patch.sub_agent_model.map(Some)
+        },
+        sub_agents: patch.sub_agents,
+        default_mode: patch.default_mode,
+        custom_instructions: patch.custom_instructions,
+        stall_timeout_secs: patch.stall_timeout_secs,
+        proxy_url: patch.proxy_url,
+    };
+    settings.update(update).map_err(settings_error)?;
     Ok(Json(settings.view()))
 }
 
@@ -131,16 +144,39 @@ async fn test_provider(
     Path(pid): Path<String>,
 ) -> ApiResult<Json<ConnectionTest>> {
     let chat = state.chat()?;
-    let provider = chat
-        .settings()
-        .provider(&pid)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(format!("没有模型服务 {pid}")))?;
-    let result = test_connection(&provider).await;
+    let (provider, proxy) = {
+        let settings = chat.settings();
+        let provider = settings
+            .provider(&pid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("没有模型服务 {pid}")))?;
+        (provider, settings.proxy_url().map(str::to_owned))
+    };
+    let result = test_connection(&provider, proxy.as_deref()).await;
     chat.settings()
         .record_test(&pid, result.clone())
         .map_err(settings_error)?;
     Ok(Json(result))
+}
+
+/// 拉取已保存的模型服务列出的模型编号。
+async fn fetch_provider_models(
+    State(state): State<AppState>,
+    Path(pid): Path<String>,
+) -> ApiResult<Json<DiscoveredModels>> {
+    let chat = state.chat()?;
+    let (provider, proxy) = {
+        let settings = chat.settings();
+        let provider = settings
+            .provider(&pid)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("没有模型服务 {pid}")))?;
+        (provider, settings.proxy_url().map(str::to_owned))
+    };
+    let models = fetch_model_ids(&provider, proxy.as_deref())
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(DiscoveredModels { models }))
 }
 
 /// 收下工程师放进对话的一份文件（表单字段 `file`），存到附件目录，回附件的编号、名称、
@@ -205,6 +241,35 @@ async fn conversations(State(state): State<AppState>) -> ApiResult<Json<Vec<Conv
     Ok(Json(with_store(&state, |s| s.conversations()).await?))
 }
 
+async fn conversations_overview(
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<ConversationOverview>>> {
+    let rows = with_store(&state, |s| s.all_conversation_activities()).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(conversation, activity)| {
+                let mut last_outcome = activity.last_outcome;
+                if let Some(outcome) = &mut last_outcome {
+                    public_turn_outcome(outcome);
+                }
+                ConversationOverview {
+                    conversation,
+                    running: activity.running,
+                    pending_questions: activity.pending_questions,
+                    last_outcome,
+                    running_sub_agents: activity.running_sub_agents,
+                    tasks_total: activity.tasks_total,
+                    tasks_done: activity.tasks_done,
+                    tasks_active: activity.tasks_active,
+                    tasks_blocked: activity.tasks_blocked,
+                    tasks_awaiting_answer: activity.tasks_awaiting_answer,
+                    active_tasks: activity.active_tasks,
+                }
+            })
+            .collect(),
+    ))
+}
+
 /// 新建对话。没给模型时用设置里的默认模型，没有默认就用第一个配了密钥的服务的第一个模型；
 /// 一个都没有时报未配置。
 async fn create(
@@ -222,7 +287,7 @@ async fn create(
     };
     chat.settings().resolve(&model)?;
     let title = new.title.unwrap_or_else(|| DEFAULT_TITLE.to_owned());
-    let mode = new.mode.unwrap_or(ChatMode::Dispatch);
+    let mode = new.mode.unwrap_or_else(|| chat.settings().default_mode());
     let conversation = with_store(&state, move |s| {
         s.create_conversation(&title, new.project_id.as_deref(), mode, model)
     })

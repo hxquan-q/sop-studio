@@ -46,9 +46,9 @@ export function useChatSettings(): SettingsState {
   return state;
 }
 
-/** 能用的模型：已保存密钥的服务下的模型。 */
+/** 能用的模型：已启用、已保存密钥的服务下的模型。 */
 export function usableModels(settings: ChatSettings | undefined) {
-  return (settings?.providers ?? []).filter((p) => p.keySet && p.models.length > 0);
+  return (settings?.providers ?? []).filter((p) => (p as { enabled?: boolean }).enabled !== false && p.keySet && p.models.length > 0);
 }
 
 /** 只检查本机配置的服务、密钥标记和精确模型 ID；不表示已测试远端连接。 */

@@ -1690,7 +1690,13 @@ impl ToolCaller {
         let settings = chat.settings();
         settings.resolve(&turn.model).is_ok_and(|(provider, spec)| {
             spec.vision
-                && crate::runtime::fingerprint(provider, spec, &tool_names(&ctx.role)) == expected
+                && crate::runtime::fingerprint(
+                    provider,
+                    spec,
+                    &tool_names(&ctx.role),
+                    settings.custom_instructions(),
+                    settings.proxy_url(),
+                ) == expected
         })
     }
 }

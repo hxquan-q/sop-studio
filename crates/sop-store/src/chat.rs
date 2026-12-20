@@ -25,6 +25,21 @@ use crate::store::{
     Store, from_json, now, page_conflict, save_page, save_project, sql_int, to_json, uint,
 };
 
+/// 一个对话当前的运行与账本概况。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationActivity {
+    pub running: bool,
+    pub pending_questions: u32,
+    pub last_outcome: Option<sop_model::TurnOutcome>,
+    pub running_sub_agents: u32,
+    pub tasks_total: u32,
+    pub tasks_done: u32,
+    pub tasks_active: u32,
+    pub tasks_blocked: u32,
+    pub tasks_awaiting_answer: u32,
+    pub active_tasks: Vec<sop_model::LedgerTask>,
+}
+
 /// 账本里新增的一项。
 #[derive(Debug, Clone)]
 pub struct NewTask {
@@ -447,6 +462,94 @@ impl Store {
             "SELECT body FROM conversations ORDER BY updated_at DESC, rowid DESC",
             [],
         )
+    }
+
+    /// 全部对话和各自的运行与账本概况，最近有动静的在前。
+    pub fn all_conversation_activities(&self) -> Result<Vec<(Conversation, ConversationActivity)>> {
+        let mut out = Vec::new();
+        for conversation in self.conversations()? {
+            let last_turn = last_turn(&self.db, &conversation.id)?;
+            let running = last_turn.as_ref().is_some_and(|t| t.outcome.is_none());
+            let last_outcome = last_turn.as_ref().and_then(|t| t.outcome.clone());
+            let mut pending_questions = 0usize;
+            let mut running_sub_agents = 0usize;
+            if running && let Some(turn) = &last_turn {
+                let events = self.events(&conversation.id, 0)?;
+                let mut latest: HashMap<String, bool> = HashMap::new();
+                for event in &events {
+                    if event.turn_id.as_deref() != Some(turn.id.as_str()) {
+                        continue;
+                    }
+                    match &event.body {
+                        EventBody::Ask { question_id, .. } => {
+                            let answered = events.iter().any(|later| {
+                                later.seq > event.seq
+                                    && matches!(
+                                        &later.body,
+                                        EventBody::Answer { question_id: q, .. } if q == question_id
+                                    )
+                            });
+                            if !answered {
+                                pending_questions += 1;
+                            }
+                        }
+                        EventBody::SubAgent { agent } => {
+                            latest.insert(agent.id.clone(), agent.state == SubAgentState::Running);
+                        }
+                        _ => {}
+                    }
+                }
+                running_sub_agents = latest.values().filter(|running| **running).count();
+            }
+            let tasks = self.tasks(&conversation.id)?;
+            let activity = ConversationActivity {
+                running,
+                pending_questions: count_u32(pending_questions)?,
+                last_outcome,
+                running_sub_agents: count_u32(running_sub_agents)?,
+                tasks_total: count_u32(
+                    tasks
+                        .iter()
+                        .filter(|t| !matches!(&t.state, TaskState::Cancelled))
+                        .count(),
+                )?,
+                tasks_done: count_u32(
+                    tasks
+                        .iter()
+                        .filter(|t| matches!(&t.state, TaskState::Done))
+                        .count(),
+                )?,
+                tasks_active: count_u32(
+                    tasks
+                        .iter()
+                        .filter(|t| {
+                            matches!(
+                                &t.state,
+                                TaskState::Todo | TaskState::InProgress | TaskState::Verifying
+                            )
+                        })
+                        .count(),
+                )?,
+                tasks_blocked: count_u32(
+                    tasks
+                        .iter()
+                        .filter(|t| matches!(&t.state, TaskState::Blocked { .. }))
+                        .count(),
+                )?,
+                tasks_awaiting_answer: count_u32(
+                    tasks
+                        .iter()
+                        .filter(|t| matches!(&t.state, TaskState::AwaitingAnswer { .. }))
+                        .count(),
+                )?,
+                active_tasks: tasks
+                    .into_iter()
+                    .filter(|t| !matches!(&t.state, TaskState::Done | TaskState::Cancelled))
+                    .collect(),
+            };
+            out.push((conversation, activity));
+        }
+        Ok(out)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Conversation> {

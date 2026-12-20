@@ -1,4 +1,4 @@
-import { ClipboardCheck, FileSpreadsheet, FileText, FolderOpen, ListOrdered, RotateCcw } from "lucide-react";
+import { Box, ClipboardCheck, FileImage, FileSpreadsheet, FileText, FolderOpen, ListOrdered, RotateCcw } from "lucide-react";
 import type { ReactNode } from "react";
 import { WorkbenchState, WorkbenchStatus } from "@/components/workbench";
 import { fileRole, isOutput, roleLabels } from "@/lib/folder";
@@ -31,6 +31,14 @@ function roleText(state: FolderState, file: FolderFile) {
   const role = fileRole(file);
   if (role) return roleLabels[role];
   return file.recognized.map((item) => roleLabels[item]).join(" / ");
+}
+
+function fileIcon(file: FolderFile) {
+  const name = file.path.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|svg|bmp)$/.test(name)) return FileImage;
+  if (/\.(xlsx?|xlsm|csv|ods)$/.test(name) || file.recognized.some((item) => item === "bom" || item === "route" || item === "finishedSop")) return FileSpreadsheet;
+  if (/\.(step|stp|iges|igs|stl|brep)$/.test(name) || file.recognized.includes("step")) return Box;
+  return FileText;
 }
 
 function SectionHeader({ title, count, action }: { title: string; count?: number; action?: ReactNode }) {
@@ -75,8 +83,9 @@ export function WorkspaceFiles({ project, folder, folderStatusUnknown, revisions
             <ul aria-label="项目文件清单" className="flex min-w-0 flex-col gap-px">
               {files.map((file) => {
                 const label = roleText(folder!, file);
+                const Icon = fileIcon(file);
                 const body = <>
-                  <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                  <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                   <code className="min-w-0 flex-1 truncate font-mono text-[11px]" title={file.path}>{file.path}</code>
                   {file.source === "changed" && <WorkbenchStatus tone="warning">已改动</WorkbenchStatus>}
                   {label && <span className="max-w-20 shrink-0 truncate text-[11px] text-muted-foreground">{label}</span>}

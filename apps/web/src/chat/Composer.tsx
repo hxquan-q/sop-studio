@@ -14,7 +14,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { ApiError, createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
-import { announceWrites, uploadAttachment } from "../lib/chat";
+import { announceWrites, uploadAttachment, type ExtendedChatSettings, type ExtendedModelSpec } from "../lib/chat";
+import { formatTokens } from "../pages/settings/providers";
 import { navigate, type Route } from "../lib/route";
 import type { Attachment as AttachmentFile } from "../model/Attachment";
 import { attachmentDraft, bindAttachmentDraft } from "./attachmentDraft";
@@ -47,10 +48,49 @@ const WORKBOOK = /\.xlsx$/i;
 const NO_MENTIONS: string[] = [];
 const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1.5 rounded-lg px-3 text-xs aria-disabled:opacity-50";
 
+function findModelSpec(settings: ChatSettings | undefined, model: ModelRef | undefined): ExtendedModelSpec | undefined {
+  if (!settings || !model) return undefined;
+  const provider = (settings as ExtendedChatSettings).providers.find((item) => item.id === model.providerId);
+  return provider?.models.find((spec) => spec.id === model.model);
+}
+
+function ContextRing({ settings, model, tokens }: { settings?: ChatSettings; model?: ModelRef; tokens: number }) {
+  const spec = findModelSpec(settings, model);
+  if (!spec || !(spec.contextWindow > 0)) return null;
+  const ratio = Math.max(0, Math.min(1, tokens / spec.contextWindow));
+  const percent = Math.round(ratio * 100);
+  const radius = 7;
+  const circumference = 2 * Math.PI * radius;
+  const summary = [
+    `上下文 ${formatTokens(spec.contextWindow)}`,
+    `最大输出 ${formatTokens(spec.maxOutputTokens)}`,
+    spec.vision ? "支持读图" : "不支持读图",
+    spec.reasoning ? "支持推理" : "不启用推理",
+    spec.temperature !== undefined ? `温度 ${spec.temperature}` : undefined,
+  ].filter((item): item is string => Boolean(item)).join(" · ");
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button type="button" aria-label={`上下文用量 ${percent}%`}
+          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50">
+          <svg viewBox="0 0 20 20" aria-hidden="true" className="size-4 -rotate-90">
+            <circle cx="10" cy="10" r={radius} fill="none" stroke="currentColor" strokeWidth="2" className="text-border" />
+            <circle cx="10" cy="10" r={radius} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+              strokeDasharray={circumference} strokeDashoffset={circumference * (1 - ratio)}
+              className={percent >= 80 ? "text-warning" : "text-primary"} />
+          </svg>
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-72 whitespace-normal">{summary}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function Composer({
   draftKey, draftProjectId, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
   attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true, commands = [],
+  contextTokens,
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -92,6 +132,8 @@ export function Composer({
   onNavigate?: (route: Route) => void;
   /** 空输入框里键入 / 时列出的派活模板，选中只填入输入框。 */
   commands?: PromptStarter[];
+  /** 当前对话约占用的上下文 token，用于显示上下文环。 */
+  contextTokens?: number;
 }) {
   const statusId = useId();
   const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
@@ -420,7 +462,7 @@ export function Composer({
         <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
         <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
       </div>}
-      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-xl border border-border bg-card shadow-[var(--shadow-card)] transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/15">
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-xl border border-border/80 bg-card shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/15">
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {
@@ -461,7 +503,7 @@ export function Composer({
               }} remove={(id) => { remove(id); inputRef.current?.focus({ preventScroll: true }); }} />
           </InputGroupAddon>
         )}
-        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-1 gap-y-1 rounded-b-xl border-t border-border/70 bg-muted/30 px-2 py-1.5 @min-[28rem]/agent:px-2.5">
+        <InputGroupAddon align="block-end" className="min-w-0 flex-wrap gap-x-1 gap-y-1 rounded-b-xl bg-transparent px-2 py-1.5 @min-[28rem]/agent:px-2.5">
           <div role="group" aria-label="附件与模型" className="flex min-w-0 flex-wrap items-center gap-0.5 @min-[28rem]/agent:gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -523,6 +565,7 @@ export function Composer({
             </DropdownMenu>}
           </div>
           <div role="group" aria-label="消息发送动作" className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+            <ContextRing settings={settings} model={model} tokens={contextTokens ?? Math.ceil(value.length / 4)} />
             <span id={statusId} role="status" className={status?.label === "本轮进行中" ? "sr-only" : "min-w-0 empty:hidden"}>
               {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}
             </span>

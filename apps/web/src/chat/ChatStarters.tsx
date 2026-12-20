@@ -1,5 +1,6 @@
 import { FileSpreadsheet, FolderKanban, PencilLine } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { BrandMark } from "../shell/BrandMark";
 import type { Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
@@ -92,16 +93,19 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
   const steps = !workspace && onPickWorkbook && canEdit && mode === "dispatch" ? [WHOLE_BOOK]
     : nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
   return (
-    <section role="region" aria-label="对话起点" className="flex w-full min-w-0 flex-col items-center gap-3 text-center">
-      <div className="flex min-w-0 flex-col items-center gap-1">
-        <h3 className="text-[18px] font-semibold tracking-[-0.01em]">{opened ? "还没有消息" : "开始新对话"}</h3>
-        <p className="flex max-w-full min-w-0 items-center justify-center gap-1.5 text-xs text-muted-foreground">
-          <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate">{workspace?.project.name ?? "未归项目"}</span>
-        </p>
+    <section role="region" aria-label="对话起点" className="flex w-full min-w-0 flex-col items-center gap-4 text-center select-text">
+      <div className="flex flex-col items-center gap-2">
+        <BrandMark className="size-10 rounded-xl shadow-[var(--shadow-card)] [&_svg]:size-5" />
+        <div className="flex min-w-0 flex-col items-center gap-1">
+          <h3 className="text-[18px] font-semibold tracking-[-0.01em]">{opened ? "还没有消息" : "开始新对话"}</h3>
+          <p className="flex max-w-full min-w-0 items-center justify-center gap-1.5 rounded-full border border-border/70 bg-card px-2.5 py-0.5 text-xs text-muted-foreground">
+            <FolderKanban aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{workspace?.project.name ?? "未归项目"}</span>
+          </p>
+        </div>
       </div>
       {(steps.length > 0 || canEdit || onPickWorkbook) && (
-        <div className="flex w-full flex-wrap items-center justify-center gap-1.5">
+        <div className="flex w-full max-w-[38rem] flex-wrap items-center justify-center gap-2">
           {steps.map((step) => {
             const disabled = "prompt" in step && draft.length > 0;
             const Icon = "route" in step ? FolderKanban : step === WHOLE_BOOK ? FileSpreadsheet : PencilLine;
@@ -109,7 +113,7 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
               <Button type="button" key={step.label} size="sm"
                 variant={step === WHOLE_BOOK ? "default" : "outline"} disabled={disabled}
                 onClick={() => "prompt" in step ? onFill(step.prompt) : onNavigate(step.route)}
-                className="max-w-full whitespace-normal">
+                className="max-w-full rounded-lg whitespace-normal shadow-[var(--shadow-card)]">
                 <Icon data-icon="inline-start" aria-hidden="true" />
                 {step.label}
               </Button>

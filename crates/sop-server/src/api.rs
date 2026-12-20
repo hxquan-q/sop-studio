@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use sop_model::{
-    AnswerChoice, ChatMode, Conversation, LedgerTask, ModelRef, SignRole, Turn, UserMessage,
+    AnswerChoice, ChatMode, Conversation, LedgerTask, ModelRef, SignRole, Turn, TurnOutcome,
+    UserMessage,
 };
 use ts_rs::TS;
 
@@ -97,6 +98,33 @@ pub struct ConversationView {
     pub tasks: Vec<LedgerTask>,
 }
 
+/// 对话列表里的一项：对话本身和当前的运行与账本概况。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ConversationOverview {
+    pub conversation: Conversation,
+    pub running: bool,
+    pub pending_questions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<TurnOutcome>,
+    pub running_sub_agents: u32,
+    pub tasks_total: u32,
+    pub tasks_done: u32,
+    pub tasks_active: u32,
+    pub tasks_blocked: u32,
+    pub tasks_awaiting_answer: u32,
+    pub active_tasks: Vec<LedgerTask>,
+}
+
+/// 模型服务列出的模型编号。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiscoveredModels {
+    pub models: Vec<String>,
+}
+
 /// 工程师发的消息。没有进行中的一轮时以它开始新的一轮；否则插进去，
 /// `interrupt` 时先停下 Agent 正在答的一段。
 /// `expectWorkbook` 要求交付归档工作簿，或明确提出待裁定问题。
@@ -139,4 +167,17 @@ pub struct ChatSettingsPatch {
     pub default_model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_agents: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_agent_model: Option<ModelRef>,
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub clear_sub_agent_model: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<ChatMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
 }
