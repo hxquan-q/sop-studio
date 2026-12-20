@@ -26,7 +26,8 @@ mod views;
 
 pub use author::{RecipeMaterial, RecipeUpdate};
 pub use chat::{
-    ConversationActivity, ConversationUpdate, DraftCell, NewTask, OperationDraft, TaskChange,
+    ConversationActivity, ConversationMatch, ConversationUpdate, DraftCell, NewTask,
+    OperationDraft, StoreModelUsage, StoreUsage, TaskChange,
 };
 pub use create::{IngestRecord, SourceFile, WorkbookImportEvidence};
 pub use edit::{EditableField, ProposalDraft, apply_value, editable_fields, field_value};

@@ -87,6 +87,44 @@ pub struct DraftCell {
     pub answer: Option<String>,
 }
 
+/// 对话全文搜索的一条命中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationMatch {
+    pub conversation_id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub archived: bool,
+    pub updated_at: String,
+    pub matched_in: String,
+    pub snippet: String,
+    pub event_seq: Option<u64>,
+}
+
+/// 某个模型用过的轮次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreModelUsage {
+    pub provider_id: String,
+    pub model: String,
+    pub turns: u32,
+    pub completed_turns: u32,
+    pub failed_turns: u32,
+}
+
+/// 全部对话的用量与活动统计。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreUsage {
+    pub conversations: u32,
+    pub archived_conversations: u32,
+    pub turns: u32,
+    pub completed_turns: u32,
+    pub failed_turns: u32,
+    pub stopped_turns: u32,
+    pub tool_calls: u32,
+    pub sub_agents: u32,
+    pub page_writes: u32,
+    pub by_model: Vec<StoreModelUsage>,
+}
+
 /// 对话设置的改动，没给的项不变。
 #[derive(Debug, Clone, Default)]
 pub struct ConversationUpdate {
@@ -95,6 +133,7 @@ pub struct ConversationUpdate {
     pub model: Option<ModelRef>,
     /// 只能从未归属改成某个项目。
     pub project_id: Option<String>,
+    pub archived: Option<bool>,
 }
 
 fn list<T: DeserializeOwned, P: Params>(db: &Connection, sql: &str, params: P) -> Result<Vec<T>> {
@@ -225,6 +264,80 @@ fn needs_source(target: &FieldRef) -> bool {
 
 fn count_u32(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(|_| StoreError::Invalid(format!("数量 {n} 超出范围")))
+}
+
+fn count_i64(n: i64) -> Result<u32> {
+    u32::try_from(n).map_err(|_| StoreError::Invalid(format!("数量 {n} 超出范围")))
+}
+
+/// 搜索摘要的最大字符数。
+const SNIPPET_CHARS: usize = 120;
+
+fn chars_match(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// 不区分大小写、按字符查找 `needle` 在 `haystack` 里第一次出现的位置。
+fn find_match(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.iter().zip(needle).all(|(a, b)| chars_match(*a, *b)))
+}
+
+/// 把换行和连续空白折成单个空格。
+fn collapse_whitespace(text: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn clip_title(title: &str) -> String {
+    let chars = collapse_whitespace(title);
+    if chars.len() <= SNIPPET_CHARS {
+        return chars.into_iter().collect();
+    }
+    let mut out: String = chars.into_iter().take(SNIPPET_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// 命中处前后各留一段的摘要，按字符截断，不切坏 UTF-8 字符。
+fn snippet_around(text: &str, needle: &[char]) -> Option<String> {
+    let chars = collapse_whitespace(text);
+    let pos = find_match(&chars, needle)?;
+    let len = chars.len();
+    let start = pos.saturating_sub(30);
+    let prefix = start > 0;
+    let mut end = (pos + needle.len() + 70).min(len);
+    let mut suffix = end < len;
+    let limit = SNIPPET_CHARS - usize::from(prefix) - usize::from(suffix);
+    if end - start > limit {
+        end = start + limit;
+        suffix = end < len;
+    }
+    let mut out = String::new();
+    if prefix {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if suffix {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// 写过的格数，同一页同一格多次写入只算一格。
@@ -442,6 +555,7 @@ impl Store {
             model,
             created_at: at.clone(),
             updated_at: at,
+            archived: false,
         };
         self.db.execute(
             "INSERT INTO conversations (id, project_id, body, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -566,12 +680,19 @@ impl Store {
     }
 
     /// 改标题、模式、模型，或把未归属的对话归到项目。已归属的不能改到别的项目。
+    /// 运行中的对话不能归档，先停止再归档。
     pub fn update_conversation(
         &self,
         id: &str,
         update: ConversationUpdate,
     ) -> Result<Conversation> {
         let mut conversation = self.conversation(id)?;
+        if let Some(archived) = update.archived {
+            if archived && last_turn(&self.db, id)?.is_some_and(|t| t.outcome.is_none()) {
+                return Err(StoreError::Conflict("对话正在运行，请先停止再归档".into()));
+            }
+            conversation.archived = archived;
+        }
         if let Some(title) = update.title {
             conversation.title = required(&title, "对话标题")?;
         }
@@ -598,6 +719,138 @@ impl Store {
         conversation.updated_at = now()?;
         save_conversation(&self.db, &conversation)?;
         Ok(conversation)
+    }
+
+    /// 按标题和对话消息内容搜索对话，最近有动静的在前。标题命中优先，每条对话至多一条命中。
+    pub fn search_conversations(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ConversationMatch>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 50);
+        let needle: Vec<char> = query.chars().collect();
+        let mut hits = Vec::new();
+        for conversation in self.conversations()? {
+            if hits.len() >= limit {
+                break;
+            }
+            let title_chars: Vec<char> = conversation.title.chars().collect();
+            if find_match(&title_chars, &needle).is_some() {
+                hits.push(ConversationMatch {
+                    conversation_id: conversation.id.clone(),
+                    title: conversation.title.clone(),
+                    project_id: conversation.project_id.clone(),
+                    archived: conversation.archived,
+                    updated_at: conversation.updated_at.clone(),
+                    matched_in: "title".into(),
+                    snippet: clip_title(&conversation.title),
+                    event_seq: None,
+                });
+                continue;
+            }
+            let events: Vec<ChatEvent> = list(
+                &self.db,
+                "SELECT body FROM events WHERE conversation_id = ?1 ORDER BY seq DESC",
+                [&conversation.id],
+            )?;
+            for event in events {
+                let (matched_in, text) = match &event.body {
+                    EventBody::TurnStarted { message, .. } => ("user", message.text.as_str()),
+                    EventBody::Steer { message } => ("user", message.text.as_str()),
+                    EventBody::Reply { text } => ("assistant", text.as_str()),
+                    _ => continue,
+                };
+                if let Some(snippet) = snippet_around(text, &needle) {
+                    hits.push(ConversationMatch {
+                        conversation_id: conversation.id.clone(),
+                        title: conversation.title.clone(),
+                        project_id: conversation.project_id.clone(),
+                        archived: conversation.archived,
+                        updated_at: conversation.updated_at.clone(),
+                        matched_in: matched_in.into(),
+                        snippet,
+                        event_seq: Some(event.seq),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// 全部对话的用量与活动统计。子 Agent 按对话和编号去重，同一子 Agent 的状态更新只算一个。
+    pub fn usage_summary(&self) -> Result<StoreUsage> {
+        let conversations = self.conversations()?;
+        let archived_conversations = conversations.iter().filter(|c| c.archived).count();
+        let turns: Vec<Turn> = list(&self.db, "SELECT body FROM turns", [])?;
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut stopped = 0usize;
+        let mut by_model: HashMap<(String, String), StoreModelUsage> = HashMap::new();
+        for turn in &turns {
+            let key = (turn.model.provider_id.clone(), turn.model.model.clone());
+            let entry = by_model.entry(key).or_insert_with(|| StoreModelUsage {
+                provider_id: turn.model.provider_id.clone(),
+                model: turn.model.model.clone(),
+                turns: 0,
+                completed_turns: 0,
+                failed_turns: 0,
+            });
+            entry.turns = entry.turns.saturating_add(1);
+            match &turn.outcome {
+                Some(TurnOutcome::Completed) => {
+                    completed += 1;
+                    entry.completed_turns = entry.completed_turns.saturating_add(1);
+                }
+                Some(TurnOutcome::Failed { .. }) => {
+                    failed += 1;
+                    entry.failed_turns = entry.failed_turns.saturating_add(1);
+                }
+                Some(TurnOutcome::Stopped) => stopped += 1,
+                None => {}
+            }
+        }
+        let tool_calls: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM events WHERE json_extract(body, '$.body.kind') = 'toolCall'",
+            [],
+            |r| r.get(0),
+        )?;
+        let sub_agents: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT DISTINCT conversation_id, json_extract(body, '$.body.agent.id') AS agent_id
+                FROM events
+                WHERE json_extract(body, '$.body.kind') = 'subAgent'
+                  AND json_extract(body, '$.body.agent.id') IS NOT NULL
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        let page_writes: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM page_writes", [], |r| r.get(0))?;
+        let mut by_model: Vec<StoreModelUsage> = by_model.into_values().collect();
+        by_model.sort_by(|a, b| {
+            b.turns
+                .cmp(&a.turns)
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        Ok(StoreUsage {
+            conversations: count_u32(conversations.len())?,
+            archived_conversations: count_u32(archived_conversations)?,
+            turns: count_u32(turns.len())?,
+            completed_turns: count_u32(completed)?,
+            failed_turns: count_u32(failed)?,
+            stopped_turns: count_u32(stopped)?,
+            tool_calls: count_i64(tool_calls)?,
+            sub_agents: count_i64(sub_agents)?,
+            page_writes: count_i64(page_writes)?,
+            by_model,
+        })
     }
 
     /// 删除对话及其事件、轮次与任务账本（保留已落库的页面写入追溯记录）。

@@ -3,6 +3,6 @@ import type { ChatMode } from "./ChatMode";
 import type { ModelRef } from "./ModelRef";
 
 /**
- * 改对话的标题、模式、模型，或把未归属的对话归到项目。没给的项不变。
+ * 改对话的标题、模式、模型，把未归属的对话归到项目，或归档、取消归档。没给的项不变。
  */
-export type ConversationPatch = { title?: string, projectId?: string, mode?: ChatMode, model?: ModelRef, };
+export type ConversationPatch = { title?: string, projectId?: string, mode?: ChatMode, model?: ModelRef, archived?: boolean, };

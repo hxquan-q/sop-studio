@@ -25,8 +25,9 @@ use sop_store::{ConversationUpdate, Store, StoreError, TaskChange};
 
 use crate::api::{
     AgentCapabilities, AnswerRequest, ByRequest, ChatSettingsPatch, CleanupReport, CleanupRequest,
-    ConversationOverview, ConversationPatch, ConversationView, DiagnosticsReport, DiscoveredModels,
-    NewConversation, SendRequest, StorageOverview, StorageSegment,
+    ConversationOverview, ConversationPatch, ConversationSearchHit, ConversationView,
+    DiagnosticsReport, DiscoveredModels, ModelUsageEntry, NewConversation, SendRequest,
+    StorageOverview, StorageSegment, UsageSummary,
 };
 use crate::error::ApiError;
 use crate::imports::{bad_form, write_field};
@@ -51,6 +52,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/chat/providers/{pid}/models", get(fetch_provider_models))
         .route("/conversations", get(conversations).post(create))
         .route("/conversations/overview", get(conversations_overview))
+        .route("/conversations/search", get(search_conversations))
         .route(
             "/conversations/{cid}",
             get(conversation).patch(update).delete(remove_conversation),
@@ -76,6 +78,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/system/storage", get(system_storage))
         .route("/system/storage/clean", post(clean_storage))
         .route("/system/diagnostics", get(system_diagnostics))
+        .route("/system/usage", get(system_usage))
         .route("/projects/{id}/revisions/{n}/drafts", get(revision_drafts))
         .route(
             "/projects/{id}/revisions/{n}/drafts/confirm",
@@ -176,6 +179,33 @@ async fn clean_storage(
         freed_bytes,
         removed_files,
         overview,
+    }))
+}
+
+/// 全部对话的用量与活动统计。
+async fn system_usage(State(state): State<AppState>) -> ApiResult<Json<UsageSummary>> {
+    let usage = with_store(&state, |s| s.usage_summary()).await?;
+    Ok(Json(UsageSummary {
+        conversations: usage.conversations,
+        archived_conversations: usage.archived_conversations,
+        turns: usage.turns,
+        completed_turns: usage.completed_turns,
+        failed_turns: usage.failed_turns,
+        stopped_turns: usage.stopped_turns,
+        tool_calls: usage.tool_calls,
+        sub_agents: usage.sub_agents,
+        page_writes: usage.page_writes,
+        by_model: usage
+            .by_model
+            .into_iter()
+            .map(|entry| ModelUsageEntry {
+                provider_id: entry.provider_id,
+                model: entry.model,
+                turns: entry.turns,
+                completed_turns: entry.completed_turns,
+                failed_turns: entry.failed_turns,
+            })
+            .collect(),
     }))
 }
 
@@ -668,6 +698,36 @@ async fn conversations_overview(
     ))
 }
 
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// 按标题和消息内容搜索对话，返回最多 `limit` 条（默认 20，夹在 1 到 50 之间）。
+async fn search_conversations(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Vec<ConversationSearchHit>>> {
+    let q = query.q.unwrap_or_default();
+    let limit = query.limit.unwrap_or(20);
+    let hits = with_store(&state, move |s| s.search_conversations(&q, limit)).await?;
+    Ok(Json(
+        hits.into_iter()
+            .map(|hit| ConversationSearchHit {
+                conversation_id: hit.conversation_id,
+                title: hit.title,
+                project_id: hit.project_id,
+                archived: hit.archived,
+                updated_at: hit.updated_at,
+                matched_in: hit.matched_in,
+                snippet: hit.snippet,
+                event_seq: hit.event_seq,
+            })
+            .collect(),
+    ))
+}
+
 /// 新建对话。没给模型时用设置里的默认模型，没有默认就用第一个配了密钥的服务的第一个模型；
 /// 一个都没有时报未配置。
 async fn create(
@@ -730,6 +790,7 @@ async fn update(
         mode: patch.mode,
         model: patch.model,
         project_id: patch.project_id,
+        archived: patch.archived,
     };
     Ok(Json(
         with_store(&state, move |s| s.update_conversation(&cid, update)).await?,

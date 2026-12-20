@@ -491,7 +491,7 @@ export function Composer({
         <p role="status" className="min-w-0 text-xs text-muted-foreground wrap-anywhere">{deliveryNotice}</p>
         <Button size="icon-xs" variant="ghost" aria-label="关闭发送提示" onClick={() => setDeliveryNotice("")}><X /></Button>
       </div>}
-      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-xl border border-border/80 bg-card shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/15">
+      <InputGroup aria-label="Agent 输入区" className="@container/composer rounded-xl border border-border/80 bg-card shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] focus-within:border-foreground/25 focus-within:ring-2 focus-within:ring-ring/15 dark:border-border dark:focus-within:border-foreground/30">
         <Mention trigger="@" value={mentions} onValueChange={setMentions} inputValue={value} onInputValueChange={onValue}
           open={mentionOpen} onOpenChange={setMentionOpen} disabled={disabled} className="w-full"
           onFilter={(options, term) => {

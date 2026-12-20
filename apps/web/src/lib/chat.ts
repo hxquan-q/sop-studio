@@ -70,9 +70,43 @@ export type ChatCapabilityTool = { name: string; access: string; description: st
 export type ChatCapabilitySkill = { name: string; title: string };
 export type ChatCapabilities = { tools: ChatCapabilityTool[]; skills: ChatCapabilitySkill[] };
 
+export type ConversationWithArchive = Conversation & { archived?: boolean };
+export type ExtendedConversationPatch = ConversationPatch & { archived?: boolean };
+export type ConversationSearchHit = {
+  conversationId: string;
+  title: string;
+  projectId?: string;
+  archived: boolean;
+  updatedAt: string;
+  matchedIn: "title" | "user" | "assistant" | string;
+  snippet: string;
+  eventSeq?: number;
+};
+
+export type ModelUsageEntry = {
+  providerId: string;
+  model: string;
+  turns: number;
+  completedTurns: number;
+  failedTurns: number;
+};
+
+export type UsageSummary = {
+  conversations: number;
+  archivedConversations: number;
+  turns: number;
+  completedTurns: number;
+  failedTurns: number;
+  stoppedTurns: number;
+  toolCalls: number;
+  subAgents: number;
+  pageWrites: number;
+  byModel: ModelUsageEntry[];
+};
+
 /** 侧栏、任务中心和命令面板共用的会话概况。 */
 export type ConversationOverview = {
-  conversation: Conversation;
+  conversation: ConversationWithArchive;
   running: boolean;
   pendingQuestions: number;
   lastOutcome?: TurnOutcome;
@@ -110,6 +144,30 @@ export function onConversationsChanged(listener: () => void) {
 
 function announceConversations() {
   window.dispatchEvent(new Event(CONVERSATIONS));
+}
+
+const SETTINGS_SECTION = "sop-studio:settings-section";
+let pendingSettingsSection: string | undefined;
+
+/** 跳转到设置页的指定分区；设置页尚未挂载时保留请求，挂载后读取。 */
+export function requestSettingsSection(sectionId: string) {
+  pendingSettingsSection = sectionId;
+  window.dispatchEvent(new CustomEvent<string>(SETTINGS_SECTION, { detail: sectionId }));
+}
+
+export function onSettingsSectionRequest(listener: (sectionId: string) => void) {
+  const handle = (event: Event) => {
+    pendingSettingsSection = undefined;
+    listener((event as CustomEvent<string>).detail);
+  };
+  window.addEventListener(SETTINGS_SECTION, handle);
+  return () => window.removeEventListener(SETTINGS_SECTION, handle);
+}
+
+export function consumeSettingsSectionRequest() {
+  const section = pendingSettingsSection;
+  pendingSettingsSection = undefined;
+  return section;
 }
 
 /** 设置改好后把新设置广播给对话面板，设置页和面板同时开着也能马上用上。 */
@@ -176,6 +234,15 @@ export function listConversations(signal?: AbortSignal) {
   return request<Conversation[]>("/conversations", { signal });
 }
 
+export function searchConversations(query: string, limit = 20, signal?: AbortSignal) {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return request<ConversationSearchHit[]>(`/conversations/search?${params}`, { signal });
+}
+
+export function getSystemUsage(signal?: AbortSignal) {
+  return request<UsageSummary>("/system/usage", { signal });
+}
+
 function emptyOverview(conversation: Conversation): ConversationOverview {
   return {
     conversation, running: false, pendingQuestions: 0, runningSubAgents: 0,
@@ -236,7 +303,7 @@ export function getConversation(cid: string, signal?: AbortSignal) {
   return request<ConversationView>(conversationPath(cid), { signal });
 }
 
-export function updateConversation(cid: string, patch: ConversationPatch) {
+export function updateConversation(cid: string, patch: ExtendedConversationPatch) {
   return send<Conversation>("PATCH", conversationPath(cid), patch).then((updated) => {
     announceConversations();
     return updated;

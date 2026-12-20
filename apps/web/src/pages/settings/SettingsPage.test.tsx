@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { DiagnosticsSummary, StorageOverview } from "../../lib/api";
-import type { ChatCapabilities, ExtendedChatSettings } from "../../lib/chat";
+import type { ChatCapabilities, ExtendedChatSettings, UsageSummary } from "../../lib/chat";
 import { applyDensity, applyFontScale, resetPromptTemplates, setSendKey } from "../../lib/preferences";
 import { SettingsPage } from "./SettingsPage";
 
@@ -26,7 +26,7 @@ function initialSettings(): ExtendedChatSettings {
 }
 
 type Call = { url: string; method: string; body?: Record<string, unknown> };
-type Extras = { capabilities?: ChatCapabilities; storage?: StorageOverview; diagnostics?: DiagnosticsSummary };
+type Extras = { capabilities?: ChatCapabilities; storage?: StorageOverview; diagnostics?: DiagnosticsSummary; usage?: UsageSummary };
 
 function serve(state: ExtendedChatSettings, extras: Extras = {}) {
   const calls: Call[] = [];
@@ -107,6 +107,9 @@ function serve(state: ExtendedChatSettings, extras: Extras = {}) {
     }
     if (url === "/api/system/diagnostics" && method === "GET" && extras.diagnostics) {
       return Response.json(extras.diagnostics);
+    }
+    if (url === "/api/system/usage" && method === "GET" && extras.usage) {
+      return Response.json(extras.usage);
     }
     return Response.json({ error: "not found" }, { status: 404 });
   });
@@ -382,5 +385,50 @@ it("存储面板清理选中缓存并导出脱敏诊断包", async () => {
   await waitFor(() => expect(calls.some((call) => call.url === "/api/system/diagnostics" && call.method === "GET")).toBe(true));
   await waitFor(() => expect(createObjectURL).toHaveBeenCalledOnce());
   expect(clickSpy).toHaveBeenCalled();
+  clickSpy.mockRestore();
+});
+
+it("用量统计展示汇总指标与分模型明细，配置导出不含密钥和请求头", async () => {
+  const usage: UsageSummary = {
+    conversations: 5,
+    archivedConversations: 2,
+    turns: 14,
+    completedTurns: 12,
+    failedTurns: 1,
+    stoppedTurns: 1,
+    toolCalls: 48,
+    subAgents: 3,
+    pageWrites: 19,
+    byModel: [{ providerId: "p1", model: "m1", turns: 14, completedTurns: 12, failedTurns: 1 }],
+  };
+  await renderPage(initialSettings(), { usage });
+  const section = await screen.findByRole("region", { name: "用量统计" });
+  expect(within(section).getByText("48")).toBeVisible();
+  expect(within(section).getByText("已归档 2")).toBeVisible();
+  expect(within(section).getByText("子 Agent 3")).toBeVisible();
+  expect(within(section).getByText("m1")).toBeVisible();
+
+  let exportedBlob: Blob | undefined;
+  const createObjectURL = vi.fn((blob: Blob) => {
+    exportedBlob = blob;
+    return "blob:config";
+  });
+  Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true });
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  fireEvent.click(screen.getByRole("button", { name: "导出配置" }));
+  expect(createObjectURL).toHaveBeenCalledOnce();
+  expect(exportedBlob).toBeDefined();
+  const text = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error ?? new Error("read failed"));
+    reader.readAsText(exportedBlob!);
+  });
+  const parsed = JSON.parse(text) as Record<string, unknown>;
+  const exportedProviders = parsed.providers as Record<string, unknown>[];
+  expect(exportedProviders).toHaveLength(1);
+  expect(exportedProviders[0]).not.toHaveProperty("apiKey");
+  expect(exportedProviders[0]).not.toHaveProperty("keySet");
+  expect(exportedProviders[0]).not.toHaveProperty("headers");
   clickSpy.mockRestore();
 });

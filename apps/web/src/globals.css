@@ -268,3 +268,19 @@
     color: inherit;
   }
 }
+
+/* 原生下拉在深色主题下沿用与浮层一致的表面，避免系统控件闪白。 */
+.dark select,
+.dark option {
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+}
+
+/* 紧凑密度收紧消息流节奏。 */
+[data-density="compact"] [data-slot="message-scroller-content"] {
+  gap: 0.875rem;
+}
+
+[data-density="compact"] [data-slot="turn-item"] [data-slot="message-content"] {
+  gap: 0.5rem;
+}
