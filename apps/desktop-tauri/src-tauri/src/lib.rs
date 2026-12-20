@@ -88,7 +88,7 @@ impl WindowState {
         state
     }
 
-    fn to_text(&self) -> String {
+    fn to_text(self) -> String {
         let mut text = format!("width={}\nheight={}\n", self.width, self.height);
         if let (Some(x), Some(y)) = (self.x, self.y) {
             text.push_str(&format!("x={x}\ny={y}\n"));
