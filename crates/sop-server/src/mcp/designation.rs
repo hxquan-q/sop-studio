@@ -54,6 +54,12 @@ pub(super) fn normalize(
     Ok(paths.join("\n"))
 }
 
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn parse_paths(value: &str) -> Result<Vec<String>> {
     let mut paths: Vec<String> = Vec::new();
     for (index, raw) in value
@@ -68,9 +74,9 @@ fn parse_paths(value: &str) -> Result<Vec<String>> {
                 index + 1
             ))
         })?;
-        if paths.contains(&path) {
+        if let Some(existing) = paths.iter().find(|existing| paths_overlap(existing, &path)) {
             return Err(StoreError::Invalid(format!(
-                "第 {} 段「{raw}」与前面的实例路径重复：{path}",
+                "第 {} 段「{raw}」与前面的实例路径重复或存在父子包含：{existing}",
                 index + 1
             )));
         }
@@ -147,7 +153,7 @@ fn check_candidates(
     let mut allowed: HashSet<String> = ranked_candidates(record, line.row)
         .into_iter()
         .filter(|(candidate, contested)| {
-            reliable(candidate, *contested) || candidate.body_count > 0
+            reliable(candidate, *contested) || candidate.effective_body_count() > 0
         })
         .filter_map(|(candidate, _)| {
             sop_render::canonical_occurrence_path(&candidate.occurrence_id).ok()
@@ -183,9 +189,15 @@ fn check_unique(pages: &[Page], page_id: &str, part_no: &str, paths: &[String]) 
                 let Ok(existing) = sop_render::canonical_occurrence_path(existing) else {
                     continue;
                 };
-                if paths.contains(&existing) {
+                if let Some(conflict) = paths.iter().find(|path| paths_overlap(path, &existing)) {
+                    if conflict == &existing {
+                        return Err(StoreError::Conflict(format!(
+                            "{existing} 已指认给 {} 的 {}",
+                            other_page.operation_id, material.name
+                        )));
+                    }
                     return Err(StoreError::Conflict(format!(
-                        "{existing} 已指认给 {} 的 {}",
+                        "{conflict} 与已指认给 {} 的 {}（{existing}）存在父子包含冲突",
                         other_page.operation_id, material.name
                     )));
                 }
@@ -250,6 +262,7 @@ mod tests {
             path: vec![occurrence.into()],
             component: String::new(),
             body_count,
+            subtree_body_count: body_count,
             basis,
             rank,
         }
@@ -507,7 +520,39 @@ mod tests {
             matches!(&error, StoreError::Conflict(message) if message == "2/3 已指认给 OP2 的 物料6"),
             "{error}"
         );
+        // 祖先与后代路径互斥：子装配已指认其子件时，父路径被拒绝；反之亦然。
+        assert!(matches!(
+            check_unique(&pages, "p1", "P4", &["2".into()]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            check_unique(&pages, "p1", "P4", &["2/3/9".into()]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(parse_paths("1/2\n1/2/3").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn subassembly_candidate_with_subtree_bodies_is_allowed() {
+        let mut sub = exact("1/4");
+        sub.body_count = 0;
+        sub.subtree_body_count = 3;
+        let record = record(4, vec![(4, vec![sub])]);
+        let row = material(4, MaterialRole::Direct, Quantity::Count { value: 1 });
+        assert!(check_candidates(&record, &row, &[], &["1/4".into()]).is_ok());
+
+        let empty = candidate(
+            "1/5",
+            MatchBasis::Drawing {
+                drawing_no: "D-1".into(),
+                needs_confirmation: false,
+            },
+            0,
+            1,
+        );
+        let empty_record = self::record(4, vec![(4, vec![empty])]);
+        assert!(check_candidates(&empty_record, &row, &[], &["1/5".into()]).is_err());
     }
 
     #[test]

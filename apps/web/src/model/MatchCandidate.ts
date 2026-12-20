@@ -5,7 +5,11 @@ export type MatchCandidate = { occurrenceId: string, path: Array<string>,
 /**
  * 实例所属组件定义的名称，图号和版次常写在这里；早于此字段的归档为空串。
  */
-component: string, bodyCount: number, basis: MatchBasis, 
+component: string, bodyCount: number, 
+/**
+ * 实例及全部后代的几何体总数；旧归档缺此字段时为 0。
+ */
+subtreeBodyCount: number, basis: MatchBasis, 
 /**
  * 同级证据并列；顺序由实例 ID 稳定排序，不推断工序归属。
  */

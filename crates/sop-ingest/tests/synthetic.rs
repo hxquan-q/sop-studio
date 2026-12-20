@@ -461,7 +461,7 @@ fn defined_occurrences_preserve_repeated_paths_and_the_original_payload() -> Tes
     assert_eq!(
         serde_json::to_value(&original[1])?,
         json!({"occurrenceId":"2/6", "path":["Group:1", "PRT7321-A_V100:1"],
-               "componentName":"PRT7321-A_V100", "bodies":["solid", "skin"]})
+               "componentName":"PRT7321-A_V100", "bodies":["solid", "skin"], "subtreeBodyCount":2})
     );
     Ok(())
 }
@@ -492,6 +492,7 @@ fn export_version_allows_one_final_dash_without_losing_the_drawing_revision() ->
             path: vec![label.into()],
             component_name: label.into(),
             bodies: vec![],
+            subtree_body_count: 0,
         };
         let (report, _) = match_bom(&lines, &[occurrence], &[]);
         let ranks: Vec<_> = report

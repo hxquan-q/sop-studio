@@ -31,6 +31,7 @@ fn occurrence(id: &str, component: &str, placement: &str) -> Occurrence {
         path: vec!["装配体".into(), placement.into()],
         component_name: component.into(),
         bodies: vec!["实体".into()],
+        subtree_body_count: 1,
     }
 }
 

@@ -356,6 +356,7 @@ fn check_reports_an_empty_panel_when_a_material_has_a_step_instance() -> TestRes
                         path: vec!["整机:1".into(), "支架:1".into()],
                         component: "支架".into(),
                         body_count: 1,
+                        subtree_body_count: 1,
                         basis: MatchBasis::Drawing {
                             drawing_no: "DWG-1".into(),
                             needs_confirmation: false,

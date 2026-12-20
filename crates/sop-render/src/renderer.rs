@@ -403,6 +403,12 @@ impl Renderer {
             .command("inspect.clearance", params, CLEARANCE_TIMEOUT)
     }
 
+    /// 在整机中找相互接触的实体间的对齐孔串，供复合结构物理成组辅助建边。
+    pub fn inspect_hole_stacks(&mut self) -> Result<Value, RenderError> {
+        self.session
+            .command("inspect.hole_stacks", json!({}), CLEARANCE_TIMEOUT)
+    }
+
     /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
     pub fn placed_occurrence(
         &mut self,

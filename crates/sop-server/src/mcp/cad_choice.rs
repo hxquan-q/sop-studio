@@ -45,7 +45,7 @@ pub(super) fn scope(
 }
 
 pub(super) fn reliable(candidate: &sop_ingest::MatchCandidate, contested: bool) -> bool {
-    candidate.body_count > 0
+    candidate.effective_body_count() > 0
         && !contested
         && matches!(
             candidate.basis,

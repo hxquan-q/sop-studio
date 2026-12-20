@@ -46,6 +46,7 @@ use crate::routes::{ApiResult, AppState, with_store};
 mod assembly_materials;
 mod cad;
 pub(crate) mod cad_choice;
+mod cad_group;
 mod cad_inspect;
 mod cad_placements;
 mod cad_preview;
@@ -310,6 +311,11 @@ const TOOLS: &[ToolDef] = &[
         description: "用 SolidCraft 原生只读检查实例之间的干涉和间距：overlaps 是共享体积的实体对，near 是小于 clearance 毫米的实体对，nearest 给出每个实体的最近对象。只检查实体，报告里只给一个实例且没有 against 时没有对照对象；结果不是工艺公差。",
     },
     ToolDef {
+        name: "cad_group",
+        access: Access::All,
+        description: "按物理接触与对齐孔串把多个小 BOM 行（或种子实例）聚合成独立的复合结构实例簇，供 STEP 拍平或跨节点分布时整组定位并做无背景隔离渲染。用 exclude 排除腔体/大底板可将整机多处同款结构拆成独立分组；返回每组覆盖情况（matchedRows/missingRows）、未纳入的物理近邻（extraNeighbors）以及可直接试拍的 isolatedPreviewReuse。结果只是几何线索，不替代分料或身份裁定。",
+    },
+    ToolDef {
         name: "assembly_materials",
         access: Access::All,
         description: "按 pageId 查本工序分料、已明确的 STEP 路径、候选争用和待指认项。组装配图时按物料区分，不把候选总数当本工序用量。",
@@ -538,6 +544,7 @@ fn input_schema(name: &str) -> Value {
         "cad_properties" | "cad_pick" => cad::schema(name),
         "cad_topology" | "cad_measure" => cad_query::schema(name),
         "cad_holes" | "cad_clearance" => cad_inspect::schema(name),
+        "cad_group" => cad_group::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
         "cad_assembly_views" => cad_preview::assembly_schema(),
@@ -808,6 +815,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_measure" => "测量 CAD 几何",
         "cad_holes" => "检查装配孔",
         "cad_clearance" => "检查干涉与间距",
+        "cad_group" => "聚合复合结构实例",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -2438,6 +2446,8 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
                 "label": c.path.last(),
                 "component": c.component,
                 "bodyCount": c.body_count,
+                "subtreeBodyCount": c.effective_body_count(),
+                "isAssembly": c.is_assembly(),
                 "basis": basis,
                 "contested": contested,
             })
@@ -2459,7 +2469,7 @@ fn selection_material_evidence(
             let (basis, rank) = record.matches.lines.iter()
                 .filter(|entry| entry.row == line.row)
                 .flat_map(|entry| &entry.candidates)
-                .filter(|entry| entry.occurrence_id == occurrence && entry.body_count != 0)
+                .filter(|entry| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
                 .find_map(|entry| match entry.basis {
                     MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
                     MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),
@@ -2845,6 +2855,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                             "ancestorCandidate": ancestor,
                             "contested": best[c.occurrence_id.as_str()].1 != Some(line.row),
                             "bodyCount": c.body_count,
+                            "subtreeBodyCount": c.effective_body_count(),
+                            "isAssembly": c.is_assembly(),
                             "path": c.path.join(" / "),
                             "component": c.component,
                             "basis": c.basis,
@@ -2917,6 +2929,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         "path": o.path.join(" / "),
                         "component": o.component_name,
                         "bodies": o.bodies.len(),
+                        "subtreeBodyCount": o.effective_body_count(),
+                        "isAssembly": o.is_assembly(),
                     })
                 })
                 .filter(|item| hit(&terms, item))
@@ -4112,6 +4126,7 @@ mod tests {
             component: String::new(),
 
             body_count,
+            subtree_body_count: body_count,
 
             basis,
 
