@@ -106,7 +106,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
   const firstAgent = groups.findIndex((group) => group.kind === "agent");
 
   return (
-    <>
+    <div data-slot="turn-item" className="contents">
       <UserItem id={userMessageId(turn.id)} message={turn.message} ctx={ctx} />
       {groups.map((group, i) => {
         if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ctx={ctx} />;
@@ -122,7 +122,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
         const isTail = i === tail;
         return (
           <MessageScrollerItem key={group.key} messageId={group.key}>
-            <Message>
+            <Message className={isTail ? "group/turn" : undefined}>
               <MessageContent className="gap-2.5 @min-[32rem]/agent:gap-3">
                 {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-2 px-0 text-xs font-normal">
                   <BrandMark className="size-6 rounded-md [&_svg]:size-3.5" />
@@ -150,7 +150,9 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                   </section>
                 )}
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1.5 px-0 text-xs font-normal tabular-nums wrap-anywhere">
-                  <CopyReply text={replyText(turn)} />
+                  <span className="inline-flex opacity-0 transition-opacity group-hover/turn:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+                    <CopyReply text={replyText(turn)} />
+                  </span>
                   <span>{turnFooter(turn)}</span>
                   {turn.finishedAt && <span title={turn.finishedAt}>{relativeTime(turn.finishedAt)}</span>}
                   {revision && ctx.onReviseDraft && (
@@ -165,7 +167,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
           </MessageScrollerItem>
         );
       })}
-    </>
+    </div>
   );
 }
 
@@ -323,7 +325,7 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
             </Attachment>
           ))}
           {message.text.trim() && <Bubble variant="muted" align="end" className="max-w-[94%] @min-[32rem]/agent:max-w-[84%]">
-            <BubbleContent className="rounded-xl rounded-br-sm border border-border bg-muted px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere">{message.text}</BubbleContent>
+            <BubbleContent className="rounded-xl rounded-br-sm border border-border/60 bg-secondary/90 px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere dark:bg-secondary">{message.text}</BubbleContent>
           </Bubble>}
           {message.text.trim() && (
             <div className="-mt-0.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">

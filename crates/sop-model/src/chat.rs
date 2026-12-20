@@ -91,6 +91,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// 一次对话。建了项目后归到那个项目下。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +112,10 @@ pub struct Conversation {
     pub created_at: String,
     /// RFC 3339 时间。
     pub updated_at: String,
+    /// 已归档的对话不出现在默认列表里；运行中的对话不能归档。
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[ts(as = "Option<bool>", optional)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

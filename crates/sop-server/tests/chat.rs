@@ -27,8 +27,8 @@ use sop_agent::fake::FakeLauncher;
 use sop_ingest::ProductDraft;
 use sop_model::{
     ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FlowStep,
-    JobState, ModelRef, Page, Project, Revision, SubAgentState, ToolOutcome, Turn, TurnOutcome,
-    UserMessage,
+    JobState, ModelRef, Page, Project, Revision, SubAgentInfo, SubAgentScope, SubAgentState,
+    ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{NewTask, Store, StoreError, sha256_hex};
@@ -2713,6 +2713,322 @@ async fn diagnostics_omit_secrets_and_report_counts() -> TestResult {
         report["storage"]["segments"]
             .as_array()
             .is_some_and(|segments| !segments.is_empty())
+    );
+    Ok(())
+}
+
+/// 查询参数按 UTF-8 字节做百分号编码。
+fn query_escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn archiving_a_conversation_updates_lists_and_refuses_running() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let uri = format!("/api/conversations/{}", h.cid);
+    let (status, archived) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["archived"], true);
+    assert!(h.side.conversation(&h.cid)?.archived);
+
+    let (_, list) = h.http(Method::GET, "/api/conversations", None).await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == h.cid.as_str()))
+        .ok_or("对话列表缺少归档对话")?;
+    assert_eq!(row["archived"], true);
+    let (_, overview) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    let row = overview
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况缺少归档对话")?;
+    assert_eq!(row["conversation"]["archived"], true);
+
+    let turn = h
+        .side
+        .start_turn(&h.cid, message("运行中"), ChatMode::Dispatch, model("m"))?;
+    let (status, refused) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    h.side.finish_turn(&turn.id, TurnOutcome::Completed)?;
+
+    let (status, restored) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": false})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert!(!h.side.conversation(&h.cid)?.archived);
+    assert_ne!(restored["archived"], json!(true));
+    let (_, list) = h.http(Method::GET, "/api/conversations", None).await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == h.cid.as_str()))
+        .ok_or("对话列表缺少对话")?;
+    assert_ne!(row["archived"], json!(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_search_matches_titles_and_messages_with_snippets() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let title_uri = format!("/api/conversations/{}", h.cid);
+    let (status, renamed) = h
+        .http(
+            Method::PATCH,
+            &title_uri,
+            Some(json!({"title": "用量核对清单"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let other = h
+        .side
+        .create_conversation("装配检查", Some(ID), ChatMode::Dispatch, model("m"))?
+        .id;
+    let turn = h.side.start_turn(
+        &other,
+        message("请检查支架的装配间隙 Check Tolerance Value"),
+        ChatMode::Dispatch,
+        model("m"),
+    )?;
+    let reply = format!(
+        "{}特殊确认词{}",
+        "前面的说明".repeat(20),
+        "后面的补充".repeat(20)
+    );
+    let reply_event = h.side.append_event(
+        &other,
+        Some(&turn.id),
+        &Actor::Agent { model: model("m") },
+        EventBody::Reply { text: reply },
+    )?;
+    h.side.finish_turn(&turn.id, TurnOutcome::Completed)?;
+    let third = h
+        .side
+        .create_conversation("临时记录", None, ChatMode::Ask, model("m"))?
+        .id;
+    let third_turn =
+        h.side
+            .start_turn(&third, message("核对检查资料"), ChatMode::Ask, model("m"))?;
+    h.side.finish_turn(&third_turn.id, TurnOutcome::Completed)?;
+
+    let search =
+        |q: &str, extra: &str| format!("/api/conversations/search?q={}{extra}", query_escape(q));
+
+    // 标题命中优先，不再看消息。
+    let (status, hits) = h.http(Method::GET, &search("核对清单", ""), None).await?;
+    assert_eq!(status, StatusCode::OK, "{hits}");
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == h.cid.as_str())
+        .ok_or("没有标题命中")?;
+    assert_eq!(row["matchedIn"], "title");
+    assert_eq!(row["snippet"], "用量核对清单");
+    assert_eq!(row["archived"], false);
+    assert!(row["eventSeq"].is_null(), "{row}");
+    assert!(row["updatedAt"].as_str().is_some_and(|at| at.contains('T')));
+
+    // 用户消息命中，摘要在 UTF-8 字界以内。
+    let (_, hits) = h.http(Method::GET, &search("支架", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有用户消息命中")?;
+    assert_eq!(row["matchedIn"], "user");
+    assert_eq!(row["eventSeq"], 1);
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("支架"), "{snippet}");
+    assert!(snippet.chars().count() <= 120, "{snippet}");
+
+    // ASCII 不区分大小写。
+    let (_, hits) = h.http(Method::GET, &search("tolerance", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有大小写无关命中")?;
+    assert_eq!(row["matchedIn"], "user");
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("Tolerance"), "{snippet}");
+
+    // 助手回复命中，长文本两端加省略号。
+    let (_, hits) = h.http(Method::GET, &search("特殊确认词", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有回复命中")?;
+    assert_eq!(row["matchedIn"], "assistant");
+    assert_eq!(row["eventSeq"], reply_event.seq);
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("特殊确认词"), "{snippet}");
+    assert!(snippet.chars().count() <= 120, "{snippet}");
+    assert!(
+        snippet.starts_with('…') && snippet.ends_with('…'),
+        "{snippet}"
+    );
+
+    // limit 夹在 1 到 50；空查询返回空数组。
+    let (_, one) = h
+        .http(Method::GET, &search("检查", "&limit=1"), None)
+        .await?;
+    assert_eq!(one.as_array().map(Vec::len), Some(1));
+    let (_, zero) = h
+        .http(Method::GET, &search("检查", "&limit=0"), None)
+        .await?;
+    assert_eq!(zero.as_array().map(Vec::len), Some(1));
+    let (_, many) = h
+        .http(Method::GET, &search("检查", "&limit=500"), None)
+        .await?;
+    assert!(
+        many.as_array().is_some_and(|rows| rows.len() >= 2),
+        "{many}"
+    );
+    let (_, empty) = h.http(Method::GET, &search("   ", ""), None).await?;
+    assert_eq!(empty, json!([]));
+    let (status, empty) = h
+        .http(Method::GET, "/api/conversations/search", None)
+        .await?;
+    assert_eq!((status, empty), (StatusCode::OK, json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_summary_aggregates_turns_tools_and_models() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let (status, usage) = h.http(Method::GET, "/api/system/usage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["conversations"], 1);
+    assert_eq!(usage["archivedConversations"], 0);
+    assert_eq!(usage["turns"], 0);
+    assert_eq!(usage["toolCalls"], 0);
+    assert_eq!(usage["subAgents"], 0);
+    assert_eq!(usage["pageWrites"], 0);
+    assert_eq!(usage["byModel"], json!([]));
+
+    let first = h
+        .side
+        .start_turn(&h.cid, message("第一轮"), ChatMode::Dispatch, model("m"))?;
+    for call_id in ["call-a", "call-b"] {
+        h.side.append_event(
+            &h.cid,
+            Some(&first.id),
+            &Actor::Agent { model: model("m") },
+            EventBody::ToolCall {
+                call_id: call_id.into(),
+                tool: "tasks".into(),
+                title: "查看任务".into(),
+                input: "{}".into(),
+            },
+        )?;
+    }
+    let mut sub = SubAgentInfo {
+        id: "sa1".into(),
+        turn_id: first.id.clone(),
+        task_id: "t1".into(),
+        scope: SubAgentScope::Draft {
+            operation_ids: vec!["OP2".into()],
+        },
+        brief: "起草".into(),
+        state: SubAgentState::Running,
+    };
+    let sub_actor = Actor::SubAgent {
+        agent_id: "sa1".into(),
+    };
+    h.side.append_event(
+        &h.cid,
+        Some(&first.id),
+        &sub_actor,
+        EventBody::SubAgent { agent: sub.clone() },
+    )?;
+    sub.state = SubAgentState::Completed {
+        summary: "完成".into(),
+        pages: Vec::new(),
+        cells: 0,
+    };
+    h.side.append_event(
+        &h.cid,
+        Some(&first.id),
+        &sub_actor,
+        EventBody::SubAgent { agent: sub },
+    )?;
+    h.side.finish_turn(&first.id, TurnOutcome::Completed)?;
+
+    let second = h
+        .side
+        .start_turn(&h.cid, message("第二轮"), ChatMode::Dispatch, model("m2"))?;
+    h.side.finish_turn(
+        &second.id,
+        TurnOutcome::Failed {
+            message: "出错".into(),
+        },
+    )?;
+    let third = h
+        .side
+        .start_turn(&h.cid, message("第三轮"), ChatMode::Dispatch, model("m2"))?;
+    h.side.finish_turn(&third.id, TurnOutcome::Stopped)?;
+
+    let archived = h
+        .side
+        .create_conversation("旧对话", None, ChatMode::Ask, model("m2"))?
+        .id;
+    let archived_sub = SubAgentInfo {
+        id: "sa1".into(),
+        turn_id: String::new(),
+        task_id: "t1".into(),
+        scope: SubAgentScope::Review {
+            operation_ids: Vec::new(),
+        },
+        brief: "复核".into(),
+        state: SubAgentState::Running,
+    };
+    h.side.append_event(
+        &archived,
+        None,
+        &sub_actor,
+        EventBody::SubAgent {
+            agent: archived_sub,
+        },
+    )?;
+    let patch_uri = format!("/api/conversations/{archived}");
+    let (status, patched) = h
+        .http(Method::PATCH, &patch_uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    let (status, usage) = h.http(Method::GET, "/api/system/usage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["conversations"], 2);
+    assert_eq!(usage["archivedConversations"], 1);
+    assert_eq!(usage["turns"], 3);
+    assert_eq!(usage["completedTurns"], 1);
+    assert_eq!(usage["failedTurns"], 1);
+    assert_eq!(usage["stoppedTurns"], 1);
+    assert_eq!(usage["toolCalls"], 2);
+    assert_eq!(usage["subAgents"], 2);
+    assert_eq!(usage["pageWrites"], 0);
+    assert_eq!(
+        usage["byModel"],
+        json!([
+            {"providerId": "local", "model": "m2", "turns": 2, "completedTurns": 0, "failedTurns": 1},
+            {"providerId": "local", "model": "m", "turns": 1, "completedTurns": 1, "failedTurns": 0}
+        ])
     );
     Ok(())
 }

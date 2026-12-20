@@ -73,7 +73,7 @@ pub struct NewConversation {
     pub model: Option<ModelRef>,
 }
 
-/// 改对话的标题、模式、模型，或把未归属的对话归到项目。没给的项不变。
+/// 改对话的标题、模式、模型，把未归属的对话归到项目，或归档、取消归档。没给的项不变。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
@@ -86,6 +86,56 @@ pub struct ConversationPatch {
     pub mode: Option<ChatMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+/// 对话全文搜索的一条命中。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ConversationSearchHit {
+    pub conversation_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub archived: bool,
+    pub updated_at: String,
+    /// 命中位置：`title`、`user` 或 `assistant`。
+    pub matched_in: String,
+    /// 命中处前后的摘要，最多 120 字符。
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+}
+
+/// 某个模型用过的轮次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelUsageEntry {
+    pub provider_id: String,
+    pub model: String,
+    pub turns: u32,
+    pub completed_turns: u32,
+    pub failed_turns: u32,
+}
+
+/// 全部对话的用量与活动统计。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UsageSummary {
+    pub conversations: u32,
+    pub archived_conversations: u32,
+    pub turns: u32,
+    pub completed_turns: u32,
+    pub failed_turns: u32,
+    pub stopped_turns: u32,
+    pub tool_calls: u32,
+    pub sub_agents: u32,
+    pub page_writes: u32,
+    pub by_model: Vec<ModelUsageEntry>,
 }
 
 /// 一个对话的设置、各轮和任务账本。对话内容从事件流重放。

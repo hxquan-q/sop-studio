@@ -139,3 +139,60 @@ it("已置顶筛选只保留置顶会话", () => {
   fireEvent.click(screen.getByRole("button", { name: "全部" }));
   fireEvent.click(screen.getByRole("button", { name: "取消置顶 整理清单" }));
 });
+
+it("归档会话移出默认列表并在已归档筛选中可恢复，运行中禁止归档", async () => {
+  const onArchiveConversation = vi.fn(async () => {});
+  renderSidebar({ onArchiveConversation });
+  const runningItem = screen.getByRole("button", { name: "检查尺寸 执行中" }).closest("li")!;
+  expect(within(runningItem).getByRole("button", { name: "归档对话" })).toBeDisabled();
+
+  const idleItem = screen.getByRole("button", { name: "整理清单" }).closest("li")!;
+  fireEvent.click(within(idleItem).getByRole("button", { name: "归档对话" }));
+  await waitFor(() => expect(onArchiveConversation).toHaveBeenCalledWith("c2", true));
+  await waitFor(() => expect(screen.queryByText("整理清单")).not.toBeInTheDocument());
+
+  fireEvent.click(screen.getByRole("button", { name: "已归档" }));
+  expect(screen.getByRole("button", { name: "已归档" })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByText("整理清单")).toBeVisible();
+  expect(screen.queryByText("检查尺寸")).not.toBeInTheDocument();
+
+  const archivedItem = screen.getByText("整理清单").closest("li")!;
+  fireEvent.click(within(archivedItem).getByRole("button", { name: "取消归档" }));
+  await waitFor(() => expect(onArchiveConversation).toHaveBeenCalledWith("c2", false));
+  fireEvent.click(screen.getByRole("button", { name: "全部" }));
+  expect(await screen.findByText("整理清单")).toBeVisible();
+});
+
+it("搜索对话触发消息内容匹配并可点击打开目标会话", async () => {
+  const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.startsWith("/api/conversations/search")) {
+      return Response.json([
+        {
+          conversationId: "c2",
+          title: "整理清单",
+          projectId: "p1",
+          archived: false,
+          updatedAt: "2026-01-01T00:00:00Z",
+          matchedIn: "assistant",
+          snippet: "已完成力矩参数核对",
+          eventSeq: 9,
+        },
+      ]);
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  try {
+    const { props } = renderSidebar();
+    fireEvent.change(screen.getByLabelText("搜索对话"), { target: { value: "力矩参数" } });
+    const matches = await screen.findByRole("region", { name: "消息匹配" });
+    expect(within(matches).getByText("已完成力矩参数核对")).toBeVisible();
+    fireEvent.click(within(matches).getByRole("button", { name: /整理清单/ }));
+    expect(props.onOpenConversation).toHaveBeenCalledWith(expect.objectContaining({
+      conversation: expect.objectContaining({ id: "c2" }),
+    }));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

@@ -13,7 +13,7 @@ import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
 import type { ChatProgress } from "../chat/Ledger";
 import { defaultModel, useChatSettings } from "../chat/useChatSettings";
-import { deleteConversation as deleteConversationApi, updateConversation as patchConversation, type ConversationOverview } from "../lib/chat";
+import { deleteConversation as deleteConversationApi, requestSettingsSection, updateConversation as patchConversation, type ConversationOverview } from "../lib/chat";
 import { playChime, sendDesktopNotification, useNotificationPrefs } from "../lib/preferences";
 import { isNewProductRoute, navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
@@ -25,6 +25,7 @@ import { SettingsPage } from "../pages/settings/SettingsPage";
 import { CanvasFrame, canvasArea, useCanvasNav, type CanvasArea } from "./CanvasFrame";
 import { AgentSidebar, useConversationOverviews } from "./AgentSidebar";
 import { SettingsNav } from "./SettingsNav";
+import { ShortcutsDialog } from "./ShortcutsDialog";
 import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar, type ProjectSwitcherMounted } from "./WorkbenchToolbar";
 import { WorkspacePanel } from "./WorkspacePanel";
@@ -81,6 +82,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   });
   const [progress, setProgress] = useState<ChatProgress>();
   const [selection, setSelection] = useState<ImageSelection>();
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [activeCid, setActiveCid] = useState<string | undefined>(() => selectedConversationId());
   const overviews = useConversationOverviews();
   const notificationPrefs = useNotificationPrefs();
@@ -153,6 +155,10 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     if (selectedConversationId() === id) rememberConversation(undefined);
   }, []);
 
+  const archiveConversation = useCallback(async (id: string, archived: boolean) => {
+    await patchConversation(id, { archived });
+  }, []);
+
   const previousOverviews = useRef<Map<string, { running: boolean; pendingQuestions: number }>>(new Map());
   useEffect(() => {
     const previous = previousOverviews.current;
@@ -211,6 +217,10 @@ export function WorkbenchShell({ project, chat, badge, children }: {
       } else if (event.key === "\\") {
         event.preventDefault();
         togglePanel();
+      } else if (event.key === ",") {
+        event.preventDefault();
+        if (settingsActive) openArea("workbook");
+        else openRoute({ page: "settings" });
       }
     };
     window.addEventListener("keydown", onKey);
@@ -398,8 +408,10 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           </TooltipTrigger>
           <TooltipContent>收起画布</TooltipContent>
         </Tooltip>}
-        nav={canvasArea(route) === "settings" && <SettingsNav route={route} project={activeProject} folder={chat.folder}
-          folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />}>
+        nav={canvasArea(route) === "settings"
+          ? <SettingsNav route={route} project={activeProject} folder={chat.folder}
+            folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />
+          : undefined}>
         {route.page === "settings" ? <SettingsPage />
           : route.page === "layout" ? <LayoutPage key={route.draftId} draftId={route.draftId} />
           : children(route)}
@@ -421,14 +433,20 @@ export function WorkbenchShell({ project, chat, badge, children }: {
         }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} onNewProduct={chat.onNewProduct}
         sidebarOpen={sidebarOpen && !compact} onToggleSidebar={compact ? undefined : () => setSidebarOpen((value) => !value)}
         overviews={overviews.list} currentConversationId={activeCid}
-        onOpenConversation={openConversation} onNewConversation={() => newConversation()} />
+        onOpenConversation={openConversation} onNewConversation={() => newConversation()}
+        onOpenSettingsSection={(sectionId) => {
+          openRoute({ page: "settings" });
+          requestSettingsSection(sectionId);
+        }}
+        onOpenShortcuts={() => setShortcutsOpen(true)} />
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
         {sidebarOpen && !compact && (
           <AgentSidebar projects={chat.projects ?? []} activeProjectId={activeProject?.id}
             activeConversationId={activeCid} overviews={overviews.list} error={overviews.error}
             defaultModelLabel={defaultModelLabel}
             onOpenConversation={openConversation} onNewConversation={newConversation}
-            onRenameConversation={renameConversation} onDeleteConversation={removeConversation} />
+            onRenameConversation={renameConversation} onDeleteConversation={removeConversation}
+            onArchiveConversation={archiveConversation} />
         )}
         <ResizablePanelGroup orientation="horizontal" groupRef={group} defaultLayout={initialLayout.current}
           className="min-w-0 flex-1" onLayoutChanged={layoutChanged}>
@@ -464,6 +482,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           </ResizablePanel>
         </ResizablePanelGroup>
       </div>
+      <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
     </div>
   );
 }

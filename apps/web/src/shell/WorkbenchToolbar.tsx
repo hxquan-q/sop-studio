@@ -93,6 +93,7 @@ export function WorkbenchToolbar({
   progress, progressVisible, onOpenProgress, settingsActive, onSettings, onOperation, onRevision,
   onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, onNewProduct,
   sidebarOpen, onToggleSidebar, overviews, currentConversationId, onOpenConversation, onNewConversation,
+  onOpenSettingsSection, onOpenShortcuts,
 }: {
   project?: Project;
   projects?: readonly Project[];
@@ -119,6 +120,8 @@ export function WorkbenchToolbar({
   currentConversationId?: string;
   onOpenConversation?: (overview: ConversationOverview) => void;
   onNewConversation?: () => void;
+  onOpenSettingsSection?: (sectionId: string) => void;
+  onOpenShortcuts?: () => void;
 }) {
   const tasks = progress?.tasks ?? [];
   const counted = tasks.filter((task) => task.state.kind !== "cancelled");
@@ -189,7 +192,9 @@ export function WorkbenchToolbar({
         <ProjectSearch project={project} projects={projects} revisions={revisions} overviews={overviews}
           currentConversationId={currentConversationId} onOperation={onOperation} onRevision={onRevision}
           onSelectProject={onSelectProject} onOpenConversation={onOpenConversation}
-          onNewConversation={onNewConversation} onOpenFolder={onOpenFolder} />
+          onNewConversation={onNewConversation} onOpenFolder={onOpenFolder}
+          onOpenSettingsSection={onOpenSettingsSection} onToggleSidebar={onToggleSidebar}
+          onTogglePanel={onTogglePanel} onOpenShortcuts={onOpenShortcuts} />
         <Tooltip>
           <TooltipTrigger asChild>
             <Button type="button" variant="ghost" size="icon-sm" aria-label="切换主题" onClick={() => setTheme(nextTheme)}>

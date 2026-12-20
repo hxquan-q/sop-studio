@@ -67,9 +67,12 @@ export function SettingsNav({ route, project, folder, folderStatusUnknown, revis
     : settings.status === "error" ? "无法读取模型设置"
     : settings.status === "loading" ? "读取模型设置"
     : ready?.model.split("/").pop() || "未配置模型";
+  const compactGlobalOnly = !project && route.page === "settings";
   return (
     <nav aria-label="设置分区"
-      className="flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-sidebar px-2 py-1.5 @min-[44rem]/frame:w-48 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch @min-[44rem]/frame:gap-3 @min-[44rem]/frame:overflow-x-hidden @min-[44rem]/frame:overflow-y-auto @min-[44rem]/frame:border-r @min-[44rem]/frame:border-b-0 @min-[44rem]/frame:px-2 @min-[44rem]/frame:py-3">
+      className={compactGlobalOnly
+        ? "flex min-w-0 shrink-0 items-center gap-1.5 border-b border-border/60 bg-sidebar/50 px-2.5 py-1 @min-[44rem]/frame:w-44 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch @min-[44rem]/frame:gap-2 @min-[44rem]/frame:border-r @min-[44rem]/frame:border-b-0 @min-[44rem]/frame:px-2 @min-[44rem]/frame:py-2.5"
+        : "flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-sidebar px-2 py-1.5 @min-[44rem]/frame:w-48 @min-[44rem]/frame:flex-col @min-[44rem]/frame:items-stretch @min-[44rem]/frame:gap-3 @min-[44rem]/frame:overflow-x-hidden @min-[44rem]/frame:overflow-y-auto @min-[44rem]/frame:border-r @min-[44rem]/frame:border-b-0 @min-[44rem]/frame:px-2 @min-[44rem]/frame:py-3"}>
       {project && <Group title="项目">
         <Row to={{ page: "project" }} current={route.page === "project"}>
           <FolderOpen /><span className="min-w-0 flex-1 truncate">资料</span>
