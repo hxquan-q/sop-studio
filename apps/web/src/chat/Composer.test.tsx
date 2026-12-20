@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError, recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
+import { setSendKey } from "../lib/preferences";
 import type { Attachment } from "../model/Attachment";
 import type { UserMessage } from "../model/UserMessage";
 import { discardAttachmentDraft } from "./attachmentDraft";
@@ -559,4 +560,21 @@ it("快捷指令打开时输入框被禁用，恢复后菜单不会自己弹出"
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   update({ value: "", commands, disabled: false });
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+});
+
+it("发送快捷键切换 Enter 与 Ctrl+Enter，保存的提示词模板并入 / 菜单", async () => {
+  setSendKey("ctrl-enter");
+  const { onSend, onValue, update } = renderComposer({ value: "复核工序" });
+  const input = screen.getByRole("combobox", { name: "消息" });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), false));
+
+  update({ value: "" });
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "/" });
+  const menu = await screen.findByRole("menu");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "核对 BOM 与图纸差异" }));
+  expect(onValue).toHaveBeenLastCalledWith(expect.stringContaining("生产 BOM"));
+  setSendKey("enter");
 });

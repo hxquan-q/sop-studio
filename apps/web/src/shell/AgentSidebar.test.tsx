@@ -90,3 +90,52 @@ it("新建、重命名和删除会话按项目或会话编号回调", async () =
   await waitFor(() => expect(props.onDeleteConversation).toHaveBeenCalledWith("c2"));
   await waitFor(() => expect(screen.queryByText("新名字")).not.toBeInTheDocument());
 });
+
+it("置顶会话排到项目内最前，取消置顶恢复原顺序", () => {
+  renderSidebar();
+  const running = () => screen.getByRole("button", { name: "检查尺寸 执行中" });
+  const idle = () => screen.getByRole("button", { name: "整理清单" });
+  expect(running().compareDocumentPosition(idle()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "置顶对话 整理清单" }));
+  expect(screen.getByRole("button", { name: "取消置顶 整理清单" })).toBeInTheDocument();
+  expect(idle().compareDocumentPosition(running()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "取消置顶 整理清单" }));
+  expect(screen.getByRole("button", { name: "置顶对话 整理清单" })).toBeInTheDocument();
+  expect(running().compareDocumentPosition(idle()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("待处理面板跨项目列出需处理会话，点击后打开并关闭", async () => {
+  const { props } = renderSidebar({
+    overviews: [
+      overview("c1", "检查尺寸", "p1", { running: true, tasksTotal: 3, tasksDone: 1 }),
+      overview("c2", "整理清单", "p1", { lastOutcome: { kind: "failed", message: "失败" } }),
+      overview("c3", "等待回答", "p2", { pendingQuestions: 2 }),
+    ],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "待处理" }));
+  const popover = await screen.findByRole("dialog");
+  expect(within(popover).getByText("第二项目")).toBeVisible();
+  expect(within(popover).getByText("整理清单")).toBeVisible();
+  expect(within(popover).getByText("执行失败")).toBeVisible();
+
+  fireEvent.click(within(popover).getByRole("button", { name: /等待回答/ }));
+  expect(props.onOpenConversation).toHaveBeenCalledWith(expect.objectContaining({
+    conversation: expect.objectContaining({ id: "c3" }),
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+});
+
+it("已置顶筛选只保留置顶会话", () => {
+  renderSidebar();
+  fireEvent.click(screen.getByRole("button", { name: "置顶对话 整理清单" }));
+  fireEvent.click(screen.getByRole("button", { name: "已置顶" }));
+  expect(screen.getByRole("button", { name: "已置顶" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByText("整理清单")).toBeVisible();
+  expect(screen.queryByText("检查尺寸")).not.toBeInTheDocument();
+  expect(screen.queryByText("等待回答")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "全部" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消置顶 整理清单" }));
+});

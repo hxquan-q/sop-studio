@@ -29,6 +29,14 @@ customInstructions?: string,
  */
 stallTimeoutSecs?: number, 
 /**
+ * 主 Agent 空闲回收时限，单位秒。
+ */
+idleTimeoutSecs?: number, 
+/**
+ * 连续相同工具调用空转的上限次数。
+ */
+repeatLimit?: number, 
+/**
  * 模型服务连接用的代理地址。
  */
 proxyUrl?: string, 

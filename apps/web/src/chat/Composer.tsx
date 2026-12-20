@@ -1,5 +1,5 @@
 import {
-  ArrowUp, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, PencilLine, Square, SquareSlash, X, Zap,
+  ArrowUp, Brain, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, PencilLine, Square, SquareSlash, X, Zap,
   type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
@@ -14,9 +14,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { ApiError, createLayoutDraft, errorText, recognizeWorkbook, uploadRevision } from "../lib/api";
-import { announceWrites, uploadAttachment, type ExtendedChatSettings, type ExtendedModelSpec } from "../lib/chat";
+import { announceWrites, uploadAttachment, type ExtendedChatSettings, type ExtendedModelSpec, type ReasoningEffort } from "../lib/chat";
 import { formatTokens } from "../pages/settings/providers";
 import { navigate, type Route } from "../lib/route";
+import { usePromptTemplates, useSendKeyPreference } from "../lib/preferences";
 import type { Attachment as AttachmentFile } from "../model/Attachment";
 import { attachmentDraft, bindAttachmentDraft } from "./attachmentDraft";
 import { readDraft, saveDraft } from "./drafts";
@@ -47,6 +48,11 @@ const PLACEHOLDERS: Record<ChatMode, string> = {
 const WORKBOOK = /\.xlsx$/i;
 const NO_MENTIONS: string[] = [];
 const SEND_ACTION_CLASS = "h-8 shrink-0 gap-1.5 rounded-lg px-3 text-xs aria-disabled:opacity-50";
+const EFFORTS: { value: ReasoningEffort; label: string }[] = [
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
 
 function findModelSpec(settings: ChatSettings | undefined, model: ModelRef | undefined): ExtendedModelSpec | undefined {
   if (!settings || !model) return undefined;
@@ -90,7 +96,7 @@ export function Composer({
   draftKey, draftProjectId, ws, projectId, focus, settings, mode, model, onMode, onModel, running, interruptTarget, disabled, value, onValue, inputRef, pickRef, ledger,
   alert, ensureConversation, onSend, onStop, stopPhase = "idle", restoreRef, onNavigate = navigate,
   attachmentsDisabled = false, workbookOnly = false, modelUnavailable = false, stillActive = () => true, commands = [],
-  contextTokens,
+  contextTokens, dropFilesRef, onReasoningEffort,
 }: {
   /** 这段输入所属的对话；还没建出来时为空。没发出的引用按它记着。 */
   draftKey?: string;
@@ -134,8 +140,15 @@ export function Composer({
   commands?: PromptStarter[];
   /** 当前对话约占用的上下文 token，用于显示上下文环。 */
   contextTokens?: number;
+  /** 对话面板把落到输入框外的文件转进来。 */
+  dropFilesRef?: RefObject<((files: File[]) => void) | null>;
+  /** 当前模型支持推理时，切换思考强度。 */
+  onReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
   const statusId = useId();
+  const { sendKey } = useSendKeyPreference();
+  const { templates: promptTemplates } = usePromptTemplates();
+  const modelSpec = findModelSpec(settings, model);
   const mentionProject = ws?.project.id === ws?.projectId ? ws?.projectId : undefined;
   const [selection, setSelection] = useState<{ projectId?: string; ids: string[] }>(
     () => ({ projectId: mentionProject, ids: readDraft(draftKey, draftProjectId).mentions }));
@@ -231,9 +244,17 @@ export function Composer({
     inputRef.current?.focus();
     return true;
   }, [value, mentions.length, files.length, preparing, running, disabled, onValue, inputRef]);
+  useImperativeHandle(dropFilesRef, () => receive);
   const placeholder = disabled ? "对话暂不可用" : stopping ? "等待本轮停止，可以先编辑草稿" : running ? "输入后可排队发送或立即插话" : PLACEHOLDERS[mode];
   const ModeIcon = MODES.find((m) => m.mode === mode)?.icon ?? Hammer;
-  const commandMenu = commands.length > 0 && !disabled;
+  const quickCommands: PromptStarter[] = [...commands];
+  for (const template of promptTemplates) {
+    if (!quickCommands.some((item) => item.label === template.label)) {
+      quickCommands.push({ label: template.label, prompt: template.prompt });
+    }
+  }
+  const commandMenu = quickCommands.length > 0 && !disabled;
+  const sendHint = sendKey === "ctrl-enter" ? "Ctrl+Enter" : "Enter";
   // 菜单随断线或导入卸下时不走 onOpenChange；不复位的话条件恢复时会自己弹出来抢焦点。
   if (commandsOpen && !commandMenu) setCommandsOpen(false);
   const items = mentionItems(mentionProject ? ws : undefined);
@@ -338,10 +359,18 @@ export function Composer({
       setCommandsOpen(true);
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter") {
+      const mod = e.ctrlKey || e.metaKey;
+      if (sendKey === "ctrl-enter") {
+        if (!mod || e.shiftKey) return;
+        e.preventDefault();
+        if (!e.repeat && !empty) void submit(false);
+        return;
+      }
+      if (e.shiftKey) return;
       e.preventDefault();
       // A file-only draft is sent from the named button, not from an empty textarea.
-      if (!e.repeat && !empty) void submit(running && (e.ctrlKey || e.metaKey));
+      if (!e.repeat && !empty) void submit(running && mod);
     }
   }
 
@@ -537,6 +566,32 @@ export function Composer({
               </DropdownMenuContent>
             </DropdownMenu>
             <ModelPicker settings={settings} model={model} disabled={disabled} onModel={onModel} />
+            {modelSpec?.reasoning && onReasoningEffort && (
+              <DropdownMenu>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <InputGroupButton className="h-8 gap-1 rounded-lg px-2 text-xs text-foreground" aria-label="推理强度" disabled={disabled}>
+                        <Brain aria-hidden="true" className="text-muted-foreground" />
+                        {EFFORTS.find((effort) => effort.value === (modelSpec.reasoningEffort ?? "medium"))?.label ?? "中"}
+                        <ChevronDown aria-hidden="true" className="text-muted-foreground" />
+                      </InputGroupButton>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>推理强度</TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent align="start" className="w-24">
+                  <DropdownMenuGroup>
+                    {EFFORTS.map((effort) => (
+                      <DropdownMenuItem key={effort.value} onSelect={() => onReasoningEffort(effort.value)}>
+                        {effort.label}
+                        {(modelSpec.reasoningEffort ?? "medium") === effort.value && <Check className="ml-auto" />}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
             {commandMenu && <DropdownMenu open={commandsOpen} onOpenChange={setCommandsOpen}>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -554,7 +609,7 @@ export function Composer({
                   input?.setSelectionRange(input.value.length, input.value.length);
                 }}>
                 <DropdownMenuGroup>
-                  {commands.map((command) => (
+                  {quickCommands.map((command) => (
                     <DropdownMenuItem key={command.label} disabled={!empty} className="whitespace-normal wrap-anywhere"
                       onSelect={() => onValue(command.prompt)}>
                       <PencilLine />{command.label}
@@ -597,7 +652,7 @@ export function Composer({
                   {primaryLabel}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : attachmentsOnly ? primaryLabel : running ? "排队发送 · Enter" : files.length ? "发送并上传附件 · Enter" : "发送 · Enter"}</TooltipContent>
+              <TooltipContent>{unchecked ? "发送前先检查 XLSX" : undecided ? "先选择成品 SOP 用途" : attachmentsOnly ? primaryLabel : running ? `排队发送 · ${sendHint}` : files.length ? `发送并上传附件 · ${sendHint}` : `发送 · ${sendHint}`}</TooltipContent>
             </Tooltip>
           </div>
         </InputGroupAddon>

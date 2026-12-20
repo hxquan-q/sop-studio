@@ -1,5 +1,5 @@
-import { ArrowDown, FolderOpen, MessageCircleQuestion, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { ArrowDown, Download, FileUp, FolderOpen, MessageCircleQuestion, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -10,7 +10,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../lib/api";
-import { createConversation, deleteConversation, listConversations, sendMessage, stopTurn, updateConversation } from "../lib/chat";
+import { createConversation, deleteConversation, listConversations, saveProvider, sendMessage, stopTurn, updateConversation, type ExtendedChatSettings, type ReasoningEffort } from "../lib/chat";
 import { selectedProjectId, type Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { Conversation } from "../model/Conversation";
@@ -26,6 +26,9 @@ import { adoptDraft, readDraft, rememberConversation, saveDraft, selectedConvers
 import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import type { ChatProgress } from "./Ledger";
+import { MessageQueue, type QueuedMessage } from "./MessageQueue";
+import { TodoStatusBar } from "./TodoStatusBar";
+import { exportConversationMarkdown, exportFileName } from "./exportMarkdown";
 import { controlPending, useControlRequest } from "./useControlRequest";
 import { runningTurnActivity, waitingQuestionIds, type Block, type Replay } from "./replay";
 import { TranscriptNavigator, type QuestionsOpener, type TranscriptJump } from "./TranscriptNavigator";
@@ -101,6 +104,18 @@ export function ChatPanel({
   const openQuestions = useRef<QuestionsOpener | null>(null);
   const restore = useRef<((text: string) => boolean) | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState("");
+  const [queue, setQueue] = useState<QueuedMessage[]>([]);
+  const [queuePaused, setQueuePaused] = useState<string | undefined>();
+  const queueRef = useRef<QueuedMessage[]>([]);
+  const queuePausedRef = useRef<string | undefined>(undefined);
+  const queueSeq = useRef(0);
+  const draining = useRef(false);
+  const sendingQueued = useRef<Set<string>>(new Set());
+  const handledTurn = useRef<string | undefined>(undefined);
+  const drainRef = useRef<() => void>(() => {});
+  const composerDrop = useRef<((files: File[]) => void) | null>(null);
+  const [fileDragging, setFileDragging] = useState(false);
+  const fileDragDepth = useRef(0);
   const creating = useRef<Promise<string> | undefined>(undefined);
   const awaitingProject = useRef<string | undefined>(undefined);
   // 每换一次对话加一：输入框连同没发的附件按它重建，换走之前发起的建对话不再切回来。
@@ -162,6 +177,12 @@ export function ChatPanel({
     setDraft(readDraft(id, draftProjectId).text);
     setActionError("");
     setRecoveryNotice("");
+    queueRef.current = [];
+    setQueue([]);
+    queuePausedRef.current = undefined;
+    setQueuePaused(undefined);
+    handledTurn.current = undefined;
+    queueSeq.current = 0;
   }, [selectCid, draftProjectId]);
 
   const newChat = useCallback(() => open(undefined), [open]);
@@ -230,11 +251,118 @@ export function ChatPanel({
     return creating.current;
   }
 
+  function setQueueItems(updater: (previous: QueuedMessage[]) => QueuedMessage[]) {
+    const next = updater(queueRef.current);
+    if (next === queueRef.current) return;
+    queueRef.current = next;
+    setQueue(next);
+  }
+
+  function pauseQueue(reason: string | undefined) {
+    queuePausedRef.current = reason;
+    setQueuePaused(reason);
+  }
+
+  async function drainQueue() {
+    if (draining.current) return;
+    const head = queueRef.current[0];
+    if (!head || queuePausedRef.current) return;
+    draining.current = true;
+    try {
+      const ok = await run(async () => {
+        if (!stillActive()) return;
+        if (!configuredModelSpec(latestSettings.current, head.model)) throw new Error("当前模型不可用，队列中的消息未发送");
+        const id = await ensure();
+        if (!stillActive()) return;
+        const expectWorkbook = head.mode === "dispatch" && head.message.text.startsWith(WHOLE_BOOK.prompt);
+        await sendMessage(id, head.message, head.mode, head.model, false, expectWorkbook);
+        setQueueItems((previous) => previous.filter((entry) => entry.id !== head.id));
+        if (!queueRef.current.length) pauseQueue(undefined);
+      });
+      if (!ok) pauseQueue("发送失败");
+    } finally {
+      draining.current = false;
+    }
+  }
+  drainRef.current = () => { void drainQueue(); };
+
+  useEffect(() => {
+    if (state.running) return;
+    const last = state.items.findLast((item) => item.kind === "turn")?.turn;
+    if (!last?.outcome || handledTurn.current === last.id) return;
+    handledTurn.current = last.id;
+    if (!queueRef.current.length || queuePausedRef.current) return;
+    if (last.outcome.kind === "completed") drainRef.current();
+    else pauseQueue(last.outcome.kind === "stopped" ? "本轮已停止" : "本轮失败");
+  }, [state.running, state.items, queue.length, queuePaused]);
+
+  function resumeQueue() {
+    pauseQueue(undefined);
+    if (!state.running) drainRef.current();
+  }
+
+  function clearQueue() {
+    setQueueItems(() => []);
+    pauseQueue(undefined);
+  }
+
+  function moveQueued(id: string, direction: -1 | 1) {
+    setQueueItems((previous) => {
+      const index = previous.findIndex((entry) => entry.id === id);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= previous.length) return previous;
+      const next = [...previous];
+      const current = next[index];
+      const other = next[target];
+      if (!current || !other) return previous;
+      next[index] = other;
+      next[target] = current;
+      return next;
+    });
+  }
+
+  function removeQueued(id: string) {
+    setQueueItems((previous) => previous.filter((entry) => entry.id !== id));
+    if (!queueRef.current.length) pauseQueue(undefined);
+  }
+
+  function editQueued(id: string) {
+    const item = queueRef.current.find((entry) => entry.id === id);
+    if (!item) return;
+    removeQueued(id);
+    setDraft(item.text);
+    setRecoveryNotice("");
+    input.current?.focus();
+  }
+
+  function sendQueuedNow(id: string) {
+    const item = queueRef.current.find((entry) => entry.id === id);
+    if (!item || sendingQueued.current.has(id)) return;
+    sendingQueued.current.add(id);
+    void run(async () => {
+      if (!stillActive()) return;
+      if (!configuredModelSpec(latestSettings.current, item.model)) throw new Error("当前模型不可用，队列中的消息未发送");
+      const conversation = await ensure();
+      if (!stillActive()) return;
+      const expectWorkbook = item.mode === "dispatch" && item.message.text.startsWith(WHOLE_BOOK.prompt);
+      await sendMessage(conversation, item.message, item.mode, item.model, true, expectWorkbook);
+      removeQueued(id);
+    }).finally(() => { sendingQueued.current.delete(id); });
+  }
+
   function send(message: UserMessage, interrupt: boolean, stillAllowed?: () => boolean) {
     let sent = false;
     return run(async () => {
       if (!stillActive() || stillAllowed?.() === false) return;
       if (!model || !configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
+      if (state.running && !interrupt) {
+        queueSeq.current += 1;
+        const item: QueuedMessage = { id: `q${queueSeq.current}`, text: message.text, message, mode, model };
+        setQueueItems((previous) => [...previous, item]);
+        if (cid) saveDraft(cid, { text: "", mentions: [], attachments: [] });
+        sent = true;
+        return;
+      }
       const id = await ensure();
       if (!stillActive() || stillAllowed?.() === false) return;
       if (!configuredModelSpec(latestSettings.current, model)) throw new Error("当前模型不可用，草稿未发送");
@@ -254,6 +382,29 @@ export function ChatPanel({
   function changeModel(next: ModelRef) {
     setPicked({ ...own, cid, model: next });
     if (cid) void run(() => updateConversation(cid, { model: next }));
+  }
+
+  function changeReasoningEffort(effort: ReasoningEffort) {
+    if (!model) return;
+    const current = latestSettings.current as ExtendedChatSettings | undefined;
+    const provider = current?.providers.find((item) => item.id === model.providerId);
+    if (!provider) return;
+    void run(() => saveProvider({
+      id: provider.id, name: provider.name, baseUrl: provider.baseUrl, apiFormat: provider.apiFormat,
+      enabled: provider.enabled, headers: provider.headers,
+      models: provider.models.map((spec) => spec.id === model.model ? { ...spec, reasoningEffort: effort } : spec),
+    }));
+  }
+
+  function downloadConversation() {
+    const title = view?.conversation.title ?? "对话";
+    const blob = new Blob([exportConversationMarkdown(title, state)], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = exportFileName(title);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   const groups = groupByProject(conversations.list, projectNames);
@@ -499,6 +650,16 @@ export function ChatPanel({
     );
   }
 
+  const ledger = (
+    <>
+      {state.tasks.length > 0 && (
+        <TodoStatusBar tasks={state.tasks} cid={cid} connected={feedAvailable} run={run} onNavigate={onNavigate} />
+      )}
+      <MessageQueue items={queue} pausedReason={queuePaused} onMove={moveQueued} onSendNow={sendQueuedNow}
+        onEdit={editQueued} onRemove={removeQueued} onResume={resumeQueue} onClear={clearQueue} />
+    </>
+  );
+
   const composer = (
     <Composer draftKey={cid} draftProjectId={draftProjectId} ws={scopedWorkspace} projectId={scopedWorkspace?.projectId}
       attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
@@ -506,13 +667,43 @@ export function ChatPanel({
       running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
       stopPhase={stop.phase} restoreRef={restore} contextTokens={estimateContextTokens(state)}
       commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
-      alert={alert} onNavigate={onNavigate}
+      ledger={ledger} alert={alert} onNavigate={onNavigate} dropFilesRef={composerDrop} onReasoningEffort={changeReasoningEffort}
       ensureConversation={ensure} onSend={send} onStop={onStop} />
   );
 
+  const filesDroppable = enabled && inputAvailable && !(owner && owner !== ws?.projectId);
+  const filesDroppableRef = useRef(false);
+  filesDroppableRef.current = filesDroppable;
+  const fileDragHandlers = {
+    onDragEnter: (event: DragEvent<HTMLElement>) => {
+      if (!filesDroppableRef.current || !event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      fileDragDepth.current += 1;
+      setFileDragging(true);
+    },
+    onDragOver: (event: DragEvent<HTMLElement>) => {
+      if (!filesDroppableRef.current || !event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+    },
+    onDragLeave: () => {
+      if (!fileDragDepth.current) return;
+      fileDragDepth.current = Math.max(0, fileDragDepth.current - 1);
+      if (fileDragDepth.current === 0) setFileDragging(false);
+    },
+    onDrop: (event: DragEvent<HTMLElement>) => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      const handled = event.defaultPrevented;
+      event.preventDefault();
+      fileDragDepth.current = 0;
+      setFileDragging(false);
+      if (handled || !filesDroppableRef.current) return;
+      composerDrop.current?.([...event.dataTransfer.files]);
+    },
+  };
+
   return (
-    <section ref={chatRegion} tabIndex={-1} aria-label="对话"
-      className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
+    <section ref={chatRegion} tabIndex={-1} aria-label="对话" {...fileDragHandlers}
+      className="@container/agent relative flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={session} autoScroll>
       <header className="flex min-h-11 shrink-0 select-none items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
         <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
@@ -564,6 +755,12 @@ export function ChatPanel({
             <TooltipContent>回到最新</TooltipContent>
           </Tooltip>
           {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} openQuestionsRef={openQuestions} />}
+          {state.items.length > 0 && <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="icon-sm" variant="ghost" aria-label="导出对话" onClick={downloadConversation}><Download /></Button>
+            </TooltipTrigger>
+            <TooltipContent>导出 Markdown</TooltipContent>
+          </Tooltip>}
           {enabled && !sidebarOpen && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
@@ -595,6 +792,14 @@ export function ChatPanel({
         </div>
       </div>
       </MessageScrollerProvider>
+      {fileDragging && (
+        <div aria-hidden="true"
+          className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-border bg-background/85 text-foreground shadow-[var(--shadow-card)] backdrop-blur-[2px]">
+          <FileUp className="size-6" />
+          <p className="font-medium">松开以加入草稿</p>
+          <span className="text-xs text-muted-foreground">路线 / BOM / STEP / 成品 SOP</span>
+        </div>
+      )}
     </section>
   );
 }

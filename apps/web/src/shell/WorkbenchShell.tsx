@@ -1,6 +1,7 @@
 import { PanelRightClose } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useGroupRef, type Layout, type LayoutChangedMeta } from "react-resizable-panels";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -13,6 +14,7 @@ import type { Workspace } from "../chat/labels";
 import type { ChatProgress } from "../chat/Ledger";
 import { defaultModel, useChatSettings } from "../chat/useChatSettings";
 import { deleteConversation as deleteConversationApi, updateConversation as patchConversation, type ConversationOverview } from "../lib/chat";
+import { playChime, sendDesktopNotification, useNotificationPrefs } from "../lib/preferences";
 import { isNewProductRoute, navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
@@ -81,6 +83,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const [selection, setSelection] = useState<ImageSelection>();
   const [activeCid, setActiveCid] = useState<string | undefined>(() => selectedConversationId());
   const overviews = useConversationOverviews();
+  const notificationPrefs = useNotificationPrefs();
   const chatActions = useRef<ChatPanelActions | null>(null);
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
   const startInChat = activeProject || newProduct || (chat.projects?.length === 0 && !selectedProjectId());
@@ -149,6 +152,50 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     await deleteConversationApi(id);
     if (selectedConversationId() === id) rememberConversation(undefined);
   }, []);
+
+  const previousOverviews = useRef<Map<string, { running: boolean; pendingQuestions: number }>>(new Map());
+  useEffect(() => {
+    const previous = previousOverviews.current;
+    const next = new Map<string, { running: boolean; pendingQuestions: number }>();
+    for (const item of overviews.list) {
+      const id = item.conversation.id;
+      next.set(id, { running: item.running, pendingQuestions: item.pendingQuestions });
+      const prior = previous.get(id);
+      if (!prior) continue;
+      if (prior.running && !item.running) {
+        const title = item.lastOutcome?.kind === "failed" ? "执行失败" : "对话已完成";
+        const elsewhere = document.hidden || id !== activeCid;
+        if (notificationPrefs.desktop && elsewhere) {
+          sendDesktopNotification(title, item.conversation.title, () => openConversation(item));
+          if (!document.hidden && id !== activeCid) {
+            toast(title, {
+              description: item.conversation.title,
+              action: { label: "查看", onClick: () => openConversation(item) },
+            });
+          }
+        }
+        if (notificationPrefs.sound) playChime("done");
+      }
+      if (item.pendingQuestions > prior.pendingQuestions && (document.hidden || id !== activeCid)) {
+        if (notificationPrefs.desktop) {
+          sendDesktopNotification("待回答提问", item.conversation.title, () => openConversation(item));
+        }
+        if (notificationPrefs.sound) playChime("attention");
+      }
+    }
+    previousOverviews.current = next;
+  }, [overviews.list, activeCid, notificationPrefs, openConversation]);
+
+  const agentRunning = overviews.list.some((item) => item.running || item.runningSubAgents > 0);
+  useEffect(() => {
+    if (!agentRunning) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [agentRunning]);
 
   useEffect(() => {
     localStorage.setItem("sop-studio.sidebar-open", sidebarOpen ? "1" : "0");

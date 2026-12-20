@@ -179,5 +179,101 @@ pub struct ChatSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_timeout_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+}
+
+/// 存储占用的一段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StorageSegment {
+    pub id: String,
+    pub label: String,
+    pub bytes: u64,
+    pub cleanable: bool,
+}
+
+/// 本机数据目录的占用概况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StorageOverview {
+    pub total_bytes: u64,
+    pub cleanable_bytes: u64,
+    pub store_dir: String,
+    pub segments: Vec<StorageSegment>,
+}
+
+/// 要清理的缓存或临时目录。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CleanupRequest {
+    pub targets: Vec<String>,
+}
+
+/// 清理结果和最新的存储概况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CleanupReport {
+    pub freed_bytes: u64,
+    pub removed_files: u64,
+    pub overview: StorageOverview,
+}
+
+/// 内置 Agent 的一个工具。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentToolSummary {
+    pub name: String,
+    pub access: String,
+    pub description: String,
+}
+
+/// 内置技能。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentSkillSummary {
+    pub name: String,
+    pub title: String,
+}
+
+/// 内置 Agent 可用的工具和技能。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AgentCapabilities {
+    pub tools: Vec<AgentToolSummary>,
+    pub skills: Vec<AgentSkillSummary>,
+}
+
+/// 可导出的诊断概况，不含密钥、请求头和代理凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiagnosticsReport {
+    pub generated_at: String,
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub chat_enabled: bool,
+    pub solidcraft_enabled: bool,
+    pub provider_count: usize,
+    pub enabled_provider_count: usize,
+    pub model_count: usize,
+    pub project_count: usize,
+    pub conversation_count: usize,
+    pub storage: StorageOverview,
+    pub proxy_configured: bool,
+    pub sub_agents: u32,
+    pub stall_timeout_secs: u32,
+    pub idle_timeout_secs: u32,
+    pub repeat_limit: u32,
 }

@@ -1,10 +1,12 @@
 import {
-  ChevronDown, Circle, CircleCheck, Eye, EyeOff, Globe, Keyboard, OctagonAlert, Plug, Plus, RefreshCw, Trash2, Users,
+  Bot, ChevronDown, Circle, CircleCheck, Download, Eye, EyeOff, FileText, Globe, HardDrive, Keyboard, OctagonAlert, Palette, Plug, Plus,
+  RefreshCw, Search, Trash2, Wrench, type LucideIcon,
 } from "lucide-react";
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
@@ -14,18 +16,25 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ApiError, errorText } from "../../lib/api";
 import {
-  fetchProviderModels, getChatSettings, removeProvider, saveProvider, testProvider, updateChatSettings,
-  type ApiFormat, type ExtendedChatSettings, type ExtendedChatSettingsPatch, type ExtendedModelProvider,
-  type ExtendedModelSpec, type HttpHeader, type ReasoningEffort,
+  ApiError, cleanSystemStorage, errorText, getSystemDiagnostics, getSystemStorage,
+} from "../../lib/api";
+import {
+  playChime, requestNotificationPermission, setNotificationPrefs, useDensityPreference, useFontScalePreference,
+  useNotificationPrefs, usePromptTemplates, useSendKeyPreference, useThemePreference,
+  type FontScale, type SendKey, type ThemeMode, type UiDensity,
+} from "../../lib/preferences";
+import {
+  fetchProviderModels, getChatCapabilities, getChatSettings, removeProvider, saveProvider, testProvider, updateChatSettings,
+  type ApiFormat, type ChatCapabilities, type ChatCapabilityTool, type ExtendedChatSettings, type ExtendedChatSettingsPatch,
+  type ExtendedModelProvider, type ExtendedModelSpec, type HttpHeader, type ReasoningEffort,
 } from "../../lib/chat";
 import { useResource } from "../../lib/useResource";
-import type { ChatLimits } from "../../model/ChatLimits";
 import type { ChatMode } from "../../model/ChatMode";
 import type { ConnectionTest } from "../../model/ConnectionTest";
 import type { ModelRef } from "../../model/ModelRef";
 import { formatTokens, providerPresets, testSummary } from "./providers";
+import { SettingRow, SettingSection, StorageBar, formatBytes } from "./SettingChrome";
 
 /** 服务端没有启用对话 Agent 时设置接口回 503，页面显示空状态。 */
 type Loaded = { kind: "ready"; settings: ExtendedChatSettings } | { kind: "off"; message: string };
@@ -40,12 +49,38 @@ function loadSettings(signal: AbortSignal): Promise<Loaded> {
   );
 }
 
-const sections = [
-  { id: "settings-models", label: "模型服务", icon: Plug },
-  { id: "settings-agents", label: "Agent 设定", icon: Users },
-  { id: "settings-network", label: "网络与代理", icon: Globe },
-  { id: "settings-keys", label: "快捷键", icon: Keyboard },
+const loadStorage = (signal: AbortSignal) => getSystemStorage(signal).catch(() => null);
+const loadCapabilities = (signal: AbortSignal) => getChatCapabilities(signal).catch(() => null);
+
+type SectionId =
+  | "settings-models" | "settings-agents" | "settings-prompts" | "settings-capabilities"
+  | "settings-appearance" | "settings-network" | "settings-storage" | "settings-keys";
+
+const NAV_GROUPS: { title: string; items: { id: SectionId; label: string; icon: LucideIcon; keywords: string }[] }[] = [
+  {
+    title: "模型与 Agent",
+    items: [
+      { id: "settings-models", label: "模型服务", icon: Plug, keywords: "模型 服务 provider api 密钥 上下文 温度 推理 top-p" },
+      { id: "settings-agents", label: "Agent 运行", icon: Bot, keywords: "agent 子 模式 并发 超时 空闲 重复 指令" },
+      { id: "settings-prompts", label: "提示词模板", icon: FileText, keywords: "提示词 模板 prompt 快捷指令" },
+      { id: "settings-capabilities", label: "内置工具与技能", icon: Wrench, keywords: "工具 技能 tool skill mcp capabilities" },
+    ],
+  },
+  {
+    title: "通用与桌面",
+    items: [
+      { id: "settings-appearance", label: "外观与交互", icon: Palette, keywords: "外观 主题 密度 字号 发送 快捷键 通知 提示音" },
+      { id: "settings-network", label: "网络与代理", icon: Globe, keywords: "网络 代理 proxy 地址" },
+      { id: "settings-storage", label: "存储与诊断", icon: HardDrive, keywords: "存储 缓存 清理 诊断 导出 storage diagnostics" },
+      { id: "settings-keys", label: "快捷键", icon: Keyboard, keywords: "快捷键 keyboard 按键" },
+    ],
+  },
 ];
+
+const THEME_OPTIONS: [ThemeMode, string][] = [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]];
+const DENSITY_OPTIONS: [UiDensity, string][] = [["comfortable", "舒适"], ["compact", "紧凑"]];
+const FONT_SCALE_OPTIONS: [FontScale, string][] = [["sm", "小"], ["md", "标准"], ["lg", "大"]];
+const SEND_KEY_OPTIONS: [SendKey, string][] = [["enter", "Enter 发送"], ["ctrl-enter", "Ctrl+Enter 发送"]];
 
 const shortcuts: [string, string[]][] = [
   ["切换侧栏", ["Ctrl", "B"]],
@@ -58,13 +93,14 @@ const shortcuts: [string, string[]][] = [
 
 const MODE_OPTIONS: [ChatMode, string][] = [["dispatch", "派活"], ["plan", "计划"], ["ask", "问答"]];
 const STALL_PRESETS: [number, string][] = [[180, "3 分钟"], [300, "5 分钟"], [600, "10 分钟"], [900, "15 分钟"]];
+const IDLE_PRESETS: [number, string][] = [[300, "5 分钟"], [600, "10 分钟"], [1800, "30 分钟"], [3600, "60 分钟"]];
 const DISCOVERED_CONTEXT = 128_000;
 const DISCOVERED_OUTPUT = 16_384;
+const ACCESS_LABELS: Record<string, string> = {
+  all: "全部可用", read: "全部可用", draft: "起草可用", drafter: "起草可用", main: "仅主 Agent", primary: "仅主 Agent",
+};
 
 const ERROR = "text-destructive wrap-anywhere";
-const sectionClass = "scroll-mt-6 border-b border-border pb-7 last:border-b-0 last:pb-0";
-const headClass = "mb-4 flex items-center justify-between gap-4";
-const titleClass = "text-[13px] font-semibold";
 const captionClass = "font-normal text-muted-foreground";
 const selectClass = "h-8 min-w-0 rounded-lg border border-input bg-transparent px-2 text-[13px] outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30";
 /** 读图、默认、移除三列居中。 */
@@ -87,6 +123,22 @@ function parseHeaders(text: string): HttpHeader[] {
     result.push({ name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim() });
   }
   return result;
+}
+
+function downloadJson(filename: string, data: unknown) {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL?.(url);
+  }
 }
 
 export function SettingsPage() {
@@ -123,6 +175,7 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
   /** 正在编辑的服务；为空时是新建表单。 */
   const [selected, setSelected] = useState(initial.providers[0]?.id);
   const [current, setCurrent] = useState("settings-models");
+  const [query, setQuery] = useState("");
   const [agentError, setAgentError] = useState("");
   const [networkError, setNetworkError] = useState("");
   const [providerError, setProviderError] = useState("");
@@ -131,17 +184,37 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
   const [proxy, setProxy] = useState(initial.proxyUrl ?? "");
   const provider = settings.providers.find((item) => item.id === selected);
   const { subAgentsMin, subAgentsMax } = settings.limits;
-  const limits = settings.limits as ChatLimits & {
-    stallTimeoutMin?: number; stallTimeoutMax?: number; stallTimeoutDefault?: number;
-  };
+  const limits = settings.limits;
   const stallMin = limits.stallTimeoutMin ?? 60;
   const stallMax = limits.stallTimeoutMax ?? 1800;
   const stallDefault = limits.stallTimeoutDefault ?? 300;
   const stallValue = settings.stallTimeoutSecs ?? stallDefault;
   const [stallDraft, setStallDraft] = useState(String(stallValue));
+  const idleMin = limits.idleTimeoutMin ?? 60;
+  const idleMax = limits.idleTimeoutMax ?? 3600;
+  const idleDefault = limits.idleTimeoutDefault ?? 600;
+  const idleValue = settings.idleTimeoutSecs ?? idleDefault;
+  const [idleDraft, setIdleDraft] = useState(String(idleValue));
+  const repeatMin = limits.repeatLimitMin ?? 2;
+  const repeatMax = limits.repeatLimitMax ?? 20;
+  const repeatDefault = limits.repeatLimitDefault ?? 4;
+  const repeatValue = settings.repeatLimit ?? repeatDefault;
+  const [repeatDraft, setRepeatDraft] = useState(String(repeatValue));
   const defaultMode = settings.defaultMode ?? "dispatch";
+  const { theme, setTheme } = useThemePreference();
+  const { density, setDensity } = useDensityPreference();
+  const { fontScale, setFontScale } = useFontScalePreference();
+  const { sendKey, setSendKey } = useSendKeyPreference();
+  const notifications = useNotificationPrefs();
   const subAgentModel = settings.subAgentModel;
   const subAgentValue = subAgentModel ? `${subAgentModel.providerId}::${subAgentModel.model}` : "";
+  const term = query.trim().toLowerCase();
+  const visibleIds = new Set<SectionId>();
+  for (const group of NAV_GROUPS) {
+    for (const item of group.items) {
+      if (!term || item.label.toLowerCase().includes(term) || item.keywords.toLowerCase().includes(term)) visibleIds.add(item.id);
+    }
+  }
 
   function saved(next: ExtendedChatSettings) {
     if (!provider) setSelected(next.providers.find((item) => !settings.providers.some((old) => old.id === item.id))?.id);
@@ -183,7 +256,7 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
 
   function jump(id: string) {
     setCurrent(id);
-    document.getElementById(id)?.scrollIntoView({ block: "start" });
+    document.getElementById(id)?.scrollIntoView?.({ block: "start" });
   }
 
   /** 失焦时提交；超出上下限的数按上下限算，空值不提交。 */
@@ -210,6 +283,38 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
       return;
     }
     applyStall(Number(raw));
+  }
+
+  function applyIdle(seconds: number) {
+    const value = Math.min(idleMax, Math.max(idleMin, Math.round(seconds)));
+    setIdleDraft(String(value));
+    if (value === idleValue) return;
+    setAgentError("");
+    patch({ idleTimeoutSecs: value }).catch((error: unknown) => setAgentError(errorText(error)));
+  }
+
+  function commitIdle(raw: string) {
+    if (raw === "" || !Number.isFinite(Number(raw))) {
+      setIdleDraft(String(idleValue));
+      return;
+    }
+    applyIdle(Number(raw));
+  }
+
+  function applyRepeat(limit: number) {
+    const value = Math.min(repeatMax, Math.max(repeatMin, Math.round(limit)));
+    setRepeatDraft(String(value));
+    if (value === repeatValue) return;
+    setAgentError("");
+    patch({ repeatLimit: value }).catch((error: unknown) => setAgentError(errorText(error)));
+  }
+
+  function commitRepeat(raw: string) {
+    if (raw === "" || !Number.isFinite(Number(raw))) {
+      setRepeatDraft(String(repeatValue));
+      return;
+    }
+    applyRepeat(Number(raw));
   }
 
   function changeSubAgentModel(value: string) {
@@ -247,55 +352,82 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
 
   return (
     <div className="flex h-full min-h-0 flex-1 bg-background @max-[880px]/canvas:flex-col">
-      <nav className="grid w-52 flex-none content-start gap-px border-r border-border px-3 py-5 @max-[880px]/canvas:flex @max-[880px]/canvas:w-auto @max-[880px]/canvas:overflow-x-auto @max-[880px]/canvas:border-r-0 @max-[880px]/canvas:border-b @max-[880px]/canvas:px-3 @max-[880px]/canvas:py-2"
-        aria-label="设置">
-        {sections.map(({ id, label, icon: Icon }) => (
-          <Button key={id} type="button" variant="ghost"
-            className="h-8 justify-start gap-2 rounded-md px-2 text-[13px] font-normal text-muted-foreground aria-[current=true]:bg-muted aria-[current=true]:font-medium aria-[current=true]:text-foreground @max-[880px]/canvas:h-8 @max-[880px]/canvas:flex-none"
-            aria-current={id === current ? "true" : undefined} onClick={() => jump(id)}>
-            <Icon />{label}
-          </Button>
-        ))}
+      <nav aria-label="设置"
+        className="flex w-56 flex-none flex-col gap-3 border-r border-border bg-sidebar/60 px-2.5 py-4 @max-[880px]/canvas:w-full @max-[880px]/canvas:flex-none @max-[880px]/canvas:gap-2 @max-[880px]/canvas:border-r-0 @max-[880px]/canvas:border-b @max-[880px]/canvas:px-3 @max-[880px]/canvas:py-2.5">
+        <div className="relative">
+          <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input aria-label="搜索设置" placeholder="搜索设置…" value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)} className="h-8 bg-background/70 pl-8 text-xs" />
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto @max-[880px]/canvas:flex-row @max-[880px]/canvas:overflow-x-auto @max-[880px]/canvas:overflow-y-hidden">
+          {NAV_GROUPS.map((group) => {
+            const items = group.items.filter((item) => visibleIds.has(item.id));
+            if (!items.length) return null;
+            return (
+              <div key={group.title} className="grid gap-0.5 @max-[880px]/canvas:flex @max-[880px]/canvas:items-center">
+                <p className="px-2 pb-1 text-[11px] font-medium text-muted-foreground @max-[880px]/canvas:hidden">{group.title}</p>
+                {items.map(({ id, label, icon: Icon }) => (
+                  <Button key={id} type="button" variant="ghost" aria-current={id === current ? "true" : undefined}
+                    onClick={() => jump(id)}
+                    className="group h-auto min-h-8 w-full justify-start gap-2 rounded-lg px-1.5 py-1.5 text-left text-[13px] font-normal text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground aria-[current=true]:bg-background aria-[current=true]:font-medium aria-[current=true]:text-foreground aria-[current=true]:shadow-[var(--shadow-card)] @max-[880px]/canvas:w-auto @max-[880px]/canvas:whitespace-nowrap">
+                    <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-card text-muted-foreground group-aria-[current=true]:text-foreground">
+                      <Icon className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <span className="truncate">{label}</span>
+                  </Button>
+                ))}
+              </div>
+            );
+          })}
+          {visibleIds.size === 0 && <p className="px-2 py-2 text-xs text-muted-foreground">没有匹配的设置</p>}
+        </div>
       </nav>
-      <div className="min-w-0 flex-1 overflow-auto bg-background px-8 py-7 @max-[880px]/canvas:px-4 @max-[880px]/canvas:py-5">
-        <div className="mx-auto grid max-w-3xl gap-6">
-          <section className={sectionClass} id="settings-models">
-            <div className={headClass}>
-              <h2 className={titleClass}>模型服务</h2>
-              <Button type="button" variant="outline" size="sm" disabled={!provider} onClick={() => setSelected(undefined)}>
+      <div className="min-w-0 flex-1 overflow-auto bg-canvas/30 px-8 py-7 @max-[880px]/canvas:px-4 @max-[880px]/canvas:py-5">
+        <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-6">
+          {visibleIds.has("settings-models") && (
+            <SettingSection id="settings-models" title="模型服务"
+              action={<Button type="button" variant="outline" size="sm" disabled={!provider} onClick={() => setSelected(undefined)}>
                 <Plus data-icon="inline-start" />添加服务
-              </Button>
-            </div>
-            {providerError && <p className={cn("mb-3", ERROR)} role="alert">{providerError}</p>}
-            {settings.providers.length > 0 && <ul className="overflow-hidden rounded-lg border">
-              {settings.providers.map((item) => (
-                <li key={item.id} className={cn("flex items-center gap-2 border-t pr-3 first:border-t-0", item.id === selected && "bg-muted/60")}>
-                  <button type="button"
-                    className="grid min-w-0 flex-1 grid-cols-[16px_minmax(0,112px)_auto_minmax(0,1fr)_auto_minmax(0,max-content)] items-center gap-2.5 px-3.5 py-2.5 text-left *:truncate"
-                    aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
-                    <TestIcon test={item.lastTest} />
-                    <span>{item.name}</span>
-                    <Badge variant="outline">{item.apiFormat === "anthropic" ? "Anthropic" : "OpenAI"}</Badge>
-                    <code className="font-mono text-xs text-muted-foreground">{item.baseUrl}</code>
-                    <span className="text-xs text-muted-foreground">{item.keySet ? "密钥已保存" : "未填密钥"}</span>
-                    {item.lastTest ? (
-                      <span className={cn("max-w-65 text-xs", item.lastTest.kind === "ok" ? "text-muted-foreground" : "text-destructive")}
-                        title={testSummary(item.lastTest)}>{testSummary(item.lastTest)}</span>
-                    ) : <span className="max-w-65 text-xs text-muted-foreground">未测试</span>}
-                  </button>
-                  <Switch size="sm" checked={item.enabled !== false} disabled={toggling === item.id}
-                    aria-label={`启用 ${item.name}`} onCheckedChange={(enabled) => void toggleProvider(item, enabled)} />
-                </li>
-              ))}
-            </ul>}
-            <ProviderForm key={provider?.id ?? "new"} provider={provider} defaultModel={settings.defaultModel}
-              saved={saved} removed={removed} tested={tested} patch={patch} />
-          </section>
-          <section className={sectionClass} id="settings-agents">
-            <div className={headClass}><h2 className={titleClass}>子 Agent</h2></div>
-            <div className="grid gap-5">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className={cn(captionClass, "w-36 text-[13px]")}>默认对话模式</span>
+              </Button>}>
+              {providerError && <p className={cn("border-b border-border/60 px-4 py-2.5", ERROR)} role="alert">{providerError}</p>}
+              {settings.providers.length > 0 ? (
+                <ul className="divide-y divide-border/60">
+                  {settings.providers.map((item) => (
+                    <li key={item.id} className={cn("flex min-w-0 items-center gap-2 pr-3 transition-colors", item.id === selected && "bg-muted/50")}>
+                      <button type="button"
+                        className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-3 text-left"
+                        aria-current={item.id === selected ? "true" : undefined} onClick={() => setSelected(item.id)}>
+                        <TestIcon test={item.lastTest} />
+                        <span className="truncate text-[13px] font-medium">{item.name}</span>
+                        <Badge variant="outline">{item.apiFormat === "anthropic" ? "Anthropic" : "OpenAI"}</Badge>
+                        <code className="min-w-0 max-w-full flex-1 truncate font-mono text-xs text-muted-foreground">{item.baseUrl}</code>
+                        <Badge variant="secondary">{`${item.models.length} 模型`}</Badge>
+                        <span className="shrink-0 text-xs text-muted-foreground">{item.keySet ? "密钥已保存" : "未填密钥"}</span>
+                        {item.lastTest ? (
+                          <span className={cn("inline-flex max-w-52 shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[11px]",
+                            item.lastTest.kind === "ok"
+                              ? "border-border/70 bg-muted/60 text-muted-foreground"
+                              : "border-destructive/30 bg-destructive-soft text-destructive")}
+                            title={testSummary(item.lastTest)}>{testSummary(item.lastTest)}</span>
+                        ) : <span className="shrink-0 text-[11px] text-muted-foreground">未测试</span>}
+                      </button>
+                      <Switch size="sm" checked={item.enabled !== false} disabled={toggling === item.id}
+                        aria-label={`启用 ${item.name}`} onCheckedChange={(enabled) => void toggleProvider(item, enabled)} />
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="px-4 py-3 text-xs text-muted-foreground">尚未添加模型服务</p>
+              )}
+              <div className="min-w-0 border-t border-border/60 px-4 pb-4">
+                <ProviderForm key={provider?.id ?? "new"} provider={provider} defaultModel={settings.defaultModel}
+                  saved={saved} removed={removed} tested={tested} patch={patch} />
+              </div>
+            </SettingSection>
+          )}
+          {visibleIds.has("settings-agents") && (
+            <SettingSection id="settings-agents" title="Agent 运行">
+              <SettingRow title="默认对话模式">
                 <div role="group" aria-label="默认对话模式" className="flex flex-wrap items-center gap-1">
                   {MODE_OPTIONS.map(([value, label]) => (
                     <Button key={value} type="button" size="sm" variant={defaultMode === value ? "default" : "outline"}
@@ -306,24 +438,21 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
                       }}>{label}</Button>
                   ))}
                 </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <Label htmlFor="settings-sub-agents" className={captionClass}>同时运行上限</Label>
-                <Input id="settings-sub-agents" type="number" className="w-28" defaultValue={settings.subAgents}
+              </SettingRow>
+              <SettingRow title={<Label htmlFor="settings-sub-agents" className="text-[13px] leading-normal font-medium text-foreground">同时运行上限</Label>}>
+                <Input id="settings-sub-agents" type="number" className="w-24" defaultValue={settings.subAgents}
                   min={subAgentsMin} max={subAgentsMax} onBlur={(event) => commitSubAgents(event.currentTarget)} />
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <Label htmlFor="settings-sub-agent-model" className={captionClass}>子 Agent 专用模型</Label>
-                <select id="settings-sub-agent-model" value={subAgentValue} className={selectClass}
+              </SettingRow>
+              <SettingRow title={<Label htmlFor="settings-sub-agent-model" className="text-[13px] leading-normal font-medium text-foreground">子 Agent 专用模型</Label>}>
+                <select id="settings-sub-agent-model" value={subAgentValue} className={cn(selectClass, "w-52 max-w-full")}
                   onChange={(event) => changeSubAgentModel(event.currentTarget.value)}>
                   <option value="">跟随主模型</option>
                   {settings.providers.flatMap((item) => item.models.map((spec) => (
                     <option key={`${item.id}::${spec.id}`} value={`${item.id}::${spec.id}`}>{`${spec.id} · ${item.name}`}</option>
                   )))}
                 </select>
-              </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <Label htmlFor="settings-stall-timeout" className={captionClass}>空转超时保护</Label>
+              </SettingRow>
+              <SettingRow title={<Label htmlFor="settings-stall-timeout" className="text-[13px] leading-normal font-medium text-foreground">空转超时保护</Label>}>
                 <div role="group" aria-label="空转超时预设" className="flex flex-wrap items-center gap-1">
                   {STALL_PRESETS.map(([seconds, label]) => (
                     <Button key={seconds} type="button" size="sm" variant={stallValue === seconds ? "default" : "outline"}
@@ -335,10 +464,29 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
                   onChange={(event) => setStallDraft(event.currentTarget.value)}
                   onBlur={(event) => commitStall(event.currentTarget.value)} />
                 <span className="text-xs text-muted-foreground">秒</span>
-              </div>
-              <div className="grid gap-1.5">
+              </SettingRow>
+              <SettingRow title={<Label htmlFor="settings-idle-timeout" className="text-[13px] leading-normal font-medium text-foreground">空闲回收时限</Label>}>
+                <div role="group" aria-label="空闲回收预设" className="flex flex-wrap items-center gap-1">
+                  {IDLE_PRESETS.map(([seconds, label]) => (
+                    <Button key={seconds} type="button" size="sm" variant={idleValue === seconds ? "default" : "outline"}
+                      aria-pressed={idleValue === seconds} onClick={() => applyIdle(seconds)}>{label}</Button>
+                  ))}
+                </div>
+                <Input id="settings-idle-timeout" aria-label="空闲回收时限" type="number" className="w-24" min={idleMin} max={idleMax}
+                  value={idleDraft}
+                  onChange={(event) => setIdleDraft(event.currentTarget.value)}
+                  onBlur={(event) => commitIdle(event.currentTarget.value)} />
+                <span className="text-xs text-muted-foreground">秒</span>
+              </SettingRow>
+              <SettingRow title={<Label htmlFor="settings-repeat-limit" className="text-[13px] leading-normal font-medium text-foreground">重复调用上限</Label>}>
+                <Input id="settings-repeat-limit" aria-label="重复调用上限" type="number" className="w-24" min={repeatMin} max={repeatMax}
+                  value={repeatDraft}
+                  onChange={(event) => setRepeatDraft(event.currentTarget.value)}
+                  onBlur={(event) => commitRepeat(event.currentTarget.value)} />
+              </SettingRow>
+              <div className="grid gap-2 px-4 py-3">
                 <div className="flex items-center justify-between gap-4">
-                  <Label htmlFor="settings-custom-instructions" className={captionClass}>自定义 Agent 指令</Label>
+                  <Label htmlFor="settings-custom-instructions" className="text-[13px] leading-normal font-medium text-foreground">自定义 Agent 指令</Label>
                   <span className="text-xs text-muted-foreground tabular-nums">{`${instructions.length} / 4000`}</span>
                 </div>
                 <Textarea id="settings-custom-instructions" aria-label="自定义 Agent 指令" maxLength={4000} rows={4}
@@ -347,46 +495,348 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
                   <Button type="button" size="sm" onClick={saveInstructions}>保存指令</Button>
                 </div>
               </div>
-              {agentError && <span className={ERROR} role="alert">{agentError}</span>}
-            </div>
-          </section>
-          <section className={sectionClass} id="settings-network">
-            <div className={headClass}><h2 className={titleClass}>网络与代理</h2></div>
-            <div className="flex flex-wrap items-end gap-2.5">
-              <div className="grid gap-1.5">
-                <Label htmlFor="settings-proxy-url" className={captionClass}>代理地址</Label>
-                <Input id="settings-proxy-url" aria-label="代理地址" placeholder="http://127.0.0.1:7890" className="w-80"
-                  value={proxy} onChange={(event) => setProxy(event.currentTarget.value)} />
-              </div>
-              <Button type="button" size="sm" onClick={saveProxy}>保存代理</Button>
-              <Button type="button" variant="outline" size="sm" onClick={clearProxy}>清除</Button>
-            </div>
-            {networkError && <p className={cn("mt-3", ERROR)} role="alert">{networkError}</p>}
-          </section>
-          <section className={sectionClass} id="settings-keys">
-            <div className={headClass}><h2 className={titleClass}>快捷键</h2></div>
-            <dl className="grid max-w-110 grid-cols-[200px_auto]">
-              {shortcuts.map(([label, keys]) => (
-                <div key={label} className="contents *:flex *:h-9 *:items-center *:border-b">
-                  <dt className="text-muted-foreground">{label}</dt>
-                  <dd className="gap-1">{keys.map((key) => <Kbd key={key}>{key}</Kbd>)}</dd>
+              {agentError && <p className={cn("border-t border-border/60 px-4 py-2.5", ERROR)} role="alert">{agentError}</p>}
+            </SettingSection>
+          )}
+          {visibleIds.has("settings-prompts") && <PromptsSection />}
+          {visibleIds.has("settings-capabilities") && <CapabilitiesSection />}
+          {visibleIds.has("settings-appearance") && (
+            <SettingSection id="settings-appearance" title="外观与交互">
+              <SettingRow title="界面主题">
+                <div role="group" aria-label="界面主题" className="flex flex-wrap items-center gap-1">
+                  {THEME_OPTIONS.map(([value, label]) => (
+                    <Button key={value} type="button" size="sm" variant={theme === value ? "default" : "outline"}
+                      aria-pressed={theme === value} onClick={() => setTheme(value)}>{label}</Button>
+                  ))}
                 </div>
-              ))}
-            </dl>
-          </section>
+              </SettingRow>
+              <SettingRow title="界面密度">
+                <div role="group" aria-label="界面密度" className="flex flex-wrap items-center gap-1">
+                  {DENSITY_OPTIONS.map(([value, label]) => (
+                    <Button key={value} type="button" size="sm" variant={density === value ? "default" : "outline"}
+                      aria-pressed={density === value} onClick={() => setDensity(value)}>{label}</Button>
+                  ))}
+                </div>
+              </SettingRow>
+              <SettingRow title="对话字号">
+                <div role="group" aria-label="对话字号" className="flex flex-wrap items-center gap-1">
+                  {FONT_SCALE_OPTIONS.map(([value, label]) => (
+                    <Button key={value} type="button" size="sm" variant={fontScale === value ? "default" : "outline"}
+                      aria-pressed={fontScale === value} onClick={() => setFontScale(value)}>{label}</Button>
+                  ))}
+                </div>
+              </SettingRow>
+              <SettingRow title="发送快捷键">
+                <div role="group" aria-label="发送快捷键" className="flex flex-wrap items-center gap-1">
+                  {SEND_KEY_OPTIONS.map(([value, label]) => (
+                    <Button key={value} type="button" size="sm" variant={sendKey === value ? "default" : "outline"}
+                      aria-pressed={sendKey === value} onClick={() => setSendKey(value)}>{label}</Button>
+                  ))}
+                </div>
+              </SettingRow>
+              <SettingRow title="桌面通知">
+                <Switch size="sm" aria-label="启用桌面通知" checked={notifications.desktop}
+                  onCheckedChange={(desktop) => {
+                    setNotificationPrefs({ desktop });
+                    if (desktop) void requestNotificationPermission();
+                  }} />
+              </SettingRow>
+              <SettingRow title="完成提示音">
+                <Button type="button" size="sm" variant="outline" onClick={() => playChime("done")}>试听</Button>
+                <Switch size="sm" aria-label="完成时播放提示音" checked={notifications.sound}
+                  onCheckedChange={(sound) => setNotificationPrefs({ sound })} />
+              </SettingRow>
+            </SettingSection>
+          )}
+          {visibleIds.has("settings-network") && (
+            <SettingSection id="settings-network" title="网络与代理">
+              <SettingRow title={<Label htmlFor="settings-proxy-url" className="text-[13px] leading-normal font-medium text-foreground">代理地址</Label>}>
+                <Input id="settings-proxy-url" aria-label="代理地址" placeholder="http://127.0.0.1:7890" className="w-72 max-w-full"
+                  value={proxy} onChange={(event) => setProxy(event.currentTarget.value)} />
+                <Button type="button" size="sm" onClick={saveProxy}>保存代理</Button>
+                <Button type="button" variant="outline" size="sm" onClick={clearProxy}>清除</Button>
+              </SettingRow>
+              {networkError && <p className={cn("border-t border-border/60 px-4 py-2.5", ERROR)} role="alert">{networkError}</p>}
+            </SettingSection>
+          )}
+          {visibleIds.has("settings-storage") && <StorageSection />}
+          {visibleIds.has("settings-keys") && (
+            <SettingSection id="settings-keys" title="快捷键">
+              <dl className="grid grid-cols-1 gap-x-8 px-4 sm:grid-cols-2">
+                {shortcuts.map(([label, keys]) => (
+                  <div key={label}
+                    className="flex h-10 items-center justify-between gap-3 border-b border-border/60 last:border-b-0 sm:[&:nth-last-child(-n+2)]:border-b-0">
+                    <dt className="text-[13px] text-muted-foreground">{label}</dt>
+                    <dd className="flex gap-1">{keys.map((key) => <Kbd key={key}>{key}</Kbd>)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </SettingSection>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
+function PromptsSection() {
+  const { templates, add, remove, reset } = usePromptTemplates();
+  const [label, setLabel] = useState("");
+  const [prompt, setPrompt] = useState("");
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const nextLabel = label.trim();
+    const nextPrompt = prompt.trim();
+    if (!nextLabel || !nextPrompt) return;
+    add({ label: nextLabel, prompt: nextPrompt });
+    setLabel("");
+    setPrompt("");
+  }
+
+  return (
+    <SettingSection id="settings-prompts" title="提示词模板"
+      action={<Button type="button" variant="outline" size="sm" onClick={reset}>恢复默认</Button>}>
+      {templates.length > 0 ? (
+        <ul className="divide-y divide-border/60">
+          {templates.map((template) => (
+            <li key={template.id} className="flex items-start justify-between gap-3 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-[13px] font-medium text-foreground">{template.label}</p>
+                <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{template.prompt}</p>
+              </div>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除模板 ${template.label}`}
+                    onClick={() => remove(template.id)}>
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{`删除模板 ${template.label}`}</TooltipContent>
+              </Tooltip>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="px-4 py-3 text-xs text-muted-foreground">暂无提示词模板</p>
+      )}
+      <form aria-label="添加提示词模板" onSubmit={submit} className="grid gap-2.5 border-t border-border/60 px-4 py-3">
+        <Input aria-label="模板名称" placeholder="模板名称" value={label} onChange={(event) => setLabel(event.currentTarget.value)} />
+        <Textarea aria-label="模板内容" placeholder="模板内容" rows={2} className="min-h-16 text-xs"
+          value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)} />
+        <div className="flex justify-end">
+          <Button type="submit" size="sm" disabled={!label.trim() || !prompt.trim()}>添加模板</Button>
+        </div>
+      </form>
+    </SettingSection>
+  );
+}
+
+function CapabilitiesSection() {
+  const { result } = useResource(loadCapabilities);
+  const [query, setQuery] = useState("");
+  const [closed, setClosed] = useState<Record<string, boolean>>({});
+  const capabilities: ChatCapabilities | null = result.status === "ready" ? result.data : null;
+  const term = query.trim().toLowerCase();
+  if (result.status === "loading") {
+    return (
+      <SettingSection id="settings-capabilities" title="内置工具与技能">
+        <div className="grid place-items-center px-4 py-6"><Spinner className="size-4" aria-label="读取工具与技能" /></div>
+      </SettingSection>
+    );
+  }
+  if (!capabilities) {
+    return (
+      <SettingSection id="settings-capabilities" title="内置工具与技能">
+        <p className="px-4 py-3 text-xs text-muted-foreground">暂不可用</p>
+      </SettingSection>
+    );
+  }
+  const skills = capabilities.skills.filter((skill) => !term || `${skill.title} ${skill.name}`.toLowerCase().includes(term));
+  const tools = capabilities.tools.filter((tool) => !term || `${tool.name} ${tool.description} ${tool.access}`.toLowerCase().includes(term));
+  const groups = new Map<string, ChatCapabilityTool[]>();
+  for (const tool of tools) {
+    const label = ACCESS_LABELS[tool.access] ?? tool.access;
+    const list = groups.get(label) ?? [];
+    list.push(tool);
+    groups.set(label, list);
+  }
+  return (
+    <SettingSection id="settings-capabilities" title="内置工具与技能">
+      {skills.length > 0 && (
+        <div className="border-b border-border/60 px-4 py-3">
+          <p className="mb-2 text-xs font-medium text-muted-foreground">技能</p>
+          <div className="flex flex-wrap gap-1.5">
+            {skills.map((skill) => (
+              <span key={skill.name} title={skill.name}
+                className="inline-flex items-center rounded-full border border-border/70 bg-muted/40 px-2.5 py-1 text-xs text-foreground">
+                {skill.title || skill.name}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="px-4 py-2.5">
+        <Input aria-label="搜索工具" placeholder="搜索工具…" value={query}
+          onChange={(event) => setQuery(event.currentTarget.value)} className="h-7 text-xs" />
+      </div>
+      {groups.size > 0 ? [...groups.entries()].map(([label, list]) => (
+        <Collapsible key={label} open={!closed[label]} onOpenChange={(open) => setClosed((previous) => ({ ...previous, [label]: !open }))}
+          className="border-t border-border/60">
+          <CollapsibleTrigger asChild>
+            <Button type="button" variant="ghost"
+              className="h-auto w-full justify-between gap-2 rounded-none px-4 py-2.5 text-left text-xs font-medium text-muted-foreground hover:bg-muted/40">
+              <span>{label}</span>
+              <span className="flex items-center gap-1.5 tabular-nums">
+                {list.length}
+                <ChevronDown aria-hidden="true" className={cn("size-3.5 transition-transform", !closed[label] && "rotate-180")} />
+              </span>
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <ul className="divide-y divide-border/50 border-t border-border/60">
+              {list.map((tool) => (
+                <li key={tool.name} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-2">
+                  <code className="font-mono text-xs text-foreground">{tool.name}</code>
+                  <span className="min-w-0 flex-1 text-xs text-muted-foreground">{tool.description}</span>
+                </li>
+              ))}
+            </ul>
+          </CollapsibleContent>
+        </Collapsible>
+      )) : (
+        <p className="border-t border-border/60 px-4 py-3 text-xs text-muted-foreground">没有匹配的工具</p>
+      )}
+    </SettingSection>
+  );
+}
+
+function StorageSection() {
+  const { result, refresh } = useResource(loadStorage);
+  const overview = result.status === "ready" ? result.data : null;
+  const [selected, setSelected] = useState<string[]>([]);
+  const [cleaning, setCleaning] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [diagnosticsNotice, setDiagnosticsNotice] = useState("");
+  const [diagnosticsError, setDiagnosticsError] = useState("");
+  const cleanable = overview?.segments.filter((segment) => segment.cleanable && segment.bytes > 0) ?? [];
+  const activeSelection = selected.filter((id) => cleanable.some((segment) => segment.id === id));
+
+  function toggle(id: string) {
+    setSelected((previous) => previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id]);
+  }
+
+  async function clean() {
+    if (!activeSelection.length || cleaning) return;
+    setCleaning(true);
+    setError("");
+    setNotice("");
+    try {
+      const cleaned = await cleanSystemStorage(activeSelection);
+      setNotice(`已释放 ${formatBytes(cleaned.freedBytes)} · 移除 ${cleaned.removedFiles} 个文件`);
+      setSelected([]);
+      refresh();
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setCleaning(false);
+    }
+  }
+
+  async function exportDiagnostics() {
+    if (exporting) return;
+    setExporting(true);
+    setDiagnosticsError("");
+    setDiagnosticsNotice("");
+    try {
+      const data = await getSystemDiagnostics();
+      downloadJson("sop-studio-diagnostics.json", data);
+      setDiagnosticsNotice("已导出");
+    } catch (failure) {
+      setDiagnosticsError(errorText(failure));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <SettingSection id="settings-storage" title="存储与诊断">
+      {overview ? (
+        <div className="grid gap-3 border-b border-border/60 px-4 py-3.5">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[22px] leading-none font-semibold tracking-[-0.01em] tabular-nums">{formatBytes(overview.totalBytes)}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{`可清理 ${formatBytes(overview.cleanableBytes)}`}</p>
+            </div>
+            <code className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={overview.storeDir}>{overview.storeDir}</code>
+          </div>
+          <StorageBar segments={overview.segments} totalBytes={overview.totalBytes} />
+          {cleanable.length > 0 && (
+            <div role="group" aria-label="可清理缓存" className="flex flex-wrap gap-2">
+              {cleanable.map((segment) => {
+                const on = selected.includes(segment.id);
+                return (
+                  <button key={segment.id} type="button" aria-pressed={on} aria-label={`清理缓存：${segment.label}`}
+                    onClick={() => toggle(segment.id)}
+                    className={cn(
+                      "flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
+                      on ? "border-primary/60 bg-primary-soft text-foreground" : "border-border/70 bg-card text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                    )}>
+                    <span aria-hidden="true" className={cn("flex size-3.5 items-center justify-center rounded-[4px] border",
+                      on ? "border-primary bg-primary text-primary-foreground" : "border-input")}>
+                      {on && <span className="size-1.5 rounded-[2px] bg-primary-foreground" />}
+                    </span>
+                    <span>{segment.label}</span>
+                    <span className="text-muted-foreground tabular-nums">{formatBytes(segment.bytes)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={!activeSelection.length || cleaning}
+              onClick={() => void clean()}>
+              {cleaning ? <Spinner aria-hidden="true" /> : <Trash2 data-icon="inline-start" aria-hidden="true" />}清理选中缓存
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => { setError(""); refresh(); }}>
+              <RefreshCw data-icon="inline-start" aria-hidden="true" />重新扫描
+            </Button>
+          </div>
+          {notice && <p role="status" className="text-xs text-success">{notice}</p>}
+          {error && <p className={ERROR} role="alert">{error}</p>}
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3">
+          <span className="text-xs text-muted-foreground">{result.status === "loading" ? "读取中…" : "存储信息暂不可用"}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => refresh()}>
+            <RefreshCw data-icon="inline-start" aria-hidden="true" />重新扫描
+          </Button>
+        </div>
+      )}
+      <SettingRow title="诊断包" meta="脱敏配置与运行态摘要">
+        <Button type="button" size="sm" variant="outline" disabled={exporting} onClick={() => void exportDiagnostics()}>
+          {exporting ? <Spinner aria-hidden="true" /> : <Download data-icon="inline-start" aria-hidden="true" />}导出诊断包
+        </Button>
+      </SettingRow>
+      {(diagnosticsNotice || diagnosticsError) && (
+        <div className="border-t border-border/60 px-4 py-2.5">
+          {diagnosticsError ? <p className={ERROR} role="alert">{diagnosticsError}</p>
+            : <p role="status" className="text-xs text-success">{diagnosticsNotice}</p>}
+        </div>
+      )}
+    </SettingSection>
+  );
+}
+
 type NewModel = {
   id: string; contextWindow: string; maxOutputTokens: string; vision: boolean;
-  temperature: string; reasoning: boolean; reasoningEffort: string;
+  temperature: string; topP: string; reasoning: boolean; reasoningEffort: string;
 };
 const emptyModel: NewModel = {
   id: "", contextWindow: "", maxOutputTokens: "", vision: false,
-  temperature: "", reasoning: false, reasoningEffort: "",
+  temperature: "", topP: "", reasoning: false, reasoningEffort: "",
 };
 
 function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }: {
@@ -446,12 +896,14 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
     const contextWindow = Number(draft.contextWindow) || DISCOVERED_CONTEXT;
     const maxOutputTokens = Number(draft.maxOutputTokens) || DISCOVERED_OUTPUT;
     const temperature = draft.temperature === "" ? undefined : Math.min(2, Math.max(0, Number(draft.temperature)));
+    const topP = draft.topP === "" ? undefined : Math.min(1, Math.max(0, Number(draft.topP)));
     setError("");
     setModels([...models, {
       id, contextWindow, maxOutputTokens, vision: draft.vision,
       reasoning: draft.reasoning,
       ...(draft.reasoning && draft.reasoningEffort ? { reasoningEffort: draft.reasoningEffort as ReasoningEffort } : {}),
       ...(temperature !== undefined && Number.isFinite(temperature) ? { temperature } : {}),
+      ...(topP !== undefined && Number.isFinite(topP) ? { topP } : {}),
     }]);
     setDraft(emptyModel);
   }
@@ -473,21 +925,30 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
 
   const test = provider?.lastTest;
   return (
-    <form aria-label={provider ? provider.name : "添加服务"} onSubmit={submit}>
-      <div className="mt-5 grid grid-cols-[88px_minmax(0,440px)] items-center gap-x-4 gap-y-2.5 @max-[880px]/canvas:grid-cols-1">
-        {!provider && <>
-          <span className="text-muted-foreground">预设</span>
-          <div className="flex flex-wrap items-center gap-2.5">
+    <form aria-label={provider ? provider.name : "添加服务"} onSubmit={submit} className="min-w-0 pt-4">
+      {!provider && (
+        <div className="mb-4 grid gap-2">
+          <span className="text-xs text-muted-foreground">预设服务</span>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {providerPresets.map((preset) => (
-              <Button key={preset.label} type="button" variant="outline" size="sm" onClick={() => {
-                setName(preset.name);
-                setBaseUrl(preset.baseUrl);
-                setApiFormat(preset.apiFormat ?? "openai");
-                setModels(preset.models);
-              }}>{preset.label}</Button>
+              <Button key={preset.label} type="button" variant="outline" size="sm" aria-label={preset.label}
+                onClick={() => {
+                  setName(preset.name);
+                  setBaseUrl(preset.baseUrl);
+                  setApiFormat(preset.apiFormat ?? "openai");
+                  setModels(preset.models);
+                }}
+                className="h-auto min-h-12 flex-col items-start justify-center gap-0.5 rounded-lg px-3 py-2 text-left whitespace-normal">
+                <span className="text-[13px] font-medium">{preset.label}</span>
+                <span aria-hidden="true" className="w-full truncate font-mono text-[11px] font-normal text-muted-foreground">
+                  {preset.baseUrl || "自定义地址"}
+                </span>
+              </Button>
             ))}
           </div>
-        </>}
+        </div>
+      )}
+      <div className="grid min-w-0 grid-cols-[88px_minmax(0,1fr)] items-center gap-x-4 gap-y-2.5 @max-[880px]/canvas:grid-cols-1">
         <Label htmlFor="settings-provider-name" className={captionClass}>名称</Label>
         <Input id="settings-provider-name" value={name} onChange={(event) => setName(event.currentTarget.value)} />
         <Label htmlFor="settings-provider-url" className={captionClass}>地址</Label>
@@ -563,6 +1024,7 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">上下文窗口</TableHead>
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">最大输出</TableHead>
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">温度</TableHead>
+            <TableHead className="h-8 text-xs font-medium text-muted-foreground">Top-P</TableHead>
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">推理</TableHead>
             <TableHead className={cn("h-8 text-xs font-medium text-muted-foreground", centerClass)}>读图</TableHead>
             <TableHead className={cn("h-8 text-xs font-medium text-muted-foreground", centerClass)}>默认</TableHead>
@@ -589,6 +1051,20 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
                       const value = Number(raw);
                       if (!Number.isFinite(value)) return;
                       updateModel(index, { temperature: Math.min(2, Math.max(0, value)) });
+                    }} />
+                </TableCell>
+                <TableCell>
+                  <Input type="number" step="0.05" min={0} max={1} className="h-7 w-20" aria-label={`${model.id} Top-P`}
+                    value={model.topP ?? ""} placeholder="默认"
+                    onChange={(event) => {
+                      const raw = event.currentTarget.value;
+                      if (raw === "") {
+                        updateModel(index, { topP: undefined });
+                        return;
+                      }
+                      const value = Number(raw);
+                      if (!Number.isFinite(value)) return;
+                      updateModel(index, { topP: Math.min(1, Math.max(0, value)) });
                     }} />
                 </TableCell>
                 <TableCell>
@@ -646,6 +1122,9 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
             <TableCell><Input className="h-7 w-20" type="number" step="0.1" min={0} max={2} aria-label="新模型温度"
               value={draft.temperature} placeholder="默认"
               onChange={(event) => setDraft({ ...draft, temperature: event.currentTarget.value })} /></TableCell>
+            <TableCell><Input className="h-7 w-20" type="number" step="0.05" min={0} max={1} aria-label="新模型 Top-P"
+              value={draft.topP} placeholder="默认"
+              onChange={(event) => setDraft({ ...draft, topP: event.currentTarget.value })} /></TableCell>
             <TableCell>
               <div className="flex items-center gap-1.5">
                 <Switch size="sm" checked={draft.reasoning} aria-label="新模型推理"

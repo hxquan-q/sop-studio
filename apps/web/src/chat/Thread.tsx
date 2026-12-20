@@ -35,7 +35,7 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePreviewDialog";
 import { measuredProgress, renderEvidence, renderJobEvidence, toolState, type ToolPhase } from "./executionStatus";
-import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
+import { focusLabel, formatDuration, modeLabels, pageOperation, relativeTime, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
 import { changedPages, questionCanBeAnswered, thoughtSeconds, type AgentView, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
@@ -152,6 +152,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1.5 px-0 text-xs font-normal tabular-nums wrap-anywhere">
                   <CopyReply text={replyText(turn)} />
                   <span>{turnFooter(turn)}</span>
+                  {turn.finishedAt && <span title={turn.finishedAt}>{relativeTime(turn.finishedAt)}</span>}
                   {revision && ctx.onReviseDraft && (
                     <Button type="button" size="xs" variant="ghost" className="ml-auto text-primary"
                       onClick={() => ctx.onReviseDraft?.(revision)}>
@@ -302,8 +303,9 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
   const { scrollToMessage } = useMessageScroller();
   const references = sentReferenceEvidence(message.mentions ?? [], { workspace: ctx.ws, owner: ctx.conversationProject, activeProjectId: ctx.activeProjectId,
     conversationLoaded: Boolean(ctx.conversationLoaded && ctx.cid) });
+  const editable = ctx.canRecover && Boolean(message.text.trim());
   return (
-    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
+    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="group/user rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <Message align="end">
         <MessageContent className="items-end">
           {message.focus && (
@@ -323,11 +325,51 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
           {message.text.trim() && <Bubble variant="muted" align="end" className="max-w-[94%] @min-[32rem]/agent:max-w-[84%]">
             <BubbleContent className="rounded-xl rounded-br-sm border border-border bg-muted px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere">{message.text}</BubbleContent>
           </Bubble>}
+          {message.text.trim() && (
+            <div className="-mt-0.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+              <CopyMessage text={message.text} />
+              {editable && (
+                <Button type="button" size="icon-xs" variant="ghost" aria-label="填入输入框" title="填入输入框"
+                  className="text-muted-foreground" onClick={() => ctx.restoreRequest(message)}>
+                  <PenLine />
+                </Button>
+              )}
+            </div>
+          )}
           <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
         </MessageContent>
       </Message>
     </MessageScrollerItem>
+  );
+}
+
+function CopyMessage({ text }: { text: string }) {
+  const [result, setResult] = useState<"copied" | "failed">();
+  useEffect(() => {
+    if (result !== "copied") return;
+    const timer = setTimeout(() => setResult(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return (
+    <>
+      <span aria-live="polite" aria-atomic="true"
+        className={result === "failed" ? "order-last basis-full text-destructive" : "sr-only"}>
+        {result === "failed" ? "无法自动复制，请选中消息文字手动复制。" : result === "copied" ? "已复制消息" : ""}
+      </span>
+      <Button type="button" size="icon-xs" variant="ghost" aria-label="复制消息" title="复制消息"
+        className={cn("text-muted-foreground", result === "failed" && "text-destructive hover:text-destructive")}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(text);
+            setResult("copied");
+          } catch {
+            setResult("failed");
+          }
+        }}>
+        {result === "copied" ? <Check /> : result === "failed" ? <CircleAlert /> : <Copy />}
+      </Button>
+    </>
   );
 }
 

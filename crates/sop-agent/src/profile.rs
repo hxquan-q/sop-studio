@@ -107,6 +107,9 @@ impl Profile {
         if let Some(temperature) = model.temperature {
             model_entry.insert("temperature".into(), json!(temperature));
         }
+        if let Some(top_p) = model.top_p {
+            model_entry.insert("topP".into(), json!(top_p));
+        }
         if let Some(effort) = model.reasoning_effort {
             model_entry.insert(
                 "reasoningEffort".into(),
@@ -218,6 +221,7 @@ mod tests {
             vision: false,
             reasoning: true,
             temperature: Some(0.3),
+            top_p: Some(0.9),
             reasoning_effort: Some(ReasoningEffort::High),
         }
     }
@@ -244,6 +248,7 @@ mod tests {
             config["customProviders"][0]["models"][0]["temperature"],
             0.3
         );
+        assert_eq!(config["customProviders"][0]["models"][0]["topP"], 0.9);
         assert_eq!(
             config["customProviders"][0]["models"][0]["reasoningEffort"],
             "high"
