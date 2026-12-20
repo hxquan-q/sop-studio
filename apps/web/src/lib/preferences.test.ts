@@ -82,9 +82,11 @@ it("提示词模板可增删改、恢复默认并写入 localStorage", () => {
   const afterAdd = JSON.parse(localStorage.getItem("sop-studio.prompt-templates") ?? "[]") as { id: string; label: string; prompt: string }[];
   expect(afterAdd).toContainEqual(created);
 
-  updatePromptTemplate(created.id, { label: "核对用量表" });
-  const afterUpdate = JSON.parse(localStorage.getItem("sop-studio.prompt-templates") ?? "[]") as { id: string; label: string }[];
-  expect(afterUpdate.find((item) => item.id === created.id)?.label).toBe("核对用量表");
+  updatePromptTemplate(created.id, { label: "核对用量表", prompt: "逐项核对 BOM 用量与损耗" });
+  const afterUpdate = JSON.parse(localStorage.getItem("sop-studio.prompt-templates") ?? "[]") as { id: string; label: string; prompt: string }[];
+  const edited = afterUpdate.find((item) => item.id === created.id);
+  expect(edited?.label).toBe("核对用量表");
+  expect(edited?.prompt).toBe("逐项核对 BOM 用量与损耗");
 
   removePromptTemplate(created.id);
   const afterRemove = JSON.parse(localStorage.getItem("sop-studio.prompt-templates") ?? "[]") as { id: string }[];

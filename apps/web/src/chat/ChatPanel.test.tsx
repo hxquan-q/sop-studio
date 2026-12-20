@@ -370,3 +370,38 @@ it("迟到的旧停止错误不会解锁新一轮，草稿中可重试真正没�
   expect(input).toHaveValue("保留正在写的内容");
   expect(screen.getByText("旧轮的合法末尾结果")).toBeVisible();
 });
+
+it("点击对话标题可原位改名，Enter 提交 PATCH 并刷新标题", async () => {
+  localStorage.setItem("sop-studio.conversation", "c1");
+  vi.stubGlobal("EventSource", FakeSource);
+  let current = { ...conversation };
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/conversations") return Response.json([current]);
+    if (url === "/api/conversations/c1" && init?.method === "PATCH") {
+      const body = JSON.parse(init.body as string) as { title: string };
+      current = { ...current, title: body.title };
+      return Response.json(current);
+    }
+    if (url === "/api/conversations/c1") return Response.json({ conversation: current, turns: [], tasks: [] });
+    return new Response("", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(
+    <TooltipProvider><SidebarProvider>
+      <ChatPanel settings={{ status: "ready", settings: chatSettings }} projectNames={new Map()} visible
+        onNavigate={() => {}} />
+    </SidebarProvider></TooltipProvider>,
+  );
+  expect(await screen.findByRole("heading", { name: "对话", level: 2 })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "编辑对话标题" }));
+  const input = screen.getByRole("textbox", { name: "编辑对话标题" });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "新工序对话" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await vi.waitFor(() => {
+    const patch = fetch.mock.calls.find(([url, init]) => url === "/api/conversations/c1" && init?.method === "PATCH");
+    expect(patch).toBeDefined();
+    expect(JSON.parse(patch![1]?.body as string)).toEqual({ title: "新工序对话" });
+  });
+  expect(await screen.findByRole("heading", { name: "新工序对话", level: 2 })).toBeVisible();
+});

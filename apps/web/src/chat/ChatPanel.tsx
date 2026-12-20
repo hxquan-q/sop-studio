@@ -1,4 +1,4 @@
-import { ArrowDown, Download, FileUp, FolderOpen, MessageCircleQuestion, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
+import { ArrowDown, Download, FileUp, FolderOpen, MessageCircleQuestion, MessageSquare, Pencil, Plug, SquarePen, Unplug, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/message-scroller";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import { errorText } from "../lib/api";
 import { createConversation, deleteConversation, listConversations, saveProvider, sendMessage, stopTurn, updateConversation, type ExtendedChatSettings, type ReasoningEffort } from "../lib/chat";
 import { selectedProjectId, type Route } from "../lib/route";
@@ -88,6 +89,10 @@ export function ChatPanel({
   const [picked, setPicked] = useState<{ cid?: string; mode?: ChatMode; model?: ModelRef }>({});
   const [draft, setDraft] = useState(() => readDraft(cid, draftProjectId).text);
   const [actionError, setActionError] = useState("");
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const titleInput = useRef<HTMLInputElement | null>(null);
+  const titleEditDone = useRef(false);
   const [cadConflicts, setCadConflicts] = useState<ReadonlySet<string>>(() => new Set());
   const [cadReplies, setCadReplies] = useState<ReadonlySet<string>>(() => new Set());
   const [conversations, setConversations] = useState<{ list: Conversation[]; error: string }>({ list: [], error: "" });
@@ -199,6 +204,36 @@ export function ChatPanel({
     setConversations((c) => ({ ...c, list: c.list.map((item) => item.id === id ? updated : item) }));
     if (activeCid.current === id) reload();
   }, [reload]);
+
+  function startEditingTitle() {
+    if (!cid || !view || !enabled) return;
+    titleEditDone.current = false;
+    setTitleDraft(view.conversation.title);
+    setEditingTitle(true);
+  }
+
+  function finishEditingTitle(save: boolean) {
+    if (titleEditDone.current) return;
+    titleEditDone.current = true;
+    const next = titleDraft.trim();
+    const current = view?.conversation.title;
+    const id = cid;
+    setEditingTitle(false);
+    if (!save || !id || !next || next === current) return;
+    void run(() => renameConversation(id, next));
+  }
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    const input = titleInput.current;
+    input?.focus();
+    input?.select();
+  }, [editingTitle]);
+
+  useEffect(() => {
+    titleEditDone.current = true;
+    setEditingTitle(false);
+  }, [cid]);
 
   useEffect(() => {
     if (!actionsRef) return;
@@ -472,6 +507,7 @@ export function ChatPanel({
   }, [state.asks, owner, questionProject, currentProject, hasCadConflict]);
   const questionIds = feedAvailable && !stopping && view ? waitingQuestionIds(state, view.turns, unavailableQuestion) : [];
   const activity = runningTurnActivity(state);
+  const canRenameTitle = Boolean(cid && view && enabled);
   const canRecover = feedAvailable && usable && !state.running && Boolean(cid && view?.conversation.id === cid
     && owner === ws?.projectId && (!ws || ws.project.id === owner));
   const onStop = () => { if (cid && feedAvailable && state.running) void stop.request(() => stopTurn(cid)); };
@@ -646,6 +682,11 @@ export function ChatPanel({
             <Thread ctx={ctx} />
           </MessageScrollerContent>
         </MessageScrollerViewport>
+        <MessageScrollerButton aria-label="滚到最新" behavior="instant" variant="outline" size="sm"
+          className="bottom-3 gap-1.5 rounded-full border border-border bg-background/95 px-2.5 text-xs shadow-[var(--shadow-pop)] backdrop-blur-sm data-[direction=end]:bottom-3">
+          <ArrowDown aria-hidden="true" className="size-3.5" />
+          回到底部
+        </MessageScrollerButton>
       </MessageScroller>
     );
   }
@@ -708,10 +749,29 @@ export function ChatPanel({
       <header className="flex min-h-11 shrink-0 select-none items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
         <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
         <div className="min-w-0 flex-1 @min-[34rem]/agent:flex @min-[34rem]/agent:items-center @min-[34rem]/agent:gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <h2 className="min-w-0 truncate text-sm font-semibold" title={view?.conversation.title}>
-              {cid ? view?.conversation.title ?? "Agent" : "Agent"}
-            </h2>
+          <div className="flex min-w-0 items-center gap-1.5">
+            {canRenameTitle && editingTitle ? (
+              <input ref={titleInput} aria-label="编辑对话标题" value={titleDraft}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") { event.preventDefault(); finishEditingTitle(true); }
+                  else if (event.key === "Escape") { event.preventDefault(); finishEditingTitle(false); }
+                }}
+                onBlur={() => finishEditingTitle(true)}
+                className="h-6 min-w-0 max-w-full flex-1 rounded-md border border-border bg-background px-1.5 text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/50" />
+            ) : <>
+              <h2 className={cn("min-w-0 truncate text-sm font-semibold", canRenameTitle && "cursor-text")}
+                title={view?.conversation.title} onClick={canRenameTitle ? startEditingTitle : undefined}>
+                {cid ? view?.conversation.title ?? "Agent" : "Agent"}
+              </h2>
+              {canRenameTitle && (
+                <Button type="button" size="icon-xs" variant="ghost" aria-label="编辑对话标题"
+                  className="shrink-0 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100"
+                  onClick={startEditingTitle}>
+                  <Pencil aria-hidden="true" className="size-3" />
+                </Button>
+              )}
+            </>}
             <div role="status" className="min-w-0 shrink-0 empty:hidden">
               {cid && error ? <WorkbenchStatus tone="danger">连接中断</WorkbenchStatus>
                 : cid && transport === "reconnecting" ? <WorkbenchStatus tone="warning">重新连接中</WorkbenchStatus>
@@ -745,15 +805,6 @@ export function ChatPanel({
               {questionIds.length > 1 ? `待回答 ${questionIds.length} 项` : "定位提问"}
             </Button>
           )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <MessageScrollerButton aria-label="滚到最新" size="icon-sm" variant="ghost" behavior="instant"
-                className="static translate-x-0 data-[active=false]:hidden">
-                <ArrowDown aria-hidden="true" />
-              </MessageScrollerButton>
-            </TooltipTrigger>
-            <TooltipContent>回到最新</TooltipContent>
-          </Tooltip>
           {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} openQuestionsRef={openQuestions} />}
           {state.items.length > 0 && <Tooltip>
             <TooltipTrigger asChild>

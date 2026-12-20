@@ -2,7 +2,7 @@ import {
   Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, FolderKanban, History as HistoryIcon, Inbox, MessageSquare, Pencil, Pin, PinOff, Plus,
   SquarePen, Trash2, X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
@@ -24,6 +24,27 @@ import { relativeTime } from "../chat/labels";
 
 function isActive(item: ConversationOverview) {
   return item.running || item.runningSubAgents > 0 || item.pendingQuestions > 0;
+}
+
+const SIDEBAR_WIDTH_KEY = "sop-studio.sidebar-width";
+const SIDEBAR_WIDTH_DEFAULT = 240;
+const SIDEBAR_WIDTH_MIN = 200;
+const SIDEBAR_WIDTH_MAX = 380;
+
+function clampSidebarWidth(value: number) {
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(value)));
+}
+
+function readSidebarWidth() {
+  try {
+    if (typeof localStorage === "undefined") return SIDEBAR_WIDTH_DEFAULT;
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (raw === null) return SIDEBAR_WIDTH_DEFAULT;
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? clampSidebarWidth(value) : SIDEBAR_WIDTH_DEFAULT;
+  } catch {
+    return SIDEBAR_WIDTH_DEFAULT;
+  }
 }
 
 export function useConversationOverviews(pollMs = 5000) {
@@ -99,6 +120,41 @@ export function AgentSidebar({
   const renamingRef = useRef(renaming);
   renamingRef.current = renaming;
   const committing = useRef(false);
+  const [width, setWidth] = useState(readSidebarWidth);
+  const stopResize = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
+    } catch {
+      // 存储不可用时仅本次生效。
+    }
+  }, [width]);
+
+  useEffect(() => () => {
+    stopResize.current?.();
+  }, []);
+
+  function startResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    stopResize.current?.();
+    const startX = event.clientX;
+    const startWidth = width;
+    const move = (moveEvent: PointerEvent) => {
+      setWidth(clampSidebarWidth(startWidth + moveEvent.clientX - startX));
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      stopResize.current = undefined;
+    };
+    stopResize.current = finish;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
 
   const titleOf = useCallback((conversation: Conversation) => titles[conversation.id] ?? conversation.title, [titles]);
   const isArchived = useCallback((conversation: Conversation) => archived[conversation.id] ?? Boolean(conversation.archived), [archived]);
@@ -253,7 +309,8 @@ export function AgentSidebar({
   const rowClass = "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=true]:bg-sidebar-accent aria-[current=true]:font-medium aria-[current=true]:text-sidebar-foreground aria-[current=true]:shadow-[inset_2px_0_0_var(--primary)]";
 
   return (
-    <aside aria-label="会话侧栏" className="flex h-full w-60 shrink-0 select-none flex-col border-r border-sidebar-border bg-sidebar">
+    <>
+      <aside aria-label="会话侧栏" style={{ width }} className="flex h-full shrink-0 select-none flex-col border-r border-sidebar-border bg-sidebar">
       <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-sidebar-border px-2.5">
         <BrandMark className="size-5 shrink-0 rounded-md [&_svg]:size-3" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em]">会话</span>
@@ -536,6 +593,10 @@ export function AgentSidebar({
           {defaultModelLabel ?? "未配置模型"}
         </span>
       </footer>
-    </aside>
+      </aside>
+      <div role="separator" aria-orientation="vertical" aria-label="调整会话侧栏宽度"
+        onPointerDown={startResize} onDoubleClick={() => setWidth(SIDEBAR_WIDTH_DEFAULT)}
+        className="h-full w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-foreground/20 active:bg-foreground/40" />
+    </>
   );
 }

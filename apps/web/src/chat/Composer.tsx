@@ -2,7 +2,7 @@ import {
   ArrowUp, Brain, Check, ChevronDown, FileUp, Hammer, ListTodo, MessageCircle, Paperclip, PencilLine, Square, SquareSlash, X, Zap,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
@@ -38,6 +38,20 @@ const MODES: { mode: ChatMode; icon: LucideIcon }[] = [
   { mode: "plan", icon: ListTodo },
   { mode: "ask", icon: MessageCircle },
 ];
+const NEXT_MODE: Record<ChatMode, ChatMode> = { dispatch: "plan", plan: "ask", ask: "dispatch" };
+
+function pasteStamp(at: Date) {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}-${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`;
+}
+
+function pasteExtension(type: string) {
+  const known: Record<string, string> = {
+    "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/svg+xml": "svg",
+  };
+  if (known[type]) return known[type];
+  return type.split("/")[1]?.split(/[+;]/)[0]?.replace(/[^a-z0-9]/gi, "").toLowerCase() || "bin";
+}
 
 const PLACEHOLDERS: Record<ChatMode, string> = {
   dispatch: "描述编制要求，@ 引用工序、零件或页面",
@@ -354,6 +368,11 @@ export function Composer({
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (mentionOpen || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (!disabled && e.key === "Tab" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      onMode(NEXT_MODE[mode]);
+      return;
+    }
     if (e.key === "/" && !value && commandMenu && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       setCommandsOpen(true);
@@ -372,6 +391,30 @@ export function Composer({
       // A file-only draft is sent from the named button, not from an empty textarea.
       if (!e.repeat && !empty) void submit(running && mod);
     }
+  }
+
+  function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    if (workbookLocked || !ownsFiles()) return;
+    const data = e.clipboardData;
+    if (!data) return;
+    const pasted: File[] = [];
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile?.();
+      if (file) pasted.push(file);
+    }
+    if (!pasted.length && data.files) pasted.push(...Array.from(data.files));
+    if (!pasted.length) return;
+    e.preventDefault();
+    const at = new Date();
+    const stamp = pasteStamp(at);
+    receive(pasted.map((file, index) => {
+      if (file.name) return file;
+      const suffix = index ? `-${index + 1}` : "";
+      return new File([file], `paste-${stamp}${suffix}.${pasteExtension(file.type)}`, {
+        type: file.type, lastModified: at.getTime(),
+      });
+    }));
   }
 
   function receive(selection: File[]) {
@@ -504,7 +547,7 @@ export function Composer({
           }}>
           <MentionInput asChild className="max-h-[min(12rem,22dvh)] min-h-12 rounded-none border-0 bg-transparent px-4 pt-3 pb-2 text-[15px]/6 @min-[32rem]/agent:min-h-14 focus-visible:ring-0">
             <InputGroupTextarea ref={inputRef} rows={1} value={value} placeholder={placeholder} aria-label="消息"
-              aria-labelledby={undefined} aria-describedby={fileBlocker} onKeyDown={onKeyDown}
+              aria-labelledby={undefined} aria-describedby={fileBlocker} onKeyDown={onKeyDown} onPaste={onPaste}
               onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
           </MentionInput>
           <MentionContent className="max-h-72 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto">
@@ -620,6 +663,11 @@ export function Composer({
             </DropdownMenu>}
           </div>
           <div role="group" aria-label="消息发送动作" className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+            {value.length > 0 && (
+              <span aria-label="输入统计" className="px-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                {value.length} 字 · {Math.ceil(value.length / 4)} tokens
+              </span>
+            )}
             <ContextRing settings={settings} model={model} tokens={contextTokens ?? Math.ceil(value.length / 4)} />
             <span id={statusId} role="status" className={status?.label === "本轮进行中" ? "sr-only" : "min-w-0 empty:hidden"}>
               {status && <WorkbenchStatus tone={status.tone}>{status.label}</WorkbenchStatus>}

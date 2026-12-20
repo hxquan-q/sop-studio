@@ -31,6 +31,15 @@ function blockHint(call: ToolCall) {
   return gate && BLOCK_HINTS[gate];
 }
 
+function compactDuration(ms: number) {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rest = Math.round(secs % 60);
+  return rest ? `${mins}m${rest}s` : `${mins}m`;
+}
+
 const TOOL_ICONS: Record<string, LucideIcon> = {
   bom: FileSpreadsheet, generate: FileSpreadsheet, write_page: PenLine, render: FileImage,
   render_status: FileImage, view_image: FileImage, tasks: ListChecks, start_task: ListChecks, complete_task: ListChecks,
@@ -75,7 +84,9 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
     : state === "done" ? TOOL_ICONS[call.tool] ?? Wrench : StatusIcon);
   const nextStep = hint?.details ?? (state === "failed" ? "工具调用未完成，不会自动重试。" : undefined);
   const important = render?.tone === "danger" || state === "failed";
-  const duration = call.finishedAt && Date.parse(call.finishedAt) - Date.parse(call.startedAt);
+  const elapsed = call.finishedAt ? Date.parse(call.finishedAt) - Date.parse(call.startedAt) : undefined;
+  const duration = typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
+  const durationLabel = duration === undefined ? undefined : compactDuration(duration);
   const nextStepId = useId();
   return (
     <TraceCollapsible id={id} tabIndex={id ? -1 : undefined} data-state-kind={state} className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
@@ -94,6 +105,7 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
               <TraceDescription className="flex min-w-0 max-w-full">
                 <WorkbenchStatus tone={render?.tone ?? tone}>{label}</WorkbenchStatus>
               </TraceDescription>
+              {durationLabel && <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">{durationLabel}</span>}
             </span>
             {render && <TraceDescription className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs leading-4 text-muted-foreground">
               <span>提交出图请求</span>
@@ -114,7 +126,7 @@ function Tool({ call, state, render, hint, label, id, onLocate }: {
         {render?.kind === "failed" && <p className="mb-1 text-xs text-destructive">核对工序图位后再决定是否重试。</p>}
         <dl className="flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-xs">
           <div className="min-w-0"><dt>调用</dt><dd className="font-mono text-foreground wrap-anywhere">{call.tool}</dd></div>
-          {typeof duration === "number" && Number.isFinite(duration) && duration >= 0 && (
+          {duration !== undefined && (
             <div><dt className="flex items-center gap-1"><Clock3 aria-hidden="true" className="size-3" />调用耗时</dt>
               <dd className="text-foreground">{duration < 1000 ? "< 1 秒" : formatDuration(duration)}</dd></div>
           )}
