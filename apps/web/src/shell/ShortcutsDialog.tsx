@@ -25,6 +25,7 @@ const GROUPS: { title: string; rows: ShortcutRow[] }[] = [
     title: "对话操作",
     rows: [
       { label: "新对话", keys: [["Ctrl", "N"]] },
+      { label: "切换对话模式", keys: [["Shift", "Tab"]] },
       { label: "发送消息", keys: [["Enter"]], alternatives: [["Ctrl", "Enter"]] },
       { label: "快捷指令", keys: [["/"]] },
       { label: "@ 引用", keys: [["@"]] },

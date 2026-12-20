@@ -160,6 +160,7 @@ it("保留模型表格原有标签，拉取模型后点击编号可加入并编�
   expect(screen.getByLabelText("模型名称")).toBeInTheDocument();
   expect(screen.getByLabelText("上下文窗口（token）")).toBeInTheDocument();
   expect(screen.getByLabelText("最大输出（token）")).toBeInTheDocument();
+  expect(screen.queryByLabelText("筛选模型")).not.toBeInTheDocument();
   expect(screen.getByRole("switch", { name: "m1 读图" })).toBeInTheDocument();
   expect(screen.getByRole("radio", { name: "m1 设为默认" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "移除 m1" })).toBeInTheDocument();
@@ -309,6 +310,49 @@ it("提示词模板可添加、删除并恢复默认", async () => {
 
   fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
   expect(screen.getByRole("button", { name: "删除模板 核对 BOM 与图纸差异" })).toBeInTheDocument();
+});
+
+it("提示词模板可内联编辑并持久化，取消保留原值", async () => {
+  await renderPage();
+  fireEvent.click(screen.getByRole("button", { name: "编辑模板 核对 BOM 与图纸差异" }));
+  expect(screen.getByLabelText("编辑模板名称")).toHaveValue("核对 BOM 与图纸差异");
+  fireEvent.change(screen.getByLabelText("编辑模板名称"), { target: { value: "核对差异" } });
+  fireEvent.change(screen.getByLabelText("编辑模板内容"), { target: { value: "逐项列出差异" } });
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(screen.queryByLabelText("编辑模板名称")).not.toBeInTheDocument();
+  expect(screen.getByText("核对 BOM 与图纸差异")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "编辑模板 核对 BOM 与图纸差异" }));
+  fireEvent.change(screen.getByLabelText("编辑模板名称"), { target: { value: "核对差异" } });
+  fireEvent.change(screen.getByLabelText("编辑模板内容"), { target: { value: "逐项列出差异" } });
+  const form = screen.getByRole("form", { name: "编辑模板 核对 BOM 与图纸差异" });
+  fireEvent.click(within(form).getByRole("button", { name: "保存" }));
+  expect(await screen.findByText("核对差异")).toBeVisible();
+  expect(screen.getByText("逐项列出差异")).toBeVisible();
+  expect(screen.queryByLabelText("编辑模板名称")).not.toBeInTheDocument();
+
+  const stored = JSON.parse(localStorage.getItem("sop-studio.prompt-templates") ?? "[]") as { id: string; label: string; prompt: string }[];
+  expect(stored.find((item) => item.id === "bom-diff")).toMatchObject({ label: "核对差异", prompt: "逐项列出差异" });
+});
+
+it("模型多于五个时可按编号实时筛选", async () => {
+  const state = initialSettings();
+  state.providers[0]!.models = Array.from({ length: 6 }, (_, index) => ({
+    id: `m${index + 1}`, contextWindow: 8192, maxOutputTokens: 1024, vision: false,
+  }));
+  await renderPage(state);
+  const filter = screen.getByLabelText("筛选模型");
+  expect(screen.getByLabelText("m1 温度")).toBeInTheDocument();
+
+  fireEvent.change(filter, { target: { value: "M6" } });
+  expect(screen.getByLabelText("m6 温度")).toBeInTheDocument();
+  expect(screen.queryByLabelText("m1 温度")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "清除模型筛选" }));
+  expect(screen.getByLabelText("m1 温度")).toBeInTheDocument();
+
+  fireEvent.change(filter, { target: { value: "zzz" } });
+  expect(screen.getByText("没有匹配的模型")).toBeVisible();
 });
 
 it("界面密度、对话字号和发送快捷键立即生效并持久化", async () => {

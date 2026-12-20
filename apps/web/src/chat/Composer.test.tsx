@@ -578,3 +578,37 @@ it("发送快捷键切换 Enter 与 Ctrl+Enter，保存的提示词模板并入 
   expect(onValue).toHaveBeenLastCalledWith(expect.stringContaining("生产 BOM"));
   setSendKey("enter");
 });
+
+it("从剪贴板粘贴图片只加入待发文件，不自动上传或发送", () => {
+  const { ensure, onSend } = renderComposer({ value: "" });
+  const input = screen.getByRole("combobox", { name: "消息" });
+  const image = new File(["png"], "", { type: "image/png" });
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", {
+    value: {
+      items: [{ kind: "file", getAsFile: () => image }],
+      files: [image],
+    },
+  });
+  fireEvent(input, event);
+  expect(event.defaultPrevented).toBe(true);
+  const list = screen.getByRole("list", { name: "待发文件" });
+  expect(within(list).getByText(/^paste-\d{8}-\d{6}\.png$/)).toBeVisible();
+  expect(ensure).not.toHaveBeenCalled();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("Shift+Tab 依次切换派活、计划、问答模式", () => {
+  const onMode = vi.fn();
+  const { update } = renderComposer({ onMode });
+  const input = () => screen.getByRole("combobox", { name: "消息" });
+  expect(fireEvent.keyDown(input(), { key: "Tab", shiftKey: true })).toBe(false);
+  expect(onMode).toHaveBeenLastCalledWith("plan");
+  update({ onMode, mode: "plan" });
+  fireEvent.keyDown(input(), { key: "Tab", shiftKey: true });
+  expect(onMode).toHaveBeenLastCalledWith("ask");
+  update({ onMode, mode: "ask" });
+  fireEvent.keyDown(input(), { key: "Tab", shiftKey: true });
+  expect(onMode).toHaveBeenLastCalledWith("dispatch");
+});

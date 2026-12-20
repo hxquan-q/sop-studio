@@ -1,6 +1,6 @@
 import {
   Archive, BarChart3, Bot, ChevronDown, Circle, CircleCheck, Download, Eye, EyeOff, FileText, Globe, HardDrive, Keyboard, OctagonAlert,
-  Palette, Plug, Plus, RefreshCw, Search, Trash2, Upload, Wrench, type LucideIcon,
+  Palette, Pencil, Plug, Plus, RefreshCw, Search, Trash2, Upload, Wrench, X, type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { cn } from "@/lib/utils";
@@ -104,6 +104,7 @@ const shortcuts: [string, string[]][] = [
   ["查找工序或修订", ["Ctrl", "K"]],
   ["模型与设置", ["Ctrl", ","]],
   ["新对话", ["Ctrl", "N"]],
+  ["切换对话模式", ["Shift", "Tab"]],
   ["立即插话", ["Ctrl", "Enter"]],
   ["停止", ["Esc"]],
   ["快捷键速查", ["?"]],
@@ -631,9 +632,10 @@ function Settings({ initial }: { initial: ExtendedChatSettings }) {
 }
 
 function PromptsSection() {
-  const { templates, add, remove, reset } = usePromptTemplates();
+  const { templates, add, update, remove, reset } = usePromptTemplates();
   const [label, setLabel] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [editing, setEditing] = useState<{ id: string; label: string; prompt: string }>();
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -645,28 +647,68 @@ function PromptsSection() {
     setPrompt("");
   }
 
+  function saveEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing) return;
+    const nextLabel = editing.label.trim();
+    const nextPrompt = editing.prompt.trim();
+    if (!nextLabel || !nextPrompt) return;
+    update(editing.id, { label: nextLabel, prompt: nextPrompt });
+    setEditing(undefined);
+  }
+
   return (
     <SettingSection id="settings-prompts" title="提示词模板"
       action={<Button type="button" variant="outline" size="sm" onClick={reset}>恢复默认</Button>}>
       {templates.length > 0 ? (
         <ul className="divide-y divide-border/60">
-          {templates.map((template) => (
-            <li key={template.id} className="flex items-start justify-between gap-3 px-4 py-3">
-              <div className="min-w-0">
-                <p className="text-[13px] font-medium text-foreground">{template.label}</p>
-                <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{template.prompt}</p>
-              </div>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除模板 ${template.label}`}
-                    onClick={() => remove(template.id)}>
-                    <Trash2 className="size-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{`删除模板 ${template.label}`}</TooltipContent>
-              </Tooltip>
-            </li>
-          ))}
+          {templates.map((template) => {
+            const active = editing?.id === template.id;
+            return (
+              <li key={template.id} className="min-w-0 px-4 py-3">
+                {active && editing ? (
+                  <form aria-label={`编辑模板 ${template.label}`} onSubmit={saveEdit} className="grid min-w-0 gap-2">
+                    <Input autoFocus aria-label="编辑模板名称" placeholder="模板名称" value={editing.label}
+                      onChange={(event) => setEditing({ ...editing, label: event.currentTarget.value })} />
+                    <Textarea aria-label="编辑模板内容" placeholder="模板内容" rows={3} className="min-h-16 text-xs"
+                      value={editing.prompt}
+                      onChange={(event) => setEditing({ ...editing, prompt: event.currentTarget.value })} />
+                    <div className="flex justify-end gap-1.5">
+                      <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(undefined)}>取消</Button>
+                      <Button type="submit" size="sm" disabled={!editing.label.trim() || !editing.prompt.trim()}>保存</Button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="flex min-w-0 items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[13px] font-medium text-foreground">{template.label}</p>
+                      <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{template.prompt}</p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button type="button" variant="ghost" size="icon-sm" aria-label={`编辑模板 ${template.label}`}
+                            onClick={() => setEditing({ id: template.id, label: template.label, prompt: template.prompt })}>
+                            <Pencil className="size-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>{`编辑模板 ${template.label}`}</TooltipContent>
+                      </Tooltip>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除模板 ${template.label}`}
+                            onClick={() => remove(template.id)}>
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>{`删除模板 ${template.label}`}</TooltipContent>
+                      </Tooltip>
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <p className="px-4 py-3 text-xs text-muted-foreground">暂无提示词模板</p>
@@ -797,9 +839,9 @@ function UsageSection() {
             </div>
           </div>
           {usage.byModel.length > 0 && (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto rounded-lg border border-border/60 bg-card">
               <Table>
-                <TableHeader>
+                <TableHeader className="bg-muted/30 [&_tr]:border-border/60">
                   <TableRow className="hover:bg-transparent">
                     <TableHead className="h-8 text-xs font-medium text-muted-foreground">模型</TableHead>
                     <TableHead className="h-8 text-xs font-medium text-muted-foreground">轮次</TableHead>
@@ -1161,6 +1203,7 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [modelFilter, setModelFilter] = useState("");
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true);
@@ -1223,6 +1266,11 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
     setModels(models.map((item, at) => at === index ? { ...item, ...change } : item));
   }
 
+  const filterable = models.length > 5;
+  const modelTerm = modelFilter.trim().toLowerCase();
+  const filteredModels = models
+    .map((model, index) => ({ model, index }))
+    .filter(({ model }) => !filterable || !modelTerm || model.id.toLowerCase().includes(modelTerm));
   const test = provider?.lastTest;
   return (
     <form aria-label={provider ? provider.name : "添加服务"} onSubmit={submit} className="min-w-0 pt-4">
@@ -1315,10 +1363,25 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
           </div>
         </>}
       </div>
-      <h3 className="mt-6 mb-2 text-sm font-semibold text-muted-foreground">模型</h3>
-      <div className="overflow-x-auto">
+      <div className="mt-6 mb-2 flex min-w-0 items-center gap-2">
+        <h3 className="shrink-0 text-sm font-semibold text-muted-foreground">模型</h3>
+        {filterable && (
+          <div className="relative ms-auto w-44 max-w-full min-w-0">
+            <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+            <Input aria-label="筛选模型" placeholder="筛选模型…" value={modelFilter}
+              onChange={(event) => setModelFilter(event.currentTarget.value)}
+              className="h-7 bg-background/70 pr-7 pl-7 text-xs" />
+            {modelFilter && (
+              <Button type="button" size="icon-xs" variant="ghost" aria-label="清除模型筛选"
+                className="absolute top-1/2 right-0.5 size-5 -translate-y-1/2"
+                onClick={() => setModelFilter("")}><X className="size-3" /></Button>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-border/60 bg-card">
       <Table>
-        <TableHeader>
+        <TableHeader className="bg-muted/30 [&_tr]:border-border/60">
           <TableRow className="hover:bg-transparent">
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">模型</TableHead>
             <TableHead className="h-8 text-xs font-medium text-muted-foreground">上下文窗口</TableHead>
@@ -1332,7 +1395,7 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
           </TableRow>
         </TableHeader>
         <TableBody>
-          {models.map((model, index) => {
+          {filteredModels.map(({ model, index }) => {
             const isSaved = provider?.models.some((item) => item.id === model.id) ?? false;
             return (
               <TableRow key={index}>
@@ -1410,6 +1473,11 @@ function ProviderForm({ provider, defaultModel, saved, removed, tested, patch }:
               </TableRow>
             );
           })}
+          {filterable && modelTerm && filteredModels.length === 0 && (
+            <TableRow className="hover:bg-transparent">
+              <TableCell colSpan={9} className="h-10 text-center text-xs text-muted-foreground">没有匹配的模型</TableCell>
+            </TableRow>
+          )}
         </TableBody>
         <TableFooter className="bg-transparent font-normal">
           <TableRow className="border-b-0 hover:bg-transparent" onKeyDown={addOnEnter}>

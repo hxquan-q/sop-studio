@@ -2,6 +2,7 @@ import { FileSpreadsheet, FolderKanban, PencilLine } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "../shell/BrandMark";
+import { usePromptTemplates } from "../lib/preferences";
 import type { Route } from "../lib/route";
 import type { ChatMode } from "../model/ChatMode";
 import type { FolderState } from "../model/FolderState";
@@ -91,6 +92,7 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
   onNavigate: (route: Route) => void;
   onPickWorkbook?: () => void;
 }) {
+  const { templates } = usePromptTemplates();
   const steps = !workspace && onPickWorkbook && canEdit && mode === "dispatch" ? [WHOLE_BOOK]
     : nextSteps(workspace, folder, focus, mode).filter((step) => canEdit || "route" in step);
   return (
@@ -148,6 +150,16 @@ export function ChatStarters({ workspace, folder, focus, mode, draft, opened, ca
                   <FileSpreadsheet data-icon="inline-start" aria-hidden="true" />选取成品 SOP 抽取版式
                 </Button>
               )}
+            </div>
+          )}
+          {mode === "dispatch" && canEdit && !draft.length && templates.length > 0 && (
+            <div role="group" aria-label="提示词模板" className="flex w-full flex-wrap items-center justify-center gap-1.5">
+              {templates.map((template) => (
+                <button type="button" key={template.id} onClick={() => onFill(template.prompt)}
+                  className="rounded-full border border-border/70 bg-card/60 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-border hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                  {template.label}
+                </button>
+              ))}
             </div>
           )}
         </div>
