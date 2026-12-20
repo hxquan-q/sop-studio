@@ -1,5 +1,5 @@
 import { ArrowDown, FolderOpen, MessageCircleQuestion, MessageSquare, Plug, SquarePen, Unplug, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { WorkbenchStatus } from "@/components/workbench";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -27,7 +27,7 @@ import { groupByProject, History } from "./History";
 import type { Workspace } from "./labels";
 import type { ChatProgress } from "./Ledger";
 import { controlPending, useControlRequest } from "./useControlRequest";
-import { runningTurnActivity, waitingQuestionIds } from "./replay";
+import { runningTurnActivity, waitingQuestionIds, type Block, type Replay } from "./replay";
 import { TranscriptNavigator, type QuestionsOpener, type TranscriptJump } from "./TranscriptNavigator";
 import { questionDestination, type TranscriptDestination } from "./turnNavigation";
 import { Thread, type ThreadContext } from "./Thread";
@@ -36,10 +36,17 @@ import type { WorkbookLanding } from "./ArtifactCard";
 import { useConversation } from "./useConversation";
 import { configuredModelSpec, defaultModel, usableModels, type SettingsState } from "./useChatSettings";
 
+export type ChatPanelActions = {
+  newChat: () => void;
+  openConversation: (cid: string) => void;
+  renameConversation: (cid: string, title: string) => Promise<void>;
+  deleteConversation: (cid: string) => Promise<void>;
+};
+
 /** 中间的对话：标题栏、对话记录和输入框。 */
 export function ChatPanel({
   ws, draftProjectId = ws?.projectId, folder, focus, currentPage, onOpenChangePage, settings, projectNames, onOpenProject, visible, settingsActive = false,
-  onNavigate, onNavigateReference, onProgress, onOpenImage,
+  onNavigate, onNavigateReference, onProgress, onOpenImage, sidebarOpen = false, onConversationChange, actionsRef,
 }: {
   ws?: Workspace;
   /** 项目明细尚在加载时，也按已经选定的项目隔离未发输入。 */
@@ -59,6 +66,10 @@ export function ChatPanel({
   /** 把当前会话的任务同步给侧边「进度」页签。 */
   onProgress?: (progress: ChatProgress) => void;
   onOpenImage?: ThreadContext["onOpenImage"];
+  /** 侧栏已经显示新对话和历史入口时，标题栏不再重复放同一组按钮。 */
+  sidebarOpen?: boolean;
+  onConversationChange?: (cid: string | undefined) => void;
+  actionsRef?: RefObject<ChatPanelActions | null>;
 }) {
   const ready = settings.status === "ready" ? settings.settings : undefined;
   const latestSettings = useRef(ready);
@@ -97,6 +108,8 @@ export function ChatPanel({
   const sessionRef = useRef(0);
 
   useEffect(() => rememberConversation(cid), [cid]);
+
+  useEffect(() => { onConversationChange?.(cid); }, [cid, onConversationChange]);
 
   useEffect(() => saveDraft(cid, { text: draft }, draftProjectId), [cid, draft, draftProjectId]);
 
@@ -152,6 +165,25 @@ export function ChatPanel({
   }, [selectCid, draftProjectId]);
 
   const newChat = useCallback(() => open(undefined), [open]);
+
+  const removeConversation = useCallback(async (id: string) => {
+    await deleteConversation(id);
+    discardAttachmentDraft(id);
+    if (id === activeCid.current) newChat();
+    setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
+  }, [newChat]);
+
+  const renameConversation = useCallback(async (id: string, title: string) => {
+    const updated = await updateConversation(id, { title });
+    setConversations((c) => ({ ...c, list: c.list.map((item) => item.id === id ? updated : item) }));
+    if (activeCid.current === id) reload();
+  }, [reload]);
+
+  useEffect(() => {
+    if (!actionsRef) return;
+    actionsRef.current = { newChat, openConversation: open, renameConversation, deleteConversation: removeConversation };
+    return () => { actionsRef.current = null; };
+  }, [actionsRef, newChat, open, renameConversation, removeConversation]);
 
   // 记着的对话已不在这个存储里，按没有对话处理。
   useEffect(() => {
@@ -457,7 +489,7 @@ export function ChatPanel({
     );
   } else {
     body = (
-      <MessageScroller className="min-h-0 flex-1">
+      <MessageScroller className="message-feed-fade min-h-0 flex-1">
         <MessageScrollerViewport aria-label="对话记录">
           <MessageScrollerContent className="mx-auto w-full max-w-[52rem] gap-5 px-3 pt-5 pb-7 @min-[28rem]/agent:px-5 @min-[44rem]/agent:gap-7 @min-[44rem]/agent:px-8">
             <Thread ctx={ctx} />
@@ -472,7 +504,7 @@ export function ChatPanel({
       attachmentsDisabled={Boolean(owner && owner !== ws?.projectId)} stillActive={stillActive}
       focus={focus} settings={ready} mode={mode} model={model} onMode={changeMode} onModel={changeModel}
       running={feedAvailable && Boolean(state.running)} interruptTarget={feedAvailable ? runningKey : undefined} disabled={!usable || !inputAvailable} workbookOnly={!usable && inputAvailable} modelUnavailable={selectionUnavailable} value={draft} onValue={(value) => { setDraft(value); setRecoveryNotice(""); }} inputRef={input} pickRef={pick}
-      stopPhase={stop.phase} restoreRef={restore}
+      stopPhase={stop.phase} restoreRef={restore} contextTokens={estimateContextTokens(state)}
       commands={scopedWorkspace ? starterPrompts(scopedWorkspace, folder, focus, mode) : undefined}
       alert={alert} onNavigate={onNavigate}
       ensureConversation={ensure} onSend={send} onStop={onStop} />
@@ -482,7 +514,7 @@ export function ChatPanel({
     <section ref={chatRegion} tabIndex={-1} aria-label="对话"
       className="@container/agent flex h-full w-full min-w-0 flex-col bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring">
       <MessageScrollerProvider key={session} autoScroll>
-      <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
+      <header className="flex min-h-11 shrink-0 select-none items-center gap-2 border-b border-border bg-background px-3 py-1.5 @min-[28rem]/agent:px-5">
         <MessageSquare aria-hidden="true" className="hidden size-4 shrink-0 text-muted-foreground @min-[28rem]/agent:block" />
         <div className="min-w-0 flex-1 @min-[34rem]/agent:flex @min-[34rem]/agent:items-center @min-[34rem]/agent:gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -532,17 +564,13 @@ export function ChatPanel({
             <TooltipContent>回到最新</TooltipContent>
           </Tooltip>
           {view && !missing && <TranscriptNavigator ctx={ctx} jumpRef={jump} openQuestionsRef={openQuestions} />}
-          {enabled && (
+          {enabled && !sidebarOpen && (
             <History groups={groups} error={conversations.error} current={cid} onOpen={open}
               onDelete={(id) => {
-                void deleteConversation(id).then(() => {
-                  discardAttachmentDraft(id);
-                  if (id === activeCid.current) newChat();
-                  setConversations((c) => ({ ...c, list: c.list.filter((item) => item.id !== id) }));
-                }).catch((e: unknown) => setActionError(errorText(e)));
+                void removeConversation(id).catch((e: unknown) => setActionError(errorText(e)));
               }} />
           )}
-          {enabled && <Tooltip>
+          {enabled && !sidebarOpen && <Tooltip>
             <TooltipTrigger asChild>
               <Button size="icon-sm" variant="ghost" aria-label="新对话" onClick={newChat}><SquarePen /></Button>
             </TooltipTrigger>
@@ -569,6 +597,32 @@ export function ChatPanel({
       </MessageScrollerProvider>
     </section>
   );
+}
+
+function addBlockChars(block: Block, add: (count: number) => void) {
+  if (block.kind === "reply") add(block.text.length);
+  else if (block.kind === "tools") for (const call of block.calls) add(call.title.length);
+}
+
+/** 粗略估算当前对话占用的上下文 token，用于上下文环指示。 */
+function estimateContextTokens(state: Replay) {
+  let chars = 0;
+  const add = (count: number) => { chars += count; };
+  for (const item of state.items) {
+    if (item.kind === "turn") {
+      add(item.turn.message.text.length);
+      for (const part of item.turn.parts) {
+        if (part.kind === "steer") add(part.message.text.length);
+        else if (part.kind === "reply" || part.kind === "tools") addBlockChars(part, add);
+        else if (part.kind === "agents") {
+          for (const id of part.ids) for (const block of state.agents[id]?.blocks ?? []) addBlockChars(block, add);
+        }
+      }
+    } else if (item.block.kind === "reply" || item.block.kind === "tools") {
+      addBlockChars(item.block, add);
+    }
+  }
+  return Math.ceil(chars / 4);
 }
 
 function Centered({ children }: { children: ReactNode }) {

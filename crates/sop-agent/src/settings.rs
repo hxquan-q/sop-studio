@@ -8,12 +8,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sop_model::{CHAT_LIMITS, ChatSettings, ConnectionTest, ModelProvider, ModelRef, ModelSpec};
+use sop_model::{
+    ApiFormat, CHAT_LIMITS, ChatMode, ChatSettings, ConnectionTest, HttpHeader, ModelProvider,
+    ModelRef, ModelSpec,
+};
 use ts_rs::TS;
 
 use crate::AgentError;
 
 const FILE: &str = "chat-settings.json";
+/// 自定义指令最长字数。
+const INSTRUCTIONS_MAX: usize = 4000;
+
+fn default_true() -> bool {
+    true
+}
 
 /// 一个模型服务，含密钥，只在本机进程里使用。
 #[derive(Clone, Serialize, Deserialize)]
@@ -24,6 +33,12 @@ pub struct StoredProvider {
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub api_format: ApiFormat,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub headers: Vec<HttpHeader>,
     pub models: Vec<ModelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<ConnectionTest>,
@@ -36,6 +51,16 @@ impl std::fmt::Debug for StoredProvider {
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("key_set", &!self.api_key.is_empty())
+            .field("api_format", &self.api_format)
+            .field("enabled", &self.enabled)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|h| h.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("models", &self.models)
             .finish()
     }
@@ -48,6 +73,9 @@ impl StoredProvider {
             name: self.name.clone(),
             base_url: self.base_url.clone(),
             key_set: !self.api_key.is_empty(),
+            api_format: self.api_format,
+            enabled: self.enabled,
+            headers: self.headers.clone(),
             models: self.models.clone(),
             last_test: self.last_test.clone(),
         }
@@ -67,6 +95,12 @@ pub struct ProviderDraft {
     pub name: String,
     pub base_url: String,
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_format: Option<ApiFormat>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub headers: Option<Vec<HttpHeader>>,
     pub models: Vec<ModelSpec>,
 }
 
@@ -77,12 +111,37 @@ struct SettingsFile {
     providers: Vec<StoredProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sub_agent_model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_mode: Option<ChatMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_url: Option<String>,
     #[serde(default = "default_sub_agents")]
     sub_agents: u32,
 }
 
 fn default_sub_agents() -> u32 {
     CHAT_LIMITS.sub_agents_default
+}
+
+/// 对话设置一次提交的改动，没给的项不变。
+#[derive(Debug, Clone, Default)]
+pub struct SettingsUpdate {
+    pub default_model: Option<ModelRef>,
+    /// `Some(None)` 清空为跟随主模型；`None` 不变。
+    pub sub_agent_model: Option<Option<ModelRef>>,
+    pub sub_agents: Option<u32>,
+    pub default_mode: Option<ChatMode>,
+    /// 去掉首尾空白后为空时清空。
+    pub custom_instructions: Option<String>,
+    pub stall_timeout_secs: Option<u32>,
+    /// 去掉首尾空白后为空时清空。
+    pub proxy_url: Option<String>,
 }
 
 /// 读进内存的设置，改动后立即写回文件。
@@ -102,6 +161,11 @@ impl Settings {
             SettingsFile {
                 providers: Vec::new(),
                 default_model: None,
+                sub_agent_model: None,
+                default_mode: None,
+                custom_instructions: None,
+                stall_timeout_secs: None,
+                proxy_url: None,
                 sub_agents: default_sub_agents(),
             }
         };
@@ -117,6 +181,11 @@ impl Settings {
                 .map(StoredProvider::view)
                 .collect(),
             default_model: self.file.default_model.clone(),
+            sub_agent_model: self.file.sub_agent_model.clone(),
+            default_mode: self.file.default_mode,
+            custom_instructions: self.file.custom_instructions.clone(),
+            stall_timeout_secs: self.file.stall_timeout_secs,
+            proxy_url: self.file.proxy_url.clone(),
             sub_agents: self.file.sub_agents,
             limits: CHAT_LIMITS,
         }
@@ -126,14 +195,38 @@ impl Settings {
         self.file.sub_agents
     }
 
+    pub fn sub_agent_model(&self) -> Option<ModelRef> {
+        self.file.sub_agent_model.clone()
+    }
+
+    pub fn default_mode(&self) -> ChatMode {
+        self.file.default_mode.unwrap_or(ChatMode::Dispatch)
+    }
+
+    pub fn custom_instructions(&self) -> Option<&str> {
+        self.file.custom_instructions.as_deref()
+    }
+
+    pub fn stall_timeout_secs(&self) -> Option<u32> {
+        self.file.stall_timeout_secs
+    }
+
+    pub fn proxy_url(&self) -> Option<&str> {
+        self.file.proxy_url.as_deref()
+    }
+
     pub fn provider(&self, id: &str) -> Option<&StoredProvider> {
         self.file.providers.iter().find(|p| p.id == id)
     }
 
-    /// 新对话用的模型：设置里的默认模型；没设时取第一个填了密钥的服务的第一个模型。
+    /// 新对话用的模型：设置里的默认模型；没设时取第一个启用了且填了密钥的服务的第一个模型。
     pub fn default_model(&self) -> Option<ModelRef> {
         self.file.default_model.clone().or_else(|| {
-            let p = self.file.providers.iter().find(|p| !p.api_key.is_empty())?;
+            let p = self
+                .file
+                .providers
+                .iter()
+                .find(|p| p.enabled && !p.api_key.is_empty())?;
             Some(ModelRef {
                 provider_id: p.id.clone(),
                 model: p.models.first()?.id.clone(),
@@ -141,7 +234,7 @@ impl Settings {
         })
     }
 
-    /// 找到对话选的模型；服务、密钥或模型缺了时说明去设置里补什么。
+    /// 找到对话选的模型；服务停用、缺密钥或模型缺了时说明去设置里补什么。
     pub fn resolve(&self, model: &ModelRef) -> Result<(&StoredProvider, &ModelSpec), AgentError> {
         let provider = self
             .file
@@ -154,6 +247,12 @@ impl Settings {
                     model.provider_id
                 ))
             })?;
+        if !provider.enabled {
+            return Err(AgentError::Config(format!(
+                "模型服务「{}」已停用，去设置里启用或换一个模型",
+                provider.name
+            )));
+        }
         if provider.api_key.is_empty() {
             return Err(AgentError::Config(format!(
                 "模型服务「{}」还没填密钥，去设置里补上",
@@ -182,10 +281,14 @@ impl Settings {
             ));
         }
         check_models(&draft.models)?;
+        let draft_headers = draft.headers.as_deref().unwrap_or_default();
+        check_headers(draft_headers)?;
         let key = draft
             .api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty());
+        let api_format = draft.api_format.unwrap_or_default();
+        let enabled = draft.enabled.unwrap_or(true);
         let provider = match draft.id {
             Some(id) => {
                 let found = self
@@ -197,6 +300,15 @@ impl Settings {
                 found.name = name;
                 found.base_url = base_url;
                 found.models = draft.models;
+                if let Some(format) = draft.api_format {
+                    found.api_format = format;
+                }
+                if let Some(enabled) = draft.enabled {
+                    found.enabled = enabled;
+                }
+                if let Some(headers) = draft.headers {
+                    found.headers = headers;
+                }
                 if let Some(key) = key {
                     found.api_key = key;
                 }
@@ -217,6 +329,9 @@ impl Settings {
                     name,
                     base_url,
                     api_key: key.unwrap_or_default(),
+                    api_format,
+                    enabled,
+                    headers: draft.headers.unwrap_or_default(),
                     models: draft.models,
                     last_test: None,
                 };
@@ -225,11 +340,16 @@ impl Settings {
                 view
             }
         };
-        // 默认模型被删掉时不再指向它。
+        // 默认模型或子 Agent 模型被删掉时不再指向它。
         if let Some(default) = &self.file.default_model
             && self.resolve_model(default).is_none()
         {
             self.file.default_model = None;
+        }
+        if let Some(sub) = &self.file.sub_agent_model
+            && self.resolve_model(sub).is_none()
+        {
+            self.file.sub_agent_model = None;
         }
         self.write()?;
         Ok(provider)
@@ -249,16 +369,20 @@ impl Settings {
         {
             self.file.default_model = None;
         }
+        if self
+            .file
+            .sub_agent_model
+            .as_ref()
+            .is_some_and(|m| m.provider_id == id)
+        {
+            self.file.sub_agent_model = None;
+        }
         self.write()
     }
 
-    /// 改默认模型和子 Agent 上限，没给的不动。都核对过才一起写入，有一项不对就都不改。
-    pub fn update(
-        &mut self,
-        default_model: Option<ModelRef>,
-        sub_agents: Option<u32>,
-    ) -> Result<(), AgentError> {
-        if let Some(m) = &default_model
+    /// 改对话设置，没给的不动。都核对过才一起写入，有一项不对就都不改。
+    pub fn update(&mut self, update: SettingsUpdate) -> Result<(), AgentError> {
+        if let Some(m) = &update.default_model
             && self.resolve_model(m).is_none()
         {
             return Err(AgentError::Config(format!(
@@ -266,7 +390,15 @@ impl Settings {
                 m.provider_id, m.model
             )));
         }
-        if let Some(n) = sub_agents
+        if let Some(Some(m)) = &update.sub_agent_model
+            && self.resolve_model(m).is_none()
+        {
+            return Err(AgentError::Config(format!(
+                "没有模型 {}/{}",
+                m.provider_id, m.model
+            )));
+        }
+        if let Some(n) = update.sub_agents
             && !(CHAT_LIMITS.sub_agents_min..=CHAT_LIMITS.sub_agents_max).contains(&n)
         {
             return Err(AgentError::Config(format!(
@@ -274,11 +406,66 @@ impl Settings {
                 CHAT_LIMITS.sub_agents_min, CHAT_LIMITS.sub_agents_max
             )));
         }
-        if default_model.is_some() {
-            self.file.default_model = default_model;
+        if let Some(secs) = update.stall_timeout_secs
+            && !(CHAT_LIMITS.stall_timeout_min..=CHAT_LIMITS.stall_timeout_max).contains(&secs)
+        {
+            return Err(AgentError::Config(format!(
+                "空转时限在 {} 到 {} 秒之间",
+                CHAT_LIMITS.stall_timeout_min, CHAT_LIMITS.stall_timeout_max
+            )));
         }
-        if let Some(n) = sub_agents {
+        let instructions = match update.custom_instructions {
+            Some(text) => {
+                let text = text.trim();
+                if text.chars().count() > INSTRUCTIONS_MAX {
+                    return Err(AgentError::Config(format!(
+                        "自定义指令不能超过 {INSTRUCTIONS_MAX} 字"
+                    )));
+                }
+                Some(Some(text.to_owned()).filter(|t| !t.is_empty()))
+            }
+            None => None,
+        };
+        let proxy = match update.proxy_url {
+            Some(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    Some(None)
+                } else {
+                    let lower = text.to_ascii_lowercase();
+                    if !["http://", "https://", "socks5://", "socks5h://"]
+                        .iter()
+                        .any(|prefix| lower.starts_with(prefix))
+                    {
+                        return Err(AgentError::Config(
+                            "代理地址要以 http://、https://、socks5:// 或 socks5h:// 开头".into(),
+                        ));
+                    }
+                    Some(Some(text.to_owned()))
+                }
+            }
+            None => None,
+        };
+        if update.default_model.is_some() {
+            self.file.default_model = update.default_model;
+        }
+        if let Some(sub) = update.sub_agent_model {
+            self.file.sub_agent_model = sub;
+        }
+        if let Some(n) = update.sub_agents {
             self.file.sub_agents = n;
+        }
+        if let Some(mode) = update.default_mode {
+            self.file.default_mode = Some(mode);
+        }
+        if let Some(instructions) = instructions {
+            self.file.custom_instructions = instructions;
+        }
+        if let Some(secs) = update.stall_timeout_secs {
+            self.file.stall_timeout_secs = Some(secs);
+        }
+        if let Some(proxy) = proxy {
+            self.file.proxy_url = proxy;
         }
         self.write()
     }
@@ -349,6 +536,33 @@ fn check_models(models: &[ModelSpec]) -> Result<(), AgentError> {
                 m.id
             )));
         }
+        if let Some(temperature) = m.temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+        {
+            return Err(AgentError::Config(format!(
+                "模型 {} 的温度要在 0 到 2 之间",
+                m.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 自定义请求头：名称不能为空，名称和值都不能含换行等控制字符。
+fn check_headers(headers: &[HttpHeader]) -> Result<(), AgentError> {
+    for header in headers {
+        let name = header.name.trim();
+        if name.is_empty() {
+            return Err(AgentError::Config("请求头名称不能为空".into()));
+        }
+        if name.contains(':') || name.chars().any(char::is_control) {
+            return Err(AgentError::Config(format!("请求头名称「{name}」不能用")));
+        }
+        if header.value.contains(['\r', '\n']) {
+            return Err(AgentError::Config(format!(
+                "请求头「{name}」的值不能含换行"
+            )));
+        }
     }
     Ok(())
 }
@@ -365,6 +579,22 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: 8_192,
             vision: false,
+            reasoning: false,
+            temperature: None,
+            reasoning_effort: None,
+        }
+    }
+
+    fn draft(name: &str, base_url: &str) -> ProviderDraft {
+        ProviderDraft {
+            id: None,
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: None,
+            api_format: None,
+            enabled: None,
+            headers: None,
+            models: vec![spec("m")],
         }
     }
 
@@ -378,14 +608,24 @@ mod tests {
             name: "DeepSeek".into(),
             base_url: "https://api.example.com/v1/".into(),
             api_key: Some("sk-secret".into()),
+            api_format: Some(ApiFormat::Anthropic),
+            enabled: Some(true),
+            headers: Some(vec![HttpHeader {
+                name: "x-custom".into(),
+                value: "secret-header".into(),
+            }]),
             models: vec![spec("deepseek-chat")],
         })?;
         assert_eq!(saved.id, "p1");
         assert!(saved.key_set);
         assert_eq!(saved.base_url, "https://api.example.com/v1");
+        assert_eq!(saved.api_format, ApiFormat::Anthropic);
+        assert!(saved.enabled);
+        assert_eq!(saved.headers.len(), 1);
         let shown = serde_json::to_string(&settings.view())?;
         assert!(!shown.contains("sk-secret"));
         assert!(!format!("{:?}", settings.file.providers).contains("sk-secret"));
+        assert!(!format!("{:?}", settings.file.providers).contains("secret-header"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -400,13 +640,19 @@ mod tests {
             name: "DeepSeek".into(),
             base_url: "https://api.example.com/v1".into(),
             api_key: None,
+            api_format: None,
+            enabled: None,
+            headers: None,
             models: vec![spec("deepseek-chat"), spec("deepseek-reasoner")],
         })?;
         let model = ModelRef {
             provider_id: "p1".into(),
             model: "deepseek-reasoner".into(),
         };
-        settings.update(Some(model.clone()), None)?;
+        settings.update(SettingsUpdate {
+            default_model: Some(model.clone()),
+            ..SettingsUpdate::default()
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -418,6 +664,10 @@ mod tests {
         assert_eq!(provider.api_key, "sk-secret");
         assert_eq!(found.id, "deepseek-reasoner");
         assert_eq!(reloaded.view().default_model, Some(model));
+        assert_eq!(
+            reloaded.view().providers[0].api_format,
+            ApiFormat::Anthropic
+        );
         Ok(())
     }
 
@@ -425,22 +675,32 @@ mod tests {
     fn bad_drafts_and_missing_models_are_explained() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut settings = Settings::load(dir.path())?;
-        let mut draft = ProviderDraft {
-            id: None,
-            name: "x".into(),
-            base_url: "ftp://x".into(),
-            api_key: None,
-            models: vec![spec("m")],
-        };
-        assert!(settings.save_provider(draft.clone()).is_err());
-        draft.base_url = "http://127.0.0.1:1/v1".into();
-        draft.models = vec![ModelSpec {
+        let mut bad = draft("x", "ftp://x");
+        assert!(settings.save_provider(bad.clone()).is_err());
+        bad.base_url = "http://127.0.0.1:1/v1".into();
+        bad.models = vec![ModelSpec {
             max_output_tokens: 200_000,
             ..spec("m")
         }];
-        assert!(settings.save_provider(draft.clone()).is_err());
-        draft.models = vec![spec("m")];
-        settings.save_provider(draft)?;
+        assert!(settings.save_provider(bad.clone()).is_err());
+        bad.models = vec![ModelSpec {
+            temperature: Some(2.5),
+            ..spec("m")
+        }];
+        assert!(settings.save_provider(bad.clone()).is_err());
+        bad.models = vec![spec("m")];
+        bad.headers = Some(vec![HttpHeader {
+            name: String::new(),
+            value: "x".into(),
+        }]);
+        assert!(settings.save_provider(bad.clone()).is_err());
+        bad.headers = Some(vec![HttpHeader {
+            name: "x-a".into(),
+            value: "a\r\nb".into(),
+        }]);
+        assert!(settings.save_provider(bad.clone()).is_err());
+        bad.headers = None;
+        settings.save_provider(bad)?;
         let missing_key = settings.resolve(&ModelRef {
             provider_id: "p1".into(),
             model: "m".into(),
@@ -451,11 +711,117 @@ mod tests {
             provider_id: "p1".into(),
             model: "m".into(),
         };
-        assert!(settings.update(Some(model.clone()), Some(0)).is_err());
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    default_model: Some(model.clone()),
+                    sub_agents: Some(0),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
         assert_eq!(Settings::load(dir.path())?.view().default_model, None);
-        settings.update(Some(model), Some(5))?;
+        settings.update(SettingsUpdate {
+            default_model: Some(model.clone()),
+            sub_agents: Some(5),
+            ..SettingsUpdate::default()
+        })?;
         settings.remove_provider("p1")?;
         assert!(Settings::load(dir.path())?.view().providers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_settings_validate_and_persist() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut settings = Settings::load(dir.path())?;
+        settings.save_provider(ProviderDraft {
+            id: None,
+            name: "本地".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: Some("k".into()),
+            api_format: None,
+            enabled: Some(false),
+            headers: None,
+            models: vec![spec("m"), spec("m2")],
+        })?;
+        let model = |id: &str| ModelRef {
+            provider_id: "p1".into(),
+            model: id.into(),
+        };
+        assert!(matches!(
+            settings.resolve(&model("m")),
+            Err(AgentError::Config(m)) if m.contains("停用")
+        ));
+        assert_eq!(settings.default_model(), None, "停用的服务不参与默认模型");
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    stall_timeout_secs: Some(30),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    proxy_url: Some("ftp://proxy".into()),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    custom_instructions: Some("长".repeat(4001)),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
+        settings.update(SettingsUpdate {
+            sub_agent_model: Some(Some(model("m2"))),
+            default_mode: Some(ChatMode::Plan),
+            custom_instructions: Some("  先核对用量  ".into()),
+            stall_timeout_secs: Some(120),
+            proxy_url: Some("  http://127.0.0.1:7890  ".into()),
+            ..SettingsUpdate::default()
+        })?;
+        let view = Settings::load(dir.path())?.view();
+        assert_eq!(view.sub_agent_model, Some(model("m2")));
+        assert_eq!(view.default_mode, Some(ChatMode::Plan));
+        assert_eq!(view.custom_instructions.as_deref(), Some("先核对用量"));
+        assert_eq!(view.stall_timeout_secs, Some(120));
+        assert_eq!(view.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(Settings::load(dir.path())?.default_mode(), ChatMode::Plan);
+
+        // 清空子 Agent 模型、自定义指令和代理。
+        settings.update(SettingsUpdate {
+            sub_agent_model: Some(None),
+            custom_instructions: Some("   ".into()),
+            proxy_url: Some(String::new()),
+            ..SettingsUpdate::default()
+        })?;
+        let view = Settings::load(dir.path())?.view();
+        assert_eq!(view.sub_agent_model, None);
+        assert_eq!(view.custom_instructions, None);
+        assert_eq!(view.proxy_url, None);
+
+        // 删掉模型时也清掉指向它的子 Agent 模型。
+        settings.update(SettingsUpdate {
+            sub_agent_model: Some(Some(model("m2"))),
+            ..SettingsUpdate::default()
+        })?;
+        settings.save_provider(ProviderDraft {
+            id: Some("p1".into()),
+            name: "本地".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: None,
+            api_format: None,
+            enabled: None,
+            headers: None,
+            models: vec![spec("m")],
+        })?;
+        assert_eq!(Settings::load(dir.path())?.view().sub_agent_model, None);
         Ok(())
     }
 }

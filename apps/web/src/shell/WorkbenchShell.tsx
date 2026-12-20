@@ -5,12 +5,14 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useIsNarrow } from "@/hooks/use-mobile";
-import { ChatPanel } from "../chat/ChatPanel";
+import { ChatPanel, type ChatPanelActions } from "../chat/ChatPanel";
+import { rememberConversation, selectedConversationId } from "../chat/drafts";
 import { ImageCanvas, ProjectFiles, type ImageSelection } from "../chat/StudioFiles";
 import type { WorkbookLanding } from "../chat/ArtifactCard";
 import type { Workspace } from "../chat/labels";
 import type { ChatProgress } from "../chat/Ledger";
 import { defaultModel, useChatSettings } from "../chat/useChatSettings";
+import { deleteConversation as deleteConversationApi, updateConversation as patchConversation, type ConversationOverview } from "../lib/chat";
 import { isNewProductRoute, navigate, navigateProjectRoute, parseRoute, routeHref, selectedProjectId, type Route } from "../lib/route";
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
@@ -19,6 +21,7 @@ import { LayoutPage } from "../pages/layout/LayoutPage";
 import { shownOperation } from "../pages/operation/OperationPage";
 import { SettingsPage } from "../pages/settings/SettingsPage";
 import { CanvasFrame, canvasArea, useCanvasNav, type CanvasArea } from "./CanvasFrame";
+import { AgentSidebar, useConversationOverviews } from "./AgentSidebar";
 import { SettingsNav } from "./SettingsNav";
 import { useCanvasReference } from "./useCanvasReference";
 import { WorkbenchToolbar, type ProjectSwitcherMounted } from "./WorkbenchToolbar";
@@ -68,8 +71,17 @@ export function WorkbenchShell({ project, chat, badge, children }: {
   const newProduct = !project && !chat.currentProjectId && isNewProductRoute();
   const [requestedOpen, setRequestedOpen] = useState<boolean | undefined>(() => newProduct ? false : initialPanelOpen());
   const [tab, setTab] = useState(() => newProduct ? "files" : initialTab());
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    const saved = localStorage.getItem("sop-studio.sidebar-open");
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+    return window.innerWidth >= 1280;
+  });
   const [progress, setProgress] = useState<ChatProgress>();
   const [selection, setSelection] = useState<ImageSelection>();
+  const [activeCid, setActiveCid] = useState<string | undefined>(() => selectedConversationId());
+  const overviews = useConversationOverviews();
+  const chatActions = useRef<ChatPanelActions | null>(null);
   const activeProject = project ?? chat.projects?.find(({ id }) => id === chat.currentProjectId);
   const startInChat = activeProject || newProduct || (chat.projects?.length === 0 && !selectedProjectId());
   const configured = settings.status === "ready" && Boolean(defaultModel(settings.settings));
@@ -102,6 +114,61 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     setRequestedOpen(true);
     setTab("canvas");
   }, []);
+
+  const openConversation = useCallback((overview: ConversationOverview) => {
+    const conversation = overview.conversation;
+    const target = conversation.projectId;
+    const current = ws?.projectId ?? chat.currentProjectId;
+    if (target && target !== current) {
+      rememberConversation(conversation.id);
+      setActiveCid(conversation.id);
+      chat.onOpenProject(target, true);
+      return;
+    }
+    chatActions.current?.openConversation(conversation.id);
+  }, [chat.currentProjectId, chat.onOpenProject, ws?.projectId]);
+
+  const newConversation = useCallback((projectId?: string) => {
+    const target = projectId ?? activeProject?.id;
+    if (target && target !== activeProject?.id) {
+      rememberConversation(undefined);
+      setActiveCid(undefined);
+      chat.onOpenProject(target, true);
+      return;
+    }
+    chatActions.current?.newChat();
+  }, [activeProject?.id, chat.onOpenProject]);
+
+  const renameConversation = useCallback(async (id: string, title: string) => {
+    if (chatActions.current) return chatActions.current.renameConversation(id, title);
+    await patchConversation(id, { title });
+  }, []);
+
+  const removeConversation = useCallback(async (id: string) => {
+    if (chatActions.current) return chatActions.current.deleteConversation(id);
+    await deleteConversationApi(id);
+    if (selectedConversationId() === id) rememberConversation(undefined);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem("sop-studio.sidebar-open", sidebarOpen ? "1" : "0");
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.shiftKey || event.altKey) return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        setSidebarOpen((value) => !value);
+      } else if (event.key === "\\") {
+        event.preventDefault();
+        togglePanel();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   const reportProgress = useCallback((next: ChatProgress) => {
     setProgress((previous) => previous && previous.cid === next.cid && previous.connected === next.connected
@@ -264,6 +331,10 @@ export function WorkbenchShell({ project, chat, badge, children }: {
     if (activeProject) result.set(activeProject.id, activeProject.name);
     return result;
   }, [activeProject, chat.projects]);
+  const modelRef = settings.status === "ready" ? defaultModel(settings.settings) : undefined;
+  const modelProvider = settings.status === "ready" && modelRef
+    ? settings.settings.providers.find((item) => item.id === modelRef.providerId) : undefined;
+  const defaultModelLabel = modelRef ? `${modelProvider?.name ?? modelRef.providerId} · ${modelRef.model}` : "未配置模型";
   const settingsActive = showCanvas && route.page === "settings";
   // 资料页和空项目的入口页都以项目名为标题。
   const describedBy = project && (route.page === "project" || (route.page === "operation" && !route.operationId && !project.route.length))
@@ -300,15 +371,26 @@ export function WorkbenchShell({ project, chat, badge, children }: {
         onSelectProject={(id) => {
           revealWorkspace();
           chat.onSelectProject?.(id, !showCanvas);
-        }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} onNewProduct={chat.onNewProduct} />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+        }} onProjectSwitcherMount={chat.onProjectSwitcherMount} onOpenFolder={chat.onOpenFolder} onEditProject={chat.onEditProject} onNewProduct={chat.onNewProduct}
+        sidebarOpen={sidebarOpen && !compact} onToggleSidebar={compact ? undefined : () => setSidebarOpen((value) => !value)}
+        overviews={overviews.list} currentConversationId={activeCid}
+        onOpenConversation={openConversation} onNewConversation={() => newConversation()} />
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+        {sidebarOpen && !compact && (
+          <AgentSidebar projects={chat.projects ?? []} activeProjectId={activeProject?.id}
+            activeConversationId={activeCid} overviews={overviews.list} error={overviews.error}
+            defaultModelLabel={defaultModelLabel}
+            onOpenConversation={openConversation} onNewConversation={newConversation}
+            onRenameConversation={renameConversation} onDeleteConversation={removeConversation} />
+        )}
         <ResizablePanelGroup orientation="horizontal" groupRef={group} defaultLayout={initialLayout.current}
-          onLayoutChanged={layoutChanged}>
+          className="min-w-0 flex-1" onLayoutChanged={layoutChanged}>
           <ResizablePanel id="agent" minSize={304} collapsible collapsedSize={0}>
             <div ref={agentPane} tabIndex={-1} className="h-full min-w-0 focus-visible:outline-none" id="agent-pane" hidden={!showChat}>
               <ChatPanel key={chat.currentProjectId} draftProjectId={chat.currentProjectId} ws={ws} folder={chat.folderStatusUnknown ? undefined : chat.folder} focus={shown ? { kind: "operation", operationId: shown } : undefined}
                 currentPage={currentPage} onOpenChangePage={openChangePage}
                 settings={settings} projectNames={names} visible={showChat} settingsActive={settingsActive}
+                sidebarOpen={sidebarOpen && !compact} actionsRef={chatActions} onConversationChange={setActiveCid}
                 onProgress={reportProgress} onOpenImage={openImage}
                 onOpenProject={(id, keepChat) => {
                   if (!keepChat) revealWorkspace();
@@ -327,6 +409,7 @@ export function WorkbenchShell({ project, chat, badge, children }: {
             <div ref={panelRegion} className="h-full min-w-0" hidden={!panelOpen}>
               <WorkspacePanel tab={tab} onTabChange={setTab} project={activeProject} folder={chat.folder}
                 folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} progress={progress}
+                overviews={overviews.list} currentConversationId={activeCid} onOpenConversation={openConversation}
                 onNavigate={openRoute} files={panelOpen && tab === "files" && activeProject &&
                   <ProjectFiles key={activeProject.id} projectId={activeProject.id} onOpen={openImage} />}
                 canvas={<>{canvasContent}{image && <ImageCanvas selection={image} onOpen={openImage} onClose={revealWorkspace} />}</>} />

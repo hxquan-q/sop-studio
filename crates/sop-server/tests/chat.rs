@@ -2336,3 +2336,138 @@ async fn drafting_sub_agent_cannot_open_a_folder() -> TestResult {
     assert_eq!(replies(&events, sub), "开不了");
     Ok(())
 }
+
+#[tokio::test]
+async fn conversations_overview_reports_activity() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    h.task("补齐用量")?;
+    let (status, list) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = list
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况里没有对话")?;
+    assert_eq!(row["conversation"]["title"], "新对话");
+    assert_eq!(row["running"], false);
+    assert_eq!(row["pendingQuestions"], 0);
+    assert_eq!(row["runningSubAgents"], 0);
+    assert_eq!(row["tasksTotal"], 1);
+    assert_eq!(row["tasksDone"], 0);
+    assert_eq!(row["tasksActive"], 1);
+    assert_eq!(row["activeTasks"].as_array().map(Vec::len), Some(1));
+
+    let turn = h.send("!say 好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let (_, list) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况里没有对话")?;
+    assert_eq!(row["lastOutcome"]["kind"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_settings_apply_to_new_conversations_and_guides() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let patch = json!({
+        "defaultMode": "plan",
+        "subAgentModel": {"providerId": "local", "model": "m2"},
+        "customInstructions": "  先核对用量  ",
+        "stallTimeoutSecs": 120,
+        "proxyUrl": "http://127.0.0.1:7890"
+    });
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["defaultMode"], "plan");
+    assert_eq!(
+        updated["subAgentModel"],
+        json!({"providerId": "local", "model": "m2"})
+    );
+    assert_eq!(updated["customInstructions"], "先核对用量");
+    assert_eq!(updated["stallTimeoutSecs"], 120);
+    assert_eq!(updated["proxyUrl"], "http://127.0.0.1:7890");
+
+    let (_, created) = h
+        .http(Method::POST, "/api/conversations", Some(json!({})))
+        .await?;
+    assert_eq!(created["mode"], "plan", "新对话继承默认模式");
+
+    let turn = h.send("!say 好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let guide = fs::read_to_string(
+        h.dir
+            .path()
+            .join("chat/conversations")
+            .join(&h.cid)
+            .join("agents/main/config/REBON.md"),
+    )?;
+    assert!(guide.contains("工程师附加要求"), "{guide}");
+    assert!(guide.contains("先核对用量"), "{guide}");
+
+    let (status, updated) = h
+        .http(
+            Method::PATCH,
+            "/api/chat/settings",
+            Some(json!({"clearSubAgentModel": true})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["subAgentModel"].is_null(), "{updated}");
+    let (status, _) = h
+        .http(
+            Method::PATCH,
+            "/api/chat/settings",
+            Some(json!({"proxyUrl": "ftp://proxy"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_models_are_fetched_from_the_service() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let service = model_service().await?;
+    let draft = provider_draft(&format!("{service}/v1"));
+    let (status, _) = h
+        .http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = h
+        .http(Method::GET, "/api/chat/providers/local/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["models"], json!(["a", "b"]));
+
+    let draft = provider_draft(&format!("{service}/bad"));
+    h.http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    let (status, failed) = h
+        .http(Method::GET, "/api/chat/providers/local/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    let message = failed["error"].as_str().ok_or("没有失败原因")?;
+    assert!(
+        message.contains("***") && !message.contains(KEY),
+        "{message}"
+    );
+
+    let (status, _) = h
+        .http(Method::GET, "/api/chat/providers/missing/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}

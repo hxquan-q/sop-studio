@@ -7,8 +7,12 @@ use tokio::process::Child;
 use crate::profile::Profile;
 
 /// 子进程只拿到系统必需的变量；主目录、临时目录和 Rebon 配置都指向档案。`allow` 是放行的
-/// 工具全名，逗号分隔，不能为空。
-pub(crate) fn child_env(profile: &Profile, allow: &str) -> Vec<(String, String)> {
+/// 工具全名，逗号分隔，不能为空。设置里填了代理时用它覆盖系统代理变量。
+pub(crate) fn child_env(
+    profile: &Profile,
+    allow: &str,
+    proxy_url: Option<&str>,
+) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for key in ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
         if let Ok(value) = std::env::var(key) {
@@ -25,16 +29,22 @@ pub(crate) fn child_env(profile: &Profile, allow: &str) -> Vec<(String, String)>
         env.push(("PATH".to_owned(), path));
     }
     // 模型提供方可能要走代理；本机的提供方和 MCP 宿主不走。
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            env.push((key.to_owned(), value));
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            env.push((key.to_owned(), proxy.to_owned()));
+        }
+    } else {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_owned(), value));
+            }
         }
     }
     let mut no_proxy = std::env::var("NO_PROXY")

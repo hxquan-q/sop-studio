@@ -1,6 +1,8 @@
 import { cjk } from "@streamdown/cjk";
 import { Streamdown, type StreamdownTranslations } from "streamdown";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import { planReveal, REVEAL_TICK_MS } from "./streamingReveal";
 
 const plugins = { cjk };
 
@@ -25,6 +27,33 @@ const controls = { table: { copy: true, download: false, fullscreen: false }, co
 // Streamdown 默认标题到 text-3xl；工作台最大的字是 text-base（DESIGN.md）。
 const headings = "[&_:is(h1,h2)]:text-base [&_:is(h3,h4,h5,h6)]:text-sm [&_:is(h1,h2,h3,h4,h5,h6)]:mt-5 [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1.5";
 
+function useRevealedText(text: string, streaming: boolean) {
+  const [shown, setShown] = useState(() => (streaming ? "" : text));
+  const shownRef = useRef(shown);
+  useEffect(() => {
+    if (!streaming) {
+      shownRef.current = text;
+      setShown(text);
+      return;
+    }
+    if (!text.startsWith(shownRef.current)) {
+      shownRef.current = "";
+      setShown("");
+    }
+    const tick = () => {
+      const next = planReveal(shownRef.current, text, true, REVEAL_TICK_MS);
+      if (next.shown !== shownRef.current) {
+        shownRef.current = next.shown;
+        setShown(next.shown);
+      }
+    };
+    tick();
+    const timer = setInterval(tick, REVEAL_TICK_MS);
+    return () => clearInterval(timer);
+  }, [text, streaming]);
+  return streaming ? shown : text;
+}
+
 /** Agent 回复：GFM（表格、列表、代码块），中文标点按 CJK 规则断开强调。 */
 export function Markdown({ children, streaming = false, className }: {
   children: string;
@@ -32,9 +61,10 @@ export function Markdown({ children, streaming = false, className }: {
   streaming?: boolean;
   className?: string;
 }) {
+  const visible = useRevealedText(children, streaming);
   return (
     <Streamdown
-      className={cn("text-sm leading-relaxed text-foreground [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", headings, className)}
+      className={cn("select-text text-sm leading-relaxed text-foreground [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", headings, className)}
       mode={streaming ? "streaming" : "static"}
       isAnimating={streaming}
       caret={streaming ? "block" : undefined}
@@ -44,7 +74,7 @@ export function Markdown({ children, streaming = false, className }: {
       translations={translations}
       linkSafety={{ enabled: false }}
     >
-      {children}
+      {visible}
     </Streamdown>
   );
 }

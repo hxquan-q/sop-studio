@@ -14,13 +14,58 @@ pub struct ChatLimits {
     pub sub_agents_max: u32,
     /// 子 Agent 同时运行上限的默认值。
     pub sub_agents_default: u32,
+    /// 空转判定时限的最小秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub stall_timeout_min: u32,
+    /// 空转判定时限的最大秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub stall_timeout_max: u32,
+    /// 空转判定时限的默认秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub stall_timeout_default: u32,
 }
 
 pub const CHAT_LIMITS: ChatLimits = ChatLimits {
     sub_agents_min: 1,
     sub_agents_max: 8,
     sub_agents_default: 3,
+    stall_timeout_min: 60,
+    stall_timeout_max: 1800,
+    stall_timeout_default: 300,
 };
+
+/// 模型服务的接口协议。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ApiFormat {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
+/// 推理模型的思考强度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+/// 模型服务请求附带的自定义 HTTP 头。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+fn default_true() -> bool {
+    true
+}
 
 /// 一次对话。建了项目后归到那个项目下。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -709,12 +754,27 @@ pub struct ChatSettings {
     /// 新对话默认用的模型。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
+    /// 子 Agent 用的模型；不填时跟随本轮主模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_agent_model: Option<ModelRef>,
+    /// 新对话的默认模式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<ChatMode>,
+    /// 工程师给主 Agent 和子 Agent 的长期指令。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_instructions: Option<String>,
+    /// 空转判定的时限，单位秒。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_secs: Option<u32>,
+    /// 模型服务连接用的代理地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
     /// 子 Agent 同时运行上限。
     pub sub_agents: u32,
     pub limits: ChatLimits,
 }
 
-/// OpenAI 兼容的模型服务。密钥只存在本机服务端，这里只说明是否已保存。
+/// 兼容 OpenAI 或 Anthropic 接口的模型服务。密钥只存在本机服务端，这里只说明是否已保存。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
@@ -723,15 +783,24 @@ pub struct ModelProvider {
     pub name: String,
     pub base_url: String,
     pub key_set: bool,
+    #[serde(default)]
+    #[ts(as = "Option<ApiFormat>", optional)]
+    pub api_format: ApiFormat,
+    #[serde(default = "default_true")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<HttpHeader>>", optional)]
+    pub headers: Vec<HttpHeader>,
     pub models: Vec<ModelSpec>,
     /// 最近一次测试连接的结果。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<ConnectionTest>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct ModelSpec {
     pub id: String,
     /// 上下文窗口，单位 token。
@@ -740,6 +809,16 @@ pub struct ModelSpec {
     pub max_output_tokens: u32,
     /// 能否读图。
     pub vision: bool,
+    /// 是否推理模型。
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub reasoning: bool,
+    /// 采样温度，0 到 2。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// 推理模型的思考强度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

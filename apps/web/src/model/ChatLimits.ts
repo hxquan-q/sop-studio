@@ -15,4 +15,16 @@ subAgentsMax: number,
 /**
  * 子 Agent 同时运行上限的默认值。
  */
-subAgentsDefault: number, };
+subAgentsDefault: number, 
+/**
+ * 空转判定时限的最小秒数。
+ */
+stallTimeoutMin?: number, 
+/**
+ * 空转判定时限的最大秒数。
+ */
+stallTimeoutMax?: number, 
+/**
+ * 空转判定时限的默认秒数。
+ */
+stallTimeoutDefault?: number, };

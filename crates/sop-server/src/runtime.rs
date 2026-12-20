@@ -576,9 +576,19 @@ impl Driver {
         self.turn.as_mut().filter(|t| t.id == id)
     }
 
+    /// 当前设置的空转时限；没设置时用运行参数里的值。
+    fn stall_timeout(&self) -> Duration {
+        self.chat
+            .settings()
+            .stall_timeout_secs()
+            .map_or(self.chat.config.stall, |secs| {
+                Duration::from_secs(u64::from(secs))
+            })
+    }
+
     /// 最近要处理的期限：主 Agent 空闲回收、停止宽限、空转判定。
     fn deadline(&self) -> Option<Instant> {
-        let stall = self.chat.config.stall;
+        let stall = self.stall_timeout();
         let Some(turn) = &self.turn else {
             return self
                 .main
@@ -600,7 +610,7 @@ impl Driver {
 
     async fn tick(&mut self) {
         let now = Instant::now();
-        let stall = self.chat.config.stall;
+        let stall = self.stall_timeout();
         let Some(turn) = &mut self.turn else {
             if self
                 .idle_since
@@ -1067,9 +1077,24 @@ impl Driver {
         turn_id: &str,
         model: &ModelRef,
     ) -> Result<(Arc<AgentProcess>, u64), AgentError> {
-        let (provider, spec) = self.chat.resolve(model)?;
+        let (provider, spec, instructions, proxy_url) = {
+            let settings = self.chat.settings();
+            let (provider, spec) = settings.resolve(model)?;
+            (
+                provider.clone(),
+                spec.clone(),
+                settings.custom_instructions().map(str::to_owned),
+                settings.proxy_url().map(str::to_owned),
+            )
+        };
         let tools = mcp::tool_names(&SeatRole::Main);
-        let fingerprint = fingerprint(&provider, &spec, &tools);
+        let fingerprint = fingerprint(
+            &provider,
+            &spec,
+            &tools,
+            instructions.as_deref(),
+            proxy_url.as_deref(),
+        );
         if let Some(main) = self.main.as_ref().filter(|m| m.fingerprint == fingerprint) {
             self.state.reuse_seat_vision(&self.cid, MAIN, turn_id);
             return Ok((Arc::clone(&main.process), main.generation));
@@ -1086,10 +1111,11 @@ impl Driver {
             home: self.home(MAIN),
             provider,
             model: spec,
-            guide: MAIN_GUIDE.to_owned(),
+            guide: guide_with(MAIN_GUIDE, instructions.as_deref()),
             mcp_url: self.mcp_url(MAIN),
             token,
             tools,
+            proxy_url,
         };
         self.generation += 1;
         let generation = self.generation;
@@ -1301,10 +1327,21 @@ impl Driver {
                 "同时最多运行 {limit} 个子 Agent，等前面的交差后再派"
             )));
         }
-        let (provider, spec) = self.chat.resolve(&turn.model)?;
-        let actor = Actor::Agent {
-            model: turn.model.clone(),
+        let turn_model = turn.model.clone();
+        let (provider, spec, instructions, proxy_url) = {
+            let settings = self.chat.settings();
+            let model = settings
+                .sub_agent_model()
+                .unwrap_or_else(|| turn_model.clone());
+            let (provider, spec) = settings.resolve(&model)?;
+            (
+                provider.clone(),
+                spec.clone(),
+                settings.custom_instructions().map(str::to_owned),
+                settings.proxy_url().map(str::to_owned),
+            )
         };
+        let actor = Actor::Agent { model: turn_model };
         let (cid, tid) = (self.cid.clone(), turn.id.clone());
         let (info, context) = with_store(&self.state, move |s| {
             new_sub(s, &cid, &tid, task_id, scope, brief)
@@ -1314,7 +1351,13 @@ impl Driver {
         let tools = mcp::tool_names(&role);
         let vision = spec.vision.then(|| mcp::VisionGrant {
             turn_id: turn_id.to_owned(),
-            settings: fingerprint(&provider, &spec, &tools),
+            settings: fingerprint(
+                &provider,
+                &spec,
+                &tools,
+                instructions.as_deref(),
+                proxy_url.as_deref(),
+            ),
         });
         let token = self
             .state
@@ -1339,10 +1382,11 @@ impl Driver {
             home: self.home(&info.id),
             provider,
             model: spec,
-            guide: SUB_GUIDE.to_owned(),
+            guide: guide_with(SUB_GUIDE, instructions.as_deref()),
             mcp_url: self.mcp_url(&info.id),
             token,
             tools,
+            proxy_url,
         };
         self.generation += 1;
         let generation = self.generation;
@@ -1699,20 +1743,37 @@ fn text(content: String) -> Value {
 }
 
 /// 模型服务、模型和工具清单的摘要。密钥只进摘要，不外露。
-pub(crate) fn fingerprint(provider: &StoredProvider, spec: &ModelSpec, tools: &[String]) -> u64 {
+pub(crate) fn fingerprint(
+    provider: &StoredProvider,
+    spec: &ModelSpec,
+    tools: &[String],
+    custom_instructions: Option<&str>,
+    proxy_url: Option<&str>,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (
-        &provider.id,
-        &provider.base_url,
-        &provider.api_key,
-        &spec.id,
-        spec.context_window,
-        spec.max_output_tokens,
-        spec.vision,
-        tools,
-    )
-        .hash(&mut hasher);
+    provider.id.hash(&mut hasher);
+    provider.base_url.hash(&mut hasher);
+    provider.api_key.hash(&mut hasher);
+    provider.api_format.hash(&mut hasher);
+    provider.headers.hash(&mut hasher);
+    spec.id.hash(&mut hasher);
+    spec.context_window.hash(&mut hasher);
+    spec.max_output_tokens.hash(&mut hasher);
+    spec.vision.hash(&mut hasher);
+    spec.temperature.map(f64::to_bits).hash(&mut hasher);
+    spec.reasoning_effort.hash(&mut hasher);
+    tools.hash(&mut hasher);
+    custom_instructions.hash(&mut hasher);
+    proxy_url.hash(&mut hasher);
     hasher.finish()
+}
+
+/// 把工程师的附加要求接在工作说明末尾。
+fn guide_with(base: &str, instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(extra) => format!("{base}\n\n## 工程师附加要求\n\n{extra}"),
+        None => base.to_owned(),
+    }
 }
 
 /// 末尾 `chars` 个字，截掉的部分用省略号代替。

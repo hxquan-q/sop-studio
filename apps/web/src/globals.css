@@ -121,6 +121,7 @@
   --sidebar-ring: #2563eb;
 
   --shadow-card: 0 1px 2px rgb(9 9 11 / 0.04);
+  --shadow-composer: 0 1px 2px rgb(9 9 11 / 0.05), 0 8px 24px -12px rgb(9 9 11 / 0.14);
   --shadow-window: 0 8px 24px -14px rgb(9 9 11 / 0.16);
   --shadow-pop: 0 4px 12px rgb(9 9 11 / 0.08), 0 16px 40px -18px rgb(9 9 11 / 0.22);
 }
@@ -164,5 +165,37 @@
   }
   *::-webkit-scrollbar-thumb:hover {
     background: #a1a1aa padding-box;
+  }
+}
+
+/* 对话流上下边缘渐隐，滚动区域和外壳分层。 */
+.message-feed-fade {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+}
+
+/* 正在输出的文字用轻微流光提示仍在变化。 */
+.tool-call-shimmer-text {
+  background: linear-gradient(90deg, var(--muted-foreground) 0%, var(--foreground) 45%, var(--muted-foreground) 90%);
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: tool-call-shimmer 1.6s linear infinite;
+}
+
+@keyframes tool-call-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-call-shimmer-text {
+    animation: none;
+    background: none;
+    color: inherit;
   }
 }

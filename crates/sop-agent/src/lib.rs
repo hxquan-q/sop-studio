@@ -10,11 +10,11 @@ mod profile;
 mod session;
 mod settings;
 
-pub use connection::test_connection;
+pub use connection::{fetch_model_ids, test_connection};
 pub use error::AgentError;
 pub use profile::Profile;
 pub use session::{
     AgentProcess, AgentSpec, AgentUpdate, LaunchSpec, Launched, Launcher, RebonLauncher,
     STUDIO_TOOL_PREFIX, Steered, StopReason, TOKEN_HEADER, UpdateSink,
 };
-pub use settings::{ProviderDraft, Settings, StoredProvider};
+pub use settings::{ProviderDraft, Settings, SettingsUpdate, StoredProvider};
