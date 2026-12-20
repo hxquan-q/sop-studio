@@ -38,6 +38,7 @@ use sop_store::{
 
 use sop_writer::template::PANEL_PREFIX;
 
+use crate::api::{AgentCapabilities, AgentSkillSummary, AgentToolSummary};
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
 use crate::renders::{self, AgentView, PanelCell, ViewOrder};
@@ -144,6 +145,64 @@ pub(crate) fn tool_names(role: &SeatRole) -> Vec<String> {
         .filter(|t| allowed(role, t.access))
         .map(|t| t.name.to_owned())
         .collect()
+}
+
+/// 内置技能：编号、显示名和规范全文。
+pub(crate) const SKILLS: &[(&str, &str, &str)] = &[
+    (
+        "cad-illustration",
+        "白模与放大细节 CAD 配图规范",
+        include_str!("../guides/skills/cad-illustration.md"),
+    ),
+    (
+        "bom-allocation",
+        "BOM 匹配与工序分料规范",
+        include_str!("../guides/skills/bom-allocation.md"),
+    ),
+    (
+        "sop-writing",
+        "工业 SOP 工序页写作规范",
+        include_str!("../guides/skills/sop-writing.md"),
+    ),
+    (
+        "review-rework",
+        "独立复审与返工闭环规范",
+        include_str!("../guides/skills/review-rework.md"),
+    ),
+];
+
+/// 内置 Agent 的工具和技能清单。
+pub(crate) fn capabilities() -> crate::api::AgentCapabilities {
+    AgentCapabilities {
+        tools: TOOLS
+            .iter()
+            .map(|t| AgentToolSummary {
+                name: t.name.to_owned(),
+                access: match t.access {
+                    Access::All => "all",
+                    Access::Drafter => "drafter",
+                    Access::Main => "main",
+                }
+                .to_owned(),
+                description: first_sentence(t.description),
+            })
+            .collect(),
+        skills: SKILLS
+            .iter()
+            .map(|(name, title, _)| AgentSkillSummary {
+                name: (*name).to_owned(),
+                title: (*title).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+fn first_sentence(text: &str) -> String {
+    let text = text.trim();
+    match text.find('。') {
+        Some(end) => text[..end + '。'.len_utf8()].to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 pub(crate) fn random_hex(bytes: usize) -> std::io::Result<String> {
@@ -2957,28 +3016,6 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             Ok(Output::json(json!({"findings": chunk(items, a.offset)})))
         }
         "skill" => {
-            const SKILLS: &[(&str, &str, &str)] = &[
-                (
-                    "cad-illustration",
-                    "白模与放大细节 CAD 配图规范",
-                    include_str!("../guides/skills/cad-illustration.md"),
-                ),
-                (
-                    "bom-allocation",
-                    "BOM 匹配与工序分料规范",
-                    include_str!("../guides/skills/bom-allocation.md"),
-                ),
-                (
-                    "sop-writing",
-                    "工业 SOP 工序页写作规范",
-                    include_str!("../guides/skills/sop-writing.md"),
-                ),
-                (
-                    "review-rework",
-                    "独立复审与返工闭环规范",
-                    include_str!("../guides/skills/review-rework.md"),
-                ),
-            ];
             let a: SkillArgs = parse(args)?;
             match a.name.as_deref() {
                 None | Some("") => Ok(Output::json(json!({

@@ -2,6 +2,7 @@ import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Attachment } from "../model/Attachment";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { ChatMode } from "../model/ChatMode";
+import type { ChatLimits } from "../model/ChatLimits";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { ChatSettingsPatch } from "../model/ChatSettingsPatch";
 import type { ConnectionTest } from "../model/ConnectionTest";
@@ -26,7 +27,7 @@ import { ApiError, projectPath, request, requestNoContent } from "./api";
 export type ApiFormat = "openai" | "anthropic";
 export type ReasoningEffort = "low" | "medium" | "high";
 export type HttpHeader = { name: string; value: string };
-export type ExtendedModelSpec = ModelSpec & { reasoning?: boolean; temperature?: number; reasoningEffort?: ReasoningEffort };
+export type ExtendedModelSpec = ModelSpec & { reasoning?: boolean; temperature?: number; reasoningEffort?: ReasoningEffort; topP?: number };
 export type ExtendedModelProvider = Omit<ModelProvider, "models"> & {
   models: ExtendedModelSpec[];
   apiFormat?: ApiFormat;
@@ -39,12 +40,19 @@ export type ExtendedProviderDraft = Omit<ProviderDraft, "models"> & {
   enabled?: boolean;
   headers?: HttpHeader[];
 };
-export type ExtendedChatSettings = Omit<ChatSettings, "providers"> & {
+export type ExtendedChatLimits = ChatLimits & {
+  idleTimeoutMin?: number; idleTimeoutMax?: number; idleTimeoutDefault?: number;
+  repeatLimitMin?: number; repeatLimitMax?: number; repeatLimitDefault?: number;
+};
+export type ExtendedChatSettings = Omit<ChatSettings, "providers" | "limits"> & {
   providers: ExtendedModelProvider[];
+  limits: ExtendedChatLimits;
   defaultMode?: ChatMode;
   subAgentModel?: ModelRef;
   customInstructions?: string;
   stallTimeoutSecs?: number;
+  idleTimeoutSecs?: number;
+  repeatLimit?: number;
   proxyUrl?: string;
 };
 export type ExtendedChatSettingsPatch = ChatSettingsPatch & {
@@ -53,8 +61,14 @@ export type ExtendedChatSettingsPatch = ChatSettingsPatch & {
   clearSubAgentModel?: boolean;
   customInstructions?: string;
   stallTimeoutSecs?: number;
+  idleTimeoutSecs?: number;
+  repeatLimit?: number;
   proxyUrl?: string;
 };
+
+export type ChatCapabilityTool = { name: string; access: string; description: string };
+export type ChatCapabilitySkill = { name: string; title: string };
+export type ChatCapabilities = { tools: ChatCapabilityTool[]; skills: ChatCapabilitySkill[] };
 
 /** 侧栏、任务中心和命令面板共用的会话概况。 */
 export type ConversationOverview = {
@@ -149,6 +163,11 @@ export async function fetchProviderModels(providerId: string, signal?: AbortSign
 /** 测一次已保存的模型服务，结果也记进设置。 */
 export function testProvider(providerId: string) {
   return send<ConnectionTest>("POST", `/chat/providers/${id(providerId)}/test`);
+}
+
+/** 内置工具和技能清单。 */
+export function getChatCapabilities(signal?: AbortSignal) {
+  return request<ChatCapabilities>("/chat/capabilities", { signal });
 }
 
 // 对话

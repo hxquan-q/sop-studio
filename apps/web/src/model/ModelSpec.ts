@@ -23,6 +23,10 @@ reasoning?: boolean,
  */
 temperature?: number, 
 /**
+ * 采样核概率，0 到 1。
+ */
+topP?: number, 
+/**
  * 推理模型的思考强度。
  */
 reasoningEffort?: ReasoningEffort, };

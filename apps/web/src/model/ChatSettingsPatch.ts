@@ -5,4 +5,4 @@ import type { ModelRef } from "./ModelRef";
 /**
  * 改对话设置：新对话的默认模型、子 Agent 同时运行上限。没给的项不变。
  */
-export type ChatSettingsPatch = { defaultModel?: ModelRef, subAgents?: number, subAgentModel?: ModelRef, clearSubAgentModel?: boolean, defaultMode?: ChatMode, customInstructions?: string, stallTimeoutSecs?: number, proxyUrl?: string, };
+export type ChatSettingsPatch = { defaultModel?: ModelRef, subAgents?: number, subAgentModel?: ModelRef, clearSubAgentModel?: boolean, defaultMode?: ChatMode, customInstructions?: string, stallTimeoutSecs?: number, idleTimeoutSecs?: number, repeatLimit?: number, proxyUrl?: string, };

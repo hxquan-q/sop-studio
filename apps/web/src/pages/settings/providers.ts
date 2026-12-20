@@ -46,6 +46,33 @@ export const providerPresets: ProviderPreset[] = [
     ],
   },
   {
+    label: "Google Gemini",
+    name: "Google Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    models: [
+      { id: "gemini-2.5-pro", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true, reasoning: true, reasoningEffort: "medium" },
+      { id: "gemini-2.5-flash", contextWindow: 1_048_576, maxOutputTokens: 65_536, vision: true, reasoning: true },
+    ],
+  },
+  {
+    label: "Kimi",
+    name: "月之暗面",
+    baseUrl: "https://api.moonshot.cn/v1",
+    models: [
+      { id: "kimi-k2", contextWindow: 131_072, maxOutputTokens: 16_384, vision: false },
+      { id: "kimi-k2-thinking", contextWindow: 131_072, maxOutputTokens: 32_768, vision: false, reasoning: true, reasoningEffort: "medium" },
+    ],
+  },
+  {
+    label: "智谱 GLM",
+    name: "智谱 GLM",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    models: [
+      { id: "glm-4.6", contextWindow: 200_000, maxOutputTokens: 128_000, vision: true, reasoning: true, reasoningEffort: "medium" },
+      { id: "glm-4.5-flash", contextWindow: 128_000, maxOutputTokens: 16_384, vision: true, reasoning: true },
+    ],
+  },
+  {
     label: "OpenRouter",
     name: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
@@ -62,6 +89,12 @@ export const providerPresets: ProviderPreset[] = [
       { id: "qwen3:8b", contextWindow: 131_072, maxOutputTokens: 32_768, vision: false, reasoning: true },
       { id: "llama3.2:3b", contextWindow: 131_072, maxOutputTokens: 8_192, vision: false, reasoning: false },
     ],
+  },
+  {
+    label: "LM Studio（本地）",
+    name: "LM Studio",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    models: [{ id: "qwen3:8b", contextWindow: 131_072, maxOutputTokens: 32_768, vision: false, reasoning: true }],
   },
   { label: "OpenAI 兼容自建", name: "自建服务", baseUrl: "", models: [] },
 ];

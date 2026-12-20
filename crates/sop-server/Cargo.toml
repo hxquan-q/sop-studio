@@ -23,13 +23,13 @@ tokio = { workspace = true, features = ["fs", "io-util", "sync", "time", "rt", "
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+time.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
 png.workspace = true
 reqwest.workspace = true
 sop-agent = { workspace = true, features = ["fake"] }
-time.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 zip.workspace = true

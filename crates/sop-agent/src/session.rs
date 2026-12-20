@@ -676,6 +676,7 @@ mod tests {
                 vision: false,
                 reasoning: false,
                 temperature: None,
+                top_p: None,
                 reasoning_effort: None,
             },
             guide: "# 工作说明".into(),

@@ -10,6 +10,7 @@ import { fixtureUrl, useFixtures } from "./data/fixtures";
 import { errorText, generate, getLibrary, listProjects, loadProject, openFolder, projectFileUrl, revisionUrl, saveRecipe, updateProject, uploadRevision } from "./lib/api";
 import { rememberConversation } from "./chat/drafts";
 import { confirmRevisionDrafts, onWrites } from "./lib/chat";
+import { useThemePreference } from "./lib/preferences";
 import { isNewProductRoute, navigate, parseRoute, routeHref, selectedProjectId } from "./lib/route";
 import type { CompanyLibrary } from "./model/CompanyLibrary";
 import type { Project } from "./model/Project";
@@ -578,10 +579,11 @@ function Live() {
 }
 
 export function App() {
+  const { theme } = useThemePreference();
   return (
     <TooltipProvider delayDuration={300}>
       {new URLSearchParams(window.location.search).get("demo") === "1" ? <Demo /> : <Live />}
-      <Toaster theme="light" position="bottom-right" />
+      <Toaster theme={theme} position="bottom-right" />
     </TooltipProvider>
   );
 }

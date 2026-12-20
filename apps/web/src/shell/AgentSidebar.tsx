@@ -1,15 +1,17 @@
 import {
-  Check, FolderKanban, History as HistoryIcon, MessageSquare, Pencil, Plus, SquarePen, Trash2, X,
+  Check, FolderKanban, History as HistoryIcon, Inbox, MessageSquare, Pencil, Pin, PinOff, Plus, SquarePen, Trash2, X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkbenchStatus } from "@/components/workbench";
 import { cn } from "@/lib/utils";
 import { errorText } from "../lib/api";
 import { listConversationOverview, onConversationsChanged, type ConversationOverview } from "../lib/chat";
+import { usePinnedConversations } from "../lib/preferences";
 import type { Conversation } from "../model/Conversation";
 import type { Project } from "../model/Project";
 import { BrandMark } from "./BrandMark";
@@ -79,22 +81,34 @@ export function AgentSidebar({
 }) {
   const [view, setView] = useState<"sessions" | "history">("sessions");
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "running">("all");
+  const [filter, setFilter] = useState<"all" | "running" | "pinned">("all");
   const [renaming, setRenaming] = useState<{ id: string; title: string }>();
   const [titles, setTitles] = useState<Record<string, string>>({});
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
   const [actionError, setActionError] = useState("");
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const { pinned, isPinned, togglePin } = usePinnedConversations();
   const renamingRef = useRef(renaming);
   renamingRef.current = renaming;
   const committing = useRef(false);
 
   const titleOf = useCallback((conversation: Conversation) => titles[conversation.id] ?? conversation.title, [titles]);
+  const projectNameOf = useCallback((projectId?: string) => {
+    if (!projectId) return "未归项目";
+    return projects.find((project) => project.id === projectId)?.name ?? projectId;
+  }, [projects]);
   const activeCount = overviews.filter((item) => !removed.has(item.conversation.id) && isActive(item)).length;
+  const attentionItems = overviews.filter((item) => {
+    if (removed.has(item.conversation.id)) return false;
+    return item.pendingQuestions > 0 || item.tasksBlocked > 0 || item.tasksAwaitingAnswer > 0
+      || item.lastOutcome?.kind === "failed";
+  });
   const term = query.trim().toLowerCase();
   const visible = overviews.filter((item) => {
     const id = item.conversation.id;
     if (removed.has(id)) return false;
     if (filter === "running" && !isActive(item)) return false;
+    if (filter === "pinned" && !isPinned(id)) return false;
     return !term || titleOf(item.conversation).toLowerCase().includes(term);
   });
 
@@ -112,10 +126,15 @@ export function AgentSidebar({
     return [...map.values()]
       .map((group) => ({
         ...group,
-        items: [...group.items].sort((a, b) => Date.parse(b.conversation.updatedAt || "") - Date.parse(a.conversation.updatedAt || "")),
+        items: [...group.items].sort((a, b) => {
+          const pinnedA = pinned.includes(a.conversation.id) ? 1 : 0;
+          const pinnedB = pinned.includes(b.conversation.id) ? 1 : 0;
+          if (pinnedA !== pinnedB) return pinnedB - pinnedA;
+          return Date.parse(b.conversation.updatedAt || "") - Date.parse(a.conversation.updatedAt || "");
+        }),
       }))
       .sort((a, b) => Number(!a.id) - Number(!b.id));
-  }, [projects, visible]);
+  }, [projects, visible, pinned]);
 
   const names = useMemo(() => new Map(projects.map((project) => [project.id, project.name])), [projects]);
   const historyGroups = useMemo(() => groupByProject(visible.map((item) => item.conversation), names), [visible, names]);
@@ -174,13 +193,69 @@ export function AgentSidebar({
     }
   }
 
-  const rowClass = "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=true]:bg-sidebar-accent aria-[current=true]:font-medium aria-[current=true]:text-sidebar-foreground";
+  const rowClass = "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=true]:bg-sidebar-accent aria-[current=true]:font-medium aria-[current=true]:text-sidebar-foreground aria-[current=true]:shadow-[inset_2px_0_0_var(--primary)]";
 
   return (
     <aside aria-label="会话侧栏" className="flex h-full w-60 shrink-0 select-none flex-col border-r border-sidebar-border bg-sidebar">
       <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-sidebar-border px-2.5">
         <BrandMark className="size-5 shrink-0 rounded-md [&_svg]:size-3" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em]">会话</span>
+        <Popover open={inboxOpen} onOpenChange={setInboxOpen}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <PopoverTrigger asChild>
+                <Button type="button" size="icon-sm" variant="ghost" aria-label="待处理" className="relative">
+                  <Inbox />
+                  {attentionItems.length > 0 && (
+                    <span aria-hidden="true"
+                      className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-warning px-0.5 text-[9px] font-medium text-background tabular-nums">
+                      {attentionItems.length}
+                    </span>
+                  )}
+                </Button>
+              </PopoverTrigger>
+            </TooltipTrigger>
+            <TooltipContent>待处理</TooltipContent>
+          </Tooltip>
+          <PopoverContent align="start" collisionPadding={8} className="w-72 gap-1 p-1.5">
+            <PopoverTitle className="px-1.5 py-1 text-xs font-medium text-muted-foreground">待处理</PopoverTitle>
+            {attentionItems.length > 0 ? (
+              <ul className="flex max-h-80 flex-col gap-px overflow-y-auto">
+                {attentionItems.map((item) => {
+                  const conversation = item.conversation;
+                  const running = item.running || item.runningSubAgents > 0;
+                  return (
+                    <li key={conversation.id}>
+                      <button type="button"
+                        onClick={() => {
+                          setInboxOpen(false);
+                          onOpenConversation(item);
+                        }}
+                        className="flex w-full min-w-0 flex-col gap-1 rounded-md px-2 py-1.5 text-left outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40">
+                        <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <FolderKanban aria-hidden="true" className="size-3 shrink-0" />
+                          <span className="min-w-0 truncate">{projectNameOf(conversation.projectId)}</span>
+                        </span>
+                        <span className="min-w-0 truncate text-[13px]">{titleOf(conversation)}</span>
+                        <span className="flex flex-wrap items-center gap-1">
+                          {running && <WorkbenchStatus tone="info">执行中</WorkbenchStatus>}
+                          {item.pendingQuestions > 0 && <WorkbenchStatus tone="warning">{`待回答 ${item.pendingQuestions}`}</WorkbenchStatus>}
+                          {item.tasksBlocked > 0 && <WorkbenchStatus tone="warning">{`受阻 ${item.tasksBlocked}`}</WorkbenchStatus>}
+                          {item.tasksAwaitingAnswer > 0 && item.pendingQuestions === 0 && (
+                            <WorkbenchStatus tone="warning">{`待答复 ${item.tasksAwaitingAnswer}`}</WorkbenchStatus>
+                          )}
+                          {item.lastOutcome?.kind === "failed" && <WorkbenchStatus tone="danger">执行失败</WorkbenchStatus>}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="px-2 py-2 text-xs text-muted-foreground">暂无待处理</p>
+            )}
+          </PopoverContent>
+        </Popover>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button type="button" size="icon-sm" variant="ghost" aria-label="新对话" onClick={() => onNewConversation()}>
@@ -211,6 +286,9 @@ export function AgentSidebar({
           <Button type="button" size="xs" variant="ghost" aria-pressed={filter === "running"}
             className="rounded-full px-2 text-[11px] aria-pressed:bg-sidebar-accent aria-pressed:text-sidebar-foreground"
             onClick={() => setFilter("running")}>运行中</Button>
+          <Button type="button" size="xs" variant="ghost" aria-pressed={filter === "pinned"}
+            className="rounded-full px-2 text-[11px] aria-pressed:bg-sidebar-accent aria-pressed:text-sidebar-foreground"
+            onClick={() => setFilter("pinned")}>已置顶</Button>
         </div>
       </div>
       {error && <p className="px-3 py-2 text-xs text-muted-foreground">{error}</p>}
@@ -227,7 +305,7 @@ export function AgentSidebar({
                     return (
                       <li key={conversation.id}>
                         <button type="button" aria-current={current ? "true" : undefined} onClick={() => open(conversation)}
-                          className={rowClass}>
+                          data-slot="sidebar-session-row" className={rowClass}>
                           <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                           <span className="min-w-0 flex-1 truncate">{titleOf(conversation)}</span>
                           <span className="shrink-0 text-[11px] text-muted-foreground">{relativeTime(conversation.updatedAt)}</span>
@@ -244,9 +322,11 @@ export function AgentSidebar({
           <nav aria-label="项目和会话" className="flex flex-col gap-3">
             {groups.map((group) => (
               <section key={group.id || "unassigned"} className="min-w-0" aria-label={group.name}>
-                <div className={cn("flex min-w-0 items-center gap-1 px-2 py-1", group.id === activeProjectId && "text-sidebar-foreground")}>
-                  <FolderKanban aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate text-[11px] font-medium tracking-wide text-muted-foreground">{group.name}</span>
+                <div className={cn("flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1", group.id === activeProjectId ? "bg-sidebar-accent/70 text-sidebar-foreground" : "text-muted-foreground")}>
+                  <span aria-hidden="true" className="flex size-5 shrink-0 items-center justify-center rounded-md border border-sidebar-border bg-sidebar">
+                    <FolderKanban className="size-3 text-muted-foreground" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[11px] font-semibold tracking-wide">{group.name}</span>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button type="button" size="icon-xs" variant="ghost" aria-label={`在 ${group.name} 新建会话`}
@@ -285,12 +365,14 @@ export function AgentSidebar({
                           ) : (
                             <>
                               <button type="button" aria-current={current ? "true" : undefined}
-                                onClick={() => onOpenConversation(item)} className={cn(rowClass, "flex-col items-stretch gap-1 py-1.5 pr-12")}>
+                                data-slot="sidebar-session-row"
+                                onClick={() => onOpenConversation(item)} className={cn(rowClass, "flex-col items-stretch gap-1 py-1.5 pr-[4.5rem]")}>
                                 <span className="flex min-w-0 items-center gap-2">
                                   <span className={cn("flex size-2 shrink-0 items-center justify-center rounded-full",
                                     running ? "bg-info" : item.lastOutcome?.kind === "failed" ? "bg-destructive/60" : "bg-transparent")}
                                     aria-hidden="true" />
                                   <span className="min-w-0 flex-1 truncate">{title}</span>
+                                  {isPinned(conversation.id) && <Pin aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />}
                                   {item.tasksTotal > 0 && !running && (
                                     <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{`${item.tasksDone}/${item.tasksTotal}`}</span>
                                   )}
@@ -306,7 +388,12 @@ export function AgentSidebar({
                                   </span>
                                 )}
                               </button>
-                              <div className="pointer-events-none absolute top-1 right-1 flex shrink-0 items-center rounded-md bg-sidebar/90 opacity-0 transition-opacity group-hover/session:pointer-events-auto group-hover/session:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+                              <div className="pointer-events-none absolute top-1 right-1 flex shrink-0 items-center rounded-md bg-sidebar/90 ring-1 ring-sidebar-border/80 backdrop-blur-sm opacity-0 transition-opacity group-hover/session:pointer-events-auto group-hover/session:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+                                <Button type="button" size="icon-xs" variant="ghost"
+                                  aria-label={isPinned(conversation.id) ? `取消置顶 ${title}` : `置顶对话 ${title}`}
+                                  onClick={() => togglePin(conversation.id)}>
+                                  {isPinned(conversation.id) ? <PinOff /> : <Pin />}
+                                </Button>
                                 <Button type="button" size="icon-xs" variant="ghost" aria-label={`重命名对话 ${title}`}
                                   onClick={() => setRenaming({ id: conversation.id, title })}><Pencil /></Button>
                                 <Button type="button" size="icon-xs" variant="ghost" aria-label={`删除对话 ${title}`}

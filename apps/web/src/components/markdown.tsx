@@ -64,7 +64,7 @@ export function Markdown({ children, streaming = false, className }: {
   const visible = useRevealedText(children, streaming);
   return (
     <Streamdown
-      className={cn("select-text text-sm leading-relaxed text-foreground [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", headings, className)}
+      className={cn("select-text text-[length:var(--chat-font-size,14px)] leading-relaxed text-foreground [&>*:first-child]:mt-0 [&>*:last-child]:mb-0", headings, className)}
       mode={streaming ? "streaming" : "static"}
       isAnimating={streaming}
       caret={streaming ? "block" : undefined}

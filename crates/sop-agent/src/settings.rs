@@ -120,6 +120,10 @@ struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stall_timeout_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_url: Option<String>,
     #[serde(default = "default_sub_agents")]
     sub_agents: u32,
@@ -140,6 +144,8 @@ pub struct SettingsUpdate {
     /// 去掉首尾空白后为空时清空。
     pub custom_instructions: Option<String>,
     pub stall_timeout_secs: Option<u32>,
+    pub idle_timeout_secs: Option<u32>,
+    pub repeat_limit: Option<u32>,
     /// 去掉首尾空白后为空时清空。
     pub proxy_url: Option<String>,
 }
@@ -165,6 +171,8 @@ impl Settings {
                 default_mode: None,
                 custom_instructions: None,
                 stall_timeout_secs: None,
+                idle_timeout_secs: None,
+                repeat_limit: None,
                 proxy_url: None,
                 sub_agents: default_sub_agents(),
             }
@@ -185,6 +193,8 @@ impl Settings {
             default_mode: self.file.default_mode,
             custom_instructions: self.file.custom_instructions.clone(),
             stall_timeout_secs: self.file.stall_timeout_secs,
+            idle_timeout_secs: self.file.idle_timeout_secs,
+            repeat_limit: self.file.repeat_limit,
             proxy_url: self.file.proxy_url.clone(),
             sub_agents: self.file.sub_agents,
             limits: CHAT_LIMITS,
@@ -209,6 +219,14 @@ impl Settings {
 
     pub fn stall_timeout_secs(&self) -> Option<u32> {
         self.file.stall_timeout_secs
+    }
+
+    pub fn idle_timeout_secs(&self) -> Option<u32> {
+        self.file.idle_timeout_secs
+    }
+
+    pub fn repeat_limit(&self) -> Option<u32> {
+        self.file.repeat_limit
     }
 
     pub fn proxy_url(&self) -> Option<&str> {
@@ -414,6 +432,22 @@ impl Settings {
                 CHAT_LIMITS.stall_timeout_min, CHAT_LIMITS.stall_timeout_max
             )));
         }
+        if let Some(secs) = update.idle_timeout_secs
+            && !(CHAT_LIMITS.idle_timeout_min..=CHAT_LIMITS.idle_timeout_max).contains(&secs)
+        {
+            return Err(AgentError::Config(format!(
+                "主 Agent 空闲回收时限在 {} 到 {} 秒之间",
+                CHAT_LIMITS.idle_timeout_min, CHAT_LIMITS.idle_timeout_max
+            )));
+        }
+        if let Some(limit) = update.repeat_limit
+            && !(CHAT_LIMITS.repeat_limit_min..=CHAT_LIMITS.repeat_limit_max).contains(&limit)
+        {
+            return Err(AgentError::Config(format!(
+                "连续重复调用上限在 {} 到 {} 次之间",
+                CHAT_LIMITS.repeat_limit_min, CHAT_LIMITS.repeat_limit_max
+            )));
+        }
         let instructions = match update.custom_instructions {
             Some(text) => {
                 let text = text.trim();
@@ -463,6 +497,12 @@ impl Settings {
         }
         if let Some(secs) = update.stall_timeout_secs {
             self.file.stall_timeout_secs = Some(secs);
+        }
+        if let Some(secs) = update.idle_timeout_secs {
+            self.file.idle_timeout_secs = Some(secs);
+        }
+        if let Some(limit) = update.repeat_limit {
+            self.file.repeat_limit = Some(limit);
         }
         if let Some(proxy) = proxy {
             self.file.proxy_url = proxy;
@@ -544,6 +584,14 @@ fn check_models(models: &[ModelSpec]) -> Result<(), AgentError> {
                 m.id
             )));
         }
+        if let Some(top_p) = m.top_p
+            && (!top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+        {
+            return Err(AgentError::Config(format!(
+                "模型 {} 的 topP 要在 0 到 1 之间",
+                m.id
+            )));
+        }
     }
     Ok(())
 }
@@ -581,6 +629,7 @@ mod tests {
             vision: false,
             reasoning: false,
             temperature: None,
+            top_p: None,
             reasoning_effort: None,
         }
     }
@@ -688,6 +737,11 @@ mod tests {
             ..spec("m")
         }];
         assert!(settings.save_provider(bad.clone()).is_err());
+        bad.models = vec![ModelSpec {
+            top_p: Some(1.5),
+            ..spec("m")
+        }];
+        assert!(settings.save_provider(bad.clone()).is_err());
         bad.models = vec![spec("m")];
         bad.headers = Some(vec![HttpHeader {
             name: String::new(),
@@ -778,11 +832,29 @@ mod tests {
                 })
                 .is_err()
         );
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    idle_timeout_secs: Some(30),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
+        assert!(
+            settings
+                .update(SettingsUpdate {
+                    repeat_limit: Some(30),
+                    ..SettingsUpdate::default()
+                })
+                .is_err()
+        );
         settings.update(SettingsUpdate {
             sub_agent_model: Some(Some(model("m2"))),
             default_mode: Some(ChatMode::Plan),
             custom_instructions: Some("  先核对用量  ".into()),
             stall_timeout_secs: Some(120),
+            idle_timeout_secs: Some(900),
+            repeat_limit: Some(6),
             proxy_url: Some("  http://127.0.0.1:7890  ".into()),
             ..SettingsUpdate::default()
         })?;
@@ -791,6 +863,10 @@ mod tests {
         assert_eq!(view.default_mode, Some(ChatMode::Plan));
         assert_eq!(view.custom_instructions.as_deref(), Some("先核对用量"));
         assert_eq!(view.stall_timeout_secs, Some(120));
+        assert_eq!(view.idle_timeout_secs, Some(900));
+        assert_eq!(view.repeat_limit, Some(6));
+        assert_eq!(Settings::load(dir.path())?.idle_timeout_secs(), Some(900));
+        assert_eq!(Settings::load(dir.path())?.repeat_limit(), Some(6));
         assert_eq!(view.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(Settings::load(dir.path())?.default_mode(), ChatMode::Plan);
 

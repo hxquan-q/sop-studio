@@ -24,8 +24,9 @@ use sop_agent::{
     StoredProvider, UpdateSink,
 };
 use sop_model::{
-    Actor, ChatMode, EventBody, LedgerTask, ModelRef, ModelSpec, Project, Reference, RepeatedCall,
-    SubAgentInfo, SubAgentScope, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
+    Actor, CHAT_LIMITS, ChatMode, EventBody, LedgerTask, ModelRef, ModelSpec, Project, Reference,
+    RepeatedCall, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, Turn, TurnOutcome,
+    UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
@@ -41,8 +42,6 @@ use crate::routes::{ApiResult, AppState, with_store};
 pub(crate) const DEFAULT_TITLE: &str = "新对话";
 /// 主 Agent 的编号，也是它 MCP 地址的末段。
 const MAIN: &str = "main";
-/// 连续这么多次同样的调用算空转。
-const REPEAT_LIMIT: u32 = 4;
 /// 查询进度的工具，反复调用不算空转。
 const POLL_TOOLS: &[&str] = &["render_status"];
 /// 停止后等主 Agent 停下的时限，过了就结束它的进程。
@@ -156,6 +155,11 @@ impl Chat {
             settings: Mutex::new(settings),
             drivers: Mutex::default(),
         })
+    }
+
+    /// 对话档案根目录，设置和各 Agent 档案都放在这里。
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.config.root
     }
 
     /// 对话 `cid` 的附件目录：每份附件一个子目录，以附件编号命名，里面是原文件名的文件。
@@ -586,6 +590,24 @@ impl Driver {
             })
     }
 
+    /// 当前设置的主 Agent 空闲回收时限；没设置时用运行参数里的值。
+    fn idle_timeout(&self) -> Duration {
+        self.chat
+            .settings()
+            .idle_timeout_secs()
+            .map_or(self.chat.config.idle, |secs| {
+                Duration::from_secs(u64::from(secs))
+            })
+    }
+
+    /// 连续相同工具调用的空转上限。
+    fn repeat_limit(&self) -> u32 {
+        self.chat
+            .settings()
+            .repeat_limit()
+            .unwrap_or(CHAT_LIMITS.repeat_limit_default)
+    }
+
     /// 最近要处理的期限：主 Agent 空闲回收、停止宽限、空转判定。
     fn deadline(&self) -> Option<Instant> {
         let stall = self.stall_timeout();
@@ -594,7 +616,7 @@ impl Driver {
                 .main
                 .as_ref()
                 .and(self.idle_since)
-                .map(|t| t + self.chat.config.idle);
+                .map(|t| t + self.idle_timeout());
         };
         let main = match turn.stopping {
             Some(at) => Some(at),
@@ -611,11 +633,9 @@ impl Driver {
     async fn tick(&mut self) {
         let now = Instant::now();
         let stall = self.stall_timeout();
+        let idle = self.idle_timeout();
         let Some(turn) = &mut self.turn else {
-            if self
-                .idle_since
-                .is_some_and(|t| t + self.chat.config.idle <= now)
-            {
+            if self.idle_since.is_some_and(|t| t + idle <= now) {
                 self.idle_since = None;
                 self.close_main().await;
             }
@@ -1229,6 +1249,7 @@ impl Driver {
             }
             other => other,
         };
+        let repeat_limit = self.repeat_limit();
         let Some(turn) = &mut self.turn else { return };
         if turn.stopping.is_some() {
             return;
@@ -1249,7 +1270,7 @@ impl Driver {
                     return;
                 }
                 let count = turn.repeat.note(format!("{tool} {input}"));
-                if count >= REPEAT_LIMIT
+                if count >= repeat_limit
                     && turn.prompting.is_some()
                     && !turn.cancelling
                     && !turn.stalled
@@ -1420,6 +1441,7 @@ impl Driver {
     }
 
     async fn sub_update(&mut self, agent_id: &str, update: AgentUpdate) {
+        let repeat_limit = self.repeat_limit();
         let Some(turn) = &mut self.turn else { return };
         let turn_id = turn.id.clone();
         let Some(sub) = turn.subs.get_mut(agent_id) else {
@@ -1441,7 +1463,7 @@ impl Driver {
                     return;
                 }
                 let count = sub.repeat.note(format!("{tool} {input}"));
-                if count >= REPEAT_LIMIT {
+                if count >= repeat_limit {
                     let message =
                         format!("连续 {count} 次「{}」，没有进展，已停下", mcp::title(&tool));
                     self.fail_sub(agent_id, message).await;
@@ -1761,6 +1783,7 @@ pub(crate) fn fingerprint(
     spec.max_output_tokens.hash(&mut hasher);
     spec.vision.hash(&mut hasher);
     spec.temperature.map(f64::to_bits).hash(&mut hasher);
+    spec.top_p.map(f64::to_bits).hash(&mut hasher);
     spec.reasoning_effort.hash(&mut hasher);
     tools.hash(&mut hasher);
     custom_instructions.hash(&mut hasher);

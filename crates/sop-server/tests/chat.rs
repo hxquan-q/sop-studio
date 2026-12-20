@@ -2096,6 +2096,18 @@ async fn without_the_runtime_only_chat_says_unavailable() -> TestResult {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = call(&app, Method::GET, "/api/projects", None).await?;
     assert_eq!(status, StatusCode::OK, "其余功能照常");
+    let (status, caps) = call(&app, Method::GET, "/api/chat/capabilities", None).await?;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    assert!(
+        caps["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    let (status, storage) = call(&app, Method::GET, "/api/system/storage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{storage}");
+    let (status, report) = call(&app, Method::GET, "/api/system/diagnostics", None).await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["chatEnabled"], false);
     Ok(())
 }
 
@@ -2469,5 +2481,238 @@ async fn provider_models_are_fetched_from_the_service() -> TestResult {
         .http(Method::GET, "/api/chat/providers/missing/models", None)
         .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_loop_settings_apply_and_validate() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let patch = json!({"idleTimeoutSecs": 900, "repeatLimit": 6});
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["idleTimeoutSecs"], 900);
+    assert_eq!(updated["repeatLimit"], 6);
+    let limits = &updated["limits"];
+    assert_eq!(
+        (
+            &limits["idleTimeoutMin"],
+            &limits["idleTimeoutMax"],
+            &limits["idleTimeoutDefault"]
+        ),
+        (&json!(60), &json!(3600), &json!(600))
+    );
+    assert_eq!(
+        (
+            &limits["repeatLimitMin"],
+            &limits["repeatLimitMax"],
+            &limits["repeatLimitDefault"]
+        ),
+        (&json!(2), &json!(20), &json!(4))
+    );
+    for bad in [json!({"idleTimeoutSecs": 30}), json!({"repeatLimit": 30})] {
+        let (status, _) = h
+            .http(Method::PATCH, "/api/chat/settings", Some(bad.clone()))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let draft = json!({"id": "local", "name": "本机", "baseUrl": "http://127.0.0.1:1", "models": [
+        {"id": "m", "contextWindow": 128000, "maxOutputTokens": 8192, "vision": false, "topP": 0.9},
+        {"id": "m2", "contextWindow": 64000, "maxOutputTokens": 4096, "vision": false}]});
+    let (status, saved) = h
+        .http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"][0]["models"][0]["topP"].as_f64(),
+        Some(0.9)
+    );
+    let bad = json!({"id": "local", "name": "本机", "baseUrl": "http://127.0.0.1:1", "models": [
+        {"id": "m", "contextWindow": 128000, "maxOutputTokens": 8192, "vision": false, "topP": 1.5}]});
+    let (status, _) = h
+        .http(Method::POST, "/api/chat/providers", Some(bad))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let turn = h.send("你好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let config = fs::read_to_string(
+        h.dir
+            .path()
+            .join("chat/conversations")
+            .join(&h.cid)
+            .join("agents/main/config/config.json"),
+    )?;
+    assert!(config.contains("\"topP\": 0.9"), "{config}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn capabilities_list_tools_and_skills() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = Store::open(dir.path().join("data"))?;
+    let app = AppState::new(store, None, None)?.router();
+    let (status, body) = call(&app, Method::GET, "/api/chat/capabilities", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tools = body["tools"].as_array().ok_or("没有工具清单")?;
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("工具没有名字")?;
+        assert!(!name.is_empty());
+        let access = tool["access"].as_str().ok_or("工具没有权限范围")?;
+        assert!(["main", "drafter", "all"].contains(&access), "{access}");
+        let description = tool["description"].as_str().ok_or("工具没有说明")?;
+        assert!(
+            !description.is_empty() && !description.contains('\n'),
+            "{description}"
+        );
+    }
+    let skills = body["skills"].as_array().ok_or("没有技能清单")?;
+    assert_eq!(skills.len(), 4);
+    let names: Vec<&str> = skills
+        .iter()
+        .filter_map(|skill| skill["name"].as_str())
+        .collect();
+    for name in [
+        "bom-allocation",
+        "sop-writing",
+        "cad-illustration",
+        "review-rework",
+    ] {
+        assert!(names.contains(&name), "缺少技能 {name}：{names:?}");
+    }
+    for skill in skills {
+        let title = skill["title"].as_str().ok_or("技能没有标题")?;
+        assert!(!title.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_overview_reports_and_cleans_only_cache() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let data = h.dir.path().join("data");
+    let cache = data.join("cache/solidcraft/render");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("part.png"), b"0123456789")?;
+    let project_file = data.join("projects/demo/notes.txt");
+    fs::create_dir_all(project_file.parent().ok_or("项目文件没有父目录")?)?;
+    fs::write(&project_file, b"keep")?;
+    let db = data.join("studio.sqlite");
+    assert!(db.is_file());
+
+    let (status, overview) = h.http(Method::GET, "/api/system/storage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["storeDir"], data.to_string_lossy().as_ref());
+    let segments = overview["segments"].as_array().ok_or("没有存储分区")?;
+    let cache_segment = segments
+        .iter()
+        .find(|segment| segment["id"] == "solidcraft_cache")
+        .ok_or("没有出图缓存分区")?;
+    assert_eq!(cache_segment["cleanable"], true);
+    assert_eq!(cache_segment["bytes"], 10);
+    let project_segment = segments
+        .iter()
+        .find(|segment| segment["id"] == "projects")
+        .ok_or("没有项目分区")?;
+    assert_eq!(project_segment["cleanable"], false);
+    assert!(
+        overview["cleanableBytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= 10)
+    );
+    assert!(
+        overview["totalBytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= 10)
+    );
+
+    let (status, bad) = h
+        .http(
+            Method::POST,
+            "/api/system/storage/clean",
+            Some(json!({"targets": ["projects"]})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, report) = h
+        .http(
+            Method::POST,
+            "/api/system/storage/clean",
+            Some(json!({"targets": ["solidcraft_cache"]})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["freedBytes"], 10);
+    assert_eq!(report["removedFiles"], 1);
+    assert!(!cache.join("part.png").exists());
+    assert!(!data.join("cache/solidcraft").exists());
+    assert!(project_file.is_file());
+    assert_eq!(fs::read(&project_file)?, b"keep".to_vec());
+    assert!(db.is_file());
+    let after = report["overview"]["segments"]
+        .as_array()
+        .and_then(|segments| {
+            segments
+                .iter()
+                .find(|segment| segment["id"] == "solidcraft_cache")
+        })
+        .ok_or("没有刷新后的出图缓存分区")?;
+    assert_eq!(after["bytes"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_omit_secrets_and_report_counts() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let secret = "proxy-pass-9f3a";
+    let proxy = format!("http://proxyuser:{secret}@127.0.0.1:7890");
+    let patch = json!({
+        "proxyUrl": proxy,
+        "subAgents": 2,
+        "stallTimeoutSecs": 120,
+        "idleTimeoutSecs": 900,
+        "repeatLimit": 6
+    });
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, report) = h.http(Method::GET, "/api/system/diagnostics", None).await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let text = report.to_string();
+    assert!(!text.contains(KEY), "诊断带出了模型密钥：{text}");
+    assert!(!text.contains(secret), "诊断带出了代理凭据：{text}");
+    assert!(!text.contains("proxyuser"), "诊断带出了代理用户名：{text}");
+    assert!(!text.contains("http://"), "诊断带出了代理地址：{text}");
+    assert_eq!(report["chatEnabled"], true);
+    assert_eq!(report["solidcraftEnabled"], false);
+    assert_eq!(report["providerCount"], 1);
+    assert_eq!(report["enabledProviderCount"], 1);
+    assert_eq!(report["modelCount"], 2);
+    assert_eq!(report["projectCount"], 1);
+    assert_eq!(report["conversationCount"], 1);
+    assert_eq!(report["proxyConfigured"], true);
+    assert_eq!(report["subAgents"], 2);
+    assert_eq!(report["stallTimeoutSecs"], 120);
+    assert_eq!(report["idleTimeoutSecs"], 900);
+    assert_eq!(report["repeatLimit"], 6);
+    assert!(
+        report["generatedAt"]
+            .as_str()
+            .is_some_and(|at| at.contains('T'))
+    );
+    assert!(!report["appVersion"].as_str().unwrap_or("").is_empty());
+    assert!(!report["os"].as_str().unwrap_or("").is_empty());
+    assert!(!report["arch"].as_str().unwrap_or("").is_empty());
+    assert!(
+        report["storage"]["segments"]
+            .as_array()
+            .is_some_and(|segments| !segments.is_empty())
+    );
     Ok(())
 }

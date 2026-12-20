@@ -325,3 +325,42 @@ export function replaceTemplate(id: string, replace: TemplateReplace) {
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
+
+export type StorageSegment = { id: string; label: string; bytes: number; cleanable: boolean };
+export type StorageOverview = { totalBytes: number; cleanableBytes: number; storeDir: string; segments: StorageSegment[] };
+export type StorageCleanResult = { freedBytes: number; removedFiles: number; overview: StorageOverview };
+export type DiagnosticsSummary = {
+  generatedAt: string;
+  appVersion: string;
+  os: string;
+  arch: string;
+  chatEnabled: boolean;
+  solidcraftEnabled: boolean;
+  providerCount: number;
+  enabledProviderCount: number;
+  modelCount: number;
+  projectCount: number;
+  conversationCount: number;
+  storage: StorageOverview;
+  proxyConfigured: boolean;
+  subAgents: number;
+  stallTimeoutSecs: number;
+  idleTimeoutSecs: number;
+  repeatLimit: number;
+};
+
+export function getSystemStorage(signal?: AbortSignal) {
+  return request<StorageOverview>("/system/storage", { signal });
+}
+
+export function cleanSystemStorage(targets: string[]) {
+  return request<StorageCleanResult>("/system/storage/clean", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ targets }),
+  });
+}
+
+export function getSystemDiagnostics(signal?: AbortSignal) {
+  return request<DiagnosticsSummary>("/system/diagnostics", { signal });
+}

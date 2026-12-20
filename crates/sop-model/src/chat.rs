@@ -23,6 +23,24 @@ pub struct ChatLimits {
     /// 空转判定时限的默认秒数。
     #[ts(as = "Option<u32>", optional)]
     pub stall_timeout_default: u32,
+    /// 主 Agent 空闲回收时限的最小秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub idle_timeout_min: u32,
+    /// 主 Agent 空闲回收时限的最大秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub idle_timeout_max: u32,
+    /// 主 Agent 空闲回收时限的默认秒数。
+    #[ts(as = "Option<u32>", optional)]
+    pub idle_timeout_default: u32,
+    /// 连续重复调用上限的最小值。
+    #[ts(as = "Option<u32>", optional)]
+    pub repeat_limit_min: u32,
+    /// 连续重复调用上限的最大值。
+    #[ts(as = "Option<u32>", optional)]
+    pub repeat_limit_max: u32,
+    /// 连续重复调用上限的默认值。
+    #[ts(as = "Option<u32>", optional)]
+    pub repeat_limit_default: u32,
 }
 
 pub const CHAT_LIMITS: ChatLimits = ChatLimits {
@@ -32,6 +50,12 @@ pub const CHAT_LIMITS: ChatLimits = ChatLimits {
     stall_timeout_min: 60,
     stall_timeout_max: 1800,
     stall_timeout_default: 300,
+    idle_timeout_min: 60,
+    idle_timeout_max: 3600,
+    idle_timeout_default: 600,
+    repeat_limit_min: 2,
+    repeat_limit_max: 20,
+    repeat_limit_default: 4,
 };
 
 /// 模型服务的接口协议。
@@ -766,6 +790,12 @@ pub struct ChatSettings {
     /// 空转判定的时限，单位秒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_timeout_secs: Option<u32>,
+    /// 主 Agent 空闲回收时限，单位秒。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    /// 连续相同工具调用空转的上限次数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_limit: Option<u32>,
     /// 模型服务连接用的代理地址。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
@@ -816,6 +846,9 @@ pub struct ModelSpec {
     /// 采样温度，0 到 2。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// 采样核概率，0 到 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     /// 推理模型的思考强度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
