@@ -6,7 +6,7 @@ import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorText } from "../../lib/api";
-import { viewPurposeLabels } from "../../lib/labels";
+import { panelPosition, viewPurposeLabels } from "../../lib/labels";
 import type { IngestRecord } from "../../model/IngestRecord";
 import type { Page } from "../../model/Page";
 import type { Side } from "../../model/Side";
@@ -56,6 +56,7 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
   const groups = focusGroups(page, ingest);
   const [purpose, setPurpose] = useState<ViewPurpose>(groups.length ? "localAssembly" : "overview");
   const [chosenSide, setSide] = useState<Side>("front");
+  const [chosenFigurePage, setFigurePage] = useState(1);
   const [selectedView, setSelectedView] = useState<typeof currentView>();
   const viewing = selectedView !== undefined;
   const side: Side = viewing ? "front" : chosenSide;
@@ -79,9 +80,13 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
       }
     }
   }
+  const positions = page.panels.flatMap(({ id }) => panelPosition(page.id, id) ?? []);
+  const figurePages = [...new Set([1, ...positions.map((position) => position.figurePage ?? 1)])].sort((a, b) => a - b);
+  const nextFigurePage = figurePages.at(-1)! + 1;
+  const figurePage = chosenFigurePage === nextFigurePage || figurePages.includes(chosenFigurePage) ? chosenFigurePage : 1;
   const slotOptions = side === "both" ? slots.slice(0, -1) : slots;
-  const occupied = (slot: number) => page.panels.some((panel) =>
-    panel.id === `Panel_${page.id}_${slot}` || panel.id.startsWith(`Panel_${page.id}_${slot}_`));
+  const occupied = (slot: number) => positions.some((position) =>
+    (position.figurePage ?? 1) === figurePage && position.slot === slot + 1);
   const freeSlot = slotOptions.findIndex((_, slot) => !occupied(slot) && (side !== "both" || !occupied(slot + 1)));
   const slotLabel = (slot: number) => {
     return `图位 ${slot + 1} · ${slots[slot]}${occupied(slot) ? "（替换）" : ""}`;
@@ -118,6 +123,7 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
     try {
       await start({
         purpose, side, slot: Number(field("slot")), intent: field("intent"), focus,
+        ...(figurePage > 1 ? { figurePage } : {}),
         viewDirection: selectedView?.(),
       });
       close();
@@ -154,14 +160,24 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
           onCheckedChange={(checked) => setSelectedView(() => checked === true ? currentView : undefined)} />
         <FieldLabel htmlFor={`${fieldId}-current-view`}>用当前视角</FieldLabel>
       </Field>}
-      <Field>
-        <FieldLabel htmlFor={`${fieldId}-slot`}>工作表图位</FieldLabel>
-        <select id={`${fieldId}-slot`} className={selectClass} key={side} name="slot" defaultValue={Math.max(0, freeSlot)}>
-          {slotOptions.map((slot, index) => <option key={slot} value={index}>
-            {slotLabel(index)}{side === "both" ? ` / ${slotLabel(index + 1)}` : ""}
-          </option>)}
-        </select>
-      </Field>
+      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3">
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-figure-page`}>图纸页</FieldLabel>
+          <select id={`${fieldId}-figure-page`} className={selectClass} value={figurePage}
+            onChange={(event) => setFigurePage(Number(event.target.value))}>
+            {figurePages.map((number) => <option key={number} value={number}>第 {number} 张</option>)}
+            <option value={nextFigurePage}>新增第 {nextFigurePage} 张</option>
+          </select>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${fieldId}-slot`}>工作表图位</FieldLabel>
+          <select id={`${fieldId}-slot`} className={selectClass} key={`${side}:${figurePage}`} name="slot" defaultValue={Math.max(0, freeSlot)}>
+            {slotOptions.map((slot, index) => <option key={slot} value={index}>
+              {slotLabel(index)}{side === "both" ? ` / ${slotLabel(index + 1)}` : ""}
+            </option>)}
+          </select>
+        </Field>
+      </div>
       <Field>
         <FieldLabel htmlFor={`${fieldId}-intent`}>图示说明</FieldLabel>
         <Input id={`${fieldId}-intent`} name="intent" required defaultValue={page.header.operationName} />

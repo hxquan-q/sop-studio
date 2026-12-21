@@ -663,22 +663,31 @@ impl Store {
         input_digest: Option<&str>,
     ) -> Result<Revision> {
         let mut project = self.project(id)?;
+        let library = self.library_or_empty()?;
         let returned = if matches!(origin, RevisionOrigin::ExcelReturn { .. }) {
             let pages = self.pages(id)?;
-            let workbook = sop_audit::ReturnWorkbook::open(&pages, bytes).map_err(|error| {
-                use sop_audit::AuditError;
-                use sop_ingest::CompoundExcelFormat;
-                if error.excel_return_code().is_some() {
-                    return error;
-                }
-                match sop_ingest::classify_compound_excel(bytes) {
-                    Some(CompoundExcelFormat::LegacyXls) => AuditError::ExcelReturnLegacyXls,
-                    Some(CompoundExcelFormat::PasswordProtected) => {
-                        AuditError::ExcelReturnPasswordProtected
+            let workbook =
+                sop_audit::ReturnWorkbook::open(&library, &pages, bytes).map_err(|error| {
+                    use sop_audit::AuditError;
+                    use sop_ingest::CompoundExcelFormat;
+                    if error.excel_return_code().is_some()
+                        || matches!(
+                            &error,
+                            AuditError::NoMaterialSlots { .. }
+                                | AuditError::NoStepSpace { .. }
+                                | AuditError::MissingLayout(_)
+                        )
+                    {
+                        return error;
                     }
-                    None => AuditError::ExcelReturnUnreadable,
-                }
-            })?;
+                    match sop_ingest::classify_compound_excel(bytes) {
+                        Some(CompoundExcelFormat::LegacyXls) => AuditError::ExcelReturnLegacyXls,
+                        Some(CompoundExcelFormat::PasswordProtected) => {
+                            AuditError::ExcelReturnPasswordProtected
+                        }
+                        None => AuditError::ExcelReturnUnreadable,
+                    }
+                })?;
             Some((pages, workbook))
         } else {
             None
@@ -698,7 +707,6 @@ impl Store {
                 return Ok(l.clone());
             }
         }
-        let library = self.library()?;
         let (pages, return_book) = match returned {
             Some((pages, book)) => (pages, Some(book)),
             None => (self.pages(id)?, None),
@@ -964,7 +972,10 @@ impl Store {
             Ok(false) => Ok(RevisionCurrency::Stale),
             // 可编辑但尚不能出表的草稿不影响已登记修订的读取；check 逐页报出写不进的地方。
             Err(StoreError::Write(
-                WriteError::CellTextLimit { .. } | WriteError::TableOverflow { .. },
+                WriteError::CellTextLimit { .. }
+                | WriteError::NoStepSpace { .. }
+                | WriteError::TableOverflow { .. }
+                | WriteError::InvalidText { .. },
             )) => Ok(RevisionCurrency::Stale),
             Err(err) => Err(err),
         }
@@ -1114,18 +1125,61 @@ impl Store {
 
     /// 画布从与导出相同的写入结果读取单元格与合并区，不登记修订。
     pub fn page_worksheet(&self, id: &str, page_id: &str) -> Result<sop_model::SheetPreview> {
+        self.page_worksheet_part(id, page_id, 1)
+            .map(|(preview, _)| preview)
+    }
+
+    /// 按逻辑页 ID 预览首张或自动续页；张次从 1 起。
+    pub fn page_worksheet_part(
+        &self,
+        id: &str,
+        page_id: &str,
+        part: usize,
+    ) -> Result<(sop_model::SheetPreview, usize)> {
         let project = self.project(id)?;
-        let page = self.page(id, page_id)?;
-        let sheet = page.sheet_name.clone();
-        let mut input = self.input_for_pages(&project, vec![page])?;
-        input.hidden.clear();
-        let book = sop_writer::SourceBook::open(&input.bytes()?)?;
-        Ok(sop_writer::sheet_preview(
-            &book,
-            &sheet,
-            Some(input.layout.map.grid.max_digit_width_px),
-            Some(&input.layout.map.print_area),
-        )?)
+        let pages = self.pages(id)?;
+        let page = pages
+            .iter()
+            .find(|page| page.id == page_id)
+            .ok_or_else(|| StoreError::NotFound(format!("工序页 {page_id}")))?;
+        let input = self.input_for_pages(&project, vec![page.clone()])?;
+        // 只读目标页的配图，但名称让位和页码要按全部可装订的页面计算。
+        let physical = sop_model::physical_sheets(
+            pages
+                .iter()
+                .filter(|page| page.layout_id == input.layout.id)
+                .map(|page| (page, &input.layout)),
+        )
+        .map_err(WriteError::from)?;
+        let own: Vec<_> = physical
+            .iter()
+            .filter(|sheet| sheet.page.id == page_id)
+            .collect();
+        let sheet = part
+            .checked_sub(1)
+            .and_then(|index| own.get(index))
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("工序页 {page_id} 的第 {part} 张工作表"))
+            })?;
+        let template = Template::open(&input.template)?;
+        let drafts = input.drafts.iter().map(String::as_str).collect();
+        let preview = sop_writer::book::write_page_preview_part(
+            &template,
+            &input.layout,
+            sheet,
+            &input.media,
+            &drafts,
+        )?;
+        let book = sop_writer::SourceBook::open(&preview.to_bytes()?)?;
+        Ok((
+            sop_writer::sheet_preview(
+                &book,
+                &sheet.page.sheet_name,
+                Some(input.layout.map.grid.max_digit_width_px),
+                Some(&input.layout.map.print_area),
+            )?,
+            own.len(),
+        ))
     }
 
     fn input_for_pages(&self, project: &Project, pages: Vec<Page>) -> Result<WorkbookInput> {

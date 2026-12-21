@@ -156,8 +156,12 @@ export function importFolder(projectId: string) {
   return request<FolderState>(`${projectPath(projectId)}/folder/import`, { method: "POST" });
 }
 
-export function getPageWorksheet(projectId: string, pageId: string, signal?: AbortSignal) {
-  return request<SheetPreview>(`${projectPath(projectId)}/pages/${encodeURIComponent(pageId)}/worksheet`, { signal });
+export async function getPageWorksheet(projectId: string, pageId: string, part: number, signal?: AbortSignal) {
+  const path = `${projectPath(projectId)}/pages/${encodeURIComponent(pageId)}/worksheet`;
+  const response = await fetchOk(part === 1 ? path : `${path}?part=${part}`, { signal });
+  const count = Number(response.headers.get("x-sop-worksheet-parts"));
+  const preview: SheetPreview = await response.json();
+  return { preview, count: Number.isSafeInteger(count) && count >= part ? count : part };
 }
 
 export function saveRecipe(projectId: string, pageId: string, recipe: RecipeUpdate) {

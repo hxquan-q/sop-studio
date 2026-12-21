@@ -58,6 +58,31 @@ export const viewPurposeLabels: Record<ViewPurpose, string> = {
   wiring: "布线",
 };
 
+export type PanelPosition = { slot: number; figurePage?: number; cell?: string };
+
+// 图位可以留空或分格，不能把已有面板的排列顺序当作版式图位。
+export function panelPosition(pageId: string, id: string): PanelPosition | undefined {
+  const prefix = `Panel_${pageId}_`;
+  if (!id.startsWith(prefix)) return;
+  const match = /^(\d+)(?:p(\d+))?(?:_(\d+)of(\d+))?$/.exec(id.slice(prefix.length));
+  if (!match) return;
+  const slot = Number(match[1]);
+  const figurePage = match[2] === undefined ? 1 : Number(match[2]);
+  const index = match[3] === undefined ? undefined : Number(match[3]);
+  const count = Number(match[4]);
+  if (slot > 0xffff_ffff || figurePage > 0xffff_ffff || figurePage < 1 ||
+      (index !== undefined && (count < 2 || count > 4 || index >= count))) return;
+  return {
+    slot: slot + 1,
+    ...(figurePage > 1 && { figurePage }),
+    ...(index !== undefined && { cell: `第 ${index + 1}/${count} 格` }),
+  };
+}
+
+export function panelPositionLabel({ slot, figurePage, cell }: PanelPosition) {
+  return [`图位 ${slot}`, figurePage && `图纸页 ${figurePage}`, cell].filter(Boolean).join(" · ");
+}
+
 export const viewSourceLabels: Record<ViewSource["kind"], string> = {
   cad: "CAD 重出",
   historical: "历史图",

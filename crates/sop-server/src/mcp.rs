@@ -418,7 +418,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_route_draft",
         access: Access::Main,
-        description: "用 cad_assembly_graph 的 graphId 推导工序草稿、用料候选和待核项。按 next 传 offset 翻页，保留原路线。stageSources 可逐组传标准原格；export=true 在首页生成完整独立 Excel 草稿，不写项目工序或确认分料。",
+        description: "用 cad_assembly_graph 的 graphId 推导工序草稿、用料候选和待核项。按 next 传 offset 翻页，保留原路线。用 operationId 查看当前工序的定位、分料登记与依赖，核对后用 write_page 起草工序步骤。stageSources 可逐组传标准原格；export=true 在首页生成完整独立 Excel 草稿，不写项目工序或确认分料。",
     },
     ToolDef {
         name: "cad_insertion_path",
@@ -518,7 +518,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "render_targets",
         access: Access::All,
-        description: "读取工序页版本、图位和分料。用 slot（从 0 起）读取指定图位已保存的 CAD 实例、图片路径和机位。surfaceHit 是同一焦点路径的可见面锚点与标注；pixel 是原图中从左上角起算的 [x,y] 像素，resolution 是 [宽,高]。null 表示缺少该证据，不代替人工核图。若作业提示遮挡且工程师未限定机位，可保留实例和图位，换 direction 重出。用 materialSeq 查看本页某物料的归档 BOM 候选。两参数不同时使用，均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
+        description: "读取工序页版本、图位和分料。figurePages 列出已有图纸页；用 figurePage（默认 1）选择图纸，用 slot（从 0 起）读取指定图位已保存的 CAD 实例、图片路径和机位。surfaceHit 是同一焦点路径的可见面锚点与标注；pixel 是原图中从左上角起算的 [x,y] 像素，resolution 是 [宽,高]。null 表示缺少该证据，不代替人工核图。若作业提示遮挡且工程师未限定机位，可保留实例和图位，换 direction 重出。用 materialSeq 查看本页某物料的归档 BOM 候选。slot 与 materialSeq 不同时使用，两者均可按 offset 翻页。draft 是待确认草稿；stepAvailable 为 false 表示没有 STEP 原件。BOM 候选不代表工序归属，有争用或不能定位时问工程师，不要猜。",
     },
     ToolDef {
         name: "render_status",
@@ -538,7 +538,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "draft_operation",
         access: Access::Drafter,
-        description: "为一道工序起草工序类别（prefabrication/assembly/inspection/packing）与 BOM 分料（materials 或 noNewMaterial），写入为待工程师确认的草稿。分料会校验 BOM 行号和累计用量，不要用整机用量代替未知的分摊量。",
+        description: "为一道工序起草工序类别（prefabrication/assembly/inspection/packing）与完整 BOM 分料（materials 或 noNewMaterial），写入为待工程师确认的草稿。分料会校验 BOM 行号和累计用量，不要用整机用量代替未知的分摊量。单张工作表放不下时，导出会排到同工序续页，不要因此拆分工序或转移分料。",
     },
     ToolDef {
         name: "render",
@@ -636,6 +636,7 @@ fn view_schema() -> Value {
             "context": ids("一起显示、帮助定位的实例路径"),
             "hidden": ids("出图时隐藏的实例路径"),
             "slot": {"type": "integer", "minimum": 0},
+            "figurePage": {"type": "integer", "minimum": 1, "description": "工序图纸页号，默认 1；放不下时用 2、3 等续页。各张图纸独立使用模板图位"},
             "cell": cell_schema("可选：把图位分成 2 到 4 格，这张图只占其中一格，用于一页放几张局部图；不能与 side=both 同用。新图替换它覆盖到的旧图"),
             "intent": text("这张图要让操作员看清什么"),
             "side": {"type": "string", "enum": ["front", "back", "both"]},
@@ -789,7 +790,8 @@ fn input_schema(name: &str) -> Value {
             json!({
                 "pageId": text("页编号"),
                 "materialSeq": {"type": "integer", "minimum": 1, "description": "本页物料的 seq，按候选实例翻页；不能与 slot 同填"},
-                "slot": {"type": "integer", "minimum": 0, "description": "本页图位序号，按已保存的 CAD 实例选择翻页；不能与 materialSeq 同填"},
+                "slot": {"type": "integer", "minimum": 0, "description": "所选图纸的图位序号，按已保存的 CAD 实例选择翻页；不能与 materialSeq 同填"},
+                "figurePage": {"type": "integer", "minimum": 1, "description": "查看本工序第几张图纸的图位，默认 1"},
                 "cell": cell_schema("读图位里这一格的 CAD 实例选择；须同时填 slot"),
                 "offset": offset,
             }),
@@ -1426,6 +1428,7 @@ fn cell_schema(description: &str) -> Value {
 struct RenderTargetsArgs {
     page_id: String,
     material_seq: Option<u32>,
+    figure_page: Option<u32>,
     slot: Option<usize>,
     cell: Option<PanelCell>,
     #[serde(default)]
@@ -3270,8 +3273,20 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 });
                 (image, draft)
             };
+            let figure_page = a.figure_page.unwrap_or(1);
+            if figure_page == 0 {
+                return Err(StoreError::Invalid("图纸页号从 1 起".into()));
+            }
+            let figure_pages: std::collections::BTreeSet<_> = std::iter::once(1)
+                .chain(
+                    page.panels
+                        .iter()
+                        .map(|panel| sop_model::panel_figure_page(&page.id, &panel.id)),
+                )
+                .collect();
             let describe = |(n, range): (usize, &String)| {
-                let whole = format!("{PANEL_PREFIX}{}_{n}", page.id);
+                let position = renders::place(n, figure_page, None);
+                let whole = format!("{PANEL_PREFIX}{}_{position}", page.id);
                 let (image, draft) = shown(&whole);
                 let cells: Vec<Value> = page
                     .panels
@@ -3304,8 +3319,10 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                     "operationId": page.operation_id,
                     "version": current.version,
                     "stepAvailable": step_available,
+                    "figurePage": figure_page,
+                    "figurePages": figure_pages,
                     "slot": describe((slot, range)),
-                    "cad": saved_slot_cad(store, pid, page, &renders::place(slot, a.cell), record.as_ref().filter(|_| step_available), a.offset)?,
+                    "cad": saved_slot_cad(store, pid, page, &renders::place(slot, figure_page, a.cell), record.as_ref().filter(|_| step_available), a.offset)?,
                 })));
             }
             let slots: Vec<Value> = ranges.iter().enumerate().map(describe).collect();
@@ -3319,6 +3336,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                 "operationId": page.operation_id,
                 "version": current.version,
                 "stepAvailable": step_available,
+                "figurePage": figure_page,
+                "figurePages": figure_pages,
                 "slots": slots,
             });
             let proposals = if step_available {

@@ -1157,6 +1157,45 @@ async fn exporting_again_recognizes_an_identical_output_but_preserves_excel_edit
 }
 
 #[tokio::test]
+async fn previews_material_continuation_within_the_same_operation() -> TestResult {
+    let (dir, app) = app()?;
+    let mut store = sop_store::Store::open(dir.path().join("data"))?;
+    let mut page = recipe()?;
+    let original = page.materials[1].clone();
+    for seq in 4..=5 {
+        let mut line = original.clone();
+        line.seq = seq;
+        line.part_no = format!("PART-{seq:02}");
+        page.materials.push(line);
+    }
+    store.put_project(&project()?, &[page.clone()])?;
+    let path = format!("/api/projects/{ID}/pages/{}/worksheet", page.id);
+    let first = send(&app, get(&path)?).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.headers["x-sop-worksheet-parts"], "2");
+    let first: sop_model::SheetPreview = serde_json::from_slice(&first.body)?;
+    let second = send(&app, get(&format!("{path}?part=2"))?).await?;
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(second.headers["x-sop-worksheet-parts"], "2");
+    let second: sop_model::SheetPreview = serde_json::from_slice(&second.body)?;
+    assert_ne!(first.sheet, second.sheet);
+    assert!(!first.cells.iter().any(|cell| cell.text == "PART-05"));
+    assert!(second.cells.iter().any(|cell| cell.text == "PART-05"));
+    assert!(
+        !second
+            .shapes
+            .iter()
+            .any(|shape| shape.name.starts_with("Panel_"))
+    );
+    assert_eq!(
+        send(&app, get(&format!("{path}?part=3"))?).await?.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(store.page(ID, &page.id)?.materials.len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn generate_return_and_sign() -> TestResult {
     let (dir, app) = app()?;
     let page = recipe()?;

@@ -55,6 +55,18 @@ it("only links the current finding whose exact worksheet, panel, and archived di
   expect(onConfirm).not.toHaveBeenCalled();
 });
 
+it("links a figure continuation only when its worksheet scope matches the saved panel", () => {
+  window.history.replaceState(null, "", home);
+  const continuation = { ...panel, id: `${id}p2_0of2` };
+  const findingForSheet = (sheet: number) => finding(page.id, {
+    id: `${page.id}:figure-sheet:${sheet}:panel:${continuation.id}:image`,
+    target: { kind: "panel", id: continuation.id },
+  });
+  view([findingForSheet(2), findingForSheet(3)], [{ ...page, panels: [panel, continuation] }]);
+  const route = new URL((savedLink() as HTMLAnchorElement).href);
+  expect(route.hash).toBe(`#/operation/assembly%2Ffinish/follow-up?project=${projectId}&panel=${continuation.id}&image=media%2F${expected}.png`);
+});
+
 it("does not send historical image findings to live CAD evidence", () => {
   view([finding()], [page], false);
   expect(screen.getByText("内嵌图片与已保存出图不同，请人工核对")).toBeVisible();

@@ -40,6 +40,12 @@ impl PrintArea {
         }
     }
 
+    pub(crate) fn includes(&self, start: CellRef, end: CellRef) -> bool {
+        self.0.iter().any(|(a, b)| {
+            a.col <= start.col && a.row <= start.row && b.col >= end.col && b.row >= end.row
+        })
+    }
+
     pub(crate) fn excludes(&self, start: CellRef, end: CellRef) -> bool {
         self.0.iter().all(|(a, b)| {
             b.col < start.col || b.row < start.row || a.col > end.col || a.row > end.row

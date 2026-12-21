@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sop_model::{
-    DRAFT_LABEL, HeaderFlag, Layout, MaterialRole, Page, Quantity, SheetField, TableColumn,
-    TableMap, TextFormats,
+    DRAFT_LABEL, HeaderFlag, Layout, MaterialRole, Page, PhysicalSheet, PhysicalSheetKind,
+    Quantity, SheetField, TableColumn, TableMap, TextFormats, physical_sheets,
 };
 
 use crate::cellref::{self, CellRef};
 use crate::error::{Result, WriteError};
 use crate::grid::Grid;
 use crate::package::Package;
+use crate::preview::wrapped_step_style;
 use crate::template::{self, CALLOUT_PREFIX, OutDrawing, OutSheet, PANEL_PREFIX, Template};
 
 /// 工作簿里的一页及其是否隐藏。
@@ -48,7 +49,26 @@ enum Value {
 const MAX_CELL_UTF16: usize = 32_767;
 const MAX_CELL_LINE_BREAKS: usize = 253;
 
+fn check_text(page: &Page, text: &str, location: impl FnOnce() -> String) -> Result<()> {
+    if text.contains('\u{fffd}') {
+        return Err(WriteError::InvalidText {
+            page: page.id.clone(),
+            location: location(),
+        });
+    }
+    Ok(())
+}
+
 fn check_cell_text(page: &Page, cell: CellRef, text: &str) -> Result<()> {
+    check_cell_characters(page, cell, text)?;
+    check_cell_limits(page, cell, text)
+}
+
+fn check_cell_characters(page: &Page, cell: CellRef, text: &str) -> Result<()> {
+    check_text(page, text, || format!("单元格 {cell}"))
+}
+
+fn check_cell_limits(page: &Page, cell: CellRef, text: &str) -> Result<()> {
     let error = |limit, kind| WriteError::CellTextLimit {
         page: page.id.clone(),
         cell: cell.to_string(),
@@ -77,16 +97,28 @@ fn check_cell_text(page: &Page, cell: CellRef, text: &str) -> Result<()> {
 /// 不写文件，只核对一页能不能写进版式：表格行数、序号和单元格字数。按草稿页算，工序名称格
 /// 带上草稿标识。
 pub fn check_page(page: &Page, layout: &Layout) -> Result<()> {
-    let values = page_values(page, layout, true)?;
-    for cell in template::managed_cells(&layout.map)? {
-        if let Some(Value::Text(t)) = values.get(&cell) {
-            check_cell_text(page, cell, t)?;
+    let managed = template::managed_cells(&layout.map)?;
+    for sheet in physical_sheets([(page, layout)])? {
+        let values = page_values(&sheet.page, &sheet.steps_text, layout, true)?;
+        for cell in &managed {
+            if let Some(Value::Text(t)) = values.get(cell) {
+                check_cell_text(page, *cell, t)?;
+            }
+        }
+    }
+    for callout in &page.callouts {
+        check_text(page, &callout.text, || format!("标注 {}", callout.id))?;
+        if !page.panels.iter().any(|panel| panel.id == callout.panel_id) {
+            return Err(WriteError::InvalidPage(format!(
+                "标注 {} 指向不存在的工序图 {}",
+                callout.id, callout.panel_id
+            )));
         }
     }
     Ok(())
 }
 
-/// 用模板写出一本工作簿：每页一张表，表名取 `page.sheet_name`。
+/// 用模板写出工作簿；首张保留 `page.sheet_name`，步骤、图和物料按需写入物理续页。
 pub fn write_book(
     template: &Template,
     layout: &Layout,
@@ -104,14 +136,94 @@ pub fn write_book_with_drafts(
     media: &dyn MediaSource,
     drafts: &BTreeSet<&str>,
 ) -> Result<Package> {
+    let hidden: BTreeSet<_> = sheets
+        .iter()
+        .filter(|s| s.hidden)
+        .map(|s| s.page.sheet_name.as_str())
+        .collect();
+    let physical = physical_sheets(sheets.iter().map(|s| (s.page, layout)))?;
+    write_workbook(template, layout, &physical, media, drafts, &hidden, false)
+}
+
+/// 只供画布预览旧草稿：保留原文字以便定位修正，不产生可归档修订。
+pub fn write_page_preview(
+    template: &Template,
+    layout: &Layout,
+    sheet: BookSheetInput<'_>,
+    media: &dyn MediaSource,
+    drafts: &BTreeSet<&str>,
+) -> Result<Package> {
+    let physical = physical_sheets([(sheet.page, layout)])?;
+    let hidden = sheet
+        .hidden
+        .then_some(sheet.page.sheet_name.as_str())
+        .into_iter()
+        .collect();
+    write_workbook(
+        template,
+        layout,
+        &physical[..1],
+        media,
+        drafts,
+        &hidden,
+        true,
+    )
+}
+
+pub fn write_page_preview_part(
+    template: &Template,
+    layout: &Layout,
+    sheet: &PhysicalSheet<'_>,
+    media: &dyn MediaSource,
+    drafts: &BTreeSet<&str>,
+) -> Result<Package> {
+    write_workbook(
+        template,
+        layout,
+        std::slice::from_ref(sheet),
+        media,
+        drafts,
+        &BTreeSet::new(),
+        true,
+    )
+}
+
+fn write_workbook(
+    template: &Template,
+    layout: &Layout,
+    sheets: &[PhysicalSheet<'_>],
+    media: &dyn MediaSource,
+    drafts: &BTreeSet<&str>,
+    hidden: &BTreeSet<&str>,
+    preview: bool,
+) -> Result<Package> {
     let grid = Grid::new(&layout.map.grid)?;
     let managed = template::managed_cells(&layout.map)?;
+    let step_cell = layout
+        .map
+        .steps_capacity
+        .as_ref()
+        .and_then(|_| {
+            layout
+                .map
+                .fields
+                .iter()
+                .find(|f| f.field == SheetField::Steps)
+        })
+        .map(|f| CellRef::parse(&f.cell))
+        .transpose()?;
+    let wrap =
+        if let Some(at) = step_cell.filter(|_| sheets.iter().any(|s| !s.steps_text.is_empty())) {
+            wrapped_step_style(&template.styles, template.sheet.style(at))?
+        } else {
+            None
+        };
     let (template_images, mut files) = template.media();
     let mut panel_files: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::with_capacity(sheets.len());
-
-    for input in sheets {
-        let page = input.page;
+    for physical in sheets {
+        let continuation = physical.kind != PhysicalSheetKind::Primary;
+        let page = &*physical.page;
         if page.layout_id != layout.id {
             return Err(WriteError::InvalidPage(format!(
                 "页 {} 使用版式 {}，不是 {}",
@@ -119,13 +231,20 @@ pub fn write_book_with_drafts(
             )));
         }
         let draft = drafts.contains(page.id.as_str());
-        let values = page_values(page, layout, draft)?;
+        let values = page_values(page, &physical.steps_text, layout, draft)?;
         let mut sheet = template.sheet.clone();
         for &cell in &managed {
-            let style = template.sheet.style(cell);
+            let style = wrap
+                .as_ref()
+                .filter(|_| step_cell == Some(cell))
+                .map(|(_, index)| *index)
+                .or_else(|| template.sheet.style(cell));
             match values.get(&cell) {
                 Some(Value::Text(t)) if !t.is_empty() => {
-                    check_cell_text(page, cell, t)?;
+                    if !preview {
+                        check_cell_characters(page, cell, t)?;
+                    }
+                    check_cell_limits(page, cell, t)?;
                     sheet.set_text(cell, style, t);
                 }
                 Some(Value::Number(n)) => sheet.set_number(cell, style, *n),
@@ -188,6 +307,9 @@ pub fn write_book_with_drafts(
                     images.push((rid, file));
                 }
                 for callout in &page.callouts {
+                    if !preview {
+                        check_text(page, &callout.text, || format!("标注 {}", callout.id))?;
+                    }
                     if !panel_ids.contains(callout.panel_id.as_str()) {
                         return Err(WriteError::InvalidPage(format!(
                             "标注 {} 指向不存在的工序图 {}",
@@ -220,7 +342,7 @@ pub fn write_book_with_drafts(
 
         out.push(OutSheet {
             name: page.sheet_name.clone(),
-            hidden: input.hidden && !draft,
+            hidden: !continuation && hidden.contains(page.sheet_name.as_str()) && !draft,
             xml: sheet.to_xml(),
             drawing,
         });
@@ -229,7 +351,7 @@ pub fn write_book_with_drafts(
     template::assemble(
         &out,
         &files,
-        &template.styles,
+        wrap.as_ref().map_or(&template.styles, |(styles, _)| styles),
         template.theme.as_deref(),
         &layout.map.print_area,
     )
@@ -244,11 +366,16 @@ fn flag(page: &Page, f: HeaderFlag) -> bool {
 }
 
 /// 一页里每个受管格应写的值。
-fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<CellRef, Value>> {
+fn page_values(
+    page: &Page,
+    steps: &str,
+    layout: &Layout,
+    draft: bool,
+) -> Result<BTreeMap<CellRef, Value>> {
     let f = &layout.map.formats;
     let mut values = BTreeMap::new();
     for cf in &layout.map.fields {
-        let mut text = field_text(page, f, cf.field);
+        let mut text = field_text(page, steps, f, cf.field);
         if draft && cf.field == SheetField::OperationName {
             text.insert_str(0, DRAFT_LABEL);
         }
@@ -327,7 +454,7 @@ fn page_values(page: &Page, layout: &Layout, draft: bool) -> Result<BTreeMap<Cel
     Ok(values)
 }
 
-fn field_text(page: &Page, f: &TextFormats, field: SheetField) -> String {
+fn field_text(page: &Page, steps: &str, f: &TextFormats, field: SheetField) -> String {
     let items = |list: &[String]| {
         list.iter()
             .enumerate()
@@ -345,7 +472,7 @@ fn field_text(page: &Page, f: &TextFormats, field: SheetField) -> String {
             .as_ref()
             .map(|s| fill(&f.standard, &[("standard", s)]))
             .unwrap_or_default(),
-        SheetField::Steps => items(&page.steps),
+        SheetField::Steps => steps.to_owned(),
         SheetField::MutualCheck => items(&page.mutual_check),
         SheetField::SelfCheck => items(&page.self_check),
         SheetField::Notes => items(&page.notes),
@@ -401,7 +528,7 @@ fn fill_table(
     rows: Vec<(u32, Vec<(TableColumn, Value)>)>,
     required_column: Option<(TableColumn, &str)>,
 ) -> Result<()> {
-    let capacity = map.rows * map.groups.len() as u32;
+    let capacity = map.capacity();
     let mut seen = BTreeSet::new();
     for (seq, cols) in rows {
         if seq == 0 || !seen.insert(seq) {

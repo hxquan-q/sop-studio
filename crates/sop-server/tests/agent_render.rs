@@ -1494,6 +1494,76 @@ fn order(page: &str, paths: &[&str]) -> Value {
 }
 
 #[tokio::test]
+async fn rendering_the_same_slot_on_two_figure_pages_keeps_both_views() -> Result {
+    let studio = Studio::new(None)?;
+    studio.recipe(TARGET, 2).await?;
+    let mut request = order(TARGET, &["2/6", "3/6"]);
+    request["order"]["figurePage"] = json!(0);
+    studio.tool("render", request.clone(), false).await?;
+    for (figure, intent) in [
+        (1, "核对整机安装方位"),
+        (2, "分开核对局部安装孔"),
+        (2, "复核局部安装孔"),
+    ] {
+        request["order"]["figurePage"] = json!(figure);
+        request["order"]["intent"] = json!(intent);
+        let receipt = studio.tool("render", request.clone(), true).await?;
+        assert_eq!(
+            studio.finish(&receipt["jobId"], 60).await?["state"]["kind"],
+            "done"
+        );
+    }
+    let ordinary = studio
+        .tool("render_targets", json!({"pageId":TARGET,"slot":SLOT}), true)
+        .await?;
+    assert_eq!(ordinary["cad"]["intent"], "核对整机安装方位");
+    let continuation = studio
+        .tool(
+            "render_targets",
+            json!({"pageId":TARGET,"slot":SLOT,"figurePage":2}),
+            true,
+        )
+        .await?;
+    assert_eq!(continuation["cad"]["intent"], "复核局部安装孔");
+    assert_eq!(continuation["figurePages"], json!([1, 2]));
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    let page = store.page(PROJECT, TARGET)?;
+    let local_id = format!("{PANEL}p2");
+    assert_eq!(page.panels.len(), 2);
+    assert!(page.panels.iter().any(|panel| panel.id == local_id));
+    let revision = store.generate(PROJECT)?;
+    let (_, bytes) = store.revision_bytes(PROJECT, revision.number)?;
+    let workbook = sop_writer::BookView::open(&bytes)?;
+    let figure_sheet = format!("{}~F2", page.sheet_name);
+    let preview: sop_model::SheetPreview = serde_json::from_value(
+        studio
+            .api(&format!("pages/{TARGET}/worksheet?part=2"), None)
+            .await?,
+    )?;
+    assert_eq!(preview.sheet, figure_sheet);
+    let first = workbook.sheet(&page.sheet_name)?;
+    let second = workbook.sheet(&figure_sheet)?;
+    assert!(first.shape(PANEL).is_some());
+    assert!(first.shape(&local_id).is_none());
+    assert!(second.shape(PANEL).is_none());
+    assert!(second.shape(&local_id).is_some());
+    assert!(preview.shapes.iter().any(|shape| shape.name == local_id));
+    assert!(!preview.shapes.iter().any(|shape| shape.name == PANEL));
+    let callouts: Vec<_> = page
+        .callouts
+        .iter()
+        .filter(|c| c.panel_id == local_id)
+        .collect();
+    assert!(!callouts.is_empty());
+    for callout in callouts {
+        assert!(first.shape(&callout.id).is_none());
+        assert!(second.shape(&callout.id).is_some());
+        assert!(preview.shapes.iter().any(|shape| shape.name == callout.id));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn split_bom_focus_does_not_call_the_renderer_without_an_engineer_choice() -> Result {
     let studio = Studio::new(None)?;
     studio.recipe(TARGET, 1).await?;
@@ -2335,6 +2405,40 @@ async fn assembly_graph_rechecks_route_and_distinguishes_actions_on_cached_geome
         )
         .await?;
     assert_eq!(draft["summary"]["tighteningPositions"], 3);
+    let operation_id = store.page(PROJECT, OTHER)?.operation_id;
+    let scoped = studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":updated["graphId"],"operationId":operation_id}),
+            true,
+        )
+        .await?;
+    assert_eq!(scoped["operationId"], operation_id);
+    assert_ne!(scoped["draftId"], draft["draftId"]);
+    assert!(scoped["workbook"].is_null());
+    let scoped_rows = scoped["items"].as_array().ok_or("scoped rows")?;
+    assert_eq!(
+        scoped_rows
+            .iter()
+            .filter(|r| r["kind"] == "existing")
+            .count(),
+        1
+    );
+    assert!(scoped_rows.iter().any(|r| r["kind"] == "dependency"
+        && r["routeStatus"] == "inverted"
+        && r["operationCycle"] == 1));
+    assert!(
+        scoped_rows
+            .iter()
+            .any(|r| r["kind"] == "step" && r["operationId"] == operation_id && r["hold"] == true)
+    );
+    studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":updated["graphId"],"operationId":operation_id,"export":true}),
+            false,
+        )
+        .await?;
     let rows = draft["items"].as_array().ok_or("rows")?;
     let member = |p: &str| {
         rows.iter()
@@ -3082,7 +3186,7 @@ async fn aborted_cad_clearance_releases_solidcraft_lock_for_next_query() -> Resu
 
 #[tokio::test]
 #[ignore = "需要清单固定的 SolidCraft CLI、Vulkan 和公开双圆柱测试原件"]
-async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -> Result {
+async fn native_workbook_rejects_garbled_steps_and_keeps_the_previous_xlsx() -> Result {
     let exe = PathBuf::from(std::env::var_os("SOLIDCRAFT_EXE").ok_or("set SOLIDCRAFT_EXE")?);
     let step = PathBuf::from(
         std::env::var_os("SOP_TEST_CYLINDER_TWICE").ok_or("set SOP_TEST_CYLINDER_TWICE")?,
@@ -3111,7 +3215,7 @@ async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -
 
     studio.api(&format!("pages/{TARGET}/recipe"), Some(&json!({
         "by":"测试工程师","basis":"合成工艺路线","kind":"assembly", "hsf":false,"esd":false,"noNewMaterial":false,
-        "steps":["核对".repeat(16_384)],"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}}],"parameters":[]
+        "steps":["核对\u{fffd}装配面"],"materials":[{"kind":"bom","bomRow":2,"quantity":{"kind":"count","value":2},"basis":{"kind":"routing","reference":"合成工艺路线 工序 A02 用量栏"}}],"parameters":[]
     }))).await?;
     let (status, output) = studio
         .request(
@@ -3130,7 +3234,7 @@ async fn native_workbook_rejects_oversized_steps_and_keeps_the_previous_xlsx() -
     let msg: Value = serde_json::from_slice(&output)?;
     let error = msg["error"].as_str().ok_or("message")?;
     assert!(
-        error.contains(TARGET) && error.contains("A5") && error.contains("32767"),
+        error.contains(TARGET) && error.contains("A5") && error.contains("U+FFFD"),
         "{error}"
     );
     assert_eq!(store.revisions(PROJECT)?.len(), 1);
@@ -3678,6 +3782,7 @@ async fn check_stable_occurrence_callouts(studio: Studio, [a, b]: [&str; 2]) -> 
             studio.confirm_focus(TARGET, occurrence).await?;
         }
         let mut request = order(TARGET, &[]);
+        request["order"]["purpose"] = json!("perHole");
         request["order"]["focus"] = json!(
             focus
                 .iter()

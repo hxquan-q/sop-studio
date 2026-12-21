@@ -133,6 +133,14 @@ function cadPanel(id = "Panel_page-b_1") {
   return { current, sheet, change };
 }
 
+it("续页分格按工作表图纸页和实际图位命名", () => {
+  const { current, change } = cadPanel("Panel_page-b_0p2_1of2");
+  const entry = panelPreviews(current, "p", "turn", [change])[0]!;
+  expect(entry).toMatchObject({ slot: 1, figurePage: 2, cell: "第 2/2 格" });
+  render(<PanelPreview entry={entry} />);
+  expect(screen.getByRole("button", { name: /预览当前图位 1 · 图纸页 2 · 第 2\/2 格/ })).toBeVisible();
+});
+
 function loadImage(width = 800) {
   const img = screen.getByRole("dialog").querySelector("img")!;
   Object.defineProperties(img, { naturalWidth: { value: width }, naturalHeight: { value: 400 } });

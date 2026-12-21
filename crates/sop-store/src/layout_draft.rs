@@ -112,10 +112,13 @@ fn check(
         };
         return Ok((result, None));
     }
-    let (layout, mapping) = sop_writer::register_checkboxes(&layout, &draft.checkboxes);
+    let (mut layout, mapping) = sop_writer::register_checkboxes(&layout, &draft.checkboxes);
     let extracted =
         sop_writer::extract_template_removing(book, &draft.sheet, &layout, &mapping, &removed)
-            .and_then(|t| t.to_package(TEMPLATE_SHEET, &layout))
+            .and_then(|t| {
+                layout.map.steps_capacity = t.step_capacity(&layout)?;
+                t.to_package(TEMPLATE_SHEET, &layout)
+            })
             .and_then(|p| p.to_bytes());
     let bytes = match extracted {
         Ok(bytes) => bytes,

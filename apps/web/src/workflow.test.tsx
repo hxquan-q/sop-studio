@@ -111,7 +111,8 @@ function serve({ initiallyImported = true, revisions = [], comments = [], draft,
     if (url === "/api/projects/project/proposals" || url.endsWith("/drafts")) return Response.json(url.includes("/second/") && draft ? [draft] : []);
     if (url === "/api/render?projectId=project") return Response.json({ available: false });
     const sheetPage = [first, renderedPage].find((page) => url === `/api/projects/project/pages/${page.id}/worksheet`);
-    if (sheetPage) return Response.json({ sheet: sheetPage.sheetName, area: "A1:A1", orientation: "landscape", merges: [], shapes: [],
+    if (sheetPage) return Response.json({ sheet: sheetPage.sheetName, area: "A1:A1", orientation: "landscape", merges: [],
+      shapes: sheetPage.panels.map(({ id, rect }) => ({ id, name: id, kind: "picture", rect, text: "" })),
       grid: { columnsEmu: [900000], rowsEmu: [300000], maxDigitWidthPx: 7 }, cells: [{ cell: "A1", text: sheetPage.steps[0] }] });
     return new Response(null, { status: 404 });
   });

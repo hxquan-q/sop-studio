@@ -1,11 +1,14 @@
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
 import type { Page } from "../../model/Page";
-import { getPageWorksheet } from "../../lib/api";
+import { ApiError, getPageWorksheet } from "../../lib/api";
 import type { SheetPreview } from "../../model/SheetPreview";
 import type { SheetGrid } from "../../model/SheetGrid";
 import type { SheetMap } from "../../model/SheetMap";
 import { cellName, columnName, coverMerges, emuToPx, indexSheet, mergeAt, parseCell, rangeName, type Cell, type Range } from "../layout/sheet";
 import { figureBounds } from "../../lib/emu";
+import { panelPosition } from "../../lib/labels";
 import { FigureArea } from "./FigureArea";
 import { worksheetValues } from "./worksheetValues";
 
@@ -13,40 +16,64 @@ export function Worksheet({ page, map, area, assetUrl }: {
   page: Page; map: SheetMap; area: Range; assetUrl?: (path: string) => string;
 }) {
   const values = useMemo(() => worksheetValues(page, map), [page, map]);
-  return <Grid page={page} area={area} grid={map.grid} values={values} merges={[]} assetUrl={assetUrl} />;
+  const primary = (id: string) => !panelPosition(page.id, id)?.figurePage;
+  const primaryPage = { ...page, panels: page.panels.filter(panel => primary(panel.id)), callouts: page.callouts.filter(callout => primary(callout.panelId)) };
+  return <Grid page={primaryPage} area={area} grid={map.grid} values={values} merges={[]} assetUrl={assetUrl} />;
 }
 
 type GridProps = {
-  page: Page; area: Range; grid: SheetGrid; values: Map<string, string>; merges: Range[];
+  page: Page; sheetName?: string; area: Range; grid: SheetGrid; values: Map<string, string>; merges: Range[];
   assetUrl?: (path: string) => string; cell?: string; visit?: number; shapes?: SheetPreview["shapes"];
 };
 
 export function LiveWorksheet({ projectId, page, assetUrl, cell, visit }: Pick<GridProps, "page" | "assetUrl" | "cell" | "visit"> & { projectId: string }) {
   const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{ pageId: string; attempt: number; preview?: SheetPreview; error?: string }>();
+  const [part, setPart] = useState(1);
+  const [result, setResult] = useState<
+    { pageId: string; part: number; count: number; preview: SheetPreview } |
+    { pageId: string; part: number; attempt: number; count: number; error: string }
+  >();
+  useEffect(() => {
+    if (cell) setPart(1);
+  }, [cell, visit]);
   // 页内容一变（如 Agent 写入）就重读，读完前仍显示同一页的旧表，不闪、不丢选区。
   useEffect(() => {
     const controller = new AbortController();
-    getPageWorksheet(projectId, page.id, controller.signal).then(preview => {
-      if (!controller.signal.aborted) setResult({ pageId: page.id, attempt, preview });
+    getPageWorksheet(projectId, page.id, part, controller.signal).then(read => {
+      if (!controller.signal.aborted) setResult({ pageId: page.id, part, ...read });
     }).catch((error: Error) => {
-      if (!controller.signal.aborted) setResult({ pageId: page.id, attempt, error: error.message });
+      if (controller.signal.aborted) return;
+      if (part > 1 && error instanceof ApiError && error.status === 404) setPart(1);
+      else setResult(previous => ({ pageId: page.id, part, attempt, error: error.message,
+        count: previous?.pageId === page.id ? previous.count : 1 }));
     });
     return () => controller.abort();
-  }, [projectId, page, attempt]);
-  const current = result?.pageId === page.id && !(result.error && result.attempt !== attempt) ? result : undefined;
-  const preview = current?.preview;
+  }, [projectId, page, part, attempt]);
+  const last = result?.pageId === page.id ? result : undefined;
+  const current = last?.part === part && (!("error" in last) || last.attempt === attempt) ? last : undefined;
+  const preview = current && "preview" in current ? current.preview : undefined;
+  const count = last?.count ?? 1;
   const index = useMemo(() => preview && indexSheet(preview), [preview]);
-  if (!current) return <p role="status" className="p-4">正在读取工作表…</p>;
-  if (!preview || !index?.area) return <div className="flex items-center gap-3 p-4">
-    <p role="alert">工作表读取失败：{current.error ?? "无效的工作表范围"}</p>
-    <button type="button" className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button>
+  return <div className="flex h-full min-h-0 flex-col">
+    {(count > 1 || preview) && <div className="flex min-h-7 shrink-0 items-center gap-2 border-b px-2">
+      {count > 1 && <nav aria-label="工序工作表分页" className="flex shrink-0 items-center gap-2">
+        <Button type="button" size="icon-sm" variant="ghost" aria-label="上一张工作表" disabled={part === 1} onClick={() => setPart(part - 1)}><ChevronLeft /></Button>
+        <output className="text-sm tabular-nums">{part} / {count}</output>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label="下一张工作表" disabled={part >= count} onClick={() => setPart(part + 1)}><ChevronRight /></Button>
+      </nav>}
+      {preview && <span className="truncate font-mono text-xs">{preview.sheet}</span>}
+    </div>}
+    {!current ? <p role="status" className="p-4">正在读取工作表…</p> :
+      preview && index?.area ? <Grid key={part} page={page} sheetName={preview.sheet} area={index.area} grid={preview.grid} values={index.texts} merges={index.merges}
+        shapes={preview.shapes} assetUrl={assetUrl} cell={part === 1 ? cell : undefined} visit={visit} /> :
+        <div className="flex items-center gap-3 p-4">
+          <p role="alert">工作表读取失败：{"error" in current ? current.error : "无效的工作表范围"}</p>
+          <button type="button" className="underline" onClick={() => setAttempt(n => n + 1)}>重试</button>
+        </div>}
   </div>;
-  return <Grid page={page} area={index.area} grid={preview.grid} values={index.texts} merges={index.merges}
-    shapes={preview.shapes} assetUrl={assetUrl} cell={cell} visit={visit} />;
 }
 
-function Grid({ page, area, grid, values, merges, assetUrl, cell: linked, visit, shapes }: GridProps) {
+function Grid({ page, sheetName = page.sheetName, area, grid, values, merges, assetUrl, cell: linked, visit, shapes }: GridProps) {
   const root = useRef<HTMLElement>(null);
   const reached = useRef<string | undefined>(undefined);
   const [anchor, setAnchor] = useState<Cell>({ col: area.c1, row: area.r1 });
@@ -74,13 +101,23 @@ function Grid({ page, area, grid, values, merges, assetUrl, cell: linked, visit,
   const rows = grid.rowsEmu.slice(area.r1 - 1, area.r2);
   const sizes = (emus: number[]) => emus.map(n => emuToPx(n, 1) + "px").join(" ");
   const header = "sticky z-10 grid place-items-center border-r border-b bg-muted font-mono text-xs text-muted-foreground";
-  const bounds = figureBounds(page.panels, page.callouts);
+  const drawings = shapes && new Map(shapes.map(shape => [`${shape.kind}:${shape.name}`, shape]));
+  const panels = drawings ? page.panels.flatMap(panel => {
+    const picture = drawings.get(`picture:${panel.id}`);
+    return picture ? [{ ...panel, rect: picture.rect ?? panel.rect }] : [];
+  }) : page.panels;
+  const panelIds = new Set(panels.map(panel => panel.id));
+  const callouts = drawings ? page.callouts.flatMap(callout => {
+    const shape = drawings.get(`shape:${callout.id}`);
+    return shape && panelIds.has(callout.panelId) ? [{ ...callout, rect: shape.rect ?? callout.rect }] : [];
+  }) : page.callouts;
+  const bounds = figureBounds(panels, callouts);
   const offset = (emus: number[], count: number) => emus.slice(0, count).reduce((sum, n) => sum + n, 0);
   function choose(cell: Cell, extend: boolean) {
     if (!extend) setAnchor(cell);
     setEnd(cell);
   }
-  return <article ref={root} data-canvas-focus={`page:${page.id}`} tabIndex={-1} aria-label={`作业指导书 · ${page.sheetName}`}
+  return <article ref={root} data-canvas-focus={`page:${page.id}`} tabIndex={-1} aria-label={`作业指导书 · ${sheetName}`}
     className="flex h-full min-h-0 flex-col focus-visible:outline-ring">
     <div className="flex min-h-8 shrink-0 items-center border-b bg-card text-sm">
       <output aria-label="名称框" className="min-w-24 border-r px-3 font-mono">{name}</output>
@@ -137,7 +174,7 @@ function Grid({ page, area, grid, values, merges, assetUrl, cell: linked, visit,
         {bounds && <div className="pointer-events-none absolute [&_[role=button]]:pointer-events-auto"
           style={{ left: `calc(2.5rem + ${emuToPx(bounds.x - offset(grid.columnsEmu, area.c1), 1)}px)`,
             top: `calc(1.5rem + ${emuToPx(bounds.y - offset(grid.rowsEmu, area.r1 - 1), 1)}px)`, width: emuToPx(bounds.cx, 1) }}>
-          <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
+          <FigureArea panels={panels} callouts={callouts} assetUrl={assetUrl} />
         </div>}
       </div>
     </div>

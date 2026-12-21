@@ -76,7 +76,9 @@ impl From<StoreError> for ApiError {
             | StoreError::Audit(_)
             | StoreError::Write(
                 sop_writer::WriteError::CellTextLimit { .. }
-                | sop_writer::WriteError::TableOverflow { .. },
+                | sop_writer::WriteError::NoStepSpace { .. }
+                | sop_writer::WriteError::TableOverflow { .. }
+                | sop_writer::WriteError::InvalidText { .. },
             ) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

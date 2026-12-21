@@ -42,7 +42,10 @@ pub struct ViewOrder {
     pub context: Option<Vec<String>>,
     /// 出图时隐藏的实例路径。
     pub hidden: Option<Vec<String>>,
-    /// 版式图位序号，从 0 起。双面出图时背面放在下一个图位。
+    /// 同工序的第几张图纸；从 1 起，省略时使用主表。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure_page: Option<u32>,
+    /// 当前图纸的版式图位序号，从 0 起。双面出图时背面放在同页的下一个图位。
     pub slot: usize,
     /// 把图位分成几格，这张图只占其中一格；不填时占满整个图位。新图替换它覆盖到的旧图。
     /// 不能与双面出图同用。
@@ -449,11 +452,16 @@ pub(crate) async fn order(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
-/// 图在页上的位置编号：整个图位是 `0`，分格时如 `0_1of2`。面板和标注编号都带上它。
-pub(crate) fn place(slot: usize, cell: Option<PanelCell>) -> String {
+/// 图位 ID 在每张图纸内独立；主表保留原有的 `0`、`0_1of2`。
+pub(crate) fn place(slot: usize, figure_page: u32, cell: Option<PanelCell>) -> String {
+    let position = if figure_page == 1 {
+        slot.to_string()
+    } else {
+        format!("{slot}p{figure_page}")
+    };
     match cell {
-        Some(cell) => format!("{slot}_{}of{}", cell.index, cell.count),
-        None => slot.to_string(),
+        Some(cell) => format!("{position}_{}of{}", cell.index, cell.count),
+        None => position,
     }
 }
 
@@ -465,6 +473,16 @@ pub(crate) async fn queue(
     mut order: ViewOrder,
     agent: Option<AgentView>,
 ) -> ApiResult<RenderJob> {
+    if order
+        .focus
+        .iter()
+        .filter_map(|target| target.label.as_deref())
+        .any(|label| label.contains('\u{fffd}'))
+    {
+        return Err(ApiError::bad_request(
+            "焦点标注含有乱码替换字符（U+FFFD），请核对零件名称后重试",
+        ));
+    }
     let exe = state
         .solidcraft
         .clone()
@@ -477,13 +495,26 @@ pub(crate) async fn queue(
             ));
         }
     }
+    let figure_page = order.figure_page.unwrap_or(1);
+    if figure_page == 0 {
+        return Err(ApiError::bad_request("图纸页号从 1 起"));
+    }
     let sides = match order.side {
-        Side::Both => vec![(Side::Front, order.slot), (Side::Back, order.slot + 1)],
+        Side::Both => vec![
+            (Side::Front, order.slot),
+            (
+                Side::Back,
+                order
+                    .slot
+                    .checked_add(1)
+                    .ok_or_else(|| ApiError::bad_request("背面图位超出范围"))?,
+            ),
+        ],
         side => vec![(side, order.slot)],
     };
     let places: Vec<String> = sides
         .iter()
-        .map(|&(_, slot)| place(slot, order.cell))
+        .map(|&(_, slot)| place(slot, figure_page, order.cell))
         .collect();
     let wanted: Vec<usize> = sides.iter().map(|&(_, slot)| slot).collect();
     let (id, page) = (project_id.clone(), page_id.clone());
@@ -605,10 +636,13 @@ pub(crate) async fn queue(
         .into_iter()
         .zip(rects)
         .map(|((side, slot), rect)| ViewRequest {
-            view_id: format!("{PANEL_PREFIX}{page_id}_{}", place(slot, order.cell)),
+            view_id: format!(
+                "{PANEL_PREFIX}{page_id}_{}",
+                place(slot, figure_page, order.cell)
+            ),
             callout_prefix: format!(
                 "{CALLOUT_PREFIX}{page_id}_{}_{step_tag}_",
-                place(slot, order.cell)
+                place(slot, figure_page, order.cell)
             ),
             purpose: order.purpose,
             style: order.style,
@@ -1051,7 +1085,10 @@ mod tests {
         );
         assert!(PanelCell { index: 2, count: 2 }.check().is_err());
         assert!(PanelCell { index: 0, count: 5 }.check().is_err());
-        assert_eq!(place(0, Some(PanelCell { index: 1, count: 3 })), "0_1of3");
+        let cell = Some(PanelCell { index: 1, count: 3 });
+        assert_eq!(place(0, 1, cell), "0_1of3");
+        assert_eq!(place(0, 2, cell), "0p2_1of3");
+        assert_eq!(place(0, 2, None), "0p2");
     }
 
     fn jobs(entries: &[(&str, &str, Option<&str>, RenderJobState)]) -> Jobs {

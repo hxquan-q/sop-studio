@@ -269,6 +269,7 @@ pub(super) fn check(app: &AppState, ctx: &Ctx, mut graph: Value) -> ApiResult<Ch
         &summary,
         &route.operations,
         &route.registrations,
+        &route.paths_by_operation,
         &edges,
     ))
     .map_err(|_| ApiError::internal("无法标识装配图"))?;
