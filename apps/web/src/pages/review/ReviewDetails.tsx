@@ -1,6 +1,7 @@
-import { ArrowRight, ArrowUpRight, BadgeCheck, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
-import { useLayoutEffect, useRef, type MouseEvent, type Ref } from "react";
+import { ArrowRight, ArrowUpRight, BadgeCheck, CircleAlert, CircleCheck, CircleDashed, ClipboardCheck, FileX, ListOrdered, PenLine } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type MouseEvent, type Ref } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
 import { FindingList } from "@/components/FindingList";
@@ -124,11 +125,19 @@ function WorkbookChange({ change, pages, status }: { change: FileChange; pages: 
         <>
           <dl className="@container/compare min-w-0 overflow-hidden rounded-md border">
             <div className="grid min-w-0 @min-[21rem]/compare:grid-cols-2">
-              <div className="min-w-0 bg-muted/35 px-2.5 py-2">
-                <dt className={muted}>修改前</dt><dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.before || "（空）"}</dd>
+              <div className="min-w-0 bg-destructive-soft/25 px-2.5 py-2 dark:bg-destructive-soft/15">
+                <dt className={cn(muted, "flex items-center gap-1")}>
+                  {change.before && <span aria-hidden="true" className="font-mono font-semibold text-destructive">-</span>}
+                  <span>修改前</span>
+                </dt>
+                <dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.before || "（空）"}</dd>
               </div>
-              <div className="min-w-0 border-t px-2.5 py-2 @min-[21rem]/compare:border-t-0 @min-[21rem]/compare:border-l">
-                <dt className={muted}>修改后</dt><dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.after || "（空）"}</dd>
+              <div className="min-w-0 border-t bg-success-soft/25 px-2.5 py-2 @min-[21rem]/compare:border-t-0 @min-[21rem]/compare:border-l dark:bg-success-soft/15">
+                <dt className={cn(muted, "flex items-center gap-1")}>
+                  {change.after && <span aria-hidden="true" className="font-mono font-semibold text-success">+</span>}
+                  <span>修改后</span>
+                </dt>
+                <dd className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{change.after || "（空）"}</dd>
               </div>
             </div>
           </dl>
@@ -164,6 +173,20 @@ function ReviewFindings({ audit, pages, isLatest, revision, projectId, hasOrderC
   const linkedPages = isLatest ? pages.filter((page) => audit?.findings.some((finding) => finding.pageId === page.id)) : [];
   const links = useRef(new Map<string, HTMLAnchorElement>());
   const binding = `${revision.number}:${revision.file.sha256}`;
+  const [severityFilter, setSeverityFilter] = useState<"all" | "blocking" | "review">("all");
+  const [query, setQuery] = useState("");
+  const findings = audit?.findings ?? [];
+  const blockingCount = findings.filter((finding) => finding.severity === "blocking").length;
+  const reviewCount = findings.length - blockingCount;
+  const keyword = query.trim().toLowerCase();
+  const visible = findings.filter((finding) => {
+    if (severityFilter === "blocking" && finding.severity !== "blocking") return false;
+    if (severityFilter === "review" && finding.severity === "blocking") return false;
+    if (!keyword) return true;
+    return [finding.pageId ?? "", finding.message, finding.expected ?? "", finding.actual ?? "",
+      pages.find((page) => page.id === finding.pageId)?.sheetName ?? ""].join("\n").toLowerCase().includes(keyword);
+  });
+  const clearFilters = () => { setSeverityFilter("all"); setQuery(""); };
 
   useLayoutEffect(() => {
     const state = window.history.state;
@@ -199,7 +222,30 @@ function ReviewFindings({ audit, pages, isLatest, revision, projectId, hasOrderC
   };
   return (
     <WorkbenchSection title="独立复审" meta={audit && `发现 ${audit.findings.length} 项`} bodyClassName="mt-0">
-      {audit ? <FindingList findings={audit.findings} variant="inset" renderAction={renderFigure} /> : <p className={muted}>未审计</p>}
+      {audit ? <>
+        {audit.findings.length > 1 && <div className="mb-3 flex min-w-0 flex-wrap items-center gap-2">
+          <div role="group" aria-label="筛选复审发现" className="flex min-w-0 flex-wrap items-center gap-1">
+            <Button type="button" size="xs" variant="outline" aria-pressed={severityFilter === "all"}
+              className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+              onClick={() => setSeverityFilter("all")}>全部 {findings.length}</Button>
+            {blockingCount > 0 && <Button type="button" size="xs" variant="outline" aria-pressed={severityFilter === "blocking"}
+              className="rounded-full aria-pressed:border-destructive aria-pressed:bg-destructive-soft aria-pressed:text-destructive"
+              onClick={() => setSeverityFilter("blocking")}>阻断 {blockingCount}</Button>}
+            {reviewCount > 0 && <Button type="button" size="xs" variant="outline" aria-pressed={severityFilter === "review"}
+              className="rounded-full aria-pressed:border-warning aria-pressed:bg-warning-soft aria-pressed:text-warning"
+              onClick={() => setSeverityFilter("review")}>待核 {reviewCount}</Button>}
+          </div>
+          {audit.findings.length >= 4 && <Input aria-label="筛选发现" placeholder="按页或说明筛选…" value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            className="h-7 min-w-32 flex-1 text-xs @min-[30rem]/canvas:max-w-60" />}
+        </div>}
+        {audit.findings.length > 0 && visible.length === 0 ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>无匹配发现</span>
+            <Button type="button" size="xs" variant="outline" onClick={clearFilters}>清除筛选</Button>
+          </div>
+        ) : <FindingList findings={visible} variant="inset" renderAction={renderFigure} />}
+      </> : <p className={muted}>未审计</p>}
       {audit?.findings.length === 0 && hasOrderChange && (
         <p className="mt-1 text-xs text-muted-foreground">独立复审无发现，不代表文件级次序变动已被人工确认。</p>
       )}
@@ -237,23 +283,64 @@ function ReviewChanges({ revision, diff, pages, gate, confirmations, focusRef }:
     return "unknown";
   };
   const changes = diff?.changes ?? [];
+  const [changeFilter, setChangeFilter] = useState<"all" | "unchecked">("all");
+  const [query, setQuery] = useState("");
+  const isUncovered = (change: FileChange) => change.kind === "field" ? !change.covered : evidenceStatus(change) !== "confirmed";
+  const uncovered = changes.filter(isUncovered).length;
+  const keyword = query.trim().toLowerCase();
+  const visible = changes.filter((change) => {
+    if (changeFilter === "unchecked" && !isUncovered(change)) return false;
+    if (!keyword) return true;
+    const page = change.pageId ? pages.find((item) => item.id === change.pageId) : undefined;
+    return [
+      change.pageId ?? "", page?.sheetName ?? "",
+      change.kind === "field" ? refLabel(change.field) : "",
+      change.kind === "field" ? change.before : "",
+      change.kind === "field" ? change.after : "",
+      change.kind === "fileOnly" ? change.description : "",
+    ].join("\n").toLowerCase().includes(keyword);
+  });
+  const clearFilters = () => { setChangeFilter("all"); setQuery(""); };
   const groups = [
-    { label: "工作簿级证据", rows: changes.filter(isWorkbookChange) },
-    { label: "工作表与字段证据", rows: changes.filter((change) => !isWorkbookChange(change)) },
+    { label: "工作簿级证据", rows: visible.filter(isWorkbookChange) },
+    { label: "工作表与字段证据", rows: visible.filter((change) => !isWorkbookChange(change)) },
   ].filter(({ rows }) => rows.length > 0);
   return (
     <div ref={focusRef} role="group" aria-label="当前修订的文件证据" tabIndex={-1}
       className="min-w-0 scroll-mt-3 rounded-lg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
       <WorkbenchSection title="文件差异" meta={parent !== undefined && <code className="text-xs">R{parent} → R{revision.number}</code>}
-        bodyClassName={hasChanges ? "-mx-4 -mb-4 divide-y border-t" : undefined}>
+        bodyClassName={hasChanges ? "-mx-4 -mb-4 border-t" : undefined}>
         {parent === undefined ? <p className={muted}>初始修订</p> : !diff ? <p className={muted}>无对比记录</p>
-          : !diff.changes.length ? <p className={muted}>与上一修订无差异</p>
-            : groups.map(({ label, rows }) => <div key={label} className="min-w-0">
-              {groups.length > 1 && <h3 className="bg-muted/30 px-4 py-1.5 text-xs font-semibold text-muted-foreground">{label}</h3>}
-              <ul aria-label={label} className="divide-y">
-                {rows.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} status={evidenceStatus(change)} />)}
-              </ul>
-            </div>)}
+          : !diff.changes.length ? <p className={muted}>与上一修订无差异</p> : <>
+            {changes.length >= 2 && <div className="flex min-w-0 flex-wrap items-center gap-2 bg-muted/20 px-4 py-2">
+              <div role="group" aria-label="筛选文件差异" className="flex min-w-0 flex-wrap items-center gap-1">
+                <Button type="button" size="xs" variant="outline" aria-pressed={changeFilter === "all"}
+                  className="rounded-full aria-pressed:border-primary aria-pressed:bg-primary-soft aria-pressed:text-primary"
+                  onClick={() => setChangeFilter("all")}>全部 {changes.length}</Button>
+                {uncovered > 0 && <Button type="button" size="xs" variant="outline" aria-pressed={changeFilter === "unchecked"}
+                  className="rounded-full aria-pressed:border-warning aria-pressed:bg-warning-soft aria-pressed:text-warning"
+                  onClick={() => setChangeFilter("unchecked")}>仅看未覆盖 {uncovered}</Button>}
+              </div>
+              {changes.length >= 4 && <Input aria-label="筛选差异" placeholder="按工作表或字段筛选…" value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                className="h-7 min-w-32 flex-1 text-xs @min-[30rem]/canvas:max-w-60" />}
+            </div>}
+            {visible.length === 0 ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-2 px-4 py-3 text-xs text-muted-foreground">
+                <span>无匹配差异</span>
+                <Button type="button" size="xs" variant="outline" onClick={clearFilters}>清除筛选</Button>
+              </div>
+            ) : (
+              <div className="divide-y">
+                {groups.map(({ label, rows }) => <div key={label} className="min-w-0">
+                  {groups.length > 1 && <h3 className="bg-muted/30 px-4 py-1.5 text-xs font-semibold text-muted-foreground">{label}</h3>}
+                  <ul aria-label={label} className="divide-y">
+                    {rows.map((change, index) => <WorkbookChange key={index} change={change} pages={pages} status={evidenceStatus(change)} />)}
+                  </ul>
+                </div>)}
+              </div>
+            )}
+          </>}
       </WorkbenchSection>
     </div>
   );
@@ -286,6 +373,8 @@ function SigningLedger({
   const nextRole = signOrder.find((role) => !signatures.some((item) => item.role === role));
   const signKey = nextRole ? decisionKey(nextRole) : "";
   const verified = countVerifiedArchiveSignatures(revision, signatures);
+  const verifiedRoles = new Set(signOrder.filter((role) => signatures.some((item) =>
+    item.revision === revision.number && item.role === role && item.sha256 === revision.file.sha256)));
   const needsConfirmation = isLatest && gate?.gate === "needsConfirmation";
   return (
     <WorkbenchSection title="人工签审" meta={`已核验 ${verified} / ${signOrder.length} 个角色`}>
@@ -331,19 +420,33 @@ function SigningLedger({
           </Button>
         ) : <p className={muted}>未确认</p>}
       </div>}
+      <div aria-hidden="true" className="mb-2 flex items-center gap-1">
+        {signOrder.map((role) => (
+          <span key={role} className={cn("h-1.5 min-w-0 flex-1 rounded-full",
+            verifiedRoles.has(role) ? "bg-success" : role === nextRole ? "bg-primary/40" : "bg-muted")} />
+        ))}
+      </div>
       <ul aria-label="签署角色" className="divide-y rounded-md border">
         {signOrder.map((role) => {
           const signature = signatures.find((item) => item.role === role);
+          const verifiedRole = verifiedRoles.has(role);
+          const current = isLatest && role === nextRole;
           return (
-            <li key={role} className="grid min-w-0 grid-cols-[2.5rem_minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-1 px-3 py-2 text-xs">
-              <span className="text-muted-foreground">{signRoleLabels[role]}</span>
+            <li key={role} className={cn("grid min-w-0 grid-cols-[1rem_2.5rem_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-3 py-2 text-xs",
+              current && "bg-muted/35")}>
+              {signature
+                ? verifiedRole
+                  ? <CircleCheck aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+                  : <CircleAlert aria-hidden="true" className="size-3.5 shrink-0 text-destructive" />
+                : <CircleDashed aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />}
+              <span className="col-start-2 text-muted-foreground">{signRoleLabels[role]}</span>
               {signature ? (
                 <>
-                  <strong className="min-w-0 wrap-anywhere">{signature.name}</strong>
-                  <DigestMatch sha256={signature.sha256} revision={revision} />
-                  <time dateTime={signature.signedAt} className="col-start-2 col-end-4 text-muted-foreground">{formatDateTime(signature.signedAt)}</time>
+                  <strong className="col-start-3 min-w-0 wrap-anywhere">{signature.name}</strong>
+                  <span className="col-start-4"><DigestMatch sha256={signature.sha256} revision={revision} /></span>
+                  <time dateTime={signature.signedAt} className="col-start-3 col-end-5 text-muted-foreground">{formatDateTime(signature.signedAt)}</time>
                 </>
-              ) : <span className="col-start-3 text-muted-foreground">未签署</span>}
+              ) : <span className="col-start-4 text-muted-foreground">未签署</span>}
             </li>
           );
         })}
@@ -359,8 +462,9 @@ export function ReviewDetails({ revision, diff, changesRef, audit, gate, pages, 
 }) {
   const showEvidenceFirst = audit?.verdict !== "blocked" && gate?.gate === "needsConfirmation"
     && !!diff?.changes.some(isWorkbookChange);
-  const findings = <ReviewFindings audit={audit} pages={pages} isLatest={isLatest} revision={revision} projectId={projectId} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />;
-  const evidence = <ReviewChanges revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} focusRef={changesRef} />;
+  const binding = `${revision.number}:${revision.file.sha256}`;
+  const findings = <ReviewFindings key={`findings:${binding}`} audit={audit} pages={pages} isLatest={isLatest} revision={revision} projectId={projectId} hasOrderChange={!!diff?.changes.some(worksheetOrderEvidence)} />;
+  const evidence = <ReviewChanges key={`evidence:${binding}`} revision={revision} diff={diff} pages={pages} gate={gate} confirmations={confirmations} focusRef={changesRef} />;
   return (
     <div className="grid min-w-0 items-start gap-4 @min-[51rem]/canvas:grid-cols-[minmax(0,1.55fr)_minmax(16.5rem,1fr)]">
       <div className="grid min-w-0 gap-4">

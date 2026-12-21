@@ -1,5 +1,5 @@
-import { ArrowUpRight, ChevronDown, Download, FileSpreadsheet, History } from "lucide-react";
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, FileSpreadsheet, History } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
@@ -23,11 +23,39 @@ const freshnessLabels: Record<Freshness, { label: string; tone: WorkbenchTone }>
   unknown: { label: "无法核验快照", tone: "neutral" },
 };
 
-function ReviewFact({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+function ReviewFact({ label, children, className }: { label: ReactNode; children: ReactNode; className?: string }) {
   return (
     <div className={cn("flex min-w-0 flex-col items-start gap-1", className)}>
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="min-w-0 max-w-full text-sm wrap-anywhere">{children}</dd>
+    </div>
+  );
+}
+
+function RevisionStepper({ revisions, current }: { revisions: readonly Revision[]; current: number }) {
+  const index = revisions.findIndex((item) => item.number === current);
+  const previous = index >= 0 ? revisions[index + 1] : undefined;
+  const next = index > 0 ? revisions[index - 1] : undefined;
+  return (
+    <div role="group" aria-label="修订切换" className="flex items-center">
+      {previous
+        ? <Button asChild size="icon-sm" variant="outline" className="rounded-r-none">
+          <a href={routeHref({ page: "review", revision: previous.number })} aria-label="上一修订">
+            <ChevronLeft aria-hidden="true" />
+          </a>
+        </Button>
+        : <Button type="button" size="icon-sm" variant="outline" className="rounded-r-none" disabled aria-label="上一修订">
+          <ChevronLeft aria-hidden="true" />
+        </Button>}
+      {next
+        ? <Button asChild size="icon-sm" variant="outline" className="-ml-px rounded-l-none">
+          <a href={routeHref({ page: "review", revision: next.number })} aria-label="下一修订">
+            <ChevronRight aria-hidden="true" />
+          </a>
+        </Button>
+        : <Button type="button" size="icon-sm" variant="outline" className="-ml-px rounded-l-none" disabled aria-label="下一修订">
+          <ChevronRight aria-hidden="true" />
+        </Button>}
     </div>
   );
 }
@@ -92,6 +120,7 @@ export function WorkbookRevision({
   const filename = current.file.path.split(/[/\\]/).pop() || current.file.path;
 
   const digestName = /^[a-f0-9]{64}\.xlsx$/i.test(filename) && filename.toLowerCase() === `${current.file.sha256}.xlsx`.toLowerCase();
+  const [copied, setCopied] = useState(false);
 
   useLayoutEffect(() => {
     if (isLatest && focusAfterReturn.current) {
@@ -99,6 +128,21 @@ export function WorkbookRevision({
       titleRef.current?.focus();
     }
   }, [isLatest]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  async function copyDigest() {
+    try {
+      await navigator.clipboard.writeText(current.file.sha256);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   return (
     <section aria-label={`当前修订 R${current.number}`} tabIndex={-1}
@@ -129,12 +173,15 @@ export function WorkbookRevision({
               <Download data-icon="inline-start" />下载 XLSX
             </a>
           </Button>
-          {revisions.length > 1 && <RevisionHistory revisions={revisions} current={current.number} verdicts={verdicts} />}
+          {revisions.length > 1 && <>
+            <RevisionStepper revisions={revisions} current={current.number} />
+            <RevisionHistory revisions={revisions} current={current.number} verdicts={verdicts} />
+          </>}
         </div>
       </div>
 
       <Separator />
-      <dl className="grid min-w-0 grid-cols-2 items-start gap-x-3 gap-y-3 bg-muted/35 px-4 py-3 @min-[34rem]/canvas:grid-cols-4 @min-[48rem]/canvas:px-5"
+      <dl className="grid min-w-0 grid-cols-2 items-start gap-x-3 gap-y-3 bg-muted/35 px-4 py-3 @min-[34rem]/canvas:grid-cols-4 @min-[34rem]/canvas:gap-x-0 @min-[34rem]/canvas:[&>div]:px-3 @min-[34rem]/canvas:[&>div+div]:border-l @min-[34rem]/canvas:[&>div+div]:border-border/50 @min-[34rem]/canvas:[&>div:first-child]:pl-0 @min-[34rem]/canvas:[&>div:last-child]:pr-0 @min-[48rem]/canvas:px-5"
         aria-label="工作簿状态">
         <ReviewFact label="生成快照"><WorkbenchStatus tone={snapshot.tone}>{snapshot.label}</WorkbenchStatus></ReviewFact>
         <ReviewFact label="独立复审">{verdict ? <VerdictBadge verdict={verdict} /> : <WorkbenchStatus>未审计</WorkbenchStatus>}</ReviewFact>
@@ -157,7 +204,16 @@ export function WorkbookRevision({
         </ReviewFact>
         <ReviewFact label="创建时间"><time dateTime={current.createdAt} className="text-xs">{formatDateTime(current.createdAt)}</time></ReviewFact>
         <ReviewFact label="文件大小"><span className="text-xs">{formatBytes(current.file.size)}</span></ReviewFact>
-        <ReviewFact label="SHA-256" className="col-span-full @min-[41rem]/canvas:col-span-1"><code className="block text-[11px] break-all select-all">{current.file.sha256}</code></ReviewFact>
+        <ReviewFact className="col-span-full @min-[41rem]/canvas:col-span-1"
+          label={<span className="flex min-w-0 items-center gap-1">
+            <span>SHA-256</span>
+            <Button type="button" variant="ghost" size="icon-xs" className="-my-1"
+              aria-label="复制 SHA-256" data-copied={copied || undefined} onClick={() => { void copyDigest(); }}>
+              {copied ? <Check aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}
+            </Button>
+          </span>}>
+          <code className="block text-[11px] break-all select-all">{current.file.sha256}</code>
+        </ReviewFact>
       </dl>
 
       {projectId && !useDownloadAttribute && <RevisionReceiptDownload

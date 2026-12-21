@@ -1,8 +1,9 @@
 import { PanelRightClose } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useGroupRef, type Layout, type LayoutChangedMeta } from "react-resizable-panels";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useIsNarrow } from "@/hooks/use-mobile";
@@ -19,9 +20,18 @@ import { isNewProductRoute, navigate, navigateProjectRoute, parseRoute, routeHre
 import type { FolderState } from "../model/FolderState";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
-import { LayoutPage } from "../pages/layout/LayoutPage";
 import { shownOperation } from "../pages/operation/OperationPage";
-import { SettingsPage } from "../pages/settings/SettingsPage";
+
+const LayoutPage = lazy(() => import("../pages/layout/LayoutPage").then(({ LayoutPage }) => ({ default: LayoutPage })));
+const SettingsPage = lazy(() => import("../pages/settings/SettingsPage").then(({ SettingsPage }) => ({ default: SettingsPage })));
+
+function RouteChunkFallback() {
+  return (
+    <div className="flex h-full items-center justify-center">
+      <Spinner aria-label="读取中" className="size-5 text-muted-foreground" />
+    </div>
+  );
+}
 import { CanvasFrame, canvasArea, useCanvasNav, type CanvasArea } from "./CanvasFrame";
 import { AgentSidebar, useConversationOverviews } from "./AgentSidebar";
 import { SettingsNav } from "./SettingsNav";
@@ -412,8 +422,8 @@ export function WorkbenchShell({ project, chat, badge, children }: {
           ? <SettingsNav route={route} project={activeProject} folder={chat.folder}
             folderStatusUnknown={chat.folderStatusUnknown} revisions={chat.revisions} settings={settings} />
           : undefined}>
-        {route.page === "settings" ? <SettingsPage />
-          : route.page === "layout" ? <LayoutPage key={route.draftId} draftId={route.draftId} />
+        {route.page === "settings" ? <Suspense fallback={<RouteChunkFallback />}><SettingsPage /></Suspense>
+          : route.page === "layout" ? <Suspense fallback={<RouteChunkFallback />}><LayoutPage key={route.draftId} draftId={route.draftId} /></Suspense>
           : children(route)}
       </CanvasFrame>
     </section>
