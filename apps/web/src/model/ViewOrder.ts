@@ -34,7 +34,11 @@ context?: Array<string>,
  */
 hidden?: Array<string>, 
 /**
- * 版式图位序号，从 0 起。双面出图时背面放在下一个图位。
+ * 同工序的第几张图纸；从 1 起，省略时使用主表。
+ */
+figurePage?: number, 
+/**
+ * 当前图纸的版式图位序号，从 0 起。双面出图时背面放在同页的下一个图位。
  */
 slot: number, 
 /**

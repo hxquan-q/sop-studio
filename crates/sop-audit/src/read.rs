@@ -185,7 +185,7 @@ pub struct CalloutRead {
 }
 
 pub fn callout(sheet: &Sheet, grid: &Grid, id: &str) -> Option<CalloutRead> {
-    let s = shape(sheet, id)?;
+    let s = shape(sheet, id).filter(|shape| !shape.hidden)?;
     let ShapeKind::Sp {
         adj1, adj2, text, ..
     } = &s.kind

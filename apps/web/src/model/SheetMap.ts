@@ -3,6 +3,7 @@ import type { CalloutStyle } from "./CalloutStyle";
 import type { CellField } from "./CellField";
 import type { CheckboxMap } from "./CheckboxMap";
 import type { SheetGrid } from "./SheetGrid";
+import type { StepCapacity } from "./StepCapacity";
 import type { TableMap } from "./TableMap";
 import type { TextFormats } from "./TextFormats";
 
@@ -17,7 +18,11 @@ printArea: string,
 /**
  * 单值字段所在的单元格。
  */
-fields: Array<CellField>, materials: TableMap, tools: TableMap, 
+fields: Array<CellField>, 
+/**
+ * 母版步骤区的印刷容量；旧版式未登记时保留历史步骤格写法。
+ */
+stepsCapacity?: StepCapacity, materials: TableMap, tools: TableMap, 
 /**
  * 版本记录。
  */

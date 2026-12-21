@@ -5,6 +5,7 @@ import type { CompanyLibrary } from "../../model/CompanyLibrary";
 import type { IngestRecord } from "../../model/IngestRecord";
 import type { Page } from "../../model/Page";
 import type { Project } from "../../model/Project";
+import type { SheetPreview as WorksheetData } from "../../model/SheetPreview";
 import { routeHref } from "../../lib/route";
 import { OperationPage } from "./OperationPage";
 import { RenderForm } from "./RenderForm";
@@ -84,23 +85,30 @@ it("键盘选中纸面字段才打开检查器，返回后焦点回到该格", a
   await waitFor(() => expect(inspector).toHaveFocus());
 });
 
-it("从已校验的 Agent 配图进入时，返回纸面定位同一工作表和图位", async () => {
+it.each([false, true])("已校验的配图只高亮所属图纸，返回纸面仍聚焦原图位（续图：%s）", async (continuation) => {
   const image = "media/0123456789abcdef.png";
-  const panel = { ...page.panels[0]!, id: "Panel_sheet-2_1", image };
+  const panel = { ...page.panels[0]!, id: continuation ? "Panel_sheet-2_0p2" : "Panel_sheet-2_1", image };
   const panelFocus = { projectId: project.id, id: panel.id, image };
   const destination = { page: "operation" as const, operationId: page.operationId, pageId: page.id };
   window.history.replaceState(null, "", routeHref({ ...destination, panelFocus }));
-  render(<TooltipProvider><OperationPage project={project} library={null} review={null}
+  const fetcher = vi.spyOn(globalThis, "fetch");
+  const view = (target?: typeof panelFocus) => <TooltipProvider><OperationPage project={project} library={null} review={null}
     pages={[{ ...page, panels: [...page.panels, panel] }]} operationId={page.operationId} pageId={page.id}
-    panelFocus={panelFocus} assetUrl={url} hideList /></TooltipProvider>);
+    panelFocus={target} assetUrl={url} hideList liveWorksheet /></TooltipProvider>;
+  const ui = render(view(panelFocus));
 
   const inspector = screen.getByRole("complementary", { name: "工序检查器" });
+  const paper = within(screen.getByRole("region", { name: "作业指导书纸面" }));
+  const focusGroup = continuation ? within(paper.getByRole("group", { name: "图纸页 2" })) : paper;
+  expect(focusGroup.getByRole("button", { name: panel.id })).toHaveAttribute("aria-pressed", "true");
+  if (continuation) expect(paper.getByRole("group", { name: "图纸页 1" })).not.toContainElement(focusGroup.getByRole("button", { name: panel.id }));
   expect(within(inspector).getByRole("img", { name: "当前工序配图" })).toHaveAttribute("src", url(image));
   fireEvent.click(within(inspector).getByRole("button", { name: "返回纸面" }));
+  ui.rerender(view());
   expect(window.location.hash).toBe(routeHref(destination));
   expect(screen.queryByRole("complementary", { name: "工序检查器" })).not.toBeInTheDocument();
-  const target = within(screen.getByRole("region", { name: "作业指导书纸面" })).getByRole("button", { name: panel.id });
-  await waitFor(() => expect(target).toHaveFocus());
+  await waitFor(() => expect(focusGroup.getByRole("button", { name: panel.id })).toHaveFocus());
+  expect(fetcher).not.toHaveBeenCalled();
 });
 
 it("纸面目录定位到真实段落，不改变工序路由", async () => {
@@ -125,6 +133,19 @@ it("对比模式把真实原图和草稿图列在工序图下，不改变当前�
   expect(figures.getByRole("img", { name: "原图" })).toHaveAttribute("src", "/files/original.png");
   expect(figures.getByRole("img", { name: "草稿图" })).toHaveAttribute("src", "/files/new.png");
   expect(figures.getByRole("button", { name: "草稿图 · Panel_sheet-2_0" })).toHaveStyle({ width: "100%", height: "100%" });
+});
+
+it("纸面预览分开显示不同图纸页，同图位不重叠且保留相对坐标", () => {
+  const first = page.panels[0]!;
+  const right = { ...first, id: "Panel_sheet-2_1", rect: { ...first.rect, x: 20 } };
+  const continuation = { ...first, id: "Panel_sheet-2_0p2", image: "second.png" };
+  render(<SheetPreview page={{ ...page, panels: [first, right, continuation] }} assetUrl={url} />);
+  const primary = within(screen.getByRole("group", { name: "图纸页 1" }));
+  const extra = within(screen.getByRole("group", { name: "图纸页 2" }));
+  expect(primary.queryByRole("button", { name: continuation.id })).not.toBeInTheDocument();
+  expect(extra.queryByRole("button", { name: first.id })).not.toBeInTheDocument();
+  expect(primary.getByRole("button", { name: right.id })).toHaveStyle({ left: "50%" });
+  expect(extra.getByRole("button", { name: continuation.id })).toHaveStyle({ left: "0%", width: "50%" });
 });
 
 it("提交局部双面图保留受控实例的完整标识和精确图位，渲染失败可在原表单重试", async () => {
@@ -227,7 +248,7 @@ it("按版式地址选择单格和区域，读取当前值，并通过工作表�
   fireEvent.click(screen.getByRole("button", { name: /核对盖板/ }));
   expect(screen.getByRole("complementary", { name: "工序检查器" })).toBeVisible();
 });
-it("点击聊天中的续页地址，定位当前真实工作表的合并格，重复点击也恢复焦点", async () => {
+it("从物理续页点击同一聊天地址，回主表定位合并格后仍可手动翻页", async () => {
   const { App } = await import("../../App");
   const at = "2026-01-01T00:00:00Z";
   const model = { providerId: "p", model: "local" };
@@ -254,10 +275,16 @@ it("点击聊天中的续页地址，定位当前真实工作表的合并格，�
       grid: { columnsEmu: Array(4).fill(400000), rowsEmu: [250000, 300000], maxDigitWidthPx: 7 },
       cells: [{ cell: "A1", text: "模板固定标签" }, { cell: "B2", text: "【草稿】就位" }],
     },
+    "/api/projects/sample/pages/sheet-2/worksheet?part=2": {
+      sheet: "实体附表", area: "A1:B1", orientation: "landscape", merges: [], shapes: [],
+      grid: { columnsEmu: [400000, 400000], rowsEmu: [250000], maxDigitWidthPx: 7 },
+      cells: [{ cell: "A1", text: "附表内容" }],
+    },
   };
   const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
     const data = responses[String(input)] ?? (/\/(drafts|proposals|comments)$/.test(String(input)) ? [] : undefined);
-    return data ? Response.json(data) : new Response(null, { status: 404 });
+    return data ? Response.json(data, String(input).includes("/worksheet") ? { headers: { "x-sop-worksheet-parts": "2" } } : undefined)
+      : new Response(null, { status: 404 });
   });
   vi.stubGlobal("EventSource", class {
     onmessage?: (event: { data: string }) => void;
@@ -275,8 +302,10 @@ it("点击聊天中的续页地址，定位当前真实工作表的合并格，�
     const first = await screen.findByRole("button", { name: "A1" });
     expect(first).toHaveTextContent("模板固定标签");
     for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByRole("button", { name: "下一张工作表" }));
+      expect(await screen.findByRole("article", { name: "作业指导书 · 实体附表" })).toHaveTextContent("附表内容");
       fireEvent.click(link);
-      const merged = screen.getByRole("button", { name: "B2" });
+      const merged = await screen.findByRole("button", { name: "B2" });
       await waitFor(() => expect(merged).toHaveFocus());
       expect(screen.getByLabelText("名称框")).toHaveTextContent("B2");
       expect(screen.getByLabelText("编辑栏")).toHaveTextContent("【草稿】就位");
@@ -315,6 +344,95 @@ it("Agent 写入后重读真实工作表时保留旧表和选区，不再抢走�
     expect(screen.getByLabelText("名称框")).toHaveTextContent("B1");
     expect(input).toHaveFocus();
     expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally {
+    fetcher.mockRestore();
+  }
+});
+
+it("翻过物料续页后，只显示并可选择实际图纸工作表里的配图与标注", async () => {
+  const main = { ...page.panels[0]!, image: "media/fedcba9876543210.png" };
+  const figure = { ...main, id: "Panel_sheet-2_0p2_1of2", image: "media/0123456789abcdef.png" };
+  const firstMark = { id: "main-mark", panelId: main.id, text: "主表标注", rect: main.rect, tip: { x: 5, y: 5 } };
+  const mark = { ...firstMark, id: "figure-mark", panelId: figure.id, text: "续页标注", tip: { x: 142875, y: 142875 } };
+  const omitted = { ...mark, id: "omitted-mark", text: "未写入标注" };
+  const current = { ...page, panels: [main, figure], callouts: [firstMark, mark, omitted] };
+  const rect = { x: 95250, y: 95250, cx: 190500, cy: 95250 };
+  const picture = (name: string, id = 1): WorksheetData["shapes"][number] => ({ id, kind: "picture", name, rect, text: "" });
+  const annotation = ({ id, text }: Page["callouts"][number], x = rect.x): WorksheetData["shapes"][number] =>
+    ({ id: 3, kind: "shape", name: id, text, rect: { x, y: rect.y, cx: 47625, cy: 47625 } });
+  const sheets: [string, WorksheetData["shapes"]][] = [
+    ["实际主工作表", [picture(main.id), { ...picture(figure.id, 2), kind: "shape" }, annotation(firstMark)]],
+    ["物料工作表", [annotation(firstMark)]],
+    ["实际图纸工作表", [picture(figure.id), annotation(mark, 190500)]],
+  ];
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const part = Number(String(input).split("?part=")[1] ?? 1);
+    const [sheet, shapes] = sheets[part - 1]!;
+    const data: WorksheetData = {
+      sheet, area: "A1:B2", orientation: "landscape", merges: [], shapes, cells: [],
+      grid: { columnsEmu: [400000, 400000], rowsEmu: [250000, 250000], maxDigitWidthPx: 7 },
+    };
+    return Response.json(data, { headers: { "x-sop-worksheet-parts": String(sheets.length) } });
+  });
+  render(<TooltipProvider><OperationPage project={project} library={null} review={null}
+    pages={[current]} operationId={page.operationId} pageId={page.id} liveWorksheet assetUrl={url} hideList /></TooltipProvider>);
+  const next = () => screen.getByRole("button", { name: "下一张工作表" });
+  const sheet = (name: string) => screen.findByRole("article", { name: `作业指导书 · ${name}` });
+  const first = within(await sheet("实际主工作表"));
+  expect(screen.getByText("实际主工作表")).toBeVisible();
+  expect(first.getByRole("button", { name: main.id })).toBeVisible();
+  expect(first.getByRole("button", { name: firstMark.text })).toBeVisible();
+  expect(first.queryByRole("button", { name: figure.id })).not.toBeInTheDocument();
+
+  fireEvent.click(next());
+  const materials = within(await sheet("物料工作表"));
+  expect(materials.queryByRole("button", { name: main.id })).not.toBeInTheDocument();
+  expect(materials.queryByText(firstMark.text)).not.toBeInTheDocument();
+  expect(materials.queryByRole("button", { name: figure.id })).not.toBeInTheDocument();
+  fireEvent.click(next());
+  const figures = within(await sheet("实际图纸工作表"));
+  expect(screen.getByText("实际图纸工作表")).toBeVisible();
+  expect(figures.getByRole("button", { name: figure.id }).querySelector("img")).toHaveAttribute("src", url(figure.image));
+  expect(figures.queryByRole("button", { name: main.id })).not.toBeInTheDocument();
+  expect(figures.queryByText(firstMark.text)).not.toBeInTheDocument();
+  expect(figures.queryByText(omitted.text)).not.toBeInTheDocument();
+  const callout = figures.getByRole("button", { name: mark.text });
+  expect(callout).toHaveStyle({ left: "50%" });
+  fireEvent.keyDown(callout, { key: "Enter" });
+  expect(callout).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("complementary", { name: "工序检查器" })).toHaveTextContent(mark.text);
+  expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual([
+    "/api/projects/sample/pages/sheet-2/worksheet",
+    "/api/projects/sample/pages/sheet-2/worksheet?part=2",
+    "/api/projects/sample/pages/sheet-2/worksheet?part=3",
+  ]);
+});
+
+it("在同一道工序里翻阅物料续页，物料缩减后回到主表", async () => {
+  let count = 2;
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const continuation = String(input).endsWith("/worksheet?part=2");
+    if (continuation && count === 1) return Response.json({ error: "没有该续页" }, { status: 404 });
+    return Response.json({
+      sheet: continuation ? "物料续页" : page.sheetName, area: "A1:A1", orientation: "landscape",
+      merges: [], shapes: [], grid: { columnsEmu: [400000], rowsEmu: [250000], maxDigitWidthPx: 7 },
+      cells: [{ cell: "A1", text: continuation ? "第 25 项材料" : "工序主表" }],
+    }, { headers: { "x-sop-worksheet-parts": String(count) } });
+  });
+  const show = (current: Page) => <TooltipProvider><OperationPage project={project} library={null} review={null}
+    pages={[current]} operationId={page.operationId} pageId={page.id} liveWorksheet assetUrl={url} hideList /></TooltipProvider>;
+  try {
+    const view = render(show(page));
+    expect(await screen.findByRole("button", { name: "A1" })).toHaveTextContent("工序主表");
+    expect(screen.getByRole("button", { name: "上一张工作表" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "下一张工作表" }));
+    expect(await screen.findByRole("button", { name: "A1" })).toHaveTextContent("第 25 项材料");
+    expect(screen.getByRole("button", { name: "下一张工作表" })).toBeDisabled();
+    expect(screen.getByRole("article", { name: "作业指导书 · 物料续页" })).toBeInTheDocument();
+    count = 1;
+    view.rerender(show({ ...page, materials: [] }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "A1" })).toHaveTextContent("工序主表"));
+    expect(screen.queryByRole("navigation", { name: "工序工作表分页" })).not.toBeInTheDocument();
   } finally {
     fetcher.mockRestore();
   }

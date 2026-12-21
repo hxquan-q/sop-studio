@@ -117,8 +117,7 @@ impl Store {
             .into_iter()
             .find(|layout| layout.id == page.layout_id)
             .ok_or_else(|| StoreError::NotFound(format!("版式 {}", page.layout_id)))?;
-        let table = &layout.map.materials;
-        let capacity = table.rows as usize * table.groups.len();
+        let capacity = layout.map.materials.capacity();
         let other_pages = self.pages(id)?;
         let op_code = &project.route[op_index].code;
         check_kind_change(update.kind, op_code, &other_pages)?;
@@ -261,13 +260,13 @@ pub(crate) fn build_materials(
     op_index: usize,
     page_id: &str,
     other_pages: &[Page],
-    capacity: usize,
+    capacity: u32,
     no_new_material: bool,
     inputs: Vec<RecipeMaterial>,
 ) -> Result<Vec<MaterialLine>> {
-    if inputs.len() > capacity {
+    if capacity == 0 && !inputs.is_empty() {
         return Err(StoreError::Invalid(format!(
-            "本页版式最多可填写 {capacity} 行物料"
+            "工序页 {page_id} 的版式没有可写的物料行，请核对版式"
         )));
     }
     let mut materials = Vec::with_capacity(inputs.len());

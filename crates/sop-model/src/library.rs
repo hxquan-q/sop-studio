@@ -34,13 +34,16 @@ pub struct Layout {
 /// 母版工作表的受管区域。母版里其余内容（静态文字、样式、打印设置、固定插图）原样保留。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct SheetMap {
     pub grid: SheetGrid,
     /// 打印区域，如 `A1:AD47`。
     pub print_area: String,
     /// 单值字段所在的单元格。
     pub fields: Vec<CellField>,
+    /// 母版步骤区的印刷容量；旧版式未登记时保留历史步骤格写法。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_capacity: Option<StepCapacity>,
     pub materials: TableMap,
     pub tools: TableMap,
     /// 版本记录。
@@ -51,6 +54,18 @@ pub struct SheetMap {
     pub panel_slots: Vec<String>,
     pub formats: TextFormats,
     pub callout_style: CalloutStyle,
+}
+
+/// 步骤文字在受控模板中的可印刷容量。行数包含自动折行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StepCapacity {
+    /// 步骤格（含合并区域）的范围，用来核对返稿有无裁切。
+    pub range: String,
+    /// 每行可印刷的半角字宽单位；全角文字使用两单位。
+    pub columns: u32,
+    pub rows: u32,
 }
 
 /// 母版的行列尺寸，单位 EMU。
@@ -110,6 +125,12 @@ pub struct TableMap {
     pub bottom_up: bool,
     /// 各组的列，前一组填满再用下一组。
     pub groups: Vec<Vec<ColumnMap>>,
+}
+
+impl TableMap {
+    pub fn capacity(&self) -> u32 {
+        self.rows.saturating_mul(self.groups.len() as u32)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

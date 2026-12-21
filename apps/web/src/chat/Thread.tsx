@@ -25,7 +25,7 @@ import { cn } from "@/lib/utils";
 import { BrandMark } from "../shell/BrandMark";
 import { ApiError } from "../lib/api";
 import { answerQuestion, approvePlan, cancelImport, cancelRender, engineerName, rememberEngineer, resumeTurn, revertTurn, stopSubAgent } from "../lib/chat";
-import { formatBytes, sourceKindLabels } from "../lib/labels";
+import { formatBytes, panelPositionLabel, sourceKindLabels } from "../lib/labels";
 import { projectRouteHref, routeHref, selectedProjectId, type Route } from "../lib/route";
 import { mappedCell } from "../lib/worksheetCell";
 import type { Actor } from "../model/Actor";
@@ -1039,12 +1039,12 @@ function Changes({ turn, ctx }: { turn: TurnView; ctx: ThreadContext }) {
               {images.length > 0 && (
                 <div className="flex min-w-0 flex-wrap gap-1.5 px-2 pb-1.5">
                   {images.map((image) => {
-                    const { id, projectId, pageId, slot } = image.entry;
+                    const { id, projectId, pageId, slot, figurePage } = image.entry;
                     return image.kind === "current"
                       ? <PanelPreview key={JSON.stringify([projectId, pageId, id, image.entry.image])} entry={image.entry}
                           project={workspace?.project.name} operation={operationLabel} />
                       : <Badge key={JSON.stringify([projectId, pageId, id])} variant="outline" className="text-muted-foreground">
-                          图位 {slot} · 历史配图
+                          {panelPositionLabel({ slot, figurePage })} · 历史配图
                         </Badge>;
                   })}
                 </div>

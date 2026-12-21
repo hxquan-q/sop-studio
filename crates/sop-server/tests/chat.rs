@@ -222,7 +222,7 @@ async fn choose_instance(h: &Harness, page: &Page, occurrence: &str) -> TestResu
 }
 
 #[tokio::test]
-async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> TestResult {
+async fn invalid_recipe_preserves_saved_review_and_check_reports_the_cell() -> TestResult {
     let mut h = harness(LONG, LONG).await?;
     let mut lib = library()?;
     lib.layouts.clear(); // Use the same built-in workbook choice as a new project.
@@ -249,7 +249,7 @@ async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> 
     let recipe_uri = format!("{root}/pages/{}/recipe", page.id);
     let review_uri = format!("{root}/review");
     let generate_uri = format!("{root}/generate");
-    let recipe = |step| {
+    let recipe = |step: String| {
         json!({
             "by": "示例工程师", "basis": "合成工序依据", "kind": "assembly",
             "hsf": false, "esd": false, "noNewMaterial": true,
@@ -291,12 +291,12 @@ async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> 
     assert_eq!(current["revision"], 1, "{current}");
     assert_eq!(current["current"], true, "{current}");
 
-    let long = "检".repeat(32_767); // Authoring is allowed; numbered export is not.
+    let garbled = "核对\u{fffd}装配面";
     let (status, saved) = h
-        .http(Method::POST, &recipe_uri, Some(recipe(long.clone())))
+        .http(Method::POST, &recipe_uri, Some(recipe(garbled.into())))
         .await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(saved["steps"][0] == long, "草稿保存不能截断");
+    assert_eq!(saved["steps"][0], garbled, "草稿保存必须保留待修复原文");
     let (status, review) = h.http(Method::GET, &review_uri, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -338,7 +338,7 @@ async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> 
     let (status, result) = h.http(Method::POST, &generate_uri, None).await?;
     let message = result["error"].as_str().ok_or("没有生成错误")?;
     assert!(
-        [page.id.as_str(), "A5", "32767"]
+        [page.id.as_str(), "A5", "U+FFFD"]
             .iter()
             .all(|text| message.contains(text)),
         "{result}"
@@ -365,7 +365,7 @@ async fn overlong_recipe_preserves_saved_review_and_check_reports_the_cell() -> 
     assert!(
         checked["problems"][0]
             .as_str()
-            .is_some_and(|problem| problem.contains("A5") && problem.contains("32767")),
+            .is_some_and(|problem| problem.contains("A5") && problem.contains("U+FFFD")),
         "{checked}"
     );
     let completed = h

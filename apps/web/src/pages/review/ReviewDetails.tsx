@@ -6,7 +6,7 @@ import { Separator } from "@/components/ui/separator";
 import { WorkbenchSection, WorkbenchStatus } from "@/components/workbench";
 import { FindingList } from "@/components/FindingList";
 import { SourceList } from "@/components/SourceList";
-import { formatDateTime, refLabel, signGateReasons, signRoleLabels } from "@/lib/labels";
+import { formatDateTime, panelPosition, refLabel, signGateReasons, signRoleLabels } from "@/lib/labels";
 import { projectRouteHref, routeHref } from "@/lib/route";
 import { cn } from "@/lib/utils";
 import type { AuditResult } from "../../model/AuditResult";
@@ -152,8 +152,10 @@ function savedFigure(finding: Finding, pages: readonly Page[]) {
   const { pageId, target, expected, actual } = finding;
   // 与审计器的结构化图像摘要发现一致，不从文案、工作表名或图位序号猜测。
   if (!pageId || target.kind !== "panel" || finding.severity !== "review" ||
-    finding.id !== `${pageId}:panel:${target.id}:image` ||
     !expected?.match(/^[0-9a-f]{16}$/) || !actual?.match(/^[0-9a-f]{16}$/) || expected === actual) return;
+  const figurePage = panelPosition(pageId, target.id)?.figurePage;
+  const sheetScope = figurePage ? `figure-sheet:${figurePage}:` : "";
+  if (finding.id !== `${pageId}:${sheetScope}panel:${target.id}:image`) return;
   const matchingPages = pages.filter((page) => page.id === pageId);
   if (matchingPages.length !== 1) return;
   const page = matchingPages[0]!;

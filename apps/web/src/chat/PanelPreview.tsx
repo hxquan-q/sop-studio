@@ -6,11 +6,12 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { projectFileUrl } from "../lib/api";
+import { panelPosition, panelPositionLabel, type PanelPosition } from "../lib/labels";
 import type { PageWrite } from "../model/PageWrite";
 import type { Workspace } from "./labels";
-import { CadPanelImage, panelPosition, previewCad, type PreviewCad } from "./CadPanelImage";
+import { CadPanelImage, previewCad, type PreviewCad } from "./CadPanelImage";
 
-type PreviewLocation = { id: string; pageId: string; projectId: string; sheet: string; slot: number; cell?: string };
+type PreviewLocation = PanelPosition & { id: string; pageId: string; projectId: string; sheet: string };
 type Preview = PreviewLocation & { image: string; cad?: PreviewCad };
 export type PanelArtifact =
   | { kind: "current"; entry: Preview }
@@ -124,7 +125,7 @@ function PanelPreviewContent({ url, label, panelId, cad }: { url: string; label:
 
 export function PanelPreview({ entry, project, operation }: { entry: Preview; project?: string; operation?: string }) {
   const context = [project, operation, entry.sheet].filter(Boolean);
-  const position = ["图位 " + entry.slot, entry.cell].filter(Boolean).join(" · ");
+  const position = panelPositionLabel(entry);
   const action = "预览当前" + position;
   const title = [action, ...context, entry.id].join(" · ");
   const description = [...context, position, entry.id].join(" · ");

@@ -21,6 +21,10 @@ pub enum AuditError {
     CellRef(String),
     #[error("公司库里没有版式 {0}")]
     MissingLayout(String),
+    #[error("工序页 {page} 的版式没有可写的物料行（第 {seq} 项无法复审）")]
+    NoMaterialSlots { page: String, seq: u32 },
+    #[error("工序页 {page} 的版式不能容纳第 {step} 步，请调整步骤区版式")]
+    NoStepSpace { page: String, step: usize },
     #[error("当前项目还没有工序页，请先导入资料或建立工序页，再回收 Excel。")]
     ExcelReturnNoProjectPages,
     #[error("没有收到工作簿内容。请重新选择本项目实际保存好的 .xlsx 文件，再上传。")]
@@ -41,6 +45,10 @@ pub enum AuditError {
         "没有找到与当前项目匹配的工序工作表。请从当前项目下载工作簿编辑，保留工作表名称，再上传。"
     )]
     ExcelReturnNoMatchingSheets,
+    #[error(
+        "返稿工作表 {sheet} 的{location}含有乱码替换字符（U+FFFD），请核对原文，修正后再上传。"
+    )]
+    ExcelReturnInvalidText { sheet: String, location: String },
 }
 
 impl AuditError {
@@ -52,6 +60,7 @@ impl AuditError {
             Self::ExcelReturnPasswordProtected => Some("excelReturnPasswordProtected"),
             Self::ExcelReturnUnreadable => Some("excelReturnUnreadable"),
             Self::ExcelReturnNoMatchingSheets => Some("excelReturnNoMatchingSheets"),
+            Self::ExcelReturnInvalidText { .. } => Some("excelReturnInvalidText"),
             _ => None,
         }
     }

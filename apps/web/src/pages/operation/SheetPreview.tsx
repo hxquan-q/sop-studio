@@ -6,12 +6,14 @@ import type { MaterialAttr } from "../../model/MaterialAttr";
 import type { Page } from "../../model/Page";
 import type { TextSection } from "../../model/TextSection";
 import { cn } from "@/lib/utils";
+import { figureBounds } from "../../lib/emu";
 import { refHits } from "../../lib/fieldRef";
 import {
   documentFieldLabels,
   formatQuantity,
   headerFieldLabels,
   materialAttrLabels,
+  panelPosition,
   roleLabel,
   signRoleLabels,
   textSectionLabels,
@@ -202,6 +204,18 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
   const { select, drafts, compare } = usePreview();
   const sheetId = useId();
   const panelChanges = compare ? drafts.filter((entry) => entry.target.kind === "panel") : [];
+  const figures = new Map<number, { panels: Page["panels"]; callouts: Page["callouts"]; changes: typeof panelChanges }>();
+  const figureNumber = (id: string) => panelPosition(page.id, id)?.figurePage ?? 1;
+  function figurePage(number: number) {
+    const figuresHere = figures.get(number) ?? { panels: [], callouts: [], changes: [] };
+    figures.set(number, figuresHere);
+    return figuresHere;
+  }
+  figurePage(1);
+  for (const panel of page.panels) figurePage(figureNumber(panel.id)).panels.push(panel);
+  for (const callout of page.callouts) figurePage(figureNumber(callout.panelId)).callouts.push(callout);
+  for (const change of panelChanges) if (change.target.kind === "panel") figurePage(figureNumber(change.target.id)).changes.push(change);
+  const bounds = figureBounds(page.panels, page.callouts);
   const sectionProps = (kind: keyof typeof sheetSections) => ({
     id: `${sheetId}-${kind}`, "aria-label": sheetSections[kind], tabIndex: -1,
   });
@@ -239,11 +253,17 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
       </div>
 
       <section {...sectionProps("figure")} className="grid min-w-0 gap-2 border-b border-border/80 p-3">
-        <FigureArea panels={page.panels} callouts={page.callouts} assetUrl={assetUrl} />
-        {panelChanges.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
-          <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>
-          <PanelComparison before={change.before} after={change.after} assetUrl={assetUrl} large />
-        </div>)}
+        {[...figures].sort(([a], [b]) => a - b).map(([number, { panels, callouts, changes }]) => (
+          <div key={number} role={figures.size > 1 ? "group" : undefined} aria-label={figures.size > 1 ? `图纸页 ${number}` : undefined}
+            className="grid min-w-0 gap-2 [&+&]:border-t [&+&]:pt-2">
+            {figures.size > 1 && <h3 className="text-xs font-medium">图纸页 {number}</h3>}
+            <FigureArea panels={panels} callouts={callouts} assetUrl={assetUrl} bounds={panels.length || callouts.length ? bounds : null} />
+            {changes.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
+              <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>
+              <PanelComparison before={change.before} after={change.after} assetUrl={assetUrl} large />
+            </div>)}
+          </div>
+        ))}
       </section>
 
       <section {...sectionProps("materials")} className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] border-b border-border/80 [&>*+*]:border-l [&>*+*]:border-border/80 @max-[640px]/sheet:grid-cols-1 @max-[640px]/sheet:[&>*+*]:border-l-0 @max-[640px]/sheet:[&>*+*]:border-t">

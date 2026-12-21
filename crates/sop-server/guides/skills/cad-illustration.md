@@ -8,7 +8,7 @@
 
 - 已分料的工序先用 `assembly_materials({pageId})` 查每项物料的 `qtyPage`、`qtyProduct`、`bomRow`、`drawingNo`、`specification`、`occurrences`、`reliable`、`weak`、`contested`、`weakTotal`、`contestedTotal`、`designationDraft`、`cadSelection` 和 `reason`。`status` 为 `needsDesignation`，或 `reason` 为 `onlyWeakCandidates`、`noCandidates`、`tooFewReliableInstances` 等时按 `bom-allocation` 调查：必要时先用 `propose_material` 关联未匹配实例，再用 `write_page` 把本页实例写进该物料的 `occurrences` 草稿；不因实例未定停下出图。候选多于分料时，对照工序原文、前序用料、相邻件位姿和实测接触关系；不能按候选顺序截取。
 - 指认齐本工序实例后按这个顺序出图：用已指认或可靠的实例调用 `cad_assembly_views` 试拍，用 `view_image({artifactSha256})` 逐张核对颜色分组、遮挡和小零件；不满意按该图返回的 `retake` 重拍，确认后把每张图的 `reuse` 补上 `slot`（或 `cell`）调用 `render` 正式出图，再用 `render_status` 和 `view_image` 核对。局部配合图一组一张：一次 `detail` 选一组安装组；多组分别试拍，或在 `render` 里用 `cell` 分格排入同一图位。
-- 两图沿用同一实例标签。强调色的 `label` 可明确给出 `1:名称`（黄）、`2:名称`（红）、`3:名称`（绿）。各物料按组用同一前缀；白模是环境参照。共享定义无法区分时看 `findings` 和真实图片，不按颜色认件或计数。
+- 两图沿用同一实例标签。强调色的 `label` 可明确给出 `1:名称`（黄）、`2:名称`（红）、`3:名称`（绿）。装配定位图中已核实为同一规格的一组实例填相同标签，不在每个标签手填数量；Studio 按相同标签和相同组件定义汇总此视图的实际选中实例，标注指向一处代表位置；需要逐孔编号和定位时用 `perHole`。白模是环境参照。共享定义无法区分时看 `findings` 和真实图片，不按颜色认件或计数。
 - 在 `views` 中分别核对 `location` 的基准和安装位、`detail` 的搭接轮廓和朝向。定位图中小零件用局部图补充，不能为放大目标丢掉定位参照。焦点互相遮挡时保留配合的双方，换侧向观察；用 `view_image({artifactSha256})` 可回看其中一张。`surfaceHit` 只说明命中，不证明整件可见。图像不能证明夹紧力、尺寸或工步顺序。
 
 ## 独立展示与复合结构隔离渲染
@@ -95,11 +95,12 @@
 | 只检查成品外观？ | 确需全貌才用 `overview`。没有三维对象的清洗、烘烤、测试等工序，不用整机图凑数。 |
 
 - 先按 `slots[].slot` 看对应的版式范围 `range`、已有图 `image`，`draft` 为真是还没确认的草稿图。只有一格时优先回答本工序最容易出错的问题；有两格且确有两种意图时，分别放定位与局部细节。焦点件分散在几处，或一个预制件、组件要分几部分看清时，用 `cell` 把一个图位分成 2 到 4 格，每格出一张局部图，各自填 `focus`、`context` 和 `intent`；分格不能与 `side: both` 同用。新图替换它覆盖到的旧图（整个图位换成分格或反过来），已有分格列在 `slots[].cells`。`slot` 从 0 起，`side: both` 还占用紧接的下一格。图位已有配图且无遮挡、无错误时不重复排队；不挪用别的工序、别的图位作替身。
+- 每张图要在成品里看得清。需要保留总览又要放大局部、图位已经用完时，在 `render.order` 设置 `figurePage: 2`（后续为 3、4 等），复用同工序版式里的 `slot`。不覆盖首页，也不新建工序。`render_targets` 返回已有 `figurePages`；查续页具体图位或重出时，同时传相同 `figurePage`、`slot` 和可选 `cell`。不填 `figurePage` 与填 1 一样。
 - 用 `render` 指定 `pageId`，在 `order` 中填 `purpose`、`slot`、`side`、`intent` 和 `focus`。`focus[].occurrence` 抄 `occurrences` 或候选的 `occurrence`，不拼路径，不拿 `label` 当实例路径；`focus[].label` 写件名或位置编号，不带序号前缀。图位放不下全部标注框时，Studio 把同名焦点件合成一个标注并注明件数，每件的锚点照常保留。`context`、`hidden` 只用已核实的实例路径，不以隐藏目标件或补画不存在的件处理遮挡。
 - 爆炸图：`focus` 填装入件，`context` 填被装入的腔体或基座。不填 `explode.direction` 时沿「参照件中心 → 焦点件中心」移开；装入方向不是这个方向时，按世界坐标给出 `explode.direction`。`distance` 一般不填。焦点件只在出图时临时移开，出图后复原，不改模型。
 - 剖视图：`origin` 取在要看的位置上，`normal` 指向要剖掉的一侧；相机从剖掉的一侧看向剖面，标注只落在保留下来的材料上。`side` 只能填 `front`；要看另一侧，把 `normal` 反过来另出一张。
-- 工程师要求按原选择重出时，用 `render_targets({pageId, slot})`（分格的图加 `cell`）读该图位已保存的实例、角色和方向，`selectors` 有 `next` 时按它续查。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
-- 同一图位还在排队的旧作业会被新排的替代。已被手动取消或替代的作业、缺模型的失败，不原样循环重排。
+- 工程师要求按原选择重出时，用 `render_targets({pageId, slot})`（续页加 `figurePage`，分格加 `cell`）读该图位已保存的实例、角色和方向，`selectors` 有 `next` 时按它续查。`materialEvidence` 是按当前本页 BOM 的对照，不是历史绑定；`cad` 为空就没有可复用的 CAD 配方。遇到原件变更、证据不明或空的 `intent`，先请工程师核对。
+- 同一工序、同一张图纸的同一图位还在排队时，旧作业会被新排的替代。已被手动取消或替代的作业、缺模型的失败，不原样循环重排。
 
 - 用户要看**某一个已确定的重复实例**时，先核对安装方位等依据，再只把该实例放进 `focus`。这是取景范围，不改变分料或整机用量。仍缺身份依据或工序分配不确定时停下问。
 - 需要干净零件外形时，局部图用 `style: "whiteModel"`；只看该件就不传 `context`，确需定位时才加参照，这时焦点件仍着色。固定视图用 `direction: "isometric"|"front"|"top"|"right"`，均按导入 STEP 全局坐标；`side: "back"` 取相反方向（俯视相反是仰视）。固定机位若遮挡不自动换角度；改选另一视图、减少无关参照或明确待核。没有指定角度则沿用自动避挡。

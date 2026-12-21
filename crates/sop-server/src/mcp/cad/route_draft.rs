@@ -11,6 +11,7 @@ mod workbook;
 struct Query {
     graph_id: String,
     path_id: Option<String>,
+    operation_id: Option<String>,
     #[serde(default)]
     offset: usize,
     #[serde(default)]
@@ -24,6 +25,7 @@ pub(super) fn schema() -> Value {
         json!({"graphId":text("本项目最新 cad_assembly_graph 返回的 graphId"),
         "offset":{"type":"integer","minimum":0},"export":{"type":"boolean","description":"首页同时归档完整独立 Excel 草稿"},
         "pathId":text("可选，同一 graphId 最近一次 cad_insertion_path 的 pathId，翻页保持不变"),
+        "operationId":text("可选，只查此工序相关的编制依据；翻页保持不变，不与 export 或 pathId 同用"),
         "stageSources":process::draft_stages_schema()}),
         &["graphId"],
     )
@@ -31,6 +33,11 @@ pub(super) fn schema() -> Value {
 
 pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Output> {
     let q: Query = parse(args)?;
+    if q.operation_id.is_some() && (q.export || q.path_id.is_some()) {
+        return Err(ApiError::bad_request(
+            "按工序查依据时不能同时导出整机草稿或带入试移报告",
+        ));
+    }
     if q.export {
         ctx.may_write()?;
         if q.offset != 0 {
@@ -85,12 +92,28 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
     if checked.id != q.graph_id {
         return Err(stale());
     }
+    if let Some(operation_id) = q.operation_id.as_deref()
+        && !checked
+            .route
+            .operations
+            .iter()
+            .any(|op| op.id == operation_id)
+    {
+        return Err(ApiError::bad_request("当前路线没有该可读工序"));
+    }
     let mut draft = build(&checked, stages)?;
     if let Some(report) = motion {
         draft.summary["pathId"] = report["pathId"].clone();
         draft.rows.insert(0, report);
     }
-    let digest = serde_json::to_vec(&(&checked.id, &draft.rows))
+    if let Some(operation_id) = q.operation_id.as_deref() {
+        scope_to_operation(
+            &mut draft.rows,
+            operation_id,
+            checked.route.paths_by_operation.get(operation_id),
+        );
+    }
+    let digest = serde_json::to_vec(&(&checked.id, &q.operation_id, &draft.rows))
         .map_err(|_| ApiError::internal("不能标识工序草稿"))?;
     let id = sop_store::sha256_hex(&digest);
     let mut output = Output::default();
@@ -108,9 +131,16 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
     page["stepSha256"] = json!(sha);
     page["summary"] = draft.summary;
     page["workbook"] = artifact;
-    page["note"] = json!(
-        "层级只表示已知动作的最早候选先后，同层无强制顺序。保留原工序，名称线索、模型数量、紧固阶段和力矩均待核。未写项目。翻页保持原格不变，同一 draftId 才能合并。"
-    );
+    page["note"] = if let Some(operation_id) = q.operation_id {
+        page["operationId"] = json!(operation_id);
+        json!(
+            "只列当前工序有登记或候选依据的动作、相邻关系和同组线索。组内候选可能归其他工序；没有结果不代表没有装配动作。核实前道产出、阶段和原格之后，通过 write_page 起草步骤，不将几何候选当成工艺裁定。翻页保持筛选及原格不变。"
+        )
+    } else {
+        json!(
+            "层级只表示已知动作的最早候选先后，同层无强制顺序。保留原工序，名称线索、模型数量、紧固阶段和力矩均待核。未写项目。翻页保持原格不变，同一 draftId 才能合并。"
+        )
+    };
     output.text = page.to_string();
     Ok(output)
 }
@@ -118,6 +148,53 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
 struct Draft {
     rows: Vec<Value>,
     summary: Value,
+}
+
+fn scope_to_operation(
+    rows: &mut Vec<Value>,
+    operation_id: &str,
+    registered_paths: Option<&BTreeSet<String>>,
+) {
+    let local = |row: &Value| {
+        row["operationId"] == operation_id
+            || row["beforeOperation"]["id"] == operation_id
+            || row["afterOperation"]["id"] == operation_id
+            || row["aRegistration"]["operationId"] == operation_id
+            || row["bRegistration"]["operationId"] == operation_id
+            || registered_paths.is_some_and(|paths| {
+                ["before", "after", "occurrence", "a", "b"]
+                    .into_iter()
+                    .filter_map(|key| row[key].as_str())
+                    .any(|path| paths.contains(path))
+            })
+    };
+    let mut groups = BTreeSet::new();
+    let mut interfaces = BTreeSet::new();
+    let mut batches = BTreeSet::new();
+    for row in rows.iter().filter(|row| local(row)) {
+        batches.extend(row["batch"].as_str().map(str::to_owned));
+        groups.extend(row["groupId"].as_u64());
+        groups.extend(list(&row["groups"]).filter_map(Value::as_u64));
+        interfaces.extend(row["interfaceId"].as_str().map(str::to_owned));
+        interfaces.extend(
+            list(&row["interfaces"])
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    rows.retain(|row| {
+        local(row)
+            || row["batch"].as_str().is_some_and(|id| batches.contains(id))
+            || row["interfaceId"]
+                .as_str()
+                .is_some_and(|id| interfaces.contains(id))
+            || (matches!(
+                row["kind"].as_str(),
+                Some("dependency" | "stage" | "material" | "deferred" | "review")
+            ) && row["groupId"]
+                .as_u64()
+                .is_some_and(|id| groups.contains(&id)))
+    });
 }
 
 // 只把实际出现的就位动作排入路线。成环及其下游不能获得可执行层级。
@@ -501,6 +578,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operation_scope_keeps_conflict_without_resolved_operations_and_its_group_reviews() {
+        let mut rows = vec![
+            json!({"kind":"dependency","groupId":1,"routeStatus":"conflict","before":"2","after":"3"}),
+            json!({"kind":"review","groupId":1,"occurrence":"4","obstacle":{"occurrence":"5"}}),
+            json!({"kind":"review","groupId":2,"occurrence":"6","obstacle":{"occurrence":"7"}}),
+            json!({"kind":"material","groupId":1,"occurrence":"3","batch":"G1-B1"}),
+            json!({"kind":"step","groupId":1,"occurrence":"2","batch":"G1-B1","hold":true,"holdReasons":["核对物料与登记"]}),
+            json!({"kind":"step","groupId":1,"occurrence":"9","batch":"G1-B2"}),
+        ];
+        let paths = BTreeSet::from(["3".into()]);
+        scope_to_operation(&mut rows, "op", Some(&paths));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["routeStatus"], "conflict");
+        assert_eq!(rows[1]["obstacle"]["occurrence"], "5");
+        assert_eq!(rows[3]["holdReasons"][0], "核对物料与登记");
+    }
+
+    #[test]
     fn held_predecessor_only_blocks_the_rod_it_obstructs() -> ApiResult<()> {
         let group = |id: u64, target: &str, rods: &[&str]| json!({"groupId":id,"target":target,"basis":"headSide","materials":[{"status":"candidate","occurrences":rods}]} );
         let place = |g: u64, target: &str, rod: &str| json!({"relation":"placeBeforeTighten","groupId":g,"before":target,"after":rod});
@@ -513,6 +608,7 @@ mod tests {
             route: Route {
                 operations: vec![],
                 registrations: Default::default(),
+                paths_by_operation: Default::default(),
                 summary: json!({}),
             },
             edges: vec![

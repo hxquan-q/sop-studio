@@ -1,10 +1,12 @@
 //! 对最终 XLSX 逐页复审：把文件里的实际内容与配方期望逐项比对。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use sha2::{Digest, Sha256};
 use sop_model::{
     AuditResult, CompanyLibrary, DocumentField, FieldRef, Finding, HeaderField, HeaderFlag, Layout,
-    MaterialAttr, Page, Project, Severity, SheetField, SignRole, Source, SourceKind, TableColumn,
-    TextSection, Verdict,
+    MaterialAttr, Page, PaginationError, PhysicalSheet, PhysicalSheetKind, Project, Severity,
+    SheetField, SignRole, Source, SourceKind, TableColumn, TextSection, Verdict, physical_sheets,
 };
 
 use crate::bom::{Allocation, BomRow};
@@ -62,7 +64,7 @@ pub fn audit_ingested(
 pub struct ReturnWorkbook(Workbook);
 
 impl ReturnWorkbook {
-    pub fn open(pages: &[Page], bytes: &[u8]) -> Result<Self> {
+    pub fn open(library: &CompanyLibrary, pages: &[Page], bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Err(AuditError::ExcelReturnEmpty);
         }
@@ -70,9 +72,14 @@ impl ReturnWorkbook {
             return Err(AuditError::ExcelReturnNoProjectPages);
         }
         let book = Workbook::open(bytes)?;
-        if !pages.iter().any(|page| book.has_sheet(&page.sheet_name)) {
+        if !pages.iter().any(|page| book.has_sheet(&page.sheet_name))
+            && !project_sheets(library, pages)?
+                .iter()
+                .any(|sheet| book.has_sheet(&sheet.page.sheet_name))
+        {
             return Err(AuditError::ExcelReturnNoMatchingSheets);
         }
+        book.check_return_text()?;
         Ok(Self(book))
     }
 
@@ -103,6 +110,158 @@ impl ReturnWorkbook {
     }
 }
 
+fn unordered_operation_sheets(
+    library: &CompanyLibrary,
+    project: Option<&Project>,
+    pages: &[Page],
+    book: &Workbook,
+    projected: &[PhysicalSheet<'_>],
+) -> Result<Vec<Finding>> {
+    let mut out = Vec::new();
+    for name in book.sheet_names().into_iter().filter(|name| {
+        !projected.iter().any(|sheet| sheet.page.sheet_name == *name)
+            && !project.is_some_and(|project| {
+                project.book.iter().any(|s| {
+                    s.sheet_name == *name
+                        && !matches!(
+                            s.kind,
+                            sop_model::SheetKind::Operation | sop_model::SheetKind::Continuation
+                        )
+                })
+            })
+    }) {
+        let sheet = book.sheet(name)?;
+        for page in pages.iter().filter(|page| page.continuation.is_none()) {
+            let layout = layout(library, &page.layout_id)?;
+            let code = field_cell(layout, SheetField::OperationCode)?.filter(|at| {
+                !read::field(&sheet, *at, SheetField::OperationCode)
+                    .trim()
+                    .is_empty()
+            });
+            let title = field_cell(layout, SheetField::OperationName)?;
+            let header = code
+                .map(|at| {
+                    (
+                        at,
+                        SheetField::OperationCode,
+                        page.header.operation_code.trim(),
+                        HeaderField::OperationCode,
+                    )
+                })
+                .or_else(|| {
+                    title.map(|at| {
+                        (
+                            at,
+                            SheetField::OperationName,
+                            page.header.operation_name.trim(),
+                            HeaderField::OperationName,
+                        )
+                    })
+                });
+            let header = header.filter(|(at, field, expected, _)| {
+                !expected.is_empty() && read::field(&sheet, *at, *field).trim() == *expected
+            });
+            let prefix = format!("Panel_{}_", page.id);
+            let picture = sheet
+                .shapes
+                .iter()
+                .find(|shape| shape.name.starts_with(&prefix))
+                .or_else(|| {
+                    header?;
+                    let grid = Grid::new(&layout.map.grid);
+                    sheet.shapes.iter().find(|shape| {
+                        matches!(shape.kind, ShapeKind::Pic { media: Some(_) })
+                            && layout
+                                .map
+                                .panel_slots
+                                .iter()
+                                .filter_map(|slot| grid.area(slot))
+                                .any(|(_, area)| {
+                                    contains_panel(
+                                        &area,
+                                        &shape.bounds(&grid),
+                                        PANEL_SLOT_TOLERANCE,
+                                    )
+                                })
+                    })
+                });
+            if header.is_none() && picture.is_none() {
+                continue;
+            }
+            let step_cell = field_cell(layout, SheetField::Steps)?.filter(|at| {
+                !read::field(&sheet, *at, SheetField::Steps)
+                    .trim()
+                    .is_empty()
+            });
+            let (key, what, target, at) = if let Some(picture) = picture {
+                (
+                    "figure",
+                    "本工序的图",
+                    FieldRef::Panel {
+                        id: picture.name.clone(),
+                    },
+                    None,
+                )
+            } else if let Some(at) = step_cell {
+                (
+                    "steps",
+                    "本工序的作业步骤",
+                    FieldRef::Text {
+                        section: TextSection::Steps,
+                        index: None,
+                    },
+                    Some(at),
+                )
+            } else if let Some((at, _, _, field)) = header
+                && read::rows(&sheet, &layout.map.materials)?
+                    .iter()
+                    .any(|row| {
+                        !row.text(TableColumn::PartNo).trim().is_empty()
+                            && !row.text(TableColumn::Qty).trim().is_empty()
+                    })
+            {
+                (
+                    "material",
+                    "本工序用料",
+                    FieldRef::Header { field },
+                    Some(at),
+                )
+            } else {
+                continue;
+            };
+            let unique = picture.is_some()
+                || code.is_some()
+                || pages
+                    .iter()
+                    .filter(|other| {
+                        other.continuation.is_none()
+                            && other.header.operation_name.trim()
+                                == page.header.operation_name.trim()
+                    })
+                    .count()
+                    == 1;
+            out.push(Finding {
+                id: format!("{}:unexpected-{key}-sheet:{name}", page.id),
+                severity: Severity::Blocking,
+                page_id: unique.then(|| page.id.clone()),
+                target,
+                message: format!(
+                    "工作表 {name} 有{what}，但不在当前装订中，请核对是否保留了旧续页"
+                ),
+                expected: None,
+                actual: Some(name.to_owned()),
+                sources: vec![Source {
+                    kind: SourceKind::ControlledSop,
+                    reference: at.map_or_else(|| name.to_owned(), |at| format!("{name}!{at}")),
+                    note: None,
+                }],
+            });
+            break;
+        }
+    }
+    Ok(out)
+}
+
 struct ProjectAudit<'a> {
     project: &'a Project,
     ingested: bool,
@@ -120,11 +279,53 @@ fn audit_book(
     let ingested = scope.as_ref().is_some_and(|scope| scope.ingested);
     let mut draft = !findings.is_empty();
     let mut allocation = Allocation::new(bom);
-    for page in pages {
+    let sheets = project_sheets(library, pages)?;
+    let sheets_with_steps: BTreeSet<_> = sheets
+        .iter()
+        .filter(|s| matches!(s.kind, PhysicalSheetKind::Steps(_)))
+        .map(|s| s.page.id.as_str())
+        .collect();
+    let positions: BTreeMap<_, _> = book
+        .sheet_names()
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, i))
+        .collect();
+    for pair in sheets
+        .windows(2)
+        .filter(|pair| pair[0].page.id == pair[1].page.id)
+    {
+        let (a, b) = (&pair[0].page, &pair[1].page);
+        if let (Some(&before), Some(&after)) = (
+            positions.get(a.sheet_name.as_str()),
+            positions.get(b.sheet_name.as_str()),
+        ) && after != before + 1
+        {
+            findings.push(Finding {
+                id: issue_id(b, pair[1].kind, "sheet:order"),
+                severity: Severity::Blocking,
+                page_id: Some(b.id.clone()),
+                target: FieldRef::Document {
+                    field: DocumentField::PageOf,
+                },
+                message: format!("工序续页 {} 应紧接在 {} 后", b.sheet_name, a.sheet_name),
+                expected: Some(b.document.page.to_string()),
+                actual: None,
+                sources: vec![Source {
+                    kind: SourceKind::ControlledSop,
+                    reference: b.sheet_name.clone(),
+                    note: None,
+                }],
+            });
+        }
+    }
+    for projected in &sheets {
+        let kind = projected.kind;
+        let page = &*projected.page;
         let layout = layout(library, &page.layout_id)?;
         if !book.has_sheet(&page.sheet_name) {
             findings.push(Finding {
-                id: format!("{}:sheet:missing", page.id),
+                id: issue_id(page, kind, "sheet:missing"),
                 severity: Severity::Blocking,
                 page_id: Some(page.id.clone()),
                 target: FieldRef::Header {
@@ -139,16 +340,17 @@ fn audit_book(
         }
         let sheet = book.sheet(&page.sheet_name)?;
         if sheet.hidden
-            && scope.as_ref().is_some_and(|scope| {
-                scope
-                    .project
-                    .book
-                    .iter()
-                    .any(|expected| expected.sheet_name == page.sheet_name && !expected.hidden)
-            })
+            && (kind != PhysicalSheetKind::Primary
+                || scope.as_ref().is_some_and(|scope| {
+                    scope
+                        .project
+                        .book
+                        .iter()
+                        .any(|expected| expected.sheet_name == page.sheet_name && !expected.hidden)
+                }))
         {
             findings.push(Finding {
-                id: format!("{}:sheet:hidden", page.id),
+                id: issue_id(page, kind, "sheet:hidden"),
                 severity: Severity::Blocking,
                 page_id: Some(page.id.clone()),
                 target: FieldRef::Header {
@@ -168,12 +370,30 @@ fn audit_book(
             &page.sheet_name,
             &read::rows(&sheet, &layout.map.materials)?,
         );
-        let sheet_drafts = draft::sheet_findings(layout, page, &sheet, ingested)?;
+        let paginated_steps = sheets_with_steps.contains(page.id.as_str());
+        let sheet_drafts =
+            draft::sheet_findings(layout, page, &sheet, ingested && !paginated_steps, kind)?;
+        let marked_continuation = kind != PhysicalSheetKind::Primary && !sheet_drafts.is_empty();
         draft |= !sheet_drafts.is_empty();
         findings.extend(sheet_drafts);
-        findings.extend(check_page(layout, page, &sheet, Some(book), ingested)?);
+        findings.extend(check_page(
+            layout,
+            projected,
+            &sheet,
+            Some(book),
+            ingested,
+            marked_continuation,
+            paginated_steps,
+        )?);
     }
     findings.extend(allocation.findings());
+    findings.extend(unordered_operation_sheets(
+        library,
+        scope.map(|scope| scope.project),
+        pages,
+        book,
+        &sheets,
+    )?);
     Ok(AuditResult {
         revision,
         verdict: if draft {
@@ -204,32 +424,81 @@ pub(crate) fn layout<'a>(library: &'a CompanyLibrary, id: &str) -> Result<&'a La
         .ok_or_else(|| AuditError::MissingLayout(id.to_owned()))
 }
 
-/// 复审一张工序页。只给工作表时，不能核对工作簿包内的图片字节。
+pub(crate) fn project_sheets<'a>(
+    library: &'a CompanyLibrary,
+    pages: &'a [Page],
+) -> Result<Vec<PhysicalSheet<'a>>> {
+    let input = pages
+        .iter()
+        .map(|page| Ok((page, layout(library, &page.layout_id)?)))
+        .collect::<Result<Vec<_>>>()?;
+    physical_sheets(input).map_err(pagination_error)
+}
+
+fn pagination_error(error: PaginationError) -> AuditError {
+    match error {
+        PaginationError::NoMaterialSlots { page_id, seq } => {
+            AuditError::NoMaterialSlots { page: page_id, seq }
+        }
+        PaginationError::NoStepSpace { page_id, step } => AuditError::NoStepSpace {
+            page: page_id,
+            step,
+        },
+    }
+}
+
+pub(crate) fn issue_id(page: &Page, kind: PhysicalSheetKind, key: &str) -> String {
+    match kind {
+        PhysicalSheetKind::Primary => format!("{}:{key}", page.id),
+        PhysicalSheetKind::Material(n) => format!("{}:material-sheet:{n}:{key}", page.id),
+        PhysicalSheetKind::Steps(n) => format!("{}:step-sheet:{n}:{key}", page.id),
+        PhysicalSheetKind::Figure(n) => format!("{}:figure-sheet:{n}:{key}", page.id),
+    }
+}
+
+/// 复审一张工序页的首张物理工作表。只给工作表时，不能核对包内的图片字节。
 pub fn audit_page(layout: &Layout, page: &Page, sheet: &Sheet) -> Result<Vec<Finding>> {
-    let mut findings = draft::sheet_findings(layout, page, sheet, false)?;
-    findings.extend(check_page(layout, page, sheet, None, false)?);
+    let pages = physical_sheets([(page, layout)]).map_err(pagination_error)?;
+    let first = &pages[0];
+    let mut findings = draft::sheet_findings(layout, &first.page, sheet, false, first.kind)?;
+    findings.extend(check_page(
+        layout,
+        first,
+        sheet,
+        None,
+        false,
+        false,
+        pages
+            .iter()
+            .any(|s| matches!(s.kind, PhysicalSheetKind::Steps(_))),
+    )?);
     Ok(findings)
 }
 
 fn check_page(
     layout: &Layout,
-    page: &Page,
+    projected: &PhysicalSheet<'_>,
     sheet: &Sheet,
     book: Option<&Workbook>,
     ingested: bool,
+    marked_continuation: bool,
+    paginated_steps: bool,
 ) -> Result<Vec<Finding>> {
     let mut check = Check {
         layout,
-        page,
+        page: &projected.page,
         sheet,
+        kind: projected.kind,
+        steps_text: &projected.steps_text,
+        step_affixes: &projected.step_affixes,
         findings: Vec::new(),
     };
     check.header()?;
     check.materials()?;
-    check.text(ingested)?;
+    check.text(ingested, paginated_steps)?;
     check.parameters()?;
     check.tools()?;
-    check.checkboxes(ingested);
+    check.checkboxes(ingested || marked_continuation);
     check.panels(book);
     check.callouts();
     check.document()?;
@@ -242,6 +511,9 @@ struct Check<'a> {
     layout: &'a Layout,
     page: &'a Page,
     sheet: &'a Sheet,
+    kind: PhysicalSheetKind,
+    steps_text: &'a str,
+    step_affixes: &'a [(String, String)],
     findings: Vec<Finding>,
 }
 
@@ -266,6 +538,12 @@ impl Check<'_> {
                 reference: format!("{sheet}!{at}"),
                 note: None,
             });
+        } else if self.kind != PhysicalSheetKind::Primary {
+            sources.push(Source {
+                kind: SourceKind::ControlledSop,
+                reference: sheet.clone(),
+                note: None,
+            });
         }
         let own = format!("{sheet}!");
         for s in issue.sources {
@@ -275,7 +553,7 @@ impl Check<'_> {
         }
         let some = |t: String| if t.is_empty() { None } else { Some(t) };
         self.findings.push(Finding {
-            id: format!("{}:{}", self.page.id, issue.key),
+            id: issue_id(self.page, self.kind, &issue.key),
             severity: issue.severity,
             page_id: Some(self.page.id.clone()),
             target: issue.target,
@@ -295,7 +573,11 @@ impl Check<'_> {
         Ok(field_cell(self.layout, field)?.map(|at| {
             (
                 at,
-                field_text(self.page, self.formats(), field),
+                if field == SheetField::Steps {
+                    self.steps_text.replace("\r\n", "\n").replace('\r', "\n")
+                } else {
+                    field_text(self.page, self.formats(), field)
+                },
                 read::field(self.sheet, at, field).to_owned(),
             )
         }))
@@ -349,7 +631,12 @@ impl Check<'_> {
                     message: "缺少物料行",
                     expected: expect::part_no(m, self.formats()),
                     actual: String::new(),
-                    cell: None,
+                    cell: matches!(self.kind, PhysicalSheetKind::Material(_))
+                        .then(|| {
+                            rows.get(m.seq.checked_sub(1)? as usize)?
+                                .cell(TableColumn::PartNo)
+                        })
+                        .flatten(),
                     sources: &m.sources,
                 });
                 continue;
@@ -368,6 +655,33 @@ impl Check<'_> {
                     cell: Some(cell),
                     sources: &m.sources,
                 });
+            }
+            if matches!(self.kind, PhysicalSheetKind::Material(_)) && !self.sheet.hidden {
+                for (column, attr) in [
+                    (TableColumn::PartNo, MaterialAttr::PartNo),
+                    (TableColumn::Qty, MaterialAttr::QtyPage),
+                ] {
+                    let Some(cell) = row.cell(column) else {
+                        continue;
+                    };
+                    let (reason, message) = if self.sheet.column_hidden(cell.col) {
+                        ("hidden-column", "物料续页的料号或用量列已隐藏")
+                    } else if self.sheet.print_area_excludes(cell) {
+                        ("print-area", "打印范围未包含物料续页的料号或用量")
+                    } else {
+                        continue;
+                    };
+                    self.push(Issue {
+                        key: format!("material:{}:{reason}:{cell}", m.part_no),
+                        severity: Severity::Blocking,
+                        target: part(attr),
+                        message,
+                        expected: "可见且在打印范围内".to_owned(),
+                        actual: cell.to_string(),
+                        cell: Some(cell),
+                        sources: &m.sources,
+                    });
+                }
             }
             let want = expect::quantity(&m.qty_page, self.formats());
             let got = row.text(TableColumn::Qty).trim().to_owned();
@@ -449,35 +763,53 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn text(&mut self, ingested: bool) -> Result<()> {
+    fn text(&mut self, ingested: bool, paginated_steps: bool) -> Result<()> {
         for (field, section, key) in TEXT_SECTIONS {
             let Some((at, want, got)) = self.field(field)? else {
                 continue;
             };
-            if ingested
-                && section == TextSection::Steps
-                && !want.trim().is_empty()
-                && !got.trim().is_empty()
-                && !self.sheet.hidden
-            {
-                let visibility = if self.sheet.cell_rows_hidden(at) {
+            if section == TextSection::Steps && !want.trim().is_empty() && !self.sheet.hidden {
+                let visibility = if let Some(capacity) = &self.layout.map.steps_capacity {
+                    let (_, end) = crate::cellref::parse_range(&capacity.range)?;
+                    if self.sheet.cell_area_end(at) != end
+                        || self.sheet.row_hidden(at.row)
+                        || self.sheet.column_hidden(at.col)
+                    {
+                        Some((
+                            "text:steps-hidden",
+                            "部分作业步骤区被隐藏或原合并区域被改动",
+                        ))
+                    } else if self.sheet.print_area_clips(at, end) {
+                        Some(("text:steps-print-area", "打印范围裁切了作业步骤区"))
+                    } else if !got.trim().is_empty()
+                        && !self.sheet.steps_fit(
+                            at,
+                            end,
+                            self.layout.map.grid.max_digit_width_px,
+                            &got,
+                        )
+                    {
+                        Some((
+                            "text:steps-capacity",
+                            "返稿的字号、折行或行列尺寸使作业步骤印不完整",
+                        ))
+                    } else {
+                        None
+                    }
+                } else if ingested && !got.trim().is_empty() && self.sheet.cell_rows_hidden(at) {
                     Some((
                         "text:steps-hidden",
                         "作业步骤区的行已全部隐藏，请恢复可见后重新交稿",
-                        "可见",
-                        "已隐藏",
                     ))
-                } else if self.sheet.print_area_excludes(at) {
+                } else if ingested && !got.trim().is_empty() && self.sheet.print_area_excludes(at) {
                     Some((
                         "text:steps-print-area",
                         "打印范围未包含任何作业步骤，请清除或调整打印范围后重新交稿",
-                        "打印范围含作业步骤",
-                        "打印范围不含作业步骤",
                     ))
                 } else {
                     None
                 };
-                if let Some((id, message, expected, actual)) = visibility {
+                if let Some((id, message)) = visibility {
                     self.push(Issue {
                         key: id.into(),
                         severity: Severity::Blocking,
@@ -486,22 +818,32 @@ impl Check<'_> {
                             index: None,
                         },
                         message,
-                        expected: expected.into(),
-                        actual: actual.into(),
+                        expected: "完整可见且在打印范围内".into(),
+                        actual: at.to_string(),
                         cell: Some(at),
                         sources: &[],
                     });
                 }
             }
-            if want.trim() != got.trim() {
+            let paged = section == TextSection::Steps && paginated_steps;
+            if (paged && want != got) || (!paged && want.trim() != got.trim()) {
+                let missing = paged && !has_all_step_parts(&got, self.step_affixes);
                 self.push(Issue {
                     key: format!("text:{key}"),
-                    severity: Severity::Review,
+                    severity: if missing {
+                        Severity::Blocking
+                    } else {
+                        Severity::Review
+                    },
                     target: FieldRef::Text {
                         section,
                         index: None,
                     },
-                    message: "文字与配方不同",
+                    message: if missing {
+                        "作业步骤的编号或续段缺失，请核对原工序"
+                    } else {
+                        "文字与配方不同"
+                    },
                     expected: want,
                     actual: got,
                     cell: Some(at),
@@ -591,9 +933,9 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn checkboxes(&mut self, ingested: bool) {
+    fn checkboxes(&mut self, require_decision: bool) {
         for cb in &self.layout.map.checkboxes {
-            let decided = !ingested || self.page.protection_decided(cb.flag);
+            let decided = !require_decision || self.page.protection_decided(cb.flag);
             let want = read::checked_text(decided && flag(self.page, cb.flag) == cb.value);
             let got = read::checkbox(self.sheet, cb).unwrap_or_default();
             if want != got {
@@ -625,7 +967,7 @@ impl Check<'_> {
         for panel in &self.page.panels {
             let Some((picture, media)) =
                 read::shape(self.sheet, &panel.id).and_then(|shape| match &shape.kind {
-                    ShapeKind::Pic { media: Some(media) } => Some((shape, media)),
+                    ShapeKind::Pic { media: Some(media) } if !shape.hidden => Some((shape, media)),
                     _ => None,
                 })
             else {
@@ -678,11 +1020,82 @@ impl Check<'_> {
                     });
                 }
             }
+            let actual = picture.bounds(&grid);
+            let occluder = self
+                .sheet
+                .shapes
+                .iter()
+                .skip_while(|shape| !std::ptr::eq(*shape, picture))
+                .skip(1)
+                .filter(|shape| {
+                    !shape.hidden
+                        && matches!(
+                            shape.kind,
+                            ShapeKind::Pic { media: Some(_) }
+                                | ShapeKind::Sp {
+                                    filled: Some(true),
+                                    ..
+                                }
+                                | ShapeKind::Other
+                        )
+                })
+                .find(|shape| {
+                    let overlap = intersection(&actual, &shape.bounds(&grid));
+                    let expected = self
+                        .page
+                        .callouts
+                        .iter()
+                        .find(|c| c.id == shape.name)
+                        .map_or(0, |c| {
+                            intersection(
+                                &planned,
+                                &Bounds {
+                                    x: i64::from(c.rect.x),
+                                    y: i64::from(c.rect.y),
+                                    cx: i64::from(c.rect.cx),
+                                    cy: i64::from(c.rect.cy),
+                                },
+                            )
+                        });
+                    overlap.saturating_sub(expected) > actual.cx.saturating_mul(actual.cy) / 10
+                        && overlap.saturating_sub(expected) > PANEL_SLOT_TOLERANCE.pow(2)
+                });
+            if let Some(occluder) = occluder {
+                self.push(Issue {
+                    key: format!("panel:{}:occluded", panel.id),
+                    severity: Severity::Blocking,
+                    target: FieldRef::Panel {
+                        id: panel.id.clone(),
+                    },
+                    message: "视图图片被上层图形遮挡",
+                    expected: "视图可见".into(),
+                    actual: occluder.name.clone(),
+                    cell: registered.map(|(_, cell, _)| *cell),
+                    sources: &[],
+                });
+            }
+            if let Some((from, to)) = grid.cells_covering(&actual)
+                && (self.sheet.print_area_clips(from, to)
+                    || (from.row..=to.row).any(|row| self.sheet.row_hidden(row))
+                    || (from.col..=to.col).any(|col| self.sheet.column_hidden(col)))
+            {
+                self.push(Issue {
+                    key: format!("panel:{}:cropped", panel.id),
+                    severity: Severity::Blocking,
+                    target: FieldRef::Panel {
+                        id: panel.id.clone(),
+                    },
+                    message: "打印范围、隐藏行或隐藏列裁切了视图图片",
+                    expected: "完整可打印".into(),
+                    actual: format!("{from}:{to}"),
+                    cell: Some(from),
+                    sources: &[],
+                });
+            }
             // 只有配方落在已登记图位内时，才能确定该图片应占哪个图位。
             let Some((expected, _, area)) = registered else {
                 continue;
             };
-            let actual = picture.bounds(&grid);
             if contains_panel(area, &actual, PANEL_SLOT_TOLERANCE) {
                 continue;
             }
@@ -705,6 +1118,35 @@ impl Check<'_> {
                 cell: found.map(|(_, cell, _)| *cell),
                 sources: &[],
             });
+        }
+        for shape in &self.sheet.shapes {
+            let target = if shape.name.starts_with("Panel_")
+                && !self.page.panels.iter().any(|p| p.id == shape.name)
+            {
+                Some(FieldRef::Panel {
+                    id: shape.name.clone(),
+                })
+            } else if shape.name.starts_with("Callout_")
+                && !self.page.callouts.iter().any(|c| c.id == shape.name)
+            {
+                Some(FieldRef::Callout {
+                    id: shape.name.clone(),
+                })
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                self.push(Issue {
+                    key: format!("shape:{}:unexpected", shape.name),
+                    severity: Severity::Blocking,
+                    target,
+                    message: "工作表存在不属于本物理页的工序图或标注",
+                    expected: String::new(),
+                    actual: format!("{}!{}", self.page.sheet_name, shape.name),
+                    cell: None,
+                    sources: &[],
+                });
+            }
         }
     }
 
@@ -781,15 +1223,15 @@ impl Check<'_> {
                         id: a.id.to_owned(),
                     };
                     let actual = format!("{} 与 {} 的引线交叉", a.id, b.id);
-                    self.findings.push(Finding {
-                        id: format!("{}:{key}", self.page.id),
+                    self.push(Issue {
+                        key,
                         severity: Severity::Blocking,
-                        page_id: Some(self.page.id.clone()),
                         target,
-                        message: "标注引线交叉".to_owned(),
-                        expected: None,
-                        actual: Some(actual),
-                        sources: Vec::new(),
+                        message: "标注引线交叉",
+                        expected: String::new(),
+                        actual,
+                        cell: None,
+                        sources: &[],
                     });
                 }
             }
@@ -872,6 +1314,36 @@ impl Check<'_> {
     }
 }
 
+/// 返稿仍须逐段保留配方的编号、续段标识和非空正文；正文允许改写或包含换行。
+fn has_all_step_parts(mut actual: &str, affixes: &[(String, String)]) -> bool {
+    let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parts = affixes.iter().peekable();
+    while let Some((prefix, suffix)) = parts.next() {
+        let (prefix, suffix) = (normalize(prefix), normalize(suffix));
+        let Some(text) = actual.strip_prefix(&prefix) else {
+            return false;
+        };
+        let body = if let Some((next_prefix, _)) = parts.peek() {
+            let separator = format!("{suffix}\n");
+            let delimiter = format!("{separator}{}", normalize(next_prefix));
+            let Some(start) = text.find(&delimiter) else {
+                return false;
+            };
+            actual = &text[start + separator.len()..];
+            &text[..start]
+        } else {
+            let Some(body) = text.strip_suffix(&suffix) else {
+                return false;
+            };
+            body
+        };
+        if body.trim().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) const TEXT_SECTIONS: [(SheetField, TextSection, &str); 6] = [
     (SheetField::Standard, TextSection::Standard, "standard"),
     (SheetField::Steps, TextSection::Steps, "steps"),
@@ -948,6 +1420,20 @@ pub(crate) fn extra_label(row: &Row) -> String {
     } else {
         part.to_owned()
     }
+}
+
+fn intersection(a: &Bounds, b: &Bounds) -> i64 {
+    let width =
+        a.x.saturating_add(a.cx)
+            .min(b.x.saturating_add(b.cx))
+            .saturating_sub(a.x.max(b.x))
+            .max(0);
+    let height =
+        a.y.saturating_add(a.cy)
+            .min(b.y.saturating_add(b.cy))
+            .saturating_sub(a.y.max(b.y))
+            .max(0);
+    width.saturating_mul(height)
 }
 
 fn contains_panel(slot: &Bounds, panel: &Bounds, margin: i64) -> bool {

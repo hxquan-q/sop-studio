@@ -97,6 +97,14 @@ fn finished_sop_becomes_a_library_layout() -> TestResult {
         .ok_or("缺新版式")?;
     assert!(layout.template_file.starts_with("templates/new-a3-"));
     assert_eq!(layout.map.checkboxes.len(), 2);
+    let steps = layout
+        .map
+        .steps_capacity
+        .as_ref()
+        .ok_or("未从原件登记步骤容量")?;
+    assert_eq!(steps.range, "A3:D3");
+    assert_eq!(steps.rows, 2, "原件步骤区高 30 磅，足够容纳两行");
+    assert!(steps.columns > 10);
     let template = fs::read(store.root().join("library").join(&layout.template_file))?;
     sop_writer::Template::open(&template)?;
 

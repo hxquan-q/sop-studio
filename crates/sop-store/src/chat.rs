@@ -1728,7 +1728,7 @@ impl Store {
             }
         } else if let Some(inputs) = draft.materials {
             let ingest = self.ingest_record(id)?;
-            let capacity = layout.map.materials.rows as usize * layout.map.materials.groups.len();
+            let capacity = layout.map.materials.capacity();
             let materials = build_materials(
                 &ingest,
                 &project,

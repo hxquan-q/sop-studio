@@ -9,10 +9,10 @@ import { WorkbenchStatus, type WorkbenchTone } from "@/components/workbench";
 import { cn } from "@/lib/utils";
 import { projectFileUrl, revisionUrl } from "../lib/api";
 import { projectRouteHref, selectedProjectId, type Route } from "../lib/route";
-import { formatBytes, formatDateTime } from "../lib/labels";
+import { formatBytes, formatDateTime, panelPosition, panelPositionLabel } from "../lib/labels";
 import type { Revision } from "../model/Revision";
 import { ArtifactPreview } from "./ArtifactPreview";
-import { panelPosition, previewCad } from "./CadPanelImage";
+import { previewCad } from "./CadPanelImage";
 import type { Workspace } from "./labels";
 import type { ChatArtifact } from "./replay";
 
@@ -29,7 +29,7 @@ export function describeArtifact(artifact: ChatArtifact, ws: Workspace) {
     const op = ws.project.route.find((o) => page && o.id === page.operationId);
     const panel = page?.panels.find((p) => p.id === id && p.image === write.after);
     const place = panelPosition(write.pageId, id);
-    const position = place ? [`图位 ${place.slot}`, place.cell].filter(Boolean).join(" · ") : id;
+    const position = place ? panelPositionLabel(place) : id;
     title = `工序配图 · ${position}`;
     if (write.state.kind === "reverted") detail = "这次配图已撤回";
     else if (page && op && panel) {

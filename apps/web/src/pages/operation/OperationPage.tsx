@@ -126,6 +126,23 @@ function OperationList({ route, activeId, pageOps, openOn }: {
 
 type Dock = { kind: "recipe" | "render" | "inspect" } | { kind: "field" | "artifact"; target: FieldRef };
 
+function revealPanel(sheet: HTMLElement, id: string, focus = false) {
+  const matches = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sheet-panel]"))
+    .filter(panel => panel.dataset.sheetPanel === id);
+  const panel = matches.length === 1 ? matches[0] : undefined;
+  if (!panel) return false;
+  if (focus) {
+    panel.focus({ preventScroll: true });
+    if (document.activeElement !== panel) return false;
+  }
+  const bounds = panel.getBoundingClientRect();
+  const top = bounds.top - sheet.getBoundingClientRect().top - sheet.clientTop;
+  if (sheet.clientHeight > 0 && (top < 0 || top + bounds.height > sheet.clientHeight)) {
+    sheet.scrollBy({ top: top + (bounds.height - sheet.clientHeight) / 2, behavior: "instant" });
+  }
+  return true;
+}
+
 function PageWorkspace({
   operation, page, pages, project, library, review, assetUrl, authoring, render, drafts,
   cells, compare, comments, draftActions, draftError, draftLoading, retryDrafts, panelFocus, liveWorksheet, cell, setCompare,
@@ -181,8 +198,10 @@ function PageWorkspace({
   const commentDraft = useCommentDraft();
 
   useEffect(() => {
-    if (panelFocus) setDock({ kind: "artifact", target: { kind: "panel", id: panelFocus.id } });
-    else setDock((current) => current?.kind === "artifact" ? null : current);
+    if (panelFocus) {
+      setPaperMode(true);
+      setDock({ kind: "artifact", target: { kind: "panel", id: panelFocus.id } });
+    } else setDock((current) => current?.kind === "artifact" ? null : current);
   }, [panelFocus]);
 
   const leaveArtifact = useCallback(() => {
@@ -211,21 +230,7 @@ function PageWorkspace({
         sheet.scrollTop = saved.top;
         sheet.scrollLeft = saved.left;
       }
-      if (linkedPanel && sheet?.isConnected && window.location.hash === paperHref) {
-        // 只在同一张已校验的纸面返回同一个图位，不滚动画布或相邻栏。
-        const matches = Array.from(sheet.querySelectorAll<HTMLElement>("[data-sheet-panel]"))
-          .filter((panel) => panel.dataset.sheetPanel === linkedPanel);
-        const panel = matches.length === 1 ? matches[0] : undefined;
-        panel?.focus({ preventScroll: true });
-        if (panel && document.activeElement === panel) {
-          const bounds = panel.getBoundingClientRect();
-          const top = bounds.top - sheet.getBoundingClientRect().top - sheet.clientTop;
-          if (sheet.clientHeight > 0 && (top < 0 || top + bounds.height > sheet.clientHeight)) {
-            sheet.scrollBy({ top: top + (bounds.height - sheet.clientHeight) / 2, behavior: "instant" });
-          }
-          return;
-        }
-      }
+      if (linkedPanel && sheet?.isConnected && window.location.hash === paperHref && revealPanel(sheet, linkedPanel, true)) return;
       const trigger = opener.current;
       (trigger?.isConnected ? trigger : inspectButton.current)?.focus({ preventScroll: true });
     });
@@ -237,7 +242,8 @@ function PageWorkspace({
   }
   useEffect(() => {
     if (dock) aside.current?.focus({ preventScroll: true });
-  }, [dock]);
+    if (dock?.kind === "artifact" && panelFocus && paper.current) revealPanel(paper.current, panelFocus.id);
+  }, [dock, panelFocus]);
 
   const tabs: InspectorTab[] = [{ value: "page", label: "页面", content: <PageSection page={page} cells={cells} /> }];
   if (cells.length) tabs.push({ value: "changes", label: "改动", count: cells.length,
@@ -258,7 +264,7 @@ function PageWorkspace({
   return <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
     <div className="flex min-w-0 shrink-0 flex-col border-b border-border bg-background">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-1.5 @min-[42rem]/opmain:px-4">
-        {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing} aria-pressed={paperMode}
+        {(liveWorksheet || area) && <Button size="sm" variant="outline" disabled={compare || editing || Boolean(panelFocus)} aria-pressed={paperMode}
           onClick={() => setPaperMode(value => !value)}>{paperMode ? "工作表视图" : "纸面预览"}</Button>}
         <div role="group" aria-label="工序操作" className="flex min-w-0 flex-wrap items-center gap-1.5">
           {authoring && <>

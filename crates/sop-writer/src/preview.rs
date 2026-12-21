@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use sop_model::{
     CalloutStyle, Layout, Orientation, Paper, PreviewCell, PreviewShape, RecognizedSheet, Rect,
-    ReferenceSheetClassification, ShapeKind, SheetGrid, SheetMap, SheetPreview, TableMap,
-    TextFormats,
+    ReferenceSheetClassification, ShapeKind, SheetField, SheetGrid, SheetMap, SheetPreview,
+    StepCapacity, TableMap, TextFormats,
 };
 
 use crate::cellref::{self, CellRef};
@@ -13,7 +13,7 @@ use crate::error::{Result, WriteError};
 use crate::grid::Marker;
 use crate::inspect::{self, ShapeView};
 use crate::sheet::SheetXml;
-use crate::template::{CALLOUT_PREFIX, SourceBook};
+use crate::template::{CALLOUT_PREFIX, SourceBook, Template};
 use crate::xml::{self, Element};
 
 const EMU_PER_PX: i64 = 9525;
@@ -592,6 +592,7 @@ pub fn prefill_layout(
                 .clone()
                 .unwrap_or_else(|| preview.area.clone()),
             fields: Vec::new(),
+            steps_capacity: None,
             materials: empty_table(),
             tools: empty_table(),
             history: empty_table(),
@@ -601,6 +602,162 @@ pub fn prefill_layout(
             callout_style,
         },
     })
+}
+
+impl Template {
+    /// 在字段指认完成后，从实际母版合并区、行列和有效字体量出容量。
+    pub fn step_capacity(&self, layout: &Layout) -> Result<Option<StepCapacity>> {
+        let Some(field) = layout
+            .map
+            .fields
+            .iter()
+            .find(|f| f.field == SheetField::Steps)
+        else {
+            return Ok(None);
+        };
+        let at = CellRef::parse(&field.cell)?;
+        let setup = Setup::read(&self.sheet.to_xml())?;
+        let end = setup
+            .merges
+            .iter()
+            .filter_map(|r| cellref::parse_range(r).ok())
+            .find(|(first, _)| *first == at)
+            .map_or(at, |(_, end)| end);
+        let (first_printed, last_printed) = cellref::parse_range(&layout.map.print_area)?;
+        if first_printed.col > at.col
+            || first_printed.row > at.row
+            || last_printed.col < end.col
+            || last_printed.row < end.row
+        {
+            return Err(WriteError::Template(format!(
+                "步骤区 {at}:{end} 未完整包含在打印范围内"
+            )));
+        }
+        let digit = layout.map.grid.max_digit_width_px.max(1);
+        let width = (at.col..=end.col)
+            .map(|col| setup.col_px(col, digit))
+            .sum::<i64>();
+        let height = (at.row..=end.row)
+            .map(|row| setup.row_emu(row))
+            .sum::<i64>();
+        let styles =
+            std::str::from_utf8(&self.styles).map_err(|e| WriteError::Xml(e.to_string()))?;
+        let root = xml::root(styles)?.inner.unwrap_or(0..0);
+        let index = self.sheet.style(at).unwrap_or(0) as usize;
+        let (_, cell_styles) = cell_xfs(styles)?;
+        let font_id = cell_styles
+            .get(index)
+            .and_then(|xf| int(xf, "fontId"))
+            .unwrap_or(0);
+        let font = xml::child(styles, root, "fonts")?
+            .and_then(|fonts| fonts.inner)
+            .map(|r| xml::children(styles, r))
+            .transpose()?
+            .unwrap_or_default();
+        let size = font
+            .get(font_id as usize)
+            .and_then(|font| font.inner.clone())
+            .map(|r| xml::child(styles, r, "sz"))
+            .transpose()?
+            .flatten()
+            .and_then(|size| num(&size, "val"))
+            .filter(|n| *n > 0.0)
+            .unwrap_or(11.0);
+        let alignment = cell_styles
+            .get(index)
+            .map(|xf| xml::child(styles, xf.inner.clone().unwrap_or(0..0), "alignment"))
+            .transpose()?
+            .flatten();
+        if alignment
+            .as_ref()
+            .and_then(|a| int(a, "textRotation"))
+            .is_some_and(|n| n != 0)
+        {
+            return Err(WriteError::Template(format!(
+                "步骤区 {at}:{end} 必须使用横排文字"
+            )));
+        }
+        let indent = alignment
+            .as_ref()
+            .and_then(|a| int(a, "indent"))
+            .unwrap_or(0);
+        let width = (width as f64 - f64::from(indent) * 3.0 * f64::from(digit)) * EMU_PER_PX as f64;
+        let capacity =
+            StepCapacity::from_geometry(format!("{at}:{end}"), width, height as f64, size);
+        if capacity.columns < 2 || capacity.rows == 0 {
+            return Err(WriteError::Template(format!(
+                "步骤区 {at}:{end} 的宽高不足以印出一行文字"
+            )));
+        }
+        Ok(Some(capacity))
+    }
+}
+
+fn cell_xfs(styles: &str) -> Result<(Element, Vec<Element>)> {
+    let xfs = xml::child(styles, xml::root(styles)?.inner.unwrap_or(0..0), "cellXfs")?
+        .ok_or_else(|| WriteError::Template("母版缺少单元格样式表".into()))?;
+    let records = xml::children(styles, xfs.inner.clone().unwrap_or(0..0))?;
+    Ok((xfs, records))
+}
+
+/// 保留已开启折行的原样式；否则只克隆步骤格的一份样式，其他格继续使用母版样式。
+pub(crate) fn wrapped_step_style(
+    styles: &[u8],
+    index: Option<u32>,
+) -> Result<Option<(Vec<u8>, u32)>> {
+    let styles = std::str::from_utf8(styles).map_err(|e| WriteError::Xml(e.to_string()))?;
+    let (xfs, records) = cell_xfs(styles)?;
+    let xf = records
+        .get(index.unwrap_or(0) as usize)
+        .ok_or_else(|| WriteError::Template("步骤格使用无效样式".into()))?;
+    let align = xml::child(styles, xf.inner.clone().unwrap_or(0..0), "alignment")?;
+    if align
+        .as_ref()
+        .is_some_and(|a| flag(a, "wrapText") && !flag(a, "shrinkToFit"))
+        && xf.attr("applyAlignment").as_deref() != Some("0")
+    {
+        return Ok(None);
+    }
+    let attributes = |element: &Element, remove: &[&str]| -> String {
+        element
+            .attrs
+            .iter()
+            .filter(|(key, _)| !remove.contains(&xml::local(key)))
+            .map(|(key, value)| format!(" {key}=\"{}\"", xml::escape_attr(value)))
+            .collect()
+    };
+    let prefix = xf.prefix();
+    let align_attrs = align
+        .as_ref()
+        .map_or_else(String::new, |a| attributes(a, &["wrapText", "shrinkToFit"]));
+    let alignment = format!("<{prefix}alignment{align_attrs} wrapText=\"1\"/>");
+    let (before, after) = match (xf.inner.clone(), align) {
+        (Some(r), Some(a)) => (&styles[r.start..a.span.start], &styles[a.span.end..r.end]),
+        (Some(r), None) => ("", &styles[r]),
+        (None, _) => ("", ""),
+    };
+    let duplicate = format!(
+        "<{}{attrs} applyAlignment=\"1\">{before}{alignment}{after}</{}>",
+        xf.name,
+        xf.name,
+        attrs = attributes(xf, &["applyAlignment"])
+    );
+    let count = records.len();
+    let end = xfs
+        .inner
+        .as_ref()
+        .ok_or_else(|| WriteError::Template("母版的单元格样式表为空".into()))?
+        .end;
+    let open = format!(
+        "<{}{attrs} count=\"{}\">",
+        xfs.name,
+        count + 1,
+        attrs = attributes(&xfs, &["count"])
+    );
+    let mut out = styles.to_owned();
+    out.insert_str(end, &duplicate);
+    out.replace_range(xfs.start_tag, &open);
+    Ok(Some((out.into_bytes(), count as u32)))
 }
 
 fn is_callout(s: &ShapeView) -> bool {

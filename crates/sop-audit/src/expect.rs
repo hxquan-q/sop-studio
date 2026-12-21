@@ -109,7 +109,7 @@ pub fn parameter(p: &sop_model::Parameter, f: &TextFormats) -> ParameterText {
     }
 }
 
-/// 字段格应有的文字。
+/// 逻辑配方的字段文字，也用于保存配方时记录改动；物理页作业步骤由分页投影提供。
 pub fn field_text(page: &Page, f: &TextFormats, field: SheetField) -> String {
     match field {
         SheetField::Product => page.header.product.clone(),
