@@ -35,6 +35,18 @@ fn project(
     ]
 }
 
+/// 与渲染器指定观察方向时相同的画面右、上单位向量，供局部取景。
+pub fn view_axes(direction: [f64; 3]) -> [[f64; 3]; 2] {
+    let (yaw, pitch) = Orbit::angles_from_direction(direction);
+    let orbit = Orbit {
+        target: [0.; 3],
+        yaw,
+        pitch,
+        distance: 1.,
+    };
+    [orbit.right(), orbit.up()]
+}
+
 /// 按保存的实际正交相机把三维点投回未裁切的 PNG。左上角为 [0, 0]，画外不吸附到边缘。
 pub fn projected_pixel(camera: &Camera, size: [u32; 2], point: [f64; 3]) -> Option<[u32; 2]> {
     if camera.projection != Projection::Orthographic

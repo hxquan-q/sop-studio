@@ -179,6 +179,125 @@ pub fn crop_png(
     encode(width, height, &pixels)
 }
 
+/// 在孔轴投影处画白边红环，保留环内的原图像素。
+pub fn mark_axis_png(bytes: &[u8], center: [u32; 2]) -> Result<Vec<u8>, RenderError> {
+    let mut image = decode(bytes)?;
+    draw_ring(&mut image, center, 32, 2)?;
+    encode(image.width, image.height, &image.pixels)
+}
+
+/// 整件图用小环，返回被图边裁切的环数。
+pub fn mark_axes_png(bytes: &[u8], centers: &[[u32; 2]]) -> Result<(Vec<u8>, usize), RenderError> {
+    let mut image = decode(bytes)?;
+    let mut clipped = 0;
+    for &[cx, cy] in centers {
+        // 相邻孔位尽量各占一半间距，避免红环盖住旁边的孔心。
+        let radius = centers
+            .iter()
+            .filter(|&&other| other != [cx, cy])
+            .map(|&[x, y]| cx.abs_diff(x).max(cy.abs_diff(y)) / 2)
+            .min()
+            .unwrap_or(12)
+            .clamp(5, 12);
+        if draw_ring(&mut image, [cx, cy], radius, 1)? {
+            clipped += 1;
+        }
+    }
+    Ok((encode(image.width, image.height, &image.pixels)?, clipped))
+}
+
+/// 在孔轴投影中心绘制传入的编号（1 到 999），拒绝裁切或相互遮挡的徽标。
+pub fn number_axes_png(bytes: &[u8], labels: &[(usize, [u32; 2])]) -> Result<Vec<u8>, RenderError> {
+    let mut image = decode(bytes)?;
+    let mut badges = Vec::new();
+    for &(number, [cx, cy]) in labels {
+        if !(1..=999).contains(&number) {
+            return Err(RenderError::Invalid(format!(
+                "孔位编号 {number} 不在 1 到 999 之间"
+            )));
+        }
+        let digits = number.to_string();
+        // 每字宽 10 像素，字距 2 像素，左右各留 4 像素（含白边）。
+        let half_width = 6 * digits.len() as u32 + 3;
+        if cx < half_width
+            || cy < 12
+            || cx.saturating_add(half_width) > image.width
+            || cy.saturating_add(12) > image.height
+        {
+            return Err(RenderError::Image(format!("孔位编号 {number} 超出图片")));
+        }
+        if badges
+            .iter()
+            .any(|&(x, y, half)| cx.abs_diff(x) < half_width + half && cy.abs_diff(y) < 24)
+        {
+            return Err(RenderError::Image(format!(
+                "孔位编号 {number} 与其他编号重叠"
+            )));
+        }
+        badges.push((cx, cy, half_width));
+
+        let background = if number == 1 {
+            [0, 105, 102, 255]
+        } else {
+            [15, 39, 75, 255]
+        };
+        let left = cx - half_width;
+        let top = cy - 12;
+        for y in 0..24 {
+            for x in 0..2 * half_width {
+                let color = if (2..22).contains(&y) && (2..2 * half_width - 2).contains(&x) {
+                    background
+                } else {
+                    [255; 4]
+                };
+                let dst = (((top + y) * image.width + left + x) * 4) as usize;
+                image.pixels[dst..dst + 4].copy_from_slice(&color);
+            }
+        }
+        for (index, digit) in digits.bytes().enumerate() {
+            draw_glyph(
+                &mut image.pixels,
+                image.width,
+                left as usize + 4 + index * 12,
+                top as usize + 5,
+                2,
+                DIGITS[(digit - b'0') as usize],
+            );
+        }
+    }
+    encode(image.width, image.height, &image.pixels)
+}
+
+fn draw_ring(
+    image: &mut Image,
+    [cx, cy]: [u32; 2],
+    radius: u32,
+    stroke: u32,
+) -> Result<bool, RenderError> {
+    if cx >= image.width || cy >= image.height {
+        return Err(RenderError::Image("孔轴投影超出图片".into()));
+    }
+    let red = (radius - stroke).pow(2)..(radius + stroke).pow(2);
+    let outer = radius + 2 * stroke;
+    let rim = (radius - 2 * stroke).pow(2)..outer.pow(2);
+    let reach = outer - 1;
+    for y in cy.saturating_sub(reach)..=(cy + reach).min(image.height - 1) {
+        for x in cx.saturating_sub(reach)..=(cx + reach).min(image.width - 1) {
+            let distance_sq = x.abs_diff(cx).pow(2) + y.abs_diff(cy).pow(2);
+            let color = if red.contains(&distance_sq) {
+                [220, 20, 38, 255]
+            } else if rim.contains(&distance_sq) {
+                [255; 4]
+            } else {
+                continue;
+            };
+            let start = ((y * image.width + x) * 4) as usize;
+            image.pixels[start..start + 4].copy_from_slice(&color);
+        }
+    }
+    Ok(cx < reach || cy < reach || cx + reach >= image.width || cy + reach >= image.height)
+}
+
 fn draw_label(canvas: &mut [u8], width: u32, x: u32, y: u32, size: u32, key: &str) {
     let glyph = key.chars().next().and_then(letter).unwrap_or([0x1F; 7]);
     let size = size as usize;
@@ -190,8 +309,19 @@ fn draw_label(canvas: &mut [u8], width: u32, x: u32, y: u32, size: u32, key: &st
     }
     let scale = (size / 9).max(1);
     let (glyph_w, glyph_h) = (5 * scale, 7 * scale);
-    let left = (size - glyph_w) / 2;
-    let top = (size - glyph_h) / 2;
+    let left = x as usize + (size - glyph_w) / 2;
+    let top = y as usize + (size - glyph_h) / 2;
+    draw_glyph(canvas, width, left, top, scale, glyph);
+}
+
+fn draw_glyph(
+    canvas: &mut [u8],
+    width: u32,
+    left: usize,
+    top: usize,
+    scale: usize,
+    glyph: [u8; 7],
+) {
     for (row, bits) in glyph.iter().enumerate() {
         for col in 0..5 {
             if bits & (1 << (4 - col)) == 0 {
@@ -199,8 +329,8 @@ fn draw_label(canvas: &mut [u8], width: u32, x: u32, y: u32, size: u32, key: &st
             }
             for dy in 0..scale {
                 for dx in 0..scale {
-                    let px = x as usize + left + col * scale + dx;
-                    let py = y as usize + top + row * scale + dy;
+                    let px = left + col * scale + dx;
+                    let py = top + row * scale + dy;
                     let dst = (py * width as usize + px) * 4;
                     canvas[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
                 }
@@ -208,6 +338,19 @@ fn draw_label(canvas: &mut [u8], width: u32, x: u32, y: u32, size: u32, key: &st
         }
     }
 }
+
+const DIGITS: [[u8; 7]; 10] = [
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+    [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+    [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E],
+    [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+];
 
 fn letter(c: char) -> Option<[u8; 7]> {
     Some(match c {
@@ -296,6 +439,36 @@ mod tests {
             (u32::MAX, 0, 1, 1),
         ] {
             assert!(crop_png(&source, x, y, w, h).is_err(), "{x},{y},{w},{h}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn number_axes_centers_supplied_digits_and_highlights_one() -> TestResult {
+        let source = solid(112, 64, [0, 0, 0, 255])?;
+        let image = rgba(&number_axes_png(
+            &source,
+            &[(127, [32, 32]), (1, [80, 32])],
+        )?)?;
+        let at = |x: usize, y: usize| image.pixels.as_chunks::<4>().0[y * 112 + x];
+        let first_row: String = (15..49)
+            .step_by(2)
+            .map(|x| if at(x, 25) == [255; 4] { '#' } else { '.' })
+            .collect();
+        assert_eq!(first_row, "..#....###..#####");
+        assert_eq!(at(11, 32), [255; 4]);
+        assert_eq!(at(32, 23), [15, 39, 75, 255]);
+        assert_eq!(at(80, 23), [0, 105, 102, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn number_axes_rejects_overlap_clipping_and_invalid_numbers() -> TestResult {
+        let source = solid(96, 64, [0, 0, 0, 255])?;
+        assert!(number_axes_png(&source, &[(999, [32, 32]), (1, [61, 32])]).is_err());
+        assert!(number_axes_png(&source, &[(999, [20, 32])]).is_err());
+        for number in [0, 1000] {
+            assert!(number_axes_png(&source, &[(number, [32, 32])]).is_err());
         }
         Ok(())
     }

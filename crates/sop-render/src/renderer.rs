@@ -1,5 +1,7 @@
 //! 一个已打开模型的 SolidCraft 会话，按出图要求截图并定位标注。
 
+pub(crate) mod bores;
+pub(crate) mod scene;
 pub(crate) mod viewer;
 
 use std::cmp::Reverse;
@@ -26,9 +28,9 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 冷读大装配实测接近 36 分钟，留足余量。
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// `inspect.clearance` 在大装配体上容易耗时过长，超时须低于 Rebon 的 30 s HTTP MCP 限时，
+/// 整机检查在大装配体上容易耗时过长，超时须低于 Rebon 的 30 s HTTP MCP 限时，
 /// 以便 Studio 先于客户端断连返回明确提示并释放共享会话锁。
-const CLEARANCE_TIMEOUT: Duration = Duration::from_secs(24);
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(24);
 
 /// 白模基底色（用于背景参照件/腔体与白模细节图），高对比浅灰白，呈现干净工程白模质感。
 const WHITE_MODEL: &str = "#ECEFF3";
@@ -372,23 +374,10 @@ impl Renderer {
         Ok(self.placed_occurrence(occurrence)?.0)
     }
 
-    /// 这个实例包含的可见实体场景名，用于 SolidCraft 的只读检查命令。
-    pub fn occurrence_bodies(&mut self, occurrence: &str) -> Result<Vec<String>, RenderError> {
-        let path = parse_path(occurrence)?;
-        let value = self.occurrence_properties(&path)?;
-        let names: Vec<String> = value
-            .get("bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|body| body.get("name").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        if names.is_empty() {
-            return Err(RenderError::Invalid(format!(
-                "实例 {occurrence} 没有可检查的实体"
-            )));
-        }
-        Ok(names)
+    /// 在整机中找相互接触的实体间的对齐孔，不能先把对照件排除。
+    pub fn inspect_hole_stacks(&mut self) -> Result<Value, RenderError> {
+        self.session
+            .command("inspect.hole_stacks", json!({}), INSPECTION_TIMEOUT)
     }
 
     /// 用 SolidCraft 原生孔检查读取一个实体的孔、沉孔和螺纹。
@@ -397,10 +386,19 @@ impl Renderer {
             .command("inspect.holes", json!({ "body": body }), STEP_TIMEOUT)
     }
 
+    /// 只查指定的两个场景实体。不排除螺纹啮合，也不向模型声明设计意图。
+    pub fn inspect_interference(&mut self, shaft: &str, host: &str) -> Result<Value, RenderError> {
+        self.session.command(
+            "inspect.interference",
+            json!({"bodies":[shaft],"against":[host],"budget_s":45,"ignore_thread_engagement":false}),
+            STEP_TIMEOUT,
+        )
+    }
+
     /// 用 SolidCraft 原生干涉与间距检查比较实体。
     pub fn inspect_clearance(&mut self, params: Value) -> Result<Value, RenderError> {
         self.session
-            .command("inspect.clearance", params, CLEARANCE_TIMEOUT)
+            .command("inspect.clearance", params, INSPECTION_TIMEOUT)
     }
 
     /// 返回同一次查询的世界坐标范围和原生属性，先核实完整路径，防止把组件定义当成实例。
@@ -2216,8 +2214,8 @@ mod tests {
         };
         renderer.inspect_clearance(json!({ "bodies": ["A"], "against": ["B"] }))?;
         let used = *seen.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(used, Some(CLEARANCE_TIMEOUT));
-        assert!(CLEARANCE_TIMEOUT < Duration::from_secs(30));
+        assert_eq!(used, Some(INSPECTION_TIMEOUT));
+        assert!(INSPECTION_TIMEOUT < Duration::from_secs(30));
         Ok(())
     }
 

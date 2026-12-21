@@ -1,6 +1,7 @@
 //! 临时试拍与独立图集共用正式出图的相机和拾取规则。只有图集保存到项目。
 
 use super::*;
+pub(super) mod tightening;
 use sop_model::{
     CadCandidateBounds, CadRecipe, Explode, Framing, Rect, RenderStyle, SectionPlane, Side,
     ViewDirection, ViewPurpose, ViewSource,
@@ -168,6 +169,7 @@ pub(super) fn assembly_schema() -> Value {
 enum Role {
     Location,
     Detail,
+    Fastening,
 }
 
 impl Role {
@@ -175,6 +177,7 @@ impl Role {
         match self {
             Self::Location => "location",
             Self::Detail => "detail",
+            Self::Fastening => "fastening",
         }
     }
 }
@@ -409,16 +412,26 @@ impl Subject {
         pid: &str,
         sha: &str,
     ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
+        let view = renderer.render(&self.request)?;
+        self.artifact(renderer, pid, sha, view)
+    }
+
+    fn artifact(
+        self,
+        renderer: &mut Renderer,
+        pid: &str,
+        sha: &str,
+        view: RenderedView,
+    ) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
         let request = &self.request;
-        let view = renderer.render(request)?;
         if view.png.len() as u64 > MAX_IMAGE_BYTES {
             return Err(RenderError::Invalid(
                 "单张预览超过 5 MiB，请减小 size".into(),
             ));
         }
         let bounds = framing_bounds(renderer, request)?;
-        let (mut meta, _) =
-            metadata_with(request, &view, &bounds, self.role == Some(Role::Location))?;
+        let preserve_context = matches!(self.role, Some(Role::Location | Role::Fastening));
+        let (mut meta, _) = metadata_with(request, &view, &bounds, preserve_context)?;
         let sources = request
             .focus
             .iter()
@@ -436,6 +449,7 @@ impl Subject {
             title: match self.role {
                 Some(Role::Location) => format!("整机定位 · {}", request.intent),
                 Some(Role::Detail) => format!("局部配合 · {}", request.intent),
+                Some(Role::Fastening) => format!("紧固位置 · {}", request.intent),
                 None => request.intent.clone(),
             },
             sha256: sop_store::sha256_hex(&view.png),
@@ -447,6 +461,152 @@ impl Subject {
         meta["sha256"] = json!(artifact.sha256);
         Ok((meta, artifact, view.png))
     }
+}
+
+pub(super) fn group_views(
+    renderer: &mut Renderer,
+    pid: &str,
+    sha: &str,
+    group: &Value,
+) -> Result<Vec<(Value, StudioArtifact, Vec<u8>)>, RenderError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Group {
+        group_id: usize,
+        hosts: Vec<String>,
+        example_fastener: String,
+        points: Vec<[f64; 3]>,
+        view_direction: [f64; 3],
+        point_count: usize,
+        warnings: Option<Vec<String>>,
+    }
+    let group = Group::deserialize(group).map_err(|e| RenderError::Protocol(e.to_string()))?;
+    let point = group.points[0];
+    let bounds = renderer.occurrence_bounds(&group.example_fastener)?;
+    // 首点不一定在紧固件中心。以最远包围盒角点为半径，留出周围配合面。
+    let radius = (0..3)
+        .map(|i| {
+            let to_min = (bounds.min[i] - point[i]).abs();
+            let to_max = (bounds.max[i] - point[i]).abs();
+            to_min.max(to_max).powi(2)
+        })
+        .sum::<f64>()
+        .sqrt();
+    let intent = format!("装配组 {}", group.group_id);
+    let focus = json!([{"occurrence":group.hosts[0]}]);
+    let mut context = group.hosts[1..].to_vec();
+    context.push(group.example_fastener.clone());
+    let mut views = subjects(json!({"views": [
+        {"subject":"assemblyPart", "intent":intent, "focus":focus, "context":context},
+        {
+            "subject":"detail", "intent":intent,
+            "focus":[{"occurrence":group.example_fastener}], "context":group.hosts,
+            "viewDirection":group.view_direction,
+            "framing":{"target":point, "distance":3.0 * radius / 0.8},
+        },
+        {
+            "subject":"assembly", "intent":intent, "focus":focus, "context":group.hosts[1..],
+            "viewDirection":group.view_direction,
+        },
+    ]}))?;
+    let mut location = views.remove(0);
+    let mut detail = views.remove(0);
+    let mut fastening = views.remove(0);
+    location.role = Some(Role::Location);
+    detail.role = Some(Role::Detail);
+    fastening.role = Some(Role::Fastening);
+    let mut location = location.render(renderer, pid, sha)?;
+    location.1.title = format!("装配定位 · {intent}");
+    let detail = detail.render(renderer, pid, sha)?;
+    let mut view = renderer.render(&fastening.request)?;
+    let ViewSource::Cad { recipe } = &view.view.source else {
+        return Err(RenderError::Protocol("预览没有返回 CAD 配方".into()));
+    };
+    let mut pixels: Vec<_> = group
+        .points
+        .iter()
+        .filter_map(|&p| sop_render::projected_pixel(&recipe.camera, recipe.resolution, p))
+        .collect();
+    let projected = pixels.len();
+    let outside = group.points.len() - projected;
+    pixels.sort_unstable();
+    pixels.dedup();
+    let (png, clipped) = sop_render::mark_axes_png(&view.png, &pixels)?;
+    view.png = png;
+    let (mut meta, mut artifact, png) = fastening.artifact(renderer, pid, sha, view)?;
+    let mut note = String::from("红圈仅表示紧固点投影，孔位可能被遮挡，未验证可见性。");
+    if group.points.len() < group.point_count {
+        note.push_str(&format!(
+            "共 {} 点，仅取其中 {} 点。",
+            group.point_count,
+            group.points.len()
+        ));
+    }
+    if outside > 0 {
+        note.push_str(&format!("{outside} 点在画外，未标注。"));
+    }
+    if projected > pixels.len() {
+        note.push_str(&format!(
+            "同像素重合，合并 {} 点。",
+            projected - pixels.len()
+        ));
+    }
+    if clipped > 0 {
+        note.push_str(&format!("{clipped} 个红圈被画边裁切。"));
+    }
+    if let Some(warnings) = group.warnings {
+        meta["groupWarnings"] = json!(warnings);
+    }
+    meta["markerCount"] = json!(pixels.len());
+    meta["pointCount"] = json!(group.point_count);
+    meta["markerNote"] = json!(note);
+    artifact.warnings.push(note);
+    artifact.sources.push(Source {
+        kind: sop_model::SourceKind::Cad,
+        reference: format!("{intent}紧固点，示例实例 {}", group.example_fastener),
+        note: Some(sha.to_owned()),
+    });
+    let mut output = vec![location, detail, (meta, artifact, png)];
+    for (meta, ..) in &mut output {
+        meta["groupId"] = json!(group.group_id);
+    }
+    Ok(output)
+}
+
+pub(super) fn review_site(
+    renderer: &mut Renderer,
+    pid: &str,
+    sha: &str,
+    hosts: &[String],
+    point: [f64; 3],
+    direction: [f64; 3],
+    span_mm: f64,
+) -> Result<(Value, StudioArtifact, Vec<u8>), RenderError> {
+    let focus: Vec<_> = hosts
+        .iter()
+        .map(|path| json!({"occurrence": path}))
+        .collect();
+    let subject = subjects(json!({"views": [{
+        "subject": "detail", "intent": "装配位置复核", "focus": focus,
+        "viewDirection": direction, "framing": {"target": point, "distance": span_mm / 0.8},
+    }]}))?
+    .remove(0);
+    let mut view = renderer.render(&subject.request)?;
+    let ViewSource::Cad { recipe } = &view.view.source else {
+        return Err(RenderError::Protocol("预览没有返回 CAD 配方".into()));
+    };
+    let pixel = sop_render::projected_pixel(&recipe.camera, recipe.resolution, point)
+        .ok_or_else(|| RenderError::Protocol("孔轴位置无法投影到复核图内".into()))?;
+    view.png = sop_render::mark_axis_png(&view.png, pixel)?;
+    let (mut meta, mut artifact, png) = subject.artifact(renderer, pid, sha, view)?;
+    meta["marker"] = json!({"point": point, "pixel": pixel});
+    meta["markerNote"] = json!("红圈仅标示孔轴线投影，不能证明孔位可见或存在漏装。");
+    artifact.sources.push(Source {
+        kind: sop_model::SourceKind::Cad,
+        reference: format!("STEP 孔轴经过 {point:?} mm，方向 {direction:?}"),
+        note: Some(sha.to_owned()),
+    });
+    Ok((meta, artifact, png))
 }
 
 /// 解析后的预览：单视角一项，多视角每项带对照页上的字母编号。
@@ -857,7 +1017,7 @@ fn round_share(value: f64) -> f64 {
 }
 
 /// hidden 作用于整棵子树，不能隐藏焦点目标、其上级或下级。
-fn within(path: &str, root: &str) -> bool {
+pub(super) fn within(path: &str, root: &str) -> bool {
     path.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

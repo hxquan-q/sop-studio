@@ -362,9 +362,100 @@ fn solidcraft_stdio_peer() -> Result {
                 assert!(Path::new(args["path"].as_str().ok_or("open path")?).is_file());
                 json!({})
             }
+            (Some("tools/call"), Some("body_topology"))
+                if args["body"] == "Bracket" && trace_path.with_extension("parts").exists() =>
+            {
+                assert_eq!(args["faces"], "cylinders");
+                json!({"body":"Bracket","cylinders":[
+                    {"radius":2.,"origin":[1,2,0],"axis":[0,0,1],"extent":[1,3],"names":["outer"]},
+                    {"radius":2.,"origin":[13,2,0],"axis":[0,0,1],"extent":[1,3],"names":["other"]},
+                    {"radius":2.,"origin":[25,2,0],"axis":[0,0,1],"extent":[-1,0],"names":["endOnly"]}]})
+            }
+            (Some("tools/call"), Some("body_topology")) if args["body"] == "Ring" => {
+                json!({"body":"Ring","cylinders":[]})
+            }
+            (Some("tools/call"), Some("body_topology"))
+                if args["body"] == "Base" && trace_path.with_extension("joint").exists() =>
+            {
+                json!({"body":"Base","faces":[
+                    {"index":1,"name":"adjacent","surface_type":"plane","exact":true,"point":[30,2,0],"plane_normal":[0,0,1]},
+                    {"index":3,"name":"floor","surface_type":"plane","exact":true,"point":[1,2,0],"plane_normal":[0,0,1]}]})
+            }
+            (Some("tools/call"), Some("body_topology")) => {
+                assert_eq!(args["body"], "Rod");
+                if args["faces"] == "cylinders" {
+                    json!({"body":"Rod","cylinders":[
+                        {"radius":2.5,"origin":[1,2,0],"axis":[0,0,1],"extent":[0,10],"names":["outer"]},
+                        {"radius":3,"origin":[1,2,0],"axis":[0,0,1],"extent":[10,12],"names":["head"]}
+                    ]})
+                } else {
+                    let mut topology = json!({"body":"Rod","faces":[
+                        {"name":"outer","surface_type":"cylinder","point":[3.5,2,5]},
+                        {"name":"head","surface_type":"cylinder","point":[4,2,11]}
+                    ]});
+                    if trace_path.with_extension("joint").exists() {
+                        topology["faces"].as_array_mut().ok_or("faces")?.extend([
+                            json!({"index":2,"name":"seat","surface_type":"plane","exact":true,"point":[1,2,10],"plane_normal":[0,0,-1]}),
+                            json!({"index":0,"name":"tip","surface_type":"plane","exact":true,"point":[1,2,0],"plane_normal":[0,0,-1]})]);
+                    }
+                    topology
+                }
+            }
             (Some("tools/call"), Some("call_command")) => {
                 let params = &args["params"];
+                if matches!(
+                    args["id"].as_str(),
+                    Some("inspect.clearance" | "inspect.interference")
+                ) {
+                    let hold = trace_path.with_extension("hold");
+                    if hold.exists() {
+                        fs::write(trace_path.with_extension("entered"), b"")?;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while hold.exists() {
+                            if std::time::Instant::now() >= deadline {
+                                return Err("test inspection timed out".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
                 match args["id"].as_str() {
+                    Some("occurrence.properties")
+                        if trace_path.with_extension("parts").exists()
+                            && (params["path"] == json!([2]) || params["path"] == json!([3])) =>
+                    {
+                        let id = params["path"][0].as_u64().ok_or("id")?;
+                        let x = if id == 2 { 0 } else { 4 };
+                        json!({"name":"Bracket","coordinate_frame":"world","occurrence":id,"path":[id],"body_count":1,"bodies":[{"name":"Bracket","component":90,"path":[id],"bbox":{"min":[-2,-1,x],"max":[54,5,x+3]}}]})
+                    }
+                    Some("occurrence.properties")
+                        if trace_path.with_extension("graph").exists()
+                            && (params["path"] == json!([7]) || params["path"] == json!([8])) =>
+                    {
+                        let id = params["path"][0].as_u64().ok_or("id")?;
+                        let (x, z) = if trace_path.with_extension("dense").exists() {
+                            (40, -2) // 7、8 的外界不包含轴线，5 与 7 同组。
+                        } else if id == 7 {
+                            (13, 0)
+                        } else {
+                            (25, -2)
+                        };
+                        json!({"name":"Screw","coordinate_frame":"world","occurrence":id,"path":[id],"body_count":1,
+                            "bodies":[{"name":"Rod","component":92,"path":[id],"bbox":{"min":[x-3,-1,z],"max":[x+3,5,z+12]}}]})
+                    }
+                    Some("occurrence.properties")
+                        if params["path"] == json!([5])
+                            && trace_path.with_extension("access").exists() =>
+                    {
+                        json!({
+                        "name":"Screw:1","coordinate_frame":"world","occurrence":5,"path":[5],"body_count":2,
+                        "bodies":[{"name":"Rod","component":92,"path":[5],"bbox":{"min":[-2,-1,0],"max":[4,5,12]}},
+                         {"name":"Child","component":93,"path":[5,2],"bbox":{"min":[-2,-1,13],"max":[4,5,20]}}]})
+                    }
+                    Some("occurrence.properties") if params["path"] == json!([5]) => json!({
+                        "name":"Screw:1","coordinate_frame":"world","occurrence":5,"path":[5],"body_count":2,
+                        "bodies":[{"name":"Rod","component":92,"path":[5],"bbox":{"min":[-2,-1,0],"max":[4,5,12]}},
+                          {"name":"Ring","component":92,"path":[5],"bbox":{"min":[-2,-1,8],"max":[4,5,10]}}]}),
                     Some("occurrence.properties") => {
                         let x = if params["path"] == json!([2, 6]) {
                             0
@@ -385,18 +476,337 @@ fn solidcraft_stdio_peer() -> Result {
                             "bodies": [{"name":"Bracket","component":90,"path":params["path"],"bbox":{"min":[x,0,0],"max":[x+4,4,4]}}]
                         })
                     }
-                    Some("inspect.clearance") => {
-                        let hold = trace_path.with_extension("hold");
-                        if hold.exists() {
-                            fs::write(trace_path.with_extension("entered"), b"")?;
-                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                            while hold.exists() {
-                                if std::time::Instant::now() >= deadline {
-                                    return Err("test clearance timed out".into());
-                                }
-                                std::thread::sleep(Duration::from_millis(10));
+                    Some("component.list") if trace_path.with_extension("pattern").exists() => {
+                        let placed = |x: i32| {
+                            json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [x, 0, 0, 1]])
+                        };
+                        json!({"components":[
+                            {"id":0,"name":"Root","children":[
+                                {"id":2,"component":90,"name":"Left","transform":placed(0)},
+                                {"id":3,"component":90,"name":"Right","transform":placed(0)},
+                                {"id":5,"component":92,"name":"Screw:1","transform":placed(0)},
+                                {"id":7,"component":92,"name":"Screw:2","transform":placed(12)},
+                                {"id":8,"component":92,"name":"Screw:3","transform":[[1,0,0,0],[0,-1,0,0],[0,0,-1,0],[24,4,10,1]]},
+                                {"id":9,"component":93,"name":"Ring:1","transform":placed(0)},
+                                {"id":10,"component":93,"name":"Ring:2","transform":placed(12)},
+                                {"id":11,"component":93,"name":"Ring:3","transform":placed(24)}]},
+                            {"id":90,"name":"Bracket","bodies":["Bracket"],"occurrences":[{"id":2,"parent":0},{"id":3,"parent":0}]},
+                            {"id":92,"name":if trace_path.with_extension("headconflict").exists(){"沉头"}else if trace_path.with_extension("unnamed").exists(){"Part"}else{"螺钉"},"bodies":["Rod"],"occurrences":[{"id":5,"parent":0},{"id":7,"parent":0},{"id":8,"parent":0}]},
+                            {"id":93,"name":"垫圈","bodies":["Ring"],"occurrences":[{"id":9,"parent":0},{"id":10,"parent":0},{"id":11,"parent":0}]}]})
+                    }
+                    Some("inspect.measure") if params["within"].is_object() => {
+                        assert_eq!(params["mode"], "intersects");
+                        assert!(params["within"]["max"][2].as_f64().ok_or("max")? >= 14.);
+                        assert!(params["within"]["min"][2].as_f64().ok_or("min")? <= -7.);
+                        json!({"body_count":5,"bodies":[
+                            {"name":"Rod","closed":true,"bbox":{"min":[0,0,1],"max":[1,1,2]}},
+                            {"name":"Bracket","closed":true,"bbox":{"min":[-2,-1,0],"max":[54,5,3]}},
+                            {"name":"Bracket (Right)","closed":true,"bbox":{"min":[-2,-1,4],"max":[54,5,7]}},
+                            {"name":"Rod (Screw:2)","closed":true,"bbox":{"min":[-2,-1,8],"max":[54,5,11]}},
+                            {"name":"Ring","closed":true,"bbox":{"min":[-2,-1,-4],"max":[54,5,-1]}}
+                        ]})
+                    }
+                    Some("inspect.measure") if trace_path.with_extension("pattern").exists() => {
+                        json!({"bodies":[
+                        {"name":"Bracket","definition":"Bracket"},{"name":"Bracket (Right)","definition":"Bracket"},
+                        {"name":"Rod","definition":"Rod"},{"name":"Rod (Screw:2)","definition":"Rod"},{"name":"Rod (Screw:3)","definition":"Rod"},
+                        {"name":"Ring","definition":"Ring"},{"name":"Ring (Ring:2)","definition":"Ring"},{"name":"Ring (Ring:3)","definition":"Ring"}]})
+                    }
+                    Some("component.list") => {
+                        assert_ne!(params["compact"], true);
+                        let identity =
+                            json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+                        json!({"components":[
+                            {"id":0,"name":"Root","children":[
+                                {"id":3,"component":80,"name":"Right","transform":identity},
+                                {"id":2,"component":80,"name":"Left","transform":identity},
+                                {"id":4,"component":91,"name":"Base","transform":identity},
+                                {"id":5,"component":92,"name":"Screw:1","transform":identity},
+                                {"id":7,"component":92,"name":"Screw:2","transform":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[12,0,0,1]]}
+                            ]},
+                            {"id":80,"name":"Assembly","occurrences":[{"id":2,"parent":0},{"id":3,"parent":0}],
+                             "children":[{"id":6,"component":90,"name":"Part","transform":identity}]},
+                            {"id":90,"name":"Bracket","bodies":["Bracket"],"occurrences":[{"id":6,"parent":80}]},
+                            {"id":91,"name":"Washer","bodies":["Base","Pad"],"occurrences":[{"id":4,"parent":0}]},
+                            {"id":92,"name":"组合螺钉","bodies":["Rod","Ring"],"occurrences":[{"id":5,"parent":0},{"id":7,"parent":0}]}
+                        ]})
+                    }
+                    Some("inspect.measure") => {
+                        assert_eq!(params, &json!({"names_only":true}));
+                        json!({"bodies":[
+                            {"name":"Pad","definition":"Pad"},
+                            {"name":"Bracket","definition":"Bracket"},
+                            {"name":"Bracket (Right/Part)","definition":"Bracket"},
+                            {"name":"Base","definition":"Base"},
+                            {"name":"Ring","definition":"Ring"},
+                            {"name":"Ring (Screw:2)","definition":"Ring"},
+                            {"name":"Rod","definition":"Rod"},
+                            {"name":"Rod (Screw:2)","definition":"Rod"}
+                        ]})
+                    }
+                    Some("inspect.classify_points")
+                        if trace_path.with_extension("motion").exists() =>
+                    {
+                        let low = match params["body"].as_str() {
+                            Some("Bracket") => 0.,
+                            Some("Rod") => 20., // 该邻体与试移件的原位交集不在采样线上。
+                            Some("Rod (Screw:2)") => 8.,
+                            Some("Ring") => -4.,
+                            _ => 4.,
+                        };
+                        let points = params["points"].as_array().ok_or("samples")?;
+                        assert!(points.len() <= 256);
+                        let samples = points
+                            .iter()
+                            .map(|p| {
+                                let z = p[2].as_f64().unwrap_or_default();
+                                let class = if z > low && z < low + 3. {
+                                    "inside"
+                                } else {
+                                    "on"
+                                };
+                                json!({"class":class})
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"body":params["body"],"results":samples})
+                    }
+                    Some("inspect.classify_points")
+                        if trace_path.with_extension("parts").exists()
+                            && params["body"] != "Rod" =>
+                    {
+                        let first = params["body"] == "Bracket";
+                        let mut samples = Vec::new();
+                        for p in params["points"].as_array().ok_or("points")? {
+                            let [x, y, z]: [f64; 3] = serde_json::from_value(p.clone())?;
+                            let i = ((x - 1.) / 12.).round();
+                            let dx = x - 1. - 12. * i;
+                            if z == 5. && i == 0. && dx.hypot(y - 2.) > 2.7 {
+                                samples.push(json!({"class":"outside"}));
+                                continue;
                             }
+                            let normal = if z == 5. {
+                                [
+                                    0.,
+                                    0.,
+                                    if first || (i == 4. && y > 2.) {
+                                        1.
+                                    } else {
+                                        -1.
+                                    },
+                                ]
+                            } else {
+                                assert_eq!(z, 2.);
+                                let sign = if first || (i == 1. && y > 2.) {
+                                    -1.
+                                } else {
+                                    1.
+                                };
+                                [sign * dx, sign * (y - 2.), 0.]
+                            };
+                            samples.push(json!({"class":"on","face":"wall","normal":normal}));
                         }
+                        json!({"body":params["body"],"results":samples})
+                    }
+                    Some("inspect.classify_points")
+                        if params["points"].as_array().map(Vec::len) == Some(5) =>
+                    {
+                        let mut samples = Vec::new();
+                        for point in params["points"].as_array().ok_or("points")? {
+                            let (face, sign) = match (params["body"].as_str(), point[2].as_f64()) {
+                                (Some("Rod"), Some(10.)) => ("seat", -1),
+                                (Some("Rod"), Some(0.)) => ("tip", -1),
+                                (Some("Base"), Some(0.))
+                                    if trace_path.with_extension("plain").exists() =>
+                                {
+                                    ("other", 1)
+                                }
+                                (Some("Base"), Some(0.)) => ("floor", 1),
+                                _ => return Err("unexpected end point".into()),
+                            };
+                            samples.push(json!({"class":"on","face":face,"normal":[0,0,sign]}));
+                        }
+                        json!({"body":params["body"],"results":samples})
+                    }
+                    Some("inspect.classify_points")
+                        if params["points"].as_array().map(Vec::len) == Some(4) =>
+                    {
+                        assert!(trace_path.with_extension("joint").exists());
+                        let z = params["points"][0][2].as_f64().ok_or("z")?;
+                        let sign = match params["body"].as_str() {
+                            Some("Rod") if z == 10. => -1,
+                            Some("Bracket") if z == 10. => 1,
+                            Some("Bracket") if z == 8. => -1,
+                            Some("Base") if z == 8. => 1,
+                            _ => return Err("unexpected support point".into()),
+                        };
+                        let samples =
+                            vec![json!({"class":"on","face":"bearing","normal":[0,0,sign]}); 4];
+                        json!({"body":params["body"],"results":samples})
+                    }
+                    Some("inspect.classify_points") => {
+                        assert_eq!(params["body"], "Rod");
+                        json!({"body":"Rod","results":[
+                            {"class":"on","face":"outer","normal":[1,0,0]},
+                            {"class":"on","face":"head","normal":[1,0,0]}
+                        ]})
+                    }
+                    Some("inspect.holes") if trace_path.with_extension("joint").exists() => {
+                        let mut hole = if params["body"] == "Base" {
+                            json!({"body":"Base","center":[1,2,8],"axis":[0,0,-1],"depth":8,"diameter":4.2,"through":false,
+                             "thread":{"designation":"M5","hand":"right","modeled":false}})
+                        } else {
+                            json!({"body":"Bracket","center":[1,2,10],"axis":[0,0,-1],"depth":2,"diameter":5.3,"through":true})
+                        };
+                        if trace_path.with_extension("plain").exists() {
+                            hole["thread"] = Value::Null;
+                        } else if params["body"] == "Base"
+                            && trace_path.with_extension("mismatch").exists()
+                        {
+                            hole["thread"]["designation"] = json!("M6");
+                        }
+                        json!({"holes":[hole],"unchecked":[]})
+                    }
+                    Some("inspect.holes") if params["body"] == "Base" => json!({
+                        "unchecked":[],"holes":[
+                            {"body":"Base","center":[1,2,8],"axis":[0,0,1],"depth":2,"diameter":5,"through":true,
+                             "thread":{"designation":"M6","hand":"right","modeled":false}},
+                            {"body":"Base","center":[1,2,3],"axis":[0,0,-1],"depth":3,"diameter":4,"through":false,
+                             "counterbore":{"diameter":7,"depth":1}}
+                        ]
+                    }),
+                    Some("inspect.holes") => json!({"holes":[{"body":params["body"]}]}),
+                    Some("inspect.interference")
+                        if trace_path.with_extension("motion").exists() =>
+                    {
+                        assert!(matches!(
+                            params["bodies"][0].as_str(),
+                            Some("Bracket" | "Bracket (Right)")
+                        ));
+                        assert!(matches!(
+                            params["against"][0].as_str(),
+                            Some("Bracket (Right)" | "Rod (Screw:2)" | "Ring" | "Rod")
+                        ));
+                        if params["bodies"][0] == "Bracket" && params["against"][0] == "Rod" {
+                            json!({"checked":1,"count":1,"interferences":[{"a":"Bracket","b":"Rod","volume_mm3":0.1}],"unchecked":[],"truncated":false,"budget_exceeded":false,"skipped_pairs":0,"pairs_candidate":1,"pairs_cleared":0,"pairs_intersected":1,"pairs_not_checked":0,"pairs_excluded":0})
+                        } else {
+                            json!({"checked":1,"count":0,"interferences":[],"unchecked":[],"truncated":false,"budget_exceeded":false,"skipped_pairs":0,"pairs_candidate":1,"pairs_cleared":1,"pairs_intersected":0,"pairs_not_checked":0,"pairs_excluded":0})
+                        }
+                    }
+                    Some("inspect.interference") => {
+                        assert_eq!(params["bodies"], json!(["Rod"]));
+                        assert_eq!(params["ignore_thread_engagement"], false);
+                        let host = &params["against"][0];
+                        let mut reply = json!({"checked":1,"count":0,"interferences":[],"unchecked":[],"truncated":false,
+                            "budget_exceeded":false,"skipped_pairs":0,"pairs_candidate":1,"pairs_cleared":0,
+                            "pairs_intersected":1,"pairs_not_checked":0,"pairs_excluded":0});
+                        if host == "Base" {
+                            reply["count"] = json!(1);
+                            reply["interferences"] = json!([{"a":"Base","b":"Rod","volume_mm3":2.3,"center":[1,2,1],
+                                "bbox":{"min":[0,1,0],"max":[2,3,2]},"intent":"unintended"}]);
+                            if trace_path.with_extension("joint").exists() {
+                                reply["thread_engagements"] = json!([{"a":"Rod","b":"Base","designation":"M5","engagement_length_mm":7.5}]);
+                            }
+                        } else if host == "Bracket" && trace_path.with_extension("joint").exists() {
+                            reply["pairs_intersected"] = json!(0);
+                            reply["pairs_cleared"] = json!(1);
+                        } else {
+                            assert_eq!(host, "Bracket (Right/Part)");
+                            reply["unchecked"] = json!([{"a":"Rod","b":host,"reason":"open body"}]);
+                        }
+                        reply
+                    }
+                    Some("inspect.hole_stacks")
+                        if trace_path.with_extension("pattern").exists() =>
+                    {
+                        if trace_path.with_extension("loose").exists() {
+                            json!({"stacks":[],"unchecked":[],"lone":[{"body":"Ring","at":[100,2,0],"axis":[0,0,1],"depth_mm":1,"d_mm":5.2}]})
+                        } else if trace_path.with_extension("single").exists() {
+                            let lone=(0..4).map(|i|json!({"body":"Bracket","at":[1+i*12,2,0],"axis":[0,0,1],"depth_mm":9,"d_mm":if trace_path.with_extension("small").exists(){4.2}else{5.3}})).collect::<Vec<_>>();
+                            json!({"stacks":[],"unchecked":[],"lone":lone})
+                        } else {
+                            let mut stacks = Vec::new();
+                            for i in 0..5 {
+                                let x = 1 + i * 12;
+                                let mut layers = vec![
+                                    json!({"body":"Bracket","d_mm":5.3,"t":[0,5]}),
+                                    json!({"body":"Bracket (Right)","d_mm":if i==4 {6.}else{5.3},"t":[5,9]}),
+                                ];
+                                let ring = i < 2
+                                    || (i == 2 && trace_path.with_extension("mixed").exists());
+                                if ring {
+                                    let body = ["Ring", "Ring (Ring:2)", "Ring (Ring:3)"][i];
+                                    layers.push(json!({"body":body,"d_mm":5.2,"t":[9,10]}));
+                                }
+                                if i == 1 {
+                                    layers.reverse();
+                                    for l in &mut layers {
+                                        let t = &l["t"];
+                                        l["t"] = json!([
+                                            10 - t[1].as_i64().ok_or("end")?,
+                                            10 - t[0].as_i64().ok_or("start")?
+                                        ]);
+                                    }
+                                    stacks.push(json!({"start":[x,2,10],"end":[x,2,0],"axis":[0,0,-1],"grip_mm":10,"layers":layers}));
+                                } else {
+                                    let end = if ring { 10 } else { 9 };
+                                    stacks.push(json!({"start":[x,2,0],"end":[x,2,end],"axis":[0,0,1],"grip_mm":end,"layers":layers}));
+                                }
+                            }
+                            let mut lone = Vec::new();
+                            if trace_path.with_extension("beyond").exists() {
+                                // 杆从 z=0 到 z=10，垫圈在杆端之外，不能仅凭同串归给这根杆。
+                                stacks[0]["layers"][2]["t"] = json!([10, 11]);
+                                stacks[0]["layers"][1]["t"] = json!([5, 10]);
+                                stacks[0]["end"] = json!([1, 2, 11]);
+                                stacks[0]["grip_mm"] = json!(11);
+                            }
+                            if trace_path.with_extension("split").exists() {
+                                stacks[0]["start"] = json!([1, 2, 1]);
+                                for l in stacks[0]["layers"].as_array_mut().ok_or("layers")? {
+                                    let t = &l["t"];
+                                    l["t"] = json!([
+                                        (t[0].as_i64().ok_or("start")? - 1).max(0),
+                                        t[1].as_i64().ok_or("end")? - 1
+                                    ]);
+                                }
+                                stacks[0]["grip_mm"] = json!(9);
+                                lone.push(json!({"body":"Bracket","at":[1,2,0],"axis":[0,0,1],"depth_mm":1,"d_mm":5.3}));
+                            }
+                            json!({"stacks":stacks,"unchecked":[],"lone":lone})
+                        }
+                    }
+                    Some("inspect.hole_stacks") if trace_path.with_extension("joint").exists() => {
+                        json!({
+                        "stacks":[{"axis":[0,0,-1],"start":[1,2,10],"end":[1,2,0],"grip_mm":10,
+                        "layers":[{"body":"Bracket","d_mm":5.3,"t":[0,2]},{"body":"Base","d_mm":4.2,"t":[2,10]}]}],
+                        "unchecked":[],"lone":[]})
+                    }
+                    Some("inspect.hole_stacks") => {
+                        assert_eq!(params, &json!({}));
+                        let stack = |body: &str| {
+                            json!({
+                                "axis":[0,0,-1],"start":[1,2,10],"end":[1,2,0],"grip_mm":10,
+                                "layers":[
+                                    {"body":"Base","d_mm":5,"t":[0,2]},
+                                    {"body":body,"d_mm":6,"t":[2,7],"slot":{"length_mm":9,"along":[1,0,0]}},
+                                    {"body":"Base","d_mm":4,"t":[7,10],"slot":null}
+                                ]
+                            })
+                        };
+                        let mut combined = stack("Ring");
+                        combined["layers"][0]["body"] = json!("Ring");
+                        combined["layers"][1]["body"] = json!("Bracket");
+                        combined["layers"][2]["body"] = json!("Bracket");
+                        let mut unrelated = stack("Root body");
+                        unrelated["start"] = json!([100, 0, 0]);
+                        unrelated["layers"][0]["body"] = json!("Other root body");
+                        unrelated["layers"][2]["body"] = json!("Other root body");
+                        json!({"stacks":[stack("Bracket"),stack("Bracket (Right/Part)"),combined,unrelated],"lone":[],
+                            "unchecked":[{"body":"Pad","reason":"mesh"}]})
+                    }
+                    Some("inspect.clearance") => {
+                        assert_eq!(params["bodies"], json!(["Bracket"]));
+                        assert_eq!(params["against"], json!(["Bracket (Right/Part)"]));
                         json!({"pairs":[]})
                     }
                     Some("browser.visibility") => {
@@ -406,15 +816,86 @@ fn solidcraft_stdio_peer() -> Result {
                         json!({})
                     }
                     Some("appearance.assign") => {
-                        assert_eq!(params["components"], json!(["90"]));
+                        if trace_path.with_extension("pattern").exists() {
+                            let components = params["components"].as_array().ok_or("components")?;
+                            assert!(
+                                !components.is_empty()
+                                    && components.iter().all(|v| v == "90" || v == "92")
+                            );
+                        } else {
+                            assert_eq!(params["components"], json!(["90"]));
+                        }
                         json!({})
+                    }
+                    Some("view.pick")
+                        if trace_path.with_extension("parts").exists()
+                            && params["rays"][0]["dir"][2] == 0. =>
+                    {
+                        let rays = params["rays"].as_array().ok_or("rays")?;
+                        assert_eq!(rays.len(), 4);
+                        let hits=rays.iter().map(|ray| {
+                            let point=|t:f64|[0,1,2].map(|i|ray["origin"][i].as_f64().unwrap_or_default()+t*ray["dir"][i].as_f64().unwrap_or_default());
+                            json!([{"occurrence":[11],"point":point(0.3)},{"occurrence":[12],"point":point(0.)},{"occurrence":[13],"point":point(0.65)},{"occurrence":[2],"point":point(0.65)}])
+                        }).collect::<Vec<_>>();
+                        json!({"hits":hits})
+                    }
+                    Some("view.pick") if trace_path.with_extension("graph").exists() => {
+                        let mut hits = Vec::new();
+                        for r in params["rays"].as_array().ok_or("rays")? {
+                            let [x, y, z]: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
+                            let dz = r["dir"][2].as_f64().ok_or("axis")?;
+                            if trace_path.with_extension("clear").exists() {
+                                hits.push(Value::Null);
+                                continue;
+                            }
+                            if x == 1. && trace_path.with_extension("dense").exists() {
+                                hits.push(Value::Array((100..500).map(|b| json!({"occurrence":[b],"point":[x,y,z+dz*f64::from(b)]})).collect()));
+                                continue;
+                            }
+                            let blocker = if x == 1. {
+                                Some(8)
+                            } else if x == 25. {
+                                Some(5)
+                            } else {
+                                None
+                            };
+                            hits.push(blocker.map_or(
+                                Value::Null,
+                                |b| json!([{"occurrence":[b],"point":[x,y,z+dz*2.]}]),
+                            ));
+                        }
+                        json!({"hits":hits})
+                    }
+                    Some("view.pick") if trace_path.with_extension("access").exists() => {
+                        let rays = params["rays"].as_array().ok_or("access rays")?;
+                        assert_eq!(params["all"], true);
+                        let mut hits = vec![Value::Null; rays.len()];
+                        for (i, r) in rays.iter().enumerate() {
+                            let [x, y, z]: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
+                            assert_eq!(z, 12.);
+                            assert_eq!(r["dir"][2], 1.);
+                            if i == 0 {
+                                hits[i] = json!([{"occurrence":[5],"point":[x,y,z]}, {"occurrence":[5,2],"point":[x,y,z+1.]}, {"occurrence":[3],"point":[x,y,z+2.]},{"occurrence":[],"point":[x,y,z+4.]},{"occurrence":[11],"point":[x,y,z+60.]}]);
+                            }
+                            if i == 9 {
+                                assert!(((x - 1.).hypot(y - 2.) - 4.).abs() < 1e-6);
+                                hits[i] = json!([{"occurrence":[8],"point":[x,y,z+3.]}]);
+                            }
+                        }
+                        json!({"hits":hits})
                     }
                     Some("view.pick") => {
                         let count = params["rays"].as_array().ok_or("pick rays")?.len();
-                        assert!(!isolated.is_empty() && count.is_multiple_of(isolated.len()));
+                        // 装配组图只对首个焦点件拾取，其余隔离件仅作参照。
+                        let focus_count = if trace_path.with_extension("split").exists() {
+                            1
+                        } else {
+                            isolated.len()
+                        };
+                        assert!(!isolated.is_empty() && count.is_multiple_of(focus_count));
                         let hits: Vec<_> = (0..count)
                             .map(|i| {
-                                let k = i / (count / isolated.len());
+                                let k = i / (count / focus_count);
                                 // 同名件重排或只画第二件时，命中仍在上面声明的实例包围盒中。
                                 let x = if isolated[k] == json!([2, 6]) { 2 } else { 22 };
                                 json!([{"point":[x,2,4],"occurrence":isolated[k]}])
@@ -576,6 +1057,10 @@ async fn check_revision_receipt(
 
 impl Studio {
     fn new(native: Option<(&Path, &Path)>) -> Result<Self> {
+        Self::with_step(native, "")
+    }
+
+    fn with_step(native: Option<(&Path, &Path)>, products: &str) -> Result<Self> {
         let dir = TempDir::new()?;
         let step = dir.path().join("controlled.step");
         let (exe, drawing, tree) = if let Some((exe, source)) = native {
@@ -585,7 +1070,10 @@ impl Studio {
             (exe.to_owned(), "cylinder_twice", tree)
         } else {
             // 协议替身不解析几何；这个原件仅用于走归档、哈希和会话打开。
-            fs::write(&step, b"ISO-10303-21;\nEND-ISO-10303-21;\n")?;
+            fs::write(
+                &step,
+                format!("ISO-10303-21;\n{products}END-ISO-10303-21;\n"),
+            )?;
             (
                 peer_launcher(dir.path())?,
                 "BR-1200",
@@ -975,6 +1463,1444 @@ async fn generation_waits_for_an_agent_render_in_flight() -> Result {
     let drafts = studio.api(&format!("pages/{TARGET}/drafts"), None).await?;
     assert_eq!(drafts.as_array().ok_or("drafts")?.len(), 1);
     studio.tool("generate", json!({}), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cad_inspection_keeps_repeated_instances_and_cross_body_layers_distinct() -> Result {
+    let studio = Studio::new(None)?;
+    let trace = studio.dir.path().join("rpc.jsonl");
+    studio
+        .tool(
+            "cad_relations",
+            json!({"occurrence":"3/6","offset":-1}),
+            false,
+        )
+        .await?;
+    studio.tool("cad_relations", json!({}), false).await?;
+    assert!(!trace.exists());
+
+    let right = studio
+        .tool("cad_relations", json!({"occurrence":"03"}), true)
+        .await?;
+    assert_eq!(right["occurrence"], "3");
+    assert_eq!(right["units"], "mm");
+    assert_eq!(right["coordinateFrame"], "world");
+    assert_eq!(right["kind"], "holeAlignmentCandidates");
+    assert!(right["stepSha256"].is_string());
+    assert_eq!(right["total"], 1);
+    assert_eq!(right["offset"], 0);
+    assert!(right["next"].is_null());
+    assert_eq!(
+        right["items"],
+        json!([{
+            "axis":[0.0,0.0,-1.0],"start":[1.0,2.0,10.0],"end":[1.0,2.0,0.0],"gripMm":10.0,
+            "layers":[
+                {"occurrence":"4","body":"Base","diameterMm":5.0,"t":[0.0,2.0]},
+                {"occurrence":"3/6","body":"Bracket (Right/Part)","diameterMm":6.0,"t":[2.0,7.0],"slot":{"length_mm":9,"along":[1,0,0]}},
+                {"occurrence":"4","body":"Base","diameterMm":4.0,"t":[7.0,10.0]}
+            ]
+        }])
+    );
+    assert_eq!(right["unchecked"]["targetTotal"], 0);
+    let base = studio
+        .tool("cad_relations", json!({"occurrence":"4","offset":1}), true)
+        .await?;
+    assert_eq!(base["total"], 2);
+    assert_eq!(base["items"], right["items"]);
+    assert_eq!(
+        base["unchecked"],
+        json!({"worldTotal":1,"targetTotal":1,
+        "examples":[{"occurrence":"4","body":"Pad","reason":"mesh"}]})
+    );
+    let holes = studio
+        .tool("cad_holes", json!({"occurrence":"3/6"}), true)
+        .await?;
+    assert_eq!(
+        holes["bodies"][0]["holes"][0]["body"],
+        "Bracket (Right/Part)"
+    );
+    let clearance = studio
+        .tool(
+            "cad_clearance",
+            json!({"occurrences":["2/6"],"against":["3/6"]}),
+            true,
+        )
+        .await?;
+    assert_eq!(
+        clearance["occurrences"],
+        json!([
+            {"role":"bodies","occurrence":"2/6","bodies":["Bracket"]},
+            {"role":"against","occurrence":"3/6","bodies":["Bracket (Right/Part)"]}
+        ])
+    );
+    studio
+        .tool("cad_relations", json!({"occurrence":"6"}), false)
+        .await?;
+    let calls = fs::read_to_string(trace)?;
+    assert_eq!(calls.matches("inspect.hole_stacks").count(), 2);
+    assert_eq!(calls.matches("component.list").count(), 5);
+    assert_eq!(calls.matches("inspect.measure").count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fasteners_group_by_stack_without_counting_the_head_or_an_offset_copy() -> Result {
+    let studio = Studio::new(None)?;
+    let query = |path: &str| json!({"occurrence":path,"mode":"fasteners"});
+    let result = studio.tool("cad_relations", query("3/6"), true).await?;
+    assert_eq!(result["kind"], "fastenerCandidates");
+    assert_eq!(result["total"], 1);
+    let group = &result["items"][0];
+    assert_eq!(group["layers"][0]["identity"]["role"], "washer");
+    assert!(group["layers"][1]["identity"].is_null());
+    let shafts = group["shaftCandidates"].as_array().ok_or("缺带杆件候选")?;
+    assert_eq!(shafts.len(), 1);
+    assert_eq!(shafts[0]["occurrence"], "5");
+    assert_eq!(shafts[0]["identity"]["role"], "screwAssembly");
+    assert_eq!(shafts[0]["overlapsEveryLayer"], true);
+    assert_eq!(shafts[0]["diameterConflict"], true);
+    let segments = shafts[0]["segments"].as_array().ok_or("缺杆段")?;
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0]["definitionFaces"], json!(["outer"]));
+    assert_eq!(
+        segments[0]["overlaps"],
+        json!([
+            {"layer":0,"lengthMm":2.0,"diameterConflict":false},
+            {"layer":1,"lengthMm":5.0,"diameterConflict":false},
+            {"layer":2,"lengthMm":3.0,"diameterConflict":true}
+        ])
+    );
+    let reverse = studio.tool("cad_relations", query("5"), true).await?;
+    assert_eq!(reverse["items"][1], *group);
+    let combined = &reverse["items"][2];
+    assert_eq!(combined["layers"][0]["occurrence"], "5");
+    assert_eq!(combined["shaftCandidates"][0]["occurrence"], "5");
+    assert_eq!(combined["shaftCandidates"][0]["segments"][0]["body"], "Rod");
+    let other = studio.tool("cad_relations", query("7"), true).await?;
+    assert_eq!(other["total"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fit_separates_hole_features_from_world_body_intersections() -> Result {
+    let studio = Studio::new(None)?;
+    let query = json!({"mode":"fit","occurrence":"5","offset":1});
+    let page = studio.tool("cad_relations", query.clone(), true).await?;
+    assert_eq!(page["kind"], "fitInspection");
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["next"], 2);
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
+    let group = &page["items"][0];
+    let layers = &group["layers"];
+    assert_eq!(layers[0]["bore"]["kind"], "through");
+    assert_eq!(layers[0]["bore"]["threadStatus"], "explicit");
+    assert_eq!(layers[1]["bore"]["status"], "slot");
+    assert_eq!(layers[2]["bore"]["kind"], "blind");
+    assert_eq!(layers[2]["bore"]["threadStatus"], "unknown");
+    assert_eq!(layers[2]["bore"]["feature"]["counterbore"]["depth"], 1);
+    let pairs = &group["bodyPairs"];
+    assert_eq!(pairs[0]["candidateLayers"], json!([0, 2]));
+    assert_eq!(pairs[0]["status"], "overlap");
+    assert_eq!(pairs[0]["volumeMm3"], 2.3);
+    assert_eq!(pairs[1]["host"]["occurrence"], "3/6");
+    assert_eq!(pairs[1]["status"], "unchecked");
+    assert_eq!(studio.tool("cad_relations", query, true).await?, page);
+    let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+    assert_eq!(trace.matches("inspect.holes").count(), 1);
+    assert_eq!(trace.matches("inspect.interference").count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_preserves_drawing_disputes_and_conflicting_roles() -> Result {
+    let studio = Studio::with_step(None, "#1=PRODUCT('id','沉头','盘头螺钉 M5×10',());\n")?;
+    for flag in ["rpc.pattern", "rpc.headconflict", "rpc.joint"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    let mut c = record["matches"]["lines"][0]["candidates"][0].clone();
+    c["occurrenceId"] = json!("5");
+    let mut line = record["bom"][0].clone();
+    line["name"] = json!("螺钉");
+    line["specification"] = json!("盘头 M5×10");
+    let mut other = line.clone();
+    other["row"] = json!(3);
+    other["specification"] = Value::Null;
+    record["bom"] = json!([line, other]);
+    record["matches"]["lines"] = json!([{"row":2,"candidates":[c]},{"row":3,"candidates":[c]}]);
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let page = studio
+        .tool("cad_completeness", json!({"bomRow":2}), true)
+        .await?;
+    assert_eq!(page["items"][0]["matching"]["candidates"], 0);
+    assert_eq!(page["items"][0]["matching"]["contested"], 1);
+    assert_eq!(page["items"][1]["otherRows"], json!([3]));
+    assert_eq!(page["items"][1]["sites"], json!([0]));
+    assert_eq!(page["items"][1]["review"][0], "conflictingIdentity");
+    record["matches"]["lines"] = json!([{"row":2,"candidates":[c]}]);
+    record["bom"][0]["specification"] = json!("六角螺母 M5");
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let page = studio.tool("cad_completeness", json!({}), true).await?;
+    assert_eq!(page["items"][0]["modelInstances"], 1);
+    assert_eq!(page["items"][0]["matching"]["conflicts"], 1);
+    assert!(page["items"][0]["role"].is_null());
+    assert_eq!(page["items"][0]["roleConflict"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_measures_disputed_shaft_without_a_step_label() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.unnamed"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    let mut c = record["matches"]["lines"][0]["candidates"][0].clone();
+    c["occurrenceId"] = json!("5");
+    let mut line = record["bom"][0].clone();
+    line["name"] = json!("螺钉");
+    line["specification"] = Value::Null;
+    let mut other = line.clone();
+    other["row"] = json!(3);
+    record["bom"] = json!([line, other]);
+    record["matches"]["lines"] = json!([{"row":2,"candidates":[c]},{"row":3,"candidates":[c]}]);
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let page = studio
+        .tool("cad_completeness", json!({"bomRow":3}), true)
+        .await?;
+    assert_eq!(page["items"][0]["modelInstances"], 0);
+    assert_eq!(page["items"][1]["status"], "contested");
+    assert_eq!(page["items"][1]["otherRows"], json!([2]));
+    assert_eq!(page["items"][1]["sites"], json!([0]));
+    assert!(page["items"][2]["shafts"][0]["role"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fit_honors_diameter_in_bom_name_when_specification_is_empty() -> Result {
+    let studio = Studio::new(None)?;
+    fs::write(studio.dir.path().join("rpc.joint"), b"")?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("组合螺钉 M6×10");
+    record["bom"][0]["specification"] = Value::Null;
+    let mut c = record["matches"]["lines"][0]["candidates"][0].clone();
+    c["occurrenceId"] = json!("5");
+    record["matches"]["lines"] = json!([{"row":2,"candidates":[c]}]);
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let fit = studio
+        .tool(
+            "cad_relations",
+            json!({"occurrence":"5","mode":"fit"}),
+            true,
+        )
+        .await?;
+    let joint = &fit["items"][0]["bodyPairs"][0]["joint"];
+    assert_eq!(joint["engagementIssue"], "diameterConflict");
+    assert_eq!(joint["diametersMm"]["bom"], 6.);
+    assert!(joint["nominalDiameterMm"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_links_specs_without_assigning_or_counting_contested_instances() -> Result {
+    let studio = Studio::with_step(None, "#1=PRODUCT('item','螺钉','盘头螺钉 M5×10',());\n")?;
+    fs::write(studio.dir.path().join("rpc.pattern"), b"")?;
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    let mut line = record["bom"][0].clone();
+    line["name"] = json!("螺钉");
+    line["specification"] = json!("M5*10 盘头螺钉");
+    let mut other = line.clone();
+    other["row"] = json!(3);
+    other["specification"] = json!("M5x10 沉头螺钉");
+    other["partNo"] = json!("alternate");
+    record["bom"] = json!([line, other]);
+    record["matches"]["lines"] = json!([]);
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let overview = studio.tool("cad_completeness", json!({}), true).await?;
+    let summary = &overview["items"][0];
+    assert_eq!(summary["modelInstances"], 0);
+    assert_eq!(summary["matching"]["candidates"], 3, "{summary}");
+    assert_eq!(overview["items"][1]["matching"]["candidates"], 0);
+    let args = json!({"bomRow":2});
+    let selected = studio.tool("cad_completeness", args.clone(), true).await?;
+    assert_ne!(selected["inspectionId"], overview["inspectionId"]);
+    assert_eq!(selected["allocation"]["total"], 0);
+    assert_eq!(selected["total"], 7);
+    let items = selected["items"].as_array().ok_or("items")?;
+    let inst = items
+        .iter()
+        .find(|x| x["occurrence"] == "5")
+        .ok_or("instance")?;
+    assert_eq!(inst["status"], "candidate");
+    assert_eq!(inst["sites"], json!([0]));
+    assert_eq!(inst["geometry"]["cylinderDiameterMm"], 5.);
+    let site = items.iter().find(|x| x["site"] == 0).ok_or("site")?;
+    assert_eq!(site["materialLinks"][0]["possibleRows"], json!([2]));
+    assert!(site["shafts"][0]["bomRow"].is_null());
+    studio.recipe(TARGET, 2).await?;
+    let allocated = studio.tool("cad_completeness", args.clone(), true).await?;
+    assert_eq!(allocated["inspectionId"], selected["inspectionId"]);
+    assert_eq!(allocated["allocation"]["items"][0]["basis"], "bomLineOnly");
+    let before = studio
+        .tool("cad_assembly_groups", args.clone(), true)
+        .await?;
+    assert_eq!(before["items"][0]["operationStatus"], "unresolved");
+    let m = store
+        .page(PROJECT, TARGET)?
+        .materials
+        .into_iter()
+        .next()
+        .ok_or("material")?;
+    let p = store.add_proposal(
+        PROJECT,
+        sop_store::ProposalDraft {
+            page_id: TARGET.into(),
+            target: sop_model::FieldRef::Material {
+                part_no: m.part_no,
+                attr: sop_model::MaterialAttr::Occurrences,
+            },
+            after: "5,7".into(),
+            rationale: "模拟已登记装配".into(),
+            sources: vec![],
+            author: "测试".into(),
+        },
+    )?;
+    store.accept_proposal(PROJECT, &p.id, "测试")?;
+    let after = studio
+        .tool("cad_assembly_groups", args.clone(), true)
+        .await?;
+    assert_eq!(before["inspectionId"], after["inspectionId"]);
+    let registered = after["items"]
+        .as_array()
+        .ok_or("groups")?
+        .iter()
+        .find(|g| g["target"] == "3")
+        .ok_or("registered group")?;
+    assert_eq!(
+        registered["operationCandidates"][0]["basis"][0]["kind"], "registeredMember",
+        "{registered}"
+    );
+    let fresh = studio.tool("cad_completeness", args.clone(), true).await?;
+    assert_eq!(
+        fresh["allocation"]["items"][0]["registeredOnThisPage"],
+        json!(["5", "7"])
+    );
+    let empty = studio
+        .tool("cad_completeness", json!({"bomRow":3}), true)
+        .await?;
+    assert_eq!(empty["total"], 1);
+    studio
+        .tool(
+            "cad_review_site",
+            json!({"inspectionId":selected["inspectionId"],"site":0}),
+            false,
+        )
+        .await?;
+    record["bom"][1]["specification"] = json!("盘头螺钉 M5x10mm");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let tie = studio.tool("cad_completeness", args, true).await?;
+    assert_eq!(tie["items"][0]["matching"]["contested"], 3);
+    assert_eq!(tie["items"][1]["otherRows"], json!([3]));
+    assert!(tie["items"][0]["matching"]["deltaVsExpected"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_does_not_locate_a_loose_washer_by_its_own_bore() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.loose"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("垫圈");
+    let c = &mut record["matches"]["lines"][0]["candidates"];
+    c.as_array_mut().ok_or("candidates")?.truncate(1);
+    c[0]["occurrenceId"] = json!("9");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let page = studio.tool("cad_completeness", json!({}), true).await?;
+    let counts = &page["items"][0];
+    assert_eq!(counts["modelInstances"], 1);
+    assert_eq!(counts["locatedInstances"], 0);
+    assert_eq!(counts["observedSites"], 0);
+    assert_eq!(counts["singleBoreSites"], 0);
+    assert_eq!(counts["examples"]["unlocated"], "9");
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_checks_single_bores_but_not_against_conflicting_rods() -> Result {
+    for small in [false, true] {
+        let studio = Studio::new(None)?;
+        for flag in ["rpc.pattern", "rpc.single"] {
+            fs::write(studio.dir.path().join(flag), b"")?;
+        }
+        if small {
+            fs::write(studio.dir.path().join("rpc.small"), b"")?;
+        }
+        let page = studio.tool("cad_completeness", json!({}), true).await?;
+        assert_eq!(page["summary"]["stacks"], 0);
+        assert_eq!(page["summary"]["singleBores"], 4);
+        assert_eq!(page["summary"]["singleBoresWithShaft"], 3);
+        let rows = page["items"].as_array().ok_or("sites")?;
+        if small {
+            assert_eq!(page["summary"]["reviewSites"], 0);
+            assert!(rows.iter().all(|s| s["review"].is_null()));
+        } else {
+            let missing = rows.iter().find(|s| s["site"] == 3).ok_or("single site")?;
+            assert_eq!(missing["source"], "singleBore");
+            assert_eq!(
+                missing["review"]["reasons"],
+                json!(["missingShaftCandidate"])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_distinguishes_different_bom_rows_for_the_same_accessory_role() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.mixed"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    let mut first = record["bom"][0].clone();
+    first["name"] = json!("垫圈");
+    let mut second = first.clone();
+    second["row"] = json!(3);
+    record["bom"] = json!([first, second]);
+    let candidate = |path: &str| {
+        let mut c = record["matches"]["lines"][0]["candidates"][0].clone();
+        c["occurrenceId"] = json!(path);
+        c
+    };
+    record["matches"]["lines"] = json!([{"row":2,"candidates":[candidate("9"),candidate("10")]},{"row":3,"candidates":[candidate("11")]}]);
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let page = studio.tool("cad_completeness", json!({}), true).await?;
+    let site = page["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|r| r["site"] == 2))
+        .ok_or("site")?;
+    assert_eq!(site["accessories"][0]["bomRow"], 3);
+    assert_eq!(site["review"]["examples"][0]["accessories"][0]["bomRow"], 2);
+    assert_eq!(site["review"]["reasons"][0], "accessoryDifference");
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_groups_do_not_attach_a_washer_beyond_the_shaft() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.beyond"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let page = studio.tool("cad_assembly_groups", json!({}), true).await?;
+    let items = page["items"].as_array().ok_or("groups")?;
+    let washer = items
+        .iter()
+        .find(|g| g["basis"] == "accessoryOnly")
+        .ok_or("washer group")?;
+    assert_eq!(washer["members"], json!(["9"]));
+    assert_eq!(page["summary"]["groupedInstances"], 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_graph_parts_require_both_normals_and_keep_intervening_layers() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let plain = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    assert!(plain["summary"]["coverage"]["parts"].is_null());
+    studio
+        .tool("cad_assembly_groups", json!({"includeParts":true}), false)
+        .await?;
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    assert_ne!(graph["graphId"], plain["graphId"]);
+    let stats = &graph["summary"]["coverage"]["parts"];
+    assert_eq!(stats["eligibleInstances"], 2, "{stats}");
+    assert_eq!(stats["faceSections"], 4, "{stats}");
+    assert_eq!(stats["nestedSections"], 1);
+    assert_eq!(stats["intermediateSections"], 1);
+    assert_eq!(stats["instancePairs"], 1);
+    assert_eq!(stats["rejectedByNormals"], 2);
+    assert_eq!(
+        graph["summary"]["precedenceEdges"],
+        plain["summary"]["precedenceEdges"]
+    );
+    studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":plain["graphId"]}),
+            false,
+        )
+        .await?;
+    let draft = studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":graph["graphId"],"export":true}),
+            true,
+        )
+        .await?;
+    let rows = draft["items"].as_array().ok_or("items")?;
+    let action = rows
+        .iter()
+        .find(|r| r["kind"] == "partAction")
+        .ok_or("action")?;
+    assert_eq!(action["action"], "checkLayers");
+    assert_eq!(action["order"], "undetermined");
+    assert_eq!(action["sections"], 5);
+    assert_eq!(action["intermediate"], json!(["11", "12", "13"]));
+    fs::write(studio.dir.path().join("rpc.motion"), b"")?;
+    let query = json!({"graphId":graph["graphId"],"interfaceId":action["interfaceId"],"site":2});
+    let mut invalid = query.clone();
+    invalid["axis"] = json!([0, 0, 1]);
+    studio.tool("cad_insertion_path", invalid, false).await?;
+    let motion = studio
+        .tool("cad_insertion_path", query.clone(), true)
+        .await?;
+    assert_eq!(motion["participants"], json!(["2", "3"]));
+    assert_eq!(motion["travelMm"], 7.);
+    let pair = &motion["pairs"][0];
+    assert!(pair["baseline"].is_null());
+    assert_eq!(pair["trials"][0]["status"], "shiftOverlap");
+    assert_eq!(pair["trials"][1]["status"], "noSampleHit");
+    assert_eq!(pair["trials"][0]["insertionDirection"][2], -1.);
+    let witness = &pair["trials"][0]["firstWitness"];
+    assert!(witness["movingPoint"][2].as_f64().ok_or("from")? < 3.);
+    assert!(witness["fixedPoint"][2].as_f64().ok_or("to")? > 4.);
+    assert_eq!(
+        motion,
+        studio
+            .tool("cad_insertion_path", query.clone(), true)
+            .await?
+    );
+    let mut export = json!({"graphId":graph["graphId"],"pathId":"stale","export":true});
+    studio
+        .tool("cad_route_draft", export.clone(), false)
+        .await?;
+    export["pathId"] = motion["pathId"].clone();
+    let with_path = studio.tool("cad_route_draft", export, true).await?;
+    assert_ne!(with_path["draftId"], draft["draftId"]);
+    let path_store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, path_bytes) = path_store.artifact_bytes(
+        PROJECT,
+        with_path["workbook"]["sha256"].as_str().ok_or("xlsx")?,
+    )?;
+    assert!(
+        sop_audit::Workbook::open_reference(&path_bytes)?
+            .table("轴向试移")?
+            .cells
+            .values()
+            .any(|v| v == "移位发现重叠")
+    );
+    let mut world_query = query.clone();
+    world_query["includeWorld"] = json!(true);
+    let global = studio
+        .tool("cad_insertion_path", world_query.clone(), true)
+        .await?;
+    assert_ne!(global["pathId"], motion["pathId"]);
+    assert_eq!(global["pairs"], motion["pairs"]);
+    assert_eq!(global["scope"], "world");
+    let world = &global["world"];
+    assert_eq!(world["bodyCount"], 5);
+    assert_eq!(
+        world["plans"][0]["trials"][0]["baselineOverlap"],
+        json!(["5"])
+    );
+    let witness_z = |fixed: &str, i: usize| {
+        let pair = world["pairs"]
+            .as_array()?
+            .iter()
+            .find(|p| p["moving"] == "2" && p["fixed"] == fixed)?;
+        pair["trials"][i]["firstWitness"]["fixedPoint"][2].as_f64()
+    };
+    assert!(witness_z("7", 0).ok_or("upper")? > 8.);
+    assert!(witness_z("9", 1).ok_or("lower")? < -1.);
+    assert_eq!(
+        world["plans"][0]["trials"][0]["installAfterCandidates"],
+        json!(["3", "7"])
+    );
+    let combo = &world["plans"][2];
+    assert_eq!(combo["members"], json!(["2", "3"]));
+    assert_eq!(combo["trials"][0]["installAfterCandidates"], json!(["7"]));
+    assert_eq!(combo["trials"][1]["installAfterCandidates"], json!(["9"]));
+    assert_eq!(
+        global,
+        studio.tool("cad_insertion_path", world_query, true).await?
+    );
+    let mut draft_query =
+        json!({"graphId":graph["graphId"],"pathId":motion["pathId"],"export":true});
+    studio
+        .tool("cad_route_draft", draft_query.clone(), false)
+        .await?;
+    draft_query["pathId"] = global["pathId"].clone();
+    let exported = studio.tool("cad_route_draft", draft_query, true).await?;
+    let (_, bytes) = path_store.artifact_bytes(
+        PROJECT,
+        exported["workbook"]["sha256"]
+            .as_str()
+            .ok_or("global xlsx")?,
+    )?;
+    let wb = sop_audit::Workbook::open_reference(&bytes)?;
+    assert!(
+        wb.table("预装方案比较")?
+            .cells
+            .values()
+            .any(|s| s == "2、3")
+    );
+    assert!(
+        wb.table("整机邻件试移")?
+            .cells
+            .values()
+            .any(|s| s == "移位发现重叠")
+    );
+    assert_eq!(
+        motion,
+        studio.tool("cad_insertion_path", query, true).await?
+    );
+    assert!(rows.iter().any(|r| {
+        r["site"] == 0
+            && r["relation"] == "localFaceContact"
+            && r["sampleRadiusMm"]
+                .as_f64()
+                .is_some_and(|v| v > 2.65 && v < 2.7)
+    }));
+    assert!(rows.iter().any(|r| r["kind"] == "partInterface"
+        && r["a"] == "3"
+        && r["b"] == "2"
+        && r["wallHits"] == 4
+        && r["axialOverlapMm"] == 2.));
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let (_, bytes) =
+        store.artifact_bytes(PROJECT, draft["workbook"]["sha256"].as_str().ok_or("sha")?)?;
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    assert!(
+        book.table("零件动作待核")?
+            .cells
+            .values()
+            .any(|s| s == "待核，未排序")
+    );
+    assert!(
+        book.table("零件截面证据")?
+            .cells
+            .values()
+            .any(|s| s == "已见中间件")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_graph_pages_dense_hits_and_keeps_placements_without_access() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.graph", "rpc.dense"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let mut page = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    assert_eq!(page["summary"]["obstructionEdges"], 400);
+    assert_eq!(page["summary"]["coverage"]["unscannedHeadPositions"], 2);
+    assert_eq!(page["summary"]["coverage"]["axisPositions"], 1);
+    assert_eq!(page["summary"]["coverage"]["scannedGroups"], 0);
+    assert!(page["next"].is_number());
+    let mut items = Vec::new();
+    loop {
+        items.extend_from_slice(page["items"].as_array().ok_or("items")?);
+        let Some(next) = page["next"].as_u64() else {
+            break;
+        };
+        assert_eq!(next as usize, items.len());
+        page = studio
+            .tool("cad_assembly_graph", json!({"offset":next}), true)
+            .await?;
+    }
+    let places: Vec<_> = items
+        .iter()
+        .filter(|i| i["relation"] == "placeBeforeTighten")
+        .collect();
+    assert_eq!(places.len(), 3);
+    for path in ["7", "8"] {
+        assert!(places.iter().any(|i| i["after"] == path
+            && i["access"] == "unchecked"
+            && i["partial"] == true
+            && i["reason"].is_string()));
+    }
+    let group = |path: &str| {
+        places
+            .iter()
+            .find(|i| i["after"] == path)
+            .map(|i| &i["groupId"])
+    };
+    assert_eq!(group("5"), group("7"));
+    let hits: std::collections::BTreeSet<_> = items
+        .iter()
+        .filter(|i| i["relation"] == "tightenBeforeInstall" && i["before"] == "5")
+        .map(|i| i["after"].as_str())
+        .collect();
+    assert_eq!(hits.len(), 400);
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_graph_rechecks_route_and_distinguishes_actions_on_cached_geometry() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.graph"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    studio
+        .tool("cad_assembly_graph", json!({"bomRow":2}), false)
+        .await?;
+    let initial = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    assert_eq!(
+        initial["summary"]["coverage"]["axisPositions"], 3,
+        "{initial}"
+    );
+    assert_eq!(initial["summary"]["obstructionEdges"], 2);
+    assert_eq!(initial["summary"]["actionCycles"], 1);
+    assert_eq!(initial["summary"]["operationCycles"], 0);
+    assert_eq!(initial["summary"]["route"]["counts"]["unresolved"], 5);
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    for (page, path) in [(OTHER, "5"), (TARGET, "8")] {
+        studio.recipe(page, 1).await?;
+        let m = store
+            .page(PROJECT, page)?
+            .materials
+            .into_iter()
+            .next()
+            .ok_or("material")?;
+        let draft = store.add_proposal(
+            PROJECT,
+            sop_store::ProposalDraft {
+                page_id: page.into(),
+                target: sop_model::FieldRef::Material {
+                    part_no: m.part_no,
+                    attr: sop_model::MaterialAttr::Occurrences,
+                },
+                after: path.into(),
+                rationale: "合成登记".into(),
+                sources: vec![],
+                author: "测试".into(),
+            },
+        )?;
+        store.accept_proposal(PROJECT, &draft.id, "测试")?;
+    }
+    let updated = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    assert_ne!(initial["graphId"], updated["graphId"]);
+    assert_eq!(updated["summary"]["operationCycles"], 1, "{updated}");
+    assert_eq!(updated["summary"]["route"]["counts"]["inverted"], 1);
+    assert_eq!(updated["summary"]["route"]["counts"]["inOrder"], 1);
+    assert_eq!(updated["items"][0]["before"], "8");
+    assert_eq!(updated["items"][0]["after"], "5");
+    assert_eq!(updated["items"][0]["operationCycle"], 1);
+    studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":initial["graphId"],"export":true}),
+            false,
+        )
+        .await?;
+    let before = store.project(PROJECT)?.route;
+    let draft = studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":updated["graphId"],"export":true}),
+            true,
+        )
+        .await?;
+    assert_eq!(draft["summary"]["tighteningPositions"], 3);
+    let rows = draft["items"].as_array().ok_or("rows")?;
+    let member = |p: &str| {
+        rows.iter()
+            .find(|r| r["kind"] == "material" && r["occurrence"] == p)
+    };
+    let five = member("5").ok_or("5")?;
+    let seven = member("7").ok_or("7")?;
+    assert_ne!(five["batch"], seven["batch"]);
+    for (m, review) in [(five, true), (seven, false)] {
+        let step = rows
+            .iter()
+            .find(|r| r["kind"] == "step" && r["batch"] == m["batch"])
+            .ok_or("step")?;
+        assert_eq!(step["routeReview"], review);
+        assert_eq!(step["count"], 1);
+        assert!(
+            step["instruction"]
+                .as_str()
+                .ok_or("step text")?
+                .contains(m["batch"].as_str().ok_or("batch")?)
+        );
+    }
+    for path in ["5", "8"] {
+        assert!(rows.iter().any(|r| r["kind"] == "step"
+            && r["action"] == "install"
+            && r["occurrence"] == path
+            && r["level"].is_null()
+            && r["hold"] == true));
+    }
+    assert!(rows.iter().any(|r| r["kind"] == "dependency"
+        && r["routeStatus"] == "inverted"
+        && r["operationCycle"] == 1));
+    let (artifact, bytes) =
+        store.artifact_bytes(PROJECT, draft["workbook"]["sha256"].as_str().ok_or("xlsx")?)?;
+    assert_eq!(artifact.sha256, sop_store::sha256_hex(&bytes));
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    assert!(
+        book.table("装配先后")?
+            .cells
+            .values()
+            .any(|s| s == "顺序倒置")
+    );
+    assert_eq!(store.project(PROJECT)?.route, before);
+    let page = studio
+        .tool("cad_assembly_graph", json!({"offset":1}), true)
+        .await?;
+    assert_eq!(updated["graphId"], page["graphId"]);
+    assert_eq!(updated["items"][1], page["items"][0]);
+    let trace = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+    assert_eq!(trace.matches("inspect.hole_stacks").count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn process_tightening_keeps_stage_sources_and_uses_the_checked_shaft_spec() -> Result {
+    use sop_writer::office::{Cell, Sheet, write_xlsx};
+    let studio = Studio::with_step(None, "#1=PRODUCT('item','螺钉','盘头螺钉 M5×10',());\n")?;
+    fs::write(studio.dir.path().join("rpc.pattern"), b"")?;
+    fs::write(studio.dir.path().join("rpc.split"), b"")?;
+    let folder = studio.dir.path().join("standards");
+    fs::create_dir(&folder)?;
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    store.update_project_meta(
+        PROJECT,
+        None,
+        &Actor::Engineer { name: None },
+        sop_model::ProjectPatch {
+            folder: Some(folder.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("螺钉");
+    record["bom"][0]["specification"] = json!("M5*10 盘头螺钉");
+    record["matches"]["lines"] = json!([]);
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let bytes = write_xlsx(&[Sheet {
+        name: "要求".into(),
+        rows: [
+            "阶段要求",
+            "盖板一次紧固螺钉力矩：M4要求8kgf.cm、M5要求10kgf.cm，中心向外",
+            "老化后二次紧固，M5要求15kgf.cm、M6要求21kgf.cm",
+            "终紧 M4=20 kgf.cm",
+            "工具外径=8 mm，检查长度=50 mm",
+        ]
+        .into_iter()
+        .map(|s| vec![Cell::Text(s.into())])
+        .collect(),
+    }])?;
+    let mut zip = Package::new();
+    zip.set("基线.xlsx", bytes);
+    let file = folder.join("标准.zip");
+    fs::write(&file, zip.to_bytes()?)?;
+    let sha =
+        studio.tool("process_standards", json!({}), true).await?["items"][0]["sha256"].clone();
+    let page = studio
+        .tool("cad_assembly_groups", json!({"bomRow":2}), true)
+        .await?;
+    let group = page["items"]
+        .as_array()
+        .ok_or("groups")?
+        .iter()
+        .find(|g| g["target"] == "3")
+        .ok_or("group")?;
+    assert_eq!(group["nominalDiameterMm"], 5.);
+    let mut args = json!({"inspectionId":page["inspectionId"],"groupId":group["groupId"],"strategy":"crossBalanced"});
+    let route = studio
+        .tool("cad_tightening_route", args.clone(), true)
+        .await?;
+    assert_eq!(route["strategy"], "crossBalanced");
+    assert_eq!(route["steps"][1]["oppositePrevious"], true);
+    fs::write(studio.dir.path().join("rpc.access"), b"")?;
+    let mut access = args.clone();
+    access["occurrence"] = json!("5");
+    let axis = studio.tool("cad_tool_access", access.clone(), true).await?;
+    assert_eq!(axis["mode"], "axisOnly");
+    assert_eq!(axis["dependencies"][0]["installAfterCandidate"], "11");
+    assert_eq!(axis["items"][0]["number"], route["steps"][0]["number"]);
+    access["tool"] =
+        json!({"path":"标准.zip","sha256":sha,"member":"基线.xlsx","sheet":"要求","cell":"A5"});
+    let tool = studio.tool("cad_tool_access", access.clone(), true).await?;
+    assert_eq!(tool["raysPerPoint"], 17);
+    assert_eq!(
+        tool["dependencies"],
+        json!([{"tightenFirst":["5"],"installAfterCandidate":"8"}])
+    );
+    let obstacles = &tool["items"][0]["obstacles"];
+    assert_eq!(obstacles[0]["relation"], "unmappedReview");
+    assert_eq!(obstacles[1]["relation"], "hostReview");
+    assert_eq!(obstacles[2]["relation"], "sameGroupReview");
+    assert_eq!(obstacles[3]["distanceMm"], 3.);
+    let mut bad = access.clone();
+    bad["tool"]["diameterMm"] = json!(10);
+    studio.tool("cad_tool_access", bad, false).await?;
+    let mut bad = access.clone();
+    bad["occurrence"] = json!("9");
+    studio.tool("cad_tool_access", bad, false).await?;
+    let stage = |kind: &str, cell: &str| json!({"stage":kind,"path":"标准.zip","sha256":sha,"member":"基线.xlsx","sheet":"要求","cell":cell});
+    args["stages"] = json!([
+        stage("initial", "A2"),
+        stage("final", "A4"),
+        stage("retighten", "A3")
+    ]);
+    let answer = studio
+        .tool("process_tightening", args.clone(), true)
+        .await?;
+    assert_eq!(answer["applicability"], "unconfirmed");
+    assert_eq!(answer["group"]["route"]["strategy"], route["strategy"]);
+    let stages = &answer["stages"];
+    assert_eq!(stages[0]["torque"]["value"].as_f64(), Some(10.), "{answer}");
+    assert!(stages[1]["torque"].is_null());
+    assert_eq!(stages[2]["torque"]["value"].as_f64(), Some(15.));
+    assert_eq!(stages[2]["evidence"]["requestedCell"], "A3");
+    fs::write(studio.dir.path().join("rpc.graph"), b"")?;
+    fs::write(studio.dir.path().join("rpc.clear"), b"")?;
+    let graph = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    let mut query = json!({"graphId":graph["graphId"],"stageSources":[{"groupId":group["groupId"],"stages":args["stages"]}],"export":true});
+    let draft = studio.tool("cad_route_draft", query.clone(), true).await?;
+    let values: Vec<_> = draft["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .filter(|i| i["kind"] == "stage")
+        .collect();
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0]["torque"]["value"], 10.);
+    assert!(values[1]["torque"].is_null());
+    assert_eq!(values[2]["torque"]["value"], 15.);
+    assert_eq!(values[2]["cell"], "A3");
+    assert!(values.iter().all(|v| v["applicability"] == "unconfirmed"));
+    let (_, xlsx) = store.artifact_bytes(
+        PROJECT,
+        draft["workbook"]["sha256"].as_str().ok_or("draft")?,
+    )?;
+    let book = sop_audit::Workbook::open_reference(&xlsx)?;
+    let table = book.table("阶段与力矩")?;
+    assert_eq!(
+        table
+            .cells
+            .get(&sop_audit::cellref::CellRef::parse("C2")?)
+            .map(String::as_str),
+        Some("10")
+    );
+    assert!(
+        !table
+            .cells
+            .contains_key(&sop_audit::cellref::CellRef::parse("C3")?)
+    );
+    studio.recipe(OTHER, 1).await?;
+    let part = store.page(PROJECT, OTHER)?.materials[0].part_no.clone();
+    let registration = store.add_proposal(
+        PROJECT,
+        sop_store::ProposalDraft {
+            page_id: OTHER.into(),
+            target: sop_model::FieldRef::Material {
+                part_no: part,
+                attr: sop_model::MaterialAttr::Occurrences,
+            },
+            after: "5".into(),
+            rationale: "合成分批登记".into(),
+            sources: vec![],
+            author: "测试".into(),
+        },
+    )?;
+    store.accept_proposal(PROJECT, &registration.id, "测试")?;
+    let changed = studio.tool("cad_assembly_graph", json!({}), true).await?;
+    query["graphId"] = changed["graphId"].clone();
+    let split = studio.tool("cad_route_draft", query.clone(), true).await?;
+    let split_rows = split["items"].as_array().ok_or("rows")?;
+    assert!(split_rows.iter().any(|r| r["kind"] == "stage"
+        && r["stage"] == "initial"
+        && r["torque"].is_null()
+        && r["issue"] == "splitOrderUnverified"));
+    assert!(
+        split_rows.iter().any(|r| r["kind"] == "stage"
+            && r["stage"] == "retighten"
+            && r["torque"]["value"] == 15.)
+    );
+    query["stageSources"][0]["stages"][0]["torque"] = json!(30);
+    studio.tool("cad_route_draft", query, false).await?;
+    let mut wrong = args.clone();
+    wrong["stages"] = json!([stage("initial", "A3")]);
+    let mismatch = studio.tool("process_tightening", wrong, true).await?;
+    assert!(mismatch["stages"][0]["torque"].is_null());
+    for field in ["torque", "nominalDiameterMm"] {
+        let mut bad = args.clone();
+        bad[field] = json!(12);
+        studio.tool("process_tightening", bad, false).await?;
+    }
+    let mut stale = args.clone();
+    stale["inspectionId"] = json!("stale");
+    studio.tool("process_tightening", stale, false).await?;
+    record["bom"][0]["name"] = json!("螺柱");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    studio.tool("process_tightening", args, false).await?;
+    studio.tool("cad_tool_access", access, false).await?;
+    assert!(store.page(PROJECT, TARGET)?.materials.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn assembly_groups_merge_segments_keep_accessories_and_bind_views() -> Result {
+    let studio = Studio::with_step(None, "#1=PRODUCT('item','螺钉','盘头螺钉 M5×10',());\n")?;
+    for flag in ["rpc.pattern", "rpc.split"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("螺钉");
+    record["bom"][0]["specification"] = json!("M5*10 盘头螺钉");
+    record["matches"]["lines"] = json!([]);
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let args = json!({"bomRow":2});
+    let page = studio
+        .tool("cad_assembly_groups", args.clone(), true)
+        .await?;
+    assert_eq!(page["total"], 2, "{page}");
+    assert_eq!(page["summary"]["groupedInstances"], 5);
+    let group = page["items"]
+        .as_array()
+        .ok_or("groups")?
+        .iter()
+        .find(|g| g["target"] == "3")
+        .ok_or("head side")?;
+    assert_eq!(group["basis"], "headSide");
+    assert_eq!(group["siteCount"], 3);
+    assert_eq!(group["pointCount"], 2);
+    assert_eq!(group["memberCount"], 4);
+    assert_eq!(group["operationStatus"], "unresolved");
+    let screws = group["materials"]
+        .as_array()
+        .ok_or("materials")?
+        .iter()
+        .find(|m| m["bomRow"] == 2)
+        .ok_or("screws")?;
+    assert_eq!(screws["occurrences"], json!(["5", "7"]));
+    assert_eq!(screws["quantity"], 2);
+    assert_eq!(screws["status"], "candidate");
+    let views = json!({"inspectionId":page["inspectionId"],"groupId":group["groupId"]});
+    let mut forged = views.clone();
+    forged["points"] = json!([[0, 0, 0]]);
+    studio
+        .tool("cad_tightening_route", forged.clone(), false)
+        .await?;
+    studio.tool("cad_group_views", forged, false).await?;
+    let route = studio
+        .tool("cad_tightening_route", views.clone(), true)
+        .await?;
+    assert_eq!(route["status"], "draft");
+    assert_eq!(route["total"], 2);
+    assert_eq!(route["steps"][0]["occurrence"], "5");
+    assert_eq!(route["steps"][1]["occurrence"], "7");
+    assert_eq!(route["steps"][1]["number"], 2);
+    assert_eq!(route["steps"][0]["radiusMm"], 6.);
+    let sha = route["views"][0]["sha256"]
+        .as_str()
+        .ok_or("numbered image")?;
+    let (artifact, bytes) = store.artifact_bytes(PROJECT, sha)?;
+    assert_eq!(sop_store::sha256_hex(&bytes), sha);
+    assert!(
+        artifact
+            .sources
+            .iter()
+            .any(|s| s.reference == "#2 · 实例 7")
+    );
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or("png")?];
+    let frame = reader.next_frame(&mut pixels)?;
+    for (i, rgb) in [[0, 105, 102], [15, 39, 75]].into_iter().enumerate() {
+        let [x, y]: [usize; 2] = serde_json::from_value(route["steps"][i]["pixel"].clone())?;
+        let start = 4 * ((y - 9) * frame.width as usize + x);
+        assert_eq!(pixels[start..start + 3], rgb);
+        let glyph: Vec<u8> = (0..7)
+            .map(|r| {
+                (0..5).fold(0, |bits, c| {
+                    let pos = 4 * ((y - 7 + 2 * r) * frame.width as usize + x - 5 + 2 * c);
+                    (bits << 1) | u8::from(pixels[pos..pos + 3] == [255; 3])
+                })
+            })
+            .collect();
+        assert_eq!(
+            glyph,
+            [[4, 12, 4, 4, 4, 4, 14], [14, 17, 1, 2, 4, 8, 31]][i]
+        );
+    }
+    let mut missing = views.clone();
+    missing["page"] = json!(1);
+    studio.tool("cad_tightening_route", missing, false).await?;
+    let result = studio.tool("cad_group_views", views.clone(), true).await?;
+    for (i, role) in ["location", "detail", "fastening"].iter().enumerate() {
+        let v = &result["views"][i];
+        assert_eq!(v["role"], *role);
+        let sha = v["sha256"].as_str().ok_or("sha")?;
+        assert_eq!(
+            sop_store::sha256_hex(&store.artifact_bytes(PROJECT, sha)?.1),
+            sha
+        );
+    }
+    assert_eq!(result["views"][2]["pointCount"], 2);
+    assert!(store.page(PROJECT, TARGET)?.materials.is_empty());
+    studio.tool("cad_completeness", args.clone(), true).await?;
+    studio.tool("cad_group_views", views.clone(), false).await?;
+    studio
+        .tool("cad_tightening_route", views.clone(), false)
+        .await?;
+    studio.tool("cad_assembly_groups", args, true).await?;
+    record["bom"][0]["name"] = json!("螺柱");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    studio.tool("cad_group_views", views, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completeness_identifies_only_comparable_sites_and_binds_the_review_image() -> Result {
+    let studio = Studio::new(None)?;
+    fs::write(studio.dir.path().join("rpc.pattern"), b"")?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("螺钉");
+    record["bom"][0]["qtyProduct"] = json!({"kind":"count","value":4});
+    let c = &mut record["matches"]["lines"][0]["candidates"];
+    let mut third = c[0].clone();
+    c[0]["occurrenceId"] = json!("5");
+    c[1]["occurrenceId"] = json!("7");
+    third["occurrenceId"] = json!("8");
+    c.as_array_mut().ok_or("candidates")?.push(third);
+    fs::write(&archive, serde_json::to_vec(&record)?)?;
+    let page = studio.tool("cad_completeness", json!({}), true).await?;
+    let items = page["items"].as_array().ok_or("items")?;
+    let counts = &items[0];
+    assert_eq!(counts["expectedCount"], 4, "{counts}");
+    assert_eq!(counts["modelInstances"], 3);
+    assert_eq!(counts["locatedInstances"], 3);
+    assert_eq!(counts["observedSites"], 3);
+    assert_eq!(counts["countStatus"], "fewer");
+    let row = |id: usize| items.iter().find(|r| r["site"] == id).ok_or("site");
+    assert_eq!(
+        row(3)?["review"]["reasons"],
+        json!(["missingShaftCandidate"]),
+        "{page}"
+    );
+    assert_eq!(
+        row(2)?["review"]["reasons"],
+        json!(["accessoryDifference", "reversedCandidate"])
+    );
+    assert_eq!(row(0)?["direction"], row(1)?["direction"]);
+    assert!(row(4)?["review"].is_null());
+    assert_eq!(page["summary"]["reviewSites"], 2);
+    let id = &page["inspectionId"];
+    let review = json!({"inspectionId":id,"site":3});
+    for bad in [
+        json!({"inspectionId":"stale","site":3}),
+        json!({"inspectionId":id,"site":12}),
+        json!({"inspectionId":id,"site":3,"point":[1,2,3]}),
+    ] {
+        studio.tool("cad_review_site", bad, false).await?;
+    }
+    let image = studio.tool("cad_review_site", review.clone(), true).await?;
+    assert_eq!(image["views"][0]["marker"]["point"], row(3)?["point"]);
+    let view = &image["views"][0];
+    let sha = view["sha256"].as_str().ok_or("image sha")?;
+    let (_, bytes) = store.artifact_bytes(PROJECT, sha)?;
+    assert_eq!(sop_store::sha256_hex(&bytes), sha);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or("png")?];
+    let output = reader.next_frame(&mut pixels)?;
+    assert_eq!(output.color_type, png::ColorType::Rgba);
+    let [x, y]: [usize; 2] = serde_json::from_value(view["marker"]["pixel"].clone())?;
+    let pixel = |x: usize, y: usize| {
+        let i = 4 * (y * output.width as usize + x);
+        &pixels[i..i + 4]
+    };
+    assert_eq!(pixel(x, y), [0xad, 0xad, 0xad, 255]);
+    for (a, b) in [(x + 32, y), (x - 32, y), (x, y + 32), (x, y - 32)] {
+        assert_eq!(pixel(a, b), [220, 20, 38, 255]);
+    }
+    record["bom"][0]["name"] = json!("螺柱");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    let error = studio.tool("cad_review_site", review, false).await?;
+    assert!(error.as_str().is_some_and(|s| s.contains("已变更")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fit_reports_mismatched_receiving_thread_without_assuming_a_clamp() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.joint", "rpc.mismatch"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let fit = studio
+        .tool(
+            "cad_relations",
+            json!({"occurrence":"5","mode":"fit"}),
+            true,
+        )
+        .await?;
+    let joint = &fit["items"][0]["bodyPairs"][0]["joint"];
+    assert_eq!(joint["engagementIssue"], "diameterConflict");
+    assert_eq!(joint["diametersMm"]["bore"], 6.);
+    assert_eq!(joint["diametersMm"]["engagement"], 5.);
+    assert!(joint["clampThicknessMm"].is_null());
+    assert!(joint["nominalDiameterMm"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fit_does_not_assign_pair_thread_to_an_unmarked_support_hole() -> Result {
+    let studio = Studio::new(None)?;
+    for name in ["rpc.joint", "rpc.plain"] {
+        fs::write(studio.dir.path().join(name), b"")?;
+    }
+    let fit = studio
+        .tool(
+            "cad_relations",
+            json!({"occurrence":"5","mode":"fit"}),
+            true,
+        )
+        .await?;
+    let joint = &fit["items"][0]["bodyPairs"][0]["joint"];
+    assert_eq!(joint["support"]["supportedSpanMm"], 2.0);
+    assert!(joint["clampThicknessMm"].is_null());
+    assert_eq!(joint["effectiveEngagementMm"], 7.5);
+    assert_eq!(joint["length"]["blindFloor"]["status"], "unverifiedFloor");
+    Ok(())
+}
+
+#[tokio::test]
+async fn process_engagement_checks_original_clause_against_cached_engine_measurements() -> Result {
+    use sop_writer::office::{Cell, Sheet, write_xlsx};
+    let studio = Studio::new(None)?;
+    fs::write(studio.dir.path().join("rpc.joint"), b"")?;
+    let folder = studio.dir.path().join("standards");
+    fs::create_dir(&folder)?;
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    store.update_project_meta(
+        PROJECT,
+        None,
+        &Actor::Engineer { name: None },
+        sop_model::ProjectPatch {
+            folder: Some(folder.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )?;
+    let bytes = write_xlsx(&[Sheet {
+        name: "要求".into(),
+        rows: [
+            "基线要求",
+            "螺钉旋合大于1.5d",
+            "旋合长度≥1.5D",
+            "旋合长度大于2d",
+            "旋合长度按图",
+            "旋合长度大于1d",
+            "旋合长度≥1d；且不得少于8mm",
+            "旋合长度≥2d",
+            "旋合长度大于1.6d",
+        ]
+        .into_iter()
+        .map(|v| vec![Cell::Text(v.into())])
+        .collect(),
+    }])?;
+    let mut zip = Package::new();
+    zip.set("基线.xlsx", bytes);
+    fs::write(folder.join("标准.zip"), zip.to_bytes()?)?;
+    let file = studio.tool("process_standards", json!({}), true).await?["items"][0].clone();
+    let fit = studio
+        .tool(
+            "cad_relations",
+            json!({"mode":"fit","occurrence":"5"}),
+            true,
+        )
+        .await?;
+    let pair = &fit["items"][0]["bodyPairs"][0];
+    assert_eq!(pair["joint"]["clampThicknessMm"], 2.0);
+    assert_eq!(pair["joint"]["support"]["shaftInHostMm"], 8.0);
+    assert_eq!(pair["joint"]["effectiveEngagementMm"], 7.5);
+    let length = &pair["joint"]["length"];
+    assert_eq!(length["underHeadLengthMm"], 10.);
+    assert_eq!(length["blindFloor"]["gapMm"], 0.);
+    assert_eq!(length["blindFloor"]["status"], "bottomingCandidate");
+    let args = |cell: &str, i: usize| json!({"fitId":fit["fitId"],"pairIndex":i,"path":"标准.zip","member":"基线.xlsx","sha256":file["sha256"],"sheet":"要求","cell":cell});
+    for (cell, expected) in [
+        ("A2", "belowRequirement"),
+        ("A3", "satisfies"),
+        ("A4", "belowRequirement"),
+        ("A5", "unknown"),
+        ("A6", "satisfies"),
+        ("A7", "unknown"),
+        ("A8", "belowRequirement"),
+        ("A9", "belowRequirement"),
+    ] {
+        let result = studio
+            .tool("process_engagement", args(cell, 0), true)
+            .await?;
+        assert_eq!(result["comparison"], expected, "{result}");
+        assert_eq!(result["stepSha256"], fit["stepSha256"]);
+        assert_eq!(result["evidence"]["source"]["cell"], cell);
+        assert_eq!(result["applicability"], "unconfirmed");
+        let f = &result["feasibility"];
+        match cell {
+            "A4" => assert_eq!(f["model"]["status"], "insufficient"),
+            "A8" => assert_eq!(f["model"]["status"], "notExcluded"),
+            "A9" => {
+                assert_eq!(f["model"]["status"], "notExcluded");
+                assert_eq!(
+                    f["receivingLayer"]["model"],
+                    json!({"upperBoundMm":8.,"status":"insufficient"})
+                );
+            }
+            "A5" | "A7" => assert_eq!(f["status"], "unknown"),
+            _ => (),
+        }
+    }
+    studio.recipe(TARGET, 2).await?;
+    let queued = studio
+        .tool("render", order(TARGET, &["2/6", "3/6"]), true)
+        .await?;
+    let job = studio.finish(&queued["jobId"], 10).await?;
+    assert_eq!(job["state"]["kind"], "done", "{job}");
+    let no_thread = studio
+        .tool("process_engagement", args("A4", 1), true)
+        .await?;
+    assert_eq!(no_thread["comparison"], "unknown");
+    assert_eq!(no_thread["issue"], "noThreadEngagement");
+    let location = &no_thread["reviewLocations"]["items"][0];
+    assert_eq!(location["pageId"], TARGET, "{location}");
+    assert_eq!(location["panels"][0]["panelId"], PANEL);
+    assert_eq!(location["panels"][0]["target"], "host");
+    // 图位引用不等于物料行登记。仅在显式登记后，同一个 fitId 才能定位到用料行。
+    assert_eq!(location["materials"], json!([]));
+    let line = store
+        .page(PROJECT, TARGET)?
+        .materials
+        .into_iter()
+        .next()
+        .ok_or("material")?;
+    let proposal = store.add_proposal(
+        PROJECT,
+        sop_store::ProposalDraft {
+            page_id: TARGET.into(),
+            target: sop_model::FieldRef::Material {
+                part_no: line.part_no,
+                attr: sop_model::MaterialAttr::Occurrences,
+            },
+            after: "2/06,3/6".into(),
+            rationale: "合成实例登记".into(),
+            sources: vec![],
+            author: "测试".into(),
+        },
+    )?;
+    store.accept_proposal(PROJECT, &proposal.id, "测试")?;
+    let linked = studio
+        .tool("process_engagement", args("A4", 1), true)
+        .await?;
+    assert_eq!(
+        linked["reviewLocations"]["items"][0]["materials"],
+        json!([{"target":"host","materialSeq":line.seq}])
+    );
+    let mut forged = args("A4", 0);
+    forged["effectiveEngagementMm"] = json!(15);
+    studio.tool("process_engagement", forged, false).await?;
+    let mut stale = args("A4", 0);
+    stale["fitId"] = json!("old");
+    studio.tool("process_engagement", stale, false).await?;
+    studio
+        .tool("process_engagement", args("A4", 2), false)
+        .await?;
+    zip.set(
+        "基线.xlsx",
+        write_xlsx(&[Sheet {
+            name: "要求".into(),
+            rows: vec![vec![Cell::Text("基线要求".into())]; 4],
+        }])?,
+    );
+    fs::write(folder.join("标准.zip"), zip.to_bytes()?)?;
+    let error = studio
+        .tool("process_engagement", args("A4", 0), false)
+        .await?;
+    assert!(error.as_str().is_some_and(|s| s.contains("原件已变化")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fit_rejects_changed_material_evidence_during_work_and_changed_step_on_retrieval() -> Result
+{
+    let studio = Studio::new(None)?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let (step, _) = store.step_source(PROJECT)?;
+    let query = json!({"mode":"fit","occurrence":"5","offset":1});
+    let hold = studio.dir.path().join("rpc.hold");
+    fs::write(&hold, b"")?;
+    let change = async {
+        while !studio.dir.path().join("rpc.entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+        record["bom"][0]["name"] = json!("调整后的物料");
+        fs::write(archive, serde_json::to_vec(&record)?)?;
+        fs::remove_file(hold)?;
+        Result::Ok(())
+    };
+    let (error, change) = tokio::join!(
+        studio.tool("cad_relations", query.clone(), false),
+        tokio::time::timeout(Duration::from_secs(5), change)
+    );
+    change??;
+    assert!(
+        error?
+            .as_str()
+            .is_some_and(|s| s.contains("精查依据已变更"))
+    );
+    studio.tool("cad_relations", query.clone(), true).await?;
+    fs::write(step, b"different STEP")?;
+    let error = studio.tool("cad_relations", query, false).await?;
+    assert!(error.as_str().is_some_and(|s| s.contains("STEP 已变更")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fastener_identity_conflict_survives_both_query_directions() -> Result {
+    let studio = Studio::with_step(None, "DATA;#1=PRODUCT('','组合螺钉','nut',());ENDSEC;\n")?;
+    for path in ["3/6", "5"] {
+        let r = studio
+            .tool(
+                "cad_relations",
+                json!({"occurrence":path,"mode":"fasteners"}),
+                true,
+            )
+            .await?;
+        let candidate = &r["items"][0]["shaftCandidates"][0];
+        assert_eq!(candidate["occurrence"], "5");
+        assert_eq!(
+            candidate["identity"],
+            json!({"role":null,"stepProperty":"nut","componentName":"screwAssembly","conflict":true})
+        );
+    }
     Ok(())
 }
 

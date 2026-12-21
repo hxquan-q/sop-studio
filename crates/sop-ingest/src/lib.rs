@@ -3,6 +3,7 @@
 
 mod assembly;
 mod bom;
+pub mod fastener;
 mod matching;
 mod office_format;
 mod reference_directory;

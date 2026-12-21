@@ -299,7 +299,19 @@ pub(crate) struct Shared {
 pub(crate) struct Session {
     pub(crate) renderer: Renderer,
     pub(crate) sha256: String,
-    _step: SolidCraftStep,
+    pub(crate) step: SolidCraftStep,
+    /// 同一 STEP 会话只保留最近一页精查，供收到后台通知后取回。
+    pub(crate) fit: Option<FitPage>,
+    pub(crate) completeness: Option<FitPage>,
+    /// 整机图只缓存几何，翻页时按当前工序权限重新核对。
+    pub(crate) assembly_graph: Option<FitPage>,
+    pub(crate) insertion_path: Option<serde_json::Value>,
+}
+
+pub(crate) struct FitPage {
+    pub(crate) project: String,
+    pub(crate) evidence: String,
+    pub(crate) meta: serde_json::Value,
 }
 
 /// 会话的工作目录：截图和导出先写在这里，SolidCraft 只被允许写这里。
@@ -341,7 +353,11 @@ pub(crate) fn acquire<'a>(
     Ok(slot.insert(Session {
         renderer,
         sha256: sha256.to_owned(),
-        _step: step,
+        step,
+        fit: None,
+        completeness: None,
+        assembly_graph: None,
+        insertion_path: None,
     }))
 }
 

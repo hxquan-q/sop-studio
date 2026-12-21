@@ -35,8 +35,8 @@ pub use notes::ProjectNote;
 pub use review::{CheckReport, finding_operation, gates};
 pub use scan::{
     FolderCache, FolderScan, ImportPlan, InvestigationPlan, PlanFile, ScanOutcome, Stamp,
-    finished_sop_layout, investigation_plan, listed_file_sha256, require_listed, scan_folder,
-    standalone_step,
+    finished_sop_layout, investigation_plan, listed_file_sha256, process_files, process_header,
+    require_listed, scan_folder, standalone_step,
 };
 pub use store::{Store, sha256_hex};
 pub use views::{RenderDraft, RenderedPanel};

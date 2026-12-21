@@ -1472,6 +1472,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sop-geometry",
  "sop-ingest",
  "sop-model",
  "tempfile",

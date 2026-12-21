@@ -3585,6 +3585,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sop-geometry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sop-ingest"
 version = "0.1.0"
 dependencies = [
@@ -3617,6 +3626,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sop-geometry",
  "sop-model",
  "tempfile",
  "thiserror 2.0.21",
@@ -3643,6 +3653,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ts-rs",
+ "zip",
 ]
 
 [[package]]

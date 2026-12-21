@@ -184,51 +184,10 @@ pub fn collect<E: Engine>(
         .filter(|i| scope.is_empty() || scope.iter().any(|p| path_matches(&i.occurrence_id, p)))
         .cloned()
         .collect();
-    let by_path: HashMap<&str, &Instance> = instances
-        .iter()
-        .map(|i| (i.occurrence_id.as_str(), i))
-        .collect();
-
-    // 几何体原名 → 首个放置世界坐标下、已标凸凹的圆柱。
-    let mut measured: HashMap<String, Vec<Cylinder>> = HashMap::new();
+    let mut query = CylinderQuery::new(engine, &instances);
     let mut found = Vec::new();
     for instance in selected.iter().filter(|i| !i.bodies.is_empty()) {
-        let at = |body: Option<&str>| Site::new(Step::Facts, Some(&instance.occurrence_id), body);
-        let first = instance
-            .first_placement
-            .as_deref()
-            .ok_or_else(|| CollectError::Output {
-                site: at(None),
-                source: GeometryError::Invalid(format!(
-                    "组件 {} 的放置记录定不出首个放置",
-                    instance.component_name
-                )),
-            })?;
-        let source = by_path
-            .get(first)
-            .copied()
-            .ok_or_else(|| CollectError::Output {
-                site: at(None),
-                source: GeometryError::Invalid(format!("首个放置 {first} 不在实例树里")),
-            })?;
-        let transform = relocation(source, instance).map_err(at(None).output())?;
-        let mut bodies = Vec::with_capacity(instance.bodies.len());
-        for body in &instance.bodies {
-            let cylinders = match measured.entry(body.clone()) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(body_cylinders(engine, &source.occurrence_id, body)?)
-                }
-            };
-            let cylinders = match &transform {
-                Some(m) => relocate(cylinders, m).map_err(at(Some(body.as_str())).output())?,
-                None => cylinders.clone(),
-            };
-            bodies.push(BodyCylinders {
-                body: body.clone(),
-                cylinders,
-            });
-        }
+        let bodies = query.at(&instance.occurrence_id)?;
         found.extend(
             features(
                 instance,
@@ -236,7 +195,7 @@ pub fn collect<E: Engine>(
                 &version.step_digest,
                 &version.engine_version,
             )
-            .map_err(at(None).output())?,
+            .map_err(Site::new(Step::Facts, Some(&instance.occurrence_id), None).output())?,
         );
     }
     sort_features(&mut found);
@@ -275,29 +234,124 @@ pub fn collect<E: Engine>(
     })
 }
 
-/// 一个几何体在首个放置世界坐标下的合并圆柱，凸凹已标注。没有圆柱时不再取面级输出。
+/// 在一次查询中复用首个放置的面数据；实例树须包含未选中的首个放置。
+pub struct CylinderQuery<'a, E> {
+    engine: &'a mut E,
+    by_path: HashMap<&'a str, &'a Instance>,
+    measured: HashMap<&'a str, Vec<Cylinder>>,
+    classify: bool,
+}
+
+impl<'a, E: Engine> CylinderQuery<'a, E> {
+    pub fn new(engine: &'a mut E, instances: &'a [Instance]) -> Self {
+        Self {
+            engine,
+            by_path: instances
+                .iter()
+                .map(|i| (i.occurrence_id.as_str(), i))
+                .collect(),
+            measured: HashMap::new(),
+            classify: true,
+        }
+    }
+
+    /// 只读合并圆柱，不取全量面或判凸凹。供按实际截面另行采样的查询使用。
+    pub fn unclassified(engine: &'a mut E, instances: &'a [Instance]) -> Self {
+        Self {
+            classify: false,
+            ..Self::new(engine, instances)
+        }
+    }
+
+    /// 只取指定实例的直属几何体，保留定义名和顺序，圆柱已搬到该实例的世界坐标。
+    pub fn at(&mut self, occurrence: &str) -> Result<Vec<BodyCylinders>, CollectError<E::Error>> {
+        let at = |body: Option<&str>| Site::new(Step::Facts, Some(occurrence), body);
+        let instance =
+            self.by_path
+                .get(occurrence)
+                .copied()
+                .ok_or_else(|| CollectError::Output {
+                    site: at(None),
+                    source: GeometryError::Invalid(format!("实例 {occurrence} 不在实例树里")),
+                })?;
+        if instance.bodies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first = instance
+            .first_placement
+            .as_deref()
+            .ok_or_else(|| CollectError::Output {
+                site: at(None),
+                source: GeometryError::Invalid(format!(
+                    "组件 {} 的放置记录定不出首个放置",
+                    instance.component_name
+                )),
+            })?;
+        let source = self
+            .by_path
+            .get(first)
+            .copied()
+            .ok_or_else(|| CollectError::Output {
+                site: at(None),
+                source: GeometryError::Invalid(format!("首个放置 {first} 不在实例树里")),
+            })?;
+        let transform = relocation(source, instance).map_err(at(None).output())?;
+        let mut bodies = Vec::with_capacity(instance.bodies.len());
+        for body in &instance.bodies {
+            let cylinders = match self.measured.entry(body.as_str()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(body_cylinders(self.engine, first, body, self.classify)?)
+                }
+            };
+            let cylinders = match &transform {
+                Some(m) => relocate(cylinders, m).map_err(at(Some(body.as_str())).output())?,
+                None => cylinders.clone(),
+            };
+            bodies.push(BodyCylinders {
+                body: body.clone(),
+                cylinders,
+            });
+        }
+        Ok(bodies)
+    }
+}
+
+/// 一个几何体在首个放置世界坐标下的合并圆柱，按需标注凸凹。
 fn body_cylinders<E: Engine>(
     engine: &mut E,
     occurrence: &str,
     body: &str,
+    classify: bool,
 ) -> Result<Vec<Cylinder>, CollectError<E::Error>> {
     let site = |step| Site::new(step, Some(occurrence), Some(body));
+    let check = |step, value: &Value, field: &str| {
+        if value["body"] != body || !value[field].is_array() {
+            return Err(CollectError::Output {
+                site: site(step),
+                source: GeometryError::Invalid(format!("未返回指定几何体的 {field} 数组")),
+            });
+        }
+        Ok(())
+    };
     let value = engine
         .tool(
             "body_topology",
             json!({ "body": body, "faces": "cylinders" }),
         )
         .map_err(site(Step::Cylinders).engine())?;
+    check(Step::Cylinders, &value, "cylinders")?;
     let mut cylinders = cylinders_from(value)
         .map_err(site(Step::Cylinders).output())?
         .cylinders;
-    if cylinders.is_empty() {
+    if !classify || cylinders.is_empty() {
         return Ok(cylinders);
     }
 
     let value = engine
         .tool("body_topology", json!({ "body": body, "faces": "all" }))
         .map_err(site(Step::Faces).engine())?;
+    check(Step::Faces, &value, "faces")?;
     let faces = face_points_from(value).map_err(site(Step::Faces).output())?;
     // `face` 参数会让一次调用里所有 `on` 点都取同一个面的法向，批量时不传：各点取含它的首个面，
     // 返回的面名与采样面名对不上的样本在判凸凹时不计。
@@ -326,6 +380,7 @@ fn body_cylinders<E: Engine>(
                 json!({ "body": body, "points": points }),
             )
             .map_err(site(Step::Classify).engine())?;
+        check(Step::Classify, &value, "results")?;
         let classified = classification_from(value).map_err(site(Step::Classify).output())?;
         if classified.results.len() != chunk.len() {
             return Err(CollectError::Output {

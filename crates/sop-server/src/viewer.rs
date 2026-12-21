@@ -113,20 +113,50 @@ struct Model {
 
 /// 查看与试拍允许只有 STEP 的项目；正式出图仍由 Store::step_source 验证归档。
 pub(crate) fn inspection_step(state: &AppState, id: &str) -> ApiResult<(PathBuf, String)> {
+    inspection_source(state, id).map(|s| (s.path, s.sha256))
+}
+
+pub(crate) struct InspectionSource {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    /// 独立文件已在定位时重算；归档给出的是登记摘要，还须对照文件内容。
+    archived: bool,
+}
+
+impl InspectionSource {
+    pub(crate) fn matches(&self, expected: &str) -> bool {
+        self.sha256 == expected
+            && (!self.archived
+                || sop_ingest::file_sha256(&self.path).ok().as_deref() == Some(expected))
+    }
+}
+
+pub(crate) fn inspection_source(state: &AppState, id: &str) -> ApiResult<InspectionSource> {
     let folder = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::internal("项目存储不可用"))?;
         match store.step_source(id) {
-            Ok((path, file)) => return Ok((path, file.sha256)),
+            Ok((path, file)) => {
+                return Ok(InspectionSource {
+                    path,
+                    sha256: file.sha256,
+                    archived: true,
+                });
+            }
             Err(StoreError::NotFound(_)) if !store.investigation_ready(id)? => {
                 store.folder_snapshot(id)?
             }
             Err(error) => return Err(error.into()),
         }
     };
-    Ok(sop_store::standalone_step(&folder, &state.folders)?)
+    let (path, sha256) = sop_store::standalone_step(&folder, &state.folders)?;
+    Ok(InspectionSource {
+        path,
+        sha256,
+        archived: false,
+    })
 }
 
 async fn model_source(state: &AppState, id: String) -> ApiResult<(PathBuf, String)> {

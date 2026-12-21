@@ -11,7 +11,9 @@ mod math;
 mod query;
 mod tree;
 
-pub use collect::{CLASSIFY_BATCH, CollectError, Collection, Engine, Site, Step, collect};
+pub use collect::{
+    CLASSIFY_BATCH, CollectError, Collection, CylinderQuery, Engine, Site, Step, collect,
+};
 pub use cylinder::{BodyCylinders, Convexity, Cylinder, read_cylinders};
 pub use diff::{
     Change, ChangeKind, InstanceFacts, OccurrenceProperties, POSITION_TOL, ROTATION_TOL, SIZE_TOL,
@@ -27,7 +29,7 @@ pub use facts::{
 };
 pub use math::{Ray, Vec3, Xf3};
 pub use query::{Aabb, Condition, FitCounts, Joint, Summary, matches, select, summary};
-pub use tree::{Instance, read_instances};
+pub use tree::{Instance, instances_from, read_instances};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GeometryError {

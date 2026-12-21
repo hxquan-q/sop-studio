@@ -8,8 +8,42 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::renders::RenderFailureCode;
+use cad_preview::tightening::{self, Options, Strategy};
+
+mod access;
+mod graph;
+mod motion;
+mod route_draft;
+use process::tool_envelope;
 
 pub(super) fn schema(name: &str) -> Value {
+    if name == "cad_insertion_path" {
+        return motion::schema();
+    }
+    if name == "cad_route_draft" {
+        return route_draft::schema();
+    }
+    if name == "cad_tool_access" {
+        return access::schema();
+    }
+    if name == "cad_tightening_route" {
+        return object(
+            json!({"inspectionId":text("最近一页 cad_assembly_groups 的检查标识"),"groupId":{"type":"integer","minimum":0},"strategy":{"type":"string","enum":["centerOut","crossBalanced"],"default":"centerOut"},"page":{"type":"integer","minimum":0,"description":"从 0 起，按 next 取下一张局部编号图，保持策略不变"}}),
+            &["inspectionId", "groupId"],
+        );
+    }
+    if name == "cad_group_views" {
+        return object(
+            json!({"inspectionId":text("最近一页 cad_assembly_groups 的检查标识"),"groupId":{"type":"integer","minimum":0,"description":"本页装配组 groupId"}}),
+            &["inspectionId", "groupId"],
+        );
+    }
+    if name == "cad_review_site" {
+        return object(
+            json!({"inspectionId":text("cad_completeness 最近一页的检查标识"),"site":{"type":"integer","minimum":0,"description":"该页 site 项的位置编号，不是数组下标"}}),
+            &["inspectionId", "site"],
+        );
+    }
     if name == "cad_properties" {
         return object(
             json!({"occurrence":text("从 cad_tree 或 render_targets 取得的完整实例路径")}),
@@ -104,7 +138,35 @@ impl Pick {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReviewSite {
+    inspection_id: String,
+    site: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GroupViews {
+    inspection_id: String,
+    group_id: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Tightening {
+    inspection_id: String,
+    group_id: usize,
+    #[serde(default)]
+    page: usize,
+    #[serde(default)]
+    strategy: Strategy,
+}
+
 enum Request {
+    Access(Box<access::Query>),
+    Group(GroupViews, Option<Options>),
+    Review(ReviewSite),
     Tree(cad_tree::TreeArgs),
     Placements(cad_placements::PlacementArgs),
     Properties(String),
@@ -123,6 +185,21 @@ struct Inspection {
 }
 
 impl Request {
+    fn inspection_key(&self) -> Option<(String, usize)> {
+        match self {
+            Self::Inspect(cad_inspect::Query::Completeness(a)) if a.graph => {
+                Some((graph_key(a.include_parts).into(), 0))
+            }
+            Self::Inspect(cad_inspect::Query::Completeness(a)) => {
+                Some((inventory_key(a.bom_row, a.assembly), a.offset))
+            }
+            Self::Inspect(query) => query
+                .fit_key()
+                .map(|(path, offset)| (path.to_owned(), offset)),
+            _ => None,
+        }
+    }
+
     // 无效参数不能触发耗时的整机冷开，也不能挤掉已打开的其他项目。
     fn parse(name: &str, args: Value) -> Result<Self, RenderError> {
         #[derive(Deserialize)]
@@ -143,7 +220,39 @@ impl Request {
             "cad_gallery" => cad_preview::subjects(args).map(Self::Gallery),
             "cad_assembly_views" => cad_preview::assembly_subjects(args).map(Self::Gallery),
             "cad_topology" | "cad_measure" => cad_query::parse(name, args).map(Self::Geometry),
-            "cad_holes" | "cad_clearance" => cad_inspect::parse(name, args).map(Self::Inspect),
+            "cad_tool_access" => serde_json::from_value(args)
+                .map(Self::Access)
+                .map_err(invalid),
+            "cad_tightening_route" => serde_json::from_value(args)
+                .map(
+                    |Tightening {
+                         inspection_id,
+                         group_id,
+                         page,
+                         strategy,
+                     }| {
+                        Self::Group(
+                            GroupViews {
+                                inspection_id,
+                                group_id,
+                            },
+                            Some(Options { page, strategy }),
+                        )
+                    },
+                )
+                .map_err(invalid),
+            "cad_group_views" => serde_json::from_value(args)
+                .map(|g| Self::Group(g, None))
+                .map_err(invalid),
+            "cad_review_site" => serde_json::from_value(args)
+                .map(Self::Review)
+                .map_err(invalid),
+            "cad_holes"
+            | "cad_clearance"
+            | "cad_relations"
+            | "cad_completeness"
+            | "cad_assembly_groups"
+            | "cad_assembly_graph" => cad_inspect::parse(name, args).map(Self::Inspect),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -151,12 +260,121 @@ impl Request {
     fn run(
         self,
         renderer: &mut Renderer,
-        unmatched: Option<&std::collections::HashSet<String>>,
+        record: Option<&IngestRecord>,
+        step: &FsPath,
         pid: &str,
         sha: &str,
+        evidence: (Option<&Value>, Option<&tool_envelope::Envelope>),
     ) -> Result<Inspection, RenderError> {
+        let (review, envelope) = evidence;
         let result = match self {
-            Self::Tree(tree) => cad_tree::run(renderer, tree, unmatched)?,
+            Self::Access(q) => {
+                let page = review.ok_or_else(|| RenderError::Invalid("请先查询装配组".into()))?;
+                let group = assembly_group(page, q.group_id).ok_or_else(|| {
+                    RenderError::Invalid("当前页没有此装配组，请核对 groupId".into())
+                })?;
+                let meta = access::inspect(renderer, group, &page["hostGroups"], &q, envelope)?;
+                if meta.to_string().len() > PAGE_BYTES {
+                    return Err(RenderError::Invalid(
+                        "阻挡明细过多，请用 occurrence 单独核对组内杆件".into(),
+                    ));
+                }
+                return Ok(Inspection {
+                    meta,
+                    ..Default::default()
+                });
+            }
+            Self::Group(request, route_page) => {
+                let group = review
+                    .and_then(|p| assembly_group(p, request.group_id))
+                    .ok_or_else(|| {
+                        RenderError::Invalid("当前页没有此装配组，请核对 groupId".into())
+                    })?;
+                if let Some(page) = route_page {
+                    let (meta, artifact, png) = cad_preview::tightening::render(
+                        renderer,
+                        pid,
+                        sha,
+                        group,
+                        &request.inspection_id,
+                        page,
+                    )?;
+                    return Ok(Inspection {
+                        meta,
+                        artifacts: vec![(artifact, png)],
+                        preview: None,
+                    });
+                }
+                if group["hosts"].as_array().is_none_or(Vec::is_empty) {
+                    return Err(RenderError::Invalid("缺少可用的宿主实例".into()));
+                }
+                let mut views = Vec::new();
+                let mut artifacts = Vec::new();
+                for (meta, artifact, png) in cad_preview::group_views(renderer, pid, sha, group)? {
+                    views.push(meta);
+                    artifacts.push((artifact, png));
+                }
+                return Ok(Inspection {
+                    meta: json!({"previewOnly":true,"inspectionId":request.inspection_id,"groupId":request.group_id,"views":views}),
+                    artifacts,
+                    preview: None,
+                });
+            }
+            Self::Review(request) => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Target {
+                    focus: Vec<String>,
+                    point: [f64; 3],
+                    axis: [f64; 3],
+                    direction: Option<i8>,
+                    span_mm: f64,
+                }
+                let row = review
+                    .and_then(|page| page["items"].as_array())
+                    .and_then(|items| {
+                        items.iter().find(|v| {
+                            v["kind"] == "site"
+                                && v["site"] == request.site
+                                && v["detailOmitted"].is_null()
+                        })
+                    })
+                    .ok_or_else(|| {
+                        RenderError::Invalid("当前检查页没有这个位置，请核对 site".into())
+                    })?;
+                let target =
+                    Target::deserialize(row).map_err(|e| RenderError::Protocol(e.to_string()))?;
+                let direction = target
+                    .axis
+                    .map(|v| v * f64::from(target.direction.unwrap_or(1)));
+                let (mut meta, artifact, png) = cad_preview::review_site(
+                    renderer,
+                    pid,
+                    sha,
+                    &target.focus,
+                    target.point,
+                    direction,
+                    target.span_mm,
+                )?;
+                meta["site"] = json!(request.site);
+                meta["inspectionId"] = json!(request.inspection_id);
+                meta["review"] = row["review"].clone();
+                return Ok(Inspection {
+                    meta: json!({"previewOnly":true,"views":[meta]}),
+                    artifacts: vec![(artifact, png)],
+                    preview: None,
+                });
+            }
+            Self::Tree(tree) => {
+                let unmatched = record.map(|r| {
+                    r.matches
+                        .unmatched_occurrences
+                        .iter()
+                        .map(|o| o.occurrence_id.clone())
+                        .collect()
+                });
+                cad_tree::run(renderer, tree, unmatched.as_ref())?
+            }
             Self::Placements(args) => cad_placements::run(renderer, args)?,
             Self::Pick(pick) => pick.run(renderer)?,
             Self::Properties(path) => {
@@ -166,7 +384,15 @@ impl Request {
                     "centerOfMass":props["total"]["center_of_mass"],"unmeasuredBodies":props["unmeasured_bodies"]})
             }
             Self::Geometry(query) => query.run(renderer)?,
-            Self::Inspect(query) => query.run(renderer)?,
+            Self::Inspect(query) => {
+                let graph = matches!(&query,cad_inspect::Query::Completeness(a) if a.graph);
+                let result = query.run(renderer, step, record)?;
+                if graph {
+                    graph::scan(renderer, result)?
+                } else {
+                    result
+                }
+            }
             Self::Preview(prepared) => {
                 let (meta, png) = cad_preview::run(renderer, &prepared)?;
                 return Ok(Inspection {
@@ -197,7 +423,7 @@ impl Request {
     }
 }
 
-fn source(state: &AppState, ctx: &Ctx) -> ApiResult<(PathBuf, String, PathBuf)> {
+fn source(state: &AppState, ctx: &Ctx) -> ApiResult<(crate::viewer::InspectionSource, PathBuf)> {
     let store = state
         .store
         .lock()
@@ -208,8 +434,181 @@ fn source(state: &AppState, ctx: &Ctx) -> ApiResult<(PathBuf, String, PathBuf)> 
     }
     let work = renders::work_dir(&store);
     drop(store);
-    let (path, sha) = crate::viewer::inspection_step(state, ctx.project()?)?;
-    Ok((path, sha, work))
+    Ok((
+        crate::viewer::inspection_source(state, ctx.project()?)?,
+        work,
+    ))
+}
+
+fn fastener_record(app: &AppState, pid: &str, sha: &str) -> ApiResult<Option<IngestRecord>> {
+    let store = app
+        .store
+        .lock()
+        .map_err(|_| ApiError::internal("项目存储不可用"))?;
+    match store.step_source(pid) {
+        Ok((_, file)) if file.sha256 == sha => Ok(Some(require_ingest(&store, pid)?)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Ok(_) => Err(ApiError::bad_request("STEP 已变更，请重新查询")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn graph_key(parts: bool) -> &'static str {
+    if parts {
+        "assemblyGraph:parts"
+    } else {
+        "assemblyGraph"
+    }
+}
+
+fn inventory_key(row: Option<u32>, assembly: bool) -> String {
+    let kind = if assembly {
+        "assemblyGroups"
+    } else {
+        "assemblyCompleteness"
+    };
+    format!("{kind}:{}", row.unwrap_or_default())
+}
+
+fn fit_key(pid: &str, target: (&str, usize), record: Option<&IngestRecord>) -> ApiResult<String> {
+    let evidence = record.map(|r| (&r.bom, &r.matches, &r.bom_source));
+    let bytes = serde_json::to_vec(&(pid, target, evidence))
+        .map_err(|_| ApiError::internal("不能核对精查依据"))?;
+    Ok(sop_store::sha256_hex(&bytes))
+}
+
+fn verify_fit(
+    app: &AppState,
+    pid: &str,
+    sha: &str,
+    target: (&str, usize),
+    expected: &str,
+) -> ApiResult<()> {
+    let current = fastener_record(app, pid, sha)?;
+    if fit_key(pid, target, current.as_ref())? != expected {
+        return Err(ApiError::bad_request("精查依据已变更，请重新查询安装组"));
+    }
+    if let Some(record) = &current {
+        let archive = app
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?
+            .bom_source_file(pid, record)?;
+        if let Some((path, expected)) = archive
+            && sop_ingest::file_sha256(&path).ok() != Some(expected)
+        {
+            return Err(ApiError::bad_request("精查依据已变更，请核对归档 BOM"));
+        }
+    }
+    Ok(())
+}
+
+/// 只取同一项目最近一组已经核验的精查事实，不接受调用方提供的测量值。
+pub(super) fn checked_fit(app: &AppState, ctx: &Ctx, fit_id: &str) -> ApiResult<Value> {
+    let pid = ctx.project()?;
+    let stale = || {
+        ApiError::bad_request(
+            "精查结果不可用或已切换，请对目标安装组重新调用 cad_relations(mode=fit)",
+        )
+    };
+    let (sha, evidence, mut meta) = {
+        let slot = app
+            .render_session
+            .session
+            .try_lock()
+            .map_err(|_| ApiError::bad_request("SolidCraft 正忙，请在当前检查结束后核对"))?;
+        let session = slot
+            .as_ref()
+            .filter(|s| !s.renderer.is_broken())
+            .ok_or_else(stale)?;
+        let page = session
+            .fit
+            .as_ref()
+            .filter(|p| p.project == pid && p.meta["fitId"] == fit_id)
+            .ok_or_else(stale)?;
+        (
+            session.sha256.clone(),
+            page.evidence.clone(),
+            page.meta.clone(),
+        )
+    };
+    if !source(app, ctx)?.0.matches(&sha) {
+        return Err(ApiError::bad_request(
+            "精查后 STEP 已变更，请重新查询安装组",
+        ));
+    }
+    let path = meta["occurrence"].as_str().ok_or_else(stale)?;
+    let offset = meta["offset"].as_u64().ok_or_else(stale)? as usize;
+    verify_fit(app, pid, &sha, (path, offset), &evidence)?;
+    meta["stepSha256"] = json!(sha);
+    Ok(meta)
+}
+
+fn assembly_group(meta: &Value, group_id: usize) -> Option<&Value> {
+    meta["items"]
+        .as_array()?
+        .iter()
+        .find(|r| r["kind"] == "assemblyGroup" && r["groupId"] == group_id)
+}
+
+pub(super) fn checked_group(
+    app: &AppState,
+    ctx: &Ctx,
+    id: &str,
+    group_id: usize,
+    strategy: Strategy,
+) -> ApiResult<Value> {
+    let pid = ctx.project()?;
+    let stale = || ApiError::bad_request("装配组已切换，请重新调用 cad_assembly_groups");
+    let (sha, evidence, key, offset, group) = {
+        let slot = app
+            .render_session
+            .session
+            .try_lock()
+            .map_err(|_| ApiError::bad_request("SolidCraft 正忙，请在当前检查结束后核对"))?;
+        let session = slot
+            .as_ref()
+            .filter(|s| !s.renderer.is_broken())
+            .ok_or_else(stale)?;
+        let page = session
+            .completeness
+            .as_ref()
+            .filter(|p| {
+                p.project == pid
+                    && p.meta["kind"] == "assemblyGroups"
+                    && p.meta["inspectionId"] == id
+            })
+            .ok_or_else(stale)?;
+        let key = inventory_key(page.meta["bomRow"].as_u64().map(|r| r as u32), true);
+        let offset = page.meta["offset"].as_u64().ok_or_else(stale)? as usize;
+        (
+            session.sha256.clone(),
+            page.evidence.clone(),
+            key,
+            offset,
+            assembly_group(&page.meta, group_id)
+                .ok_or_else(stale)?
+                .clone(),
+        )
+    };
+    if !source(app, ctx)?.0.matches(&sha) {
+        return Err(stale());
+    }
+    verify_fit(app, pid, &sha, (&key, offset), &evidence)?;
+    let route = tightening::summary(&group, strategy).map_err(engine_error)?;
+    let mut result = json!({"groupId":group_id,"inspectionId":id,"stepSha256":sha,"route":route});
+    for field in [
+        "target",
+        "targetNames",
+        "targetBomRows",
+        "materials",
+        "warnings",
+        "shaftBomRow",
+        "nominalDiameterMm",
+    ] {
+        result[field] = group[field].clone();
+    }
+    Ok(result)
 }
 
 fn engine_error(error: RenderError) -> ApiError {
@@ -251,6 +650,58 @@ struct CallSignals {
     aborted: Arc<AtomicBool>,
 }
 
+// 只缩减发给 Agent 的副本，登记冲突必须按缓存中的完整成员判定。
+fn limit_group_details(result: &mut Value) {
+    if let Some(page) = result.as_object_mut() {
+        page.remove("hostGroups");
+    }
+    for group in result["items"].as_array_mut().into_iter().flatten() {
+        for key in ["points", "pointOccurrences"] {
+            if let Some(values) = group[key].as_array_mut() {
+                values.truncate(256);
+            }
+        }
+        if group.to_string().len() <= 40_000 {
+            continue;
+        }
+        for key in ["members", "points", "pointOccurrences"] {
+            if let Some(values) = group[key].as_array_mut() {
+                values.truncate(16);
+            }
+        }
+        let members = group["members"].clone();
+        for material in group["materials"].as_array_mut().into_iter().flatten() {
+            if let Some(paths) = material["occurrences"].as_array_mut() {
+                paths.retain(|p| members.as_array().is_some_and(|kept| kept.contains(p)));
+            }
+        }
+        group["truncated"] = json!(true);
+        if group.to_string().len() > 40_000 {
+            *group = json!({"kind":"omittedGroup","groupId":group["groupId"],"memberCount":group["memberCount"],"operationStatus":group["operationStatus"],"detailOmitted":"groupTooLarge"});
+        }
+    }
+}
+
+fn attach_allocation(app: &AppState, ctx: &Ctx, result: &mut Value) -> ApiResult<()> {
+    if result["kind"] == "assemblyGroups" {
+        let store = app
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?;
+        assembly_materials::group_route::attach(&store, ctx, result)?;
+        drop(store);
+        limit_group_details(result);
+    } else if let Some(row) = result["bomRow"].as_u64() {
+        let store = app
+            .store
+            .lock()
+            .map_err(|_| ApiError::internal("项目存储不可用"))?;
+        result["allocation"] =
+            assembly_materials::allocation(&store, ctx, row as u32, &result["items"])?;
+    }
+    Ok(())
+}
+
 fn explore(
     app: AppState,
     scope: Ctx,
@@ -264,19 +715,119 @@ fn explore(
         handed_off,
         aborted,
     } = signals;
+    let mut request = request;
+    let envelope = if let Request::Access(q) = &mut request {
+        q.tool
+            .take()
+            .map(|r| tool_envelope::load(&app, &scope, r))
+            .transpose()?
+    } else {
+        None
+    };
     let mut slot = app.render_session.session.try_lock().map_err(|_| {
         ApiError::new(
             StatusCode::CONFLICT,
             "SolidCraft 正忙，先处理其他资料，等当前查询或出图结束后再试",
         )
     })?;
-    let (step, sha, work) = source(&app, &scope)?;
     let pid = scope.project()?;
+    let completeness = matches!(
+        &request,
+        Request::Inspect(cad_inspect::Query::Completeness(_))
+    );
+    let target = request.inspection_key();
+    let (row, assembly, graph_offset) = match &request {
+        Request::Inspect(cad_inspect::Query::Completeness(a)) => {
+            (a.bom_row, a.assembly, a.graph.then_some(a.offset))
+        }
+        _ => (None, false, None),
+    };
+    // 命中时先结束移交计时，再校验当前原件。独立 STEP 的 source 自身就会通读文件。
+    if let Some((path, offset)) = &target
+        && let Some(session) = slot.as_mut().filter(|s| !s.renderer.is_broken())
+        && let cache = if graph_offset.is_some() {
+            &mut session.assembly_graph
+        } else if completeness {
+            &mut session.completeness
+        } else {
+            &mut session.fit
+        }
+        && let Some(page) = cache.take_if(|p| {
+            p.project == pid
+                && if graph_offset.is_some() {
+                    path == graph_key(p.meta["parts"].is_array())
+                } else {
+                    (if completeness {
+                        p.meta["bomRow"] == json!(row)
+                            && (p.meta["kind"] == "assemblyGroups") == assembly
+                    } else {
+                        p.meta["occurrence"] == *path
+                    }) && p.meta["offset"] == *offset
+                }
+        })
+    {
+        let _ = ready.send(());
+        let (source, _) = source(&app, &scope)?;
+        if !source.matches(&session.sha256) {
+            return Err(ApiError::bad_request(
+                "精查后 STEP 已变更，请重新查询安装组",
+            ));
+        }
+        let current = source.sha256;
+        verify_fit(&app, pid, &current, (path, *offset), &page.evidence)?;
+        let mut result = page.meta.clone();
+        *cache = Some(page);
+        result["stepSha256"] = json!(current);
+        drop(slot);
+        if let Some(offset) = graph_offset {
+            return graph::page(&app, &scope, result, offset);
+        }
+        if completeness {
+            attach_allocation(&app, &scope, &mut result)?;
+        }
+        return Ok(Output::json(result));
+    }
+    let (original, work) = source(&app, &scope)?;
+    let (step, sha) = (original.path, original.sha256);
     // 已打开时直接进入校验和查询。大文件的摘要计算不能导致每次重试都只得到预热通知。
     let cold = !slot
         .as_ref()
         .is_some_and(|s| s.sha256 == sha && !s.renderer.is_broken());
-    let ready = if cold {
+    let requested = match &request {
+        Request::Review(r) => Some((&r.inspection_id, false)),
+        Request::Group(r, _) => Some((&r.inspection_id, true)),
+        Request::Access(r) => Some((&r.inspection_id, true)),
+        _ => None,
+    };
+    let review = if let Some((id, group)) = requested {
+        let page = slot
+            .as_ref()
+            .filter(|_| !cold)
+            .and_then(|s| s.completeness.as_ref())
+            .filter(|p| {
+                p.project == pid
+                    && p.meta["inspectionId"] == *id
+                    && (p.meta["kind"] == "assemblyGroups") == group
+            })
+            .ok_or_else(|| {
+                ApiError::bad_request(if group {
+                    "装配组已切换，请重新调用 cad_assembly_groups"
+                } else {
+                    "装配核对页不可用，请重新调用 cad_completeness"
+                })
+            })?;
+        let offset = page.meta["offset"]
+            .as_u64()
+            .ok_or_else(|| ApiError::internal("缺少检查页码"))? as usize;
+        let key = inventory_key(page.meta["bomRow"].as_u64().map(|r| r as u32), group);
+        verify_fit(&app, pid, &sha, (&key, offset), &page.evidence)?;
+        Some((key, offset, page.evidence.clone()))
+    } else {
+        None
+    };
+    // 精查的就绪信号延迟到结果缓存后，冷开和求交合用一次后台通知。
+    let fit = target.is_some();
+    let ready = if cold || fit {
         Some(ready)
     } else {
         let _ = ready.send(());
@@ -324,52 +875,61 @@ fn explore(
             }
         },
     )?;
-    let warming = ready.is_some_and(|sender| sender.send(()).is_err());
+    let warming = !fit && ready.is_some_and(|sender| sender.send(()).is_err());
+    let mut evidence = None;
     let result = if warming {
         None
     } else {
-        let unmatched = if matches!(&request, Request::Tree(args) if args.unmatched_only()) {
-            let store = app
-                .store
-                .lock()
-                .map_err(|_| ApiError::internal("项目存储不可用"))?;
-            Some(
-                require_ingest(&store, pid)?
-                    .matches
-                    .unmatched_occurrences
-                    .into_iter()
-                    .map(|o| o.occurrence_id)
-                    .collect(),
-            )
-        } else {
-            None
+        let record = match &request {
+            Request::Tree(args) if args.unmatched_only() => {
+                let store = app
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::internal("项目存储不可用"))?;
+                Some(require_ingest(&store, pid)?)
+            }
+            Request::Inspect(query) if query.fasteners() => fastener_record(&app, pid, &sha)?,
+            _ => None,
         };
-        let (state, ctx, caller, stop) = (
-            app.clone(),
-            scope.clone(),
-            seat.clone(),
-            Arc::clone(&aborted),
-        );
+        if let Some((path, offset)) = &target {
+            evidence = Some(fit_key(pid, (path, *offset), record.as_ref())?);
+        }
+        let (state, ctx, caller) = (app.clone(), scope.clone(), seat.clone());
         let outcome = open.renderer.with_cancellation(
             move || {
-                stop.load(Ordering::Acquire)
-                    || !state
-                        .store
-                        .lock()
-                        .is_ok_and(|s| caller.is_current(&state, &s, &ctx))
+                aborted.load(Ordering::Acquire)
+                    || !state.store.lock().is_ok_and(|s| {
+                        if fit && handed_off.load(Ordering::Acquire) {
+                            ctx.still_open(&s).is_ok()
+                                && s.conversation(&ctx.cid)
+                                    .is_ok_and(|c| c.project_id == ctx.project_id)
+                        } else {
+                            caller.is_current(&state, &s, &ctx)
+                        }
+                    })
             },
-            |renderer| request.run(renderer, unmatched.as_ref(), pid, &sha),
+            |renderer| {
+                request.run(
+                    renderer,
+                    record.as_ref(),
+                    open.step.as_path(),
+                    pid,
+                    &sha,
+                    (
+                        open.completeness.as_ref().map(|p| &p.meta),
+                        envelope.as_ref(),
+                    ),
+                )
+            },
         );
-        let broken = open.renderer.is_broken();
-        if broken {
+        if open.renderer.is_broken() {
             *slot = None;
         }
         Some(outcome.map_err(engine_error)?)
     };
-    drop(slot);
-    if source(&app, &scope)?.1 != sha
-        || sop_ingest::file_sha256(&step).ok().as_deref() != Some(&sha)
-    {
+    let mut fit_slot = fit.then_some(slot);
+    let (current, _) = source(&app, &scope)?;
+    if !current.matches(&sha) {
         return Err(ApiError::bad_request(
             "查询期间 STEP 已变更，请重新核对原件",
         ));
@@ -382,6 +942,44 @@ fn explore(
     else {
         return Ok(Output::json(Value::Null));
     };
+    if let (Some((path, offset)), Some(evidence)) = (target, evidence) {
+        verify_fit(&app, pid, &sha, (&path, offset), &evidence)?;
+        let fingerprint = serde_json::to_vec(&(&sha, &evidence, &result))
+            .map_err(|_| ApiError::internal("无法标识精查结果"))?;
+        result[if completeness {
+            "inspectionId"
+        } else {
+            "fitId"
+        }] = json!(sop_store::sha256_hex(&fingerprint));
+        if let Some(session) = fit_slot.as_deref_mut().and_then(Option::as_mut) {
+            let cache = if graph_offset.is_some() {
+                &mut session.assembly_graph
+            } else if completeness {
+                &mut session.completeness
+            } else {
+                &mut session.fit
+            };
+            *cache = Some(renders::FitPage {
+                project: pid.to_owned(),
+                evidence,
+                meta: result.clone(),
+            });
+        }
+    }
+    drop(fit_slot);
+    if let Some(offset) = graph_offset {
+        result["stepSha256"] = json!(sha);
+        return graph::page(&app, &scope, result, offset);
+    }
+    if completeness {
+        attach_allocation(&app, &scope, &mut result)?;
+    }
+    if let Some((key, offset, expected)) = review {
+        verify_fit(&app, pid, &sha, (&key, offset), &expected)?;
+    }
+    if let Some(tool) = &envelope {
+        tool_envelope::verify(&app, &scope, tool)?;
+    }
     result["stepSha256"] = json!(sha);
     let mut images = Vec::new();
     if png.is_some() || !artifacts.is_empty() {
@@ -425,10 +1023,32 @@ pub(super) async fn execute(
     args: Value,
     caller: &ToolCaller,
 ) -> ApiResult<Output> {
-    if matches!(name, "cad_gallery" | "cad_assembly_views") {
+    if name == "cad_route_draft" {
+        let (app, scope) = (state.clone(), ctx.clone());
+        return tokio::task::spawn_blocking(move || route_draft::execute(&app, &scope, args))
+            .await
+            .map_err(|_| ApiError::internal("工序草稿生成中断"))?;
+    }
+    if matches!(
+        name,
+        "cad_gallery"
+            | "cad_assembly_views"
+            | "cad_review_site"
+            | "cad_group_views"
+            | "cad_tightening_route"
+    ) {
         ctx.may_write()?;
     }
-    let request = Request::parse(name, args).map_err(engine_error)?;
+    enum Job {
+        Explore(Request),
+        Motion(motion::Query),
+    }
+    let request = if name == "cad_insertion_path" {
+        Job::Motion(parse(args)?)
+    } else {
+        Job::Explore(Request::parse(name, args).map_err(engine_error)?)
+    };
+    let fit = matches!(&request,Job::Explore(r) if r.inspection_key().is_some());
     let exe = state
         .solidcraft
         .clone()
@@ -442,8 +1062,9 @@ pub(super) async fn execute(
         aborted: Arc::clone(&aborted),
     };
     let (app, scope, seat) = (state.clone(), ctx.clone(), caller.clone());
-    let task = tokio::task::spawn_blocking(move || {
-        explore(app, scope, seat, request, exe, ready, signals)
+    let task = tokio::task::spawn_blocking(move || match request {
+        Job::Explore(r) => explore(app, scope, seat, r, exe, ready, signals),
+        Job::Motion(q) => motion::execute(app, scope, seat, q, ready, signals),
     });
     if let Some(chat) = &state.chat
         && tokio::time::timeout(Duration::from_secs(15), &mut opened)
@@ -456,14 +1077,64 @@ pub(super) async fn execute(
         drop(opened);
         tokio::spawn(async move {
             let notice = match task.await {
+                Ok(Ok(_)) if name == "cad_insertion_path" => {
+                    "轴向试移已完成，用相同参数重新调用 cad_insertion_path 取回。".into()
+                }
+                Ok(Err(err))
+                    if name == "cad_insertion_path"
+                        && matches!(
+                            err.status,
+                            StatusCode::BAD_REQUEST
+                                | StatusCode::BAD_GATEWAY
+                                | StatusCode::GATEWAY_TIMEOUT
+                        ) =>
+                {
+                    format!("试移未完成：{}", err.message)
+                }
+                _ if name == "cad_insertion_path" => {
+                    "试移未完成，请重新核对关系号、孔位和原件。".into()
+                }
+                Ok(Ok(_)) if name == "cad_assembly_graph" => {
+                    "全机装配依赖已核对，用相同参数重新调用 cad_assembly_graph 取回。".into()
+                }
+                _ if name == "cad_assembly_graph" => {
+                    "全机装配依赖检查未完成，请核对受控原件和模型。".into()
+                }
+                Ok(Ok(_)) if name == "cad_assembly_groups" => {
+                    "装配分组完成，用相同参数重新调用 cad_assembly_groups 获取结果。".into()
+                }
+                _ if name == "cad_assembly_groups" => "装配分组未完成，请检查受控原件。".into(),
+                Ok(Ok(_)) if name == "cad_completeness" => {
+                    "装配完整性核对已完成，用相同参数重新调用 cad_completeness 获取结果。".into()
+                }
+                _ if name == "cad_completeness" => {
+                    "装配完整性核对未完成，请检查原件，不能据此判断漏装。".into()
+                }
+                Ok(Ok(_)) if fit => {
+                    "孔型与实体对精查已完成，用相同参数重新调用 cad_relations 获取结果。".into()
+                }
+                _ if fit => {
+                    "孔型与实体对精查未完成，请核对原件和检查范围，不要据此判断无干涉。".into()
+                }
                 Ok(Ok(_)) => format!("SolidCraft 模型已就绪，按需重新调用 {name} 获取结果。"),
                 _ => "SolidCraft 模型打开失败，请检查受控 STEP 和引擎。".into(),
             };
             watch.finish(notice);
         });
-        return Ok(Output::json(
-            json!({"status":"preparing", "note":"正在打开模型，尚无几何结果。主 Agent 结束本段回复即可，本轮不会因此结束，模型就绪时会收到通知；不要轮询。"}),
-        ));
+        let note = if name == "cad_insertion_path" {
+            "正在核对双向平移中的实体重叠，收到通知后用相同参数取回，不要轮询。"
+        } else if name == "cad_assembly_graph" {
+            "正在逐组检查紧固位置与装配依赖，收到通知后用相同参数取回，不要轮询。"
+        } else if name == "cad_assembly_groups" {
+            "正在核对装配组，收到就绪通知后用相同参数取回，不要轮询。"
+        } else if name == "cad_completeness" {
+            "正在核对全机紧固件和安装位置，尚无结果。收到就绪通知后用相同参数取回，不要轮询。"
+        } else if fit {
+            "正在复核孔型与实体对，尚无结果。主 Agent 结束本段回复即可，收到就绪通知后用相同参数取回；不要轮询。"
+        } else {
+            "正在打开模型，尚无几何结果。主 Agent 结束本段回复即可，本轮不会因此结束，模型就绪时会收到通知；不要轮询。"
+        };
+        return Ok(Output::json(json!({"status":"preparing", "note":note})));
     }
     let result = task.await.map_err(|_| ApiError::internal("CAD 查询中断"))?;
     guard.disarm();

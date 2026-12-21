@@ -142,7 +142,7 @@ fn check(title: &str, sources: &[Source]) -> ApiResult<()> {
     Ok(())
 }
 
-fn export(pid: String, word: bool, args: Value) -> ApiResult<Output> {
+pub(super) fn export(pid: String, word: bool, args: Value) -> ApiResult<Output> {
     let (title, sources, kind, bytes) = if word {
         let doc: Word = parse(args)?;
         check(&doc.title, &doc.sources)?;

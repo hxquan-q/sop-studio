@@ -12,6 +12,10 @@
 
 ## 工序分料
 
+用 `cad_assembly_groups({})` 查每组被装件候选、紧固件及 `operationCandidates`。按 `next` 翻页；传 `bomRow` 保留包含该行的整组，不能跨筛选重复累计。同一杆跨多个孔段只计一件，附件按独立实例计；目标件和承接件不计入紧固用量。核对 `materials[].occurrences`、状态与 `cad_completeness({bomRow})`，未定位、截断、争用与冲突另核。
+
+工序依据按实际登记路径、目标件已有分料、名称线索分别核对。先用 `assembly_materials` 回查关联页，再用 `process_search`、`process_evidence` 确认对象、阶段和工艺依据。`nameSuffix` 只表示名称尾词相同，须核对双方限定词。名称相似、只有一条路线或只有一个候选都不能确认归属；不要把组内所有件一并追加到已有分料。
+
 1. 用 `project` 确定路线的工序号和页面。路线只有工序名时不要补造工艺参数、投料顺序或数量。`bom` 查 BOM 行（`row`、料号、图号/版次、计量单位、整机用量、备注）。生产物料清单的行 `sheet` 为空；调试物料单、PCBA 等其他物料表的行 `sheet` 为表名，调谐螺杆、胶、标签和包材常在这些表里，没查过就不能说 BOM 里没有。`sheets[].parentRow` 指出该表展开的是生产物料清单哪一行：整件领用那一行（如 PCBA）时不再另列表内子件，按表内子件分料时不再领那一行。`fields` 是表头上方的料号、描述、版本。`import_findings` 查冲突；`occurrences` 只列**未匹配**的 STEP 实例，回答「哪些实例还没对上 BOM」；要看实例在装配里的位置、父子关系或完整清单时用 `cad_tree`，它查的是当前受控 STEP 的全树，不要求先对上 BOM。这些列表按页返回：有 `next` 时以它为 `offset` 续查到 `next` 为空，整机 BOM 通常要读几页；没读完不能说某行不存在或统计全表。
 2. 候选的 `basis` 比排名有用：完整图号和受控别名可作为身份依据；只有名称或图号缺少版次的要核实。同图号多个实例，并不说明都归本工序。把歧义写成可回答的问题：「哪道工序、哪一行、哪两处可能、受哪条资料约束」。主 Agent 合并调用 `ask`，`findings` 填相应的 BOM 待核项编号；跳过、口头倾向或仍不能解析的实例都不要当成绑定成功。
 3. 用 `page` 最新版本调用 `draft_operation`。`kind` 取工具列出的工序类别；`materials` 是**整页物料表**，改一行也要保留其余有效行。BOM 项用 `bomRow` 指明行，其他物料表的行同时照抄 `sheet`，`quantity` 用 `count`、`measured`（含单位）或有依据的 `asNeeded`；`basis.reference` 指向支持**本工序用量**的路线行、受控标准或工程师裁定。不要把分料只写进文字步骤；改了分料就按 `sop-writing` 重写这页步骤，不能只改物料表。
@@ -23,8 +27,10 @@
 分料后用 `assembly_materials({pageId})` 看每项物料的 `status`、`reason`、`reliable`、`weak`、`contested`、`weakTotal`、`contestedTotal`、`designationDraft`、`drawingNo`、`specification` 和 `qtyProduct`。`weak` 是弱候选（部分图号或仅名称），`path` 是 STEP 实例名层级，`component` 是实例所属的组件定义名，图号和版次常写在这里；`contested` 是与其他行争用的候选。
 
 - `onlyWeakCandidates`：对照 BOM 图号与 STEP 名称（版次后缀、`-A`、`_Vnnn` 等差异）、规格与几何（`cad_properties` 包围盒、`cad_topology` 半径、`cad_measure` 长度），核对数量与 `qtyProduct` 是否吻合；用 `write_page` 把本页实例指认到该物料的 `occurrences`（每行一个，数量等于本工序用量），每件写明依据。
+- 紧固件先查 `cad_completeness({})` 的 `inventory.matching`，再传 `{bomRow}`，按同一行和 `next` 翻页。`instance` 列出完整路径、名称规格、实测圆柱和位置；`site.materialLinks` 可反查物料行。`candidate` 仅规格相符；`contested` 查 `otherRows`，`conflict` 或 `review` 查尺寸、头型及组合形式。`matching.deltaVsExpected` 是模型匹配线索数减单机需求，不是短缺定论。不得截取路径凑数，或按圆柱跨度推定全长。
+- `allocation.items` 仅列可读工序。`bomLineOnly` 只能确认该页用料行，`registeredOccurrence` 的 `registeredOnThisPage` 才是本次返回路径中的已登记实例；`otherSourceReview` 表示路径另有登记依据。回查 `assembly_materials`，没有分料不能由孔位推断工序。
 - `noCandidates`：用 `occurrences` 或 `cad_tree({unmatchedOnly:true, groupByDefinition:true})` 按规格字样（如螺纹规格、长度）和形状找定义；用实例数对照 BOM 整机用量；用 `cad_topology`、`cad_measure` 核尺寸；用 `cad_clearance` 查与本工序主件的接触或最近距离。确定后先 `propose_material` 把整机该行的全部实例关联到行，再在本页用 `write_page` 指认本工序的那几件。
 - `status` 为 `needsDesignation` 或 `reason` 为 `tooFewReliableInstances`：候选数与本工序用量不一致时，按装配关系挑（与本页主件接触或成对、位置一致），每件写明依据；可靠候选少于用量时补查 `weak`、`contested` 和未匹配实例，必要时先 `propose_material`，不能按候选顺序截取。
-- 配对实例：`cad_clearance` 按实体名报告，同一定义的多个实例会并成一个实体，分不出哪件配哪件。逐件配对改用 `cad_placements({definitionId})` 取整个定义各实例的世界位姿，与本页主件的 `cad_properties` 包围盒中心比距离；同轴的螺钉与柱子 XY 坐标相同、高度不同。
+- 配对实例：用主件完整路径查 `cad_relations({occurrence,mode:"fasteners"})`。按 `shaftCandidates` 和各孔层的 `occurrence` 复核本页安装组，按 `next` 续查。`identity` 的 `stepProperty`、`componentName` 是称谓线索，`bom` 只列可靠匹配的生产物料行；角色冲突、未知或多候选时回查 `bom`、`cad_topology` 和实测间距。`screwAssembly` 不自动拆成独立垫圈，同一实例的多个轴段、孔层或安装位置不重复计件。孔轴对齐不证明紧固、扭矩或工序归属。
 - `noReliableInstance`：候选都被其他行争用。用 `contested[].path` 配 `bom({occurrence})` 核对争用行；弱候选经尺寸、装配关系核实后可指认，其他行有完整图号或受控别名的强候选时不硬写，列入待工程师裁定。
 - 理由写法：列出已核实的事实（图号、尺寸、接触关系、数量）和仍是推测的部分，不把推测写成已确认；`write_page` 的出处 `kind` 用 `cad`（实例路径、测量值）与 `bom`（行号）。受控资料互相矛盾时列入待工程师裁定。

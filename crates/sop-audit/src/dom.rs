@@ -33,7 +33,13 @@ impl Element {
         let mut root = None;
         loop {
             match reader.read_event()? {
-                Event::Start(e) => stack.push(open(&e)?),
+                Event::Start(e) => {
+                    // 绘图组合和 DOM 析构均递归，拒绝异常深的输入。
+                    if stack.len() >= 128 {
+                        return Err(AuditError::Xml("XML 嵌套层数超过上限".into()));
+                    }
+                    stack.push(open(&e)?);
+                }
                 Event::Empty(e) => attach(&mut stack, &mut root, open(&e)?)?,
                 Event::End(_) => {
                     let done = stack

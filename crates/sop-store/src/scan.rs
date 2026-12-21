@@ -486,6 +486,25 @@ pub fn require_listed(root: &Path, rel: &str) -> Result<()> {
     }
 }
 
+/// 工艺资料按项目原件的扫描范围发现，不触发导入，也不把输出当作标准。
+pub fn process_files(root: &Path) -> Result<(Vec<String>, bool)> {
+    if !root.symlink_metadata().map_err(io_at(root))?.is_dir() {
+        return Err(StoreError::Invalid("请先选择项目文件夹原目录".into()));
+    }
+    let (entries, truncated) = list(root)?;
+    let files = entries
+        .into_iter()
+        .map(|e| e.rel)
+        .filter(|rel| {
+            !in_output_dir(rel)
+                && Path::new(rel).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("zip")
+                })
+        })
+        .collect();
+    Ok((files, truncated))
+}
+
 /// 只有扫描中实际存在的路径才可指认；将用途绑定到当前文件的字节内容。
 pub fn listed_file_sha256(root: &Path, rel: &str) -> Result<String> {
     require_listed(root, rel)?;
@@ -648,12 +667,61 @@ fn json_like(head: &[u8]) -> bool {
     matches!(text.trim_ascii_start().first(), Some(b'{' | b'['))
 }
 
+/// 仅按表头标注候选；含工序页的混合工作簿仍按原规则识别。
+pub fn process_header<'a>(cells: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let labels: BTreeSet<_> = cells.map(str::trim).collect();
+    if labels.contains("标准工艺") && labels.contains("岗位名称") {
+        Some("parameters")
+    } else if labels.contains("基线要求")
+        && (labels.contains("环节") || labels.contains("工序小类"))
+    {
+        Some("baseline")
+    } else {
+        None
+    }
+}
+
 fn finished_sop(path: &Path) -> bool {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| sop_writer::SourceBook::open(&bytes).ok())
-        .and_then(|book| sop_writer::recognize(&book, &[]).ok())
-        .is_some_and(|sheets| sheets.iter().any(|s| s.sop))
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(book) = sop_writer::SourceBook::open(&bytes) else {
+        return false;
+    };
+    let Ok(sheets) = sop_writer::recognize(&book, &[]) else {
+        return false;
+    };
+    if !sheets.iter().any(|s| s.sop) {
+        return false;
+    }
+    // 只有整本均为标准、封面、修订或流程页才排除。混合簿原有的工序页不要求特定标题。
+    let mut standard = false;
+    for (entry, recognized) in book.sheets().iter().zip(sheets) {
+        let Ok(sheet) = book.sheet_xml(&entry.name) else {
+            return true;
+        };
+        let mut rows = BTreeMap::<_, Vec<String>>::new();
+        for (at, _) in sheet.cells().take_while(|(at, _)| at.row <= 16) {
+            if let Ok(Some(text)) = sheet.cell_text(at, book.shared_strings()) {
+                rows.entry(at.row).or_default().push(text);
+            }
+        }
+        if rows
+            .values()
+            .any(|row| process_header(row.iter().map(String::as_str)).is_some())
+        {
+            standard = true;
+        } else if recognized.sop
+            && !matches!(entry.name.trim(), "封面" | "修订页")
+            && !rows.values().any(|row| {
+                row.iter().any(|v| v.trim() == "工序名称")
+                    && row.iter().any(|v| v.trim() == "流程图")
+            })
+        {
+            return true;
+        }
+    }
+    !standard
 }
 
 /// 归档时的原件现在怎样：不见了为 `None`。

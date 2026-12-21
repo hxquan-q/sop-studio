@@ -3,6 +3,9 @@
 use super::*;
 use sop_model::{FieldRef, MaterialAttr, Quantity};
 
+pub(super) mod graph_route;
+pub(super) mod group_route;
+
 const LISTED_CANDIDATES: usize = 24;
 
 #[derive(Deserialize)]
@@ -23,7 +26,7 @@ pub(super) fn schema() -> Value {
     )
 }
 
-fn may_read(role: &SeatRole, operation_id: &str) -> bool {
+pub(super) fn may_read(role: &SeatRole, operation_id: &str) -> bool {
     match role {
         SeatRole::Main => true,
         SeatRole::Sub(info) => {
@@ -36,7 +39,7 @@ fn may_read(role: &SeatRole, operation_id: &str) -> bool {
     }
 }
 
-fn registered_paths(material: &MaterialLine) -> Vec<String> {
+pub(super) fn registered_paths(material: &MaterialLine) -> Vec<String> {
     let mut paths: Vec<_> = material
         .occurrences
         .iter()
@@ -45,6 +48,61 @@ fn registered_paths(material: &MaterialLine) -> Vec<String> {
     paths.sort_unstable();
     paths.dedup();
     paths
+}
+
+/// 工序和角色权限会变化，不能随 CAD 检查页缓存。分料只确定物料行，实例须另有登记。
+pub(super) fn allocation(
+    store: &Store,
+    ctx: &Ctx,
+    row: u32,
+    items: &Value,
+) -> sop_store::Result<Value> {
+    let pid = ctx.project()?;
+    ctx.still_open(store)?;
+    let record = require_ingest(store, pid)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for item in items.as_array().into_iter().flatten() {
+        if let Some(p) = item["occurrence"].as_str() {
+            paths.insert(p);
+        }
+        for link in item["materialLinks"].as_array().into_iter().flatten() {
+            if link["possibleRows"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r == row))
+                && let Some(p) = link["occurrence"].as_str()
+            {
+                paths.insert(p);
+            }
+        }
+    }
+    let mut links = Vec::new();
+    let mut total = 0;
+    let mut used = 0;
+    for page in store.pages(pid)? {
+        if !may_read(&ctx.role, &page.operation_id) {
+            continue;
+        }
+        for m in &page.materials {
+            let source = archived_material(&record, m).map(|l| l.row);
+            let registered = registered_paths(m);
+            let current = registered
+                .iter()
+                .filter(|p| paths.contains(p.as_str()))
+                .collect::<Vec<_>>();
+            if source != Some(row) && current.is_empty() {
+                continue;
+            }
+            let entry = json!({"operationId":page.operation_id,"pageId":page.id,"materialSeq":m.seq,"bomRow":source,
+                "qtyPage":m.qty_page,"registeredCount":registered.len(),"registeredOnThisPage":current,
+                "basis":if source!=Some(row){"otherSourceReview"}else if current.is_empty(){"bomLineOnly"}else{"registeredOccurrence"}});
+            total += 1;
+            used += entry.to_string().len() + 1;
+            if used <= 6000 {
+                links.push(entry);
+            }
+        }
+    }
+    Ok(json!({"total":total,"truncated":total>links.len(),"items":links}))
 }
 
 pub(super) fn basis_name(basis: &MatchBasis) -> &'static str {

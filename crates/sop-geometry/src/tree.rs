@@ -70,7 +70,7 @@ pub fn read_instances(json: &[u8]) -> Result<Vec<Instance>, GeometryError> {
 }
 
 /// 由 `component.list` 的结果对象展开实例。
-pub(crate) fn instances_from(value: serde_json::Value) -> Result<Vec<Instance>, GeometryError> {
+pub fn instances_from(value: serde_json::Value) -> Result<Vec<Instance>, GeometryError> {
     let tree: Tree = serde_json::from_value(value)?;
 
     let mut definitions: HashMap<u64, &Component> = HashMap::new();
