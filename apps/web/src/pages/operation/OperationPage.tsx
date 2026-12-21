@@ -106,11 +106,11 @@ function OperationList({ route, activeId, pageOps, openOn }: {
             key={operation.id}
             ref={active ? activeRef : undefined}
             href={routeHref({ page: "operation", operationId: operation.id })}
-            className="grid gap-0.5 rounded-md border-0 px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent"
+            className="grid gap-0.5 rounded-md border-0 px-2 py-1.5 outline-none transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring/40 aria-[current=page]:bg-sidebar-accent aria-[current=page]:shadow-[inset_2px_0_0_var(--primary)]"
             aria-current={active ? "page" : undefined}
           >
             <span className="flex items-center gap-1.5 *:last:ml-auto">
-              <code className="w-6 font-mono text-[11px] font-medium text-muted-foreground">{operation.code}</code>
+              <code className="shrink-0 whitespace-nowrap font-mono text-[11px] font-medium text-muted-foreground">{operation.code}</code>
               {operation.keyStation && <Star className="size-3 fill-current text-warning" aria-label="关键工位" />}
               {pageOps.has(operation.id) && <FileText className="size-3 text-muted-foreground" aria-label="有页面" />}
               <CommentCount count={openOn(operation.id)} />
@@ -253,6 +253,7 @@ function PageWorkspace({
     content: commentSection });
 
   const summary = stateSummary(operation.state);
+  const pending = cells.length + findings.length + openCount(comments);
 
   return <PreviewProvider value={{ selected, select, flagged, drafts: cells, compare }}>
     <div className="flex min-w-0 shrink-0 flex-col border-b border-border bg-background">
@@ -271,12 +272,14 @@ function PageWorkspace({
             </Button> : <Badge variant="outline" className="text-muted-foreground">{render ? "未配置图位" : "工序图不可用"}</Badge>}
             {render && <WorkbenchModelDialog projectId={project.id} disabled={editing || authoring.locked} />}
           </>}
-          <Button ref={inspectButton} type="button" variant="ghost" size="sm" aria-expanded={dock?.kind === "inspect"}
+          <Button ref={inspectButton} type="button" variant="ghost" size="sm" aria-label="检查器" aria-expanded={dock?.kind === "inspect"}
             aria-controls={dock ? dockId : undefined} disabled={editing} onClick={(event) => {
               if (dock?.kind === "inspect") closeDock();
               else openDock({ kind: "inspect" }, event.currentTarget);
             }}>
             <PanelRightOpen data-icon="inline-start" />检查器
+            {pending > 0 && <span aria-hidden="true"
+              className="ml-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1 text-[11px] leading-4 text-muted-foreground tabular-nums">{pending}</span>}
           </Button>
         </div>
       </div>
@@ -385,7 +388,7 @@ export function OperationPage({ project, library, review, pages, operationId, pa
       openOn={(id) => openCount(comments, (pagesByOperation.get(id) ?? []).map((item) => item.id))} />}
     <div className="@container/opmain flex min-h-0 min-w-0 flex-col">
       <WorkbenchPageHeader focusKey={`operation:${operation.id}`} className="shrink-0 border-b border-border bg-background px-4 py-2.5 @min-[42rem]/opmain:px-5" title={operation.name} meta={<>
-        <code className="w-6 font-mono text-[11px] text-muted-foreground">{operation.code}</code>
+        <code className="shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground">{operation.code}</code>
         <span>{operationKindLabels[operation.kind]}</span>
         <StateBadge state={operation.state} />
       </>} actions={project.route.length > 1 ? <OperationNavigator route={project.route} active={operation} /> : undefined} />
