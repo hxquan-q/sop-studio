@@ -132,9 +132,14 @@ pub(super) fn assembly_schema() -> Value {
             "detail": {
                 "type": "array", "minItems": 1,
                 "items": text("从 focus 选取的局部目标完整实例路径"),
-                "description": "局部配合图的焦点，须选自 focus",
+                "description": "局部配合图或独立结构图的焦点，须选自 focus",
             },
-            "detailContext": ids("可选：局部配合图的近邻参照实例路径"),
+            "detailContext": ids("可选：局部配合图的近邻参照实例路径；省略或空数组时纯隔离渲染 detail 复合结构本身"),
+            "detailIsolated": {
+                "type": "boolean",
+                "default": false,
+                "description": "可选：为 true 时强制纯隔离渲染 detail（须配合空 detailContext，即使 detail 仅含单个子装配节点也可单独渲染）",
+            },
             "direction": {
                 "type": "string", "enum": ["isometric", "front", "top", "right"],
                 "description": "可选：定位图固定正交机位，默认 top；与 viewDirection 互斥",
@@ -217,7 +222,12 @@ pub(super) fn subjects(args: Value) -> Result<Vec<Subject>, RenderError> {
             }
             args.insert("purpose".into(), json!("localAssembly"));
             args.insert("style".into(), json!("accentModel"));
-            let (_, request) = request(Value::Object(args))?.views.remove(0);
+            let (_, mut request) = request(Value::Object(args))?.views.remove(0);
+            if matches!(kind, ArtifactKind::Prefab | ArtifactKind::Assembly)
+                && request.focus.len() > 1
+            {
+                sop_render::group_assembly_targets(&mut request.focus);
+            }
             if request.intent.chars().count() > 120 || request.intent.chars().any(char::is_control)
             {
                 return Err(RenderError::Invalid("图名请用 120 字以内的单行文字".into()));
@@ -266,6 +276,8 @@ pub(super) fn assembly_subjects(args: Value) -> Result<Vec<Subject>, RenderError
         detail: Vec<String>,
         #[serde(default)]
         detail_context: Vec<String>,
+        #[serde(default)]
+        detail_isolated: bool,
         direction: Option<ViewDirection>,
         view_direction: Option<[f64; 3]>,
         detail_direction: Option<ViewDirection>,
@@ -314,11 +326,17 @@ pub(super) fn assembly_subjects(args: Value) -> Result<Vec<Subject>, RenderError
         })
         .collect::<Result<Vec<_>, RenderError>>()?;
     let detail_context = canonical_paths(args.detail_context)?;
-    if detail_focus.len() < 2 && detail_context.is_empty() {
+    if args.detail_isolated && !detail_context.is_empty() {
         return Err(RenderError::Invalid(
-            "局部配合图需多个焦点，或至少一个焦点加 detailContext 参照".into(),
+            "detailIsolated 为 true 时不能再传 detailContext".into(),
         ));
     }
+    if !args.detail_isolated && detail_focus.len() < 2 && detail_context.is_empty() {
+        return Err(RenderError::Invalid(
+            "局部配合图需多个焦点，或至少一个焦点加 detailContext 参照；单独渲染单个子装配请传 detailIsolated: true".into(),
+        ));
+    }
+    let detail_isolated = args.detail_isolated || detail_context.is_empty();
     let hidden = canonical_paths(args.hidden)?;
     for (targets, references) in [(&focus, &context), (&detail_focus, &detail_context)] {
         for path in references {
@@ -356,20 +374,30 @@ pub(super) fn assembly_subjects(args: Value) -> Result<Vec<Subject>, RenderError
         ViewDirection::Isometric,
         "局部配合图的 detailDirection 与 detailViewDirection 不能同时给出",
     )?;
-    let view = |targets: &[FocusTarget],
+    let view = |subject: &str,
+                targets: &[FocusTarget],
                 refs: &[String],
                 direction: Option<ViewDirection>,
                 vector: Option<[f64; 3]>| {
         json!({
-            "subject": "assemblyPart", "intent": args.intent,
+            "subject": subject, "intent": args.intent,
             "focus": targets, "context": refs, "hidden": hidden,
             "direction": direction, "viewDirection": vector, "size": args.size,
         })
     };
+    let detail_subject = if detail_isolated {
+        if detail_focus.len() == 1 {
+            "assembly"
+        } else {
+            "prefab"
+        }
+    } else {
+        "assemblyPart"
+    };
     let mut subjects = subjects(json!({
         "views": [
-            view(&focus, &context, direction, view_direction),
-            view(&detail_focus, &detail_context, detail_direction, detail_view_direction),
+            view("assemblyPart", &focus, &context, direction, view_direction),
+            view(detail_subject, &detail_focus, &detail_context, detail_direction, detail_view_direction),
         ],
     }))?;
     subjects[0].role = Some(Role::Location);
@@ -448,6 +476,9 @@ impl Subject {
             kind: self.kind,
             title: match self.role {
                 Some(Role::Location) => format!("整机定位 · {}", request.intent),
+                Some(Role::Detail) if request.context.is_empty() => {
+                    format!("独立结构 · {}", request.intent)
+                }
                 Some(Role::Detail) => format!("局部配合 · {}", request.intent),
                 Some(Role::Fastening) => format!("紧固位置 · {}", request.intent),
                 None => request.intent.clone(),
@@ -920,6 +951,8 @@ fn metadata_with(
     };
     let meta = json!({
         "image": image,
+        "isolated": local,
+        "hasContext": !request.context.is_empty(),
         "camera": camera,
         "focus": focus,
         "anchors": hits,
@@ -1800,6 +1833,49 @@ mod tests {
         assert!(detail_meta.get("risks").is_some());
         assert!(detail_meta.get("retake").is_some());
         assert!(detail_meta.get("reuse").is_some());
+        assert_eq!(detail_meta["isolated"], json!(true));
+        assert_eq!(detail_meta["hasContext"], json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_supports_isolated_composite_or_subassembly_detail_view() -> TestResult {
+        // 多小件复合结构：detailContext 为空时产出无背景独立预装结构图
+        let multi = assembly_subjects(json!({
+            "focus": [
+                {"occurrence": "2/6", "label": "支架"},
+                {"occurrence": "2/7", "label": "螺钉"},
+            ],
+            "context": ["1"],
+            "detail": ["2/6", "2/7"],
+            "intent": "支架复合结构独立展示",
+        }))?;
+        assert_eq!(multi[1].kind, ArtifactKind::Prefab);
+        assert!(multi[1].request.context.is_empty());
+        let (meta, _) = metadata(&multi[1].request, &visible(0.5), &[])?;
+        assert_eq!(meta["isolated"], json!(true));
+        assert_eq!(meta["hasContext"], json!(false));
+
+        // 单子装配节点：显式 detailIsolated: true 时无需 detailContext
+        let single_sub = assembly_subjects(json!({
+            "focus": [{"occurrence": "2/4", "label": "支架组件"}],
+            "context": ["1"],
+            "detail": ["2/4"],
+            "detailIsolated": true,
+            "intent": "支架组件独立展示",
+        }))?;
+        assert_eq!(single_sub[1].kind, ArtifactKind::Assembly);
+        assert!(single_sub[1].request.context.is_empty());
+
+        // detailIsolated 与 detailContext 冲突被拒
+        assert!(invalid_assembly(json!({
+            "focus": [{"occurrence": "2/4", "label": "支架组件"}],
+            "context": ["1"],
+            "detail": ["2/4"],
+            "detailContext": ["1/9"],
+            "detailIsolated": true,
+            "intent": "冲突参数",
+        })));
         Ok(())
     }
 }

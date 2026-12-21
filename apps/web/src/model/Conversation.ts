@@ -21,4 +21,8 @@ createdAt: string,
 /**
  * RFC 3339 时间。
  */
-updatedAt: string, };
+updatedAt: string, 
+/**
+ * 已归档的对话不出现在默认列表里；运行中的对话不能归档。
+ */
+archived?: boolean, };

@@ -1,14 +1,18 @@
 import {
-  Check, ChevronsUpDown, FolderKanban, FolderOpen, ListChecks, PanelRightClose, PanelRightOpen, PencilLine, Plus, Settings,
+  Check, ChevronsUpDown, FolderKanban, FolderOpen, ListChecks, Monitor, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
+  PencilLine, Plus, Settings, Sun,
 } from "lucide-react";
 import { useCallback, useRef, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Kbd } from "@/components/ui/kbd";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ChatProgress } from "../chat/Ledger";
+import type { ConversationOverview } from "../lib/chat";
+import { useThemePreference, type ThemeMode } from "../lib/preferences";
 import type { Project } from "../model/Project";
 import type { Revision } from "../model/Revision";
 import { BrandMark } from "./BrandMark";
@@ -88,6 +92,8 @@ export function WorkbenchToolbar({
   project, projects, revisions, badge, panelOpen, onTogglePanel, toggleRef,
   progress, progressVisible, onOpenProgress, settingsActive, onSettings, onOperation, onRevision,
   onSelectProject, onProjectSwitcherMount, onOpenFolder, onEditProject, onNewProduct,
+  sidebarOpen, onToggleSidebar, overviews, currentConversationId, onOpenConversation, onNewConversation,
+  onOpenSettingsSection, onOpenShortcuts,
 }: {
   project?: Project;
   projects?: readonly Project[];
@@ -108,14 +114,39 @@ export function WorkbenchToolbar({
   onOpenFolder?: () => void;
   onEditProject?: (invoker: HTMLButtonElement) => void;
   onNewProduct?: () => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  overviews?: readonly ConversationOverview[];
+  currentConversationId?: string;
+  onOpenConversation?: (overview: ConversationOverview) => void;
+  onNewConversation?: () => void;
+  onOpenSettingsSection?: (sectionId: string) => void;
+  onOpenShortcuts?: () => void;
 }) {
   const tasks = progress?.tasks ?? [];
   const counted = tasks.filter((task) => task.state.kind !== "cancelled");
   const done = counted.filter((task) => task.state.kind === "done").length;
   const stuck = tasks.filter((task) => task.state.kind === "blocked").length;
   const asking = tasks.filter((task) => task.state.kind === "awaitingAnswer").length;
+  const otherActive = (overviews ?? []).filter((item) =>
+    item.conversation.id !== currentConversationId && (item.running || item.pendingQuestions > 0));
+  const { theme, setTheme } = useThemePreference();
+  const themeLabel = theme === "light" ? "浅色" : theme === "dark" ? "深色" : "跟随系统";
+  const nextTheme: ThemeMode = theme === "light" ? "dark" : theme === "dark" ? "system" : "light";
+  const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
   return (
     <header className="flex h-11 min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-background px-2.5 sm:gap-2 sm:px-3">
+      {onToggleSidebar && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
+              aria-pressed={sidebarOpen} onClick={onToggleSidebar}>
+              {sidebarOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>切换侧栏 <Kbd>Ctrl B</Kbd></TooltipContent>
+        </Tooltip>
+      )}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <BrandMark className="size-6 shrink-0 rounded-md [&_svg]:size-3.5" />
         <span className={project || onOpenFolder ? "hidden whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] sm:inline" : "truncate text-[13px] font-semibold tracking-[-0.01em]"}>SOP Studio</span>
@@ -146,7 +177,32 @@ export function WorkbenchToolbar({
             <TooltipContent>查看进度</TooltipContent>
           </Tooltip>
         )}
-        <ProjectSearch project={project} revisions={revisions} onOperation={onOperation} onRevision={onRevision} />
+        {tasks.length === 0 && !progressVisible && otherActive.length > 0 && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="ghost" size="sm" aria-label={`其他对话有活动：${otherActive.length}`}
+                onClick={onOpenProgress} className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground">
+                <ListChecks aria-hidden="true" className="size-3.5" />
+                <span className="tabular-nums">{otherActive.length}</span>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>其他对话有活动</TooltipContent>
+          </Tooltip>
+        )}
+        <ProjectSearch project={project} projects={projects} revisions={revisions} overviews={overviews}
+          currentConversationId={currentConversationId} onOperation={onOperation} onRevision={onRevision}
+          onSelectProject={onSelectProject} onOpenConversation={onOpenConversation}
+          onNewConversation={onNewConversation} onOpenFolder={onOpenFolder}
+          onOpenSettingsSection={onOpenSettingsSection} onToggleSidebar={onToggleSidebar}
+          onTogglePanel={onTogglePanel} onOpenShortcuts={onOpenShortcuts} />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="切换主题" onClick={() => setTheme(nextTheme)}>
+              <ThemeIcon />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{themeLabel}</TooltipContent>
+        </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon-sm" aria-label="模型与设置" aria-pressed={settingsActive} onClick={onSettings}

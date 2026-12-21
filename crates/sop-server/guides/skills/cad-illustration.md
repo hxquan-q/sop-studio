@@ -11,12 +11,18 @@
 - 两图沿用同一实例标签。强调色的 `label` 可明确给出 `1:名称`（黄）、`2:名称`（红）、`3:名称`（绿）。各物料按组用同一前缀；白模是环境参照。共享定义无法区分时看 `findings` 和真实图片，不按颜色认件或计数。
 - 在 `views` 中分别核对 `location` 的基准和安装位、`detail` 的搭接轮廓和朝向。定位图中小零件用局部图补充，不能为放大目标丢掉定位参照。焦点互相遮挡时保留配合的双方，换侧向观察；用 `view_image({artifactSha256})` 可回看其中一张。`surfaceHit` 只说明命中，不证明整件可见。图像不能证明夹紧力、尺寸或工步顺序。
 
-## 独立展示
+## 独立展示与复合结构隔离渲染
 
-只有 STEP、还没有工序页时也能出图。用 `cad_tree` 核对实例层级，`cad_properties` 定位范围。需要独立展示时用 `cad_gallery`，每次传 1 到 6 个 `views`，每个视图写 `subject`、简短图名 `intent` 和 `focus` 实例。每张图单独保存，点击对话里的图可放大查看。
+只有 STEP、还没有工序页时，或需要**把一个装配件 / 多小 BOM 复合结构从整机里单独拎出来渲染（不要周边壳体背景，禁止用带大壳体的 framing 截区块冒充独立组件图）**时：
 
-- `part` 选一个零件，`detail` 选零件并用 `framing` 和观察方向框定局部，`assembly` 选子装配根节点。
-- `assemblyPart`、`assemblyPair` 分别选组合件与零件、两组装配。分色比较用两个互不包含的焦点，白模参照用 `context`。`prefab` 选有依据的预装组，可选多个实例。
+- **STEP 有对应子装配节点**：直接把子装配完整路径（`isAssembly: true`）放进 `focus`，`context` 留空（`[]`）。
+- **多个小 BOM 组成且 STEP 拍平/跨节点**：先用 `cad_group({bomRows:[...], exclude:[腔体/底板]})` 聚出目标实例簇，核对 `coverage` 后直接沿用 `isolatedPreviewReuse`（全部成员放进 `focus`、`context: []`）做多视角 `cad_preview`，选定机位再走 `render`；需要同时看整机定位和独立组件时，用 `cad_assembly_views` 并置 `detailContext: []`（单个子装配另加 `detailIsolated: true`）。
+- 预览返回 `isolated: true` 且 `hasContext: false` 才表示纯隔离无背景渲染。
+
+需要独立展示多张预览图时用 `cad_gallery`，每次传 1 到 6 个 `views`，每个视图写 `subject`、简短图名 `intent` 和 `focus` 实例。每张图单独保存，点击对话里的图可放大查看。
+
+- `part` 选一个零件，`detail` 选零件并用 `framing` 和观察方向框定局部，`assembly` 选子装配根节点（纯隔离渲染，不传 `context`）。
+- `assemblyPart`、`assemblyPair` 分别选组合件与零件、两组装配。分色比较用两个互不包含的焦点，白模参照用 `context`。`prefab` 选多小 BOM 组成的预装复合结构（纯隔离渲染，自动按物料名分组着色）。
 - 用 `cad_preview` 配 `style: "accentModel"` 试拍。共享定义限制着色时说明哪些实例共用外观。正式工序图另用 `render`。
 - 逐张对照返回的图片与 `views`，核对焦点、参照关系、引线和裁切。漏收或需要放大时用 `view_image({artifactSha256})` 回看该视图的 `sha256`，可加 `crop:{x,y,width,height}`，不要用 STEP 摘要。回看的是原图，不是当前模型的新渲染；没收到的图不能声称已目检。
 

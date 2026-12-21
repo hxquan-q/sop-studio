@@ -34,9 +34,9 @@ pub const TOKEN_HEADER: &str = "x-studio-token";
 /// 启动到会话就绪的时限。
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// 回复片段攒到这么多字节就交出。
-const FLUSH_BYTES: usize = 512;
+const FLUSH_BYTES: usize = 128;
 /// 攒着的片段最多等这么久就交出。
-const FLUSH_EVERY: Duration = Duration::from_millis(250);
+const FLUSH_EVERY: Duration = Duration::from_millis(60);
 /// 档案目录里记会话编号的文件。
 const SESSION_FILE: &str = "session.json";
 /// Rebon 给插话编的消息编号前缀；回显 `queued_user_message` 时带这个编号的就是插话已送进模型。
@@ -47,6 +47,8 @@ pub struct LaunchSpec {
     pub profile: Profile,
     /// 放行的工具全名，逗号分隔。
     pub allow: String,
+    /// 模型服务连接用的代理地址。
+    pub proxy_url: Option<String>,
 }
 
 /// 启动好的进程：读它的输出、写它的输入。`child` 为空时没有真实进程（测试用的假 Rebon）。
@@ -75,7 +77,11 @@ impl Launcher for RebonLauncher {
             .arg("--acp")
             .current_dir(&spec.profile.work)
             .env_clear()
-            .envs(child_env(&spec.profile, &spec.allow))
+            .envs(child_env(
+                &spec.profile,
+                &spec.allow,
+                spec.proxy_url.as_deref(),
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
@@ -111,6 +117,8 @@ pub struct AgentSpec {
     pub token: String,
     /// 放行的 Studio 工具短名。
     pub tools: Vec<String>,
+    /// 模型服务连接用的代理地址，写进子进程的代理环境变量。
+    pub proxy_url: Option<String>,
 }
 
 /// 进程交出的事。`agent` 是启动时给的编号，如 `main`、`sa1`。
@@ -191,6 +199,7 @@ impl AgentProcess {
         let launched = launcher.launch(&LaunchSpec {
             profile: profile.clone(),
             allow,
+            proxy_url: spec.proxy_url.clone(),
         })?;
 
         let (lines, queue) = mpsc::unbounded_channel();
@@ -200,12 +209,14 @@ impl AgentProcess {
             next_id: AtomicU64::new(1),
         });
         let log = profile.root.join("stderr.log");
+        let secrets =
+            crate::connection::sensitive_secrets(&spec.provider, spec.proxy_url.as_deref());
         let reader = Reader {
             agent: agent.to_owned(),
             lines: lines.downgrade(),
             shared: shared.clone(),
             allow: spec.tools.iter().cloned().collect(),
-            secret: spec.provider.api_key.clone(),
+            secrets,
             on_update,
             log: log.clone(),
             text: String::new(),
@@ -428,8 +439,9 @@ struct Reader {
     shared: Arc<Shared>,
     /// 放行的 Studio 工具短名。
     allow: HashSet<String>,
-    /// 启动时用的密钥。Rebon 的错误原文里回显时换成 `***`，不进对话记录。
-    secret: String,
+    /// 启动时用的密钥、敏感请求头值和代理凭证。Rebon 的错误原文里回显时换成 `***`，
+    /// 不进对话记录。
+    secrets: Vec<String>,
     on_update: UpdateSink,
     log: PathBuf,
     text: String,
@@ -505,14 +517,13 @@ impl Reader {
                 if let Some(waiter) = waiter {
                     let result = match message.get("error") {
                         Some(error) => {
-                            let said = error["message"]
+                            let mut said = error["message"]
                                 .as_str()
-                                .unwrap_or("Rebon 回了错误但没说明原因");
-                            let said = if self.secret.is_empty() {
-                                said.to_owned()
-                            } else {
-                                said.replace(&self.secret, "***")
-                            };
+                                .unwrap_or("Rebon 回了错误但没说明原因")
+                                .to_owned();
+                            for secret in &self.secrets {
+                                said = said.replace(secret, "***");
+                            }
                             Err(AgentError::Rejected(said))
                         }
                         None => Ok(message["result"].clone()),
@@ -652,6 +663,9 @@ mod tests {
                 name: "测试".into(),
                 base_url: "http://127.0.0.1:1/v1".into(),
                 api_key: "sk-test-secret".into(),
+                api_format: Default::default(),
+                enabled: true,
+                headers: Vec::new(),
                 models: Vec::new(),
                 last_test: None,
             },
@@ -660,12 +674,17 @@ mod tests {
                 context_window: 128_000,
                 max_output_tokens: 8_192,
                 vision: false,
+                reasoning: false,
+                temperature: None,
+                top_p: None,
+                reasoning_effort: None,
             },
             guide: "# 工作说明".into(),
             // 没有 MCP 服务；这里的用例不调用放行的 Studio 工具。
             mcp_url: "http://127.0.0.1:9/mcp/c1/main".into(),
             token: "t".into(),
             tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            proxy_url: None,
         }
     }
 

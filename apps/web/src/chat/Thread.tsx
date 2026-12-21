@@ -1,6 +1,6 @@
 import {
   Activity, ArrowUpRight, Check, ChevronRight, CircleAlert, CircleCheck, CircleMinus, Copy, FileSpreadsheet, FileText, GitMerge, Hourglass, Image,
-  ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug,
+  ListChecks, LoaderCircle, MessageCircleQuestion, OctagonX, PenLine, ShieldAlert, Square, Undo2, Unplug, Users,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { Markdown } from "@/components/markdown";
@@ -35,9 +35,9 @@ import type { Turn } from "../model/Turn";
 import type { UserMessage } from "../model/UserMessage";
 import { CadCandidatePreviewDialog } from "../pages/operation/CadCandidatePreviewDialog";
 import { measuredProgress, renderEvidence, renderJobEvidence, toolState, type ToolPhase } from "./executionStatus";
-import { focusLabel, formatDuration, modeLabels, pageOperation, subAgentName, type Workspace } from "./labels";
+import { focusLabel, formatDuration, modeLabels, pageOperation, relativeTime, subAgentName, type Workspace } from "./labels";
 import { ArtifactCard, ArtifactLink, describeArtifact, type WorkbookLanding } from "./ArtifactCard";
-import { changedPages, questionCanBeAnswered, thoughtSeconds, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
+import { changedPages, questionCanBeAnswered, thoughtSeconds, type AgentView, type Block, type Replay, type ToolCall, type TurnView } from "./replay";
 import { ToolTrace } from "./ToolTrace";
 import { PanelPreview, panelArtifacts } from "./PanelPreview";
 import { ArtifactList, type OpenImage } from "./StudioFiles";
@@ -106,7 +106,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
   const firstAgent = groups.findIndex((group) => group.kind === "agent");
 
   return (
-    <>
+    <div data-slot="turn-item" className="contents">
       <UserItem id={userMessageId(turn.id)} message={turn.message} ctx={ctx} />
       {groups.map((group, i) => {
         if (group.kind === "steer") return <UserItem key={group.key} id={group.key} message={group.message} ctx={ctx} />;
@@ -122,7 +122,7 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
         const isTail = i === tail;
         return (
           <MessageScrollerItem key={group.key} messageId={group.key}>
-            <Message>
+            <Message className={isTail ? "group/turn" : undefined}>
               <MessageContent className="gap-2.5 @min-[32rem]/agent:gap-3">
                 {i === firstAgent && <MessageHeader className="min-w-0 flex-wrap gap-2 px-0 text-xs font-normal">
                   <BrandMark className="size-6 rounded-md [&_svg]:size-3.5" />
@@ -150,8 +150,11 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
                   </section>
                 )}
                 {isTail && turn.outcome && <MessageFooter className="flex-wrap gap-1.5 px-0 text-xs font-normal tabular-nums wrap-anywhere">
-                  <CopyReply text={replyText(turn)} />
+                  <span className="inline-flex opacity-0 transition-opacity group-hover/turn:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+                    <CopyReply text={replyText(turn)} />
+                  </span>
                   <span>{turnFooter(turn)}</span>
+                  {turn.finishedAt && <span title={turn.finishedAt}>{relativeTime(turn.finishedAt)}</span>}
                   {revision && ctx.onReviseDraft && (
                     <Button type="button" size="xs" variant="ghost" className="ml-auto text-primary"
                       onClick={() => ctx.onReviseDraft?.(revision)}>
@@ -164,14 +167,21 @@ function TurnItems({ turn, ctx, current }: { turn: TurnView; ctx: ThreadContext;
           </MessageScrollerItem>
         );
       })}
-    </>
+    </div>
   );
 }
 
 function turnFooter(turn: TurnView) {
   const parts = [turn.model.model];
   const elapsed = turn.finishedAt && Date.parse(turn.finishedAt) - Date.parse(turn.startedAt);
-  if (typeof elapsed === "number" && elapsed >= 0) parts.push(`用时 ${formatDuration(elapsed)}`);
+  if (typeof elapsed === "number" && elapsed >= 0) {
+    parts.push(`用时 ${formatDuration(elapsed)}`);
+    const chars = replyText(turn).replace(/\s+/g, "").length;
+    if (chars > 0) {
+      const seconds = Math.max(1, elapsed / 1000);
+      parts.push(`约 ${Math.max(1, Math.round(chars / seconds))} 字/秒`);
+    }
+  }
   const pages = changedPages(turn.writes).length;
   if (pages) parts.push(`改了 ${pages} 页`);
   return parts.join(" · ");
@@ -229,6 +239,27 @@ function useNow(ticking: boolean) {
   return now;
 }
 
+function ThoughtTrace({ block, live, last }: {
+  block: Extract<Block, { kind: "thought" }>; live: boolean; last: boolean;
+}) {
+  const secs = thoughtSeconds(block);
+  const processing = live && last && secs === undefined;
+  const now = useNow(processing);
+  const started = Date.parse(block.startedAt);
+  const liveSecs = processing && Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 1000)) : undefined;
+  const shown = secs ?? liveSecs;
+  return (
+    <Trace>
+      <TraceLine role={processing ? "status" : undefined}>
+        <TraceIcon>{processing
+          ? <LoaderCircle className="text-primary motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
+        <TraceTitle className={processing ? "tool-call-shimmer-text" : undefined}>{processing ? "模型处理中" : "模型处理"}</TraceTitle>
+        {shown !== undefined && <TraceDescription>{`${shown} 秒`}</TraceDescription>}
+      </TraceLine>
+    </Trace>
+  );
+}
+
 /** 折叠后保留最后一个公开工具标题；不从调用参数或输出推断工作结果。 */
 function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: ToolPhase; ctx: ThreadContext; live: boolean }) {
   const now = useNow(live);
@@ -252,7 +283,7 @@ function ProcessDigest({ blocks, phase, ctx, live }: { blocks: Block[]; phase: T
   const current = live ? calls.findLast((call) => !call.outcome)?.title : calls.at(-1)?.title;
   return (
     <>
-      {current && <span className={cn("min-w-0 max-w-full flex-1 truncate text-foreground", !live && "group-open/process:hidden")}
+      {current && <span className={cn("min-w-0 max-w-full flex-1 truncate text-foreground", !live && "group-open/process:hidden", live && "tool-call-shimmer-text")}
         title={current}>{current}</span>}
       {calls.length > 0 && <span className="shrink-0 tabular-nums group-open/process:hidden">工具 {calls.length} 次</span>}
       {/* summary 是可聚焦控件，每秒改名会让读屏反复朗读；运行状态由标题栏的状态播报。 */}
@@ -274,8 +305,9 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
   const { scrollToMessage } = useMessageScroller();
   const references = sentReferenceEvidence(message.mentions ?? [], { workspace: ctx.ws, owner: ctx.conversationProject, activeProjectId: ctx.activeProjectId,
     conversationLoaded: Boolean(ctx.conversationLoaded && ctx.cid) });
+  const editable = ctx.canRecover && Boolean(message.text.trim());
   return (
-    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="rounded-md focus-visible:ring-2 focus-visible:ring-ring">
+    <MessageScrollerItem messageId={id} id={id} tabIndex={-1} className="group/user rounded-md focus-visible:ring-2 focus-visible:ring-ring">
       <Message align="end">
         <MessageContent className="items-end">
           {message.focus && (
@@ -293,13 +325,53 @@ function UserItem({ id, message, ctx }: { id: string; message: UserMessage; ctx:
             </Attachment>
           ))}
           {message.text.trim() && <Bubble variant="muted" align="end" className="max-w-[94%] @min-[32rem]/agent:max-w-[84%]">
-            <BubbleContent className="rounded-xl rounded-br-sm border border-border bg-muted px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere">{message.text}</BubbleContent>
+            <BubbleContent className="rounded-xl rounded-br-sm border border-border/60 bg-secondary/90 px-3 py-2 text-[13px]/5 whitespace-pre-wrap text-foreground shadow-none wrap-anywhere dark:bg-secondary">{message.text}</BubbleContent>
           </Bubble>}
+          {message.text.trim() && (
+            <div className="-mt-0.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100 motion-reduce:transition-none">
+              <CopyMessage text={message.text} />
+              {editable && (
+                <Button type="button" size="icon-xs" variant="ghost" aria-label="填入输入框" title="填入输入框"
+                  className="text-muted-foreground" onClick={() => ctx.restoreRequest(message)}>
+                  <PenLine />
+                </Button>
+              )}
+            </div>
+          )}
           <SentReferences entries={references} navigate={ctx.onNavigateReference ?? (({ destination }) => ctx.onNavigate(destination))}
             onInspect={() => scrollToMessage(id, { align: "nearest", behavior: "instant" })} />
         </MessageContent>
       </Message>
     </MessageScrollerItem>
+  );
+}
+
+function CopyMessage({ text }: { text: string }) {
+  const [result, setResult] = useState<"copied" | "failed">();
+  useEffect(() => {
+    if (result !== "copied") return;
+    const timer = setTimeout(() => setResult(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return (
+    <>
+      <span aria-live="polite" aria-atomic="true"
+        className={result === "failed" ? "order-last basis-full text-destructive" : "sr-only"}>
+        {result === "failed" ? "无法自动复制，请选中消息文字手动复制。" : result === "copied" ? "已复制消息" : ""}
+      </span>
+      <Button type="button" size="icon-xs" variant="ghost" aria-label="复制消息" title="复制消息"
+        className={cn("text-muted-foreground", result === "failed" && "text-destructive hover:text-destructive")}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(text);
+            setResult("copied");
+          } catch {
+            setResult("failed");
+          }
+        }}>
+        {result === "copied" ? <Check /> : result === "failed" ? <CircleAlert /> : <Copy />}
+      </Button>
+    </>
   );
 }
 
@@ -389,20 +461,8 @@ function BlockView({ block, ctx, live, last, turn, toolPhase }: {
   toolPhase?: ToolPhase;
 }) {
   switch (block.kind) {
-    case "thought": {
-      const secs = thoughtSeconds(block);
-      const processing = live && last && secs === undefined;
-      return (
-        <Trace>
-          <TraceLine role={processing ? "status" : undefined}>
-            <TraceIcon>{processing
-              ? <LoaderCircle className="text-primary motion-safe:animate-spin" /> : <Activity />}</TraceIcon>
-            <TraceTitle>{processing ? "模型处理中" : "模型处理"}</TraceTitle>
-            {secs !== undefined && <TraceDescription>{`${secs} 秒`}</TraceDescription>}
-          </TraceLine>
-        </Trace>
-      );
-    }
+    case "thought":
+      return <ThoughtTrace block={block} live={live} last={last} />;
     case "permissionDenied":
       return <Trace><TraceLine>
         <TraceIcon><ShieldAlert className="text-warning" /></TraceIcon>
@@ -444,62 +504,90 @@ const AGENT_TONES = {
 } as const;
 
 function Agents({ ids, ctx }: { ids: string[]; ctx: ThreadContext }) {
+  const views = ids.flatMap((id) => {
+    const view = ctx.state.agents[id];
+    return view ? [{ id, view }] : [];
+  });
+  const completed = views.filter(({ view }) => view.info.state.kind === "completed").length;
   return (
     <div className="flex flex-col gap-2" role="list" aria-label="子 Agent">
-      {ids.map((id) => {
-        const view = ctx.state.agents[id];
-        if (!view) return null;
-        const { info, blocks } = view;
-        const name = subAgentName(ctx.ws, info);
-        const running = ctx.feedAvailable && info.state.kind === "running";
-        const lastTool = blocks.findLast((b) => b.kind === "tools");
-        const sub = info.state.kind === "running"
-          ? (lastTool?.kind === "tools" ? lastTool.calls.at(-1)?.title : undefined) ?? "进行中"
-          : info.state.kind === "completed"
-            ? info.scope.kind === "review" ? "复核完毕" : `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
-            : info.state.kind === "stopped" ? "已停止" : "执行失败";
-        const firstPage = info.state.kind === "completed" ? info.state.pages[0] : undefined;
-        const operationId = firstPage === undefined ? undefined : pageOperation(ctx.ws, firstPage).operationId;
-        const C = info.state.kind === "running" ? LoaderCircle : info.state.kind === "completed" ? CircleCheck
-          : info.state.kind === "stopped" ? CircleMinus : OctagonX;
-        const hasReply = blocks.some((b) => b.kind === "reply");
-        return (
-          <Collapsible key={id} role="listitem" data-state-kind={info.state.kind}
-            className="group/agent rounded-lg border bg-card text-sm">
-            <div className="flex items-center gap-2 px-3 py-2">
-              <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
-                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/agent:rotate-90" />
-                <C className={cn("size-4 shrink-0", AGENT_TONES[info.state.kind], running && "motion-safe:animate-spin")} />
-                <span className="min-w-0 text-xs font-medium wrap-anywhere">{name}</span>
-                <span className={cn("min-w-0 truncate text-xs text-muted-foreground", info.state.kind === "failed" && "text-destructive")}>
-                  {sub}
-                </span>
-              </CollapsibleTrigger>
-              {running && ctx.cid && (
-                <Button size="icon-xs" variant="ghost" aria-label={`停止${name}`} onClick={() => {
-                  const cid = ctx.cid;
-                  if (cid) void ctx.run(() => stopSubAgent(cid, id));
-                }}><Square /></Button>
-              )}
-              {operationId && (
-                <Button size="xs" variant="ghost"
-                  onClick={() => ctx.onNavigate({ page: "operation", operationId, pageId: firstPage })}>看差异</Button>
-              )}
-            </div>
-            <CollapsibleContent>
-              <div className="flex flex-col gap-3 border-t px-3 py-3">
-                <p className="text-xs whitespace-pre-wrap text-muted-foreground">{info.brief}</p>
-                {blocks.map((block, i) => (
-                  <BlockView key={block.key} block={block} ctx={ctx} live={running} last={i === blocks.length - 1}
-                    toolPhase={info.state.kind === "running" && !ctx.feedAvailable ? "unsynced" : undefined} />
-                ))}
-                {info.state.kind === "completed" && !hasReply && info.state.summary && <Markdown>{info.state.summary}</Markdown>}
-              </div>
-            </CollapsibleContent>
-          </Collapsible>
-        );
-      })}
+      {views.length >= 2 && (
+        <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">
+          <Users aria-hidden="true" className="size-3.5" />
+          <span className="min-w-0 truncate">{`并行协同 · ${completed}/${views.length} 完成`}</span>
+        </div>
+      )}
+      {views.map(({ id, view }) => <AgentCard key={id} id={id} view={view} ctx={ctx} />)}
     </div>
+  );
+}
+
+function AgentCard({ id, view, ctx }: { id: string; view: AgentView; ctx: ThreadContext }) {
+  const { info, blocks } = view;
+  const name = subAgentName(ctx.ws, info);
+  const running = ctx.feedAvailable && info.state.kind === "running";
+  const now = useNow(running);
+  const fallbackStart = useRef(Date.now());
+  const stamps = blocks.flatMap((block) => {
+    if (block.kind === "thought") return [block.startedAt, block.endedAt].filter((value): value is string => Boolean(value));
+    if (block.kind === "tools") return block.calls.flatMap((call) => [call.startedAt, call.finishedAt].filter((value): value is string => Boolean(value)));
+    return [];
+  }).map((value) => Date.parse(value)).filter(Number.isFinite);
+  const started = stamps.length ? Math.min(...stamps) : fallbackStart.current;
+  const ended = running ? now : stamps.length ? Math.max(...stamps) : started;
+  const elapsed = ended >= started ? ended - started : undefined;
+  const lastTool = blocks.findLast((b) => b.kind === "tools");
+  const sub = info.state.kind === "running"
+    ? (lastTool?.kind === "tools" ? lastTool.calls.at(-1)?.title : undefined) ?? "进行中"
+    : info.state.kind === "completed"
+      ? info.scope.kind === "review" ? "复核完毕" : `改了 ${info.state.pages.length} 页 · ${info.state.cells} 格`
+      : info.state.kind === "stopped" ? "已停止" : "执行失败";
+  const firstPage = info.state.kind === "completed" ? info.state.pages[0] : undefined;
+  const operationId = firstPage === undefined ? undefined : pageOperation(ctx.ws, firstPage).operationId;
+  const C = info.state.kind === "completed" ? CircleCheck : info.state.kind === "stopped" ? CircleMinus : OctagonX;
+  const hasReply = blocks.some((b) => b.kind === "reply");
+  const role = info.scope.kind === "review" ? "复核" : "起草";
+  return (
+    <Collapsible role="listitem" data-state-kind={info.state.kind}
+      className="group/agent rounded-lg border border-border/70 bg-card/70 text-sm">
+      <div className="flex items-center gap-2 px-3 py-2">
+        <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+          <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/agent:rotate-90" />
+          {running
+            ? <span aria-hidden="true" className="relative flex size-2.5 shrink-0 items-center justify-center">
+                <span className="absolute inline-flex size-full rounded-full bg-primary opacity-60 motion-safe:animate-ping" />
+                <span className="relative inline-flex size-2 rounded-full bg-primary" />
+              </span>
+            : <C className={cn("size-4 shrink-0", AGENT_TONES[info.state.kind])} />}
+          <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">{role}</span>
+          <span className="min-w-0 text-xs font-medium wrap-anywhere">{name}</span>
+          <span className={cn("min-w-0 truncate text-xs text-muted-foreground", info.state.kind === "failed" && "text-destructive")}>
+            {sub}
+          </span>
+          {elapsed !== undefined && <span className="ml-auto shrink-0 text-[11px] text-muted-foreground tabular-nums">{formatDuration(elapsed)}</span>}
+        </CollapsibleTrigger>
+        {running && ctx.cid && (
+          <Button size="icon-xs" variant="ghost" aria-label={`停止${name}`} onClick={() => {
+            const cid = ctx.cid;
+            if (cid) void ctx.run(() => stopSubAgent(cid, id));
+          }}><Square /></Button>
+        )}
+        {operationId && (
+          <Button size="xs" variant="ghost"
+            onClick={() => ctx.onNavigate({ page: "operation", operationId, pageId: firstPage })}>看差异</Button>
+        )}
+      </div>
+      <CollapsibleContent>
+        <div className="flex flex-col gap-3 border-t border-border/60 px-3 py-3">
+          <p className="text-xs whitespace-pre-wrap text-muted-foreground">{info.brief}</p>
+          {blocks.map((block, i) => (
+            <BlockView key={block.key} block={block} ctx={ctx} live={running} last={i === blocks.length - 1}
+              toolPhase={info.state.kind === "running" && !ctx.feedAvailable ? "unsynced" : undefined} />
+          ))}
+          {info.state.kind === "completed" && !hasReply && info.state.summary && <Markdown>{info.state.summary}</Markdown>}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 

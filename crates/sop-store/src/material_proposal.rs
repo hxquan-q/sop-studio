@@ -150,6 +150,12 @@ fn bom_evidence(record: &IngestRecord, row: u32) -> Result<String> {
     ))?))
 }
 
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn check_claims<'a>(
     record: &IngestRecord,
     drafts: impl Iterator<Item = &'a MaterialProposal>,
@@ -158,14 +164,14 @@ fn check_claims<'a>(
         .matches
         .unmatched_occurrences
         .iter()
-        .filter(|o| !o.bodies.is_empty())
+        .filter(|o| o.effective_body_count() > 0)
         .map(|o| &o.occurrence_id)
         .collect();
     // 只有同一行的名称弱证据时仍须交工程师指认。跨行争用、版次待核和强证据均不在此放行。
     let mut named = HashMap::new();
     for line in &record.matches.lines {
         for c in &line.candidates {
-            let owner = (c.body_count > 0
+            let owner = (c.effective_body_count() > 0
                 && matches!(c.basis, sop_ingest::MatchBasis::Name { .. }))
             .then_some(line.row);
             named
@@ -178,7 +184,7 @@ fn check_claims<'a>(
                 .or_insert(owner);
         }
     }
-    let mut claimed = HashMap::new();
+    let mut claimed: Vec<(&str, u32)> = Vec::new();
     for draft in drafts {
         if record
             .matches
@@ -187,7 +193,7 @@ fn check_claims<'a>(
             .filter(|line| line.row == draft.bom_row)
             .flat_map(|line| &line.candidates)
             .any(|c| {
-                c.body_count > 0
+                c.effective_body_count() > 0
                     && matches!(
                         c.basis,
                         sop_ingest::MatchBasis::Drawing {
@@ -204,17 +210,23 @@ fn check_claims<'a>(
         for path in &draft.occurrences {
             if !available.contains(path) && named.get(path) != Some(&Some(draft.bom_row)) {
                 return Err(StoreError::Invalid(format!(
-                    "「{path}」须是有实体的未匹配 STEP 实例或仅本行命中的名称候选"
+                    "「{path}」须是有实体（或含子件实体）的未匹配 STEP 实例或仅本行命中的名称候选"
                 )));
             }
-            if let Some(row) = claimed.insert(path, draft.bom_row) {
+            if let Some(&(existing, row)) = claimed
+                .iter()
+                .find(|&&(existing, _)| paths_overlap(existing, path))
+            {
                 if row == draft.bom_row {
-                    return Err(StoreError::Invalid(format!("STEP 实例「{path}」重复")));
+                    return Err(StoreError::Invalid(format!(
+                        "STEP 实例「{path}」与同行的「{existing}」重复或存在父子包含"
+                    )));
                 }
                 return Err(StoreError::Conflict(format!(
-                    "STEP 实例「{path}」已关联生产物料清单第 {row} 行草稿"
+                    "STEP 实例「{path}」与生产物料清单第 {row} 行草稿的「{existing}」冲突"
                 )));
             }
+            claimed.push((path.as_str(), draft.bom_row));
         }
     }
     Ok(())
@@ -430,6 +442,51 @@ mod tests {
         fs::write(path, serde_json::to_vec(&archive)?)?;
         assert!(matches!(
             store.material_proposals(&id),
+            Err(StoreError::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn subassembly_with_subtree_bodies_can_be_proposed_and_blocks_descendant_conflict()
+    -> TestResult<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, cid, actor, mut draft) = setup(root.path())?;
+        let id = store
+            .conversation(&cid)?
+            .project_id
+            .ok_or("测试对话未绑定项目")?;
+        let path = store.project_file(&id, "ingest.json")?;
+        let mut archive: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        archive["matches"]["unmatchedOccurrences"] = json!([
+            {"occurrenceId": "1", "path": [], "componentName": "子装配", "bodies": [], "subtreeBodyCount": 2},
+            {"occurrenceId": "1/2", "path": [], "componentName": "子件甲", "bodies": ["a"], "subtreeBodyCount": 1},
+            {"occurrenceId": "9", "path": [], "componentName": "空容器", "bodies": [], "subtreeBodyCount": 0}
+        ]);
+        fs::write(path, serde_json::to_vec(&archive)?)?;
+
+        draft.occurrences = vec!["9".into()];
+        assert!(
+            store
+                .propose_material(&id, &cid, &actor, draft.clone())
+                .is_err()
+        );
+
+        draft.occurrences = vec!["1".into(), "1/2".into()];
+        assert!(
+            store
+                .propose_material(&id, &cid, &actor, draft.clone())
+                .is_err()
+        );
+
+        draft.occurrences = vec!["1".into()];
+        store.propose_material(&id, &cid, &actor, draft.clone())?;
+
+        let mut child = draft.clone();
+        child.bom_row = 5;
+        child.occurrences = vec!["1/2".into()];
+        assert!(matches!(
+            store.propose_material(&id, &cid, &actor, child),
             Err(StoreError::Conflict(_))
         ));
         Ok(())

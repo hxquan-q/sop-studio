@@ -38,6 +38,7 @@ use sop_store::{
 
 use sop_writer::template::PANEL_PREFIX;
 
+use crate::api::{AgentCapabilities, AgentSkillSummary, AgentToolSummary};
 use crate::error::ApiError;
 use crate::folders::{self, Trigger};
 use crate::renders::{self, AgentView, PanelCell, ViewOrder};
@@ -46,6 +47,7 @@ use crate::routes::{ApiResult, AppState, with_store};
 mod assembly_materials;
 mod cad;
 pub(crate) mod cad_choice;
+mod cad_group;
 mod cad_inspect;
 mod cad_placements;
 mod cad_preview;
@@ -144,6 +146,64 @@ pub(crate) fn tool_names(role: &SeatRole) -> Vec<String> {
         .filter(|t| allowed(role, t.access))
         .map(|t| t.name.to_owned())
         .collect()
+}
+
+/// 内置技能：编号、显示名和规范全文。
+pub(crate) const SKILLS: &[(&str, &str, &str)] = &[
+    (
+        "cad-illustration",
+        "白模与放大细节 CAD 配图规范",
+        include_str!("../guides/skills/cad-illustration.md"),
+    ),
+    (
+        "bom-allocation",
+        "BOM 匹配与工序分料规范",
+        include_str!("../guides/skills/bom-allocation.md"),
+    ),
+    (
+        "sop-writing",
+        "工业 SOP 工序页写作规范",
+        include_str!("../guides/skills/sop-writing.md"),
+    ),
+    (
+        "review-rework",
+        "独立复审与返工闭环规范",
+        include_str!("../guides/skills/review-rework.md"),
+    ),
+];
+
+/// 内置 Agent 的工具和技能清单。
+pub(crate) fn capabilities() -> crate::api::AgentCapabilities {
+    AgentCapabilities {
+        tools: TOOLS
+            .iter()
+            .map(|t| AgentToolSummary {
+                name: t.name.to_owned(),
+                access: match t.access {
+                    Access::All => "all",
+                    Access::Drafter => "drafter",
+                    Access::Main => "main",
+                }
+                .to_owned(),
+                description: first_sentence(t.description),
+            })
+            .collect(),
+        skills: SKILLS
+            .iter()
+            .map(|(name, title, _)| AgentSkillSummary {
+                name: (*name).to_owned(),
+                title: (*title).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+fn first_sentence(text: &str) -> String {
+    let text = text.trim();
+    match text.find('。') {
+        Some(end) => text[..end + '。'.len_utf8()].to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 pub(crate) fn random_hex(bytes: usize) -> std::io::Result<String> {
@@ -391,6 +451,11 @@ const TOOLS: &[ToolDef] = &[
         description: "用 SolidCraft 原生只读检查实例之间的干涉和间距：overlaps 是共享体积的实体对，near 是小于 clearance 毫米的实体对，nearest 给出每个实体的最近对象。只检查实体，报告里只给一个实例且没有 against 时没有对照对象；结果不是工艺公差。",
     },
     ToolDef {
+        name: "cad_group",
+        access: Access::All,
+        description: "按物理接触与对齐孔串把多个小 BOM 行（或种子实例）聚合成独立的复合结构实例簇，供 STEP 拍平或跨节点分布时整组定位并做无背景隔离渲染。用 exclude 排除腔体/大底板可将整机多处同款结构拆成独立分组；返回每组覆盖情况（matchedRows/missingRows）、未纳入的物理近邻（extraNeighbors）以及可直接试拍的 isolatedPreviewReuse。结果只是几何线索，不替代分料或身份裁定。",
+    },
+    ToolDef {
         name: "assembly_materials",
         access: Access::All,
         description: "按 pageId 查本工序分料、已明确的 STEP 路径、候选争用和待指认项。组装配图时按物料区分，不把候选总数当本工序用量。",
@@ -629,6 +694,7 @@ fn input_schema(name: &str) -> Value {
         | "cad_completeness"
         | "cad_assembly_groups"
         | "cad_assembly_graph" => cad_inspect::schema(name),
+        "cad_group" => cad_group::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
         "cad_assembly_views" => cad_preview::assembly_schema(),
@@ -917,6 +983,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_tool_access" => "检查工具空间与装配依赖",
         "cad_review_site" => "标记装配复核位置",
         "cad_clearance" => "检查干涉与间距",
+        "cad_group" => "聚合复合结构实例",
         "cad_preview" => "试拍工序视图",
         "import_findings" => "查导入待核项",
         "library" => "查公司库",
@@ -1791,7 +1858,13 @@ impl ToolCaller {
         let settings = chat.settings();
         settings.resolve(&turn.model).is_ok_and(|(provider, spec)| {
             spec.vision
-                && crate::runtime::fingerprint(provider, spec, &tool_names(&ctx.role)) == expected
+                && crate::runtime::fingerprint(
+                    provider,
+                    spec,
+                    &tool_names(&ctx.role),
+                    settings.custom_instructions(),
+                    settings.proxy_url(),
+                ) == expected
         })
     }
 }
@@ -2551,6 +2624,8 @@ fn material_candidates(record: &IngestRecord, row: u32) -> Vec<Value> {
                 "label": c.path.last(),
                 "component": c.component,
                 "bodyCount": c.body_count,
+                "subtreeBodyCount": c.effective_body_count(),
+                "isAssembly": c.is_assembly(),
                 "basis": basis,
                 "contested": contested,
             })
@@ -2572,7 +2647,7 @@ fn selection_material_evidence(
             let (basis, rank) = record.matches.lines.iter()
                 .filter(|entry| entry.row == line.row)
                 .flat_map(|entry| &entry.candidates)
-                .filter(|entry| entry.occurrence_id == occurrence && entry.body_count != 0)
+                .filter(|entry| entry.occurrence_id == occurrence && entry.effective_body_count() != 0)
                 .find_map(|entry| match entry.basis {
                     MatchBasis::Drawing { needs_confirmation: false, .. } => Some(("exactDrawingCandidate", entry.rank)),
                     MatchBasis::ControlledAlias { .. } => Some(("controlledAliasCandidate", entry.rank)),
@@ -2958,6 +3033,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                             "ancestorCandidate": ancestor,
                             "contested": best[c.occurrence_id.as_str()].1 != Some(line.row),
                             "bodyCount": c.body_count,
+                            "subtreeBodyCount": c.effective_body_count(),
+                            "isAssembly": c.is_assembly(),
                             "path": c.path.join(" / "),
                             "component": c.component,
                             "basis": c.basis,
@@ -3030,6 +3107,8 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
                         "path": o.path.join(" / "),
                         "component": o.component_name,
                         "bodies": o.bodies.len(),
+                        "subtreeBodyCount": o.effective_body_count(),
+                        "isAssembly": o.is_assembly(),
                     })
                 })
                 .filter(|item| hit(&terms, item))
@@ -3050,28 +3129,6 @@ fn run(store: &mut Store, ctx: &Ctx, name: &str, args: Value) -> sop_store::Resu
             Ok(Output::json(json!({"findings": chunk(items, a.offset)})))
         }
         "skill" => {
-            const SKILLS: &[(&str, &str, &str)] = &[
-                (
-                    "cad-illustration",
-                    "白模与放大细节 CAD 配图规范",
-                    include_str!("../guides/skills/cad-illustration.md"),
-                ),
-                (
-                    "bom-allocation",
-                    "BOM 匹配与工序分料规范",
-                    include_str!("../guides/skills/bom-allocation.md"),
-                ),
-                (
-                    "sop-writing",
-                    "工业 SOP 工序页写作规范",
-                    include_str!("../guides/skills/sop-writing.md"),
-                ),
-                (
-                    "review-rework",
-                    "独立复审与返工闭环规范",
-                    include_str!("../guides/skills/review-rework.md"),
-                ),
-            ];
             let a: SkillArgs = parse(args)?;
             match a.name.as_deref() {
                 None | Some("") => Ok(Output::json(json!({
@@ -4225,6 +4282,7 @@ mod tests {
             component: String::new(),
 
             body_count,
+            subtree_body_count: body_count,
 
             basis,
 

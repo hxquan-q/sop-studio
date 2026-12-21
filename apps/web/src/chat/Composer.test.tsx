@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError, recognizeWorkbook } from "../lib/api";
 import { uploadAttachment } from "../lib/chat";
+import { setSendKey } from "../lib/preferences";
 import type { Attachment } from "../model/Attachment";
 import type { UserMessage } from "../model/UserMessage";
 import { discardAttachmentDraft } from "./attachmentDraft";
@@ -559,4 +560,55 @@ it("快捷指令打开时输入框被禁用，恢复后菜单不会自己弹出"
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   update({ value: "", commands, disabled: false });
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+});
+
+it("发送快捷键切换 Enter 与 Ctrl+Enter，保存的提示词模板并入 / 菜单", async () => {
+  setSendKey("ctrl-enter");
+  const { onSend, onValue, update } = renderComposer({ value: "复核工序" });
+  const input = screen.getByRole("combobox", { name: "消息" });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onSend).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(onSend).toHaveBeenLastCalledWith(expect.anything(), false));
+
+  update({ value: "" });
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "消息" }), { key: "/" });
+  const menu = await screen.findByRole("menu");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "核对 BOM 与图纸差异" }));
+  expect(onValue).toHaveBeenLastCalledWith(expect.stringContaining("生产 BOM"));
+  setSendKey("enter");
+});
+
+it("从剪贴板粘贴图片只加入待发文件，不自动上传或发送", () => {
+  const { ensure, onSend } = renderComposer({ value: "" });
+  const input = screen.getByRole("combobox", { name: "消息" });
+  const image = new File(["png"], "", { type: "image/png" });
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", {
+    value: {
+      items: [{ kind: "file", getAsFile: () => image }],
+      files: [image],
+    },
+  });
+  fireEvent(input, event);
+  expect(event.defaultPrevented).toBe(true);
+  const list = screen.getByRole("list", { name: "待发文件" });
+  expect(within(list).getByText(/^paste-\d{8}-\d{6}\.png$/)).toBeVisible();
+  expect(ensure).not.toHaveBeenCalled();
+  expect(uploadAttachment).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("Shift+Tab 依次切换派活、计划、问答模式", () => {
+  const onMode = vi.fn();
+  const { update } = renderComposer({ onMode });
+  const input = () => screen.getByRole("combobox", { name: "消息" });
+  expect(fireEvent.keyDown(input(), { key: "Tab", shiftKey: true })).toBe(false);
+  expect(onMode).toHaveBeenLastCalledWith("plan");
+  update({ onMode, mode: "plan" });
+  fireEvent.keyDown(input(), { key: "Tab", shiftKey: true });
+  expect(onMode).toHaveBeenLastCalledWith("ask");
+  update({ onMode, mode: "ask" });
+  fireEvent.keyDown(input(), { key: "Tab", shiftKey: true });
+  expect(onMode).toHaveBeenLastCalledWith("dispatch");
 });

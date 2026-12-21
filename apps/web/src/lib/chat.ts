@@ -2,6 +2,7 @@ import type { AnswerChoice } from "../model/AnswerChoice";
 import type { Attachment } from "../model/Attachment";
 import type { ChatEvent } from "../model/ChatEvent";
 import type { ChatMode } from "../model/ChatMode";
+import type { ChatLimits } from "../model/ChatLimits";
 import type { ChatSettings } from "../model/ChatSettings";
 import type { ChatSettingsPatch } from "../model/ChatSettingsPatch";
 import type { ConnectionTest } from "../model/ConnectionTest";
@@ -10,15 +11,113 @@ import type { ConversationPatch } from "../model/ConversationPatch";
 import type { ConversationView } from "../model/ConversationView";
 import type { DraftWorkbookPreview } from "../model/DraftWorkbookPreview";
 import type { LedgerTask } from "../model/LedgerTask";
+import type { ModelProvider } from "../model/ModelProvider";
 import type { ModelRef } from "../model/ModelRef";
+import type { ModelSpec } from "../model/ModelSpec";
 import type { NewConversation } from "../model/NewConversation";
 import type { PageWrite } from "../model/PageWrite";
 import type { ProviderDraft } from "../model/ProviderDraft";
 import type { Revision } from "../model/Revision";
 import type { SendRequest } from "../model/SendRequest";
 import type { Turn } from "../model/Turn";
+import type { TurnOutcome } from "../model/TurnOutcome";
 import type { UserMessage } from "../model/UserMessage";
-import { projectPath, request, requestNoContent } from "./api";
+import { ApiError, projectPath, request, requestNoContent } from "./api";
+
+export type ApiFormat = "openai" | "anthropic";
+export type ReasoningEffort = "low" | "medium" | "high";
+export type HttpHeader = { name: string; value: string };
+export type ExtendedModelSpec = ModelSpec & { reasoning?: boolean; temperature?: number; reasoningEffort?: ReasoningEffort; topP?: number };
+export type ExtendedModelProvider = Omit<ModelProvider, "models"> & {
+  models: ExtendedModelSpec[];
+  apiFormat?: ApiFormat;
+  enabled?: boolean;
+  headers?: HttpHeader[];
+};
+export type ExtendedProviderDraft = Omit<ProviderDraft, "models"> & {
+  models: ExtendedModelSpec[];
+  apiFormat?: ApiFormat;
+  enabled?: boolean;
+  headers?: HttpHeader[];
+};
+export type ExtendedChatLimits = ChatLimits & {
+  idleTimeoutMin?: number; idleTimeoutMax?: number; idleTimeoutDefault?: number;
+  repeatLimitMin?: number; repeatLimitMax?: number; repeatLimitDefault?: number;
+};
+export type ExtendedChatSettings = Omit<ChatSettings, "providers" | "limits"> & {
+  providers: ExtendedModelProvider[];
+  limits: ExtendedChatLimits;
+  defaultMode?: ChatMode;
+  subAgentModel?: ModelRef;
+  customInstructions?: string;
+  stallTimeoutSecs?: number;
+  idleTimeoutSecs?: number;
+  repeatLimit?: number;
+  proxyUrl?: string;
+};
+export type ExtendedChatSettingsPatch = ChatSettingsPatch & {
+  defaultMode?: ChatMode;
+  subAgentModel?: ModelRef;
+  clearSubAgentModel?: boolean;
+  customInstructions?: string;
+  stallTimeoutSecs?: number;
+  idleTimeoutSecs?: number;
+  repeatLimit?: number;
+  proxyUrl?: string;
+};
+
+export type ChatCapabilityTool = { name: string; access: string; description: string };
+export type ChatCapabilitySkill = { name: string; title: string };
+export type ChatCapabilities = { tools: ChatCapabilityTool[]; skills: ChatCapabilitySkill[] };
+
+export type ConversationWithArchive = Conversation & { archived?: boolean };
+export type ExtendedConversationPatch = ConversationPatch & { archived?: boolean };
+export type ConversationSearchHit = {
+  conversationId: string;
+  title: string;
+  projectId?: string;
+  archived: boolean;
+  updatedAt: string;
+  matchedIn: "title" | "user" | "assistant" | string;
+  snippet: string;
+  eventSeq?: number;
+};
+
+export type ModelUsageEntry = {
+  providerId: string;
+  model: string;
+  turns: number;
+  completedTurns: number;
+  failedTurns: number;
+};
+
+export type UsageSummary = {
+  conversations: number;
+  archivedConversations: number;
+  turns: number;
+  completedTurns: number;
+  failedTurns: number;
+  stoppedTurns: number;
+  toolCalls: number;
+  subAgents: number;
+  pageWrites: number;
+  byModel: ModelUsageEntry[];
+};
+
+/** 侧栏、任务中心和命令面板共用的会话概况。 */
+export type ConversationOverview = {
+  conversation: ConversationWithArchive;
+  running: boolean;
+  pendingQuestions: number;
+  lastOutcome?: TurnOutcome;
+  runningSubAgents: number;
+  tasksTotal: number;
+  tasksDone: number;
+  tasksActive: number;
+  tasksBlocked: number;
+  tasksAwaitingAnswer: number;
+  activeTasks: LedgerTask[];
+};
 
 function send<T>(method: string, path: string, body?: unknown) {
   return request<T>(path, body === undefined ? { method } : {
@@ -35,9 +134,44 @@ const pagePath = (projectId: string, pageId: string) => `${projectPath(projectId
 // 模型服务设置
 
 const SETTINGS = "sop-studio:chat-settings";
+const CONVERSATIONS = "sop-studio:conversations-changed";
+
+/** 会话新增、改名、删除或发消息后广播，让侧栏和总览马上重读。 */
+export function onConversationsChanged(listener: () => void) {
+  window.addEventListener(CONVERSATIONS, listener);
+  return () => window.removeEventListener(CONVERSATIONS, listener);
+}
+
+function announceConversations() {
+  window.dispatchEvent(new Event(CONVERSATIONS));
+}
+
+const SETTINGS_SECTION = "sop-studio:settings-section";
+let pendingSettingsSection: string | undefined;
+
+/** 跳转到设置页的指定分区；设置页尚未挂载时保留请求，挂载后读取。 */
+export function requestSettingsSection(sectionId: string) {
+  pendingSettingsSection = sectionId;
+  window.dispatchEvent(new CustomEvent<string>(SETTINGS_SECTION, { detail: sectionId }));
+}
+
+export function onSettingsSectionRequest(listener: (sectionId: string) => void) {
+  const handle = (event: Event) => {
+    pendingSettingsSection = undefined;
+    listener((event as CustomEvent<string>).detail);
+  };
+  window.addEventListener(SETTINGS_SECTION, handle);
+  return () => window.removeEventListener(SETTINGS_SECTION, handle);
+}
+
+export function consumeSettingsSectionRequest() {
+  const section = pendingSettingsSection;
+  pendingSettingsSection = undefined;
+  return section;
+}
 
 /** 设置改好后把新设置广播给对话面板，设置页和面板同时开着也能马上用上。 */
-function announceSettings(settings: ChatSettings) {
+function announceSettings(settings: ExtendedChatSettings) {
   window.dispatchEvent(new CustomEvent<ChatSettings>(SETTINGS, { detail: settings }));
   return settings;
 }
@@ -50,25 +184,48 @@ export function onChatSettings(listener: (settings: ChatSettings) => void) {
 }
 
 export function getChatSettings(signal?: AbortSignal) {
-  return request<ChatSettings>("/chat/settings", { signal });
+  return request<ExtendedChatSettings>("/chat/settings", { signal });
 }
 
-export function updateChatSettings(patch: ChatSettingsPatch) {
-  return send<ChatSettings>("PATCH", "/chat/settings", patch).then(announceSettings);
+export function updateChatSettings(patch: ExtendedChatSettingsPatch) {
+  return send<ExtendedChatSettings>("PATCH", "/chat/settings", patch).then(announceSettings);
 }
 
 /** 新建（`id` 为空）或修改模型服务；`apiKey` 为空时沿用已保存的密钥。 */
-export function saveProvider(draft: ProviderDraft) {
-  return send<ChatSettings>("POST", "/chat/providers", draft).then(announceSettings);
+export function saveProvider(draft: ExtendedProviderDraft) {
+  return send<ExtendedChatSettings>("POST", "/chat/providers", draft).then(announceSettings);
 }
 
 export function removeProvider(providerId: string) {
-  return send<ChatSettings>("DELETE", `/chat/providers/${id(providerId)}`).then(announceSettings);
+  return send<ExtendedChatSettings>("DELETE", `/chat/providers/${id(providerId)}`).then(announceSettings);
+}
+
+/** 拉取服务公开的模型列表；只接受模型 ID，服务未实现时由调用方退回手动填写。 */
+export async function fetchProviderModels(providerId: string, signal?: AbortSignal) {
+  const data = await request<unknown>(`/chat/providers/${id(providerId)}/models`, { signal });
+  const list = Array.isArray(data) ? data
+    : data && typeof data === "object" && Array.isArray((data as { models?: unknown }).models) ? (data as { models: unknown[] }).models
+      : data && typeof data === "object" && Array.isArray((data as { data?: unknown }).data) ? (data as { data: unknown[] }).data
+        : [];
+  const ids: string[] = [];
+  for (const item of list) {
+    const value = typeof item === "string" ? item
+      : item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string" ? (item as { id: string }).id
+        : undefined;
+    const trimmed = value?.trim();
+    if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return ids;
 }
 
 /** 测一次已保存的模型服务，结果也记进设置。 */
 export function testProvider(providerId: string) {
   return send<ConnectionTest>("POST", `/chat/providers/${id(providerId)}/test`);
+}
+
+/** 内置工具和技能清单。 */
+export function getChatCapabilities(signal?: AbortSignal) {
+  return request<ChatCapabilities>("/chat/capabilities", { signal });
 }
 
 // 对话
@@ -77,20 +234,84 @@ export function listConversations(signal?: AbortSignal) {
   return request<Conversation[]>("/conversations", { signal });
 }
 
+export function searchConversations(query: string, limit = 20, signal?: AbortSignal) {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return request<ConversationSearchHit[]>(`/conversations/search?${params}`, { signal });
+}
+
+export function getSystemUsage(signal?: AbortSignal) {
+  return request<UsageSummary>("/system/usage", { signal });
+}
+
+function emptyOverview(conversation: Conversation): ConversationOverview {
+  return {
+    conversation, running: false, pendingQuestions: 0, runningSubAgents: 0,
+    tasksTotal: 0, tasksDone: 0, tasksActive: 0, tasksBlocked: 0, tasksAwaitingAnswer: 0, activeTasks: [],
+  };
+}
+
+function count(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function normalizeOverview(item: unknown): ConversationOverview | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const raw = item as Record<string, unknown>;
+  const conversation = raw.conversation;
+  if (conversation && typeof conversation === "object" && typeof (conversation as Conversation).id === "string") {
+    return {
+      conversation: conversation as Conversation,
+      running: Boolean(raw.running),
+      pendingQuestions: count(raw.pendingQuestions),
+      lastOutcome: raw.lastOutcome as TurnOutcome | undefined,
+      runningSubAgents: count(raw.runningSubAgents),
+      tasksTotal: count(raw.tasksTotal),
+      tasksDone: count(raw.tasksDone),
+      tasksActive: count(raw.tasksActive),
+      tasksBlocked: count(raw.tasksBlocked),
+      tasksAwaitingAnswer: count(raw.tasksAwaitingAnswer),
+      activeTasks: Array.isArray(raw.activeTasks) ? raw.activeTasks as LedgerTask[] : [],
+    };
+  }
+  if (typeof raw.id === "string" && typeof raw.title === "string") return emptyOverview(raw as unknown as Conversation);
+  return undefined;
+}
+
+/** 全部会话的实时概况；旧服务没有 overview 接口时退回会话列表。 */
+export async function listConversationOverview(signal?: AbortSignal): Promise<ConversationOverview[]> {
+  try {
+    const data = await request<unknown>("/conversations/overview", { signal });
+    const list = Array.isArray(data) ? data
+      : data && typeof data === "object" && Array.isArray((data as { conversations?: unknown }).conversations)
+        ? (data as { conversations: unknown[] }).conversations : undefined;
+    if (list) return list.map(normalizeOverview).filter((item): item is ConversationOverview => item !== undefined);
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 404)) throw error;
+  }
+  const conversations = await listConversations(signal);
+  return conversations.map(emptyOverview);
+}
+
 export function createConversation(conversation: NewConversation = {}) {
-  return send<Conversation>("POST", "/conversations", conversation);
+  return send<Conversation>("POST", "/conversations", conversation).then((created) => {
+    announceConversations();
+    return created;
+  });
 }
 
 export function getConversation(cid: string, signal?: AbortSignal) {
   return request<ConversationView>(conversationPath(cid), { signal });
 }
 
-export function updateConversation(cid: string, patch: ConversationPatch) {
-  return send<Conversation>("PATCH", conversationPath(cid), patch);
+export function updateConversation(cid: string, patch: ExtendedConversationPatch) {
+  return send<Conversation>("PATCH", conversationPath(cid), patch).then((updated) => {
+    announceConversations();
+    return updated;
+  });
 }
 
 export function deleteConversation(cid: string) {
-  return requestNoContent(conversationPath(cid), { method: "DELETE" });
+  return requestNoContent(conversationPath(cid), { method: "DELETE" }).then(() => announceConversations());
 }
 
 export function cancelRender(jobId: string) {
@@ -104,7 +325,10 @@ export function cancelImport(jobId: string) {
 /** 交一条消息：进行中就插进去（`interrupt` 时先停下正在答的一段），否则开始新的一轮。 */
 export function sendMessage(cid: string, message: UserMessage, mode: ChatMode, model: ModelRef, interrupt = false, expectWorkbook = false) {
   const request: SendRequest = { message, mode, model, interrupt, ...(expectWorkbook && { expectWorkbook }) };
-  return send<Turn>("POST", `${conversationPath(cid)}/messages`, request);
+  return send<Turn>("POST", `${conversationPath(cid)}/messages`, request).then((turn) => {
+    announceConversations();
+    return turn;
+  });
 }
 
 export function stopTurn(cid: string) {

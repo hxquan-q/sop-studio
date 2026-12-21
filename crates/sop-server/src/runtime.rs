@@ -24,8 +24,9 @@ use sop_agent::{
     StoredProvider, UpdateSink,
 };
 use sop_model::{
-    Actor, ChatMode, EventBody, LedgerTask, ModelRef, ModelSpec, Project, Reference, RepeatedCall,
-    SubAgentInfo, SubAgentScope, SubAgentState, TaskState, Turn, TurnOutcome, UserMessage,
+    Actor, CHAT_LIMITS, ChatMode, EventBody, LedgerTask, ModelRef, ModelSpec, Project, Reference,
+    RepeatedCall, SubAgentInfo, SubAgentScope, SubAgentState, TaskState, Turn, TurnOutcome,
+    UserMessage,
 };
 use sop_store::{ConversationUpdate, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
@@ -41,8 +42,6 @@ use crate::routes::{ApiResult, AppState, with_store};
 pub(crate) const DEFAULT_TITLE: &str = "新对话";
 /// 主 Agent 的编号，也是它 MCP 地址的末段。
 const MAIN: &str = "main";
-/// 连续这么多次同样的调用算空转。
-const REPEAT_LIMIT: u32 = 4;
 /// 查询进度的工具，反复调用不算空转。
 const POLL_TOOLS: &[&str] = &["render_status"];
 /// 停止后等主 Agent 停下的时限，过了就结束它的进程。
@@ -156,6 +155,11 @@ impl Chat {
             settings: Mutex::new(settings),
             drivers: Mutex::default(),
         })
+    }
+
+    /// 对话档案根目录，设置和各 Agent 档案都放在这里。
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.config.root
     }
 
     /// 对话 `cid` 的附件目录：每份附件一个子目录，以附件编号命名，里面是原文件名的文件。
@@ -576,15 +580,43 @@ impl Driver {
         self.turn.as_mut().filter(|t| t.id == id)
     }
 
+    /// 当前设置的空转时限；没设置时用运行参数里的值。
+    fn stall_timeout(&self) -> Duration {
+        self.chat
+            .settings()
+            .stall_timeout_secs()
+            .map_or(self.chat.config.stall, |secs| {
+                Duration::from_secs(u64::from(secs))
+            })
+    }
+
+    /// 当前设置的主 Agent 空闲回收时限；没设置时用运行参数里的值。
+    fn idle_timeout(&self) -> Duration {
+        self.chat
+            .settings()
+            .idle_timeout_secs()
+            .map_or(self.chat.config.idle, |secs| {
+                Duration::from_secs(u64::from(secs))
+            })
+    }
+
+    /// 连续相同工具调用的空转上限。
+    fn repeat_limit(&self) -> u32 {
+        self.chat
+            .settings()
+            .repeat_limit()
+            .unwrap_or(CHAT_LIMITS.repeat_limit_default)
+    }
+
     /// 最近要处理的期限：主 Agent 空闲回收、停止宽限、空转判定。
     fn deadline(&self) -> Option<Instant> {
-        let stall = self.chat.config.stall;
+        let stall = self.stall_timeout();
         let Some(turn) = &self.turn else {
             return self
                 .main
                 .as_ref()
                 .and(self.idle_since)
-                .map(|t| t + self.chat.config.idle);
+                .map(|t| t + self.idle_timeout());
         };
         let main = match turn.stopping {
             Some(at) => Some(at),
@@ -600,12 +632,10 @@ impl Driver {
 
     async fn tick(&mut self) {
         let now = Instant::now();
-        let stall = self.chat.config.stall;
+        let stall = self.stall_timeout();
+        let idle = self.idle_timeout();
         let Some(turn) = &mut self.turn else {
-            if self
-                .idle_since
-                .is_some_and(|t| t + self.chat.config.idle <= now)
-            {
+            if self.idle_since.is_some_and(|t| t + idle <= now) {
                 self.idle_since = None;
                 self.close_main().await;
             }
@@ -1067,9 +1097,24 @@ impl Driver {
         turn_id: &str,
         model: &ModelRef,
     ) -> Result<(Arc<AgentProcess>, u64), AgentError> {
-        let (provider, spec) = self.chat.resolve(model)?;
+        let (provider, spec, instructions, proxy_url) = {
+            let settings = self.chat.settings();
+            let (provider, spec) = settings.resolve(model)?;
+            (
+                provider.clone(),
+                spec.clone(),
+                settings.custom_instructions().map(str::to_owned),
+                settings.proxy_url().map(str::to_owned),
+            )
+        };
         let tools = mcp::tool_names(&SeatRole::Main);
-        let fingerprint = fingerprint(&provider, &spec, &tools);
+        let fingerprint = fingerprint(
+            &provider,
+            &spec,
+            &tools,
+            instructions.as_deref(),
+            proxy_url.as_deref(),
+        );
         if let Some(main) = self.main.as_ref().filter(|m| m.fingerprint == fingerprint) {
             self.state.reuse_seat_vision(&self.cid, MAIN, turn_id);
             return Ok((Arc::clone(&main.process), main.generation));
@@ -1086,10 +1131,11 @@ impl Driver {
             home: self.home(MAIN),
             provider,
             model: spec,
-            guide: MAIN_GUIDE.to_owned(),
+            guide: guide_with(MAIN_GUIDE, instructions.as_deref()),
             mcp_url: self.mcp_url(MAIN),
             token,
             tools,
+            proxy_url,
         };
         self.generation += 1;
         let generation = self.generation;
@@ -1203,6 +1249,7 @@ impl Driver {
             }
             other => other,
         };
+        let repeat_limit = self.repeat_limit();
         let Some(turn) = &mut self.turn else { return };
         if turn.stopping.is_some() {
             return;
@@ -1223,7 +1270,7 @@ impl Driver {
                     return;
                 }
                 let count = turn.repeat.note(format!("{tool} {input}"));
-                if count >= REPEAT_LIMIT
+                if count >= repeat_limit
                     && turn.prompting.is_some()
                     && !turn.cancelling
                     && !turn.stalled
@@ -1301,10 +1348,21 @@ impl Driver {
                 "同时最多运行 {limit} 个子 Agent，等前面的交差后再派"
             )));
         }
-        let (provider, spec) = self.chat.resolve(&turn.model)?;
-        let actor = Actor::Agent {
-            model: turn.model.clone(),
+        let turn_model = turn.model.clone();
+        let (provider, spec, instructions, proxy_url) = {
+            let settings = self.chat.settings();
+            let model = settings
+                .sub_agent_model()
+                .unwrap_or_else(|| turn_model.clone());
+            let (provider, spec) = settings.resolve(&model)?;
+            (
+                provider.clone(),
+                spec.clone(),
+                settings.custom_instructions().map(str::to_owned),
+                settings.proxy_url().map(str::to_owned),
+            )
         };
+        let actor = Actor::Agent { model: turn_model };
         let (cid, tid) = (self.cid.clone(), turn.id.clone());
         let (info, context) = with_store(&self.state, move |s| {
             new_sub(s, &cid, &tid, task_id, scope, brief)
@@ -1314,7 +1372,13 @@ impl Driver {
         let tools = mcp::tool_names(&role);
         let vision = spec.vision.then(|| mcp::VisionGrant {
             turn_id: turn_id.to_owned(),
-            settings: fingerprint(&provider, &spec, &tools),
+            settings: fingerprint(
+                &provider,
+                &spec,
+                &tools,
+                instructions.as_deref(),
+                proxy_url.as_deref(),
+            ),
         });
         let token = self
             .state
@@ -1339,10 +1403,11 @@ impl Driver {
             home: self.home(&info.id),
             provider,
             model: spec,
-            guide: SUB_GUIDE.to_owned(),
+            guide: guide_with(SUB_GUIDE, instructions.as_deref()),
             mcp_url: self.mcp_url(&info.id),
             token,
             tools,
+            proxy_url,
         };
         self.generation += 1;
         let generation = self.generation;
@@ -1376,6 +1441,7 @@ impl Driver {
     }
 
     async fn sub_update(&mut self, agent_id: &str, update: AgentUpdate) {
+        let repeat_limit = self.repeat_limit();
         let Some(turn) = &mut self.turn else { return };
         let turn_id = turn.id.clone();
         let Some(sub) = turn.subs.get_mut(agent_id) else {
@@ -1397,7 +1463,7 @@ impl Driver {
                     return;
                 }
                 let count = sub.repeat.note(format!("{tool} {input}"));
-                if count >= REPEAT_LIMIT {
+                if count >= repeat_limit {
                     let message =
                         format!("连续 {count} 次「{}」，没有进展，已停下", mcp::title(&tool));
                     self.fail_sub(agent_id, message).await;
@@ -1699,20 +1765,38 @@ fn text(content: String) -> Value {
 }
 
 /// 模型服务、模型和工具清单的摘要。密钥只进摘要，不外露。
-pub(crate) fn fingerprint(provider: &StoredProvider, spec: &ModelSpec, tools: &[String]) -> u64 {
+pub(crate) fn fingerprint(
+    provider: &StoredProvider,
+    spec: &ModelSpec,
+    tools: &[String],
+    custom_instructions: Option<&str>,
+    proxy_url: Option<&str>,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (
-        &provider.id,
-        &provider.base_url,
-        &provider.api_key,
-        &spec.id,
-        spec.context_window,
-        spec.max_output_tokens,
-        spec.vision,
-        tools,
-    )
-        .hash(&mut hasher);
+    provider.id.hash(&mut hasher);
+    provider.base_url.hash(&mut hasher);
+    provider.api_key.hash(&mut hasher);
+    provider.api_format.hash(&mut hasher);
+    provider.headers.hash(&mut hasher);
+    spec.id.hash(&mut hasher);
+    spec.context_window.hash(&mut hasher);
+    spec.max_output_tokens.hash(&mut hasher);
+    spec.vision.hash(&mut hasher);
+    spec.temperature.map(f64::to_bits).hash(&mut hasher);
+    spec.top_p.map(f64::to_bits).hash(&mut hasher);
+    spec.reasoning_effort.hash(&mut hasher);
+    tools.hash(&mut hasher);
+    custom_instructions.hash(&mut hasher);
+    proxy_url.hash(&mut hasher);
     hasher.finish()
+}
+
+/// 把工程师的附加要求接在工作说明末尾。
+fn guide_with(base: &str, instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(extra) => format!("{base}\n\n## 工程师附加要求\n\n{extra}"),
+        None => base.to_owned(),
+    }
 }
 
 /// 末尾 `chars` 个字，截掉的部分用省略号代替。

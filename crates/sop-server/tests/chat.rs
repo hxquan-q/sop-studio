@@ -27,8 +27,8 @@ use sop_agent::fake::FakeLauncher;
 use sop_ingest::ProductDraft;
 use sop_model::{
     ActivityStage, Actor, ChatEvent, ChatMode, CompanyLibrary, DRAFT_LABEL, EventBody, FlowStep,
-    JobState, ModelRef, Page, Project, Revision, SubAgentState, ToolOutcome, Turn, TurnOutcome,
-    UserMessage,
+    JobState, ModelRef, Page, Project, Revision, SubAgentInfo, SubAgentScope, SubAgentState,
+    ToolOutcome, Turn, TurnOutcome, UserMessage,
 };
 use sop_server::{ApiError, AppState, ChatConfig, SeatRole, TOKEN_HEADER};
 use sop_store::{NewTask, Store, StoreError, sha256_hex};
@@ -2096,6 +2096,18 @@ async fn without_the_runtime_only_chat_says_unavailable() -> TestResult {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _) = call(&app, Method::GET, "/api/projects", None).await?;
     assert_eq!(status, StatusCode::OK, "其余功能照常");
+    let (status, caps) = call(&app, Method::GET, "/api/chat/capabilities", None).await?;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    assert!(
+        caps["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    let (status, storage) = call(&app, Method::GET, "/api/system/storage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{storage}");
+    let (status, report) = call(&app, Method::GET, "/api/system/diagnostics", None).await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["chatEnabled"], false);
     Ok(())
 }
 
@@ -2334,5 +2346,689 @@ async fn drafting_sub_agent_cannot_open_a_folder() -> TestResult {
     );
     let sub = |a: &Actor| matches!(a, Actor::SubAgent { .. });
     assert_eq!(replies(&events, sub), "开不了");
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversations_overview_reports_activity() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    h.task("补齐用量")?;
+    let (status, list) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = list
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况里没有对话")?;
+    assert_eq!(row["conversation"]["title"], "新对话");
+    assert_eq!(row["running"], false);
+    assert_eq!(row["pendingQuestions"], 0);
+    assert_eq!(row["runningSubAgents"], 0);
+    assert_eq!(row["tasksTotal"], 1);
+    assert_eq!(row["tasksDone"], 0);
+    assert_eq!(row["tasksActive"], 1);
+    assert_eq!(row["activeTasks"].as_array().map(Vec::len), Some(1));
+
+    let turn = h.send("!say 好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let (_, list) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况里没有对话")?;
+    assert_eq!(row["lastOutcome"]["kind"], "completed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_settings_apply_to_new_conversations_and_guides() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let patch = json!({
+        "defaultMode": "plan",
+        "subAgentModel": {"providerId": "local", "model": "m2"},
+        "customInstructions": "  先核对用量  ",
+        "stallTimeoutSecs": 120,
+        "proxyUrl": "http://127.0.0.1:7890"
+    });
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["defaultMode"], "plan");
+    assert_eq!(
+        updated["subAgentModel"],
+        json!({"providerId": "local", "model": "m2"})
+    );
+    assert_eq!(updated["customInstructions"], "先核对用量");
+    assert_eq!(updated["stallTimeoutSecs"], 120);
+    assert_eq!(updated["proxyUrl"], "http://127.0.0.1:7890");
+
+    let (_, created) = h
+        .http(Method::POST, "/api/conversations", Some(json!({})))
+        .await?;
+    assert_eq!(created["mode"], "plan", "新对话继承默认模式");
+
+    let turn = h.send("!say 好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let guide = fs::read_to_string(
+        h.dir
+            .path()
+            .join("chat/conversations")
+            .join(&h.cid)
+            .join("agents/main/config/REBON.md"),
+    )?;
+    assert!(guide.contains("工程师附加要求"), "{guide}");
+    assert!(guide.contains("先核对用量"), "{guide}");
+
+    let (status, updated) = h
+        .http(
+            Method::PATCH,
+            "/api/chat/settings",
+            Some(json!({"clearSubAgentModel": true})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["subAgentModel"].is_null(), "{updated}");
+    let (status, _) = h
+        .http(
+            Method::PATCH,
+            "/api/chat/settings",
+            Some(json!({"proxyUrl": "ftp://proxy"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_models_are_fetched_from_the_service() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let service = model_service().await?;
+    let draft = provider_draft(&format!("{service}/v1"));
+    let (status, _) = h
+        .http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = h
+        .http(Method::GET, "/api/chat/providers/local/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["models"], json!(["a", "b"]));
+
+    let draft = provider_draft(&format!("{service}/bad"));
+    h.http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    let (status, failed) = h
+        .http(Method::GET, "/api/chat/providers/local/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+    let message = failed["error"].as_str().ok_or("没有失败原因")?;
+    assert!(
+        message.contains("***") && !message.contains(KEY),
+        "{message}"
+    );
+
+    let (status, _) = h
+        .http(Method::GET, "/api/chat/providers/missing/models", None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_loop_settings_apply_and_validate() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let patch = json!({"idleTimeoutSecs": 900, "repeatLimit": 6});
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["idleTimeoutSecs"], 900);
+    assert_eq!(updated["repeatLimit"], 6);
+    let limits = &updated["limits"];
+    assert_eq!(
+        (
+            &limits["idleTimeoutMin"],
+            &limits["idleTimeoutMax"],
+            &limits["idleTimeoutDefault"]
+        ),
+        (&json!(60), &json!(3600), &json!(600))
+    );
+    assert_eq!(
+        (
+            &limits["repeatLimitMin"],
+            &limits["repeatLimitMax"],
+            &limits["repeatLimitDefault"]
+        ),
+        (&json!(2), &json!(20), &json!(4))
+    );
+    for bad in [json!({"idleTimeoutSecs": 30}), json!({"repeatLimit": 30})] {
+        let (status, _) = h
+            .http(Method::PATCH, "/api/chat/settings", Some(bad.clone()))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let draft = json!({"id": "local", "name": "本机", "baseUrl": "http://127.0.0.1:1", "models": [
+        {"id": "m", "contextWindow": 128000, "maxOutputTokens": 8192, "vision": false, "topP": 0.9},
+        {"id": "m2", "contextWindow": 64000, "maxOutputTokens": 4096, "vision": false}]});
+    let (status, saved) = h
+        .http(Method::POST, "/api/chat/providers", Some(draft))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"][0]["models"][0]["topP"].as_f64(),
+        Some(0.9)
+    );
+    let bad = json!({"id": "local", "name": "本机", "baseUrl": "http://127.0.0.1:1", "models": [
+        {"id": "m", "contextWindow": 128000, "maxOutputTokens": 8192, "vision": false, "topP": 1.5}]});
+    let (status, _) = h
+        .http(Method::POST, "/api/chat/providers", Some(bad))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let turn = h.send("你好").await?;
+    assert_eq!(h.outcome(&turn).await?, TurnOutcome::Completed);
+    let config = fs::read_to_string(
+        h.dir
+            .path()
+            .join("chat/conversations")
+            .join(&h.cid)
+            .join("agents/main/config/config.json"),
+    )?;
+    assert!(config.contains("\"topP\": 0.9"), "{config}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn capabilities_list_tools_and_skills() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = Store::open(dir.path().join("data"))?;
+    let app = AppState::new(store, None, None)?.router();
+    let (status, body) = call(&app, Method::GET, "/api/chat/capabilities", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tools = body["tools"].as_array().ok_or("没有工具清单")?;
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("工具没有名字")?;
+        assert!(!name.is_empty());
+        let access = tool["access"].as_str().ok_or("工具没有权限范围")?;
+        assert!(["main", "drafter", "all"].contains(&access), "{access}");
+        let description = tool["description"].as_str().ok_or("工具没有说明")?;
+        assert!(
+            !description.is_empty() && !description.contains('\n'),
+            "{description}"
+        );
+    }
+    let skills = body["skills"].as_array().ok_or("没有技能清单")?;
+    assert_eq!(skills.len(), 4);
+    let names: Vec<&str> = skills
+        .iter()
+        .filter_map(|skill| skill["name"].as_str())
+        .collect();
+    for name in [
+        "bom-allocation",
+        "sop-writing",
+        "cad-illustration",
+        "review-rework",
+    ] {
+        assert!(names.contains(&name), "缺少技能 {name}：{names:?}");
+    }
+    for skill in skills {
+        let title = skill["title"].as_str().ok_or("技能没有标题")?;
+        assert!(!title.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_overview_reports_and_cleans_only_cache() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let data = h.dir.path().join("data");
+    let cache = data.join("cache/solidcraft/render");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("part.png"), b"0123456789")?;
+    let project_file = data.join("projects/demo/notes.txt");
+    fs::create_dir_all(project_file.parent().ok_or("项目文件没有父目录")?)?;
+    fs::write(&project_file, b"keep")?;
+    let db = data.join("studio.sqlite");
+    assert!(db.is_file());
+
+    let (status, overview) = h.http(Method::GET, "/api/system/storage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["storeDir"], data.to_string_lossy().as_ref());
+    let segments = overview["segments"].as_array().ok_or("没有存储分区")?;
+    let cache_segment = segments
+        .iter()
+        .find(|segment| segment["id"] == "solidcraft_cache")
+        .ok_or("没有出图缓存分区")?;
+    assert_eq!(cache_segment["cleanable"], true);
+    assert_eq!(cache_segment["bytes"], 10);
+    let project_segment = segments
+        .iter()
+        .find(|segment| segment["id"] == "projects")
+        .ok_or("没有项目分区")?;
+    assert_eq!(project_segment["cleanable"], false);
+    assert!(
+        overview["cleanableBytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= 10)
+    );
+    assert!(
+        overview["totalBytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes >= 10)
+    );
+
+    let (status, bad) = h
+        .http(
+            Method::POST,
+            "/api/system/storage/clean",
+            Some(json!({"targets": ["projects"]})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, report) = h
+        .http(
+            Method::POST,
+            "/api/system/storage/clean",
+            Some(json!({"targets": ["solidcraft_cache"]})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["freedBytes"], 10);
+    assert_eq!(report["removedFiles"], 1);
+    assert!(!cache.join("part.png").exists());
+    assert!(!data.join("cache/solidcraft").exists());
+    assert!(project_file.is_file());
+    assert_eq!(fs::read(&project_file)?, b"keep".to_vec());
+    assert!(db.is_file());
+    let after = report["overview"]["segments"]
+        .as_array()
+        .and_then(|segments| {
+            segments
+                .iter()
+                .find(|segment| segment["id"] == "solidcraft_cache")
+        })
+        .ok_or("没有刷新后的出图缓存分区")?;
+    assert_eq!(after["bytes"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_omit_secrets_and_report_counts() -> TestResult {
+    let h = harness(LONG, LONG).await?;
+    let secret = "proxy-pass-9f3a";
+    let proxy = format!("http://proxyuser:{secret}@127.0.0.1:7890");
+    let patch = json!({
+        "proxyUrl": proxy,
+        "subAgents": 2,
+        "stallTimeoutSecs": 120,
+        "idleTimeoutSecs": 900,
+        "repeatLimit": 6
+    });
+    let (status, updated) = h
+        .http(Method::PATCH, "/api/chat/settings", Some(patch))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let (status, report) = h.http(Method::GET, "/api/system/diagnostics", None).await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let text = report.to_string();
+    assert!(!text.contains(KEY), "诊断带出了模型密钥：{text}");
+    assert!(!text.contains(secret), "诊断带出了代理凭据：{text}");
+    assert!(!text.contains("proxyuser"), "诊断带出了代理用户名：{text}");
+    assert!(!text.contains("http://"), "诊断带出了代理地址：{text}");
+    assert_eq!(report["chatEnabled"], true);
+    assert_eq!(report["solidcraftEnabled"], false);
+    assert_eq!(report["providerCount"], 1);
+    assert_eq!(report["enabledProviderCount"], 1);
+    assert_eq!(report["modelCount"], 2);
+    assert_eq!(report["projectCount"], 1);
+    assert_eq!(report["conversationCount"], 1);
+    assert_eq!(report["proxyConfigured"], true);
+    assert_eq!(report["subAgents"], 2);
+    assert_eq!(report["stallTimeoutSecs"], 120);
+    assert_eq!(report["idleTimeoutSecs"], 900);
+    assert_eq!(report["repeatLimit"], 6);
+    assert!(
+        report["generatedAt"]
+            .as_str()
+            .is_some_and(|at| at.contains('T'))
+    );
+    assert!(!report["appVersion"].as_str().unwrap_or("").is_empty());
+    assert!(!report["os"].as_str().unwrap_or("").is_empty());
+    assert!(!report["arch"].as_str().unwrap_or("").is_empty());
+    assert!(
+        report["storage"]["segments"]
+            .as_array()
+            .is_some_and(|segments| !segments.is_empty())
+    );
+    Ok(())
+}
+
+/// 查询参数按 UTF-8 字节做百分号编码。
+fn query_escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn archiving_a_conversation_updates_lists_and_refuses_running() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let uri = format!("/api/conversations/{}", h.cid);
+    let (status, archived) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["archived"], true);
+    assert!(h.side.conversation(&h.cid)?.archived);
+
+    let (_, list) = h.http(Method::GET, "/api/conversations", None).await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == h.cid.as_str()))
+        .ok_or("对话列表缺少归档对话")?;
+    assert_eq!(row["archived"], true);
+    let (_, overview) = h
+        .http(Method::GET, "/api/conversations/overview", None)
+        .await?;
+    let row = overview
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["conversation"]["id"] == h.cid.as_str())
+        })
+        .ok_or("概况缺少归档对话")?;
+    assert_eq!(row["conversation"]["archived"], true);
+
+    let turn = h
+        .side
+        .start_turn(&h.cid, message("运行中"), ChatMode::Dispatch, model("m"))?;
+    let (status, refused) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    h.side.finish_turn(&turn.id, TurnOutcome::Completed)?;
+
+    let (status, restored) = h
+        .http(Method::PATCH, &uri, Some(json!({"archived": false})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert!(!h.side.conversation(&h.cid)?.archived);
+    assert_ne!(restored["archived"], json!(true));
+    let (_, list) = h.http(Method::GET, "/api/conversations", None).await?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == h.cid.as_str()))
+        .ok_or("对话列表缺少对话")?;
+    assert_ne!(row["archived"], json!(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_search_matches_titles_and_messages_with_snippets() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let title_uri = format!("/api/conversations/{}", h.cid);
+    let (status, renamed) = h
+        .http(
+            Method::PATCH,
+            &title_uri,
+            Some(json!({"title": "用量核对清单"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let other = h
+        .side
+        .create_conversation("装配检查", Some(ID), ChatMode::Dispatch, model("m"))?
+        .id;
+    let turn = h.side.start_turn(
+        &other,
+        message("请检查支架的装配间隙 Check Tolerance Value"),
+        ChatMode::Dispatch,
+        model("m"),
+    )?;
+    let reply = format!(
+        "{}特殊确认词{}",
+        "前面的说明".repeat(20),
+        "后面的补充".repeat(20)
+    );
+    let reply_event = h.side.append_event(
+        &other,
+        Some(&turn.id),
+        &Actor::Agent { model: model("m") },
+        EventBody::Reply { text: reply },
+    )?;
+    h.side.finish_turn(&turn.id, TurnOutcome::Completed)?;
+    let third = h
+        .side
+        .create_conversation("临时记录", None, ChatMode::Ask, model("m"))?
+        .id;
+    let third_turn =
+        h.side
+            .start_turn(&third, message("核对检查资料"), ChatMode::Ask, model("m"))?;
+    h.side.finish_turn(&third_turn.id, TurnOutcome::Completed)?;
+
+    let search =
+        |q: &str, extra: &str| format!("/api/conversations/search?q={}{extra}", query_escape(q));
+
+    // 标题命中优先，不再看消息。
+    let (status, hits) = h.http(Method::GET, &search("核对清单", ""), None).await?;
+    assert_eq!(status, StatusCode::OK, "{hits}");
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == h.cid.as_str())
+        .ok_or("没有标题命中")?;
+    assert_eq!(row["matchedIn"], "title");
+    assert_eq!(row["snippet"], "用量核对清单");
+    assert_eq!(row["archived"], false);
+    assert!(row["eventSeq"].is_null(), "{row}");
+    assert!(row["updatedAt"].as_str().is_some_and(|at| at.contains('T')));
+
+    // 用户消息命中，摘要在 UTF-8 字界以内。
+    let (_, hits) = h.http(Method::GET, &search("支架", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有用户消息命中")?;
+    assert_eq!(row["matchedIn"], "user");
+    assert_eq!(row["eventSeq"], 1);
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("支架"), "{snippet}");
+    assert!(snippet.chars().count() <= 120, "{snippet}");
+
+    // ASCII 不区分大小写。
+    let (_, hits) = h.http(Method::GET, &search("tolerance", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有大小写无关命中")?;
+    assert_eq!(row["matchedIn"], "user");
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("Tolerance"), "{snippet}");
+
+    // 助手回复命中，长文本两端加省略号。
+    let (_, hits) = h.http(Method::GET, &search("特殊确认词", ""), None).await?;
+    let rows = hits.as_array().ok_or("搜索答复不是数组")?;
+    let row = rows
+        .iter()
+        .find(|row| row["conversationId"] == other.as_str())
+        .ok_or("没有回复命中")?;
+    assert_eq!(row["matchedIn"], "assistant");
+    assert_eq!(row["eventSeq"], reply_event.seq);
+    let snippet = row["snippet"].as_str().ok_or("没有摘要")?;
+    assert!(snippet.contains("特殊确认词"), "{snippet}");
+    assert!(snippet.chars().count() <= 120, "{snippet}");
+    assert!(
+        snippet.starts_with('…') && snippet.ends_with('…'),
+        "{snippet}"
+    );
+
+    // limit 夹在 1 到 50；空查询返回空数组。
+    let (_, one) = h
+        .http(Method::GET, &search("检查", "&limit=1"), None)
+        .await?;
+    assert_eq!(one.as_array().map(Vec::len), Some(1));
+    let (_, zero) = h
+        .http(Method::GET, &search("检查", "&limit=0"), None)
+        .await?;
+    assert_eq!(zero.as_array().map(Vec::len), Some(1));
+    let (_, many) = h
+        .http(Method::GET, &search("检查", "&limit=500"), None)
+        .await?;
+    assert!(
+        many.as_array().is_some_and(|rows| rows.len() >= 2),
+        "{many}"
+    );
+    let (_, empty) = h.http(Method::GET, &search("   ", ""), None).await?;
+    assert_eq!(empty, json!([]));
+    let (status, empty) = h
+        .http(Method::GET, "/api/conversations/search", None)
+        .await?;
+    assert_eq!((status, empty), (StatusCode::OK, json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_summary_aggregates_turns_tools_and_models() -> TestResult {
+    let mut h = harness(LONG, LONG).await?;
+    let (status, usage) = h.http(Method::GET, "/api/system/usage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["conversations"], 1);
+    assert_eq!(usage["archivedConversations"], 0);
+    assert_eq!(usage["turns"], 0);
+    assert_eq!(usage["toolCalls"], 0);
+    assert_eq!(usage["subAgents"], 0);
+    assert_eq!(usage["pageWrites"], 0);
+    assert_eq!(usage["byModel"], json!([]));
+
+    let first = h
+        .side
+        .start_turn(&h.cid, message("第一轮"), ChatMode::Dispatch, model("m"))?;
+    for call_id in ["call-a", "call-b"] {
+        h.side.append_event(
+            &h.cid,
+            Some(&first.id),
+            &Actor::Agent { model: model("m") },
+            EventBody::ToolCall {
+                call_id: call_id.into(),
+                tool: "tasks".into(),
+                title: "查看任务".into(),
+                input: "{}".into(),
+            },
+        )?;
+    }
+    let mut sub = SubAgentInfo {
+        id: "sa1".into(),
+        turn_id: first.id.clone(),
+        task_id: "t1".into(),
+        scope: SubAgentScope::Draft {
+            operation_ids: vec!["OP2".into()],
+        },
+        brief: "起草".into(),
+        state: SubAgentState::Running,
+    };
+    let sub_actor = Actor::SubAgent {
+        agent_id: "sa1".into(),
+    };
+    h.side.append_event(
+        &h.cid,
+        Some(&first.id),
+        &sub_actor,
+        EventBody::SubAgent { agent: sub.clone() },
+    )?;
+    sub.state = SubAgentState::Completed {
+        summary: "完成".into(),
+        pages: Vec::new(),
+        cells: 0,
+    };
+    h.side.append_event(
+        &h.cid,
+        Some(&first.id),
+        &sub_actor,
+        EventBody::SubAgent { agent: sub },
+    )?;
+    h.side.finish_turn(&first.id, TurnOutcome::Completed)?;
+
+    let second = h
+        .side
+        .start_turn(&h.cid, message("第二轮"), ChatMode::Dispatch, model("m2"))?;
+    h.side.finish_turn(
+        &second.id,
+        TurnOutcome::Failed {
+            message: "出错".into(),
+        },
+    )?;
+    let third = h
+        .side
+        .start_turn(&h.cid, message("第三轮"), ChatMode::Dispatch, model("m2"))?;
+    h.side.finish_turn(&third.id, TurnOutcome::Stopped)?;
+
+    let archived = h
+        .side
+        .create_conversation("旧对话", None, ChatMode::Ask, model("m2"))?
+        .id;
+    let archived_sub = SubAgentInfo {
+        id: "sa1".into(),
+        turn_id: String::new(),
+        task_id: "t1".into(),
+        scope: SubAgentScope::Review {
+            operation_ids: Vec::new(),
+        },
+        brief: "复核".into(),
+        state: SubAgentState::Running,
+    };
+    h.side.append_event(
+        &archived,
+        None,
+        &sub_actor,
+        EventBody::SubAgent {
+            agent: archived_sub,
+        },
+    )?;
+    let patch_uri = format!("/api/conversations/{archived}");
+    let (status, patched) = h
+        .http(Method::PATCH, &patch_uri, Some(json!({"archived": true})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+
+    let (status, usage) = h.http(Method::GET, "/api/system/usage", None).await?;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["conversations"], 2);
+    assert_eq!(usage["archivedConversations"], 1);
+    assert_eq!(usage["turns"], 3);
+    assert_eq!(usage["completedTurns"], 1);
+    assert_eq!(usage["failedTurns"], 1);
+    assert_eq!(usage["stoppedTurns"], 1);
+    assert_eq!(usage["toolCalls"], 2);
+    assert_eq!(usage["subAgents"], 2);
+    assert_eq!(usage["pageWrites"], 0);
+    assert_eq!(
+        usage["byModel"],
+        json!([
+            {"providerId": "local", "model": "m2", "turns": 2, "completedTurns": 0, "failedTurns": 1},
+            {"providerId": "local", "model": "m", "turns": 1, "completedTurns": 1, "failedTurns": 0}
+        ])
+    );
     Ok(())
 }

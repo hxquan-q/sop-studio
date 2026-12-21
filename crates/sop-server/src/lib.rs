@@ -17,9 +17,9 @@ mod runtime;
 mod viewer;
 
 pub use api::{
-    AnswerRequest, ByRequest, ChatSettingsPatch, ConfirmRequest, ConversationPatch,
-    ConversationView, DecisionRequest, ErrorBody, ImportRequest, NewConversation, SendRequest,
-    SignRequest,
+    AnswerRequest, ByRequest, ChatSettingsPatch, ConfirmRequest, ConversationOverview,
+    ConversationPatch, ConversationView, DecisionRequest, DiscoveredModels, ErrorBody,
+    ImportRequest, NewConversation, SendRequest, SignRequest,
 };
 pub use assets::{Asset, DirAssets, WebAssets};
 pub use error::ApiError;

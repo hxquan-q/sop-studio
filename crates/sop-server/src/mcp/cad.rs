@@ -173,6 +173,7 @@ enum Request {
     Pick(Pick),
     Geometry(cad_query::Query),
     Inspect(cad_inspect::Query),
+    Cluster(cad_group::GroupArgs),
     Preview(Box<cad_preview::Prepared>),
     Gallery(Vec<cad_preview::Subject>),
 }
@@ -253,6 +254,7 @@ impl Request {
             | "cad_completeness"
             | "cad_assembly_groups"
             | "cad_assembly_graph" => cad_inspect::parse(name, args).map(Self::Inspect),
+            "cad_group" => cad_group::parse(args).map(Self::Cluster),
             _ => Err(RenderError::Invalid("未知的几何查询".into())),
         }
     }
@@ -262,10 +264,11 @@ impl Request {
         renderer: &mut Renderer,
         record: Option<&IngestRecord>,
         step: &FsPath,
-        pid: &str,
-        sha: &str,
+        proposals: &[sop_model::MaterialProposal],
+        source: (&str, &str),
         evidence: (Option<&Value>, Option<&tool_envelope::Envelope>),
     ) -> Result<Inspection, RenderError> {
+        let (pid, sha) = source;
         let (review, envelope) = evidence;
         let result = match self {
             Self::Access(q) => {
@@ -393,6 +396,7 @@ impl Request {
                     result
                 }
             }
+            Self::Cluster(args) => cad_group::run(renderer, args, record, proposals)?,
             Self::Preview(prepared) => {
                 let (meta, png) = cad_preview::run(renderer, &prepared)?;
                 return Ok(Inspection {
@@ -880,6 +884,7 @@ fn explore(
     let result = if warming {
         None
     } else {
+        let mut proposals = Vec::new();
         let record = match &request {
             Request::Tree(args) if args.unmatched_only() => {
                 let store = app
@@ -889,6 +894,15 @@ fn explore(
                 Some(require_ingest(&store, pid)?)
             }
             Request::Inspect(query) if query.fasteners() => fastener_record(&app, pid, &sha)?,
+            Request::Cluster(_) => {
+                let store = app
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::internal("项目存储不可用"))?;
+                let rec = ingest(&store, pid)?;
+                proposals = store.material_proposals(pid).map_err(ApiError::from)?;
+                rec
+            }
             _ => None,
         };
         if let Some((path, offset)) = &target {
@@ -913,8 +927,8 @@ fn explore(
                     renderer,
                     record.as_ref(),
                     open.step.as_path(),
-                    pid,
-                    &sha,
+                    &proposals,
+                    (pid, &sha),
                     (
                         open.completeness.as_ref().map(|p| &p.meta),
                         envelope.as_ref(),

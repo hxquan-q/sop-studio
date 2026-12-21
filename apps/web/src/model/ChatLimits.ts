@@ -15,4 +15,40 @@ subAgentsMax: number,
 /**
  * 子 Agent 同时运行上限的默认值。
  */
-subAgentsDefault: number, };
+subAgentsDefault: number, 
+/**
+ * 空转判定时限的最小秒数。
+ */
+stallTimeoutMin?: number, 
+/**
+ * 空转判定时限的最大秒数。
+ */
+stallTimeoutMax?: number, 
+/**
+ * 空转判定时限的默认秒数。
+ */
+stallTimeoutDefault?: number, 
+/**
+ * 主 Agent 空闲回收时限的最小秒数。
+ */
+idleTimeoutMin?: number, 
+/**
+ * 主 Agent 空闲回收时限的最大秒数。
+ */
+idleTimeoutMax?: number, 
+/**
+ * 主 Agent 空闲回收时限的默认秒数。
+ */
+idleTimeoutDefault?: number, 
+/**
+ * 连续重复调用上限的最小值。
+ */
+repeatLimitMin?: number, 
+/**
+ * 连续重复调用上限的最大值。
+ */
+repeatLimitMax?: number, 
+/**
+ * 连续重复调用上限的默认值。
+ */
+repeatLimitDefault?: number, };

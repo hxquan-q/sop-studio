@@ -59,9 +59,24 @@ pub struct MatchCandidate {
     #[serde(default)]
     pub component: String,
     pub body_count: usize,
+    /// 实例及全部后代的几何体总数；旧归档缺此字段时为 0。
+    #[serde(default)]
+    pub subtree_body_count: usize,
     pub basis: MatchBasis,
     /// 同级证据并列；顺序由实例 ID 稳定排序，不推断工序归属。
     pub rank: u32,
+}
+
+impl MatchCandidate {
+    /// 兼容旧归档的有效实体数：子装配节点看后代实体数，旧数据回退到直属实体数。
+    pub fn effective_body_count(&self) -> usize {
+        self.subtree_body_count.max(self.body_count)
+    }
+
+    /// 自身没有直属实体但后代有实体的子装配容器节点。
+    pub fn is_assembly(&self) -> bool {
+        self.body_count == 0 && self.subtree_body_count > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -360,6 +375,7 @@ pub fn match_bom(
                 path: occurrence.path.clone(),
                 component: occurrence.component_name.clone(),
                 body_count: occurrence.bodies.len(),
+                subtree_body_count: occurrence.effective_body_count(),
                 basis,
                 rank,
             });

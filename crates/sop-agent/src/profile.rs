@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, json};
-use sop_model::ModelSpec;
+use serde_json::{Map, Value, json};
+use sop_model::{ApiFormat, ModelSpec, ReasoningEffort};
 
 use crate::AgentError;
 use crate::settings::{StoredProvider, write_private};
@@ -80,20 +80,50 @@ impl Profile {
         }
         let mut projects = Map::new();
         projects.insert(self.trust_key(), json!({ "hasTrustDialogAccepted": true }));
+        let mut provider_entry = Map::new();
+        provider_entry.insert("name".into(), json!(AGENT_PROVIDER));
+        provider_entry.insert(
+            "format".into(),
+            json!(match provider.api_format {
+                ApiFormat::Openai => "openai",
+                ApiFormat::Anthropic => "anthropic",
+            }),
+        );
+        provider_entry.insert("baseUrl".into(), json!(provider.base_url));
+        provider_entry.insert("apiKey".into(), json!(provider.api_key));
+        if !provider.headers.is_empty() {
+            let headers: Map<String, Value> = provider
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), json!(header.value)))
+                .collect();
+            provider_entry.insert("headers".into(), Value::Object(headers));
+        }
+        provider_entry.insert("model".into(), json!(model.id));
+        let mut model_entry = Map::new();
+        model_entry.insert("id".into(), json!(model.id));
+        model_entry.insert("contextWindow".into(), json!(model.context_window));
+        model_entry.insert("maxOutputTokens".into(), json!(model.max_output_tokens));
+        if let Some(temperature) = model.temperature {
+            model_entry.insert("temperature".into(), json!(temperature));
+        }
+        if let Some(top_p) = model.top_p {
+            model_entry.insert("topP".into(), json!(top_p));
+        }
+        if let Some(effort) = model.reasoning_effort {
+            model_entry.insert(
+                "reasoningEffort".into(),
+                json!(match effort {
+                    ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium => "medium",
+                    ReasoningEffort::High => "high",
+                }),
+            );
+        }
+        provider_entry.insert("models".into(), json!([model_entry]));
         let config = json!({
             "activeCustomProvider": AGENT_PROVIDER,
-            "customProviders": [{
-                "name": AGENT_PROVIDER,
-                "format": "openai",
-                "baseUrl": provider.base_url,
-                "apiKey": provider.api_key,
-                "model": model.id,
-                "models": [{
-                    "id": model.id,
-                    "contextWindow": model.context_window,
-                    "maxOutputTokens": model.max_output_tokens,
-                }],
-            }],
+            "customProviders": [provider_entry],
             "subAgentsEnabled": false,
             "claudeCodexFallbackEnabled": false,
             "configSchemaVersion": 1,
@@ -172,6 +202,12 @@ mod tests {
             name: "本地".into(),
             base_url: "http://127.0.0.1:1/v1".into(),
             api_key: "k".into(),
+            api_format: ApiFormat::Anthropic,
+            enabled: true,
+            headers: vec![sop_model::HttpHeader {
+                name: "x-custom".into(),
+                value: "v".into(),
+            }],
             models: Vec::new(),
             last_test: None,
         }
@@ -183,6 +219,10 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: 8192,
             vision: false,
+            reasoning: true,
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            reasoning_effort: Some(ReasoningEffort::High),
         }
     }
 
@@ -198,9 +238,20 @@ mod tests {
 
         let config = read(&profile.config.join("config.json"))?;
         assert_eq!(config["activeCustomProvider"], AGENT_PROVIDER);
+        assert_eq!(config["customProviders"][0]["format"], "anthropic");
+        assert_eq!(config["customProviders"][0]["headers"]["x-custom"], "v");
         assert_eq!(
             config["customProviders"][0]["models"][0]["contextWindow"],
             128_000
+        );
+        assert_eq!(
+            config["customProviders"][0]["models"][0]["temperature"],
+            0.3
+        );
+        assert_eq!(config["customProviders"][0]["models"][0]["topP"], 0.9);
+        assert_eq!(
+            config["customProviders"][0]["models"][0]["reasoningEffort"],
+            "high"
         );
         assert_eq!(config["subAgentsEnabled"], false);
         assert_eq!(config["updates"]["disabled"], true);
