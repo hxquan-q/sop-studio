@@ -1,5 +1,5 @@
 import { FileText, GitCompare, ImagePlus, PanelRightClose, PanelRightOpen, PencilLine, Star } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { WorkbenchPageHeader, WorkbenchState } from "@/components/workbench";
@@ -31,7 +31,7 @@ import { OperationStatus } from "./OperationStatus";
 import { PreviewProvider } from "./preview";
 import { ProposalSection, usePageProposals } from "./ProposalSection";
 import { RecipeEditor } from "./RecipeEditor";
-import { ModelViewer, WorkbenchModelDialog } from "./ModelViewer";
+import { LazyModelViewer, ModelViewerFallback, WorkbenchModelDialog } from "./WorkbenchModelDialog";
 import type { Vec3 } from "./modelFrame";
 import { focusGroups, pickedFocus, RenderForm, type FocusFill } from "./RenderForm";
 import { RenderStatus } from "./RenderStatus";
@@ -301,10 +301,12 @@ function PageWorkspace({
         className={cn("min-w-0 overflow-auto overscroll-contain bg-canvas p-2 pb-6 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring @min-[32rem]/opmain:p-4 @min-[56rem]/opmain:p-6",
           gridMode && "overflow-hidden p-0 pb-0 @min-[32rem]/opmain:p-0 @min-[56rem]/opmain:p-0", dock && "@max-[54rem]/opmain:hidden")}>
         {dock?.kind === "render" && authoring && render && (
-          <ModelViewer projectId={project.id}
-            focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
-            onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
-            onView={onView} />
+          <Suspense fallback={<ModelViewerFallback />}>
+            <LazyModelViewer projectId={project.id}
+              focusFor={(occurrence) => pickedFocus(focusGroups(page, authoring.ingest), occurrence)}
+              onFill={(option) => setFill((current) => ({ option, seq: (current?.seq ?? 0) + 1 }))}
+              onView={onView} />
+          </Suspense>
         )}
         {gridMode && liveWorksheet ? <LiveWorksheet projectId={project.id} page={page} assetUrl={assetUrl} cell={cell} visit={visit} /> :
           gridMode && map && area ? <Worksheet page={page} map={map} area={area} assetUrl={assetUrl} /> :

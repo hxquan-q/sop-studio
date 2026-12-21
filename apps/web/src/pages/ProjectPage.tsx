@@ -159,13 +159,13 @@ export function ProjectPage({ project, pages, assetUrl = fixtureUrl, comments = 
       {sources && <SourceWorkbench {...sources} project={project} />}
       <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2">
         <TabsList variant="line" aria-label="项目内容" className="max-w-full">
-          <TabsTrigger value="route">工艺路线 <span>{project.route.length}</span></TabsTrigger>
-          <TabsTrigger value="book">工作簿 <span className="tabular-nums">{project.book.length}</span></TabsTrigger>
-          <TabsTrigger value="views">视图 <span className="tabular-nums">{project.views.length}</span></TabsTrigger>
+          <TabsTrigger value="route">工艺路线 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.route.length}</span></TabsTrigger>
+          <TabsTrigger value="book">工作簿 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.book.length}</span></TabsTrigger>
+          <TabsTrigger value="views">视图 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] leading-4 text-muted-foreground tabular-nums">{project.views.length}</span></TabsTrigger>
         </TabsList>
         <TabsContent value="route" className="overflow-hidden rounded-lg border border-border bg-card">
           {activeRoute ? <>
-          <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 bg-muted/20 px-2 py-1.5">
             <div className="min-w-0"><StateOverview project={project} filter={selectedState} onFilter={setFilter} allRef={allFilter} /></div>
             <InputGroup className="mx-1 my-0.5 w-full @min-[40rem]/canvas:w-52">
               <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>

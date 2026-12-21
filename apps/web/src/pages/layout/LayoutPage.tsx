@@ -1,5 +1,5 @@
-import { FileSpreadsheet } from "lucide-react";
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { FileSpreadsheet, X } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -14,7 +14,7 @@ import type { LayoutCheck } from "../../model/LayoutCheck";
 import type { LayoutDraft } from "../../model/LayoutDraft";
 import type { SheetMap } from "../../model/SheetMap";
 import { isCandidate, newCheckbox, tableRanges, withField, withTable, type Pending, type Regions } from "./draft";
-import { tableOrder, type TableKey } from "./labels";
+import { fieldLabels, tableLabels, tableOrder, type TableKey } from "./labels";
 import { LayoutForm } from "./LayoutForm";
 import { cellRange, indexSheet, mergeAt, parseCell, parseRange, rangeName, tableColumns } from "./sheet";
 import { SheetView, type Mark, type PickMode, type ShapeTone } from "./SheetView";
@@ -219,6 +219,23 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
   if (selection) marks.push({ range: selection, tone: "selection" });
 
   const pickMode: PickMode = pending?.kind === "field" ? "cell" : pending?.kind === "checkbox" ? "shape" : "range";
+  const pendingLabel = pending?.kind === "field" ? `点格指认 · ${fieldLabels[pending.field]}`
+    : pending?.kind === "table" ? `框选区域 · ${tableLabels[pending.table]}${pending.addGroup ? "（新组）" : ""}`
+    : pending?.kind === "slot" ? "框选区域 · 放图区域"
+    : pending?.kind === "checkbox" ? "点选形状 · 勾选框"
+    : undefined;
+
+  useEffect(() => {
+    if (!pending) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      setPending(undefined);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pending]);
+
   // 只有检查之后没再改动，检查结果才算数。
   const fresh = check && check.version === work.version ? check.result : undefined;
   const canCommit = !readOnly && busy === undefined && !switching && fresh?.issues.length === 0 && by.trim() !== "";
@@ -236,6 +253,16 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
       </TabsList>
     </Tabs>
   );
+
+  const pickStatus = pendingLabel && !viewingTemplate ? (
+    <div role="status" className="inline-flex items-center gap-1.5 rounded-full border border-primary/35 bg-primary-soft px-2.5 py-0.5 text-xs font-medium text-primary">
+      <span>{pendingLabel}</span>
+      <button type="button" aria-label="取消指认" className="inline-flex size-4 items-center justify-center rounded-full hover:bg-primary/15"
+        onClick={() => setPending(undefined)}>
+        <X className="size-3" aria-hidden="true" />
+      </button>
+    </div>
+  ) : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
@@ -283,7 +310,7 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
             <Failed error={preview.error} retry={retryPreview} />
           ) : (
             <SheetView preview={shownTemplate ?? preview.data} mode={viewingTemplate ? "range" : pickMode}
-              marks={marks} shapeTones={shapeTones} selectable={selectable} reveal={reveal} toolbar={toolbar}
+              marks={marks} shapeTones={shapeTones} selectable={selectable} reveal={reveal} toolbar={toolbar} status={pickStatus}
               onCell={pickCell} onRange={pickRange} onShape={pickShape} />
           )}
         </div>
@@ -297,6 +324,7 @@ function Workbench({ initial, layouts }: { initial: LayoutDraft; layouts: readon
               <LayoutForm layout={work.layout} checkboxes={work.checkboxes} shapes={sheet?.shapes ?? []}
                 texts={index?.texts ?? new Map<string, string>()} regions={regions} pending={pending} selection={selection}
                 disabled={readOnly || switching} pick={pick}
+                onReveal={(range) => { setReveal({ range }); setShowTemplate(false); }}
                 editLayout={(change) => edit((state) => ({ layout: change(state.layout) }))}
                 editCheckboxes={(change) => edit((state) => ({ checkboxes: change(state.checkboxes) }))}
                 removeGroup={removeGroup} clearTable={clearTable} />
