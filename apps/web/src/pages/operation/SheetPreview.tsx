@@ -255,8 +255,15 @@ export function SheetPreview({ page, assetUrl, isIngested = false }: {
       <section {...sectionProps("figure")} className="grid min-w-0 gap-2 border-b border-border/80 p-3">
         {[...figures].sort(([a], [b]) => a - b).map(([number, { panels, callouts, changes }]) => (
           <div key={number} role={figures.size > 1 ? "group" : undefined} aria-label={figures.size > 1 ? `图纸页 ${number}` : undefined}
-            className="grid min-w-0 gap-2 [&+&]:border-t [&+&]:pt-2">
-            {figures.size > 1 && <h3 className="text-xs font-medium">图纸页 {number}</h3>}
+            className="grid min-w-0 gap-2 [&+&]:border-t [&+&]:border-border/70 [&+&]:pt-2.5">
+            {figures.size > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-foreground/90">图纸页 {number}</h3>
+                <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground tabular-nums">
+                  {panels.length} 图{callouts.length > 0 ? ` · ${callouts.length} 标注` : ""}
+                </span>
+              </div>
+            )}
             <FigureArea panels={panels} callouts={callouts} assetUrl={assetUrl} bounds={panels.length || callouts.length ? bounds : null} />
             {changes.map((change) => change.target.kind === "panel" && <div key={change.target.id} className="grid gap-2 border-t pt-2">
               <span className="text-xs font-medium wrap-anywhere">配图对比 · {change.target.id}</span>

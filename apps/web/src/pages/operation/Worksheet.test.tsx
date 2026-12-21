@@ -116,3 +116,28 @@ it("复制单格、Shift 选区与 Ctrl+C 选中文本，多格输出制表符�
   await act(async () => { fireEvent.keyDown(b2, { key: "c", ctrlKey: true }); });
   expect(writeText).toHaveBeenLastCalledWith("压装盖板");
 });
+
+it("多张物理工作表支持直接点击页码切换并标识主表与续页", async () => {
+  const { LiveWorksheet } = await import("./Worksheet");
+  const previewFor = (sheet: string, text: string) => ({
+    sheet, area: "A1:B1", orientation: "landscape", merges: [], shapes: [],
+    grid: { columnsEmu: [400000, 400000], rowsEmu: [250000], maxDigitWidthPx: 7 },
+    cells: [{ cell: "A1", text }],
+  });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    const body = url.includes("part=3") ? previewFor("装配续页-3", "第三张")
+      : url.includes("part=2") ? previewFor("装配续页-2", "第二张")
+      : previewFor("装配首页", "第一张");
+    return Response.json(body, { headers: { "x-sop-worksheet-parts": "3" } });
+  });
+  render(<LiveWorksheet projectId="p1" page={page} />);
+  expect(await screen.findByRole("article", { name: "作业指导书 · 装配首页" })).toHaveTextContent("第一张");
+  expect(screen.getByText("主表")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "第 3 张工作表" }));
+  expect(await screen.findByRole("article", { name: "作业指导书 · 装配续页-3" })).toHaveTextContent("第三张");
+  expect(screen.getByText("续页 2")).toBeVisible();
+  expect(screen.getByRole("button", { name: "第 3 张工作表" })).toHaveAttribute("aria-current", "page");
+});
+

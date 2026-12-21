@@ -48,3 +48,45 @@ it("保留工序链接并在清除无结果的筛选后恢复现有控件的焦�
   expect(within(panel).getByRole("link", { name: /打开工序 020/ })).toHaveAttribute("href", "#/operation/inspect");
   expect(within(panel).queryByText("没有匹配的工序")).not.toBeInTheDocument();
 });
+
+it("视图页签支持按工序筛选，工作簿表结合工序号区分同名工作表", () => {
+  const page1 = {
+    id: "p1", operationId: "assembly", sheetName: "通用页", layoutId: "l",
+    header: { product: "样件", operationCode: "010", operationName: "装配", hsf: false, esd: false, keyStation: false },
+    materials: [], steps: [], mutualCheck: [], selfCheck: [], notes: [], technicalRequirements: [],
+    parameters: [], tools: [], callouts: [], overrides: [], signoff: {}, history: [],
+    document: { number: "", templateNo: "", page: 1, pages: 2 },
+    panels: [{ id: "Panel_p1_0", viewId: "v-asm", image: "a.png", rect: { x: 0, y: 0, cx: 10, cy: 10 } }],
+  };
+  const page2 = {
+    ...page1, id: "p2", operationId: "inspect",
+    header: { ...page1.header, operationCode: "020", operationName: "检查" },
+    panels: [{ id: "Panel_p2_0", viewId: "v-chk", image: "b.png", rect: { x: 0, y: 0, cx: 10, cy: 10 } }],
+  };
+  const richProject: Project = {
+    ...project,
+    route: [operation, inspect],
+    book: [
+      { sheetName: "通用页", kind: "operation", operationId: "assembly", hidden: false },
+      { sheetName: "通用页", kind: "operation", operationId: "inspect", hidden: false },
+    ],
+    views: [
+      { id: "v-asm", purpose: "localAssembly", source: { kind: "fixedAsset", asset: "a.png" }, anchors: [] },
+      { id: "v-chk", purpose: "overview", source: { kind: "fixedAsset", asset: "b.png" }, anchors: [] },
+    ],
+  };
+  render(<ProjectPage project={richProject} pages={[page1, page2]} />);
+
+  fireEvent.keyDown(screen.getByRole("tab", { name: "工作簿 2" }), { key: "Enter" });
+  const bookPanel = screen.getByRole("tabpanel");
+  expect(within(bookPanel).getByText("010")).toBeVisible();
+  expect(within(bookPanel).getByText("020")).toBeVisible();
+
+  fireEvent.keyDown(screen.getByRole("tab", { name: "视图 2" }), { key: "Enter" });
+  const viewPanel = screen.getByRole("tabpanel");
+  const filterGroup = within(viewPanel).getByRole("group", { name: "按工序筛选视图" });
+  fireEvent.click(within(filterGroup).getByRole("button", { name: /020/ }));
+  expect(within(viewPanel).getByText("v-chk")).toBeVisible();
+  expect(within(viewPanel).queryByText("v-asm")).not.toBeInTheDocument();
+});
+
