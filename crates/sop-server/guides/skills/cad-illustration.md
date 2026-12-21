@@ -28,12 +28,51 @@
 
 ## 自主查清几何事实
 
+主 Agent 对 `cad_assembly_groups` 当前页调用 `cad_group_views({inspectionId,groupId})`，换页或查过 `cad_completeness` 后先重取。依次核对定位图、示例紧固件局部图、紧固点投影图。看 `markerNote`、`markerCount` 和 `pointCount`；红圈可重合、被挡或在画外，不表示紧固顺序。不能把示例位置外推到全组。
+
 按问题选择工具，查询和试拍不需要先写分料，也不要求工程师打开查看器。这些几何与试拍工具都读项目归档的 STEP：`render_targets` 的 `stepAvailable` 为 false 或只有实例清单时它们被拒，如实说明缺三维原件，不从名称或历史配图推断几何。首次打开大模型返回 `status: preparing` 时没有查询结果，先做其他独立工作或结束本段，主 Agent 收到就绪通知后再按需重试，不轮询。只组合相同 `stepSha256` 的证据，换源后重新定位。
 
 - **在哪里**：`cad_tree({query})` 查完整装配树，`parent` 限定直接子级；查整个装配改用 `subtree`（含自身），可加 `bodiesOnly:true` 只列直属有实体的路径。`depth` 从顶层 1 起算，`subtreeOccurrenceCount` 和 `subtreeBodyCount` 含自身和全部后代，不随筛选变化。按 `next` 续传 `offset`。从拾取结果用 `bom({occurrence})` 反查当前路径的物料依据。从树或 BOM 抄完整 `occurrence` 给 `cad_properties`，比较 `bounds` 和 `placement.world`（世界坐标，毫米）。包围盒只用于定位，不能证明贴合、朝向正确或领料顺序。
 - **被什么挡住**：`cad_pick({origin, direction})` 用世界坐标射线查原始装配第一处命中，返回最近命中，未命中为空。射线起点 `origin` 取在实体之外、朝着要查的位置：用 `cad_properties` 的 `bounds` 定位目标，沿探测方向的反方向退到装配外；也可用确认位于装配外的预览 `camera.eye`。核对 `hit.occurrence`，命中的是遮挡件时换探测方向或把遮挡件放入试拍的 `hidden`。要量装在内部的零件，加上它的完整路径 `cad_pick({origin,direction,occurrence})`：返回这条视线上该实例（含下级）的第一处命中和挡在它前面的 `blockedBy`；`hit` 为空说明这条视线没穿过它，按 `bounds` 中心重新瞄准，或只给 `cad_pick({occurrence})` 由 Studio 对准。试拍不会改变下一次射线查询；单条射线未命中不代表零件不存在。
+- **完整性与漏装复核**：用 `cad_completeness({})`，按 `next` 续传 `offset`。`inventory` 对比生产 BOM 单机用量、可靠实例数、已定位实例数和孔位数；未知或有争用时回查 BOM，不把未定位当漏装。`site.review` 给出缺杆、附属件或方向差异的候选及参照。`materialLinks` 回查可能物料行；传 `bomRow` 逐页查该行的实例与位置，规格候选不等于已指认或已分料。方向相对于该项统一后的 `axis`；未知不判反装。跨件孔串和单体孔分列，`site` 不是 `cad_relations` 的 offset。主 Agent 用 `cad_review_site({inspectionId,site})` 出当前页某位置的复核图，翻页后先重取目标页。红圈仅表示孔轴投影，核对 `risks`、遮挡和预留孔用途，再向工程师说明差异。不得从没有候选推断整机齐套。
+- **哪些零件的安装孔对齐**：用 `cad_relations({occurrence})` 查主件或子装配参与的孔串，按 `next` 续传 `offset`。每条保留其他实例的孔层；用层的完整 `occurrence` 和场景 `body` 回查孔与圆柱面。层的排列沿几何轴线，不代表安装顺序。无孔串不代表无连接；未检查项不能当作已排除。用已核实的实例选取配合图，不把孔层数当成物料数量。
+- **哪件穿过哪一层**：`cad_relations({occurrence,mode:"fasteners"})` 从主件查安装组，也能从有杆部的实例反查。每个 `items` 项是一条孔串。`layers[].identity` 标出可能的螺母、垫圈等，`shaftCandidates` 按实例归并外圆柱段；`segments[].overlaps[].layer` 是从 0 开始的孔层下标，`lengthMm` 是轴向重叠量。`overlapsEveryLayer` 只表示每层都与某段有重叠，不表示贯穿全厚或夹紧。只关联列出的层。`diameterConflict` 表示杆段大于该层最窄孔径，须核实台阶和螺纹，不等于已证实干涉。`definitionFaces` 是首个放置的面名；复测实际位置用段的场景 `body`。`targetIdentity` 可核对查询对象的角色来源，`conflict` 为真时角色未定。`detailOmitted` 表示单组明细超出返回上限，不能据此推断成员。没有候选不等于漏装。
+- **孔型与螺纹**：要复核某一组，用相同的 `occurrence` 和 `mode:"fit"`，`offset` 取 fasteners 页的 offset 加上该项从 0 开始的下标。核对 `stepSha256`、孔串起点和实例。`layers[].bore` 唯一匹配时给出通孔 `through` 或盲孔 `blind`，`feature` 保留入口、朝内方向、深度、沉孔和锥孔。通孔也能有螺纹；只有 `threadStatus:"explicit"` 才能引用 `feature.thread`。`unknown` 不能写成光孔，孔径差不能推出攻丝规格。`endSamples` 只在大件孔层两端外侧采样轴心和近壁点，不能据此确定通盲。槽孔、歧义或未查项另核受控资料。
+- **模型实际相交吗**：同一结果的 `bodyPairs` 只查有轴向交叠的杆与宿主。`overlap` 给两实体交集的 `volumeMm3`、质心和包围盒，不把体积分摊给 `candidateLayers`。`threadEngagement` 是实体对啮合证据，缺失不排除螺纹。重叠可能来自简化螺纹；不凭 `intent` 判定装错。`noOverlapReported` 表示引擎阈值下未报重叠，不说明有间隙；`unchecked` 或空列表不证明无干涉。返回 `preparing` 时等通知，用原参数取回，不轮询。
+- **长度防错**：查 `bodyPairs[i].joint.length`。`nominalLengthMm` 来自可比的生产 BOM 规格；`underHeadLengthMm` 是头下到杆端的实长，不能用直杆圆柱段 `cylindricalSpanMm` 替代。`reviewLength`、`reviewDiameter`、同物料行的 `mixedProfileCandidate` 只提示差异，先核公差、倒角和选型。`blindFloor.gapMm` 是沿装入方向到已核实平底的距离，零附近或负值复查顶底；正值不证明满足工艺余量。没有相交杆段的孔层不在实体对中，不能据此排除漏装或过短。
+- **夹持与旋合**：`bodyPairs[i].joint.support` 的 `supportedSpanMm` 是头下到指定界面的支承跨度，`shaftInHostMm` 是直杆圆柱段在该层内的投影长度，不是螺纹长度。只有承接件另有依据才看 `clampThicknessMm`；不能用 `gripMm` 代替，也不证明预紧。`effectiveEngagementMm` 是模型明确给出的这对内外螺纹最长旋合段，不逐层分摊，`null` 不是 0。查到旋合下限时用 `process_engagement({fitId,pairIndex:i,path,sha256,member,sheet,cell})` 核对；独立 XLSX 不传 `member`。换组后用目标组重新取得 `fitId`。`comparison` 只比较模型有效旋合。`feasibility` 分标称和模型检查乐观上限；`insufficient` 表示即使全段有牙也不够，`notExcluded` 不能报达标。`receivingLayer` 只针对该层。沿 `reviewLocations` 的页、物料行和图位复核，附实例路径与孔层，另核版本、工位和标准适用性，不作放行结论。
 - **形状与尺寸**：把命中的 `hit.body` 场景全名给 `cad_topology({body,kind:"cylinders"})` 看轴、半径，或用 `faces`、`edges` 分页查面、边。要核对实例上的孔和沉孔时用 `cad_holes({occurrence})`；要核对两件是否干涉或最小间距时用 `cad_clearance({occurrences:[...],against:[...],clearance:毫米})`，结果只是几何，不是工艺公差；只给 `against` 时核对它与装配中其他实体，这时不配 `nearest`。也可直接给实例路径 `cad_topology({occurrence,kind:"cylinders"})`，回复的 `occurrence` 是实际量到的实例，对准子装配时只落到其中一个下级件，要量哪件就给它的末级路径；多实体零件只量到回复 `body` 那一个实体。`radius` 是半径；`extent` 两端之差只是该圆柱面的轴向跨度，倒角、头部不在内，整件长度用 `faces` 找两端面再 `cad_measure` 量距离。斜放零件的包围盒不等于长度。重复实例共用定义名，不能用组件名代替 `hit.body`。用 `cad_measure({items:[{body,type:"face",index}]})` 测量，支持一到两个面或边（`type:"edge"`）；照抄同一实体上的 `index`。最近距离与轴线距离不同，圆柱面不一定是孔。写工程依据时引用原件摘要和实例路径，不从几何猜公差、力矩、安装顺序或其他工艺要求。
 - **哪张图更清楚**：按下文选视图，先 `cad_preview({purpose,focus,intent,...})` 试拍，不传 `pageId`、`slot` 或 `cell`。可换观察方向、显隐和剖切比较，或配合 `direction` / `viewDirection` 指定 `framing:{target:[x,y,z],distance:毫米}`，正交视口高度为距离的 0.8 倍。拿不准从哪边看时，一次传 `directions:["isometric","front","top","right"]` 或 `viewDirections:[[x,y,z],...]`（2 到 4 个）得到带 A/B/C/D 标记的对照页，返回的 `views[]` 各有相机、`anchors`、`focus`、`findings`、`composition` 和 `reuse`，`best` 只从全部焦点有唯一同路径画内命中的非空视图中推荐；为 null 时不要默认第一张。`risks` 区分遮挡、未证实、可能裁切、焦点过小和空图。`retake` 非空时可作为下一次 `cad_preview` 参数，先核对建议是否会去掉必要参照；收到新图再与原图比较，不能把参数当成复拍结果。看实际相机、`anchors`、焦点 `surfaceHit`、`findings`、`composition` 和返回的图片。`composition.focusShare` 是焦点件可见部分占画面的比例，`visibleFocus / focusCount` 是命中点可见的焦点件数；焦点项里的 `blockedBy` 列出挡在前面的可见实例，可据此隐藏遮挡件或换方向。低于约 5% 或焦点件被遮挡时换局部取景、减少无关 `context`、隐藏遮挡件或改从另一侧看。没有 `surfaceHit` 仅代表未证实；`manualImageReviewRequired` 为真时只能核几何，不能宣称图片已目检。选好后将 `reuse` 补上图位作为 `render.order`，仍须遵守以下工序选件规则。试拍不入书，不算指认；正式图位宽高比可能不同，挂图后重新核对。
+
+### 零件装入方向
+
+主 Agent 用 `cad_insertion_path` 传含非紧固件的 `graphId`、`cad_route_draft` 的 `interfaceId` 和 `partInterface.site`。检查 `participants` 是否包含关心的零件。`exitDirection` 是从就位姿态向外试移的方向，反向才是装入方向。先核 `baseline`，已有重叠不作为后装依据。`firstWitness` 只证明该采样姿态有实体重叠，不是首次接触距离。未命中、内点不足、未纳入的邻件和采样间隔均待核。加 `includeWorld:true` 在相同行程内筛选整机邻件。对照 `world.neighbors` 的送检点次、`world.pairs` 的见证和 `world.plans` 的共同试移件。预装时内部不相对移动，仍须核对 `internalOverlap` 和 `internalUnchecked`。按装入方向看 `installAfterCandidates`，仅在固定件已经就位且选用该方向直入时，复核后装或改道。保留 `review` 和 `insufficientSamples`，不能从包围盒筛选推断阻挡。用最新范围的同一 `pathId` 调 `cad_route_draft` 带入 Excel，不直接调整工序。
+
+### 全机装配依赖图
+
+核对非紧固件时用 `cad_assembly_graph({includeParts:true})`，每页保持该参数。`partInterface` 的 `localFaceContact` 是同一孔口四个位置双侧端面法向相反；`coaxialNesting` 是同截面外圆件 a 和孔件 b 的四向侧壁证据。`intermediate` 给出两圈之间命中的实例，按实际路径一起看图。`partial` 或 `incomplete` 不排除夹层；半径差不能当最小间隙。没有孔口或同轴圆柱证据的对象不在本次范围。
+
+`cad_assembly_graph({})` 基于全机装配组与无工具尺寸的轴线检查。按 `next` 传 `offset` 续查，只合并同一 `graphId`，变化后从头取。`group` 行给出宿主、成员、依据和覆盖情况；`precedence` 是动作先后候选。`placeBeforeTighten` 表示被装件就位后再紧固该根杆件，`tightenBeforeInstall` 表示沿当前方向直入时宜先紧固该位置、再安装遮挡件。相关组号不是整组顺序。`review` 命中不直接产生依赖。
+
+`routeStatus` 只检查当前可读的直接分料登记。`inverted` 回查两端工序及实例，`sameOperation` 核实页内步骤，`conflict` 先处理登记冲突，`unresolved` 补工序证据；`inOrder` 只表示登记顺序相符。动作环 `actionCycle` 与工序环 `operationCycle` 分开处理。使用 `assembly_materials`、`cad_tool_access`、`process_tightening` 确认实际安装及复紧时点。未发现环不等于可装，不调整已批准路线。
+
+### 装配依赖与工具空间
+
+对 `headSide` 组用 `cad_tool_access({inspectionId,groupId,strategy})` 从杆头外界向外查遮挡。保持与编号图同一策略，按返回 `next` 传 `offset` 续查。单颗用 `occurrence` 指定本组杆件完整路径。只查一个位置不能代表全组。
+
+无工具尺寸时只查轴线。用 `process_search`、`process_evidence` 找到直接写明外径与检查长度的可见原格后，按 `tool:{path,member?,sha256,sheet,cell}` 传入。只接受如“工具外径=8 mm，检查长度=50 mm”的明确毫米值。不要将螺钉公称直径、头径或参考示例值当成工具尺寸。
+
+`dependencies` 是本页先紧固、后装遮挡件的候选。`relatedHostGroups` 是遮挡件作为宿主出现的组号，不证明其投料工序。回看 `cad_assembly_groups`、`assembly_materials` 和过程资料，核实当时是否已安装、是否可拆、是否有另一接近方向。宿主、同组和无路径实体仅复核。未命中、跳过、视图隐藏都不能证明电批能通过。不得用这些候选自动改工序顺序。
+
+### 紧固路线和阶段核对
+
+`strategy` 省略时为 `centerOut`。工程师要求比较交叉方案时，可选 `crossBalanced`。每个圈带最多 8 颗，半径跨度上限取全组最大半径的 2.5%，在带内优先选与上一颗夹角最大的点。`band` 是径向分带，`oppositePrevious` 表示夹角超过 90°；第一个点或中心点没有可比方向。圈带不是装配分区或工艺阶段，交叉次数不是夹紧力、应力或变形的验证结果。
+
+用 `process_tightening({inspectionId,groupId,strategy,stages})` 逐阶段查原格，策略须与出图一致。每条传 `stage`（`initial` 初紧、`final` 终紧、`retighten` 复紧）、`path`、`sha256`、`sheet`、`cell`，ZIP 另传 `member`。只传确有依据的阶段。逐条回看原格和相邻条件；`torque` 只是候选，`issue` 非空时保留待核，缺阶段不能补数。若原文只规定中心向外，交叉策略须另列建议，不能说是标准原定顺序。`crossOrderUnverified` 表示所选路线不能证明符合原格的交叉要求，不使用该阶段力矩。
+
+主 Agent 根据工程师要求或 `process_evidence` 的原格，先核对本次紧固的对象、工序和阶段。只需要位置时用 `cad_group_views`。需要中心向外的建议时，对 `headSide` 组调用 `cad_tightening_route({inspectionId,groupId})`，再用原参数加 `page:next` 续取。返回 `steps` 中的 `number` 是组内全局序号，`occurrence` 是杆件路径，`pixel` 是本张图上的孔心投影。按编号合并所有图页，核对 1 到 `total` 无重复或缺号；不能按图页先后施工。分图仅为排版，邻近未编号的孔可能在其他图页或其他组。
+
+中心取该组孔心投影包围框中心，不是零件质心。半径按 0.001 mm 取整后等距时按实例路径排序。编号图只表达单组、单遍的几何草稿；不得据此认定标准规定了具体编号、交叉次序、紧固遍数或扭矩。核查同一被装件的其他组、争用件和未定位件，未确认时不得称为整件路线。
 
 ## 先定工序、物料和实例
 

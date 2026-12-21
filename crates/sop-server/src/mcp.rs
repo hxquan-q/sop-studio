@@ -56,6 +56,7 @@ mod cad_tree;
 mod designation;
 mod office;
 mod originals;
+mod process;
 mod reference_route;
 
 /// Agent 每次请求都要带的令牌头。
@@ -280,6 +281,36 @@ const TOOLS: &[ToolDef] = &[
         description: "将一个或多个二维表写入新的 Excel 草稿，支持文本、数值、布尔和空格，保留类型。适用于清单、分析、资料整理；正式 SOP 工作簿仍须用 generate。",
     },
     ToolDef {
+        name: "process_standards",
+        access: Access::All,
+        description: "自动查找项目文件夹的 XLSX 和 ZIP 内工作簿，按表名和表头列出工艺参数、基线、参考样例等候选，含封面版本、表名和摘要。用 next 续查文件，单个 ZIP 有 booksNext 时单独传 path、sha256 和 bookOffset 续查。不是批准清单，不触发导入。",
+    },
+    ToolDef {
+        name: "process_search",
+        access: Access::All,
+        description: "在指定工艺工作簿查询条款，空格分隔关键词须在同一行原文、合并区上下文或表名中全部出现。保留各条件、数值和出处，不裁定适用性。用 next 续读。",
+    },
+    ToolDef {
+        name: "process_evidence",
+        access: Access::All,
+        description: "按工作表和 A1 单元格核对工艺原文、合并区来源及相邻行。用 process_standards 或 process_search 的原件 sha256 核对版本。",
+    },
+    ToolDef {
+        name: "process_tightening",
+        access: Access::All,
+        description: "把最近一次 cad_assembly_groups 的组和策略与初紧、终紧或复紧原格逐阶段核对。stages 仅传标准原件定位，不传力矩。不同阶段不借用条款，结果只供编制草稿，须复核对象、规格、阶段与版本。",
+    },
+    ToolDef {
+        name: "process_engagement",
+        access: Access::All,
+        description: "用最近一次 cad_relations(mode=fit) 的 fitId 和 bodyPairs 下标 pairIndex，回读指定工艺单元格，按公称直径倍数分别核对有效旋合与长度上限，附夹持证据及当前可查的工序页和图位。只比较所选条款的数值，不确认适用性、预紧力或放行。",
+    },
+    ToolDef {
+        name: "process_flow",
+        access: Access::All,
+        description: "读指定工艺表的可见流程图节点与连接符，按绘图对象 ID 关联。只给显式单向箭头的方向；未绑定或方向不明的连接不证明工序先后，不写路线。",
+    },
+    ToolDef {
         name: "read_sheet",
         access: Access::All,
         description: "读项目文件夹里工作簿或 CSV 的原文：不填 sheet 列出各工作表和非空行数；填了按物理行号给出这张表的非空单元格（列字母和显示文字），每次最多 80 行，next 是下一页的 offset。XLSX 还给出这一段行里锚定的 shapes：形状（preset；filled 为是否着色，文件没写时为 null；fill 是 RGB 纯色值；文字）、图片和表单勾选框（checked），cell 是左上角所在单元格，cellText 是这格的字（落在合并区时取合并区左上格），隐藏的不列。页头的「有」「无」等选项常用实心与空心的形状或勾选框压在字上表示，filled 或 checked 为真的那个对象的 cellText 一般就是选中的值；cellText 为空或不像选项时按 cell 对照同一行的字样。shapesError 说明哪部分读不出。返回原件 sha256。BOM、工艺路线、成品 SOP 里工具没整理出来的内容在这里查；引用时出处写文件名、工作表和单元格，note 写 sha256。",
@@ -365,6 +396,56 @@ const TOOLS: &[ToolDef] = &[
         description: "用 SolidCraft 原生只读检查指定实例实体上的孔：孔径、深度、沉孔/锥孔和孔组，供核对螺孔、过孔与紧固件规格。孔是几何事实，不替代工艺要求。",
     },
     ToolDef {
+        name: "cad_relations",
+        access: Access::All,
+        description: "按完整实例路径查对齐孔串，含子树。mode=fasteners 按安装位置列紧固件候选、角色出处和孔径冲突，也能从带杆件反查。mode=fit 用同一路径和组序号 offset 精查孔型、实体交集、夹持与旋合，核对标称长度、头下实长和盲孔余量。用 fitId 和 bodyPairs 下标调用 process_engagement 对照工艺条款。next 为下一页 offset。未知不是无螺纹，重叠不证明装配错误。",
+    },
+    ToolDef {
+        name: "cad_completeness",
+        access: Access::All,
+        description: "全机核对生产 BOM 紧固件、STEP 规格候选、数量和安装位置（跨件孔串及单体圆孔）。传 bomRow 查单行实例、争用、孔位及当前可读工序分料；沿 next 翻页。同组缺杆、附件或方向差异须复核。规格匹配不确认身份或工序，未识别不等于漏装。",
+    },
+    ToolDef {
+        name: "cad_assembly_groups",
+        access: Access::All,
+        description: "按实际宿主和装入方向汇总紧固件，列被装件、承接端、用量及当前可读工序候选。可传 bomRow 选整组，按 next 翻页。模型数量不直接作为投料，工序名称不确认归属。",
+    },
+    ToolDef {
+        name: "cad_assembly_graph",
+        access: Access::All,
+        description: "全机装配依赖和路线核对。传 includeParts:true 同时查非紧固件孔口贴合、同轴嵌套与中间件，翻页保持一致。按实际轴线遮挡给出先后候选、可读工序登记的倒置/同工序/冲突和循环，列出未检查组。按 next 传 offset 续查，同一 graphId 才能合并，不自动改路线。",
+    },
+    ToolDef {
+        name: "cad_route_draft",
+        access: Access::Main,
+        description: "用 cad_assembly_graph 的 graphId 推导工序草稿、用料候选和待核项。按 next 传 offset 翻页，保留原路线。stageSources 可逐组传标准原格；export=true 在首页生成完整独立 Excel 草稿，不写项目工序或确认分料。",
+    },
+    ToolDef {
+        name: "cad_insertion_path",
+        access: Access::Main,
+        description: "用含非紧固件的 graphId、草稿关系号 interfaceId 和孔位 site，沿实测轴双向试移两件及本站中间件。默认局部；includeWorld:true 从整机筛邻件，比较单件与预装组合，列出条件性后装候选。实体内点离散采样不证明路径畅通。用 pathId 把结果带入 cad_route_draft。",
+    },
+    ToolDef {
+        name: "cad_tool_access",
+        access: Access::All,
+        description: "传最近 cad_assembly_groups 的 inspectionId、groupId 和相同 strategy，查杆头向外遮挡及先紧固后装遮挡件的候选依赖。可传 occurrence 只查一个位置；有受控工具尺寸时传 tool 原格做圆柱空间采样，按 next 续传 offset。未命中不代表可通过。",
+    },
+    ToolDef {
+        name: "cad_tightening_route",
+        access: Access::Main,
+        description: "用最近一页 cad_assembly_groups 的 inspectionId、groupId 生成紧固编号图草稿。strategy 默认 centerOut，crossBalanced 为圈带内优先对侧交替的建议。保持策略不变，按 next 传 page 取全图组，按全局 number 串联实例。只作几何建议，另核标准原格、工序和阶段，不能据此确认工艺。",
+    },
+    ToolDef {
+        name: "cad_group_views",
+        access: Access::Main,
+        description: "传最近一页 cad_assembly_groups 的 inspectionId 和 groupId，为该组出定位图、局部配合图和紧固位置图。投影不表示先后或已确认可见，不写入工序。",
+    },
+    ToolDef {
+        name: "cad_review_site",
+        access: Access::Main,
+        description: "传最近一页 cad_completeness 的 inspectionId 和该页 site 编号，按实际孔轴生成带红圈的局部复核图。仅作位置索引，不挂工序、不判漏装。",
+    },
+    ToolDef {
         name: "cad_clearance",
         access: Access::All,
         description: "用 SolidCraft 原生只读检查实例之间的干涉和间距：overlaps 是共享体积的实体对，near 是小于 clearance 毫米的实体对，nearest 给出每个实体的最近对象。只检查实体，报告里只给一个实例且没有 against 时没有对照对象；结果不是工艺公差。",
@@ -447,7 +528,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "view_image",
         access: Access::All,
-        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery 或 cad_assembly_views 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
+        description: "看本项目的图片。path 传工序配图路径，或用 artifactSha256 回看 cad_gallery、cad_assembly_views、cad_group_views、cad_tightening_route 或 cad_review_site 的一张归档图，两者只传一项。PNG 可传 crop 按像素裁剪放大，核对细小零件、标注或锚点。没有实际启用读图时不返回图片，须标记待人工核图。",
     },
     ToolDef {
         name: "write_page",
@@ -600,9 +681,19 @@ fn input_schema(name: &str) -> Value {
             }),
             &["bomRow", "stepSha256", "occurrences", "reason"],
         ),
-        "cad_properties" | "cad_pick" => cad::schema(name),
+        "cad_properties" | "cad_pick" | "cad_review_site" => cad::schema(name),
         "cad_topology" | "cad_measure" => cad_query::schema(name),
-        "cad_holes" | "cad_clearance" => cad_inspect::schema(name),
+        "cad_group_views"
+        | "cad_tightening_route"
+        | "cad_tool_access"
+        | "cad_route_draft"
+        | "cad_insertion_path" => cad::schema(name),
+        "cad_holes"
+        | "cad_clearance"
+        | "cad_relations"
+        | "cad_completeness"
+        | "cad_assembly_groups"
+        | "cad_assembly_graph" => cad_inspect::schema(name),
         "cad_group" => cad_group::schema(),
         "cad_preview" => cad_preview::schema(),
         "assembly_materials" => assembly_materials::schema(),
@@ -626,6 +717,8 @@ fn input_schema(name: &str) -> Value {
             json!({"path": text("files 列出的项目相对路径"), "offset": offset}),
             &["path"],
         ),
+        "process_standards" | "process_search" | "process_evidence" | "process_flow"
+        | "process_engagement" | "process_tightening" => process::schema(name, offset),
         "read_sheet" => object(
             json!({
                 "path": text("files 列出的项目相对路径"),
@@ -851,6 +944,12 @@ pub(crate) fn title(name: &str) -> &'static str {
         "read_note" => "读取项目工作笔记",
         "write_note" => "保存项目工作笔记草稿",
         "read_text" => "读取工艺说明",
+        "process_standards" => "查找工艺标准",
+        "process_search" => "查询工艺条款",
+        "process_evidence" => "核对工艺原文",
+        "process_flow" => "读取工艺流程图",
+        "process_tightening" => "分阶段核对紧固路线和力矩",
+        "process_engagement" => "核对螺纹旋合长度",
         "read_sheet" => "读原件表格",
         "read_docx" => "读取 Word 文档",
         "export_docx" => "制作 Word 草稿",
@@ -873,6 +972,16 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_topology" => "检查实体几何",
         "cad_measure" => "测量 CAD 几何",
         "cad_holes" => "检查装配孔",
+        "cad_relations" => "查询共用安装孔的实例",
+        "cad_completeness" => "核对装配完整性",
+        "cad_assembly_groups" => "推导装配组与工序用料",
+        "cad_assembly_graph" => "核对全机装配依赖与工艺路线",
+        "cad_route_draft" => "推导装配路线与工序草稿",
+        "cad_insertion_path" => "核对零件轴向试移与装入阻挡",
+        "cad_group_views" => "生成装配组复核图",
+        "cad_tightening_route" => "推导紧固路线与编号图",
+        "cad_tool_access" => "检查工具空间与装配依赖",
+        "cad_review_site" => "标记装配复核位置",
         "cad_clearance" => "检查干涉与间距",
         "cad_group" => "聚合复合结构实例",
         "cad_preview" => "试拍工序视图",
@@ -1861,6 +1970,10 @@ async fn execute(
         "read_text" => originals::read_text(state, ctx, args).await,
         "read_docx" | "export_docx" | "export_xlsx" => {
             office::execute(state, ctx, name, args).await
+        }
+        "process_standards" | "process_search" | "process_evidence" | "process_flow"
+        | "process_engagement" | "process_tightening" => {
+            process::execute(state, ctx, name, args).await
         }
         "read_sheet" => originals::read_sheet(state, ctx, args).await,
         "set_file_role" => originals::set_file_role(state, ctx, args).await,
@@ -4357,6 +4470,16 @@ mod tests {
         assert!(drafter.contains(&"draft_operation") && drafter.contains(&"start_task"));
         assert!(drafter.contains(&"comments") && drafter.contains(&"reply_comment"));
         assert!(reviewer.contains(&"comments") && reviewer.contains(&"check"));
+        assert!(drafter.contains(&"cad_relations") && reviewer.contains(&"cad_relations"));
+        for tools in [&drafter, &reviewer] {
+            assert!(tools.contains(&"cad_completeness"));
+            assert!(!tools.contains(&"cad_review_site"));
+            assert!(tools.contains(&"cad_assembly_groups"));
+            assert!(!tools.contains(&"cad_group_views"));
+            assert!(!tools.contains(&"cad_tightening_route"));
+            assert!(!tools.contains(&"cad_route_draft"));
+            assert!(!tools.contains(&"cad_insertion_path"));
+        }
         for forbidden_for_reviewer in [
             "write_page",
             "draft_operation",

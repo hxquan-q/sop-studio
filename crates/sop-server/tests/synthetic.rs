@@ -3579,7 +3579,18 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
     assert!(!names.iter().any(|n| n == "propose_material"));
     assert!(main.iter().any(|n| n == "cad_assembly_views"));
     assert!(!names.iter().any(|n| n == "cad_assembly_views"));
+    assert!(main.iter().any(|n| n == "cad_route_draft"));
+    assert!(!names.iter().any(|n| n == "cad_route_draft"));
+    assert!(main.iter().any(|n| n == "cad_insertion_path"));
+    assert!(!names.iter().any(|n| n == "cad_insertion_path"));
+    assert!(main.iter().any(|n| n == "cad_tightening_route"));
+    assert!(!names.iter().any(|n| n == "cad_tightening_route"));
+    assert!(main.iter().any(|n| n == "cad_group_views"));
+    assert!(!names.iter().any(|n| n == "cad_group_views"));
     for tool in [
+        "cad_assembly_groups",
+        "cad_assembly_graph",
+        "cad_tool_access",
         "assembly_materials",
         "cad_tree",
         "cad_placements",
@@ -3587,6 +3598,15 @@ async fn mcp_handshake_and_tools_by_role() -> TestResult {
         "cad_pick",
         "cad_topology",
         "cad_measure",
+        "cad_holes",
+        "cad_clearance",
+        "cad_relations",
+        "process_standards",
+        "process_search",
+        "process_evidence",
+        "process_engagement",
+        "process_tightening",
+        "process_flow",
         "cad_preview",
     ] {
         assert!(
@@ -4411,6 +4431,208 @@ async fn mcp_read_sheet_lists_drawn_options_and_checkboxes_by_row() -> TestResul
     assert_eq!(
         rest["shapes"],
         json!([{"cell": "B96", "to": "B96", "name": "图片 9", "kind": "picture"}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_files_distinguishes_standards_with_logos_from_mixed_workbooks() -> TestResult {
+    let mut chat = chat(ChatMode::Dispatch, None)?;
+    let folder = chat._dir.path().join("测试标准");
+    fs::create_dir(&folder)?;
+    for mixed in [false, true] {
+        let mut sheets = vec![("参数", None)];
+        if mixed {
+            sheets.push(("作业页", None));
+        }
+        let mut pkg = sop_writer::Package::from_bytes(&finished::mixed_reference(&sheets)?)?;
+        let path = "xl/worksheets/sheet10.xml";
+        let xml=pkg.text(path)?.replace("</sheetData>",r#"<row r="13"><c r="C13" t="inlineStr"><is><t>岗位名称</t></is></c><c r="D13" t="inlineStr"><is><t>标准工艺</t></is></c></row></sheetData>"#);
+        pkg.set(path, xml.into_bytes());
+        fs::write(
+            folder.join(if mixed { "混合.xlsx" } else { "标准.xlsx" }),
+            pkg.to_bytes()?,
+        )?;
+    }
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let files = chat.main.ok("files", json!({})).await?;
+    let items = files["files"]["items"].as_array().ok_or("files")?;
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(
+            item["recognized"]
+                .as_array()
+                .ok_or("roles")?
+                .contains(&json!("finishedSop")),
+            item["path"] == "混合.xlsx",
+            "{item}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_process_documents_keep_merged_sources_versions_and_flow_direction() -> TestResult {
+    use sop_writer::Package;
+    let mut book = Package::from_bytes(&drawn_workbook()?)?;
+    let workbook = "xl/workbook.xml";
+    book.set(
+        workbook,
+        book.text(workbook)?.replace("页 ", "封面 ").into_bytes(),
+    );
+    let data = "xl/worksheets/sheet1.xml";
+    let cell =
+        |at: &str, text: &str| format!(r#"<c r="{at}" t="inlineStr"><is><t>{text}</t></is></c>"#);
+    let row = |n: u32, c: &str, e: &str| {
+        format!(
+            r#"<row r="{n}">{}{}</row>"#,
+            cell(&format!("C{n}"), c),
+            cell(&format!("E{n}"), e)
+        )
+    };
+    let mut rows = [
+        row(1, "版 本：", "V2.03"),
+        row(2, "岗位名称", "标准工艺"),
+        row(3, "紧固支架", "M4×8 初紧"),
+        row(4, "", "M4*8 复紧"),
+        row(5, "", "M4*8 检验"),
+    ]
+    .concat();
+    for i in 6..140 {
+        rows.push_str(&row(i, "分页", &"资料".repeat(100)));
+    }
+    rows.push_str(&row(140, "支架", "M5×10"));
+    rows.push_str(&row(141, "版本", "修订内容"));
+    book.set(data, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>{rows}</sheetData><mergeCells count="1"><mergeCell ref="C3:D4"/></mergeCells><drawing r:id="rId1"/></worksheet>"#).into_bytes());
+    let drawing = "xl/drawings/drawing1.xml";
+    let edge = |id: u32, ends: &str, arrow: &str| {
+        format!(
+            r#"<xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="{id}"/><xdr:cNvCxnSpPr>{ends}</xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr><a:ln>{arrow}</a:ln></xdr:spPr></xdr:cxnSp>"#
+        )
+    };
+    let ends = r#"<a:stCxn id="2"/><a:endCxn id="6"/>"#;
+    let group = format!(
+        r#"<xdr:twoCellAnchor><xdr:grpSp>{}{}{}{}</xdr:grpSp></xdr:twoCellAnchor></xdr:wsDr>"#,
+        edge(11, ends, r#"<a:tailEnd type="arrow"/>"#),
+        edge(12, ends, r#"<a:headEnd type="triangle"/>"#),
+        edge(13, ends, ""),
+        edge(14, r#"<a:stCxn id="2"/>"#, r#"<a:tailEnd type="arrow"/>"#)
+    );
+    book.set(
+        drawing,
+        book.text(drawing)?
+            .replace("</xdr:wsDr>", &group)
+            .into_bytes(),
+    );
+    let bytes = book.to_bytes()?;
+    let member = "资料/工艺_V2.01.XLSX";
+    let mut zip = Package::new();
+    zip.set(member, bytes.clone());
+    book.set(data, book.text(data)?.replace("V2.03", "A").into_bytes());
+    zip.set("另一个目录/工艺_V2.01.xlsx", book.to_bytes()?);
+    zip.set("~$临时.xlsx", b"not a workbook".to_vec());
+    for i in 0..15 {
+        zip.set(format!("附件/{i}.xlsx"), drawn_workbook()?);
+    }
+    let archive = zip.to_bytes()?;
+    let mut chat = chat(ChatMode::Dispatch, None)?;
+    let folder = chat._dir.path().join("工艺资料");
+    fs::create_dir_all(folder.join(sop_store::OUTPUT_DIR))?;
+    fs::write(folder.join("资料.zip"), &archive)?;
+    fs::write(folder.join("表.xlsx"), &bytes)?;
+    fs::write(folder.join(sop_store::OUTPUT_DIR).join("草稿.xlsx"), &bytes)?;
+    let pid = chat.side.open_folder(&folder.to_string_lossy())?.id;
+    chat.side.update_conversation(
+        &chat.cid,
+        ConversationUpdate {
+            project_id: Some(pid),
+            ..ConversationUpdate::default()
+        },
+    )?;
+    let main = &chat.main;
+    let list = main.ok("process_standards", json!({})).await?;
+    assert_eq!(list["total"], 2);
+    let source = list["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .find(|v| v["path"] == "资料.zip")
+        .ok_or("压缩包")?;
+    assert_eq!(source["books"].as_array().map(Vec::len), Some(16));
+    assert_eq!(source["booksNext"], 16);
+    let rest = main
+        .ok(
+            "process_standards",
+            json!({"path":"资料.zip","bookOffset":source["booksNext"],"sha256":source["sha256"]}),
+        )
+        .await?;
+    assert_eq!(rest["items"][0]["books"][0]["member"], "附件/14.xlsx");
+    assert!(rest["items"][0]["booksNext"].is_null());
+    let summary = &source["books"][0];
+    assert_eq!(summary["member"], member);
+    assert_eq!(summary["kinds"], json!(["parameters"]));
+    assert_eq!(summary["document"]["versionMismatch"], true);
+    assert_eq!(summary["document"]["version"]["cell"], "E1");
+    assert_eq!(
+        source["books"][1]["document"]["version"],
+        json!({"cell":"E1","text":"A"})
+    );
+    let args = json!({"path":"资料.zip","member":member,"sha256":source["sha256"],"sheet":"封面"});
+    let mut query = args.clone();
+    query["query"] = json!("支架 M4x8");
+    let result = main.ok("process_search", query.clone()).await?;
+    assert_eq!(result["total"], 2, "{result}");
+    assert_eq!(result["memberSha256"], sop_store::sha256_hex(&bytes));
+    assert_eq!(
+        result["items"][1]["cells"][0],
+        json!({"cell":"C3","text":"紧固支架","range":"C3:D4"})
+    );
+    assert_eq!(result["items"][1]["cells"][1]["text"], "M4*8 复紧");
+    let mut proof = args.clone();
+    proof["cell"] = json!("D4");
+    let evidence = main.ok("process_evidence", proof).await?;
+    assert_eq!(evidence["source"]["cell"], "C3");
+    assert_eq!(evidence["sheet"], "封面 ");
+    assert_eq!(evidence["items"][2]["row"], 5);
+    let chart = main.ok("process_flow", args).await?;
+    assert_eq!(chart["nodes"], 5);
+    assert_eq!(chart["connectors"], 4);
+    assert_eq!(chart["unresolved"], 2);
+    assert_eq!(chart["items"][5]["from"], "2");
+    assert_eq!(chart["items"][6]["from"], "6");
+    assert_eq!(chart["items"][7]["unresolved"], "directionUnknown");
+    assert_eq!(chart["items"][8]["unresolved"], "unbound");
+    let mut offset = 0;
+    loop {
+        let page=main.ok("process_search",json!({"path":"表.xlsx","sha256":result["memberSha256"],"query":"分页","offset":offset})).await?;
+        assert_eq!(page["items"][0]["row"], 6 + offset);
+        offset += page["items"].as_array().ok_or("items")?.len();
+        if page["next"].is_null() {
+            break;
+        }
+        assert_eq!(page["next"], offset);
+    }
+    assert_eq!(offset, 134);
+    main.blocked("process_standards", json!({"path":"../表.xlsx"}))
+        .await?;
+    main.blocked("process_standards", json!({"path":"输出/草稿.xlsx"}))
+        .await?;
+    let mut wrong = query.clone();
+    wrong["member"] = json!("工艺_V2.01.xlsx");
+    main.blocked("process_search", wrong).await?;
+    assert_eq!(fs::read(folder.join("资料.zip"))?, archive);
+    fs::write(folder.join("资料.zip"), b"changed")?;
+    assert!(
+        main.blocked("process_search", query)
+            .await?
+            .contains("原件已变化")
     );
     Ok(())
 }

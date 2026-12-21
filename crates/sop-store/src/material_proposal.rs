@@ -105,18 +105,32 @@ impl Store {
         Ok(drafts)
     }
 
+    /// 返回导入记录所指向的归档 BOM 及登记摘要，允许在存储锁外核对内容。
+    pub fn bom_source_file(
+        &self,
+        id: &str,
+        record: &IngestRecord,
+    ) -> Result<Option<(std::path::PathBuf, String)>> {
+        let Some(bom) = &record.bom_source else {
+            return Ok(None);
+        };
+        let rel = format!("sources/{}", bom.path);
+        if !record
+            .sources
+            .iter()
+            .any(|s| s.path == rel && s.sha256 == bom.sha256)
+        {
+            return Err(StoreError::Conflict("BOM 原件与归档摘要不一致".into()));
+        }
+        Ok(Some((self.project_file(id, &rel)?, bom.sha256.clone())))
+    }
+
     fn material_sources(&self, id: &str) -> Result<(IngestRecord, String)> {
         let record = self.ingest_record(id)?;
-        if let Some(bom) = &record.bom_source {
-            let rel = format!("sources/{}", bom.path);
-            if !record
-                .sources
-                .iter()
-                .any(|s| s.path == rel && s.sha256 == bom.sha256)
-                || digest(&self.project_file(id, &rel)?)? != bom.sha256
-            {
-                return Err(StoreError::Conflict("BOM 原件与归档摘要不一致".into()));
-            }
+        if let Some((path, expected)) = self.bom_source_file(id, &record)?
+            && digest(&path)? != expected
+        {
+            return Err(StoreError::Conflict("BOM 原件与归档摘要不一致".into()));
         }
         let (path, step) = self.step_source(id)?;
         if digest(&path)? != step.sha256 {

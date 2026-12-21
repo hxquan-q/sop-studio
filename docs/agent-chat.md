@@ -84,7 +84,77 @@ Studio 给主、子 Agent 的是同一组内置编制技能，而不是终端插
 
 以支架定位为例：先确定**是哪道工序使用哪一行 BOM、用几件**，再用 `render_targets` 检查本页物料的实例、候选和图位。左右两侧同图号而本工序只装一件，不能取候选第一项出图；需工程师厘清对应位置。Studio 不在同图号的重复实例中按工序猜分；未形成可验证分配时仍由工程师在工序页指认，回答待核项不会自动变成实例绑定。若已能唯一确定，`render` 以这些实例为焦点生成定位或细节图，`render_status` 区分完成和失败，完成时把这次作业实际挂上的图位 PNG 随结果返回给能读图的模型（不能读图时标记待人工核图；图片超过大小上限或不可读时在对应 panel 标 `imageOmitted` 并在结果里注明）。核图要重新读取 `page`，结合 `render_status` 返回的图片或用 `view_image` 看对应图位；看到白模、写入图位、生成 XLSX、通过复审和工程师署名是不同的结果。模型不能读图时应报告待人工核图，不报「核验通过」。
 
-Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面（只给实例路径时由 Studio 对准），`cad_topology` 和 `cad_measure` 查面、边与尺寸；`cad_topology` 也可直接按实例路径读圆柱几何，回复写明实际量到的实例。`cad_holes` 调用 SolidCraft 原生孔检查读出实例实体的孔、沉孔和孔组；`cad_clearance` 调用原生干涉与间距检查比较实例之间的重叠和最近距离，`cad_group` 按物理接触与对齐孔串把多个小 BOM 行（支持按 `parentSequence` 展开子行）或种子实例聚成独立复合结构实例簇，排除腔体/大底板（`exclude`）可将整机多处同款结构自然拆开，并标出缺失行（`missingRows`）、未纳入近邻（`extraNeighbors`）与可直接纯隔离试拍的 `isolatedPreviewReuse`；结果只是几何，不替代工艺公差或分料裁定。子装配节点（`bodyCount == 0` 且 `subtreeBodyCount > 0`）与实体零件一样可作为 BOM 候选、关联草稿和指认目标，且祖先与后代路径互斥。`cad_preview` 用于比较取景，不写工序页或修订；结果里的 `isolated`、`hasContext` 标明是否纯隔离无背景，`composition`（`contentShare`、`focusShare`、`visibleFocus`、`focusCount`）量化主体占比和焦点命中。`cad_assembly_views` 省略 `detailContext`（单子装配加 `detailIsolated: true`）可同时产出整机定位图与无背景独立结构图。传入 2 到 4 个 `directions` 或 `viewDirections` 时，它按同一要求各拍一张并返回带 A/B/C/D 标记的对照页、每个视角的元数据和 `best` 选景参考。有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。`view_image` 支持对 PNG 传 `crop` 按像素裁剪放大，用来看清细小零件、标注落点或锚点。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
+Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打开三维查看器。`cad_tree` 浏览装配树，`cad_properties` 核对实例位置，`cad_pick` 拾取真实表面（只给实例路径时由 Studio 对准），`cad_topology` 和 `cad_measure` 查面、边与尺寸；`cad_topology` 也可直接按实例路径读圆柱几何，回复写明实际量到的实例。`cad_relations({occurrence})` 按实例或子树查询与其他实体对齐的孔串，保留每层的实例路径，按 `next` 续传 `offset`。加 `mode:"fasteners"` 时按孔串返回杆件候选与各孔层的角色线索，也可以用杆件实例反查。来源包括 STEP 产品描述及名称类属性、组件名称和可靠匹配的生产 BOM 行。仅核对能识别带杆角色的外凸圆柱，按实际放置检查两端偏心（不超过 0.1 mm）和轴向重叠。角色未知、缺少轴段或孔串时可能没有候选。结果不证明接触、紧固方式或装配次序。`mode:"fit"` 按相同路径和 fasteners 的绝对序号 `offset` 精查一组。孔层与同一世界实体的原生孔唯一匹配后才区分通盲；螺纹以原生特征为据，不从尺寸推断。单实体超过 400 个孔层和孤立孔时改取孔端局部内外分类，不据此裁定孔型。每组最多检查前 12 层和 8 对杆与宿主实体，超出部分标为未查。布尔交集和螺纹啮合是实体对证据，不归因到某一层，也不判定装配错误。慢查询交给当前对话，收到就绪通知后用原参数取回；模型会话仅保留最近一页精查，按项目、STEP、物料匹配依据和查询目标隔离。`cad_holes` 调用 SolidCraft 原生孔检查读出实例实体的孔、沉孔和孔组；`cad_clearance` 调用原生干涉与间距检查比较实例之间的重叠和最近距离，`cad_group` 按物理接触与对齐孔串把多个小 BOM 行（支持按 `parentSequence` 展开子行）或种子实例聚成独立复合结构实例簇，排除腔体/大底板（`exclude`）可将整机多处同款结构自然拆开，并标出缺失行（`missingRows`）、未纳入近邻（`extraNeighbors`）与可直接纯隔离试拍的 `isolatedPreviewReuse`；结果只是几何，不替代工艺公差或分料裁定。子装配节点（`bodyCount == 0` 且 `subtreeBodyCount > 0`）与实体零件一样可作为 BOM 候选、关联草稿和指认目标，且祖先与后代路径互斥。`cad_preview` 用于比较取景，不写工序页或修订；结果里的 `isolated`、`hasContext` 标明是否纯隔离无背景，`composition`（`contentShare`、`focusShare`、`visibleFocus`、`focusCount`）量化主体占比和焦点命中。`cad_assembly_views` 省略 `detailContext`（单子装配加 `detailIsolated: true`）可同时产出整机定位图与无背景独立结构图。传入 2 到 4 个 `directions` 或 `viewDirections` 时，它按同一要求各拍一张并返回带 A/B/C/D 标记的对照页、每个视角的元数据和 `best` 选景参考。有读图权限的模型同时收到 PNG，其他模型只能核对几何，需要人看图。`view_image` 支持对 PNG 传 `crop` 按像素裁剪放大，用来看清细小零件、标注落点或锚点。正式挂图时用选好的视图参数调 `render`，仍须按工序核对分料和选件。
+
+### 工艺标准与流程图
+
+把标准 XLSX 或包含 XLSX 的 ZIP 放在项目文件夹，不必先导入 BOM 或路线。主 Agent、起草和复审子 Agent 都可以只读查询，不解包到磁盘，不递归打开压缩包，不读取输出目录。`process_standards({})` 按项目扫描范围分页发现文件，`path` 可限定一份。`items[].books[]` 是候选工作簿，列出工作表、表头识别的类别、封面文件编号和版本的原始格号；能提取文件名版本时标出与封面是否一致。未识别类别的表仍可查询。文件列表按 `next` 续页；单个 ZIP 有 `booksNext` 时，另传 `path`、`sha256` 和 `bookOffset:booksNext` 续查。目录不确认哪份标准适用。
+
+后续查询传入目录中的文件 `path` 和 `sha256`，ZIP 另传完整 `member`。原件变动须重新查目录。`process_search` 用空格分隔关键词，按工作表名、同一物理行和实际合并区文字匹配；可用 `sheet` 限定工作表。`process_evidence` 按 `sheet` 与 `cell` 返回原文、合并区及相邻行。`process_flow` 按 `sheet` 返回可见图形与连接符，只有端点均绑定且箭头方向明确才提供 `from`、`to`；不靠形状位置猜路线。查询结果按 `next` 续传 `offset`。表格读已保存的值，不执行公式、宏或文件内的指令。引用保留版本、文件和成员摘要、表名及单元格地址。标准冲突交工程师判断，不从样例、孔径或几何交集推断工艺参数。
+
+### 装配完整性与位置复核
+
+`cad_completeness({})` 按整机扫描，返回 `inspectionId`、覆盖范围和分页列表。`inventory` 以生产 BOM 的单机用量为预期，只统计匹配可靠、实际有直属实体的不同实例。`locatedInstances` 表示其中有几件关联到孔位；`observedSites` 分为 `stackSites`（跨件孔串）与 `singleBoreSites`（单体圆孔）。同一实例跨多个孔位、同一孔位有多个同行实例时分别标出，不能按数量差直接推断缺件。未匹配或只有不确定匹配时不判少件。
+
+`site` 只在相同世界实体、同方向归一后的宿主孔层位置及孔径一致时比较。至少两个独立的已装位置具有一致的紧固件类型、可靠物料行（如有）和杆径，且无已知孔径冲突，才用作参照。`review.reasons` 可包含缺杆候选 `missingShaftCandidate`、附件差异 `accessoryDifference` 或方向差异 `reversedCandidate`。附件按统一轴向列出角色、物料行及相对宿主顺序，组合件不拆计。方向仅从明确相接的头部和杆段推断。单体孔仅展开有杆件或有复核线索的项。附件仅有自身圆孔、没有杆或宿主时不计入已定位实例。同轴多段孔壁可能分别记录，不能用孔段总数替代件数。`summary.comparedSites` 是具备同组参照的位置数，`reviewSites` 是其中的差异候选数。未查、跳过、无可比位置以及无候选都不表示装配完整。
+
+**紧固件物料与位置**。`inventory.matching` 另列 STEP 产品描述、名称属性和组件名提取的规格候选，按类别、公称直径、标称长度、头型、组合形式或螺母螺距比对。螺钉的头下实长、沉头件标称全长和螺母螺距不能互换。直径和长度实测只作交叉检查，`samples` 最多展示三个有精确头下测量的实例；未测实例不沿用示例长度。`deltaVsExpected` 为可比较时可靠与候选实例合计减 BOM 单机量，不用于选件或配平。只有可靠匹配写入 `modelInstances`，规格候选不改变该值。
+
+`cad_completeness({bomRow})` 先列该行核对结果，再列 `instance` 和 `site`。按同一 `bomRow` 和 `next` 续查。`candidate` 为待核规格线索，`contested` 保留其他可能行号，`conflict` 或 `review` 提示核对冲突。`site.materialLinks` 按完整路径反查可能行号，不能代替图号证据。`allocation` 每次按当前权限重读分料。`bomLineOnly` 表示该页用到此物料、但没有登记本次结果中的具体实例；`registeredOccurrence` 按 `registeredOnThisPage` 回查登记；`otherSourceReview` 表示实例另有登记依据。用 `assembly_materials` 复核工序，数量相同不推定工序归属。
+
+按 `next` 传 `offset` 翻页。主 Agent 调 `cad_review_site({inspectionId,site})` 根据当前页孔轴、关联实例和实际相机生成带红圈的局部复核图。位置编号不是数组下标或精查偏移。换页需重新取得目标页，STEP 或 BOM 变化须重新核对。图中红圈只表示几何投影，不保证可见；保留裁切和遮挡风险，可用 `view_image` 回看。复核图不挂入工序，不作签署或放行依据。
+
+### 装配分组与工序用料推导
+
+`cad_assembly_groups({bomRow?,offset?})` 先按完整实例合并孔段，再按宿主组合、轴向与判断依据归组。`headSide` 是从杆头方向找到的首层候选，`diameterContrast` 只表示两侧孔径的差别。`target` 和 `receiverCandidate` 不证明夹持、螺纹或实际紧固。独立附件仅在唯一杆件覆盖宿主且同一杆段与附件孔层正重叠时归入该杆组。`coincidentPoints` 提示有实例共用同一位置点，仍按不同路径保留。`materials` 按实例计量，不按孔段或投影点计量。筛选生产紧固件行仍返回整组，跨筛选不能重复累计。`summary.groupedInstances` 与 `unlocatedMatches` 是全机统计。
+
+`operationCandidates` 按当前可读工序重新查询，列出登记路径、已有目标件分料或名称线索。无依据、证据冲突、截断和多个候选保留待核，不写工序。由 Agent 对照 `assembly_materials` 及 `process_search`、`process_evidence` 的原格核对阶段和适用条件。仅主 Agent 可传最近一页的 `inspectionId` 和 `groupId` 调 `cad_group_views`，归档定位、局部配合与紧固位置三图。红圈是投影，不是装配顺序。翻页、切换完整性检查或变更受控来源后须重取目标页。
+
+### 中心向外紧固路线草稿
+
+主 Agent 用 `cad_tightening_route({inspectionId,groupId,page?})` 为最近一页装配组中的 `headSide` 组逐张生成编号图。只接受 2–999 个完整杆件点，投影中心距不超过 0.1 mm 的点须先核实。点与 `pointOccurrences` 一一对应，不使用含附件的 `members` 排序。以垂直装入方向的孔心投影包围框中心为基准，半径按 0.001 mm 取整后递增，同距按完整路径排序。该规则是几何建议，不推断工具可达性、扭矩、标准适用性或紧固遍数。
+
+一次取一张图，从第 0 页开始，按 `next` 续取；图页按空间区域拆分，编号不重置。`steps` 给出 `number`、`occurrence`、世界坐标 `point`、`radiusMm` 和实际图像 `pixel`。检查所有页覆盖 1 至 `total`；同一被装件的其他组不会自动合并。图像作为草稿归档，不改工序。工艺依据通过 `process_search` 和 `process_evidence` 另核，限定词、工序阶段不符或标准另有顺序时不采用这份建议。
+
+`cad_tightening_route` 的 `strategy` 默认为 `centerOut`。可选 `crossBalanced` 按上述顺序从内到外分带，每带最多 8 件、相对该带最小半径的差不超过最大半径的 2.5%（微米取整）。保留首颗，此后在当前带剩余孔位中优先选择与上一颗相对中心夹角最大的点，跨带延续上一个方向。`oppositePrevious` 表示夹角大于 90°，无方向时为 null。`oppositeCount` 统计整组，不能跨图重复相加。该策略不是有限元分析，也不保证每一步都能交叉。
+
+`process_tightening` 通过同一检查页、装配组和 `strategy` 复算路线摘要，不出图、不写页面。`stages` 接收 1 至 3 个不同阶段，按 `initial`、`final`、`retighten` 返回。每项用 `stage` 及 `process_evidence` 的原格定位参数，不能传入力矩或公称直径。只有所有杆件均匹配同一无争用、无已知规格冲突的生产物料行，才取其明确的公称直径。规格候选不是已确认的物料。仅解析原格中明确阶段、规格、定值和单位；混合说明、隐藏行、版本冲突、范围、错规格等保留原格与 `issue`。同格可用顿号分列不同规格；任一规格重复时不取值。`routeRequirement` 保留原格明确的路线要求。原格要求交叉紧固而未选交叉策略或未实现步步对侧时，返回 `crossOrderUnverified`，不返回力矩。`applicability` 始终为 `unconfirmed`，须独立确认阶段适用性和路线要求。
+
+### 全机装配依赖图与路线核对
+
+`cad_assembly_graph({offset?,includeParts?})` 不按 BOM 行筛选。完整建立几何图后再核对路线、识别环和分页。`group` 记录全部装配组及宿主关系。仅对能从杆头方向识别被装件的组尝试 `axisOnly` 检查，使用 `crossBalanced` 的编号。`precedence` 记录“被装件就位 → 具体杆件紧固”和“具体杆件紧固 → 外部遮挡件就位”候选。即使编号或轴线检查失败，也保留已知的就位候选。`access:unchecked` 表示轴线未核实，`partial` 表示未查或该批有内核警告。`unscannedHeadPositions` 统计未能执行轴线检查的杆件，`route.comparableEdges` 只统计能比较不同工序顺序的候选。宿主、同一组、无实例路径的命中仅列 `review`。未查组、未定位件、内核警告分别报告。`summary` 是全图统计，不能跨页相加。
+
+非紧固件用 `includeParts:true`，每页保持一致。检查有直属世界实体、没有已识别紧固件或争用线索的实例。`partInterface` 的 `localFaceContact` 核对相邻孔口同环四点是否同时命中两侧且法向相反。`coaxialNesting` 要求不同实例外圆和孔层的轴偏差不超过 0.001 mm、投影重叠超过 0.001 mm、外径不大于孔径（容许数值舍入），并核对重叠段中部四向外圆和内壁法向。`a` 是外圆件，`b` 是孔件。`axialOverlapMm` 不是插入行程，`radiusDifferenceMm` 不是最小间隙。半径差超过 0.001 mm 时向孔壁查四条径向线，`intermediateObserved` 保留线段中间的实例，`partial` 包括同批内核警告和未命中预期孔壁。未命中不排除遮蔽或其他夹层，`nominalCoincidence` 不证明压配。`summary.coverage.parts` 只统计相关孔口和截面，不覆盖无孔贴合或任意曲面。
+
+按 `next` 传 `offset`，`graphId` 不同则从首页重取。几何缓存在 STEP 会话中，工序每次按当前权限重读。仅使用有归档来源的直接分料、明确登记且无待确认指认的完整路径。重述、检验、测试、不投料和不可读工序不能证明先后。按项目路线数组比较，不按工序代号字典序比较。`inOrder`、`inverted`、`sameOperation`、`conflict`、`unresolved` 分别表示登记顺序相符、倒置、同工序待核步骤、登记冲突和证据不足。
+
+主 Agent 可调用 `cad_route_draft({graphId,offset?,stageSources?,export?})`。只用当前整机图，重核项目、STEP、BOM、路线和实例登记。原路线按 `existing` 保留。按完整路径合并就位动作，根据依赖分层，再按装配组、层级、登记和物料状态归并紧固动作。`level` 不是工序号，同层不推断先后或可并行；循环及其下游的层级为空。`hold` 表示暂缓，不能把其他建议视为放行。按 `dependency` 核对局部先后，不扩大为整组依赖。`batch` 是本草稿内紧固动作与杆件清单的关联键。拆批时只列本批杆件，依赖整组顺序的力矩留空。`prerequisiteBatches` 供定位前置杆件，不表示整个批次都构成遮挡。`hint` 只是名称线索，`material` 每个路径一条，`bom` 对比单机数量和模型关联数。未可靠定位的实例不分摊到工序。
+
+启用非紧固件后，`partAction` 按无序实例对合并截面。`alignFaces` 核对孔口与端面，`alignBore` 核对外圆对正，`checkLayers` 核对中间层，`checkNesting` 复核证据不完整的嵌套。`interfaceId` 关联原截面和已有就位动作。两端登记分别读取，不靠最终位置判定工序顺序。Excel 增加「零件动作待核」「零件截面证据」，这些动作不增加原有投料或前置边。
+
+主 Agent 用 `cad_insertion_path({graphId,interfaceId,site})` 核对一个 `partInterface` 孔位。合并该关系同孔的两端及已命中中间件（合计最多 5 个无子件实例）。只读 SolidCraft B-Rep，在同一世界轴线上取 48 个截面，每截面采轴心、16 个等距半径及实测特征半径内外侧的四向点。仅 `inside` 算实体内点。将试移件的内部采样点沿轴逐格平移，若落到固定件已验证的内部点，返回首个见证及命中步号。`exitDirection` 从最终位置退出，`insertionDirection` 与之相反。`baselineCheck` 对单实体零件对另做原位布尔求交。`baselineOverlap` 表示原位内点或正体积交集已命中，优先核实设计；`shiftOverlap` 表示原位未报告正交集、采样未命中而移位命中。`baselineUnchecked` 表示移位有见证但原位求交未完成或为多实体，不能判定新增干涉。不推断首次接触距离或强制后装。`insufficientSamples` 和 `noSampleHit` 均不能判定可达。默认只核对局部，不改变装配约束。传 `includeWorld:true` 时以参与件世界盒沿正负轴各扩展 47 个步距，在整机中筛出邻体（最多 48 对试移件与邻体比较，超限拒绝，不截断）。沿原网格向两端延伸，按完整实例路径汇总可被移动内点覆盖的邻体采样；所有单实体邻件对都另做原位求交，包括采样线未覆盖的邻件。`world.neighbors` 列出送检点次和内点数，`world.pairs` 与局部 `pairs` 分列。`world.plans` 比较同孔参与件的所有非空组合，组合内部只保留原位重叠和求交未确认；外部固定件在指定方向有移位重叠时才列入 `installAfterCandidates`，同一固定件已有原位冲突或移位命中待核则不建议后装。方案未证明能预装、能退出整机或整段连续路径可达，不写入装配图和正式路线。整机草稿另附「整机邻件试移」「预装方案比较」。`cad_route_draft` 传同一图最近一次试移的 `pathId`，翻页保持一致，导出时增加「轴向试移」表。
+
+`stageSources` 每次最多 8 组，格式为 `[{groupId,stages}]`，阶段出处沿用 `process_tightening`。每阶段分开读原格，不确定的力矩留空，适用性待确认。按 `next` 翻页时不换出处，仅合并同一 `draftId`。有写入权限时在首页传 `export:true`，归档全量独立 Excel 草稿；不是 `generate` 修订，不写回项目路线、分料或工序页面。
+
+动作和工序分别检查强连通分量。紧固件本身先就位后紧固；同工序内部先后不形成工序自环。`actionCycle`、`operationCycle` 是候选环编号，不将仅位于环下游的动作标为环。路线含义仍需按工序、工具、阶段复核，不能由登记或几何无冲突推断可生产。
+
+### 装配依赖与工具操作空间
+
+`cad_tool_access({inspectionId,groupId,strategy?,occurrence?,offset?,tool?})` 是只读工具，复核最近一页 `cad_assembly_groups` 的项目、STEP、BOM 和匹配依据。只处理杆头方向明确、轴向平行世界坐标轴的组。按编号图策略返回组内序号，单颗组无路线编号。可用 `occurrence` 精查一颗，整组用 `offset` 按 `next` 翻页。批查时，单颗外界无法核实时返回 `origin:null`、`status:unchecked` 和原因，其余杆件照常检查。页内统计和依赖不能外推到未查部分。
+
+以孔轴和杆件直属实体头侧世界外界确定起点，沿装入反方向对当前显示实体发射精确 B-Rep 射线。默认 `axisOnly` 不限制距离。`tool` 传 `path`、`sha256`、工作表 `sheet`、原格 `cell` 及 ZIP 的 `member`。可见字面量如“工具外径=8 mm，检查长度=50 mm”，不接受公式缓存或调用方传入的尺寸。`sampledCylinder` 在指定长度内检查中心和半径 50%、100% 两圈各八条线。不是完整扫掠体求交，不检查工具姿态、手柄、批头啮合、径向余量或夹具。`distanceMm` 是采样线上到命中面的轴向距离，不是最小净空。
+
+`obstructionObserved` 是采样命中；`noAxisHit`、`noSampleHit` 和 `unchecked` 都不表示可达。宿主、同组成员及其上下级路径、无实例路径的根实体只列复核。其余实体形成 `tightenFirst` 到 `installAfterCandidate` 的条件依赖；`relatedHostGroups` 最多列 16 个遮挡件作为宿主出现的组，`relatedHostGroupCount` 保留全数。需确认阻挡件当时是否就位、复紧阶段是否仍可接近、是否可换工具或方向。工具不会写入工序、调整次序或确认工艺。
+
+### 夹持厚度与旋合长度
+
+`cad_relations` 的 `fit` 结果包含 `fitId` 和每对实体的 `joint`。对明确的直杆和相接的大径头，按实际头部方向检查头下及层间支承环的四个方位，两侧均命中且外法向相反才报告支承跨度。支承面到有依据的内螺纹承接件之间的距离为几何夹持厚度，不代表已施加预紧力。分段轴、台阶孔、间隙、层序不明等保留待核。SolidCraft 的 `thread_engagements` 在同一实体对有多处啮合时只给最长一段；只引用模型旋合长度，不当作逐孔实际完整牙长。
+
+`process_engagement` 接受最近一次精查的 `fitId`、从 0 起的 `pairIndex` 和 `process_evidence` 的文件及格号参数。Studio 复核项目、STEP、物料匹配与标准摘要，回读原格。仅识别明确的正向旋合长度下限，例如“大于 2d”和“不小于 2d”。公称直径依据明确公制螺纹或可靠生产 BOM 规格，不能从实测杆径推断。`satisfies`、`belowRequirement` 只表示所选不等式的比较结果，`unknown` 保留原因。版本不一致、歧义条款、未查、只有穿入量等情况不能判定符合。仍须核对客户、工位、阶段及其他适用条款。
+
+**长度防错**。`cad_relations(mode:"fit")` 的 `bodyPairs[i].joint.length` 区分可靠 BOM 标称长度、直杆圆柱跨度和头下实长。倒角会缩短圆柱段；仅对简单同轴杆头，核实头下与最外端两个横向精确平面及命中面后测长。斜放件的世界包围盒可能超出真实端面；此时另沿轴心从外向内拾取并核对实际命中，只报 `axisOnly` 和 `axisLengthMm`，不用轴心距离推断整体最外界或模型上限。标称尺寸只读明确按头下计长的单一公制规格，沉头、组合规格、疑似螺距等不作长度比较。长度或直径相差超过 0.001 mm 只标出数值差异，不替代制造公差。`mixedProfileCandidate` 给出同一可靠物料行中圆柱轮廓不同的另一个实例，不判混装。`blindFloor.gapMm` 是沿装入方向从杆端到已核实平底的轴向距离，近零提示顶底，负值提示越过底面。钻尖和未核实的孔底不推算。实体对只覆盖轴段有交叠的候选，不保证发现未进入孔层的短件。
+
+`process_engagement` 的 `feasibility` 分别以标称和模型头下长度做乐观上限判断。承接层和夹持厚度有依据时，另在 `receivingLayer` 扣除夹持并按可核实的孔深限幅，不将层内结果套到实体对。例如下限为严格大于 8 mm，头下仅 8 mm 是 `insufficient`；若下限为不小于 8 mm，则只是 `notExcluded`。没有实际螺纹证据时，`comparison` 仍是 `unknown`。`reviewLocations` 按当前可读工序的物料实例登记和非隐藏 CAD 选取精确定位，图位引用不等于用料登记。返回的是复核线索，不写入复审结论或变更工序。
 
 ### 无路线调查
 

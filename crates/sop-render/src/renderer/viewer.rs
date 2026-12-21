@@ -35,6 +35,13 @@ pub struct PickHit {
     pub depth: Option<f64>,
 }
 
+/// 仅对工具检查保留根实体命中；它没有可用于派生装配顺序的实例路径。
+pub struct AccessHit {
+    pub occurrence: Option<String>,
+    pub point: Vec3,
+    pub depth: f64,
+}
+
 impl Renderer {
     /// 把当前模型的显示网格导出为 GLB 写到 `out`。先写进会话可写的工作目录，核对文件头后再移过去，
     /// `out` 要么不出现，要么是完整文件。
@@ -53,6 +60,105 @@ impl Renderer {
         direction: [f64; 3],
     ) -> Result<Option<PickHit>, RenderError> {
         pick(self.session.as_mut(), origin, direction)
+    }
+
+    /// 只用直属实体确定工具起点，不让子装配的外界移走杆头基准。
+    pub fn access_bounds(
+        &mut self,
+        occurrence: &str,
+    ) -> Result<sop_model::CadCandidateBounds, RenderError> {
+        let (_, value) = self.placed_occurrence(occurrence)?;
+        let bounds = value["bodies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["path"] == value["path"])
+            .filter_map(|b| crate::camera::Bounds::from_json(&b["bbox"]))
+            .reduce(crate::camera::Bounds::union)
+            .ok_or_else(|| RenderError::Invalid("紧固件没有直属实体".into()))?;
+        Ok(sop_model::CadCandidateBounds {
+            min: bounds.min,
+            max: bounds.max,
+        })
+    }
+
+    /// 同向工具检查线。引擎若跳过实体，保留命中，但不能以空结果排除遮挡。
+    pub fn access_rays(
+        &mut self,
+        origins: &[Vec3],
+        direction: Vec3,
+    ) -> Result<(Vec<Vec<AccessHit>>, usize), RenderError> {
+        let probes = origins
+            .iter()
+            .map(|&origin| (origin, direction))
+            .collect::<Vec<_>>();
+        self.interface_rays(&probes)
+    }
+
+    pub fn interface_rays(
+        &mut self,
+        probes: &[(Vec3, Vec3)],
+    ) -> Result<(Vec<Vec<AccessHit>>, usize), RenderError> {
+        if !(1..=1024).contains(&probes.len())
+            || probes.iter().any(|(o, d)| {
+                !o.iter().chain(d).all(|v| v.is_finite()) || (dot(*d, *d) - 1.).abs() > 1e-6
+            })
+        {
+            return Err(RenderError::Invalid("检查线数量或方向无效".into()));
+        }
+        let rays = probes
+            .iter()
+            .map(|(origin, direction)| json!({"origin":origin,"dir":direction}))
+            .collect::<Vec<_>>();
+        let result = self.session.command(
+            "view.pick",
+            json!({"rays":rays,"all":true}),
+            super::INSPECTION_TIMEOUT,
+        )?;
+        let entries = result["hits"]
+            .as_array()
+            .filter(|v| v.len() == probes.len())
+            .ok_or_else(|| RenderError::Protocol("检查线与返回项数不符".into()))?;
+        let warnings = match result.get("warnings") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Array(rows)) => rows.len(),
+            _ => return Err(RenderError::Protocol("射线警告格式无效".into())),
+        };
+        let mut batches = Vec::with_capacity(entries.len());
+        for (&(origin, direction), entry) in probes.iter().zip(entries) {
+            let mut batch = Vec::new();
+            for item in hits(entry)? {
+                let occurrence = if item["occurrence"].is_null()
+                    || item["occurrence"].as_array().is_some_and(Vec::is_empty)
+                {
+                    None
+                } else {
+                    Some(hit(item)?.occurrence)
+                };
+                let point = vec3(item.get("point"))
+                    .ok_or_else(|| RenderError::Protocol("工具射线缺少命中坐标".into()))?;
+                let offset = [0, 1, 2].map(|i| point[i] - origin[i]);
+                let depth = dot(offset, direction);
+                if !depth.is_finite()
+                    || depth < 0.
+                    || (0..3).any(|i| (offset[i] - depth * direction[i]).abs() > 0.001)
+                    || item["depth"]
+                        .as_f64()
+                        .is_some_and(|d| (d - depth).abs() > 0.001)
+                {
+                    return Err(RenderError::Protocol(
+                        "工具射线命中不在所查方向或深度不符".into(),
+                    ));
+                }
+                batch.push(AccessHit {
+                    occurrence,
+                    point,
+                    depth,
+                });
+            }
+            batches.push(batch);
+        }
+        Ok((batches, warnings))
     }
 
     /// 沿视线找到 `occurrence`（完整实例路径，含其下级）的第一处精确命中，同时给出挡在前面的实例。

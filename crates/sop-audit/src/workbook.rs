@@ -11,6 +11,8 @@ use crate::dom::Element;
 use crate::error::{AuditError, Result};
 use crate::print_area::PrintArea;
 
+pub mod flow;
+
 const RECEIPT_UNPACKED_BYTES: u64 = 32 * 1024 * 1024;
 const RECEIPT_PARTS: usize = 2048;
 const RECEIPT_SHEETS: usize = 128;
@@ -49,6 +51,9 @@ pub struct Sheet {
     /// 有 `ht` 的行，单位磅。
     pub row_heights: BTreeMap<u32, f64>,
     hidden_rows: BTreeSet<u32>,
+    hidden_columns: Vec<std::ops::RangeInclusive<u32>>,
+    formula_cells: BTreeSet<CellRef>,
+    formula_ranges: Vec<(CellRef, CellRef)>,
     print_area: Option<PrintArea>,
     /// 登记了宽度的列，相邻同宽的合成一段；写法不同而宽度相同的文件读出来一样。
     pub columns: Vec<ColumnWidth>,
@@ -155,6 +160,17 @@ impl Workbook {
     /// 只看单元格和绘图层时用：不解包 `xl/media/` 下的图片，图片形状的 `media` 为空。
     pub fn open_without_media(bytes: &[u8]) -> Result<Self> {
         Self::open_with_limit(bytes, None, true)
+    }
+
+    /// 只读工艺资料中的表格和绘图 XML，沿用凭证解包上限，不展开图片。
+    pub fn open_reference(bytes: &[u8]) -> Result<Self> {
+        let book = Self::open_with_limit(bytes, Some(RECEIPT_UNPACKED_BYTES), true)?;
+        let mut names = BTreeSet::new();
+        if book.sheets.len() > RECEIPT_SHEETS || book.sheets.iter().any(|s| !names.insert(&s.name))
+        {
+            return Err(AuditError::Xml("工作表过多或名称重复".into()));
+        }
+        Ok(book)
     }
 
     fn open_with_limit(bytes: &[u8], mut remaining: Option<u64>, skip_media: bool) -> Result<Self> {
@@ -337,8 +353,17 @@ impl Workbook {
             .map(Vec::as_slice)
     }
 
+    /// 只读单元格与合并区。工艺条款不依赖图片和绘图关系是否完整。
+    pub fn table(&self, name: &str) -> Result<Sheet> {
+        self.read_sheet(name, false)
+    }
+
     /// 读出一张工作表。
     pub fn sheet(&self, name: &str) -> Result<Sheet> {
+        self.read_sheet(name, true)
+    }
+
+    fn read_sheet(&self, name: &str, drawings: bool) -> Result<Sheet> {
         let entry = self
             .sheets
             .iter()
@@ -349,6 +374,8 @@ impl Workbook {
         let mut cells = BTreeMap::new();
         let mut row_heights = BTreeMap::new();
         let mut hidden_rows = BTreeSet::new();
+        let mut formula_cells = BTreeSet::new();
+        let mut formula_ranges = Vec::new();
         if let Some(data) = root.child("sheetData") {
             let mut next_row = 1;
             for row in data.children_named("row") {
@@ -356,7 +383,9 @@ impl Workbook {
                     Some(v) => parse_num::<u32>(v, "行号")?,
                     None => next_row,
                 };
-                next_row = r + 1;
+                next_row = r
+                    .checked_add(1)
+                    .ok_or_else(|| AuditError::Xml("行号超出范围".into()))?;
                 if matches!(row.attr("hidden"), Some("1" | "true")) {
                     hidden_rows.insert(r);
                 }
@@ -373,6 +402,13 @@ impl Workbook {
                         },
                     };
                     next_col = at.col + 1;
+                    if let Some(formula) = c.child("f") {
+                        formula_cells.insert(at);
+                        // 数组公式只有首格含 f，其余格可能只有缓存值。保留矩形，不展开整列。
+                        if let Some(range) = formula.attr("ref").filter(|s| s.contains(':')) {
+                            formula_ranges.push(parse_range(range)?);
+                        }
+                    }
                     if let Some(text) = self.cell_text(c)? {
                         cells.insert(at, text);
                     }
@@ -380,17 +416,21 @@ impl Workbook {
             }
         }
 
-        let mut columns: Vec<ColumnWidth> = Vec::new();
-        if let Some(cols) = root.child("cols") {
+        let mut columns = Vec::new();
+        let mut hidden_columns = Vec::new();
+        for cols in root.children_named("cols") {
             for c in cols.children_named("col") {
-                columns.push(ColumnWidth {
-                    min: parse_num(c.attr("min").unwrap_or("0"), "列号")?,
-                    max: parse_num(c.attr("max").unwrap_or("0"), "列号")?,
-                    width: c.attr("width").map(|w| parse_num(w, "列宽")).transpose()?,
-                });
+                let min = c.attr("min").map_or(Ok(0), |v| parse_num(v, "列号"))?;
+                let max = c.attr("max").map_or(Ok(0), |v| parse_num(v, "列号"))?;
+                let width = c.attr("width").map(|w| parse_num(w, "列宽")).transpose()?;
+                if matches!(c.attr("hidden"), Some("1" | "true")) || width == Some(0.0) {
+                    hidden_columns.push(min..=max);
+                }
+                if width.is_some() {
+                    columns.push(ColumnWidth { min, max, width });
+                }
             }
         }
-        columns.retain(|c| c.width.is_some());
         columns.sort_by_key(|c| c.min);
         let columns = columns
             .into_iter()
@@ -415,7 +455,7 @@ impl Workbook {
         merges.sort();
 
         let mut shapes = Vec::new();
-        if let Some(rid) = root.child("drawing").and_then(|d| d.attr("id")) {
+        if drawings && let Some(rid) = root.child("drawing").and_then(|d| d.attr("id")) {
             let rels = self.rels(&entry.path)?;
             let drawing = rels
                 .iter()
@@ -430,6 +470,9 @@ impl Workbook {
             cells,
             row_heights,
             hidden_rows,
+            hidden_columns,
+            formula_cells,
+            formula_ranges,
             print_area: entry.print_area.clone(),
             columns,
             merges,
@@ -573,8 +616,23 @@ impl Workbook {
 }
 
 impl Sheet {
-    pub(crate) fn row_hidden(&self, row: u32) -> bool {
+    pub fn row_hidden(&self, row: u32) -> bool {
         self.hidden_rows.contains(&row)
+    }
+
+    /// CellRef 的列从 0 起，XML 的 min、max 从 1 起。
+    pub fn column_hidden(&self, col: u32) -> bool {
+        self.hidden_columns
+            .iter()
+            .any(|range| range.contains(&(col + 1)))
+    }
+
+    pub fn has_formula(&self, at: CellRef) -> bool {
+        self.formula_cells.contains(&at)
+            || self.formula_ranges.iter().any(|(a, b)| {
+                (a.row.min(b.row)..=a.row.max(b.row)).contains(&at.row)
+                    && (a.col.min(b.col)..=a.col.max(b.col)).contains(&at.col)
+            })
     }
 
     /// 扩到文件实际的合并区，只有所有行都隐藏才算整个内容区不可见。
