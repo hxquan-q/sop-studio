@@ -61,7 +61,21 @@ export default defineConfig({
     strictPort: true,
     proxy: { "/api": process.env.SOP_API ?? "http://127.0.0.1:5180" },
   },
-  build: { outDir: "dist", emptyOutDir: true },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("/three/")) return "three";
+          if (id.includes("/shiki/") || id.includes("/@shikijs/") || id.includes("/streamdown/") || id.includes("/react-markdown/") || id.includes("/remark-") || id.includes("/rehype-")) return "markdown";
+          if (id.includes("/radix-ui/") || id.includes("/@radix-ui/") || id.includes("/cmdk/") || id.includes("/lucide-react/")) return "ui-vendor";
+          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) return "react-vendor";
+        },
+      },
+    },
+  },
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
