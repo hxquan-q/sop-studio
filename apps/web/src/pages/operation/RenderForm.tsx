@@ -178,6 +178,21 @@ export function RenderForm({ page, ingest, slots, start, close, fill, currentVie
           </select>
         </Field>
       </div>
+      {slots.length > 0 && (
+        <div aria-hidden="true" className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {slots.map((slot, index) => {
+            const used = occupied(index);
+            return (
+              <span key={slot} className={used
+                ? "inline-flex items-center gap-1 rounded-full border border-primary/35 bg-primary-soft px-2 py-0.5 font-mono text-primary"
+                : "inline-flex items-center gap-1 rounded-full border border-dashed border-border bg-muted/30 px-2 py-0.5 font-mono text-muted-foreground"}>
+                <span>{index + 1} · {slot}</span>
+                <span>{used ? "已有" : "空闲"}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
       <Field>
         <FieldLabel htmlFor={`${fieldId}-intent`}>图示说明</FieldLabel>
         <Input id={`${fieldId}-intent`} name="intent" required defaultValue={page.header.operationName} />

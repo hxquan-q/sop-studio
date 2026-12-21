@@ -60,13 +60,33 @@ export function LiveWorksheet({ projectId, page, assetUrl, cell, visit }: Pick<G
   const count = last?.count ?? 1;
   const index = useMemo(() => preview && indexSheet(preview), [preview]);
   return <div className="flex h-full min-h-0 flex-col">
-    {(count > 1 || preview) && <div className="flex min-h-7 shrink-0 items-center gap-2 border-b px-2">
-      {count > 1 && <nav aria-label="工序工作表分页" className="flex shrink-0 items-center gap-2">
-        <Button type="button" size="icon-sm" variant="ghost" aria-label="上一张工作表" disabled={part === 1} onClick={() => setPart(part - 1)}><ChevronLeft /></Button>
-        <output className="text-sm tabular-nums">{part} / {count}</output>
-        <Button type="button" size="icon-sm" variant="ghost" aria-label="下一张工作表" disabled={part >= count} onClick={() => setPart(part + 1)}><ChevronRight /></Button>
+    {(count > 1 || preview) && <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-b border-border/70 bg-muted/25 px-2 py-1">
+      {count > 1 && <nav aria-label="工序工作表分页" className="flex shrink-0 items-center gap-1">
+        <Button type="button" size="icon-xs" variant="ghost" aria-label="上一张工作表" disabled={part === 1} onClick={() => setPart(part - 1)}><ChevronLeft /></Button>
+        {count <= 8 && (
+          <div className="flex items-center gap-0.5">
+            {Array.from({ length: count }, (_, index) => {
+              const target = index + 1;
+              return (
+                <Button key={target} type="button" size="xs" variant={part === target ? "secondary" : "ghost"}
+                  aria-current={part === target ? "page" : undefined}
+                  aria-label={`第 ${target} 张工作表`}
+                  className={cn("h-6 min-w-6 px-1.5 font-mono text-[11px] tabular-nums",
+                    part === target && "bg-background text-foreground shadow-xs")}
+                  onClick={() => setPart(target)}>
+                  {target}
+                </Button>
+              );
+            })}
+          </div>
+        )}
+        <output className="px-1 text-xs text-muted-foreground tabular-nums">{part} / {count}</output>
+        <Button type="button" size="icon-xs" variant="ghost" aria-label="下一张工作表" disabled={part >= count} onClick={() => setPart(part + 1)}><ChevronRight /></Button>
       </nav>}
-      {preview && <span className="truncate font-mono text-xs">{preview.sheet}</span>}
+      {preview && <span className="truncate font-mono text-xs text-foreground/85">{preview.sheet}</span>}
+      {count > 1 && <span className="ml-auto shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+        {part === 1 ? "主表" : `续页 ${part - 1}`}
+      </span>}
     </div>}
     {!current ? <div role="status" className="flex items-center gap-2 p-4 text-sm text-muted-foreground">
       <Spinner aria-hidden="true" />正在读取工作表…

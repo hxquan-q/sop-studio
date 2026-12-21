@@ -18,6 +18,8 @@ import {
   headerFieldLabels,
   materialAttrLabels,
   operationKindLabels,
+  panelPosition,
+  panelPositionLabel,
   refLabel,
   roleLabel,
   signRoleLabels,
@@ -58,7 +60,19 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
         { label: "身份", value: roleLabel(line.role) ?? "直接投料" },
         { label: materialAttrLabels.qtyPage, value: formatQuantity(line.qtyPage), emphasis: ref.attr === "qtyPage" },
         { label: materialAttrLabels.qtyProduct, value: formatQuantity(line.qtyProduct), emphasis: ref.attr === "qtyProduct" },
-        { label: "装配实例", value: line.occurrences.length > 0 ? line.occurrences.length : "" },
+        {
+          label: "装配实例",
+          value: line.occurrences.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {line.occurrences.slice(0, 6).map((occ) => (
+                <code key={occ} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] wrap-anywhere">{occ}</code>
+              ))}
+              {line.occurrences.length > 6 && (
+                <span className="self-center text-[11px] text-muted-foreground tabular-nums">等 {line.occurrences.length} 处</span>
+              )}
+            </div>
+          ) : "",
+        },
       ];
       if (part) rows.push({ label: "标准件", value: part.spec ? `${part.name} · ${part.spec}` : part.name });
       return { title: `物料 ${line.partNo}`, rows, sources: line.sources };
@@ -126,9 +140,11 @@ function inspect(ref: FieldRef, page: Page, project: Project, library: CompanyLi
       const panel = page.panels.find((item) => item.id === ref.id);
       if (!panel) return null;
       const view = project.views.find((item) => item.id === panel.viewId);
+      const pos = panelPosition(page.id, panel.id);
       const rows: FieldRow[] = [
         { label: "编号", value: <code className="font-mono text-xs">{panel.id}</code> },
         { label: "视图", value: <code className="font-mono text-xs">{panel.viewId}</code> },
+        ...(pos ? [{ label: "图位归属", value: panelPositionLabel(pos) }] : []),
         { label: "用途", value: view ? viewPurposeLabels[view.purpose] : "" },
         { label: "来源", value: view ? viewSourceLabels[view.source.kind] : "", emphasis: true },
       ];
@@ -238,11 +254,14 @@ export function FindingSection({ findings, onSelect }: { findings: Finding[]; on
 }
 
 export function PageSection({ page, cells }: { page: Page; cells: DraftCell[] }) {
+  const figurePages = new Set(page.panels.map((panel) => panelPosition(page.id, panel.id)?.figurePage ?? 1));
   const rows: FieldRow[] = [
     { label: "工作表", value: page.sheetName },
     { label: "版式", value: <code className="font-mono text-xs">{page.layoutId}</code> },
     { label: "物料", value: page.materials.length },
+    { label: "步骤", value: page.steps.length },
     { label: "图 / 标注", value: `${page.panels.length} / ${page.callouts.length}` },
+    ...(figurePages.size > 1 ? [{ label: "图纸页", value: `${figurePages.size} 张` }] : []),
     { label: "人工改写", value: page.overrides.length },
   ];
   if (cells.length > 0) rows.push({ label: "Agent 写入", value: `${cells.length} · ${roundsLabel(cells)}`, emphasis: true });
