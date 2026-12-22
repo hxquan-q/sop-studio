@@ -138,11 +138,11 @@ Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打
 
 主 Agent 用 `cad_assembly_sequence({graphId,offset?})` 批量核对全机装入路径并求解整机装配顺序，`graphId` 须来自 `includeParts:true` 的装配图。参与求解的零件与 `partInterface` 的非紧固件范围一致。检查方向取孔轴、嵌套截面和装配组轴线中出现最多的三条，其余计入 `skippedAxes`。每个零件在每条轴上至少取 8 条命中线，最多试 24 次。检查线贯穿整机，正反各取一次实体表面，同一条线供命中的所有零件共用，因此不受单次试移的行程和邻体数量限制。
 
-同一条线上，另一件位于退出一侧即记为该方向的阻挡。首末表面互相交错且重叠不超过 0.5 mm 时，按两件的相对位置只记一侧，并另列 `sequenceOverlap`；重叠更深或一件被另一件前后包住时两侧都记。求解从最终位置反向拆解：某方向上互相阻挡的零件只能一起移动，前方没有其他阻挡的零件集才能移出；紧固件未拆且被在位零件遮住时，它连接的宿主不能分开。每步移出总尺寸最小的一组，多件一起移出的记为子装配并继续拆解，倒序即候选顺序。
+同一条线上，另一件位于退出一侧即记为该方向的阻挡。首末表面互相交错且重叠不超过 0.5 mm 时，按两件的相对位置只记一侧，并另列 `sequenceOverlap`；重叠更深或一件被另一件前后包住时两侧都记。求解从最终位置反向拆解：某方向上互相阻挡的零件只能一起移动，前方没有其他阻挡的零件集才能移出；紧固件未拆且被在位零件遮住时，它连接的宿主不能分开。每步移出总尺寸最小的一组，多件一起移出的记为子装配并继续拆解，倒序即候选顺序。整机取线会漏掉很小的阻挡，因此求解后对每一步的移出件与仍在位的件，在投影重叠区内补到 24 条线，发现新阻挡就重新求解，直到所用的零件对都查过；`pairsRechecked` 是补查过的对数。补查仍是取样，不保证找出全部极小的阻挡。
 
-`sequenceStep` 按 `step` 排列，`assembly` 为 0 表示整机，其余为子装配编号；`subassembly` 指向整体装入的子装配。`action` 有 `base`、`place`、`placeAssembly`、`fasten`、`fitAccessory`、`locked`。`mustPrecede` 列出须在其后安装的零件，只在所选 `insertionDirection` 下成立；`openDirections` 是同样未见阻挡的方向数。`locked` 表示所查方向都拆不开，须另核斜向、转动、柔性装入或建模重叠，其中的排列不是先后。紧固步骤的 `access` 不是 `axisOnly` 时未查杆头通道，时点只按宿主就位推得。`routeIssues` 列出与登记工序倒置或冲突的先后。`partPath` 列出每件各方向的判定：`blocked`、`notSampled`、`noBlockObserved`，后者只表示所取检查线未见阻挡。`unassignedInstances` 是不知道紧固对象或身份有冲突而未排入的实例数。
+`sequenceStep` 按 `step` 排列，`assembly` 为 0 表示整机，其余为子装配编号；`subassembly` 指向整体装入的子装配。`action` 有 `base`、`place`、`placeAssembly`、`fasten`、`fitAccessory`、`prefit`、`locked`、`unsampled`。`prefit` 表示零件就位后够不着，须先把紧固件装到零件上；`unsampled` 是各方向都没取到检查线的零件，不判断先后。`mustPrecede` 列出须在其后安装的零件，只在所选 `insertionDirection` 下成立；`openDirections` 是求解时可选的方向数。`unplacedBlockers` 是所选方向上未归组实例和无宿主紧固组的阻挡数，它们不参与求解，不为零时须另核。随零件一起移动的紧固件只按杆头遮挡约束，不单独检查其伸出部分。`locked` 表示所查方向都拆不开，须另核斜向、转动、柔性装入或建模重叠，其中的排列不是先后。紧固步骤的 `access` 不是 `axisOnly` 时未查杆头通道，时点只按宿主就位推得。`routeIssues` 列出与登记工序倒置或冲突的先后。`partPath` 列出每件各方向的判定：`blocked`、`notSampled`、`noBlockObserved`，后者只表示所取检查线未见阻挡。`unassignedInstances` 是不知道紧固对象或身份有冲突而未排入的实例数。
 
-几何事实缓存在 STEP 会话中，登记变化后只重新求解。`cad_route_draft` 传同一图的 `sequenceId`，导出时增加「整机装配顺序」「批量装入路径」「原位浅重叠」表。结果是几何候选，不写回路线，也不替代 `cad_insertion_path` 对单处位置的实体求交。
+几何事实和求出的顺序缓存在 STEP 会话中，登记变化后只重新核对先后。`cad_route_draft` 传同一图的 `sequenceId`（不与 `pathId` 同传），导出时增加「整机装配顺序」「批量装入路径」「原位浅重叠」表。结果是几何候选，不写回路线，也不替代 `cad_insertion_path` 对单处位置的实体求交。
 
 `stageSources` 每次最多 8 组，格式为 `[{groupId,stages}]`，阶段出处沿用 `process_tightening`。每阶段分开读原格，不确定的力矩留空，适用性待确认。按 `next` 翻页时不换出处，仅合并同一 `draftId`。有写入权限时在首页传 `export:true`，归档全量独立 Excel 草稿；不是 `generate` 修订，不写回项目路线、分料或工序页面。
 

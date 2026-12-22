@@ -26,7 +26,7 @@ pub(super) fn schema() -> Value {
         json!({"graphId":text("本项目最新 cad_assembly_graph 返回的 graphId"),
         "offset":{"type":"integer","minimum":0},"export":{"type":"boolean","description":"首页同时归档完整独立 Excel 草稿"},
         "pathId":text("可选，同一 graphId 最近一次 cad_insertion_path 的 pathId，翻页保持不变"),
-        "sequenceId":text("可选，同一 graphId 的 cad_assembly_sequence 返回的 sequenceId，翻页保持不变"),
+        "sequenceId":text("可选，同一 graphId 的 cad_assembly_sequence 返回的 sequenceId，翻页保持不变，不与 pathId 同用"),
         "operationId":text("可选，只查此工序相关的编制依据；翻页保持不变，不与 export、pathId 或 sequenceId 同用"),
         "stageSources":process::draft_stages_schema()}),
         &["graphId"],
@@ -38,6 +38,12 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
     if q.operation_id.is_some() && (q.export || q.path_id.is_some() || q.sequence_id.is_some()) {
         return Err(ApiError::bad_request(
             "按工序查依据时不能同时导出整机草稿、带入试移报告或装配顺序",
+        ));
+    }
+    // 两份依据的工作表合起来会超过单份草稿的上限。
+    if q.path_id.is_some() && q.sequence_id.is_some() {
+        return Err(ApiError::bad_request(
+            "pathId 与 sequenceId 分两份草稿带入，一次只传一个",
         ));
     }
     if q.export {

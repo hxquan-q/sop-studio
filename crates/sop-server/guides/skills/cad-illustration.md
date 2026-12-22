@@ -52,7 +52,7 @@
 
 主 Agent 用 `cad_assembly_sequence({graphId})` 批量检查全机零件并求解顺序，`graphId` 取自 `cad_assembly_graph({includeParts:true})`。首次运行需十几分钟，收到通知后用相同参数取回，按 `next` 传 `offset`，只合并同一 `sequenceId`。先看 `summary`：`lockedParts` 是所查方向拆不开的零件，`partsBelowLineTarget` 是依据较弱的零件，`unassignedInstances` 未排入顺序。
 
-按 `step` 读 `sequenceStep`。`insertionDirection` 是装入方向，可用作爆炸图或箭头方向的候选；`mustPrecede` 只在该方向下成立。`placeAssembly` 先完成 `subassembly` 内的步骤再整体装入。`access` 不是 `axisOnly` 的紧固步骤，核对是否会被后装件遮住。`routeIssues` 要回查两端工序登记。结果只作几何候选，与工艺原格或工程师要求不一致时以后者为准，用 `sequenceId` 调 `cad_route_draft` 导出，不直接改工序。
+按 `step` 读 `sequenceStep`。`insertionDirection` 是装入方向，可用作爆炸图或箭头方向的候选；`mustPrecede` 只在该方向下成立。`unplacedBlockers` 不为零时，该方向还有未参与求解的紧固件，须另核。`placeAssembly` 先完成 `subassembly` 内的步骤再整体装入。`access` 不是 `axisOnly` 的紧固步骤，核对是否会被后装件遮住。`routeIssues` 要回查两端工序登记。结果只作几何候选，与工艺原格或工程师要求不一致时以后者为准，用 `sequenceId` 调 `cad_route_draft` 导出，不直接改工序。
 
 ### 全机装配依赖图
 

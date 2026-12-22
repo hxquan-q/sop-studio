@@ -932,11 +932,15 @@ fn solidcraft_stdio_peer() -> Result {
                         for r in params["rays"].as_array().ok_or("rays")? {
                             let [x, y, _]: [f64; 3] = serde_json::from_value(r["origin"].clone())?;
                             let up = r["dir"][2].as_f64().ok_or("axis")? > 0.;
-                            // 下板 2、上板 3，螺钉 7 压在上板上。
-                            hits.push(json!(
-                                [(2, 0., 3.), (3, 4., 7.), (7, 7., 11.)]
-                                    .map(|(id, lo, hi)| json!({"occurrence":[id],"point":[x,y,if up {lo} else {hi}]}))
-                            ));
+                            // 下板 2、上板 3，螺钉 7 压在上板上。整机取线各只碰到一块板，
+                            // 对两件补线时才同时命中。
+                            let pair = params["bodies"].is_array();
+                            let found = [(2, 0., 3.), (3, 4., 7.), (7, 7., 11.)]
+                                .into_iter()
+                                .filter(|(id, ..)| if pair { *id != 7 } else { (*id == 2) == (x < 26.) })
+                                .map(|(id, lo, hi)| json!({"occurrence":[id],"point":[x,y,if up {lo} else {hi}]}))
+                                .collect::<Vec<_>>();
+                            hits.push(json!(found));
                         }
                         json!({"hits":hits})
                     }
@@ -2361,6 +2365,7 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
     assert_eq!(summary["parts"], 2, "{summary}");
     assert_eq!(summary["unassignedInstances"], 1);
     assert_eq!(summary["lockedParts"], 0);
+    assert_eq!(summary["pairsRechecked"], 1);
     assert_eq!(summary["partsBelowLineTarget"], 0);
     let rows = order["items"].as_array().ok_or("items")?;
     let steps: Vec<_> = rows
@@ -2368,7 +2373,11 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
         .filter(|r| r["kind"] == "sequenceStep")
         .collect();
     assert_eq!(steps[0]["action"], "base");
+    assert_eq!(steps[0]["parts"], json!(["3"]));
     assert_eq!(steps[1]["action"], "place");
+    assert_eq!(steps[1]["parts"], json!(["2"]));
+    // 下板向下退出，装入方向朝上。
+    assert_eq!(steps[1]["insertionDirection"], json!([0., 0., 1.]));
     assert!(steps.len() > 2);
     assert!(
         steps[2..]
@@ -2404,7 +2413,10 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
         .tool("cad_route_draft", export.clone(), false)
         .await?;
     export["sequenceId"] = order["sequenceId"].clone();
-    let draft = studio.tool("cad_route_draft", export, true).await?;
+    let mut both = export.clone();
+    both["pathId"] = json!("path");
+    studio.tool("cad_route_draft", both, false).await?;
+    let draft = studio.tool("cad_route_draft", export.clone(), true).await?;
     assert_eq!(draft["summary"]["sequenceId"], order["sequenceId"]);
     let store = Store::open(studio.dir.path().join("studio"))?;
     let (_, bytes) =
@@ -2414,8 +2426,26 @@ async fn assembly_sequence_scans_once_and_exports_the_solved_order() -> Result {
         ("整机装配顺序", "基准件"),
         ("批量装入路径", "检查线未见阻挡"),
     ] {
-        assert!(book.table(sheet)?.cells.values().any(|s| s == text));
+        assert!(book.table(sheet)?.cells.values().any(|s| s.contains(text)));
     }
+    // BOM 变化后重查装配图，旧顺序的组下标不再适用。
+    fs::remove_file(studio.dir.path().join("rpc.sequence"))?;
+    let archive = store.project_file(PROJECT, "ingest.json")?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&archive)?)?;
+    record["bom"][0]["name"] = json!("垫圈");
+    fs::write(archive, serde_json::to_vec(&record)?)?;
+    studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), false)
+        .await?;
+    let fresh = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    assert_ne!(fresh["graphId"], graph["graphId"]);
+    export["graphId"] = fresh["graphId"].clone();
+    studio.tool("cad_route_draft", export, false).await?;
+    studio
+        .tool("cad_route_draft", json!({"graphId":fresh["graphId"]}), true)
+        .await?;
     Ok(())
 }
 

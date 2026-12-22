@@ -57,6 +57,8 @@ fn label(v: &Value) -> Value {
         "placeAssembly" => "子装配整体装入",
         "fasten" => "紧固",
         "fitAccessory" => "装附件",
+        "prefit" => "先装到零件上再就位",
+        "unsampled" => "未取到检查线，待核",
         "locked" => "所查方向拆不开，待核",
         "blocked" => "有阻挡",
         "notSampled" => "未取到检查线",
@@ -343,7 +345,8 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "零件名称",
         "实例路径",
         "装入方向",
-        "未见阻挡的方向数",
+        "可选方向数",
+        "该方向未参与求解的阻挡数",
         "最少命中检查线",
         "装配组",
         "件数",
@@ -351,20 +354,15 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "须先于这些后装件",
         "整体装入的子装配编号",
         "已登记工序 ID",
-        "登记顺序不符",
+        "登记顺序不符处数",
+        "登记顺序不符（最多列 16 处）",
         "工程师意见"
     ])];
     let mut exits = vec![json!([
         "实例路径",
         "名称",
-        "退出方向",
-        "判定",
-        "命中检查线",
-        "阻挡件数",
-        "阻挡件",
-        "阻挡紧固组数",
-        "阻挡紧固组",
-        "未归组实例阻挡数"
+        "未见阻挡的方向数",
+        "各退出方向的判定、命中检查线与阻挡"
     ])];
     let mut overlaps = vec![json!([
         "实例一",
@@ -666,6 +664,7 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     joined(&r["parts"]),
                     joined(&r["insertionDirection"]),
                     r["openDirections"],
+                    r["unplacedBlockers"],
                     r["ownLines"],
                     g,
                     r["memberCount"],
@@ -673,25 +672,42 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     joined(&r["mustPrecede"]),
                     r["subassembly"],
                     operations,
+                    r["routeIssueCount"],
                     issues,
                     null
                 ]));
             }
             Some("partPath") => {
-                for d in list(&r["directions"]) {
-                    exits.push(json!([
-                        r["occurrence"],
-                        r["name"],
-                        joined(&d["exitDirection"]),
-                        label(&d["status"]),
-                        d["lines"],
-                        d["blockerCount"],
-                        joined(&d["blockers"]),
-                        d["fastenerGroupCount"],
-                        joined(&d["fastenerGroups"]),
-                        d["unassignedCount"]
-                    ]));
-                }
+                // 每件一行，避免大装配超过单份草稿的单元格上限。
+                let directions = list(&r["directions"])
+                    .map(|d| {
+                        let mut text = format!(
+                            "[{}] {}，{} 条线",
+                            joined(&d["exitDirection"]),
+                            label(&d["status"]).as_str().unwrap_or_default(),
+                            d["lines"]
+                        );
+                        for (name, count, items) in [
+                            ("零件", "blockerCount", "blockers"),
+                            ("紧固组", "fastenerGroupCount", "fastenerGroups"),
+                        ] {
+                            if d[count] != 0 {
+                                text += &format!("，{name} {} 个：{}", d[count], joined(&d[items]));
+                            }
+                        }
+                        if d["unassignedCount"] != 0 {
+                            text += &format!("，未归组实例 {} 个", d["unassignedCount"]);
+                        }
+                        text
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                exits.push(json!([
+                    r["occurrence"],
+                    r["name"],
+                    r["openDirections"],
+                    directions
+                ]));
             }
             Some("sequenceOverlap") => overlaps.push(json!([
                 r["a"],
@@ -762,6 +778,16 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
             "所查方向拆不开的零件",
             order["lockedParts"],
             "须人工确定斜向、转动、柔性装入或核对建模"
+        ]));
+        summary.push(json!([
+            "各方向都未取到检查线的零件",
+            order["unsampledParts"],
+            "未判断先后"
+        ]));
+        summary.push(json!([
+            "没有宿主零件的紧固组",
+            order["groupsWithoutHostPart"],
+            "未排入装配顺序"
         ]));
         summary.push(json!([
             "未归组的实例",

@@ -99,6 +99,23 @@ impl Renderer {
         &mut self,
         probes: &[(Vec3, Vec3)],
     ) -> Result<(Vec<Vec<AccessHit>>, usize), RenderError> {
+        self.cast_rays(probes, None)
+    }
+
+    /// 只对列出的场景实体求交，其余实体不参与。
+    pub fn body_rays(
+        &mut self,
+        probes: &[(Vec3, Vec3)],
+        bodies: &[&str],
+    ) -> Result<(Vec<Vec<AccessHit>>, usize), RenderError> {
+        self.cast_rays(probes, Some(bodies))
+    }
+
+    fn cast_rays(
+        &mut self,
+        probes: &[(Vec3, Vec3)],
+        bodies: Option<&[&str]>,
+    ) -> Result<(Vec<Vec<AccessHit>>, usize), RenderError> {
         if !(1..=1024).contains(&probes.len())
             || probes.iter().any(|(o, d)| {
                 !o.iter().chain(d).all(|v| v.is_finite()) || (dot(*d, *d) - 1.).abs() > 1e-6
@@ -110,11 +127,13 @@ impl Renderer {
             .iter()
             .map(|(origin, direction)| json!({"origin":origin,"dir":direction}))
             .collect::<Vec<_>>();
-        let result = self.session.command(
-            "view.pick",
-            json!({"rays":rays,"all":true}),
-            super::INSPECTION_TIMEOUT,
-        )?;
+        let mut params = json!({"rays":rays,"all":true});
+        if let Some(bodies) = bodies {
+            params["bodies"] = json!(bodies);
+        }
+        let result = self
+            .session
+            .command("view.pick", params, super::INSPECTION_TIMEOUT)?;
         let entries = result["hits"]
             .as_array()
             .filter(|v| v.len() == probes.len())

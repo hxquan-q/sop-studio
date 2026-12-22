@@ -2,6 +2,7 @@
 //! 某方向的阻挡图中，强连通分量只能一起移动；没有指向外部阻挡的分量才能移出。
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 pub(super) struct Joint {
     pub hosts: BTreeSet<usize>,
     /// 这些零件在位时紧固件不能沿杆头方向取出。
@@ -18,6 +19,8 @@ pub(super) struct Problem {
     pub joints: Vec<Joint>,
     /// `fastened[方向][移动件]`：挡住退出方向的紧固件，拆下后零件才能移出。
     pub fastened: Vec<Vec<BTreeSet<usize>>>,
+    /// `unplaced[方向][移动件]`：该方向上不参与求解的阻挡数。都能移出时优先取较少的方向。
+    pub unplaced: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -31,8 +34,12 @@ pub(super) enum Action {
         free: usize,
     },
     Tighten(usize),
+    /// 零件就位后够不着，须先把紧固件装到零件上。
+    Prefit(usize),
     /// 所查方向都不能分开。
     Locked(Vec<usize>),
+    /// 各方向都没有检查线命中，不能判断先后。
+    Unsampled(Vec<usize>),
 }
 
 #[derive(Debug)]
@@ -46,11 +53,17 @@ pub(super) struct Step {
     pub later: BTreeSet<usize>,
 }
 
-pub(super) fn solve(p: &Problem) -> Vec<Step> {
+pub(super) fn solve(mut p: Problem) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut next = 1;
-    let all = (0..p.size.len()).collect();
-    let joints = (0..p.joints.len()).collect();
+    let (all, unseen): (BTreeSet<_>, BTreeSet<_>) =
+        (0..p.size.len()).partition(|&n| p.observed.iter().any(|d| d[n]));
+    for joint in &mut p.joints {
+        joint.hosts.retain(|n| all.contains(n));
+    }
+    let p = &p;
+    let (joints, orphans): (BTreeSet<_>, BTreeSet<_>) =
+        (0..p.joints.len()).partition(|&j| !p.joints[j].hosts.is_empty());
     // 子装配的内部步骤须排在其整体装入之前。
     let mut stack = vec![(all, joints, 0)];
     let mut blocks = Vec::new();
@@ -61,6 +74,17 @@ pub(super) fn solve(p: &Problem) -> Vec<Step> {
         block.reverse();
         steps.extend(block);
     }
+    let rest = (!unseen.is_empty()).then(|| Action::Unsampled(unseen.into_iter().collect()));
+    steps.extend(
+        rest.into_iter()
+            .chain(orphans.into_iter().map(Action::Tighten))
+            .map(|action| Step {
+                action,
+                assembly: 0,
+                inner: None,
+                later: BTreeSet::new(),
+            }),
+    );
     steps
 }
 
@@ -79,15 +103,15 @@ fn peel(
         inner,
         later,
     };
+    // 只列已移出的遮挡件，它们在装配时排在后面。
+    let covered = |j: usize, left: &BTreeSet<usize>| -> BTreeSet<usize> {
+        let covers = p.joints[j].covers.intersection(&whole);
+        covers.filter(|n| !left.contains(n)).copied().collect()
+    };
     let mut removed = Vec::new();
     while left.len() > 1 {
         let Some((parts, exit, free)) = candidate(p, &left, &joints) else {
             break;
-        };
-        let loosen = |j: usize, joints: &mut BTreeSet<usize>| {
-            joints.remove(&j);
-            let later = p.joints[j].covers.intersection(&whole).copied().collect();
-            step(Action::Tighten(j), None, later)
         };
         let mut before = Vec::new();
         let mut after = Vec::new();
@@ -108,7 +132,8 @@ fn peel(
             }
         }
         for j in before {
-            removed.push(loosen(j, &mut joints));
+            joints.remove(&j);
+            removed.push(step(Action::Tighten(j), None, covered(j, &left)));
         }
         let later = parts
             .iter()
@@ -139,12 +164,12 @@ fn peel(
             later,
         ));
         for j in after {
-            removed.push(loosen(j, &mut joints));
+            joints.remove(&j);
+            removed.push(step(Action::Prefit(j), None, covered(j, &left)));
         }
     }
     for j in joints {
-        let later = p.joints[j].covers.intersection(&whole).copied().collect();
-        removed.push(step(Action::Tighten(j), None, later));
+        removed.push(step(Action::Tighten(j), None, covered(j, &left)));
     }
     let rest: Vec<_> = left.into_iter().collect();
     match rest.as_slice() {
@@ -179,11 +204,14 @@ fn candidate(
             p.blockers[d][a]
                 .intersection(left)
                 .chain(tied.get(&a).into_iter().flatten())
-                .chain(
-                    p.fastened[d][a]
-                        .intersection(joints)
-                        .flat_map(|&j| p.joints[j].covers.intersection(left)),
-                )
+                .chain(p.fastened[d][a].intersection(joints).flat_map(move |&j| {
+                    // 遮挡件在位时紧固件拆不下来，移动件只能随其宿主一起移出；
+                    // 宿主自己移动时，紧固件随行并受遮挡件阻挡。
+                    let Joint { hosts, covers } = &p.joints[j];
+                    let held = !covers.is_disjoint(left);
+                    let next = if hosts.contains(&a) { covers } else { hosts };
+                    next.intersection(left).filter(move |_| held)
+                }))
                 .copied()
                 .filter(move |&b| b != a)
         };
@@ -202,7 +230,11 @@ fn candidate(
                 .then_with(|| a.len().cmp(&b.len()))
                 .then_with(|| a.cmp(b))
         })
-        .map(|(set, dirs)| (set, dirs[0], dirs.len()))
+        .and_then(|(set, dirs)| {
+            let unplaced = |d: usize| set.iter().map(|&n| p.unplaced[d][n]).sum::<usize>();
+            let exit = dirs.iter().copied().min_by_key(|&d| unplaced(d))?;
+            Some((set, exit, dirs.len()))
+        })
 }
 
 /// 没有出边的强连通分量。
@@ -261,6 +293,7 @@ mod tests {
             observed: vec![vec![true; n]; 2],
             joints,
             fastened: vec![vec![BTreeSet::new(); n]; 2],
+            unplaced: vec![vec![0; n]; 2],
         }
     }
 
@@ -285,7 +318,7 @@ mod tests {
         let mut p = problem(3, &[(0, 1), (0, 2), (1, 2)], vec![joint]);
         // 底座向下没有阻挡，但盖在位时紧固件把它和板连在一起。
         p.size = vec![9., 5., 7.];
-        let steps = solve(&p);
+        let steps = solve(p);
         assert_eq!(placed(&steps), [vec![0], vec![1], vec![2]]);
         assert_eq!(steps[2].action, Action::Tighten(0));
         assert_eq!(steps[2].later, BTreeSet::from([2]));
@@ -297,7 +330,7 @@ mod tests {
         // 1 与 2 在两个方向互相阻挡，只能一起离开 0。
         let mut p = problem(3, &[(0, 1), (1, 2), (2, 1)], vec![]);
         p.size[0] = 9.;
-        let steps = solve(&p);
+        let steps = solve(p);
         let inner = steps
             .iter()
             .position(|s| s.action == Action::Locked(vec![1, 2]));
@@ -311,14 +344,19 @@ mod tests {
 
     #[test]
     fn single_host_fastener_follows_its_part_or_is_fitted_first_when_covered() {
-        for (covers, tighten) in [(BTreeSet::new(), 2), (BTreeSet::from([0]), 1)] {
+        for (covers, at, action) in [
+            (BTreeSet::new(), 2, Action::Tighten(0)),
+            (BTreeSet::from([0]), 1, Action::Prefit(0)),
+        ] {
             let joint = Joint {
                 hosts: BTreeSet::from([1]),
                 covers,
             };
-            let steps = solve(&problem(2, &[(0, 1)], vec![joint]));
+            let steps = solve(problem(2, &[(0, 1)], vec![joint]));
             assert_eq!(steps[0].action, Action::Base(0));
-            assert_eq!(steps[tighten].action, Action::Tighten(0));
+            assert_eq!(steps[at].action, action);
+            // 遮挡件 0 已先就位，不能再写成后装件。
+            assert!(steps[at].later.is_empty());
         }
     }
 
@@ -330,7 +368,7 @@ mod tests {
         };
         let mut p = problem(2, &[(0, 1)], vec![joint]);
         p.fastened[0][1].insert(0);
-        let steps = solve(&p);
+        let steps = solve(p);
         assert_eq!(placed(&steps), [vec![0], vec![1]]);
         assert_eq!(steps[2].action, Action::Tighten(0));
     }
@@ -339,8 +377,39 @@ mod tests {
     fn unsampled_parts_are_not_reported_as_free() {
         let mut p = problem(2, &[], vec![]);
         p.observed = vec![vec![false; 2]; 2];
-        let steps = solve(&p);
+        let steps = solve(p);
         assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].action, Action::Locked(vec![0, 1]));
+        assert_eq!(steps[0].action, Action::Unsampled(vec![0, 1]));
+    }
+
+    #[test]
+    fn cover_never_leaves_through_the_fastener_it_hides() {
+        // 紧固件连接 0 与 1，被罩 2 遮住，并在方向 0 挡住 2。
+        let joint = Joint {
+            hosts: BTreeSet::from([0, 1]),
+            covers: BTreeSet::from([2]),
+        };
+        let mut p = problem(3, &[], vec![joint]);
+        p.size = vec![9., 8., 1.];
+        p.fastened[0][2].insert(0);
+        let steps = solve(p);
+        let at = |f: &dyn Fn(&Action) -> bool| steps.iter().position(|s| f(&s.action));
+        let tighten = at(&|a| *a == Action::Tighten(0));
+        let cover = at(&|a| matches!(a, Action::Place { parts, exit: 1, .. } if parts == &[2]));
+        assert!(tighten.is_some() && tighten < cover);
+    }
+
+    #[test]
+    fn direction_with_fewer_unplaced_blockers_is_preferred() {
+        let mut p = problem(2, &[], vec![]);
+        p.unplaced[0] = vec![1; 2];
+        assert!(matches!(
+            solve(p)[1].action,
+            Action::Place {
+                exit: 1,
+                free: 2,
+                ..
+            }
+        ));
     }
 }
