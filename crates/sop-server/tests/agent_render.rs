@@ -955,7 +955,7 @@ fn solidcraft_stdio_peer() -> Result {
                             // 下板 2、上板 3，螺钉 7 压在上板上。整机取线各只碰到一块板，
                             // 对两件补线时才同时命中。
                             let pair = params["bodies"].is_array();
-                            // 首条补线两侧各 0.06 mm 内下板包住上板，再往外只有加高的下板。
+                            // 首条补线两侧各 0.06 mm（`wide` 时 0.2 mm）内下板包住上板，再往外只有加高的下板。
                             let contact = trace_path.with_extension("contact");
                             let (mut top, mut upper) = (3., true);
                             if pair && contact.exists() {
@@ -963,9 +963,14 @@ fn solidcraft_stdio_peer() -> Result {
                                     fs::write(&contact, x.to_string())?;
                                 }
                                 let center: f64 = fs::read_to_string(&contact)?.parse()?;
-                                if x > center - 0.06 {
+                                let half = if trace_path.with_extension("wide").exists() {
+                                    0.2
+                                } else {
+                                    0.06
+                                };
+                                if x > center - half {
                                     top = 9.;
-                                    upper = x < center + 0.06;
+                                    upper = x < center + half;
                                 }
                             }
                             let found = [(2, 0., top), (3, 4., 7.), (7, 7., 11.)]
@@ -2574,6 +2579,203 @@ async fn assembly_sequence_prefers_an_open_added_axis_to_a_narrow_contact() -> R
     // 沿补查的侧向装入，不越过竖直方向的窄接触。
     assert_eq!(placed["insertionDirection"][2], 0.);
     assert!(placed["narrowContacts"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_deformable_parts_unlock_the_assembly_sequence() -> Result {
+    let mut studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    for flag in ["rpc.sequence", "rpc.contact", "rpc.wide"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let solve = json!({"graphId":graph["graphId"]});
+    let locked = studio
+        .tool("cad_assembly_sequence", solve.clone(), true)
+        .await?;
+    assert_eq!(locked["summary"]["lockedParts"], 2, "{locked}");
+    assert_eq!(locked["summary"]["deformableParts"], 0);
+    let sha = graph["stepSha256"].as_str().ok_or("stepSha256")?;
+    let refused = studio
+        .tool(
+            "cad_deformable",
+            json!({"graphId":graph["graphId"],"occurrences":["99"],"reason":"密封圈按未变形建模，与壳体重叠"}),
+            false,
+        )
+        .await?;
+    assert!(
+        refused.as_str().is_some_and(|text| text.contains("99")),
+        "{refused}"
+    );
+    let request = json!({
+        "graphId": graph["graphId"],
+        "occurrences": ["3", "2", "2"],
+        "reason": "密封圈按未变形建模，与壳体重叠",
+    });
+    let asked = studio.tool("cad_deformable", request.clone(), true).await?;
+    let id = asked["questionId"].as_str().ok_or("questionId")?.to_owned();
+    assert!(
+        asked["note"]
+            .as_str()
+            .is_some_and(|text| text.contains("cad_assembly_sequence")),
+        "{asked}"
+    );
+    let mut store = Store::open(studio.dir.path().join("studio"))?;
+    let events = store.events(&studio.conversation, 0)?;
+    let card = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Ask {
+                question_id,
+                prompt,
+                options,
+                ..
+            } if question_id == &id => Some((event.actor.clone(), prompt.clone(), options.clone())),
+            _ => None,
+        })
+        .ok_or("确认卡")?;
+    assert_eq!(card.0, Actor::Studio);
+    assert!(card.1.contains("「Bracket」2 件"), "{}", card.1);
+    assert!(
+        card.1
+            .contains("Agent 依据：密封圈按未变形建模，与壳体重叠"),
+        "{}",
+        card.1
+    );
+    let options = card.2;
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].label, "是可变形件");
+    assert_eq!(options[1].label, "不是，按硬零件处理");
+    assert!(options[1].sources.is_empty());
+    let sources = &options[0].sources;
+    let refs: Vec<_> = sources
+        .iter()
+        .map(|source| source.reference.as_str())
+        .collect();
+    assert_eq!(refs, vec!["2", "3"]);
+    let note = format!("SHA256 {sha}");
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.kind == sop_model::SourceKind::Cad
+                && source.note.as_deref() == Some(note.as_str())),
+        "{sources:?}"
+    );
+    assert_eq!(
+        studio.tool("cad_deformable", request.clone(), true).await?["questionId"],
+        id
+    );
+    // 旧卡未答就换了一轮，旧卡不能再答，同一名单要重新发卡。
+    store.finish_turn(&studio.turn, sop_model::TurnOutcome::Completed)?;
+    let next = store.start_turn(
+        &studio.conversation,
+        UserMessage {
+            text: "继续".into(),
+            mentions: vec![],
+            focus: None,
+            attachments: vec![],
+        },
+        ChatMode::Dispatch,
+        ModelRef {
+            provider_id: "test".into(),
+            model: "test-agent".into(),
+        },
+    )?;
+    studio.turn = next.id;
+    let next_asked = studio.tool("cad_deformable", request.clone(), true).await?;
+    assert!(next_asked["questionId"].is_string(), "{next_asked}");
+    assert_ne!(next_asked["questionId"], id, "{next_asked}");
+    let answer = |asked: &Value, index: u32| -> Result {
+        store.append_event(
+            &studio.conversation,
+            None,
+            &Actor::Engineer { name: None },
+            EventBody::Answer {
+                question_id: asked["questionId"].as_str().ok_or("questionId")?.into(),
+                answer: AnswerChoice::Choice { index },
+            },
+        )?;
+        Ok(())
+    };
+    let mut one = request.clone();
+    one["occurrences"] = json!(["2"]);
+    // 先确认一件，再提整份名单时只问剩下的。
+    for (query, listed) in [(&one, "2"), (&request, "3")] {
+        let asked = studio.tool("cad_deformable", query.clone(), true).await?;
+        let events = store.events(&studio.conversation, 0)?;
+        let last = events.iter().rev().find_map(|event| match &event.body {
+            EventBody::Ask { options, .. } => Some(&options[0].sources),
+            _ => None,
+        });
+        let refs: Vec<_> = last.into_iter().flatten().map(|s| &s.reference).collect();
+        assert_eq!(refs, [listed]);
+        answer(&asked, 0)?;
+    }
+    let again = studio.tool("cad_deformable", request.clone(), true).await?;
+    assert_eq!(again["confirmed"], json!(["2", "3"]), "{again}");
+    assert!(again.get("questionId").is_none(), "{again}");
+    // 名单变化后旧结果不能再导出，重新求解时沿用已取的整机线。
+    let draft = |order: &Value| json!({"graphId":graph["graphId"],"sequenceId":order["sequenceId"],"export":true});
+    let refused = studio
+        .tool("cad_route_draft", draft(&locked), false)
+        .await?;
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|text| text.contains("可变形件")),
+        "{refused}"
+    );
+    let whole = || -> Result<usize> {
+        let log = fs::read_to_string(studio.dir.path().join("rpc.jsonl"))?;
+        let picks = log.lines().filter(|line| line.contains("view.pick"));
+        Ok(picks.filter(|line| !line.contains("\"bodies\"")).count())
+    };
+    let before = whole()?;
+    let order = studio
+        .tool("cad_assembly_sequence", solve.clone(), true)
+        .await?;
+    assert_eq!(whole()?, before);
+    let summary = &order["summary"];
+    assert_eq!(summary["lockedParts"], 0, "{summary}");
+    assert_eq!(summary["deformableParts"], 2, "{summary}");
+    assert_eq!(summary["stepsOverContacts"], 1, "{summary}");
+    let rows = order["items"].as_array().ok_or("items")?;
+    let contact = rows
+        .iter()
+        .find(|r| r["kind"] == "sequenceContact")
+        .ok_or("contact")?;
+    assert_eq!(contact["deformable"], json!(["3", "2"]), "{contact}");
+    let width = contact["widthMm"].as_f64().ok_or("width")?;
+    assert!((0.4..0.5).contains(&width), "{contact}");
+    let exported = studio.tool("cad_route_draft", draft(&order), true).await?;
+    let (_, bytes) = store.artifact_bytes(
+        PROJECT,
+        exported["workbook"]["sha256"].as_str().ok_or("xlsx")?,
+    )?;
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    let sheet = book.table("重叠与窄接触")?;
+    assert!(sheet.cells.values().any(|s| s == "可变形件重叠"));
+    // 工程师改正答复后恢复按硬零件求解。
+    let mut recheck = request.clone();
+    recheck["recheck"] = json!(true);
+    answer(&studio.tool("cad_deformable", recheck, true).await?, 1)?;
+    let restored = studio.tool("cad_assembly_sequence", solve, true).await?;
+    assert_eq!(restored["summary"]["lockedParts"], 2, "{restored}");
+    // 改回其中一件后，另一件仍是已否定，不再发卡。
+    one["recheck"] = json!(true);
+    for (denied, change) in [(json!(["2", "3"]), true), (json!(["3"]), false)] {
+        let refused = studio.tool("cad_deformable", request.clone(), true).await?;
+        assert_eq!(refused["denied"], denied, "{refused}");
+        assert!(refused["questionId"].is_null(), "{refused}");
+        if change {
+            answer(&studio.tool("cad_deformable", one.clone(), true).await?, 0)?;
+        }
+    }
     Ok(())
 }
 

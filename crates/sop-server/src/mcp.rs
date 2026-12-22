@@ -429,7 +429,12 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "cad_assembly_sequence",
         access: Access::Main,
-        description: "用含非紧固件的 graphId 批量检查全机零件沿实测轴退出的阻挡，反向拆解求整机装配顺序、装入方向、子装配与紧固时点，对照工序登记列出倒置。大装配首次运行可能超过二十分钟，按 next 传 offset 翻页。locked 是所查方向都拆不开的零件集，带 narrowContacts 的步骤要越过过盈或擦边才能装入，都须另核。结果为几何候选，不证明路径可通过。用 sequenceId 带入 cad_route_draft 导出 Excel。",
+        description: "用含非紧固件的 graphId 批量检查全机零件沿实测轴退出的阻挡，反向拆解求整机装配顺序、装入方向、子装配与紧固时点，对照工序登记列出倒置。大装配首次运行可能超过二十分钟，按 next 传 offset 翻页。locked 是所查方向都拆不开的零件集，带 narrowContacts 的步骤要越过过盈或擦边才能装入，都须另核。套管、密封圈等软件锁死时用 cad_deformable 请工程师确认后重新求解。结果为几何候选，不证明路径可通过。用 sequenceId 带入 cad_route_draft 导出 Excel。",
+    },
+    ToolDef {
+        name: "cad_deformable",
+        access: Access::Main,
+        description: "请工程师确认装配时会变形的零件（如热缩套管、密封圈、塞子）。确认后 cad_assembly_sequence 才能越过它们不超过 1 mm 的重叠，相关步骤仍须核对。graphId 须含非紧固件，一次只提同一类零件。只提有名称或物料依据的软性件和压缩件，不能为了解开锁死而提硬零件。只有工程师在卡片上点选才算数，在本对话的当前 STEP 内有效。发卡后结束这一轮，答复后重新调用 cad_assembly_sequence。",
     },
     ToolDef {
         name: "cad_tool_access",
@@ -695,7 +700,8 @@ fn input_schema(name: &str) -> Value {
         | "cad_tool_access"
         | "cad_route_draft"
         | "cad_insertion_path"
-        | "cad_assembly_sequence" => cad::schema(name),
+        | "cad_assembly_sequence"
+        | "cad_deformable" => cad::schema(name),
         "cad_holes"
         | "cad_clearance"
         | "cad_relations"
@@ -988,6 +994,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_route_draft" => "推导装配路线与工序草稿",
         "cad_insertion_path" => "核对零件轴向试移与装入阻挡",
         "cad_assembly_sequence" => "求解整机装配顺序",
+        "cad_deformable" => "请求确认可变形件",
         "cad_group_views" => "生成装配组复核图",
         "cad_tightening_route" => "推导紧固路线与编号图",
         "cad_tool_access" => "检查工具空间与装配依赖",
@@ -4507,6 +4514,7 @@ mod tests {
             assert!(!tools.contains(&"cad_route_draft"));
             assert!(!tools.contains(&"cad_insertion_path"));
             assert!(!tools.contains(&"cad_assembly_sequence"));
+            assert!(!tools.contains(&"cad_deformable"));
         }
         for forbidden_for_reviewer in [
             "write_page",

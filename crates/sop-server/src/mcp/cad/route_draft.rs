@@ -111,6 +111,7 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
     }
     let mut draft = build(&checked, stages)?;
     if let Some(id) = &q.sequence_id {
+        let soft = deformable::confirmed(app, ctx, &sha)?;
         let slot = app
             .render_session
             .session
@@ -120,7 +121,7 @@ pub(super) fn execute(app: &AppState, ctx: &Ctx, args: Value) -> ApiResult<Outpu
             .as_ref()
             .filter(|s| s.sha256 == sha)
             .and_then(|s| s.assembly_sequence.as_ref())
-            .map(|scan| sequence::report(scan, &checked))
+            .map(|scan| sequence::report(scan, &checked, &soft))
             .transpose()?
             .filter(|r| r.id == *id)
             .ok_or_else(|| {
