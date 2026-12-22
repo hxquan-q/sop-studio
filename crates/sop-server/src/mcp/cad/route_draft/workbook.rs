@@ -50,6 +50,17 @@ fn label(v: &Value) -> Value {
         "splitOrderUnverified" => "拆批后顺序未核实",
         "crossOrderUnverified" => "交叉顺序未核实",
         "centerOrderUnverified" => "中心向外顺序未核实",
+        "axisOnly" => "已查杆头轴线",
+        "notEligible" => "未查，杆头方向未确认",
+        "base" => "基准件",
+        "place" => "装入",
+        "placeAssembly" => "子装配整体装入",
+        "fasten" => "紧固",
+        "fitAccessory" => "装附件",
+        "locked" => "所查方向拆不开，待核",
+        "blocked" => "有阻挡",
+        "notSampled" => "未取到检查线",
+        "noBlockObserved" => "检查线未见阻挡",
         _ => key,
     })
 }
@@ -325,6 +336,43 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         "成立条件"
     ])];
     let mut reviews = vec![json!(["组号", "编号", "杆件", "命中实例", "核对类型"])];
+    let mut sequence = vec![json!([
+        "候选次序",
+        "所属子装配（0 为整机）",
+        "动作",
+        "零件名称",
+        "实例路径",
+        "装入方向",
+        "未见阻挡的方向数",
+        "最少命中检查线",
+        "装配组",
+        "件数",
+        "杆头通道",
+        "须先于这些后装件",
+        "整体装入的子装配编号",
+        "已登记工序 ID",
+        "登记顺序不符",
+        "工程师意见"
+    ])];
+    let mut exits = vec![json!([
+        "实例路径",
+        "名称",
+        "退出方向",
+        "判定",
+        "命中检查线",
+        "阻挡件数",
+        "阻挡件",
+        "阻挡紧固组数",
+        "阻挡紧固组",
+        "未归组实例阻挡数"
+    ])];
+    let mut overlaps = vec![json!([
+        "实例一",
+        "实例二",
+        "名称",
+        "沿检查线重叠 mm",
+        "复核要求"
+    ])];
     for r in &d.rows {
         let g = &r["groupId"];
         match r["kind"].as_str() {
@@ -589,6 +637,69 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
                     }
                 }
             }
+            Some("sequenceStep") => {
+                let issues = list(&r["routeIssues"])
+                    .map(|i| {
+                        format!(
+                            "{} 应先于 {}（{}）",
+                            i["before"].as_str().unwrap_or_default(),
+                            i["after"].as_str().unwrap_or_default(),
+                            label(&i["routeStatus"]).as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let operations = r["registeredOperations"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, v)| v.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                sequence.push(json!([
+                    r["step"],
+                    r["assembly"],
+                    label(&r["action"]),
+                    joined(&r["names"]),
+                    joined(&r["parts"]),
+                    joined(&r["insertionDirection"]),
+                    r["openDirections"],
+                    r["ownLines"],
+                    g,
+                    r["memberCount"],
+                    label(&r["access"]),
+                    joined(&r["mustPrecede"]),
+                    r["subassembly"],
+                    operations,
+                    issues,
+                    null
+                ]));
+            }
+            Some("partPath") => {
+                for d in list(&r["directions"]) {
+                    exits.push(json!([
+                        r["occurrence"],
+                        r["name"],
+                        joined(&d["exitDirection"]),
+                        label(&d["status"]),
+                        d["lines"],
+                        d["blockerCount"],
+                        joined(&d["blockers"]),
+                        d["fastenerGroupCount"],
+                        joined(&d["fastenerGroups"]),
+                        d["unassignedCount"]
+                    ]));
+                }
+            }
+            Some("sequenceOverlap") => overlaps.push(json!([
+                r["a"],
+                r["b"],
+                joined(&r["names"]),
+                r["depthMm"],
+                "核对压缩量、配合要求或简化建模"
+            ])),
             Some("partAction") => actions.push(json!([
                 r["interfaceId"],
                 r["a"],
@@ -640,6 +751,34 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
         c.summary["coverage"]["skippedInputs"],
         "未查位置与内核警告另核"
     ]));
+    let order = &d.summary["sequence"];
+    if order.is_object() {
+        summary.push(json!([
+            "整机装配顺序",
+            order["steps"],
+            "按最终位置反向直线拆解所得的几何候选，不替代工艺路线"
+        ]));
+        summary.push(json!([
+            "所查方向拆不开的零件",
+            order["lockedParts"],
+            "须人工确定斜向、转动、柔性装入或核对建模"
+        ]));
+        summary.push(json!([
+            "未归组的实例",
+            order["unassignedInstances"],
+            "不知道紧固对象或身份有冲突，未排入装配顺序"
+        ]));
+        summary.push(json!([
+            "未查杆头通道的紧固步骤",
+            order["fastenStepsWithoutAccessCheck"],
+            "时点只按宿主就位推得，须核对是否被后装件遮挡"
+        ]));
+        summary.push(json!([
+            "检查线未达目标数的零件",
+            order["partsBelowLineTarget"],
+            "未见阻挡的结论依据较弱，优先复核"
+        ]));
+    }
     let parts = &c.summary["coverage"]["parts"];
     if parts.is_object() {
         summary.push(json!([
@@ -676,6 +815,12 @@ pub(super) fn export(pid: &str, c: &graph::Checked, d: &Draft, id: &str) -> ApiR
     }
     if conditional.len() > 1 {
         grids.push(("条件装配顺序", conditional));
+    }
+    if sequence.len() > 1 {
+        grids.extend([("整机装配顺序", sequence), ("批量装入路径", exits)]);
+    }
+    if overlaps.len() > 1 {
+        grids.push(("原位浅重叠", overlaps));
     }
     let sheets = grids
         .into_iter()

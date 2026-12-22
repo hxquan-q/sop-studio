@@ -136,6 +136,14 @@ Agent 可以在分料前研究当前项目归档的 STEP，无须工程师先打
 
 也可用 `cad_insertion_path({graphId,interfaceId,site})` 手选一个 `partInterface` 孔位。合并该关系同孔的两端及已命中中间件（合计最多 5 个无子件实例）。只读 SolidCraft B-Rep，在同一世界轴线上取 48 个截面，每截面采轴心、16 个等距半径及实测特征半径内外侧的四向点。仅 `inside` 算实体内点。将试移件的内部采样点沿轴逐格平移，若落到固定件已验证的内部点，返回首个见证及命中步号。`exitDirection` 从最终位置退出，`insertionDirection` 与之相反。`baselineCheck` 对单实体零件对另做原位布尔求交。`baselineOverlap` 表示原位内点或正体积交集已命中，优先核实设计；`shiftOverlap` 表示原位未报告正交集、采样未命中而移位命中。`baselineUnchecked` 表示移位有见证但原位求交未完成或为多实体，不能判定新增干涉。不推断首次接触距离或强制后装。`insufficientSamples` 和 `noSampleHit` 均不能判定可达。默认只核对局部，不改变装配约束。传 `includeWorld:true` 时以参与件世界盒沿正负轴各扩展 47 个步距，在整机中筛出邻体（最多 48 对试移件与邻体比较，超限拒绝，不截断）。沿原网格向两端延伸，按完整实例路径汇总可被移动内点覆盖的邻体采样；所有单实体邻件对都另做原位求交，包括采样线未覆盖的邻件。`world.neighbors` 列出送检点次和内点数，`world.pairs` 与局部 `pairs` 分列。`world.plans` 比较同孔参与件的所有非空组合，组合内部只保留原位重叠和求交未确认；外部固定件在指定方向有移位重叠时才列入 `installAfterCandidates`，同一固定件已有原位冲突或移位命中待核则不建议后装。方案未证明能预装、能退出整机或整段连续路径可达，不写入装配图和正式路线。整机草稿另附「整机邻件试移」「预装方案比较」。`cad_route_draft` 传同一图最近一次试移的 `pathId`，翻页保持一致，导出时增加「轴向试移」表。
 
+主 Agent 用 `cad_assembly_sequence({graphId,offset?})` 批量核对全机装入路径并求解整机装配顺序，`graphId` 须来自 `includeParts:true` 的装配图。参与求解的零件与 `partInterface` 的非紧固件范围一致。检查方向取孔轴、嵌套截面和装配组轴线中出现最多的三条，其余计入 `skippedAxes`。每个零件在每条轴上至少取 8 条命中线，最多试 24 次。检查线贯穿整机，正反各取一次实体表面，同一条线供命中的所有零件共用，因此不受单次试移的行程和邻体数量限制。
+
+同一条线上，另一件位于退出一侧即记为该方向的阻挡。首末表面互相交错且重叠不超过 0.5 mm 时，按两件的相对位置只记一侧，并另列 `sequenceOverlap`；重叠更深或一件被另一件前后包住时两侧都记。求解从最终位置反向拆解：某方向上互相阻挡的零件只能一起移动，前方没有其他阻挡的零件集才能移出；紧固件未拆且被在位零件遮住时，它连接的宿主不能分开。每步移出总尺寸最小的一组，多件一起移出的记为子装配并继续拆解，倒序即候选顺序。
+
+`sequenceStep` 按 `step` 排列，`assembly` 为 0 表示整机，其余为子装配编号；`subassembly` 指向整体装入的子装配。`action` 有 `base`、`place`、`placeAssembly`、`fasten`、`fitAccessory`、`locked`。`mustPrecede` 列出须在其后安装的零件，只在所选 `insertionDirection` 下成立；`openDirections` 是同样未见阻挡的方向数。`locked` 表示所查方向都拆不开，须另核斜向、转动、柔性装入或建模重叠，其中的排列不是先后。紧固步骤的 `access` 不是 `axisOnly` 时未查杆头通道，时点只按宿主就位推得。`routeIssues` 列出与登记工序倒置或冲突的先后。`partPath` 列出每件各方向的判定：`blocked`、`notSampled`、`noBlockObserved`，后者只表示所取检查线未见阻挡。`unassignedInstances` 是不知道紧固对象或身份有冲突而未排入的实例数。
+
+几何事实缓存在 STEP 会话中，登记变化后只重新求解。`cad_route_draft` 传同一图的 `sequenceId`，导出时增加「整机装配顺序」「批量装入路径」「原位浅重叠」表。结果是几何候选，不写回路线，也不替代 `cad_insertion_path` 对单处位置的实体求交。
+
 `stageSources` 每次最多 8 组，格式为 `[{groupId,stages}]`，阶段出处沿用 `process_tightening`。每阶段分开读原格，不确定的力矩留空，适用性待确认。按 `next` 翻页时不换出处，仅合并同一 `draftId`。有写入权限时在首页传 `export:true`，归档全量独立 Excel 草稿；不是 `generate` 修订，不写回项目路线、分料或工序页面。
 
 动作和工序分别检查强连通分量。紧固件本身先就位后紧固；同工序内部先后不形成工序自环。`actionCycle`、`operationCycle` 是候选环编号，不将仅位于环下游的动作标为环。路线含义仍需按工序、工具、阶段复核，不能由登记或几何无冲突推断可生产。

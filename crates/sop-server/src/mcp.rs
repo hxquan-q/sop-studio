@@ -46,6 +46,7 @@ use crate::routes::{ApiResult, AppState, with_store};
 
 mod assembly_materials;
 mod cad;
+pub(crate) use cad::SequenceScan;
 pub(crate) mod cad_choice;
 mod cad_group;
 mod cad_inspect;
@@ -426,6 +427,11 @@ const TOOLS: &[ToolDef] = &[
         description: "用含非紧固件的 graphId 和 queueIndex（从 0 起）自动选点做整机双向试移，按 nextQueueIndex 继续。也可用 interfaceId 和 site 手选，手选默认局部。includeWorld:true 比较单件与预装组合，按装入方向核对条件性先后与登记工序。实体内点离散采样不证明路径畅通。用 pathId 把结果带入 cad_route_draft。",
     },
     ToolDef {
+        name: "cad_assembly_sequence",
+        access: Access::Main,
+        description: "用含非紧固件的 graphId 批量检查全机零件沿实测轴退出的阻挡，反向拆解求整机装配顺序、装入方向、子装配与紧固时点，对照工序登记列出倒置。首次运行需十几分钟，按 next 传 offset 翻页。locked 是所查方向都拆不开的零件集，须另核。结果为几何候选，不证明路径可通过。用 sequenceId 带入 cad_route_draft 导出 Excel。",
+    },
+    ToolDef {
         name: "cad_tool_access",
         access: Access::All,
         description: "传最近 cad_assembly_groups 的 inspectionId、groupId 和相同 strategy，查杆头向外遮挡及先紧固后装遮挡件的候选依赖。可传 occurrence 只查一个位置；有受控工具尺寸时传 tool 原格做圆柱空间采样，按 next 续传 offset。未命中不代表可通过。",
@@ -688,7 +694,8 @@ fn input_schema(name: &str) -> Value {
         | "cad_tightening_route"
         | "cad_tool_access"
         | "cad_route_draft"
-        | "cad_insertion_path" => cad::schema(name),
+        | "cad_insertion_path"
+        | "cad_assembly_sequence" => cad::schema(name),
         "cad_holes"
         | "cad_clearance"
         | "cad_relations"
@@ -980,6 +987,7 @@ pub(crate) fn title(name: &str) -> &'static str {
         "cad_assembly_graph" => "核对全机装配依赖与工艺路线",
         "cad_route_draft" => "推导装配路线与工序草稿",
         "cad_insertion_path" => "核对零件轴向试移与装入阻挡",
+        "cad_assembly_sequence" => "求解整机装配顺序",
         "cad_group_views" => "生成装配组复核图",
         "cad_tightening_route" => "推导紧固路线与编号图",
         "cad_tool_access" => "检查工具空间与装配依赖",
@@ -4498,6 +4506,7 @@ mod tests {
             assert!(!tools.contains(&"cad_tightening_route"));
             assert!(!tools.contains(&"cad_route_draft"));
             assert!(!tools.contains(&"cad_insertion_path"));
+            assert!(!tools.contains(&"cad_assembly_sequence"));
         }
         for forbidden_for_reviewer in [
             "write_page",

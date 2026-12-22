@@ -43,12 +43,6 @@ pub(super) fn execute(
             ));
         }
     };
-    let pid = ctx.project()?;
-    let stale = || {
-        ApiError::bad_request(
-            "请先用 cad_assembly_graph({includeParts:true}) 获取当前装配图，再核对草稿关系号",
-        )
-    };
     let mut slot = app
         .render_session
         .session
@@ -57,29 +51,9 @@ pub(super) fn execute(
     let session = slot
         .as_mut()
         .filter(|s| !s.renderer.is_broken())
-        .ok_or_else(stale)?;
-    let page = session
-        .assembly_graph
-        .as_ref()
-        .filter(|p| p.project == pid && p.meta["parts"].is_array())
-        .ok_or_else(stale)?;
-    let current = || -> ApiResult<graph::Checked> {
-        if !source(&app, &ctx)?.0.matches(&session.sha256) {
-            return Err(stale());
-        }
-        verify_fit(
-            &app,
-            pid,
-            &session.sha256,
-            (graph_key(true), 0),
-            &page.evidence,
-        )?;
-        let checked = graph::check(&app, &ctx, page.meta.clone())?;
-        if checked.id != q.graph_id {
-            return Err(stale());
-        }
-        Ok(checked)
-    };
+        .ok_or_else(graph::stale)?;
+    let page = graph::with_parts(&ctx, session.assembly_graph.as_ref())?;
+    let current = || graph::current(&app, &ctx, &session.sha256, page, &q.graph_id);
     if let Some(cached) = session.insertion_path.as_ref().filter(|v| {
         v["graphId"] == q.graph_id
             && v["world"].is_object() == include_world
@@ -125,28 +99,15 @@ pub(super) fn execute(
             .into_iter()
             .chain(r["intermediate"].as_array().into_iter().flatten())
         {
-            paths.insert(v.as_str().ok_or_else(stale)?);
+            paths.insert(v.as_str().ok_or_else(graph::stale)?);
         }
     }
     if paths.len() > MAX_PARTS {
         return Err(ApiError::bad_request("此孔位超过五件，请按局部装配另核"));
     }
-    let axis = <[f64; 3]>::deserialize(&first["axis"]).map_err(|_| stale())?;
-    let origin = <[f64; 3]>::deserialize(&first["point"]).map_err(|_| stale())?;
-    let (state, scope) = (app.clone(), ctx.clone());
-    let cancelled = Arc::new(move || {
-        signals.aborted.load(Ordering::Acquire)
-            || !state.store.lock().is_ok_and(|store| {
-                if signals.handed_off.load(Ordering::Acquire) {
-                    scope.still_open(&store).is_ok()
-                        && store
-                            .conversation(&scope.cid)
-                            .is_ok_and(|c| c.project_id == scope.project_id)
-                } else {
-                    seat.is_current(&state, &store, &scope)
-                }
-            })
-    });
+    let axis = <[f64; 3]>::deserialize(&first["axis"]).map_err(|_| graph::stale())?;
+    let origin = <[f64; 3]>::deserialize(&first["point"]).map_err(|_| graph::stale())?;
+    let cancelled = watch_call(&app, &ctx, seat, signals);
     let stop = Arc::clone(&cancelled);
     let mut report = session
         .renderer

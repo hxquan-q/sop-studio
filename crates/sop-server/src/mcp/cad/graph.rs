@@ -23,6 +23,7 @@ pub(super) fn scan(renderer: &mut Renderer, mut inventory: Value) -> Result<Valu
             .ok_or_else(|| RenderError::Protocol("缺少装配组号".into()))? as usize;
         let mut group = json!({"kind":"group","groupId":id,"basis":row["basis"],"target":row["target"],"receiverCandidate":row["receiverCandidate"],"hosts":row["hosts"],"members":row["members"],"memberCount":row["memberCount"],"pointCount":row["pointCount"],"materials":row["materials"],"targetBomRows":row["targetBomRows"],"warnings":row["warnings"],"access":"notEligible"});
         group["targetNames"] = row["targetNames"].clone();
+        group["viewDirection"] = row["viewDirection"].clone();
         if row["basis"] == "headSide" {
             group["nominalDiameterMm"] = row["nominalDiameterMm"].clone();
             group["route"] = match tightening::summary(row, Strategy::CrossBalanced) {
@@ -117,7 +118,7 @@ pub(super) fn scan(renderer: &mut Renderer, mut inventory: Value) -> Result<Valu
     coverage["kernelWarnings"] = json!(warnings);
     coverage["reviewHits"] = json!(reviews.len());
     Ok(
-        json!({"kind":"assemblyGraph","coverage":coverage,"groups":groups,"edges":edges,"reviews":reviews,"parts":inventory["parts"],"loose":inventory["loose"],"bom":inventory["bom"]}),
+        json!({"kind":"assemblyGraph","coverage":coverage,"groups":groups,"edges":edges,"reviews":reviews,"parts":inventory["parts"],"eligibleParts":inventory["eligibleParts"],"loose":inventory["loose"],"bom":inventory["bom"]}),
     )
 }
 
@@ -280,6 +281,47 @@ pub(super) fn check(app: &AppState, ctx: &Ctx, mut graph: Value) -> ApiResult<Ch
         edges: std::mem::take(edges),
         graph,
     })
+}
+
+pub(super) fn stale() -> ApiError {
+    ApiError::bad_request(
+        "请先用 cad_assembly_graph({includeParts:true}) 获取当前装配图，再用其 graphId 核对",
+    )
+}
+
+/// 会话中本项目含非紧固件的装配图。
+pub(super) fn with_parts<'a>(
+    ctx: &Ctx,
+    page: Option<&'a renders::FitPage>,
+) -> ApiResult<&'a renders::FitPage> {
+    let pid = ctx.project()?;
+    page.filter(|p| p.project == pid && p.meta["parts"].is_array())
+        .ok_or_else(stale)
+}
+
+/// 重核原件、BOM 与工序登记，确认调用方持有的仍是当前装配图。
+pub(super) fn current(
+    app: &AppState,
+    ctx: &Ctx,
+    sha: &str,
+    page: &renders::FitPage,
+    id: &str,
+) -> ApiResult<Checked> {
+    if !source(app, ctx)?.0.matches(sha) {
+        return Err(stale());
+    }
+    verify_fit(
+        app,
+        ctx.project()?,
+        sha,
+        (graph_key(true), 0),
+        &page.evidence,
+    )?;
+    let checked = check(app, ctx, page.meta.clone())?;
+    if checked.id != id {
+        return Err(stale());
+    }
+    Ok(checked)
 }
 
 pub(super) fn page(app: &AppState, ctx: &Ctx, graph: Value, offset: usize) -> ApiResult<Output> {

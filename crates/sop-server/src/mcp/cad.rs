@@ -14,11 +14,16 @@ mod access;
 mod graph;
 mod motion;
 mod route_draft;
+mod sequence;
 use process::tool_envelope;
+pub(crate) use sequence::Scan as SequenceScan;
 
 pub(super) fn schema(name: &str) -> Value {
     if name == "cad_insertion_path" {
         return motion::schema();
+    }
+    if name == "cad_assembly_sequence" {
+        return sequence::schema();
     }
     if name == "cad_route_draft" {
         return route_draft::schema();
@@ -654,6 +659,29 @@ struct CallSignals {
     aborted: Arc<AtomicBool>,
 }
 
+/// 本次调用应否中断。移交后台后只看对话是否仍开着，此前还核对调用方席位。
+fn watch_call(
+    app: &AppState,
+    ctx: &Ctx,
+    seat: ToolCaller,
+    signals: CallSignals,
+) -> Arc<impl Fn() -> bool + Send + Sync + 'static> {
+    let (state, scope) = (app.clone(), ctx.clone());
+    Arc::new(move || {
+        signals.aborted.load(Ordering::Acquire)
+            || !state.store.lock().is_ok_and(|store| {
+                if signals.handed_off.load(Ordering::Acquire) {
+                    scope.still_open(&store).is_ok()
+                        && store
+                            .conversation(&scope.cid)
+                            .is_ok_and(|c| c.project_id == scope.project_id)
+                } else {
+                    seat.is_current(&state, &store, &scope)
+                }
+            })
+    })
+}
+
 // 只缩减发给 Agent 的副本，登记冲突必须按缓存中的完整成员判定。
 fn limit_group_details(result: &mut Value) {
     if let Some(page) = result.as_object_mut() {
@@ -1056,9 +1084,12 @@ pub(super) async fn execute(
     enum Job {
         Explore(Request),
         Motion(motion::Query),
+        Sequence(sequence::Query),
     }
     let request = if name == "cad_insertion_path" {
         Job::Motion(parse(args)?)
+    } else if name == "cad_assembly_sequence" {
+        Job::Sequence(parse(args)?)
     } else {
         Job::Explore(Request::parse(name, args).map_err(engine_error)?)
     };
@@ -1079,6 +1110,7 @@ pub(super) async fn execute(
     let task = tokio::task::spawn_blocking(move || match request {
         Job::Explore(r) => explore(app, scope, seat, r, exe, ready, signals),
         Job::Motion(q) => motion::execute(app, scope, seat, q, ready, signals),
+        Job::Sequence(q) => sequence::execute(app, scope, seat, q, ready, signals),
     });
     if let Some(chat) = &state.chat
         && tokio::time::timeout(Duration::from_secs(15), &mut opened)
@@ -1091,6 +1123,17 @@ pub(super) async fn execute(
         drop(opened);
         tokio::spawn(async move {
             let notice = match task.await {
+                Ok(Ok(_)) if name == "cad_assembly_sequence" => {
+                    "整机装配顺序已求解，用相同参数重新调用 cad_assembly_sequence 取回。".into()
+                }
+                Ok(Err(err))
+                    if name == "cad_assembly_sequence" && err.status == StatusCode::BAD_REQUEST =>
+                {
+                    format!("整机装配顺序未求解：{}", err.message)
+                }
+                _ if name == "cad_assembly_sequence" => {
+                    "整机装配顺序未求解，请核对受控原件和装配图后重试。".into()
+                }
                 Ok(Ok(_)) if name == "cad_insertion_path" => {
                     "轴向试移已完成，用相同参数重新调用 cad_insertion_path 取回。".into()
                 }
@@ -1135,7 +1178,9 @@ pub(super) async fn execute(
             };
             watch.finish(notice);
         });
-        let note = if name == "cad_insertion_path" {
+        let note = if name == "cad_assembly_sequence" {
+            "正在逐件检查退出整机的阻挡并求解装配顺序，大装配需要十几分钟。收到通知后用相同参数取回，不要轮询。"
+        } else if name == "cad_insertion_path" {
             "正在核对双向平移中的实体重叠，收到通知后用相同参数取回，不要轮询。"
         } else if name == "cad_assembly_graph" {
             "正在逐组检查紧固位置与装配依赖，收到通知后用相同参数取回，不要轮询。"

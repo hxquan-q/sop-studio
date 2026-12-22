@@ -365,9 +365,10 @@ pub(super) fn run(
                 - (sites.len() - stack_count),
         )?;
         if include_parts {
-            let (relations, coverage) = parts::scan(
+            let (relations, mut coverage) = parts::scan(
                 renderer, scene, &sites, &groups, &matches, &unchecked, record,
             )?;
+            page["eligibleParts"] = coverage["instances"].take();
             page["parts"] = Value::Array(relations);
             page["summary"]["parts"] = coverage;
         }

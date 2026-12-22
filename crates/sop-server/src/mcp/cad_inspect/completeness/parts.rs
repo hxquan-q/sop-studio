@@ -215,7 +215,8 @@ pub(super) fn scan(
         .iter()
         .filter(|r| r["relation"] == "localFaceContact")
         .count();
-    let coverage = json!({"scope":"boreInterfaces","eligibleInstances":selected.len(),"cylinderSegments":cylinders.len(),"holeLayers":holes,"oversizeExcluded":oversize,"sampledCandidates":total,"rejectedByNormals":total-sections.len(),"faceSections":contacts,"nestedSections":sections.len()-contacts,"instancePairs":pairs.len(),"observedInstances":touched.len(),"radialWarnings":warnings,"intermediateSections":sections.iter().filter(|r|r["radialStatus"]=="intermediateObserved").count()});
+    let instances: BTreeSet<_> = selected.iter().collect();
+    let coverage = json!({"scope":"boreInterfaces","instances":instances,"eligibleInstances":selected.len(),"cylinderSegments":cylinders.len(),"holeLayers":holes,"oversizeExcluded":oversize,"sampledCandidates":total,"rejectedByNormals":total-sections.len(),"faceSections":contacts,"nestedSections":sections.len()-contacts,"instancePairs":pairs.len(),"observedInstances":touched.len(),"radialWarnings":warnings,"intermediateSections":sections.iter().filter(|r|r["radialStatus"]=="intermediateObserved").count()});
     Ok((sections, coverage))
 }
 

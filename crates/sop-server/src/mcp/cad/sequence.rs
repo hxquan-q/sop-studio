@@ -1,0 +1,618 @@
+//! 批量取各零件沿实测轴退出整机的阻挡，再反推整机装配顺序。
+//! 每条阻挡都有同一直线上两件的实体表面作见证；没有阻挡只表示所取检查线未见。
+use super::*;
+use assembly_materials::graph_route::{Registration, order};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod solve;
+use solve::{Action, Joint, Problem};
+
+/// 每件在每条轴上至少要有的命中线数，及为此最多尝试的次数。
+const OWN_LINES: usize = 8;
+const MAX_TRIES: usize = 24;
+/// 一批的正反射线须在单次检查时限内完成。
+const BATCH: usize = 16;
+const MAX_AXES: usize = 3;
+const TOUCH_MM: f64 = 0.001;
+/// 不超过此深度的原位重叠多来自压缩件和简化建模。按两件的相对位置定阻挡侧，另列待核。
+const SHALLOW_MM: f64 = 0.5;
+const LISTED: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Query {
+    graph_id: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+pub(super) fn schema() -> Value {
+    object(
+        json!({"graphId":text("cad_assembly_graph({includeParts:true}) 返回的当前 graphId"),"offset":{"type":"integer","minimum":0,"description":"按 next 翻页；sequenceId 变化后从 0 重取"}}),
+        &["graphId"],
+    )
+}
+
+/// 只含几何事实，不含工序登记；登记变化后可直接重新求解。
+pub(crate) struct Scan {
+    inspection: Value,
+    parts: Vec<Part>,
+    axes: Vec<[f64; 3]>,
+    skipped_axes: usize,
+    /// 未参与求解的实例数。
+    loose: usize,
+    relations: Relations,
+    rays: usize,
+    warnings: usize,
+    /// 命中的实体没有实例路径，未计入阻挡。
+    unmapped: usize,
+}
+
+struct Part {
+    path: String,
+    name: String,
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Part(usize),
+    /// 装配组清单中的下标。
+    Fastener(usize),
+    /// 未归入装配组的紧固件或身份有冲突的实例，不知道紧固对象，不参与求解。
+    Loose(usize),
+}
+
+/// 方向编号 `2k` 沿第 k 条轴的正向退出，`2k + 1` 沿反向。
+struct Relations {
+    blockers: Vec<Vec<BTreeSet<usize>>>,
+    fastened: Vec<Vec<BTreeSet<usize>>>,
+    loose: Vec<Vec<BTreeSet<usize>>>,
+    lines: Vec<Vec<usize>>,
+    overlaps: BTreeMap<(usize, usize), f64>,
+}
+
+impl Relations {
+    fn new(parts: usize, axes: usize) -> Self {
+        Self {
+            blockers: vec![vec![BTreeSet::new(); parts]; 2 * axes],
+            fastened: vec![vec![BTreeSet::new(); parts]; 2 * axes],
+            loose: vec![vec![BTreeSet::new(); parts]; 2 * axes],
+            lines: vec![vec![0; parts]; axes],
+            overlaps: BTreeMap::new(),
+        }
+    }
+
+    /// `spans` 是一条线上各实例首末表面沿轴的位置。
+    fn add(&mut self, axis: usize, spans: &[(Item, [f64; 2])]) {
+        for (i, &(item, a)) in spans.iter().enumerate() {
+            let Item::Part(p) = item else { continue };
+            self.lines[axis][p] += 1;
+            for (j, &(other, b)) in spans.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let depth = a[1].min(b[1]) - a[0].max(b[0]);
+                let above = b[0] > a[0] && b[1] > a[1];
+                let below = b[0] < a[0] && b[1] < a[1];
+                let apart = depth <= SHALLOW_MM && (above || below);
+                for (side, hit) in [(0, above), (1, below)] {
+                    if !apart || hit {
+                        match other {
+                            Item::Part(q) => self.blockers[2 * axis + side][p].insert(q),
+                            Item::Fastener(g) => self.fastened[2 * axis + side][p].insert(g),
+                            Item::Loose(n) => self.loose[2 * axis + side][p].insert(n),
+                        };
+                    }
+                }
+                if let Item::Part(q) = other
+                    && p < q
+                    && apart
+                    && depth > TOUCH_MM
+                {
+                    let seen = self.overlaps.entry((p, q)).or_insert(depth);
+                    *seen = seen.max(depth);
+                }
+            }
+        }
+    }
+}
+
+fn along(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// 孔口、嵌套截面和装配组的轴线，按出现次数取前几条互不平行的。
+fn axes(graph: &Value) -> Result<(Vec<[f64; 3]>, usize), RenderError> {
+    let list = |key: &str| graph[key].as_array().into_iter().flatten();
+    let mut found: Vec<([f64; 3], usize)> = Vec::new();
+    for value in list("parts")
+        .map(|r| &r["axis"])
+        .chain(list("groups").map(|g| &g["viewDirection"]))
+    {
+        let axis = <[f64; 3]>::deserialize(value)
+            .map_err(|_| RenderError::Protocol("装配图缺少轴线".into()))?;
+        let norm = along(axis, axis).sqrt();
+        if !norm.is_finite() || norm == 0. {
+            return Err(RenderError::Protocol("装配图轴线无效".into()));
+        }
+        let sign = axis.iter().find(|v| v.abs() > 1e-6 * norm).copied();
+        let axis = axis.map(|v| v / norm * sign.unwrap_or(1.).signum());
+        match found.iter_mut().find(|(a, _)| along(*a, axis) > 1. - 1e-6) {
+            Some(entry) => entry.1 += 1,
+            None => found.push((axis, 1)),
+        }
+    }
+    found.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let skipped = found.len().saturating_sub(MAX_AXES);
+    Ok((
+        found.into_iter().take(MAX_AXES).map(|(a, _)| a).collect(),
+        skipped,
+    ))
+}
+
+fn scan(renderer: &mut Renderer, graph: &Value) -> Result<Scan, RenderError> {
+    let (axes, skipped_axes) = axes(graph)?;
+    if axes.is_empty() {
+        return Err(RenderError::Invalid(
+            "装配图没有可用的孔轴或装配组轴线，不能确定检查方向".into(),
+        ));
+    }
+    let mut index = HashMap::new();
+    for (g, group) in graph["groups"].as_array().into_iter().flatten().enumerate() {
+        for path in group["members"].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                index.insert(path.to_owned(), Item::Fastener(g));
+            }
+        }
+    }
+    let eligible: BTreeSet<_> = graph["eligibleParts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut loose = 0;
+    let scene = renderer.scene_bodies()?;
+    let mut parts = Vec::new();
+    for (path, name) in scene.components() {
+        if index.contains_key(path) || scene.direct_bodies(path).next().is_none() {
+            continue;
+        }
+        if !eligible.contains(path) {
+            index.insert(path.to_owned(), Item::Loose(loose));
+            loose += 1;
+            continue;
+        }
+        let bounds = renderer.access_bounds(path)?;
+        parts.push(Part {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            min: bounds.min,
+            max: bounds.max,
+        });
+    }
+    if parts.len() < 2 {
+        return Err(RenderError::Invalid(
+            "除紧固件外不足两个带实体的实例，无需求解装配顺序".into(),
+        ));
+    }
+    for (i, part) in parts.iter().enumerate() {
+        index.insert(part.path.clone(), Item::Part(i));
+    }
+    let mut result = Scan {
+        inspection: graph["inspectionId"].clone(),
+        relations: Relations::new(parts.len(), axes.len()),
+        parts,
+        axes,
+        skipped_axes,
+        loose,
+        rays: 0,
+        warnings: 0,
+        unmapped: 0,
+    };
+    for k in 0..result.axes.len() {
+        trace(renderer, &mut result, k, &index)?;
+    }
+    Ok(result)
+}
+
+/// 检查线从整机外贯穿到另一侧，正反各取一次最近表面。同一条线供命中的所有零件共用。
+fn trace(
+    renderer: &mut Renderer,
+    scan: &mut Scan,
+    k: usize,
+    index: &HashMap<String, Item>,
+) -> Result<(), RenderError> {
+    let axis = scan.axes[k];
+    let [e, f] = sop_render::view_axes(axis);
+    let extent = |part: &Part, direction: [f64; 3]| {
+        // 世界盒在该方向的投影，斜轴时偏大，只影响取线范围。
+        (0..3).fold([0., 0.], |[lo, hi]: [f64; 2], i| {
+            let (a, b) = (direction[i] * part.min[i], direction[i] * part.max[i]);
+            [lo + a.min(b), hi + a.max(b)]
+        })
+    };
+    let areas: Vec<_> = scan
+        .parts
+        .iter()
+        .map(|p| (extent(p, e), extent(p, f)))
+        .collect();
+    let [lo, hi] = scan
+        .parts
+        .iter()
+        .map(|p| extent(p, axis))
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], [c, d]| {
+            [a.min(c), b.max(d)]
+        });
+    // 起点留出一倍总长，不落在伸出零件外的紧固件内部。
+    let (start, end) = (lo - (hi - lo) - 1., hi + (hi - lo) + 1.);
+    let mut queue: Vec<_> = (0..areas.len()).collect();
+    // 先查投影小的零件，经过大件的线随之计入大件。
+    let area = |i: usize| {
+        let ([a, b], [c, d]) = areas[i];
+        (b - a) * (d - c)
+    };
+    queue.sort_by(|&a, &b| area(a).total_cmp(&area(b)));
+    let mut tries = vec![0; areas.len()];
+    loop {
+        let mut probes = Vec::new();
+        for &i in &queue {
+            if probes.len() >= 2 * BATCH {
+                break;
+            }
+            if scan.relations.lines[k][i] >= OWN_LINES || tries[i] >= MAX_TRIES {
+                continue;
+            }
+            tries[i] += 1;
+            // 二维低差异序列，避开正中的孔和轴心。
+            let n = tries[i] as f64;
+            let at = |[a, b]: [f64; 2], step: f64| a + (0.5 + n * step).fract() * (b - a);
+            let u = at(areas[i].0, 0.754_877_666_246_692_7);
+            let v = at(areas[i].1, 0.569_840_290_998_053_2);
+            let point = |t: f64| [0, 1, 2].map(|j| e[j] * u + f[j] * v + axis[j] * t);
+            probes.push((point(start), axis));
+            probes.push((point(end), axis.map(|x| -x)));
+        }
+        if probes.is_empty() {
+            return Ok(());
+        }
+        let (hits, warnings) = renderer.interface_rays(&probes)?;
+        scan.rays += probes.len();
+        scan.warnings += warnings;
+        for pair in hits.chunks(2) {
+            let mut spans = BTreeMap::<&str, [f64; 2]>::new();
+            for hit in pair.iter().flatten() {
+                let Some(path) = hit.occurrence.as_deref() else {
+                    scan.unmapped += 1;
+                    continue;
+                };
+                let t = along(hit.point, axis);
+                let span = spans.entry(path).or_insert([t, t]);
+                *span = [span[0].min(t), span[1].max(t)];
+            }
+            let spans: Vec<_> = spans
+                .into_iter()
+                .filter_map(|(path, span)| Some((*index.get(path)?, span)))
+                .collect();
+            scan.relations.add(k, &spans);
+        }
+    }
+}
+
+pub(super) struct Report {
+    pub id: String,
+    pub rows: Vec<Value>,
+    pub summary: Value,
+}
+
+/// 按当前装配图和工序登记求解。图的紧固遮挡和宿主来自同一次几何检查。
+pub(super) fn report(scan: &Scan, checked: &graph::Checked) -> ApiResult<Report> {
+    let part_of: HashMap<_, _> = scan
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.path.as_str(), i))
+        .collect();
+    let indices = |v: &Value| -> BTreeSet<usize> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| part_of.get(p.as_str()?).copied())
+            .collect()
+    };
+    let mut covers = BTreeMap::<u64, BTreeSet<usize>>::new();
+    let mut fastener_covers = 0;
+    for edge in checked
+        .edges
+        .iter()
+        .filter(|e| e["relation"] == "tightenBeforeInstall")
+    {
+        let (Some(id), Some(after)) = (edge["groupId"].as_u64(), edge["after"].as_str()) else {
+            return Err(ApiError::internal("装配图遮挡关系缺少组号或实例"));
+        };
+        match part_of.get(after) {
+            Some(&i) => {
+                covers.entry(id).or_default().insert(i);
+            }
+            None => fastener_covers += 1,
+        }
+    }
+    let groups: Vec<_> = checked.graph["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut joints = Vec::new();
+    let mut joint_groups = Vec::new();
+    let mut joint_of = HashMap::new();
+    for (g, group) in groups.iter().enumerate() {
+        let hosts = indices(&group["hosts"]);
+        if hosts.is_empty() {
+            continue;
+        }
+        let id = group["groupId"]
+            .as_u64()
+            .ok_or_else(|| ApiError::internal("装配图缺少组号"))?;
+        joint_of.insert(g, joints.len());
+        joint_groups.push(*group);
+        joints.push(Joint {
+            hosts,
+            covers: covers.remove(&id).unwrap_or_default(),
+        });
+    }
+    let relations = &scan.relations;
+    let problem = Problem {
+        size: scan
+            .parts
+            .iter()
+            .map(|p| (0..3).map(|i| p.max[i] - p.min[i]).product())
+            .collect(),
+        blockers: relations.blockers.clone(),
+        observed: (0..relations.blockers.len())
+            .map(|d| relations.lines[d / 2].iter().map(|n| *n > 0).collect())
+            .collect(),
+        joints,
+        fastened: relations
+            .fastened
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|gs| gs.iter().filter_map(|g| joint_of.get(g).copied()).collect())
+                    .collect()
+            })
+            .collect(),
+    };
+    let steps = solve::solve(&problem);
+    let paths = |set: &mut dyn Iterator<Item = usize>| -> Vec<&str> {
+        set.map(|i| scan.parts[i].path.as_str()).collect()
+    };
+    let exit = |d: usize| scan.axes[d / 2].map(|v| if d.is_multiple_of(2) { v } else { -v });
+    let registrations = &checked.route.registrations;
+    let mut rows = Vec::new();
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut statuses = BTreeMap::<&str, usize>::new();
+    let mut locked_parts = 0;
+    let mut largest_locked = 0;
+    let mut unchecked_access = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let mut row = json!({"kind":"sequenceStep","step":i+1,"assembly":step.assembly,"mustPrecede":paths(&mut step.later.iter().copied())});
+        let (kind, members) = match &step.action {
+            Action::Base(n) => ("base", vec![*n]),
+            Action::Locked(parts) => {
+                locked_parts += parts.len();
+                largest_locked = largest_locked.max(parts.len());
+                ("locked", parts.clone())
+            }
+            Action::Place {
+                parts,
+                exit: d,
+                free,
+            } => {
+                row["insertionDirection"] = json!(exit(*d).map(|v| if v == 0. { 0. } else { -v }));
+                row["openDirections"] = json!(free);
+                row["ownLines"] = json!(parts.iter().map(|&p| relations.lines[d / 2][p]).min());
+                let mut issues = Vec::new();
+                for &a in parts {
+                    for &b in step.later.intersection(&relations.blockers[*d][a]) {
+                        let (a, b) = (&scan.parts[a].path, &scan.parts[b].path);
+                        let status = order(registrations.get(a), registrations.get(b));
+                        *statuses.entry(status).or_default() += 1;
+                        if matches!(status, "inverted" | "conflict") {
+                            issues.push(json!({"before":a,"after":b,"routeStatus":status}));
+                        }
+                    }
+                }
+                row["routeIssueCount"] = json!(issues.len());
+                issues.truncate(LISTED);
+                row["routeIssues"] = json!(issues);
+                (
+                    if parts.len() > 1 {
+                        "placeAssembly"
+                    } else {
+                        "place"
+                    },
+                    parts.clone(),
+                )
+            }
+            Action::Tighten(j) => {
+                let group = joint_groups[*j];
+                unchecked_access += usize::from(group["access"] != "axisOnly");
+                for key in [
+                    "groupId",
+                    "basis",
+                    "memberCount",
+                    "target",
+                    "access",
+                    "warnings",
+                ] {
+                    row[key] = group[key].clone();
+                }
+                let kind = if group["basis"] == "accessoryOnly" {
+                    "fitAccessory"
+                } else {
+                    "fasten"
+                };
+                (kind, problem.joints[*j].hosts.iter().copied().collect())
+            }
+        };
+        *counts.entry(kind).or_default() += 1;
+        row["action"] = json!(kind);
+        if let Some(inner) = step.inner {
+            row["subassembly"] = json!(inner);
+        }
+        row["names"] = json!(
+            members
+                .iter()
+                .map(|&n| &scan.parts[n].name)
+                .collect::<BTreeSet<_>>()
+        );
+        if matches!(kind, "base" | "place" | "locked") {
+            let mut operations = BTreeMap::new();
+            for &n in &members {
+                if let Some(Registration::At { position, .. }) =
+                    registrations.get(&scan.parts[n].path)
+                {
+                    operations.insert(&scan.parts[n].path, &checked.route.operations[*position].id);
+                }
+            }
+            row["registeredOperations"] = json!(operations);
+        }
+        row["parts"] = json!(paths(&mut members.into_iter()));
+        rows.push(row);
+    }
+    for (&(a, b), depth) in &relations.overlaps {
+        rows.push(json!({"kind":"sequenceOverlap","a":scan.parts[a].path,"b":scan.parts[b].path,"names":[scan.parts[a].name,scan.parts[b].name],"depthMm":depth}));
+    }
+    let mut enclosed = 0;
+    let mut sparse = 0;
+    for (n, part) in scan.parts.iter().enumerate() {
+        let mut open = 0;
+        let mut directions = Vec::new();
+        for d in 0..relations.blockers.len() {
+            let lines = relations.lines[d / 2][n];
+            let blockers = &relations.blockers[d][n];
+            let fasteners = &relations.fastened[d][n];
+            let loose = &relations.loose[d][n];
+            let status = if !blockers.is_empty() || !fasteners.is_empty() || !loose.is_empty() {
+                "blocked"
+            } else if lines == 0 {
+                "notSampled"
+            } else {
+                open += 1;
+                "noBlockObserved"
+            };
+            let ids: Vec<_> = fasteners
+                .iter()
+                .take(LISTED)
+                .map(|&g| &groups[g]["groupId"])
+                .collect();
+            directions.push(json!({"exitDirection":exit(d),"status":status,"lines":lines,"blockerCount":blockers.len(),"blockers":paths(&mut blockers.iter().copied().take(LISTED)),"fastenerGroupCount":fasteners.len(),"fastenerGroups":ids,"unassignedCount":loose.len()}));
+        }
+        enclosed += usize::from(open == 0);
+        sparse += usize::from(relations.lines.iter().any(|l| l[n] < OWN_LINES));
+        rows.push(json!({"kind":"partPath","occurrence":part.path,"name":part.name,"openDirections":open,"directions":directions}));
+    }
+    let summary = json!({"parts":scan.parts.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"unassignedInstances":scan.loose,"coversOnFasteners":fastener_covers,"routeStatus":statuses});
+    let digest = serde_json::to_vec(&(&checked.id, &summary, &rows))
+        .map_err(|_| ApiError::internal("不能标识装配顺序"))?;
+    Ok(Report {
+        id: sop_store::sha256_hex(&digest),
+        rows,
+        summary,
+    })
+}
+
+pub(super) fn execute(
+    app: AppState,
+    ctx: Ctx,
+    seat: ToolCaller,
+    q: Query,
+    ready: oneshot::Sender<()>,
+    signals: CallSignals,
+) -> ApiResult<Output> {
+    let mut slot = app
+        .render_session
+        .session
+        .try_lock()
+        .map_err(|_| ApiError::bad_request("SolidCraft 正忙，请在当前检查结束后核对"))?;
+    let session = slot
+        .as_mut()
+        .filter(|s| !s.renderer.is_broken())
+        .ok_or_else(graph::stale)?;
+    let page = graph::with_parts(&ctx, session.assembly_graph.as_ref())?;
+    let current = || graph::current(&app, &ctx, &session.sha256, page, &q.graph_id);
+    let known = session
+        .assembly_sequence
+        .as_ref()
+        .is_some_and(|s| s.inspection == page.meta["inspectionId"]);
+    let mut ready = Some(ready);
+    if known && let Some(ready) = ready.take() {
+        let _ = ready.send(());
+    }
+    let mut checked = current()?;
+    if !known {
+        let cancelled = watch_call(&app, &ctx, seat, signals);
+        let stop = Arc::clone(&cancelled);
+        let found = session
+            .renderer
+            .with_cancellation(move || stop(), |renderer| scan(renderer, &page.meta))
+            .map_err(engine_error)?;
+        checked = current()?;
+        if cancelled() {
+            return Err(ApiError::bad_request("装配顺序求解已取消，未保存结果"));
+        }
+        session.assembly_sequence = Some(found);
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
+    }
+    let scan = session
+        .assembly_sequence
+        .as_ref()
+        .ok_or_else(|| ApiError::internal("缺少装配顺序的几何依据"))?;
+    let Report { id, rows, summary } = report(scan, &checked)?;
+    let mut page = chunk(rows, q.offset);
+    page["kind"] = json!("assemblySequence");
+    page["draft"] = json!(true);
+    page["sequenceId"] = json!(id);
+    page["graphId"] = json!(q.graph_id);
+    page["stepSha256"] = json!(session.sha256);
+    page["summary"] = summary;
+    page["note"] = json!(
+        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
+    );
+    Ok(Output::json(page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shallow_overlap_blocks_one_side_but_enclosure_blocks_both() {
+        let mut r = Relations::new(3, 1);
+        r.add(
+            0,
+            &[
+                (Item::Part(0), [0., 5.]),
+                (Item::Part(1), [4.7, 9.]),
+                (Item::Part(2), [6., 6.2]),
+                (Item::Fastener(7), [9., 12.]),
+            ],
+        );
+        assert_eq!(r.blockers[0][0], BTreeSet::from([1, 2]));
+        assert!(r.blockers[1][0].is_empty());
+        assert_eq!(r.blockers[1][1], BTreeSet::from([0, 2]));
+        // 薄件在另一件的首末表面之间，两侧都被挡住。
+        assert_eq!(r.blockers[0][2], BTreeSet::from([1]));
+        assert_eq!(r.blockers[1][2], BTreeSet::from([0, 1]));
+        assert_eq!(r.fastened[0][1], BTreeSet::from([7]));
+        assert!(r.fastened[1][1].is_empty());
+        assert_eq!(r.overlaps.len(), 1);
+        assert!((r.overlaps[&(0, 1)] - 0.3).abs() < 1e-9);
+        assert_eq!(r.lines[0], [1, 1, 1]);
+    }
+}
