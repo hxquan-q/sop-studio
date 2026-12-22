@@ -2,6 +2,7 @@
 //! 每条阻挡都有同一直线上两件的实体表面作见证；没有阻挡只表示所取检查线未见。
 use super::*;
 use assembly_materials::graph_route::{Registration, order};
+use sop_render::Tube;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod solve;
@@ -31,6 +32,13 @@ const SOFT_MM: f64 = 1.0;
 /// 量阻挡带宽度时，检查线周围取的方向数，及每个方向上边界的二分次数。
 const BEARINGS: usize = 16;
 const HALVINGS: usize = 5;
+/// 直管沿自身轴线取的整机线数，在壁厚中间排成一圈。
+const TUBE_LINES: usize = 48;
+/// 量直管须胀开多少时，逐圈检查的半径间隔和圈上的线距。
+const RING_MM: f64 = 0.1;
+const ARC_MM: f64 = 0.2;
+/// 见证线比内孔半径小这么多才算在内孔以内。识别直管时内外圆的轴线可相差 0.01 mm。
+const BORE_MM: f64 = 0.02;
 const LISTED: usize = 16;
 
 #[derive(Deserialize)]
@@ -55,8 +63,9 @@ pub(crate) struct Scan {
     parts: Vec<Part>,
     axes: Vec<[f64; 3]>,
     skipped_axes: usize,
-    /// `axes` 末尾为拆不开或要越过窄接触的零件补查的正交轴数。
+    /// 为拆不开或要越过窄接触的零件补查的正交轴数，在 `axes` 中从 `ortho_start` 起。
     added_axes: usize,
+    ortho_start: usize,
     /// 未参与求解的实例数。
     loose: usize,
     relations: Relations,
@@ -77,6 +86,10 @@ pub(crate) struct Scan {
     siblings: BTreeMap<Pair, usize>,
     /// 工程师确认的可变形件。
     soft: BTreeSet<usize>,
+    /// `soft` 中的直管。
+    tubes: BTreeMap<usize, Tube>,
+    /// 沿自身轴线取过线的直管。
+    traced: BTreeSet<usize>,
 }
 
 #[derive(Clone)]
@@ -123,6 +136,8 @@ struct Gauge {
     depth: f64,
     /// 阻挡带的最大宽度上限。
     width: f64,
+    /// 直管从管内件上抽出时，内孔半径须增加的量。
+    expansion: f64,
     /// 有一处超过上限，这一侧不能越过。
     failed: bool,
 }
@@ -153,6 +168,50 @@ impl Gauge {
         match width(witness, SOFT_MM, SOFT_MM, probe)? {
             Some(width) => self.width = self.width.max(width),
             None => self.failed = true,
+        }
+        Ok(())
+    }
+
+    /// 接着量余下的见证线。不能越过时，再看直管胀开后能否从管内件上抽出：管内件的棱角
+    /// 可能穿过管壁，不是两件边缘相叠，阻挡带宽度不适用。
+    fn settle(
+        &mut self,
+        witnesses: &[Witness],
+        soft: bool,
+        bores: &[Bore],
+        mut probe: impl FnMut(&[[f64; 2]]) -> Result<Vec<[Option<[f64; 2]>; 2]>, RenderError>,
+    ) -> Result<(), RenderError> {
+        // 内孔以内的见证线说明那里有直管自己的材料，胀开让不出位置，之前按胀开放行的要重量。
+        let within = |bore: &Bore, (at, _): &Witness| bore.radius(*at) < bore.inner - BORE_MM;
+        let fresh = &witnesses[self.done..];
+        if fresh.iter().any(|w| bores.iter().any(|b| within(b, w))) {
+            *self = Self::default();
+        }
+        for &witness in &witnesses[self.done..] {
+            self.take(witness, soft, &mut probe)?;
+            if self.failed {
+                break;
+            }
+        }
+        for bore in bores {
+            if !self.failed || witnesses.iter().any(|w| within(bore, w)) {
+                continue;
+            }
+            let Some(expansion) = bore.expansion(&mut probe)? else {
+                continue;
+            };
+            *self = Self {
+                expansion,
+                ..Self::default()
+            };
+            // 胀开解释不了更靠外的阻挡，例如直管自身的凸缘被挡住。逐圈取线可能漏过棱尖，留一圈余量。
+            let reach = bore.inner + expansion + RING_MM;
+            for &witness in witnesses {
+                if !self.failed && bore.radius(witness.0) > reach {
+                    self.take(witness, soft, &mut probe)?;
+                }
+            }
+            self.done = witnesses.len();
         }
         Ok(())
     }
@@ -333,6 +392,10 @@ fn along(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn parallel(a: [f64; 3], b: [f64; 3]) -> bool {
+    along(a, b).abs() > 1. - 1e-9
+}
+
 /// 单位方向，首个非零分量取正。
 fn unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     let norm = along(axis, axis).sqrt();
@@ -378,6 +441,23 @@ fn axes(graph: &Value) -> Result<(Vec<[f64; 3]>, usize), RenderError> {
         found.into_iter().take(MAX_AXES).map(|(a, _)| a).collect(),
         skipped,
     ))
+}
+
+/// 已确认的可变形件中的直管。
+fn tubes(renderer: &mut Renderer, scan: &Scan) -> Result<BTreeMap<usize, Tube>, RenderError> {
+    if scan.soft.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let paths = scan.soft.iter().map(|&n| scan.parts[n].path.clone());
+    let scene = renderer.scene_bodies()?;
+    let found = renderer.tubes(&scene, &paths.collect())?;
+    Ok(found
+        .into_iter()
+        .filter_map(|tube| match scan.index.get(&tube.occurrence) {
+            Some(Item::Part(n)) => Some((*n, tube)),
+            _ => None,
+        })
+        .collect())
 }
 
 fn scan(
@@ -437,6 +517,7 @@ fn scan(
     let mut result = Scan {
         inspection: graph["inspectionId"].clone(),
         relations: Relations::new(parts.len(), axes.len()),
+        ortho_start: axes.len(),
         parts,
         axes,
         skipped_axes,
@@ -453,8 +534,11 @@ fn scan(
         checked: BTreeSet::new(),
         siblings: BTreeMap::new(),
         soft: BTreeSet::new(),
+        tubes: BTreeMap::new(),
+        traced: BTreeSet::new(),
     };
     result.soft = result.deformable(soft);
+    result.tubes = tubes(renderer, &result)?;
     for (k, &axis) in result.axes.clone().iter().enumerate() {
         let frame = Frame::new(k, axis, &result.parts);
         trace(renderer, &mut result, &frame)?;
@@ -473,6 +557,10 @@ fn resolve(
 ) -> Result<Scan, RenderError> {
     let mut result = scan.clone();
     result.soft = result.deformable(soft);
+    result.tubes = tubes(renderer, &result)?;
+    // 一对中另一件也确认时，这一侧的结果随直管是否确认而变，须重新量。
+    let changed = |n: &usize| scan.tubes.contains_key(n) != result.tubes.contains_key(n);
+    result.relations.gauges[1].retain(|(_, a, b), _| !changed(a) && !changed(b));
     refine(renderer, &mut result)?;
     Ok(result)
 }
@@ -623,6 +711,10 @@ impl Frame {
         }
     }
 
+    fn flat(&self, point: [f64; 3]) -> [f64; 2] {
+        self.across.map(|d| along(point, d))
+    }
+
     /// 就零件 `n` 的外形而言，`at` 离 `others` 中的某条线太近。
     fn crowded(&self, n: usize, at: [f64; 2], others: &[[f64; 2]]) -> bool {
         let gap = self.areas[n].map(|[lo, hi]| (SPACING * (hi - lo)).max(TOUCH_MM));
@@ -745,8 +837,8 @@ fn refine(renderer: &mut Renderer, scan: &mut Scan) -> Result<(), RenderError> {
             continue;
         }
         let stuck = stuck(&scan.steps);
-        // 顺序变化后新出现的零件，先在已补查的轴上取线。
-        let missed = (scan.axes.len() - scan.added_axes..scan.axes.len())
+        // 顺序变化后新出现的零件，先在已补查的正交轴上取线。
+        let missed = (scan.ortho_start..scan.ortho_start + scan.added_axes)
             .find(|&k| !stuck.is_subset(&scan.relations.sampled[k]));
         if let Some(k) = missed {
             scan.relations.sampled[k].extend(stuck);
@@ -754,13 +846,39 @@ fn refine(renderer: &mut Renderer, scan: &mut Scan) -> Result<(), RenderError> {
             continue;
         }
         let axis = perpendicular(&scan.axes).filter(|_| !stuck.is_empty());
-        let Some(axis) = axis else { break };
-        let frame = Frame::new(scan.axes.len(), axis, &scan.parts);
-        scan.axes.push(axis);
-        scan.added_axes += 1;
-        scan.relations.add_axis(scan.parts.len(), stuck);
-        trace(renderer, scan, &frame)?;
-        frames.push(frame);
+        if let Some(axis) = axis {
+            let frame = Frame::new(scan.axes.len(), axis, &scan.parts);
+            scan.axes.push(axis);
+            scan.added_axes += 1;
+            scan.relations.add_axis(scan.parts.len(), stuck);
+            trace(renderer, scan, &frame)?;
+            frames.push(frame);
+            continue;
+        }
+        // 直管的轴线可能不在已查各轴中。只有这根直管沿它取线，其他零件不据此移出。
+        let tube = stuck
+            .iter()
+            .filter(|n| !scan.traced.contains(n))
+            .find_map(|n| Some((*n, scan.tubes.get(n)?.clone())));
+        let Some((n, tube)) = tube else { break };
+        let [p, q] = tube.ends;
+        let axis = unit([0, 1, 2].map(|i| q[i] - p[i]))
+            .ok_or_else(|| RenderError::Protocol("直管长度无效".into()))?;
+        let known = scan.axes.iter().position(|&a| parallel(a, axis));
+        let k = known.unwrap_or(scan.axes.len());
+        if known.is_none() {
+            scan.axes.push(axis);
+            scan.relations.add_axis(scan.parts.len(), BTreeSet::new());
+            frames.push(Frame::new(k, axis, &scan.parts));
+        }
+        scan.traced.insert(n);
+        scan.relations.sampled[k].insert(n);
+        // 管壁很薄，按外形取线多半落空，改在壁厚中间取一圈。
+        let frame = &frames[k];
+        let radius = (tube.bore_radius + tube.outer_radius) / 2.;
+        for points in ring(frame.flat(p), radius, TUBE_LINES).chunks(BATCH) {
+            cast(renderer, scan, frame, points, None)?;
+        }
     }
     scan.frames = frames;
     Ok(())
@@ -851,20 +969,19 @@ fn measure(
     let soft = scan.soft.contains(&a) || scan.soft.contains(&b);
     let mut gauge = scan.relations.gauge(side, &scan.soft);
     let witnesses = scan.relations.witnesses.get(&side).cloned();
-    for witness in witnesses.into_iter().flatten().skip(gauge.done) {
-        gauge.take(witness, soft, |points| {
-            let lines = shoot(renderer, scan, frame, points, Some([a, b]))?;
-            let span = |line: &[(Item, [f64; 2])], n| {
-                line.iter()
-                    .find(|(item, _)| matches!(item, Item::Part(p) if *p == n))
-                    .map(|(_, span)| *span)
-            };
-            Ok(lines.iter().map(|l| [span(l, a), span(l, b)]).collect())
-        })?;
-        if gauge.failed {
-            break;
-        }
-    }
+    let bores: Vec<_> = [(a, true, b), (b, false, a)]
+        .into_iter()
+        .filter_map(|(n, forward, other)| Bore::along(scan.tubes.get(&n)?, frame, forward, other))
+        .collect();
+    gauge.settle(&witnesses.unwrap_or_default(), soft, &bores, |points| {
+        let lines = shoot(renderer, scan, frame, points, Some([a, b]))?;
+        let span = |line: &[(Item, [f64; 2])], n| {
+            line.iter()
+                .find(|(item, _)| matches!(item, Item::Part(p) if *p == n))
+                .map(|(_, span)| *span)
+        };
+        Ok(lines.iter().map(|l| [span(l, a), span(l, b)]).collect())
+    })?;
     scan.relations.gauges[usize::from(soft)].insert(side, gauge);
     Ok(())
 }
@@ -968,6 +1085,99 @@ fn width(
     // 同一件从两侧延伸出去的方向更窄时，量到的是另一件的壁厚。
     let wall = narrowest(|l, r| l == r && matches!(l, Beyond::First | Beyond::Second));
     Ok(edges.filter(|w| *w <= limit && wall.is_none_or(|t| *w <= t)))
+}
+
+/// 直管在与其平行的检查轴上的位置。
+struct Bore {
+    center: [f64; 2],
+    ends: [f64; 2],
+    inner: f64,
+    outer: f64,
+    /// 直管是被挡的一件，朝轴的正向移动；否则朝反向移动。
+    forward: bool,
+    /// 另一件的投影范围，在此以外取线不会命中它。
+    area: [[f64; 2]; 2],
+}
+
+impl Bore {
+    fn along(tube: &Tube, frame: &Frame, forward: bool, other: usize) -> Option<Self> {
+        let [p, q] = tube.ends;
+        let axis = unit([0, 1, 2].map(|i| q[i] - p[i]))?;
+        let [p1, q1] = [p, q].map(|end| along(end, frame.axis));
+        parallel(axis, frame.axis).then(|| Self {
+            center: frame.flat(p),
+            ends: [p1.min(q1), p1.max(q1)],
+            inner: tube.bore_radius,
+            outer: tube.outer_radius,
+            forward,
+            area: frame.areas[other],
+        })
+    }
+
+    fn radius(&self, at: [f64; 2]) -> f64 {
+        (at[0] - self.center[0]).hypot(at[1] - self.center[1])
+    }
+
+    /// 从管内件上抽出时内孔半径须增加的量。另一件不在管内或超过上限时没有值。
+    /// `probe` 返回各位置上被挡件和阻挡件首末表面沿轴的范围。
+    fn expansion(
+        &self,
+        mut probe: impl FnMut(&[[f64; 2]]) -> Result<Vec<[Option<[f64; 2]>; 2]>, RenderError>,
+    ) -> Result<Option<f64>, RenderError> {
+        let split = |[a, b]: [_; 2]| if self.forward { [a, b] } else { [b, a] };
+        let mut held = false;
+        for (part, lines) in [(0., 1), (0.5, BATCH), (0.75, BATCH), (0.95, BATCH)] {
+            for spans in probe(&ring(self.center, part * self.inner, lines))? {
+                let [tube, other] = split(spans);
+                // 圆柱面会跨过断开处合并，两端细、中间粗的实心件也会被认成直管。
+                if tube.is_some() {
+                    return Ok(None);
+                }
+                held |= other.is_some_and(|[lo, hi]: [f64; 2]| {
+                    hi.min(self.ends[1]) - lo.max(self.ends[0]) > TOUCH_MM
+                });
+            }
+        }
+        if !held {
+            return Ok(None);
+        }
+        // 由内向外逐圈查，找到能容下整个壁厚的净空。
+        let wall = ((self.outer - self.inner) / RING_MM).ceil() as usize;
+        let (mut start, mut n) = (0, 0);
+        while n <= start + wall {
+            let radius = self.inner + n as f64 * RING_MM;
+            let lines = (std::f64::consts::TAU * radius / ARC_MM).ceil() as usize;
+            let mut points = ring(self.center, radius, lines);
+            points
+                .retain(|at| (0..2).all(|i| self.area[i][0] <= at[i] && at[i] <= self.area[i][1]));
+            for points in points.chunks(BATCH) {
+                let blocked = probe(points)?.into_iter().any(|spans| {
+                    let [_, other] = split(spans);
+                    let hit = other.map(|other| blocks(self.ends, other, SOFT_MM));
+                    hit.is_some_and(|hit| hit[usize::from(!self.forward)])
+                });
+                if blocked {
+                    start = n + 1;
+                    break;
+                }
+            }
+            if start as f64 * RING_MM > SOFT_MM + TOUCH_MM {
+                return Ok(None);
+            }
+            n += 1;
+        }
+        Ok(Some(start as f64 * RING_MM))
+    }
+}
+
+/// 绕 `center` 一圈均匀分布的取线位置。
+fn ring(center: [f64; 2], radius: f64, lines: usize) -> Vec<[f64; 2]> {
+    (0..lines)
+        .map(|n| {
+            let (y, x) = (std::f64::consts::TAU * n as f64 / lines as f64).sin_cos();
+            [center[0] + radius * x, center[1] + radius * y]
+        })
+        .collect()
 }
 
 /// 同一条线供命中的所有零件共用。
@@ -1212,14 +1422,22 @@ pub(super) fn report(
             ));
             row["depthMm"] = json!(measured(gauge.depth));
         }
+        if let Some(mm) = measured(gauge.expansion) {
+            row["expansionMm"] = json!(mm);
+        }
         rows.push(row);
     }
+    let ortho_end = scan.ortho_start + scan.added_axes;
     let mut enclosed = 0;
     let mut sparse = 0;
     for (n, part) in scan.parts.iter().enumerate() {
         let mut open = 0;
         let mut directions = Vec::new();
         for d in 0..relations.blockers.len() {
+            // 直管的轴线只对直管自己取线。
+            if d / 2 >= ortho_end && !relations.sampled[d / 2].contains(&n) {
+                continue;
+            }
             let lines = relations.seen(d / 2, n);
             let blockers = &relations.blockers[d][n];
             let fasteners = &relations.fastened[d][n];
@@ -1244,7 +1462,7 @@ pub(super) fn report(
         sparse += usize::from(lines.any(|(l, s)| s.contains(&n) && l[n].len() < OWN_LINES));
         rows.push(json!({"kind":"partPath","occurrence":part.path,"name":part.name,"openDirections":open,"directions":directions}));
     }
-    let summary = json!({"parts":scan.parts.len(),"deformableParts":scan.soft.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"addedAxes":scan.added_axes,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"narrowContacts":contacts,"stepsOverContacts":crossing,"pairsRechecked":scan.checked.len(),"siblingPairsRechecked":scan.siblings.len(),"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"fastenStepsCovered":covered,"unassignedInstances":scan.loose,"routeStatus":statuses});
+    let summary = json!({"parts":scan.parts.len(),"deformableParts":scan.soft.len(),"axes":scan.axes,"skippedAxes":scan.skipped_axes,"addedAxes":scan.added_axes,"tubeAxes":scan.axes.len()-ortho_end,"rays":scan.rays,"kernelWarnings":scan.warnings,"unmappedHits":scan.unmapped,"partsBelowLineTarget":sparse,"partsWithoutOpenDirection":enclosed,"steps":steps.len(),"actions":counts,"lockedParts":locked_parts,"unsampledParts":unsampled,"largestLockedSet":largest_locked,"shallowOverlaps":relations.overlaps.len(),"narrowContacts":contacts,"stepsOverContacts":crossing,"pairsRechecked":scan.checked.len(),"siblingPairsRechecked":scan.siblings.len(),"groupsWithoutHostPart":groups.len()-joint_groups.len(),"fastenStepsWithoutAccessCheck":unchecked_access,"fastenStepsCovered":covered,"unassignedInstances":scan.loose,"routeStatus":statuses});
     let digest = serde_json::to_vec(&(&checked.id, &summary, &rows))
         .map_err(|_| ApiError::internal("不能标识装配顺序"))?;
     Ok(Report {
@@ -1319,7 +1537,7 @@ pub(super) fn execute(
     page["stepSha256"] = json!(session.sha256);
     page["summary"] = summary;
     page["note"] = json!(
-        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。prefit 以外的步骤带 coveredBy 时，按所列时点够不着紧固件。unsampled 不判断先后。带 narrowContacts 的步骤要越过所列在位件的窄接触才能装入，须核对过盈配合、柔性或建模；涉及已确认可变形件的，sequenceContact 带 deformable 和按 1 mm 上限量到的深度或宽度，仍须核对压缩量。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
+        "按最终位置反向逐件直线移出求得，是几何候选顺序，不是工序。阻挡有同线实体见证；noBlockObserved 只表示所取检查线未见阻挡，不证明能通过，也不含斜向、转动和柔性装入。mustPrecede 只在所选装入方向下成立。access 不是 axisOnly 的紧固步骤未查杆头通道，其时点只按宿主就位推得。prefit 以外的步骤带 coveredBy 时，按所列时点够不着紧固件。unsampled 不判断先后。带 narrowContacts 的步骤要越过所列在位件的窄接触才能装入，须核对过盈配合、柔性或建模；涉及已确认可变形件的，sequenceContact 带 deformable 和按 1 mm 上限量到的深度或宽度，仍须核对压缩量；expansionMm 是套管沿自身轴线套入时内孔半径须增加的量，须核对热缩前的内径。locked 须人工定拆解方式，不得按清单顺序当成先后。同一 sequenceId 才能合并各页。"
     );
     Ok(Output::json(page))
 }
@@ -1582,6 +1800,7 @@ mod tests {
             axes: vec![[0., 0., 1.]],
             skipped_axes: 0,
             added_axes: 0,
+            ortho_start: 1,
             loose: 0,
             relations,
             rays: 0,
@@ -1595,6 +1814,8 @@ mod tests {
             checked: BTreeSet::new(),
             siblings: BTreeMap::new(),
             soft: BTreeSet::new(),
+            tubes: BTreeMap::new(),
+            traced: BTreeSet::new(),
         };
         assert_eq!(scan.unplaced(0, 0), 2);
     }
@@ -1806,5 +2027,265 @@ mod tests {
         let mut pairs = Vec::new();
         walk_places(&steps, &frames, |_, a, b, _| pairs.push((a, b)));
         assert_eq!(pairs, [(3, 2), (1, 0)]);
+    }
+
+    type Shape<'a> = &'a dyn Fn(f64, f64) -> Option<[f64; 2]>;
+
+    /// 沿轴从 0 到 `length` 的直管从另一件上抽出。两件的形状按半径和方位给出首末位置，
+    /// 见证线取自两件都在的位置。
+    fn pulled([inner, outer, length]: [f64; 3], forward: bool, shapes: [Shape; 2]) -> Gauge {
+        let bore = Bore {
+            center: [7., -3.],
+            ends: [0., length],
+            inner,
+            outer,
+            forward,
+            area: [[-93., 107.], [-103., 97.]],
+        };
+        let spans = |at: [f64; 2]| {
+            let angle = (at[1] + 3.).atan2(at[0] - 7.);
+            let [tube, other] = shapes.map(|shape| shape(bore.radius(at), angle));
+            if forward {
+                [tube, other]
+            } else {
+                [other, tube]
+            }
+        };
+        let mut witnesses = Vec::new();
+        for r in 0..60 {
+            for at in ring(bore.center, inner - 0.44 + f64::from(r) * 0.11 + 0.01, 400) {
+                if let [Some(a), Some(b)] = spans(at)
+                    && blocks(a, b, SHALLOW_MM)[0]
+                {
+                    witnesses.push((at, [a, b]));
+                }
+            }
+        }
+        assert!(!witnesses.is_empty());
+        let mut gauge = Gauge::default();
+        let settled = gauge.settle(&witnesses, true, std::slice::from_ref(&bore), |points| {
+            Ok(points.iter().map(|&at| spans(at)).collect())
+        });
+        assert!(settled.is_ok() && (gauge.failed || gauge.done == witnesses.len()));
+        // 见证线分几批加入，结论与一次量完相同。
+        let mut parts = Gauge::default();
+        for end in (1..=4).map(|n| (witnesses.len() * n).div_ceil(4)) {
+            if !parts.failed {
+                let bores = std::slice::from_ref(&bore);
+                let settled = parts.settle(&witnesses[..end], true, bores, |points| {
+                    Ok(points.iter().map(|&at| spans(at)).collect())
+                });
+                assert!(settled.is_ok());
+            }
+        }
+        assert_eq!(parts.failed, gauge.failed);
+        assert!(gauge.failed || parts.expansion == gauge.expansion);
+        gauge
+    }
+
+    /// 边长 6.4 的方截面，棱角倒圆到 `corner`。
+    fn square(turn: f64, corner: f64) -> impl Fn(f64, f64) -> bool {
+        move |r, angle| {
+            let (y, x) = (angle + turn).sin_cos();
+            r <= corner && (r * x).abs() <= 3.2 && (r * y).abs() <= 3.2
+        }
+    }
+
+    #[test]
+    fn a_tube_expands_over_the_corners_of_what_it_holds() {
+        let size = [3.25, 3.5, 50.];
+        let tube: Shape = &|r, _| (3.25..=3.5).contains(&r).then_some([0., 50.]);
+        for forward in [false, true] {
+            for turn in [0., 0.4, 1., 2.5] {
+                let g = pulled(
+                    size,
+                    forward,
+                    [tube, &|r, t| square(turn, 4.)(r, t).then_some([-7., 57.])],
+                );
+                assert!(!g.failed && (0.75..0.86).contains(&g.expansion));
+                let high = pulled(
+                    size,
+                    forward,
+                    [tube, &|r, t| square(turn, 4.4)(r, t).then_some([-7., 57.])],
+                );
+                assert!(high.failed);
+            }
+            // 管内件自身是空心的。
+            let hollow = pulled(
+                size,
+                forward,
+                [tube, &|r, t| {
+                    (r >= 2.9 && square(0., 4.)(r, t)).then_some([-7., 57.])
+                }],
+            );
+            assert!(!hollow.failed && hollow.expansion > 0.7);
+            // 台肩在低端压进 0.02 mm，只能朝另一端抽出。
+            let shoulder = pulled(
+                size,
+                forward,
+                [tube, &|r, t| {
+                    let shaft = square(0., 4.)(r, t).then_some([-7., 57.]);
+                    shaft.or((r <= 10.).then_some([-7., 0.02]))
+                }],
+            );
+            assert_eq!(shoulder.failed, !forward);
+        }
+    }
+
+    #[test]
+    fn a_witness_on_a_sharp_corner_is_still_within_the_expansion() {
+        let bore = Bore {
+            center: [0.; 2],
+            ends: [0., 50.],
+            inner: 3.25,
+            outer: 3.8,
+            forward: true,
+            area: [[-4., 4.]; 2],
+        };
+        // 棱尖在半径 3.606，逐圈取线在有些转角上漏过它。
+        let spans = |turn: f64, [u, v]: [f64; 2]| {
+            let (r, (y, x)) = (u.hypot(v), (v.atan2(u) + turn).sin_cos());
+            let tube = (3.25..=3.8).contains(&r).then_some([0., 50.]);
+            let held = (r * x).abs().max((r * y).abs()) <= 2.55;
+            [tube, held.then_some([-7., 57.])]
+        };
+        for turn in (0..30).map(|n| f64::from(n) * 0.013) {
+            let (y, x) = (std::f64::consts::FRAC_PI_4 - turn).sin_cos();
+            let witness = ([3.605 * x, 3.605 * y], [[0., 50.], [-7., 57.]]);
+            let mut gauge = Gauge::default();
+            let bores = std::slice::from_ref(&bore);
+            let settled = gauge.settle(&[witness], true, bores, |points| {
+                Ok(points.iter().map(|&at| spans(turn, at)).collect())
+            });
+            assert!(settled.is_ok() && !gauge.failed, "{turn}");
+        }
+    }
+
+    #[test]
+    fn a_later_witness_inside_the_bore_withdraws_the_expansion() {
+        let bore = Bore {
+            center: [0.; 2],
+            ends: [0., 50.],
+            inner: 3.25,
+            outer: 3.5,
+            forward: true,
+            area: [[-4., 4.]; 2],
+        };
+        // 内壁的窄筋在管内各圈取线之间，边缘与管内件只相叠一点，单看按原上限可以越过。
+        let spans = |[u, v]: [f64; 2]| {
+            let (r, t) = (u.hypot(v), v.atan2(u));
+            let (y, x) = (t - std::f64::consts::PI / BATCH as f64).sin_cos();
+            let rib = (2.7..=3.5).contains(&r) && r * x > 0. && (r * y).abs() <= 0.3;
+            let tube = rib || (3.25..=3.5).contains(&r);
+            let held = square(0., 4.)(r, t);
+            [tube.then_some([0., 50.]), held.then_some([-7., 57.])]
+        };
+        let line = |at: [f64; 2]| (at, [[0., 50.], [-7., 57.]]);
+        let witnesses = [line([2.404, 2.404]), line([2.7462, 0.5463])];
+        let settle = |gauge: &mut Gauge, count: usize| {
+            let bores = std::slice::from_ref(&bore);
+            let settled = gauge.settle(&witnesses[..count], true, bores, |points| {
+                Ok(points.iter().map(|&at| spans(at)).collect())
+            });
+            assert!(settled.is_ok());
+        };
+        let mut gauge = Gauge::default();
+        settle(&mut gauge, 1);
+        assert!(!gauge.failed && gauge.expansion > 0.);
+        settle(&mut gauge, 2);
+        assert!(gauge.failed);
+    }
+
+    #[test]
+    fn expansion_does_not_replace_the_ordinary_limits() {
+        // 平垫圈压入实心板，按深度放行；两端都够得着时才须胀开。
+        let washer: Shape = &|r, _| (3.25..=6.).contains(&r).then_some([0., 2.]);
+        let g = pulled(
+            [3.25, 6., 2.],
+            false,
+            [washer, &|r, _| (r <= 10.).then_some([1.2, 9.])],
+        );
+        assert!(!g.failed && g.expansion == 0. && (g.depth - 0.8).abs() < 1e-9);
+        // 芯柱和外杯是同一件，外杯与管外壁过盈 0.1 mm。
+        let tube: Shape = &|r, _| (3.25..=3.5).contains(&r).then_some([0., 50.]);
+        let g = pulled(
+            [3.25, 3.5, 50.],
+            true,
+            [tube, &|r, _| {
+                (r <= 2. || (3.4..=9.).contains(&r)).then_some([-7., 57.])
+            }],
+        );
+        assert!(!g.failed && g.expansion == 0. && g.width >= 0.1);
+        // 直管的凸缘在胀开范围以外被挡住。
+        let collar: Shape = &|r, _| match r {
+            3.25..=3.5 => Some([0., 50.]),
+            3.5..=8. => Some([0., 2.]),
+            _ => None,
+        };
+        let g = pulled(
+            [3.25, 3.5, 50.],
+            true,
+            [collar, &|r, t| {
+                let hook = (6.0..=9.).contains(&r).then_some([5., 9.]);
+                square(0., 4.)(r, t).then_some([-7., 57.]).or(hook)
+            }],
+        );
+        assert!(g.failed);
+        // 内壁有一条窄筋，被管内件挡住。筋在管内各圈取线之间。
+        let rib: Shape = &|r, t| {
+            let (y, x) = (t - std::f64::consts::PI / BATCH as f64).sin_cos();
+            let rib = r >= 2.8 && r * x > 0. && (r * y).abs() <= 0.1;
+            (rib || (3.25..=3.5).contains(&r))
+                .then_some([0., 50.])
+                .filter(|_| r <= 3.5)
+        };
+        let g = pulled(
+            [3.25, 3.5, 50.],
+            true,
+            [rib, &|r, _| {
+                (r <= 2.9 || (3.3..=3.9).contains(&r)).then_some([-7., 57.])
+            }],
+        );
+        assert!(g.failed);
+        // 厚壁内埋着一圈。
+        let thick: Shape = &|r, _| (5.0..=10.).contains(&r).then_some([0., 50.]);
+        let g = pulled(
+            [5., 10., 50.],
+            true,
+            [thick, &|r, _| {
+                (r <= 5.3 || (6.2..=8.3).contains(&r)).then_some([-7., 57.])
+            }],
+        );
+        assert!(g.failed);
+        // 两端细、中间粗的实心件不是直管。
+        let plug: Shape = &|r, _| match r {
+            0.0..3.25 => Some([-5., 55.]),
+            3.25..=3.5 => Some([0., 50.]),
+            _ => None,
+        };
+        let g = pulled(
+            [3.25, 3.5, 50.],
+            true,
+            [plug, &|r, _| (r <= 3.8).then_some([-9., 59.])],
+        );
+        assert!(g.failed);
+    }
+
+    #[test]
+    fn a_thin_blade_through_a_wide_tube_is_not_missed() {
+        let tube: Shape = &|r, _| (10.0..=10.5).contains(&r).then_some([0., 50.]);
+        for turn in 0..40 {
+            let turn = f64::from(turn) * 0.017;
+            let g = pulled(
+                [10., 10.5, 50.],
+                true,
+                [tube, &|r, t| {
+                    let (y, x) = (t + turn).sin_cos();
+                    let blade = r * x > 0. && r <= 12. && (r * y).abs() <= 0.25;
+                    (blade || r <= 8.).then_some([-7., 57.])
+                }],
+            );
+            assert!(g.failed, "{turn}");
+        }
     }
 }

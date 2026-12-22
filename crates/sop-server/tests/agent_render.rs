@@ -363,6 +363,13 @@ fn solidcraft_stdio_peer() -> Result {
                 json!({})
             }
             (Some("tools/call"), Some("body_topology"))
+                if args["body"] == "Bracket" && trace_path.with_extension("tube").exists() =>
+            {
+                json!({"body":"Bracket","cylinders":[
+                    {"radius":3.5,"origin":[10,2,3],"axis":[0.6,0.8,0],"extent":[0,50]},
+                    {"radius":3.25,"origin":[10,2,3],"axis":[0.6,0.8,0],"extent":[0,50]}]})
+            }
+            (Some("tools/call"), Some("body_topology"))
                 if args["body"] == "Bracket" && trace_path.with_extension("parts").exists() =>
             {
                 assert_eq!(args["faces"], "cylinders");
@@ -935,6 +942,37 @@ fn solidcraft_stdio_peer() -> Result {
                             let dir: [f64; 3] = serde_json::from_value(r["dir"].clone())?;
                             let [x, y, _] = origin;
                             let up = dir.iter().sum::<f64>() > 0.;
+                            if trace_path.with_extension("tube").exists() {
+                                // 斜放的套管 3 套在方截面的 2 上，棱角穿过管壁。其他方向上 2 前后包住 3。
+                                let offset = [x - 10., y - 2., origin[2] - 3.];
+                                let dot =
+                                    |d: [f64; 3]| (0..3).map(|i| offset[i] * d[i]).sum::<f64>();
+                                let (u, v, t) = (dot([-0.8, 0.6, 0.]), offset[2], dot(dir));
+                                let r = u.hypot(v);
+                                let held = u.abs() <= 3.2 && v.abs() <= 3.2 && r <= 4.;
+                                let found = if (dir[0] * 0.8 - dir[1] * 0.6).abs() > 1e-6
+                                    || dir[2] != 0.
+                                {
+                                    vec![(3, -1.), (2, -2.)]
+                                } else {
+                                    [(3, 0., (3.25..=3.5).contains(&r)), (2, -7., held)]
+                                        .into_iter()
+                                        .filter(|(.., hit)| *hit)
+                                        .map(|(id, end, _)| (id, if up { end } else { -50. + end }))
+                                        .collect()
+                                };
+                                hits.push(json!(
+                                    found
+                                        .into_iter()
+                                        .map(|(id, end)| {
+                                            let point =
+                                                [0, 1, 2].map(|i| origin[i] + (end - t) * dir[i]);
+                                            json!({"occurrence":[id],"point":point})
+                                        })
+                                        .collect::<Vec<_>>()
+                                ));
+                                continue;
+                            }
                             if dir[2] == 0. {
                                 // 侧向：两板各在自己的高度上，互不遮挡；否则下板前后包住上板。
                                 let open = trace_path.with_extension("sideways").exists();
@@ -2776,6 +2814,78 @@ async fn confirmed_deformable_parts_unlock_the_assembly_sequence() -> Result {
             answer(&studio.tool("cad_deformable", one.clone(), true).await?, 0)?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_sleeve_slides_along_its_own_axis() -> Result {
+    let studio = Studio::new(None)?;
+    for flag in ["rpc.pattern", "rpc.parts", "rpc.graph", "rpc.clear"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let graph = studio
+        .tool("cad_assembly_graph", json!({"includeParts":true}), true)
+        .await?;
+    for flag in ["rpc.sequence", "rpc.tube"] {
+        fs::write(studio.dir.path().join(flag), b"")?;
+    }
+    let solve = json!({"graphId":graph["graphId"]});
+    let locked = studio
+        .tool("cad_assembly_sequence", solve.clone(), true)
+        .await?;
+    assert_eq!(locked["summary"]["lockedParts"], 2, "{locked}");
+    assert_eq!(locked["summary"]["tubeAxes"], 0);
+    let asked = studio
+        .tool(
+            "cad_deformable",
+            json!({"graphId":graph["graphId"],"occurrences":["3"],"reason":"热缩套管"}),
+            true,
+        )
+        .await?;
+    let store = Store::open(studio.dir.path().join("studio"))?;
+    store.append_event(
+        &studio.conversation,
+        None,
+        &Actor::Engineer { name: None },
+        EventBody::Answer {
+            question_id: asked["questionId"].as_str().ok_or("questionId")?.into(),
+            answer: AnswerChoice::Choice { index: 0 },
+        },
+    )?;
+    let order = studio.tool("cad_assembly_sequence", solve, true).await?;
+    let summary = &order["summary"];
+    assert_eq!(summary["lockedParts"], 0, "{summary}");
+    assert_eq!(summary["tubeAxes"], 1, "{summary}");
+    let rows = order["items"].as_array().ok_or("items")?;
+    let find = |key: &str, value: &str| rows.iter().find(|r| r[key] == value).ok_or("row");
+    assert_eq!(find("action", "base")?["parts"], json!(["2"]));
+    let placed = find("action", "place")?;
+    assert_eq!(placed["parts"], json!(["3"]));
+    assert_eq!(placed["narrowContacts"], json!(["2"]));
+    let along = placed["insertionDirection"][0].as_f64().ok_or("axis")?;
+    assert!((along.abs() - 0.6).abs() < 1e-9, "{placed}");
+    let contact = find("kind", "sequenceContact")?;
+    let mm = contact["expansionMm"].as_f64().ok_or("expansion")?;
+    assert!((0.75..=0.82).contains(&mm), "{contact}");
+    assert!(contact["widthMm"].is_null() && contact["depthMm"].is_null());
+    // 套管的轴线只列给套管自己。
+    for (id, directions) in [("2", 6), ("3", 8)] {
+        let path = find("occurrence", id)?["directions"].as_array();
+        assert_eq!(path.map(Vec::len), Some(directions));
+    }
+    let draft = studio
+        .tool(
+            "cad_route_draft",
+            json!({"graphId":graph["graphId"],"sequenceId":order["sequenceId"],"export":true}),
+            true,
+        )
+        .await?;
+    let (_, bytes) =
+        store.artifact_bytes(PROJECT, draft["workbook"]["sha256"].as_str().ok_or("xlsx")?)?;
+    let book = sop_audit::Workbook::open_reference(&bytes)?;
+    let sheet = book.table("重叠与窄接触")?;
+    assert!(sheet.cells.values().any(|s| s == "套管内孔半径须增加 mm"));
+    assert!(sheet.cells.values().any(|s| *s == mm.to_string()));
     Ok(())
 }
 
